@@ -1,0 +1,16 @@
+{
+  "repo": "Razormaron/PongMetal",
+  "revision": "2a477b1ad0598d42409b592d54a5d77a8562731e",
+  "files": {
+    "LICENSE": "LICENSE",
+    "README.md": "README.md",
+    "Sources/PongMetal/GameView.swift": "GameView.swift",
+    "Sources/PongMetal/GameState.swift": "GameState.swift",
+    "Sources/PongMetal/Renderer.swift": "Renderer.swift",
+    "Sources/PongMetal/ShaderSource.swift": "ShaderSource.swift",
+    "Sources/PongMetal/AudioManager.swift": "AudioManager.swift",
+    "Sources/PongMetal/AppDelegate.swift": "AppDelegate.swift",
+    "Sources/PongMetal/main.swift": "main.swift",
+    "Package.swift": "Package.swift"
+  }
+}

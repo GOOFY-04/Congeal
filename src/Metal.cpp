@@ -1,0 +1,393 @@
+#include <Metal/Metal.hpp>
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <climits>
+#include <cstring>
+
+namespace MTL {
+namespace {
+template <class T, class Fn> T *attempt(NS::Error **error, Fn create) {
+    if (error)
+        *error = nullptr;
+    try {
+        return create();
+    } catch (const std::exception &e) {
+        if (!error)
+            throw;
+        *error = NS::autorelease(new NS::Error(e.what()));
+        return nullptr;
+    }
+}
+RMRef raw(ResourceObject *obj) { return obj ? obj->native() : nullptr; }
+uint64_t texelBytes(PixelFormat format) {
+    switch (format) {
+    case PixelFormatR8Unorm:
+        return 1;
+    case PixelFormatR16Unorm:
+    case PixelFormatR16Float:
+    case PixelFormatRG8Unorm:
+        return 2;
+    case PixelFormatR32Float:
+    case PixelFormatRG16Float:
+    case PixelFormatRGBA8Unorm:
+    case PixelFormatRGBA8Unorm_sRGB:
+    case PixelFormatBGRA8Unorm:
+    case PixelFormatBGRA8Unorm_sRGB:
+        return 4;
+    case PixelFormatRG32Float:
+    case PixelFormatRGBA16Float:
+        return 8;
+    case PixelFormatRGBA32Float:
+        return 16;
+    default:
+        throw std::invalid_argument("texture host layout unsupported");
+    }
+}
+void args(RMRecord &r, std::initializer_list<uint64_t> values) {
+    std::copy(values.begin(), values.end(), r.args);
+}
+} // namespace
+Device *CreateSystemDefaultDevice() { return new Device(rm_device(-1)); }
+Device *CreateDeviceAtIndex(uint32_t i) {
+    if (i > INT32_MAX)
+        throw std::out_of_range("device index");
+    return new Device(rm_device(int32_t(i)));
+}
+Library *Device::newLibrary(const NS::String *path, NS::Error **error) {
+    return attempt<Library>(error, [&]() {
+        if (!path)
+            throw std::invalid_argument("library path missing");
+        std::ifstream in(std::filesystem::u8path(path->utf8String()), std::ios::binary | std::ios::ate);
+        if (!in)
+            throw std::runtime_error(std::string("Cannot open ") + path->utf8String());
+        auto n = in.tellg();
+        if (n <= 0)
+            throw std::runtime_error("Metal library empty or unreadable");
+        std::vector<uint8_t> bytes(static_cast<size_t>(n));
+        in.seekg(0);
+        if (!in.read(reinterpret_cast<char *>(bytes.data()),
+                     static_cast<std::streamsize>(bytes.size())))
+            throw std::runtime_error("short library read");
+        return new Library(rm_library(native(), bytes.data(), bytes.size(), 0));
+    });
+}
+Library *Device::newLibrary(const NS::String *source, const CompileOptions *options,
+                            NS::Error **error) {
+    return attempt<Library>(error, [&]() {
+        if (!source)
+            throw std::invalid_argument("source missing");
+        return new Library(rm_library(native(), source->utf8String(),
+                                      source->lengthOfBytes(NS::UTF8StringEncoding),
+                                      options && !options->fastMathEnabled() ? 2 : 1));
+    });
+}
+Library *Device::newLibraryFromBytes(const void *bytes, size_t n, NS::Error **error) {
+    return attempt<Library>(error, [&]() { return new Library(rm_library(native(), bytes, n, 0)); });
+}
+Function *Library::newFunction(const NS::String *name) {
+    if (!name)
+        return nullptr;
+    auto h = rm_function(native(), name->utf8String());
+    return h ? new Function(h) : nullptr;
+}
+ComputePipelineState *Device::newComputePipelineState(const Function *kernel, NS::Error **error) {
+    return attempt<ComputePipelineState>(error, [&]() {
+        if (!kernel)
+            throw std::invalid_argument("compute entry missing");
+        return new ComputePipelineState(rm_pipeline(native(), kernel->native(), nullptr, nullptr));
+    });
+}
+RenderPipelineState *Device::newRenderPipelineState(const RenderPipelineDescriptor *d,
+                                                    NS::Error **error) {
+    return attempt<RenderPipelineState>(error, [&]() {
+        if (!d || !d->vs_)
+            throw std::invalid_argument("vertex entry missing");
+        auto g = d->colors_.entries[0].state_;
+        if (d->vd_) {
+            for (unsigned i = 0; i < 31; ++i) {
+                const auto &a = *d->vd_->attributes()->object(i);
+                const auto &l = *d->vd_->layouts()->object(i);
+                g.attributes[i][0] = a.format_;
+                g.attributes[i][1] = a.off_;
+                g.attributes[i][2] = a.binding_;
+                g.layouts[i][0] = l.stride_;
+                g.layouts[i][1] = l.step_;
+                g.layouts[i][2] = l.rate_;
+            }
+        }
+        return new RenderPipelineState(rm_pipeline(native(), raw(d->vs_.get()), raw(d->fs_.get()), &g));
+    });
+}
+Buffer *Device::newBuffer(UInteger length, ResourceOptions opts) {
+    return newBuffer(nullptr, length, opts);
+}
+Buffer *Device::newBuffer(const void *data, UInteger length, ResourceOptions opts) {
+    if (opts != ResourceStorageModeShared && opts != ResourceStorageModePrivate)
+        throw std::invalid_argument("unsupported buffer options");
+    auto mode = opts == ResourceStorageModeShared ? StorageModeShared : StorageModePrivate;
+    return new Buffer(rm_buffer(native(), length, mode, data), length, mode);
+}
+TextureDescriptor *TextureDescriptor::texture2DDescriptor(PixelFormat fmt, UInteger w, UInteger h,
+                                                          bool mipmapped) {
+    auto d = NS::autorelease(new TextureDescriptor);
+    d->format_ = fmt;
+    d->w_ = w;
+    d->h_ = h;
+    if (mipmapped)
+        for (auto n = std::max(w, h); n > 1; n >>= 1)
+            ++d->mips_;
+    return d;
+}
+Texture *Device::newTexture(const TextureDescriptor *d) {
+    if (!d)
+        throw std::invalid_argument("missing texture descriptor");
+    texelBytes(d->pixelFormat());
+    return new Texture(rm_texture(native(), d->pixelFormat(), detail::small(d->width()),
+                                  detail::small(d->height()), d->usage(), d->storageMode(),
+                                  detail::small(d->mipmapLevelCount())),
+                       *d);
+}
+void Texture::transfer(bool write, void *data, UInteger pitch, Region r, UInteger level) {
+    if (mode_ != StorageModeShared)
+        throw std::invalid_argument("use a blit encoder for private textures");
+    auto w = detail::small(r.size.width), h = detail::small(r.size.height);
+    auto row = texelBytes(format_) * w;
+    if (level >= levels_ || level >= 32)
+        throw std::out_of_range("texture mip level");
+    auto width = std::max<UInteger>(1, w_ >> level), height = std::max<UInteger>(1, h_ >> level);
+    if (r.origin.x > width || r.origin.y > height || w > width - r.origin.x || h > height - r.origin.y)
+        throw std::out_of_range("texture region outside mip level");
+    if (!data || !w || !h || level >= levels_ || r.size.depth != 1 || r.origin.z != 0 || pitch < row ||
+        pitch > (SIZE_MAX - row) / std::max(1u, h - 1))
+        throw std::invalid_argument("invalid 2D texture transfer");
+    auto n = pitch * (h - 1) + row;
+    // Rust's writable slice requires initialized bytes. Preserve caller-owned
+    // padding between rows by reading into a tightly packed scratch image.
+    std::vector<uint8_t> scratch;
+    if (!write) {
+        scratch.resize(row * h);
+        n = scratch.size();
+    }
+    if (!rm_region(native(), write, detail::small(level), detail::small(r.origin.x),
+                   detail::small(r.origin.y), w, h, write ? pitch : row, write ? data : scratch.data(),
+                   n))
+        throw std::runtime_error(rm_last_error());
+    if (!write)
+        for (uint32_t y = 0; y < h; ++y)
+            std::memcpy(static_cast<uint8_t *>(data) + y * pitch, scratch.data() + y * row, row);
+}
+SamplerState *Device::newSamplerState(const SamplerDescriptor *d) {
+    if (!d)
+        throw std::invalid_argument("missing sampler descriptor");
+    return new SamplerState(rm_sampler(native(), d->min_, d->mag_, d->mip_, d->s_, d->t_));
+}
+
+struct CommandBuffer::Impl {
+    explicit Impl(CommandQueue *q) : queue(NS::RetainPtr(q)) {}
+    NS::SharedPtr<CommandQueue> queue;
+    std::unique_ptr<RMHandle, decltype(&rm_destroy)> cmd{nullptr, rm_destroy};
+    std::vector<RMRecord> records;
+    std::vector<std::unique_ptr<uint8_t[]>> inlineData;
+    std::vector<NS::SharedPtr<ResourceObject>> resources;
+    std::vector<Handler> handlers;
+    NS::SharedPtr<NS::Error> refusal;
+    uint64_t current{}, sequence{};
+    bool sealed{};
+    void idle() const {
+        if (sealed || current)
+            throw std::logic_error("command buffer already committed or encoder still open");
+    }
+};
+CommandBuffer *CommandQueue::commandBuffer() { return NS::autorelease(new CommandBuffer(this)); }
+CommandBuffer::CommandBuffer(CommandQueue *q) : p(new Impl(q)) {}
+CommandBuffer::~CommandBuffer() = default;
+size_t CommandBuffer::recordedCommandCount() const { return p->records.size(); }
+RMRecord &CommandBuffer::append(uint64_t token, RMOp op, ResourceObject *a, ResourceObject *b,
+                                UInteger slot) {
+    if (p->sealed || token != p->current)
+        throw std::logic_error("inactive encoder or sealed command buffer");
+    auto index = detail::small(slot);
+    if (a)
+        p->resources.push_back(NS::RetainPtr(a));
+    if (b)
+        p->resources.push_back(NS::RetainPtr(b));
+    RMRecord record{};
+    record.op = op;
+    record.slot = index;
+    record.a = raw(a);
+    record.b = raw(b);
+    p->records.push_back(record);
+    if (op == RMOp::End)
+        p->current = 0;
+    return p->records.back();
+}
+uint64_t CommandBuffer::begin(RMOp op, ResourceObject *resource) {
+    p->idle();
+    append(0, op, resource);
+    return p->current = ++p->sequence;
+}
+BlitCommandEncoder *CommandBuffer::blitCommandEncoder() {
+    return NS::autorelease(new BlitCommandEncoder(this, begin(RMOp::Blit)));
+}
+ComputeCommandEncoder *CommandBuffer::computeCommandEncoder() {
+    return NS::autorelease(new ComputeCommandEncoder(this, begin(RMOp::Compute)));
+}
+RenderCommandEncoder *CommandBuffer::renderCommandEncoder(RenderPassDescriptor *d) {
+    if (!d)
+        throw std::invalid_argument("missing render pass");
+    auto &c = *d->colorAttachments()->object(0);
+    if (!c.texture_)
+        throw std::invalid_argument("color attachment 0 missing");
+    auto token = begin(RMOp::Render, c.texture_.get());
+    auto &r = p->records.back();
+    args(r, {c.load_, c.store_, c.level_});
+    auto v = c.clear_;
+    r.floats[0] = v.red;
+    r.floats[1] = v.green;
+    r.floats[2] = v.blue;
+    r.floats[3] = v.alpha;
+    return NS::autorelease(new RenderCommandEncoder(this, token));
+}
+void CommandBuffer::encodeWait(Event *e, uint64_t value) {
+    append(0, RMOp::WaitEvent, e).args[0] = value;
+}
+void CommandBuffer::encodeSignal(Event *e, uint64_t value) {
+    append(0, RMOp::SignalEvent, e).args[0] = value;
+}
+void CommandBuffer::addCompletedHandler(Handler h) {
+    if (!h || p->sealed)
+        throw std::logic_error("handler required before commit");
+    p->handlers.push_back(std::move(h));
+}
+void CommandBuffer::complete(void *user) noexcept {
+    auto *self = static_cast<CommandBuffer *>(user);
+    // All callbacks run on the device completion thread. Never unwind across Rust.
+    auto pool = NS::AutoreleasePool::alloc()->init();
+    for (auto &h : self->p->handlers) {
+        try {
+            h(self);
+        } catch (...) { /* isolate callback exceptions */
+        }
+    }
+    self->p->handlers.clear();
+    self->p->resources.clear();
+    pool->release();
+    self->release();
+}
+void CommandBuffer::commit() {
+    p->idle();
+    p->sealed = true;
+    auto keep = NS::RetainPtr(this);
+    p->cmd.reset(rm_record(p->queue->native(), p->records.data(), p->records.size()));
+    p->inlineData.clear();
+    if (p->cmd) {
+        retain(); // Transferred to the completion callback only if accepted.
+        if (rm_commit(p->cmd.get(), &CommandBuffer::complete, this))
+            return;
+        release();
+    }
+    std::string why = rm_last_error();
+    p->cmd.reset();
+    p->refusal = NS::TransferPtr(new NS::Error(why));
+    p->resources.clear();
+    p->handlers.clear();
+    throw std::runtime_error(why);
+}
+CommandBufferStatus CommandBuffer::status() const {
+    if (p->refusal)
+        return CommandBufferStatusError;
+    if (!p->cmd)
+        return CommandBufferStatusNotEnqueued;
+    return CommandBufferStatus(rm_status(p->cmd.get()));
+}
+NS::Error *CommandBuffer::error() const {
+    if (p->refusal)
+        return p->refusal.get();
+    if (status() != CommandBufferStatusError)
+        return nullptr;
+    if (!rm_wait(p->cmd.get(), false))
+        return NS::autorelease(new NS::Error(rm_last_error()));
+    return nullptr;
+}
+void CommandBuffer::waitUntilCompleted() {
+    if (!p->cmd)
+        throw std::logic_error("no committed command buffer");
+    if (!rm_wait(p->cmd.get(), false))
+        throw std::runtime_error(rm_last_error());
+}
+void CommandBuffer::waitUntilScheduled() {
+    if (!p->cmd)
+        throw std::logic_error("no committed command buffer");
+    if (!rm_wait(p->cmd.get(), true))
+        throw std::runtime_error(rm_last_error());
+}
+void CommandEncoder::bytes(RMOp op, const void *src, UInteger n, UInteger slot) {
+    if (!src || !n || n > 4096)
+        throw std::invalid_argument("setBytes accepts 1..4096 bytes");
+    auto copy = std::make_unique<uint8_t[]>(n);
+    std::memcpy(copy.get(), src, n);
+    owner_->p->inlineData.push_back(std::move(copy));
+    auto &r = emit(op, nullptr, nullptr, slot);
+    r.data = owner_->p->inlineData.back().get();
+    r.len = n;
+}
+void ComputeCommandEncoder::dispatch(RMOp op, Size g, Size t) {
+    args(emit(op), {g.width, g.height, g.depth, t.width, t.height, t.depth});
+}
+void ComputeCommandEncoder::dispatchThreadgroups(Buffer *b, UInteger off, Size t) {
+    args(emit(RMOp::Indirect, b), {off, t.width, t.height, t.depth});
+}
+void BlitCommandEncoder::copyFromBuffer(Buffer *src, UInteger from, Buffer *dst, UInteger to,
+                                        UInteger n) {
+    args(emit(RMOp::CopyBuffer, src, dst), {from, to, n});
+}
+void BlitCommandEncoder::fillBuffer(Buffer *dst, NS::Range r, uint8_t value) {
+    args(emit(RMOp::Fill, dst, nullptr, value), {r.location, r.length});
+}
+void BlitCommandEncoder::copyFromBuffer(Buffer *src, UInteger off, UInteger row, UInteger image,
+                                        Size size, Texture *dst, UInteger slice, UInteger level,
+                                        Origin o) {
+    args(emit(RMOp::Upload, src, dst),
+         {off, row, image, size.width, size.height, size.depth, o.x, o.y, o.z, level, slice});
+}
+void BlitCommandEncoder::copyFromTexture(Texture *src, UInteger slice, UInteger level, Origin o,
+                                         Size size, Buffer *dst, UInteger off, UInteger row,
+                                         UInteger image) {
+    args(emit(RMOp::Download, src, dst),
+         {off, row, image, size.width, size.height, size.depth, o.x, o.y, o.z, level, slice});
+}
+void BlitCommandEncoder::copyFromTexture(Texture *src, UInteger slice, UInteger level, Origin o,
+                                         Size size, Texture *dst, UInteger otherSlice,
+                                         UInteger otherLevel, Origin d) {
+    if (size.depth != 1)
+        throw std::invalid_argument("only 2D texture copies supported");
+    args(emit(RMOp::CopyTexture, src, dst),
+         {o.x, o.y, o.z, level, slice, d.x, d.y, d.z, otherLevel, otherSlice, size.width, size.height});
+}
+void RenderCommandEncoder::setViewport(Viewport v) {
+    auto &r = emit(RMOp::Viewport);
+    r.floats[0] = v.originX;
+    r.floats[1] = v.originY;
+    r.floats[2] = v.width;
+    r.floats[3] = v.height;
+    r.floats[4] = v.znear;
+    r.floats[5] = v.zfar;
+}
+void RenderCommandEncoder::setScissorRect(ScissorRect r) {
+    args(emit(RMOp::Scissor), {r.x, r.y, r.width, r.height});
+}
+void RenderCommandEncoder::drawPrimitives(PrimitiveType t, UInteger start, UInteger n,
+                                          UInteger instances, UInteger base) {
+    args(emit(RMOp::Draw, nullptr, nullptr, t), {start, n, instances, base});
+}
+void RenderCommandEncoder::drawIndexedPrimitives(PrimitiveType t, UInteger n, IndexType type,
+                                                 Buffer *indices, UInteger offset, UInteger instances,
+                                                 Integer baseVertex, UInteger baseInstance) {
+    if (baseVertex < INT32_MIN || baseVertex > INT32_MAX)
+        throw std::out_of_range("base vertex");
+    args(emit(RMOp::DrawIndexed, indices, nullptr, t),
+         {n, type, offset, instances, uint32_t(baseVertex), baseInstance});
+}
+} // namespace MTL

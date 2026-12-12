@@ -1,0 +1,101 @@
+name: Pebble macOS ARM64
+on: workflow_dispatch
+permissions: {}
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      REV: 2419b8d60f5bcdd99acb3b6b65e3a87d0b34e109
+    steps:
+      - name: Fetch pinned public upstream
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          swift --version
+          git init -q source
+          git -C source fetch --no-tags --depth=1 https://github.com/thebriangao/pebble.git "$REV"
+          git -C source checkout --detach FETCH_HEAD
+          test "$(git -C source rev-parse HEAD)" = "$REV"
+          mkdir result
+      - name: Build, bundle and verify the upstream app
+        run: |
+          set -euo pipefail
+          cd source
+          bash ./pebble install
+          app="$HOME/Applications/Pebble.app"
+          exe="$app/Contents/MacOS/Pebble"
+          cp LICENSE ../result/
+          cp .build/release/pebsmoke ../result/
+          ditto -c -k --keepParent "$app" ../result/Pebble-arm64.zip
+          codesign --verify --deep --strict "$app"
+          lipo "$exe" -verify_arch arm64
+          cd ../result
+          echo "$REV" > revision.txt
+          shasum -a 256 Pebble-arm64.zip pebsmoke > SHA256SUMS
+          otool -L "$exe" > libraries.txt
+          nm -u "$exe" > imports.txt
+          nm -n "$exe" > symbols.txt
+      - name: Preserve native binaries before any runtime tests
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Pebble-arm64
+          path: result/
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 1
+      - name: Build isolated upstream integer smoke case using Apple Swift
+        continue-on-error: true
+        run: |
+          cd source
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path("Sources/PebbleCore/Core/RandomX.swift").read_text()
+          s=s[s.index("/// murmur3"):s.index("public func hashFloat2")].rsplit("@inline",1)[0]
+          Path("Pure.swift").write_text(s+"""
+          @_cdecl("nativeHash") public func test(_ seed: UInt32, _ x: Int, _ z: Int, _ salt: UInt32) -> UInt32 {
+              hash2(seed,x,z,salt)
+          }
+          """)
+          PY
+          swiftc -O -parse-as-library -c Pure.swift -o Pure.o
+          echo 'extern unsigned nativeHash(unsigned,long,long,unsigned); int main(void){return nativeHash(999,-1234,5678,7)==1511826033u ? 0 : 1;}' > Pure.c
+          clang -O2 Pure.c Pure.o -o ../result/NativeHash
+          ../result/NativeHash
+      - name: Run native smoke tests
+        run: |
+          cd source
+          .build/release/pebsmoke > ../result/smoke.txt
+          tail -3 ../result/smoke.txt
+      - name: Attempt a graphics frame if the runner has Metal
+        timeout-minutes: 2
+        continue-on-error: true
+        run: |
+          cd result
+          system_profiler SPDisplaysDataType > display.txt
+          python3 - <<'PY'
+          import os,subprocess,pathlib
+          path=pathlib.Path
+          app=path.home()/'Applications/Pebble.app/Contents/MacOS/Pebble'
+          env=dict(os.environ, PEBBLE_AUTOLOAD='1', PEBBLE_NEWWORLD='12345', PEBBLE_SHOT=str(path('mac.png').absolute())+'@100')
+          with open('launch.txt','w') as f:
+              try:
+                  p=subprocess.run([str(app)],env=env,stdout=f,stderr=subprocess.STDOUT,timeout=60)
+                  print('exit',p.returncode,file=f)
+              except subprocess.TimeoutExpired:
+                  print('Timed out at 60s',file=f)
+          if not path('mac.png').is_file(): raise SystemExit('No captured Metal frame')
+          PY
+      - name: Retain private test files for one day
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Pebble-tests
+          path: |
+            result/*.txt
+            result/*.png
+            result/NativeHash
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 1

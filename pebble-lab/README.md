@@ -1,0 +1,79 @@
+# Pebble 在 Windows 上的运行实验
+
+测试对象是 [thebriangao/pebble 的固定提交 2419b8d](https://github.com/thebriangao/pebble/tree/2419b8d60f5bcdd99acb3b6b65e3a87d0b34e109)。这里有两条独立的运行路径。
+
+## 直接运行原版 ARM64 包
+
+双击 [run-arm64.cmd](run-arm64.cmd) 或在本目录的 PowerShell 中运行 `& .\run-arm64.cmd`。首次显示需要等待 ARM64 初始化与资源包加载。原版启动委托返回后，兼容层调度 MTKView，原版游戏向 Vulkan 提交完整的标题菜单。详见 [ARM64 运行说明](ARM64.md)。本页的 input、out 链接指向本机文件，在源码仓库中不随附。
+
+该命令读取本地 Actions 构建的 `Pebble.app`，仅使用现有二进制、资源和着色器缓存。它不会调用游戏构建脚本、启动 macOS 虚拟机或改用 `play.cmd`。本机实测与复现细节见 [ARM64 运行说明](ARM64.md)、[启动报告](out/arm64-launch.json) 和 [GPU 标题画面](out/arm64-title.png)。
+
+## 在 Windows 版测试宿主中游玩
+
+双击本目录下的 `play.cmd`。也可以在 PowerShell 中运行 `& .\play.cmd`。首次启动会先在控制台生成区块，随后打开窗口。脚本设置工作目录、存档路径和本地 Vulkan 管线缓存。请保留本目录的 build 和 out 文件夹。
+
+| 操作 | 按键 |
+|---|---|
+| 移动、跳跃 | WASD、空格 |
+| 潜行、疾跑 | Shift、Ctrl |
+| 转动视角 | 按住鼠标右键拖动 |
+| 挖掘、选取、使用 | 左键、中键、F |
+| 切换快捷栏位置 | 鼠标滚轮 |
+| 保存并退出 | Esc 或关闭游戏窗口 |
+
+使用创意模式、种子 12345、视距 3。窗口正常关闭时将世界写入 `out/world-test/Pebble/pebble.db`，并将活动存档 ID 写入 `out/world-test/session-id.txt`。下次启动时恢复。请勿同时运行多个实例。自动测试创建独立的测试世界。交互启动、窗口显示、脚本移动和转向、关闭和重开已测，未逐项人工验证按键。
+
+界面仅显示第一人称场景和准星。菜单、背包、完整 HUD、音频、实体绘制、透明水体、阴影和资源包选择尚未接入。受视距和区块边界影响，远景可能有缺口。窗口播放使用同步 GPU 回读和 Win32 GDI 显示，尚未接入交换链。游戏核心会继续处理模拟和网格更新。
+
+## 验证结果
+
+| 路径 | 执行内容 | 证据 |
+|---|---|---|
+| Windows x64 Swift | 65 个原版 PebbleCore 源文件与上游 pebsmoke，461 项通过，未重录基准 | [回归日志](out/pebsmoke.log) |
+| Windows 游戏循环 | 创建世界、模拟按键和鼠标、加载 81 个区块、接收 600 个分段、SQLite 刷盘、另启进程核对时间和位置 | [世界测试](out/world.log) |
+| RTX 4060 Laptop GPU | 真正的 Metal 着色器编译为 AIR 和 metallib，ReverseMolten 转为 Vulkan 工作。30 个函数可解析，实际使用 7 条不同的图形管线 | [天空日志](out/gpu.log) 和 [地形日志](out/terrain.log) |
+| Windows 交互窗口 | 1280×720，48 帧第一人称脚本移动，Release 测得约 37.9 帧/秒。另有两次 10 帧的窗口保存、重开测试 | [移动日志](out/walk.log)、[存档](out/play-session1.log)、[读档](out/play-session2.log) |
+| macOS ARM64 | GitHub Actions 构建原版、验证签名、运行 461 项基准、创建世界并由 PEBBLE_SHOT 抓取画面后退出 | [运行记录](https://github.com/GOOFY-04/pebble-arm64-lab/actions/runs/48993928041)、[原生截图](input/actions-48993928041/tests/mac.png)、[启动日志](input/actions-48993928041/tests/launch.txt) |
+| Windows 执行 macOS ARM64 机器码 | 直接从原版 Pebble 和 pebsmoke 的符号表找到 8 个函数，分别用同一批 4 组参考值和 896 组对照测试，全部通过 | [原版函数日志](out/native-cases.log) |
+| Windows 执行原版应用入口 | 已执行原版委托、资源包、GameView、六次主队列回调、重排布局及首帧提交 | [启动报告](out/arm64-launch.json)、[菜单帧](out/arm64-frame.png)、[窗口验证](out/arm64-window-check.log) |
+
+帧率为世界预加载完成后的短时脚本运行结果，包含模拟、绘制、同步回读和窗口显示。脚本给每帧固定 50 毫秒模拟时间，手动运行使用真实时间。结果不代表完整应用、长时间游戏或 ARM64 翻译的性能。macOS 截图使用原版默认资源包和原始相机，Windows 运行的是 Swift 生成的 789 层程序纹理，两者不宜做逐像素比较。
+
+[第一人称](out/walk24.png) · [地形俯视](out/terrain0.png) · [天空与后处理](out/sky1.png) · [ARM64 测试程序的 GPU 回读](out/arm-sky.png)
+
+## 实现范围
+
+### 本机重编译
+
+`official.py` 按 Git blob 哈希校验选取的 98 个上游文件。只读取 `input/official`，不读取其他来源的检出目录。Swift 5.10.1 的 Windows 工具链直接构建 Swift 5 语言模式的单模块。生成副本去掉 Apple simd 和跨模块导入，通过 `swift/WinMath.swift` 补充向量、矩阵和计时。世界测试另将设置和 SQLite 路径限定在实验目录中。原始源文件和 10 个 goldens 不改动。
+
+`swift/WorldMain.swift`、`swift/Interactive.swift` 通过 GameHost 接收原版网格，传给 `play.cpp` 和 `terrain.cpp`。宿主提供 Win32 输入、相机和绘制命令。原版 Shaders.swift 中的 MSL 经 Windows Metal Developer Tools 编译。后端新增 C 接口支持二维纹理数组、按层上传、深度附件、深度测试和比较采样。交互版使用原始地形与天空着色器。另一个离屏程序单独验证云、天体、泛光、模糊和合成。地形测试对同一视角做逐像素复现，反序绘制允许少量共面像素差异。
+
+### ARM64 诊断
+
+`darwin/image.py` 读取 arm64 Mach-O、通用文件的 arm64 切片、LC_MAIN、段、间接符号以及部分 chained fixups。通过 [Unicorn 2.1.4](https://www.unicorn-engine.org/) 在 Windows x64 进程内动态翻译。无需启动 macOS 虚拟机。仅供可信的本地实验文件使用。
+
+- `darwin/native_cases.py` 直接执行 Actions 产物中原有的 mix32、hash2、hash3、RandomX 初始化及 next、floorDiv、posMod 和 chunkKey。调用函数时不走 AppKit 主入口。另有 Apple 工具链编译的小型 NativeHash，LC_MAIN 正常退出。
+- `darwin/check.py` 使用独立的 PebbleProbe 和 classic 测试程序。部分纯整数 Swift IR 在 Windows 重新定向为 ARM64，宿主另生成调用入口。它们执行部分 Darwin 系统调用、少量 Objective-C 消息、Swift 引用计数及天空绘制。两种绑定方式的 GPU 回读一致。
+- `darwin/real.py` 诊断完整应用。在诊断模式中，缺失符号会指向独立的未映射地址，首次访问即停止并记录。严格模式会提前拒绝缺失导入。诊断返回 2 表示完整启动被阻挡。已解析的名字也可能只有部分行为。缺失数不能换算成完成比例。
+- 支持原包所需的一部分 Swift 元数据、值操作、集合、引用计数、Objective-C 类和方法注册、AppKit、MetalKit、Foundation、CoreGraphics 以及离线音频。尚缺完整 dyld、线程、文件和析构语义，宿主堆对象使用进程内分配区。启动遇到不支持的操作会停下并记录，不对缺失函数通用返回成功。
+
+## 复测与构建
+
+在本目录 PowerShell 中执行。以下命令均使用本机文件，不会自动提交或触发新工作流。
+
+```powershell
+& .\play.cmd --walk
+& .\terrain.ps1 -SkipBuild
+python darwin/native_cases.py
+python darwin/real.py input/actions-48993928041/Pebble.app
+& .\verify.ps1 -Window
+```
+
+从现有开发环境重编译使用 `& .\verify.ps1 -Rebuild -Window`。需要上级目录的 ReverseMolten SDK、mng4060 辅助头、Rust stable GNU 及已缓存的依赖、MSVC 工具链和 rust-lld、MinGW-w64、Windows Swift 5.10.1、Anaconda SQLite、Metal Developer Tools、Python 和 ffmpeg。可用 PONG_SWIFT、SQLITE_ROOT、RM_METAL_BIN 指定相应目录。Unicorn 安装在 build/deps。原始 SDK 压缩包未重新发布，新增的 C API 来自上级源码树和本实验的 build/reverse_molten.dll。
+
+默认复测保留原版应用的诊断结果。若最后的 `$LASTEXITCODE` 为 2 且有 `Full native launch blocked` 警告，表示本地子测试已通过，原版 ARM64 应用主入口仍被阻挡。`-SkipNative` 可单独运行 Windows 版和自建 ARM64 测试程序。测试窗口由 `-Window` 打开并自动关闭，普通交互请直接使用 `play.cmd`。
+
+本机已保存 [ARM64 压缩包](input/actions-48993928041/Pebble-arm64.zip)。工作流只上传到私有仓库，保留期 1 天。首次构建因 lipo 参数顺序错误中止，第二次修正后完成。重新下载使用 `ci/fetch.ps1`，重新构建需要手动触发 `ci/pebble.yml` 对应的工作流并传入新运行 ID。若不具备这些产物可以用 `-SkipNative` 单独验证 Windows 路径。
+
+请遵守 [上游许可及第三方资源说明](input/official/LICENSE)。Windows 测试使用程序纹理，原版 macOS 包保留上游附带的第三方许可。

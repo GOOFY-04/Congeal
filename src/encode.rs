@@ -1,0 +1,378 @@
+//! Replay a sealed list onto ONE runtime command buffer. Before commit the whole
+//! recording can still be discarded. In particular, never read back the result
+//! of a private-buffer blit just to feed the following compute encoder.
+use crate::{
+    describe, ffi,
+    objects::{get, pack, Handle, Object, H},
+    Result,
+};
+use std::{ffi::c_void, ptr};
+include!(concat!(env!("OUT_DIR"), "/ops.rs"));
+
+#[repr(C)]
+pub struct Record {
+    op: u32,
+    slot: u32,
+    a: H,
+    b: H,
+    args: [u64; 12],
+    floats: [f64; 6],
+    data: *const u8,
+    len: usize,
+}
+impl Record {
+    fn n(&self, i: usize) -> Result<u32> {
+        self.args[i]
+            .try_into()
+            .map_err(|_| "Metal argument exceeds 32 bits".into())
+    }
+    fn triple(&self, i: usize) -> Result<[u32; 3]> {
+        Ok([self.n(i)?, self.n(i + 1)?, self.n(i + 2)?])
+    }
+    fn place(&self, i: usize) -> Result<rt::TexturePlace> {
+        Ok(rt::TexturePlace {
+            origin: self.triple(i)?,
+            level: self.n(i + 3)?,
+            slice: self.n(i + 4)?,
+        })
+    }
+    fn layout(&self) -> rt::BufferLayout {
+        rt::BufferLayout {
+            offset: self.args[0],
+            bytes_per_row: self.args[1],
+            bytes_per_image: self.args[2],
+        }
+    }
+    fn bytes(&self) -> Result<&[u8]> {
+        if self.data.is_null() || !(1..=4096).contains(&self.len) {
+            return Err("invalid inline argument length".into());
+        }
+        Ok(unsafe { std::slice::from_raw_parts(self.data, self.len) })
+    }
+}
+
+enum Active {
+    None,
+    B(rt::BlitCommandEncoder),
+    C(rt::ComputeCommandEncoder),
+    R(rt::RenderCommandEncoder),
+}
+impl Active {
+    fn idle(&self) -> Result<()> {
+        if matches!(self, Active::None) {
+            Ok(())
+        } else {
+            Err("unclosed encoder".into())
+        }
+    }
+    fn end(&mut self) -> Result<()> {
+        match std::mem::replace(self, Active::None) {
+            Active::None => return Err("no encoder to end".into()),
+            Active::B(e) => e.end_encoding(),
+            Active::C(e) => e.end_encoding(),
+            Active::R(e) => e.end_encoding(),
+        }
+        Ok(())
+    }
+}
+fn record(q: &Handle, cb: &rt::CommandBuffer, active: &mut Active, r: &Record) -> Result<()> {
+    use Op::*;
+    let op = opcode(r.op)?;
+    let a = r.args;
+    let f = r.floats;
+    let i = r.slot;
+    macro_rules! resource {
+        ($kind:ident,$key:expr) => {
+            match q.peer($key)? {
+                Object::$kind(value, ..) => value,
+                _ => return Err(concat!("expected ", stringify!($kind)).into()),
+            }
+        };
+    }
+    macro_rules! maybe {
+        ($kind:ident) => {
+            if r.a.is_null() {
+                None
+            } else {
+                Some(resource!($kind, r.a))
+            }
+        };
+    }
+    match op {
+        End => return active.end(),
+        Blit => {
+            active.idle()?;
+            *active = Active::B(cb.blit_command_encoder().map_err(describe)?);
+            return Ok(());
+        }
+        Compute => {
+            active.idle()?;
+            *active = Active::C(
+                cb.compute_command_encoder(rt::DispatchType::Serial)
+                    .map_err(describe)?,
+            );
+            return Ok(());
+        }
+        Render => {
+            active.idle()?;
+            let mut pass = rt::RenderPassDescriptor::default();
+            if r.a.is_null() && r.b.is_null() {
+                return Err("render pass requires a color or depth texture".into());
+            }
+            if !r.a.is_null() {
+                let c = &mut pass.color_attachments[0];
+                c.texture = Some(resource!(Texture, r.a).clone());
+                c.load_action = match a[0] {
+                    0 => rt::LoadAction::DontCare,
+                    1 => rt::LoadAction::Load,
+                    2 => rt::LoadAction::Clear,
+                    _ => return Err("invalid load action".into()),
+                };
+                c.store_action = match a[1] {
+                    0 => rt::StoreAction::DontCare,
+                    1 => rt::StoreAction::Store,
+                    _ => return Err("invalid store action".into()),
+                };
+                c.clear_color = rt::ClearColor::new(f[0], f[1], f[2], f[3]);
+                c.level = r.n(2)?;
+            }
+            if !r.b.is_null() {
+                let z = &mut pass.depth_attachment;
+                z.texture = Some(resource!(Texture, r.b).clone());
+                z.load_action = match a[3] {
+                    0 => rt::LoadAction::DontCare,
+                    1 => rt::LoadAction::Load,
+                    2 => rt::LoadAction::Clear,
+                    _ => return Err("invalid depth load action".into()),
+                };
+                z.store_action = match a[4] {
+                    0 => rt::StoreAction::DontCare,
+                    1 => rt::StoreAction::Store,
+                    _ => return Err("invalid depth store action".into()),
+                };
+                z.clear_depth = f[4];
+            }
+            let mut encoder = cb.render_command_encoder(&pass).map_err(describe)?;
+            if !r.b.is_null() {
+                let mut tests = rt::DepthStencilDescriptor::default();
+                tests.depth_compare_function = r.n(5)?.try_into().map_err(describe)?;
+                tests.depth_write_enabled = a[6] != 0;
+                let state = q.ctx.dev.new_depth_stencil_state(&tests);
+                encoder.set_depth_stencil_state(Some(&state)).map_err(describe)?;
+            }
+            *active = Active::R(encoder);
+            return Ok(());
+        }
+        WaitEvent | SignalEvent => {
+            active.idle()?;
+            let event = resource!(Event, r.a);
+            return if matches!(op, WaitEvent) {
+                cb.encode_wait_for_event(event, a[0])
+            } else {
+                cb.encode_signal_event(event, a[0])
+            }
+            .map_err(describe);
+        }
+        _ => {}
+    }
+    match active {
+        Active::None => return Err("missing encoder".into()),
+        Active::B(b) => match op {
+            CopyBuffer => b.copy_from_buffer_to_buffer(
+                resource!(Buffer, r.a),
+                a[0],
+                resource!(Buffer, r.b),
+                a[1],
+                a[2],
+            ),
+            Fill => b.fill_buffer(
+                resource!(Buffer, r.a),
+                a[0]..a[0].checked_add(a[1]).ok_or("fill range overflow")?,
+                i.try_into().map_err(describe)?,
+            ),
+            CopyTexture => b.copy_from_texture(
+                resource!(Texture, r.a),
+                r.place(0)?,
+                [r.n(10)?, r.n(11)?, 1],
+                resource!(Texture, r.b),
+                r.place(5)?,
+            ),
+            Upload => b.copy_from_buffer(
+                resource!(Buffer, r.a),
+                r.layout(),
+                r.triple(3)?,
+                resource!(Texture, r.b),
+                r.place(6)?,
+            ),
+            Download => b.copy_from_texture_to_buffer(
+                resource!(Texture, r.a),
+                r.place(6)?,
+                r.triple(3)?,
+                resource!(Buffer, r.b),
+                r.layout(),
+            ),
+            GenerateMipmaps => b.generate_mipmaps(resource!(Texture, r.a)),
+            WaitFence => b.wait_for_fence(resource!(Fence, r.a)),
+            SignalFence => b.update_fence(resource!(Fence, r.a)),
+            _ => return Err("wrong command in blit encoder".into()),
+        },
+        Active::C(c) => match op {
+            UseCompute => c.set_compute_pipeline_state(resource!(Compute, r.a)),
+            ComputeBuffer => c.set_buffer(maybe!(Buffer), a[0], i),
+            ComputeOffset => c.set_buffer_offset(a[0], i),
+            ComputeBytes => c.set_bytes(r.bytes()?, i),
+            ComputeTexture => c.set_texture(maybe!(Texture), i),
+            ComputeSampler => c.set_sampler_state(maybe!(Sampler), i),
+            ThreadgroupBytes => c.set_threadgroup_memory_length(r.n(0)?, i),
+            Threads => c.dispatch_threads(r.triple(0)?, r.triple(3)?),
+            Groups => c.dispatch_threadgroups(r.triple(0)?, r.triple(3)?),
+            Indirect => c.dispatch_threadgroups_with_indirect_buffer(
+                resource!(Buffer, r.a),
+                a[0],
+                r.triple(1)?,
+            ),
+            MemoryBarrier => {
+                c.memory_barrier();
+                Ok(())
+            }
+            WaitFence => c.wait_for_fence(resource!(Fence, r.a)),
+            SignalFence => c.update_fence(resource!(Fence, r.a)),
+            _ => return Err("wrong command in compute encoder".into()),
+        },
+        Active::R(g) => match op {
+            UseRender => g.set_render_pipeline_state(resource!(Render, r.a)),
+            VertexBuffer => g.set_vertex_buffer(maybe!(Buffer), a[0], i),
+            FragmentBuffer => g.set_fragment_buffer(maybe!(Buffer), a[0], i),
+            VertexOffset => g.set_vertex_buffer_offset(a[0], i),
+            FragmentOffset => g.set_fragment_buffer_offset(a[0], i),
+            VertexTexture => g.set_vertex_texture(maybe!(Texture), i),
+            FragmentTexture => g.set_fragment_texture(maybe!(Texture), i),
+            VertexSampler => g.set_vertex_sampler_state(maybe!(Sampler), i),
+            FragmentSampler => g.set_fragment_sampler_state(maybe!(Sampler), i),
+            VertexBytes => g.set_vertex_bytes(r.bytes()?, i),
+            FragmentBytes => g.set_fragment_bytes(r.bytes()?, i),
+            Viewport => g.set_viewport(rt::Viewport {
+                origin_x: f[0],
+                origin_y: f[1],
+                width: f[2],
+                height: f[3],
+                znear: f[4],
+                zfar: f[5],
+            }),
+            Scissor => {
+                g.set_scissor_rect(rt::ScissorRect {
+                    x: a[0],
+                    y: a[1],
+                    width: a[2],
+                    height: a[3],
+                });
+                Ok(())
+            }
+            Cull => {
+                g.set_cull_mode(i.try_into().map_err(describe)?);
+                Ok(())
+            }
+            Winding => {
+                g.set_front_facing_winding(i.try_into().map_err(describe)?);
+                Ok(())
+            }
+            Draw => g.draw_primitives(
+                i.try_into().map_err(describe)?,
+                r.n(0)?,
+                r.n(1)?,
+                r.n(2)?,
+                r.n(3)?,
+            ),
+            DrawIndexed => g.draw_indexed_primitives(
+                i.try_into().map_err(describe)?,
+                r.n(0)?,
+                rt::IndexBuffer {
+                    buffer: resource!(Buffer, r.a),
+                    offset: a[2],
+                    index_type: r.n(1)?.try_into().map_err(describe)?,
+                },
+                r.n(3)?,
+                r.n(4)? as i32,
+                r.n(5)?,
+            ),
+            _ => return Err("wrong command in render encoder".into()),
+        },
+    }
+    .map_err(describe)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rm_record(queue: H, records: *const Record, count: usize) -> *mut Handle {
+    ffi(ptr::null_mut(), || {
+        let q = get(queue)?;
+        let Object::Queue(queue) = &q.obj else {
+            return Err("queue required".into());
+        };
+        let cb = queue.command_buffer().map_err(describe)?;
+        let mut active = Active::None;
+        if count != 0 {
+            if records.is_null() || count > isize::MAX as usize / std::mem::size_of::<Record>() {
+                return Err("invalid record array".into());
+            }
+            for (i, r) in std::slice::from_raw_parts(records, count)
+                .iter()
+                .enumerate()
+            {
+                record(q, &cb, &mut active, r)
+                    .map_err(|e| format!("command {i} (opcode {}): {e}", r.op))?;
+            }
+        }
+        active.idle()?;
+        Ok(pack(&q.ctx, Object::Command(cb)))
+    })
+}
+
+type Done = unsafe extern "C" fn(*mut c_void);
+#[no_mangle]
+pub unsafe extern "C" fn rm_commit(h: H, callback: Done, user: *mut c_void) -> bool {
+    ffi(false, || {
+        let Object::Command(c) = &get(h)?.obj else {
+            return Err("command buffer required".into());
+        };
+        let arg = user as usize;
+        c.add_completed_handler(move |_| callback(arg as *mut c_void))
+            .map_err(describe)?;
+        c.commit().map_err(describe)?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_status(h: H) -> u32 {
+    ffi(5, || {
+        use rt::CommandBufferStatus::*;
+        let Object::Command(c) = &get(h)?.obj else {
+            return Err("command buffer required".into());
+        };
+        Ok(match c.status() {
+            NotEnqueued => 0,
+            Enqueued => 1,
+            Committed => 2,
+            Scheduled => 3,
+            Completed => 4,
+            Error => 5,
+        })
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_wait(h: H, scheduled: bool) -> bool {
+    ffi(false, || {
+        let Object::Command(c) = &get(h)?.obj else {
+            return Err("command buffer required".into());
+        };
+        if scheduled {
+            c.wait_until_scheduled()
+        } else {
+            c.wait_until_completed()
+        }
+        .map_err(describe)?;
+        if let Some(e) = c.error() {
+            return Err(describe(e));
+        }
+        Ok(true)
+    })
+}

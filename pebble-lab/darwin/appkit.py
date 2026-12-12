@@ -1,0 +1,585 @@
+"""An in-process subset of the macOS GUI object model for the ARM64 guest.
+
+All object addresses are guest addresses. The menu graph is built exclusively by
+guest messages. No application resources, host environment or clipboard are read.
+"""
+import hashlib
+import math
+import re
+import struct
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from image import require
+
+NS_NOT_FOUND = (1 << 63) - 1
+
+# Allow the exact 31 regular expressions registered by the stock atlas
+# painters. Only compile patterns supplied by the guest through ObjC.
+_ATLAS_PATTERNS = frozenset({
+    '579aef81202407992c95403bac2f48874300bf173ff4b765d5b1ad1b5c78f100',  # AtlasPainters1.swift:293
+    'f838d4b1eecae4cf85e5c7a0c8ce0f050200434c0ef085f7ebea8c598572daa6',  # AtlasPainters1.swift:306
+    'f409a18059acbffb069956412b6322ad386d9575e697628130292593c818034a',  # AtlasPainters1.swift:311
+    'df2dca0ad8a08756bb4a22ab3c24cd8e68f1d59b71a00231e1ca5371ac270e13',  # AtlasPainters1.swift:316
+    '970cd23c7e4c42cded489bb9e52677cf04251d12bc6616480b4e22b6fecb92bd',  # AtlasPainters1.swift:320
+    'c5fa37349bfddd00de190cb169100accdcb4d1a30525aea990bc716da1b2b1b8',  # AtlasPainters1.swift:330
+    '39eca35a7f5d1ec72ad0cc67aad70716e23659bb277d48b29937281a6f5c147a',  # AtlasPainters1.swift:336
+    '0c321518327ae2c983246949c6ef73396639068271600b6670e2490b2faec65a',  # AtlasPainters1.swift:344
+    '02fcff595c28f71797cc1a4084084352a8d890310189db8491865aa600e01e54',  # AtlasPainters1.swift:350
+    '1599a023afef40717ab76361408c2da999b678c46a45fa29f6df29135f60f11c',  # AtlasPainters1.swift:357
+    '27aa7d428b96263599df1963d013ee742ff7e65d2c2eca5e1784e3a571d7eece',  # AtlasPainters1.swift:367
+    'ef0b87d088b68c854b2e2af587c84be5d90fe723317fe28b0b97211d669710c5',  # AtlasPainters1.swift:390
+    'cb8a5f283f9234c674ec2a0eb28d4ce9903d672d4186a06916afc45dfd53e903',  # AtlasPainters1.swift:416
+    'e6307a1b992e9ddb5113895ee1f637a10f3b4544fa0d5b5bfe53c59cc545d8b5',  # AtlasPainters1.swift:433
+    '73372e82fa16ccb87b1cd3e0dec6634e737caff8cb0253990eb2271781e857a6',  # AtlasPainters1.swift:443
+    '1e9315c5460d7a023f9a5073902521c44030ade716ec3bc924292bbb13f32c92',  # AtlasPainters1.swift:472
+    'dab544119b4095f32aa189955c1f763a6dc5469f86812d7c7c29ed20778c0411',  # AtlasPainters1.swift:506
+    'b7c3799ad4b8f7db055f475ad2f3b177a05701234f031e235aeaf2d1be859fa0',  # AtlasPainters1.swift:509
+    'bfcd65d4c4b59dc49c504c2e77f92a4976451c121c54617debf9b8bdc86f6aed',  # AtlasPainters2.swift:238
+    '7509cc47683944a2922219799db714ae94dc188463a0ab4f0487cae29a531732',  # AtlasPainters2.swift:254
+    '6ba054f21dd029aa1ac9e96ec03f07a5320a9d604b9d1cd67f2d753d123fbcb1',  # AtlasPainters2.swift:267
+    '7eedf1cf2723bd5d2cc4cea83fad9ee74320b3eeb8294f0ebc7d63cfac09416d',  # AtlasPainters2.swift:281
+    '741e6710612b81f669beef427509bd0a46affe9d3732ca5e600f07ecb5027dff',  # AtlasPainters2.swift:294
+    '695d504e760853a71ce64b572c3add84c4b7c710eaddc50cdadebe9ec2ed7f7c',  # AtlasPainters2.swift:299
+    '5a4806794dff268ee203160f970cd48fe4bf7513cf6582c6c6d868b9c71eaa15',  # AtlasPainters2.swift:315
+    'aec9e3ce2fab5741f5d2f16e15ab0c50ad82671431bba289155056050255a9a0',  # AtlasPainters2.swift:342
+    '556b7f0c40d145a129b295291a6fb0325610341b0c23766aeed48935467769b4',  # AtlasPainters2.swift:658
+    '8afee573d277db839cc6cd89815cae6a4944f1c8faffd260341dbc1ed12d85d8',  # AtlasPainters2.swift:674
+    '1b2956c622980db0e2869201f685e817f7efe6e182021fe4a0297a93ca3e3ef2',  # AtlasPainters2.swift:685
+    '9e18a5b6c915cbce731b003239f5a6d413d42fa29eae5d9115e57ddcc6cc6f23',  # AtlasPainters2.swift:790
+    '6ad4243c894a6daca8c76c402c35fedd6ce11e149630e711020d5a67157560a6',  # AtlasPainters2.swift:809
+})
+
+
+def _nsrange(text, start, length):
+    """Convert UTF-16 code-unit bounds without accepting half a surrogate."""
+    raw = text.encode('utf-16le')
+    require(0 <= start <= len(raw)//2 and 0 <= length <= len(raw)//2 - start,
+            'NSString range outside string')
+    return raw[2*start:2*(start+length)].decode('utf-16le')
+
+
+def swift_text(vm, lo, hi):
+    """Read a Swift 5 ABI small string or tail-allocated large native UTF-8."""
+    tag = hi >> 60
+    if tag in (10, 14):
+        n = (hi >> 56) & 15
+        return struct.pack('<QQ', lo, hi)[:n].decode('utf-8')
+    if tag in (0, 8) and lo & (1 << 60):
+        n = lo & ((1 << 48) - 1)
+        require(n <= 1024 * 1024, 'oversized Swift string')
+        addr = (hi & ((1 << 60) - 1)) + 32
+        return bytes(vm.uc.mem_read(addr, n)).decode('utf-8') if n else ''
+    raise NotImplementedError('unsupported Swift.String discriminator %#x' % tag)
+
+
+def swift_words(vm, text):
+    b = text.encode('utf-8')
+    if len(b) <= 15:
+        tag = (0xE0 if b.isascii() else 0xA0) | len(b)
+        return struct.unpack('<QQ', b.ljust(15, b'\0') + bytes([tag]))
+    # An immortal tail-allocated string backed by the guest arena.
+    addr = vm.bytes(b + b'\0')
+    flags = 0xD if b.isascii() else 0x1
+    return (flags << 60) | len(b), (1 << 63) | (addr - 32)
+
+
+class AppKit:
+    """Host state for supported selectors. Return NotImplemented for a miss."""
+
+    classes = frozenset("""
+        NSApplication NSMenu NSMenuItem NSString NSWindow NSNotification
+        NSProcessInfo NSLock NSBundle NSDictionary NSArray NSNumber AVAudioEngine
+        NSDateFormatter NSRunLoop NSRegularExpression NSTextCheckingResult
+    """.split())
+
+    def __init__(self, vm):
+        self.vm = vm
+        self.objc = vm.objc
+        self.application = self.process = self.bundle = self.loop = 0
+        self.run_callback = None
+        self.launch_notification = 0
+        self.env = {}
+        self.stubs = {'_NSApp': vm.bytes(bytes(8))}
+        self._owners = {}
+        if '_NSRunLoopCommonModes' in vm.image.binds.values():
+            ptr = self.nsstring('kCFRunLoopCommonModes')
+            self.stubs['_NSRunLoopCommonModes'] = vm.bytes(struct.pack('<Q', ptr))
+
+    def alloc(self, cls):
+        if self.objc.name(cls) not in self.classes:
+            return NotImplemented
+        p = self.objc.alloc_instance(cls)
+        self._initialize(p)
+        return p
+
+    def _initialize(self, p):
+        kind = self.vm.objects[p][0]
+        if kind == 'NSApplication':
+            value = dict(delegate=0, mainMenu=0, windowsMenu=0, activationPolicy=0,
+                         running=False, active=False, launchRequested=False)
+        elif kind == 'NSMenu':
+            value = dict(title='', items=[])
+        elif kind == 'NSMenuItem':
+            value = dict(title='', keyEquivalent='', action=0, submenu=0, separator=False)
+        elif kind == 'NSString':
+            value = ''
+        elif kind == 'NSArray':
+            value = []
+        elif kind == 'NSLock':
+            value = dict(locked=False)
+        elif kind == 'NSDateFormatter':
+            value = dict(dateStyle=0, timeStyle=0)
+        elif kind == 'NSRunLoop':
+            value = dict(timers={})
+        elif kind == 'AVAudioEngine':
+            value = dict(running=False, attached=set())
+        elif kind == 'NSWindow':
+            value = dict(title='', delegate=0, contentView=0, collectionBehavior=0,
+                         acceptsMouseMovedEvents=0, firstResponder=0)
+        else:
+            value = {}
+        self.vm.objects[p][1] = value
+        return p
+
+    def _new(self, name, value=None, auto=False):
+        p = self.alloc(self.objc.cls(name))
+        require(p is not NotImplemented, 'unsupported class ' + name)
+        if value is not None:
+            self.vm.objects[p][1] = value
+        return self.vm.autorelease(p) if auto else p
+
+    def nsstring(self, text, auto=False):
+        require(isinstance(text, str), 'NSString expects str')
+        return self._new('NSString', text, auto)
+
+    def string(self, ptr):
+        return self.vm.handle(ptr, 'NSString')
+
+    def from_swift(self, lo, hi):
+        return self.nsstring(swift_text(self.vm, lo, hi))
+
+    def to_swift(self, ptr):
+        return swift_words(self.vm, self.string(ptr) if ptr else '')
+
+    def _set_object(self, value, key, ptr, expected=None):
+        if ptr and expected:
+            self.vm.handle(ptr, expected)
+        old = value.get(key, 0)
+        if old != ptr:
+            if ptr:
+                self.vm.ref(ptr, 1)
+            value[key] = ptr
+            if old:
+                self.vm.ref(old, -1)
+
+    def _attach(self, menu, item):
+        m = self.vm.handle(menu, 'NSMenu')
+        self.vm.handle(item, 'NSMenuItem')
+        require(item not in self._owners, 'item already belongs to a menu')
+        self._owners[item] = menu
+        m['items'].append(self.vm.ref(item, 1))
+
+    def _menu_item(self, p, title, action, key):
+        d = self.vm.handle(p, 'NSMenuItem')
+        d.update(title=self.string(title), action=action, keyEquivalent=self.string(key))
+        return p
+
+    def _class(self, p, name, op):
+        if op in ('alloc', 'allocWithZone:', 'new'):
+            return self.alloc(p)
+        if name == 'NSApplication' and op == 'sharedApplication':
+            if not self.application:
+                self.application = self._new(name)
+                self.vm.uc.mem_write(self.stubs['_NSApp'], struct.pack('<Q', self.application))
+            return self.application
+        if name == 'NSMenuItem' and op == 'separatorItem':
+            item = self._new(name, auto=True)
+            self.vm.handle(item, name)['separator'] = True
+            return item
+        if name == 'NSProcessInfo' and op == 'processInfo':
+            if not self.process:
+                self.process = self._new(name)
+            return self.process
+        if name == 'NSBundle' and op == 'mainBundle':
+            if not self.bundle:
+                self.bundle = self._new(name)
+            return self.bundle
+        if name == 'NSRunLoop' and op in ('mainRunLoop', 'currentRunLoop'):
+            if not self.loop:
+                self.loop = self._new(name)
+            return self.loop
+        if name == 'NSDictionary' and op == 'dictionary':
+            return self._new(name, auto=True)
+        if name == 'NSArray' and op == 'array':
+            return self._new(name, auto=True)
+        return NotImplemented
+
+    def _app(self, p, v, op, a):
+        if op == 'setDelegate:':
+            # AppKit keeps a weak reference. Delegate lifetime remains guest-owned.
+            require(not a or a in self.vm.objects, 'invalid application delegate')
+            v['delegate'] = a
+            return 0
+        if op == 'delegate':
+            return v['delegate'] if v['delegate'] in self.vm.objects else 0
+        if op == 'setActivationPolicy:':
+            if a not in (0, 1, 2):
+                return 0
+            v['activationPolicy'] = a
+            return 1
+        if op in ('setMainMenu:', 'setWindowsMenu:'):
+            self._set_object(v, 'mainMenu' if op == 'setMainMenu:' else 'windowsMenu', a, 'NSMenu')
+            return 0
+        if op in ('mainMenu', 'windowsMenu', 'activationPolicy'):
+            return v[op]
+        if op in ('isRunning', 'isActive'):
+            return int(v['running' if op == 'isRunning' else 'active'])
+        if op == 'activateIgnoringOtherApps:':
+            v['active'] = True
+            return 0
+        if op == 'run':
+            require(not v['launchRequested'], 'duplicate application run')
+            v['launchRequested'] = True
+            delegate = self._app(p, v, 'delegate', 0)
+            require(delegate, 'no live delegate for application launch')
+            self.launch_notification = self._new('NSNotification', dict(
+                name='NSApplicationDidFinishLaunchingNotification', object=p, userInfo=0))
+            self.vm.trace.append('NSApplication.run delegate=%#x' % delegate)
+            if self.run_callback is None:
+                raise NotImplementedError('NSApplication.run needs guest delegate scheduling')
+            v['running'] = True
+            return self.run_callback(delegate, self.launch_notification)
+        return NotImplemented
+
+    def _doubles(self, n):
+        from unicorn.arm64_const import UC_ARM64_REG_D0 as D0
+        return [struct.unpack('<d', struct.pack('<Q', self.vm.uc.reg_read(D0+i)))[0]
+                for i in range(n)]
+
+    def _return_doubles(self, *values):
+        from unicorn.arm64_const import UC_ARM64_REG_D0 as D0
+        for i, number in enumerate(values):
+            self.vm.uc.reg_write(D0+i, struct.unpack('<Q', struct.pack('<d', number))[0])
+        return 0
+
+    def _view(self, p, v, op, a):
+        # Never swallow initWithFrame:device: or other guest GameView overrides.
+        if not isinstance(v, dict) or 'frame' not in v:
+            return NotImplemented
+        if op in ('frame', 'bounds', 'drawableSize'):
+            return self._return_doubles(*v[op])
+        names = ('device', 'delegate', 'colorPixelFormat', 'depthStencilPixelFormat',
+                 'preferredFramesPerSecond', 'framebufferOnly', 'paused', 'enableSetNeedsDisplay')
+        if op == 'isPaused':
+            op = 'paused'
+        if op in names:
+            return v[op]
+        if op.startswith('set') and op.endswith(':'):
+            field = op[3].lower() + op[4:-1]
+            if field == 'drawableSize':
+                wh = self._doubles(2)
+                require(all(math.isfinite(x) and x >= 0 for x in wh), 'invalid drawable dimensions')
+                v[field] = tuple(wh)
+                return 0
+            if field == 'device':
+                self._set_object(v, field, a, 'MTLDevice')
+                return 0
+            if field in names:
+                v[field] = a
+                return 0
+        return NotImplemented
+
+    def _regex(self, p, pattern, op, a, b, c, rest):
+        if op == 'initWithPattern:options:error:':
+            source = self.string(a)
+            if b or hashlib.sha256(source.encode()).hexdigest() not in _ATLAS_PATTERNS:
+                raise NotImplementedError('NSRegularExpression requires a stock Atlas painter pattern')
+            self.vm.objects[p][1] = re.compile(source)
+            if c:
+                self.vm.uc.mem_write(c, bytes(8))
+            return p
+        if op == 'pattern':
+            return self.nsstring(pattern.pattern, True)
+        if op == 'numberOfCaptureGroups':
+            return pattern.groups
+        if op == 'firstMatchInString:options:range:':
+            if b or not rest:
+                raise NotImplementedError('NSRegularExpression matching options or missing range')
+            subject = _nsrange(self.string(a), c, rest[0])
+            require(len(subject) <= 4096, 'oversize atlas name')
+            match = pattern.search(subject)
+            if not match:
+                return 0
+            ranges = []
+            for first, last in match.regs:
+                if first < 0:
+                    ranges.append((NS_NOT_FOUND, 0))
+                else:
+                    start = c + len(subject[:first].encode('utf-16le'))//2
+                    length = len(subject[first:last].encode('utf-16le'))//2
+                    ranges.append((start, length))
+            return self._new('NSTextCheckingResult', tuple(ranges), True)
+        return NotImplemented
+
+    def message(self, p, op, a=0, b=0, c=0, *rest):
+        if not p:
+            return 0
+        if p not in self.vm.objects:
+            return NotImplemented
+        kind, v, _ = self.vm.objects[p]
+        if not isinstance(op, str):
+            op = self.vm.text(op)
+        if kind in ('MTKView', '_TtC6Pebble8GameView', 'Pebble.GameView'):
+            return self._view(p, v, op, a)
+        name = v if kind == 'Class' else kind
+        if name not in self.classes:
+            return NotImplemented
+        if kind == 'Class':
+            if name == 'NSString' and op == 'stringWithUTF8String:':
+                return self.nsstring(self.vm.text(a), True)
+            return self._class(p, name, op)
+        if v is None:
+            self._initialize(p)
+            v = self.vm.objects[p][1]
+        if op == 'init':
+            return p
+        if kind == 'NSApplication':
+            return self._app(p, v, op, a)
+        if kind == 'NSRegularExpression':
+            return self._regex(p, v, op, a, b, c, rest)
+        if kind == 'NSTextCheckingResult':
+            if op == 'numberOfRanges':
+                return len(v)
+            if op in ('range', 'rangeAtIndex:'):
+                i = 0 if op == 'range' else a
+                require(0 <= i < len(v), 'invalid NSTextCheckingResult capture index')
+                return self.vm.abi.pair(*v[i])
+        if kind == 'NSMenu':
+            if op in ('initWithTitle:', 'setTitle:'):
+                v['title'] = self.string(a)
+                return p if op.startswith('init') else 0
+            if op == 'title':
+                return self.nsstring(v['title'], True)
+            if op == 'addItem:':
+                self._attach(p, a)
+                return 0
+            if op == 'addItemWithTitle:action:keyEquivalent:':
+                item = self._menu_item(self._new('NSMenuItem'), a, b, c)
+                self._attach(p, item)
+                self.vm.ref(item, -1)
+                return item
+            if op == 'numberOfItems':
+                return len(v['items'])
+            if op == 'itemAtIndex:':
+                require(0 <= a < len(v['items']), 'invalid NSMenu index')
+                return v['items'][a]
+        if kind == 'NSMenuItem':
+            if op == 'initWithTitle:action:keyEquivalent:':
+                return self._menu_item(p, a, b, c)
+            if op == 'setSubmenu:':
+                self._set_object(v, 'submenu', a, 'NSMenu')
+                return 0
+            if op in ('title', 'keyEquivalent'):
+                return self.nsstring(v[op], True)
+            if op in ('action', 'submenu'):
+                return v[op]
+            if op == 'isSeparatorItem':
+                return int(v['separator'])
+        if kind == 'NSNotification':
+            if op == 'name':
+                return self.nsstring(v['name'], True)
+            if op in ('object', 'userInfo'):
+                return v[op]
+        if kind == 'NSProcessInfo':
+            if op == 'environment':
+                return self._new('NSDictionary', self.env.copy(), True)
+            if op == 'processName':
+                return self.nsstring('Pebble', True)
+        if kind == 'NSString':
+            if op == 'substringWithRange:':
+                return self.nsstring(_nsrange(v, a, b), True)
+            if op == 'initWithUTF8String:':
+                self.vm.objects[p][1] = self.vm.text(a)
+                return p
+            if op == 'length':
+                return len(v.encode('utf-16le')) // 2
+            if op == 'UTF8String':
+                return self.vm.bytes(v.encode() + b'\0')
+            if op in ('isEqualToString:', 'isEqual:'):
+                return int(self.vm.objects.get(a, [None, None])[:2] == ['NSString', v])
+            if op in ('copy', 'copyWithZone:'):
+                return self.vm.ref(p, 1)
+        if kind in ('NSDictionary', 'NSArray') and op == 'count':
+            return len(v)
+        if kind == 'NSDictionary' and op in ('objectForKey:', 'objectForKeyedSubscript:'):
+            key = self.string(a)
+            return self.nsstring(v[key], True) if key in v else 0
+        if kind == 'NSArray' and op in ('objectAtIndex:', 'objectAtIndexedSubscript:'):
+            require(0 <= a < len(v), 'invalid NSArray index')
+            return v[a]
+        if kind == 'NSLock':
+            if op in ('lock', 'tryLock'):
+                if op == 'tryLock' and v['locked']:
+                    return 0
+                require(not v['locked'], 'unavailable lock in single-threaded guest')
+                v['locked'] = True
+                return int(op == 'tryLock')
+            if op == 'unlock':
+                require(v['locked'], 'unbalanced unlock')
+                v['locked'] = False
+                return 0
+        if kind == 'NSDateFormatter':
+            if op in ('setDateStyle:', 'setTimeStyle:'):
+                require(a in (0,1), 'only noStyle and short style are implemented')
+                v['dateStyle' if op == 'setDateStyle:' else 'timeStyle'] = a
+                return 0
+            if op in ('dateStyle', 'timeStyle'):
+                return v[op]
+            if op == 'stringFromDate:':
+                seconds = self.vm.handle(a, 'NSDate')
+                date = (datetime(2001, 1, 1, tzinfo=timezone.utc) +
+                        timedelta(seconds=seconds)).astimezone()
+                # Mirror short date / time using the Windows process locale.
+                parts = []
+                if v['dateStyle']:
+                    parts.append(date.strftime('%x'))
+                if v['timeStyle']:
+                    parts.append(date.strftime('%H:%M'))
+                return self.nsstring(' '.join(parts), True)
+        if kind == 'NSRunLoop' and op == 'addTimer:forMode:':
+            self.vm.handle(a, 'NSTimer')
+            mode = self.string(b)
+            registrations = v['timers'].setdefault(mode, set())
+            if a not in registrations:
+                registrations.add(self.vm.ref(a, 1))
+            return 0
+        if kind == 'AVAudioEngine':
+            if op == 'isRunning':
+                return int(v['running'])
+            if op == 'attachNode:':
+                require(a in self.vm.objects and a not in v['attached'], 'invalid audio node')
+                v['attached'].add(self.vm.ref(a, 1))
+                return 0
+        if kind == 'NSWindow':
+            if op == 'initWithContentRect:styleMask:backing:defer:':
+                frame = self._doubles(4)
+                require(all(map(math.isfinite, frame)) and min(frame[2:]) > 0, 'invalid window rectangle')
+                v.update(frame=tuple(frame), styleMask=a, backingType=b,
+                         deferred=bool(c), alphaValue=1.0)
+                return p
+            if op == 'setAlphaValue:':
+                alpha = self._doubles(1)[0]
+                require(math.isfinite(alpha), 'invalid window alpha')
+                v['alphaValue'] = min(1., max(0., alpha))
+                return 0
+            if op == 'alphaValue':
+                return self._return_doubles(v['alphaValue'])
+            if op == 'frame':
+                return self._return_doubles(*v['frame'])
+            if op in ('styleMask', 'backingType'):
+                return v[op]
+            if op == 'toggleFullScreen:':
+                # The diagnostic HWND stays windowed. Leave styleMask and
+                # alpha untouched so Pebble itself retries and reveals the
+                # window. No windowDidEnterFullScreen notification is sent.
+                require('styleMask' in v, 'fullscreen request before NSWindow initialization')
+                if v['styleMask'] & (1 << 14):
+                    raise NotImplementedError('cannot transition an existing fullscreen window')
+                v['fullscreenRequests'] = v.get('fullscreenRequests', 0) + 1
+                if v['fullscreenRequests'] == 1:
+                    self.vm.trace.append('NSWindow fullscreen unavailable, staying windowed')
+                return 0
+            if op == 'setTitle:':
+                v['title'] = self.string(a)
+                return 0
+            if op == 'title':
+                return self.nsstring(v['title'], True)
+            if op in ('setDelegate:', 'setAcceptsMouseMovedEvents:', 'setCollectionBehavior:'):
+                v[op[3].lower()+op[4:-1]] = a
+                return 0
+            if op == 'setContentView:':
+                self._set_object(v, 'contentView', a)
+                return 0
+            if op == 'makeFirstResponder:':
+                if a and a not in self.vm.objects:
+                    return 0
+                v['firstResponder'] = a
+                return 1
+            if op in ('contentView', 'delegate', 'acceptsMouseMovedEvents', 'collectionBehavior', 'firstResponder'):
+                return v[op]
+        return NotImplemented
+
+    def _menu_tree(self, addr, path=()):
+        require(addr not in path and len(path) < 32, 'cycle or excessive menu depth')
+        menu = self.vm.handle(addr, 'NSMenu')
+        tree = dict(title=menu['title'], items=[])
+        for ptr in menu['items']:
+            item = self.vm.handle(ptr, 'NSMenuItem')
+            entry = dict(title=item['title'], key=item['keyEquivalent'], separator=item['separator'],
+                         action=self.vm.text(item['action']) if item['action'] else None)
+            if item['submenu']:
+                entry['submenu'] = self._menu_tree(item['submenu'], path + (addr,))
+            tree['items'].append(entry)
+        return tree
+
+    def snapshot(self):
+        if not self.application:
+            return {'sharedApplication': False}
+        state = self.vm.handle(self.application, 'NSApplication')
+        info = {'sharedApplication': True, **state}
+        if state['mainMenu']:
+            info['menu'] = self._menu_tree(state['mainMenu'])
+        return info
+
+    @contextmanager
+    def native_menu(self, title='Pebble'):
+        """Real, unattached Win32 HMENU. The owner must detach before context exit."""
+        import ctypes as ct
+        from ctypes import wintypes as wt
+        user = ct.WinDLL('user32', use_last_error=True)
+        def fn(name, result, *args):
+            f = getattr(user, name)
+            f.restype = result
+            f.argtypes = list(args)
+            return f
+        create = fn('CreateMenu', wt.HMENU)
+        popup = fn('CreatePopupMenu', wt.HMENU)
+        append = fn('AppendMenuW', wt.BOOL, wt.HMENU, wt.UINT, ct.c_size_t, wt.LPCWSTR)
+        destroy = fn('DestroyMenu', wt.BOOL, wt.HMENU)
+        commands = {}
+        def build(node, root=False):
+            h = create() if root else popup()
+            if not h:
+                raise ct.WinError(ct.get_last_error())
+            try:
+                for item in node['items']:
+                    child = item.get('submenu')
+                    ident = 0
+                    label = item['title']
+                    if root and not label:
+                        label = title
+                    label = label.replace('&', '&&')
+                    if item['key']:
+                        label += '\tCtrl+' + item['key'].upper()
+                    if child:
+                        ident = build(child)
+                    elif not item['separator']:
+                        ident = len(commands) + 1
+                        commands[ident] = item['action']
+                    flags = 0x10 if child else (0x800 if item['separator'] else 0)
+                    if not append(h, flags, ident, label):
+                        error = ct.get_last_error()
+                        if child:
+                            destroy(ident)
+                        raise ct.WinError(error)
+                return h
+            except BaseException:
+                destroy(h)
+                raise
+        data = self.snapshot()
+        require('menu' in data, 'NSApplication has no main menu')
+        handle = build(data['menu'], root=True)
+        try:
+            yield handle, commands
+        finally:
+            destroy(handle)

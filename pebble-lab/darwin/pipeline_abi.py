@@ -1,0 +1,271 @@
+"""Objective-C Metal descriptors → ReverseMolten states for Pebble's ARM64 guest.
+
+The device, shader and state handles stay in the host process. Immutable depth
+state is encoded at render-pass begin by RMRecord, not an RMHandle of its own.
+"""
+import ctypes as ct
+import struct
+
+from image import require
+
+P, U = ct.c_void_p, ct.c_uint32
+
+
+class Graphics(ct.Structure):
+    """RMGraphics from include/ReverseMolten/API.hpp."""
+    _fields_ = [
+        ('pixel', U), ('blend', U), ('srcRGB', U), ('dstRGB', U), ('opRGB', U),
+        ('srcAlpha', U), ('dstAlpha', U), ('opAlpha', U),
+        ('attributes', (U * 3) * 31), ('layouts', (U * 3) * 31),
+    ]
+
+
+VERTEX = 'MTLVertexDescriptor'
+PIPELINE = 'MTLRenderPipelineDescriptor'
+DEPTH = 'MTLDepthStencilDescriptor'
+SAMPLER = 'MTLSamplerDescriptor'
+COLOR = 'MTLRenderPipelineColorAttachmentDescriptor'
+ATTR = 'MTLVertexAttributeDescriptor'
+LAYOUT = 'MTLVertexBufferLayoutDescriptor'
+
+DEFAULTS = {
+    VERTEX: {},
+    PIPELINE: dict(vertexFunction=0, fragmentFunction=0, vertexDescriptor=0,
+                   depthAttachmentPixelFormat=0, label=0),
+    DEPTH: dict(depthCompareFunction=7, depthWriteEnabled=0, label=0),
+    SAMPLER: dict(minFilter=0, magFilter=0, mipFilter=0, sAddressMode=0,
+                  tAddressMode=0, compareFunction=0, label=0),
+    ATTR: dict(format=0, offset=0, bufferIndex=0),
+    LAYOUT: dict(stride=0, stepFunction=1, stepRate=1),
+    COLOR: dict(pixelFormat=0, blendingEnabled=0, sourceRGBBlendFactor=1,
+                destinationRGBBlendFactor=0, rgbBlendOperation=0, sourceAlphaBlendFactor=1,
+                destinationAlphaBlendFactor=0, alphaBlendOperation=0),
+}
+ARRAYS = {
+    (VERTEX, 'attributes'): (ATTR, 31),
+    (VERTEX, 'layouts'): (LAYOUT, 31),
+    (PIPELINE, 'colorAttachments'): (COLOR, 8),
+}
+REFERENCES = {'vertexFunction': 'MTLFunction', 'fragmentFunction': 'MTLFunction',
+              'vertexDescriptor': VERTEX, 'label': 'NSString'}
+BOOL_FIELDS = {'blendingEnabled', 'depthWriteEnabled'}
+
+
+class PipelineABI:
+    def __init__(self, vm):
+        self.vm = vm
+        self.lib = None
+        self.pipelines = {}
+        self.samplers = {}
+        self._owned = {}
+
+    def _bind(self):
+        if self.lib is not None:
+            return self.lib
+        require(ct.sizeof(Graphics) == 776, 'RMGraphics ABI mismatch')
+        lib = self.vm.metal.lib
+        lib.rm_pipeline_depth.argtypes = [P, P, P, ct.POINTER(Graphics), U]
+        lib.rm_pipeline_depth.restype = P
+        lib.rm_sampler_compare.argtypes = [P, U, U, U, U, U, U]
+        lib.rm_sampler_compare.restype = P
+        self.lib = lib
+        return lib
+
+    def _retain(self, owner, key, ptr):
+        old = self._owned.pop((owner, key), 0)
+        if ptr:
+            self._owned[owner, key] = self.vm.ref(ptr, 1)
+        if old:
+            self.vm.ref(old, -1)
+
+    def close(self):
+        for states in (self.pipelines, self.samplers):
+            for handle in states.values():
+                self.vm.metal.destroy(handle)
+            states.clear()
+        for ptr in self._owned.values():
+            self.vm.ref(ptr, -1)
+        self._owned.clear()
+
+    def _array(self, descriptor, kind, name):
+        if name not in descriptor:
+            element, count = ARRAYS[kind, name]
+            descriptor[name] = self.vm.obj(element + 'Array',
+                                           dict(element=element, count=count, entries={}))
+        return descriptor[name]
+
+    def _entry(self, array, index):
+        require(index < array['count'], 'Metal descriptor index out of bounds')
+        entries = array['entries']
+        if index not in entries:
+            kind = array['element']
+            entries[index] = self.vm.obj(kind, DEFAULTS[kind].copy())
+        return entries[index]
+
+    def _entries(self, desc, name, element):
+        if name not in desc:
+            return {}
+        slots = self.vm.handle(desc[name], element + 'Array')['entries']
+        return {i: self.vm.handle(p, element) for i, p in slots.items()}
+
+    def _graphics(self, desc):
+        colors = self._entries(desc, 'colorAttachments', COLOR)
+        if any(c['pixelFormat'] for i, c in colors.items() if i):
+            raise NotImplementedError('ReverseMolten single color attachment only')
+        c = colors.get(0, DEFAULTS[COLOR])
+        g = Graphics(c['pixelFormat'], c['blendingEnabled'], c['sourceRGBBlendFactor'],
+                     c['destinationRGBBlendFactor'], c['rgbBlendOperation'],
+                     c['sourceAlphaBlendFactor'], c['destinationAlphaBlendFactor'],
+                     c['alphaBlendOperation'])
+        if desc['vertexDescriptor']:
+            vertex = self.vm.handle(desc['vertexDescriptor'], VERTEX)
+            for i, a in self._entries(vertex, 'attributes', ATTR).items():
+                g.attributes[i][:] = a['format'], a['offset'], a['bufferIndex']
+            for i, layout in self._entries(vertex, 'layouts', LAYOUT).items():
+                g.layouts[i][:] = layout['stride'], layout['stepFunction'], layout['stepRate']
+        return g
+
+    def _compile(self, state):
+        vm = self.vm
+        d = vm.handle(state['device'], 'MTLDevice')
+        vs = vm.handle(state['vertexFunction'], 'MTLFunction')
+        fs = vm.handle(state['fragmentFunction'], 'MTLFunction') if state['fragmentFunction'] else None
+        return self._bind().rm_pipeline_depth(d, vs, fs, ct.byref(state['graphics']),
+                                               state['depthAttachmentPixelFormat'])
+
+    def _error(self):
+        raw = self.vm.metal.last_error()
+        return raw.decode('utf-8', 'replace') if raw else 'unknown ReverseMolten error'
+
+    def _pipeline(self, device, descriptor, error):
+        vm = self.vm
+        desc = vm.handle(descriptor, PIPELINE)
+        require(desc['vertexFunction'], 'missing vertex function')
+        g = self._graphics(desc)
+        state = dict(device=device, vertexFunction=desc['vertexFunction'],
+                     fragmentFunction=desc['fragmentFunction'], graphics=g, label=desc['label'],
+                     depthAttachmentPixelFormat=desc['depthAttachmentPixelFormat'])
+        require(g.pixel or state['depthAttachmentPixelFormat'], 'pipeline has no attachment')
+        handle = self._compile(state)
+        if not handle:
+            reason = self._error()
+            if not g.pixel and not state['fragmentFunction'] and 'MTLPixelFormat' in reason:
+                raise RuntimeError('reverse_molten.dll lacks depth-only render pipelines. '
+                                   'Rebuild the backend with shadow-pass support. ' + reason)
+            vm.trace.append('Metal render pipeline failed: ' + reason)
+            if error:
+                obj = vm.obj('NSError', dict(domain='ReverseMolten', code=1,
+                                             localizedDescription=reason), True)
+                vm.uc.mem_write(error, struct.pack('<Q', obj))
+            return 0
+        ptr = vm.obj('MTLRenderPipelineState', state)
+        for key in ('device', 'vertexFunction', 'fragmentFunction', 'label'):
+            self._retain(ptr, key, state[key])
+        self.pipelines[ptr] = handle
+        vm.trace.append('Metal render pipeline ready color=%d depth=%d blend=%d' %
+                        (g.pixel, state['depthAttachmentPixelFormat'], g.blend))
+        if error:
+            vm.uc.mem_write(error, bytes(8))
+        return ptr
+
+    def native(self, ptr):
+        """Resolve a live native render pipeline or sampler handle."""
+        if ptr in self.samplers:
+            self.vm.handle(ptr, 'MTLSamplerState')
+            return self.samplers[ptr]
+        self.vm.handle(ptr, 'MTLRenderPipelineState')
+        require(ptr in self.pipelines, 'unknown render pipeline')
+        return self.pipelines[ptr]
+
+    def _sampler(self, device, descriptor):
+        vm = self.vm
+        state = vm.handle(descriptor, SAMPLER).copy()
+        state['device'] = device
+        native = vm.handle(device, 'MTLDevice')
+        values = [state[k] for k in ('minFilter', 'magFilter', 'mipFilter',
+                                    'sAddressMode', 'tAddressMode', 'compareFunction')]
+        handle = self._bind().rm_sampler_compare(native, *values)
+        if not handle:
+            vm.trace.append('Metal sampler failed: ' + self._error())
+            return 0
+        ptr = vm.obj('MTLSamplerState', state)
+        self.samplers[ptr] = handle
+        self._retain(ptr, 'device', device)
+        self._retain(ptr, 'label', state['label'])
+        vm.trace.append('Metal sampler ready min=%d mag=%d mip=%d s=%d t=%d compare=%d' % tuple(values))
+        return ptr
+
+    def _depth(self, device, descriptor):
+        state = self.vm.handle(descriptor, DEPTH).copy()
+        require(state['depthCompareFunction'] < 8, 'invalid Metal depth compare function')
+        state['device'] = device
+        ptr = self.vm.obj('MTLDepthStencilState', state)
+        self._retain(ptr, 'device', device)
+        self._retain(ptr, 'label', state['label'])
+        self.vm.trace.append('Metal depth state compare=%d write=%d' % self.depth_args(ptr))
+        return ptr
+
+    def depth_args(self, ptr):
+        """ReverseMolten RMRecord.args[5:7] for a render pass with depth."""
+        state = self.vm.handle(ptr, 'MTLDepthStencilState')
+        return state['depthCompareFunction'], state['depthWriteEnabled']
+
+    def send(self, p, op, args):
+        vm = self.vm
+        obj = vm.objects.get(p)
+        if not obj:
+            return NotImplemented
+        kind, value, _ = obj
+        if kind == 'Class' and value in DEFAULTS and op in ('new', 'alloc', 'vertexDescriptor'):
+            if op == 'vertexDescriptor' and value != VERTEX:
+                return NotImplemented
+            ptr = vm.objc.alloc_instance(p)
+            if op != 'alloc':
+                vm.objects[ptr][1] = DEFAULTS[value].copy()
+            return vm.autorelease(ptr) if op == 'vertexDescriptor' else ptr
+        if kind == 'MTLDevice':
+            if op == 'newRenderPipelineStateWithDescriptor:error:':
+                return self._pipeline(p, *args[:2])
+            if op == 'newSamplerStateWithDescriptor:':
+                return self._sampler(p, args[0])
+            if op == 'newDepthStencilStateWithDescriptor:':
+                return self._depth(p, args[0])
+        if kind in ('MTLRenderPipelineState', 'MTLSamplerState', 'MTLDepthStencilState'):
+            return value[op] if op in ('label', 'device') else NotImplemented
+        if kind in (ATTR + 'Array', LAYOUT + 'Array', COLOR + 'Array'):
+            if op in ('objectAtIndexedSubscript:', 'objectAtIndex:'):
+                return self._entry(value, args[0])
+            return NotImplemented
+        if kind not in DEFAULTS:
+            return NotImplemented
+        if op == 'init':
+            require(value is None, 'Metal descriptor initialized twice')
+            vm.objects[p][1] = DEFAULTS[kind].copy()
+            return p
+        require(value is not None, 'uninitialized ' + kind)
+        if (kind, op) in ARRAYS:
+            return self._array(value, kind, op)
+        if op.startswith('is') and op[2:3].isupper():
+            key = op[2].lower() + op[3:]
+            if key in BOOL_FIELDS and key in value:
+                return value[key]
+        if op in DEFAULTS[kind]:
+            return value[op]
+        if op.startswith('set') and op.endswith(':') and len(op) > 4:
+            key = op[3].lower() + op[4:-1]
+            if key == 'rGBBlendOperation':
+                key = 'rgbBlendOperation'
+            if key not in DEFAULTS[kind]:
+                return NotImplemented
+            new = args[0]
+            if key in REFERENCES:
+                if new:
+                    vm.handle(new, REFERENCES[key])
+                self._retain(p, key, new)
+            elif key in BOOL_FIELDS:
+                new &= 1
+            else:
+                require(0 <= new <= 0xffffffff, 'Metal descriptor integer overflow')
+            value[key] = new
+            return 0
+        return NotImplemented

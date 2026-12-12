@@ -1,0 +1,511 @@
+use crate::{describe, ffi, Result};
+use rt::{IndexClass, MemoryClass};
+use std::{
+    ffi::{c_char, CStr, CString},
+    ptr,
+    sync::{Arc, Mutex},
+};
+use translator::{library::Function, metal, pipeline as pipe};
+
+/// Keep indices live for as long as their object can be reached from a GPU submission.
+struct Pool(Mutex<Vec<u32>>);
+impl Pool {
+    fn new(dev: &rt::Device, class: IndexClass) -> Result<Arc<Self>> {
+        let r = class.range();
+        dev.grant_indices(class, r.start, r.end - r.start)
+            .map_err(describe)?;
+        Ok(Arc::new(Self(Mutex::new(r.rev().collect()))))
+    }
+    fn take(self: &Arc<Self>, n: usize) -> Option<Lease> {
+        let mut ids = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if n > ids.len() {
+            return None;
+        }
+        let start = ids.len() - n;
+        Some(Lease {
+            pool: self.clone(),
+            ids: ids.split_off(start),
+        })
+    }
+}
+struct Lease {
+    pool: Arc<Pool>,
+    ids: Vec<u32>,
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.pool
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .append(&mut self.ids)
+    }
+}
+
+pub(crate) struct Context {
+    pub dev: rt::Device,
+    name: CString,
+    samplers: Arc<Pool>,
+    textures: Arc<Pool>,
+}
+impl Context {
+    fn new(index: i32) -> Result<Self> {
+        let api = rt::Instance::new(&[]).map_err(describe)?;
+        let mut failures = Vec::new();
+        for (i, gpu) in api
+            .physical_devices()
+            .map_err(describe)?
+            .into_iter()
+            .enumerate()
+        {
+            if index >= 0 && index as usize != i {
+                continue;
+            }
+            let props = unsafe { api.raw().1.get_physical_device_properties(gpu.raw()) };
+            let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_owned();
+            // VK_PHYSICAL_DEVICE_TYPE_CPU
+            if props.device_type.as_raw() == 4 {
+                failures.push(format!("{name:?}: CPU device excluded"));
+                continue;
+            }
+            let mut options = rt::DeviceOptions::default();
+            options.pipeline_cache_dir = std::env::var_os("RM_PIPELINE_CACHE")
+                .filter(|s| !s.is_empty())
+                .map(Into::into);
+            let dev = match rt::Device::new(&gpu, options) {
+                Ok(d) => d,
+                Err(e) => {
+                    failures.push(format!("{name:?}: {e:?}"));
+                    continue;
+                }
+            };
+            return Ok(Self {
+                samplers: Pool::new(&dev, IndexClass::Sampler)?,
+                textures: Pool::new(&dev, IndexClass::Texture)?,
+                dev,
+                name,
+            });
+        }
+        Err(format!(
+            "No compatible Vulkan GPU (index {index}): {}",
+            failures.join(", ")
+        ))
+    }
+}
+pub(crate) enum Object {
+    Device,
+    Queue(rt::CommandQueue),
+    Library(rt::Library),
+    Function(Function),
+    Buffer(rt::Buffer, rt::Block),
+    Texture(rt::Texture),
+    Sampler(rt::SamplerState),
+    Compute(rt::ComputePipelineState),
+    Render(rt::RenderPipelineState),
+    Command(rt::CommandBuffer),
+    Fence(rt::Fence),
+    Event(rt::Event),
+}
+pub struct Handle {
+    pub(crate) obj: Object,
+    _lease: Option<Lease>,
+    pub(crate) ctx: Arc<Context>,
+}
+pub(crate) type H = *const Handle;
+pub(crate) fn pack(ctx: &Arc<Context>, obj: Object) -> *mut Handle {
+    with_lease(ctx, obj, None)
+}
+fn with_lease(ctx: &Arc<Context>, obj: Object, lease: Option<Lease>) -> *mut Handle {
+    Box::into_raw(Box::new(Handle {
+        obj,
+        ctx: ctx.clone(),
+        _lease: lease,
+    }))
+}
+pub(crate) unsafe fn get<'a>(p: H) -> Result<&'a Handle> {
+    p.as_ref().ok_or_else(|| "missing Metal object".into())
+}
+impl Handle {
+    pub(crate) fn peer(&self, p: H) -> Result<&Object> {
+        let h = unsafe { get(p)? };
+        if !Arc::ptr_eq(&h.ctx, &self.ctx) {
+            return Err("objects belong to different devices".into());
+        }
+        Ok(&h.obj)
+    }
+    fn stage(&self, p: H) -> Result<rt::StageSource> {
+        let Object::Function(f) = self.peer(p)? else {
+            return Err("function required".into());
+        };
+        Ok(rt::StageSource::Function(rt::FunctionDescriptor::new(
+            f.clone(),
+        )))
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rm_device(index: i32) -> *mut Handle {
+    ffi(ptr::null_mut(), || {
+        Ok(pack(&Arc::new(Context::new(index)?), Object::Device))
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_name(h: H) -> *const c_char {
+    ffi(ptr::null(), || Ok(get(h)?.ctx.name.as_ptr()))
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_object(h: H, kind: u32, n: u32) -> *mut Handle {
+    ffi(ptr::null_mut(), || {
+        let h = get(h)?;
+        let d = &h.ctx.dev;
+        let obj = match kind {
+            1 => Object::Queue(d.new_command_queue(n).map_err(describe)?),
+            2 => Object::Fence(d.new_fence()),
+            3 => Object::Event(d.new_event().map_err(describe)?),
+            _ => return Err("unknown object kind".into()),
+        };
+        Ok(pack(&h.ctx, obj))
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_buffer(
+    h: H,
+    len: u64,
+    storage: u32,
+    initial: *const u8,
+) -> *mut Handle {
+    ffi(ptr::null_mut(), || {
+        let h = get(h)?;
+        let class = match storage {
+            0 => MemoryClass::Shared,
+            2 if initial.is_null() => MemoryClass::Private,
+            _ => return Err("use Shared or upload to Private through a blit encoder".into()),
+        };
+        if len == 0 || len > rt::MAX_BUFFER_LENGTH || len > isize::MAX as u64 {
+            return Err("invalid buffer length".into());
+        }
+        let block = h.ctx.dev.take_block(class, len).map_err(describe)?;
+        let b = h
+            .ctx
+            .dev
+            .new_buffer(block.id, 0, len, initial.is_null().then_some(0))
+            .map_err(describe)?;
+        if !initial.is_null() {
+            let dst = b.contents().ok_or("buffer is not CPU-visible")?;
+            ptr::copy_nonoverlapping(initial, dst.as_ptr(), len as usize)
+        }
+        Ok(pack(&h.ctx, Object::Buffer(b, block)))
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_contents(h: H) -> *mut u8 {
+    ffi(ptr::null_mut(), || match &get(h)?.obj {
+        Object::Buffer(b, block) => {
+            // The claim must stay live with its view until the last recorded use retires.
+            debug_assert_eq!(b.block(), block.id);
+            Ok(b.contents().map_or(ptr::null_mut(), |p| p.as_ptr()))
+        }
+        _ => Err("buffer required".into()),
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_library(h: H, input: *const u8, size: usize, kind: u32) -> *mut Handle {
+    ffi(ptr::null_mut(), || {
+        let h = get(h)?;
+        if input.is_null() || size == 0 || size > isize::MAX as usize {
+            return Err("empty or invalid shader library".into());
+        }
+        let data = std::slice::from_raw_parts(input, size);
+        let binary;
+        let bytes = match kind {
+            0 => data,
+            1 | 2 => {
+                binary = crate::compiler::compile(data, kind == 1)?;
+                &binary
+            }
+            _ => return Err("unknown library input".into()),
+        };
+        Ok(pack(
+            &h.ctx,
+            Object::Library(rt::Library::parse(bytes).map_err(describe)?),
+        ))
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_function(h: H, name: *const c_char) -> *mut Handle {
+    ffi(ptr::null_mut(), || {
+        let h = get(h)?;
+        let Object::Library(lib) = &h.obj else {
+            return Err("library required".into());
+        };
+        if name.is_null() {
+            return Err("null function name".into());
+        }
+        Ok(pack(
+            &h.ctx,
+            Object::Function(
+                lib.function(CStr::from_ptr(name).to_str().map_err(describe)?)
+                    .map_err(describe)?,
+            ),
+        ))
+    })
+}
+
+#[repr(C)]
+pub struct Graphics {
+    pixel: u32,
+    blend: u32,
+    src_rgb: u32,
+    dst_rgb: u32,
+    op_rgb: u32,
+    src_a: u32,
+    dst_a: u32,
+    op_a: u32,
+    attr: [[u32; 3]; 31],
+    layout: [[u32; 3]; 31],
+}
+impl Graphics {
+    fn apply(&self, desc: &mut rt::RenderPipelineDescriptor) -> Result<()> {
+        // MTLPixelFormatInvalid means this attachment is absent. In particular
+        // a shadow-map pipeline still needs the vertex layout below.
+        if self.pixel != 0 {
+            let mut c = rt::ColorAttachmentDescriptor::new(
+                rt::PixelFormat::try_from(self.pixel).map_err(describe)?,
+            );
+            c.blending_enabled = self.blend != 0;
+            c.source_rgb_blend_factor = self.src_rgb.try_into().map_err(describe)?;
+            c.destination_rgb_blend_factor = self.dst_rgb.try_into().map_err(describe)?;
+            c.rgb_blend_operation = self.op_rgb.try_into().map_err(describe)?;
+            c.source_alpha_blend_factor = self.src_a.try_into().map_err(describe)?;
+            c.destination_alpha_blend_factor = self.dst_a.try_into().map_err(describe)?;
+            c.alpha_blend_operation = self.op_a.try_into().map_err(describe)?;
+            desc.color_attachments[0] = Some(c);
+        }
+        let mut v = rt::VertexDescriptor::new();
+        for (i, &[format, off, binding]) in self.attr.iter().enumerate() {
+            if format != 0 {
+                v.attributes.insert(
+                    i as u32,
+                    pipe::VertexAttributeDescriptor::new(
+                        metal::VertexFormat::try_from(format).map_err(describe)?,
+                        off,
+                        binding,
+                    ),
+                );
+            }
+        }
+        for (i, &[stride, step, rate]) in self.layout.iter().enumerate() {
+            if stride != 0 {
+                let mut l = pipe::VertexBufferLayoutDescriptor::new(Some(stride));
+                l.step_function = step.try_into().map_err(describe)?;
+                l.step_rate = rate;
+                v.layouts.insert(i as u32, l);
+            }
+        }
+        if !v.attributes.is_empty() || !v.layouts.is_empty() {
+            desc.vertex_descriptor = Some(v)
+        }
+        Ok(())
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rm_pipeline(
+    h: H,
+    first: H,
+    fragment: H,
+    graphics: *const Graphics,
+) -> *mut Handle {
+    rm_pipeline_depth(h, first, fragment, graphics, 0)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_pipeline_depth(
+    h: H, first: H, fragment: H, graphics: *const Graphics, depth: u32,
+) -> *mut Handle {
+    ffi(ptr::null_mut(), || {
+        let h = get(h)?;
+        let stage = h.stage(first)?;
+        let mut lease = None;
+        let give = |samplers: &[rt::NumberedSampler]| -> std::result::Result<Vec<u32>, rt::Error> {
+            let Some(slots) = h.ctx.samplers.take(samplers.len()) else {
+                // An empty result for a nonempty request is a typed SamplerIds refusal.
+                return Ok(Vec::new());
+            };
+            let ids = slots.ids.clone();
+            lease = Some(slots);
+            Ok(ids)
+        };
+        let obj = if let Some(g) = graphics.as_ref() {
+            if g.pixel == 0 && depth == 0 {
+                return Err("render pipeline requires a color or depth format".into());
+            }
+            let mut desc = rt::RenderPipelineDescriptor::new(stage);
+            if !fragment.is_null() {
+                desc.fragment = Some(h.stage(fragment)?)
+            }
+            g.apply(&mut desc)?;
+            if depth != 0 {
+                desc.depth_format = Some(depth.try_into().map_err(describe)?);
+            }
+            let state = h
+                .ctx
+                .dev
+                .new_render_pipeline_state(&desc, give)
+                .map_err(describe)?;
+            state.finish_pipeline().map_err(describe)?;
+            Object::Render(state)
+        } else {
+            let state = h
+                .ctx
+                .dev
+                .new_compute_pipeline_state(&rt::ComputePipelineDescriptor::new(stage), give)
+                .map_err(describe)?;
+            state.finish_pipeline().map_err(describe)?;
+            Object::Compute(state)
+        };
+        Ok(with_lease(&h.ctx, obj, lease))
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_compute_limit(h: H, kind: u32) -> u32 {
+    ffi(0, || {
+        let Object::Compute(p) = &get(h)?.obj else {
+            return Err("compute pipeline required".into());
+        };
+        Ok(if kind == 0 {
+            p.thread_execution_width()
+        } else {
+            p.max_total_threads_per_threadgroup()
+        })
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_texture(
+    h: H,
+    pixel: u32,
+    width: u32,
+    height: u32,
+    usage: u32,
+    storage: u32,
+    levels: u32,
+) -> *mut Handle {
+    rm_texture_layers(h, pixel, width, height, usage, storage, levels, 0)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_texture_layers(
+    h: H, pixel: u32, width: u32, height: u32, usage: u32, storage: u32, levels: u32, layers: u32,
+) -> *mut Handle {
+    ffi(ptr::null_mut(), || {
+        let h = get(h)?;
+        let mut desc = rt::TextureDescriptor::new(
+            if layers == 0 { rt::TextureType::Type2D } else { rt::TextureType::Type2DArray },
+            pixel.try_into().map_err(describe)?,
+            width,
+            height,
+        );
+        if usage & !7 != 0 {
+            return Err("unsupported texture usage".into());
+        }
+        desc.usage = usage.try_into().map_err(describe)?;
+        desc.storage_mode = match storage {
+            0 => rt::StorageMode::Shared,
+            2 => rt::StorageMode::Private,
+            _ => return Err("unsupported storage mode".into()),
+        };
+        desc.mipmap_level_count = levels;
+        desc.array_length = layers.max(1);
+        // A depth-only render target is never accessed by a shader. The runtime
+        // rejects an index for that case, but requires one for sampled depth.
+        if usage == 4 && pixel == rt::PixelFormat::Depth32Float as u32 {
+            let t = h.ctx.dev.new_texture(&desc, None).map_err(describe)?;
+            return Ok(pack(&h.ctx, Object::Texture(t)));
+        }
+        let lease = h.ctx.textures.take(1).ok_or("texture indices exhausted")?;
+        let t = h
+            .ctx
+            .dev
+            .new_texture(&desc, Some(lease.ids[0]))
+            .map_err(describe)?;
+        Ok(with_lease(&h.ctx, Object::Texture(t), Some(lease)))
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_region(
+    h: H,
+    write: bool,
+    level: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    height: u32,
+    pitch: u64,
+    data: *mut u8,
+    len: usize,
+) -> bool {
+    rm_region_slice(h, write, level, x, y, w, height, pitch, data, len, 0)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_region_slice(
+    h: H, write: bool, level: u32, x: u32, y: u32, w: u32, height: u32, pitch: u64,
+    data: *mut u8, len: usize, slice: u32,
+) -> bool {
+    ffi(false, || {
+        let Object::Texture(t) = &get(h)?.obj else {
+            return Err("texture required".into());
+        };
+        if data.is_null() || len == 0 || len > isize::MAX as usize {
+            return Err("invalid host texture range".into());
+        }
+        let r = rt::Region {
+            origin: [x, y, 0],
+            size: [w, height, 1],
+        };
+        if write {
+            t.replace_region(r, level, slice, rt::HostBytes::from_raw(data, len), pitch, 0)
+        } else {
+            t.get_bytes(
+                std::slice::from_raw_parts_mut(data, len),
+                pitch,
+                0,
+                r,
+                level,
+                slice,
+            )
+        }
+        .map_err(describe)?;
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_sampler(
+    h: H,
+    min: u32,
+    mag: u32,
+    mip: u32,
+    s: u32,
+    t: u32,
+) -> *mut Handle {
+    rm_sampler_compare(h, min, mag, mip, s, t, 0)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_sampler_compare(
+    h: H, min: u32, mag: u32, mip: u32, s: u32, t: u32, compare: u32,
+) -> *mut Handle {
+    ffi(ptr::null_mut(), || {
+        let h = get(h)?;
+        let mut desc = rt::SamplerDescriptor::new();
+        desc.min_filter = min.try_into().map_err(describe)?;
+        desc.mag_filter = mag.try_into().map_err(describe)?;
+        desc.mip_filter = mip.try_into().map_err(describe)?;
+        desc.s_address_mode = s.try_into().map_err(describe)?;
+        desc.t_address_mode = t.try_into().map_err(describe)?;
+        desc.compare_function = compare.try_into().map_err(describe)?;
+        let lease = h.ctx.samplers.take(1).ok_or("sampler indices exhausted")?;
+        let state = h
+            .ctx
+            .dev
+            .new_sampler_state(&desc, lease.ids[0])
+            .map_err(describe)?;
+        Ok(with_lease(&h.ctx, Object::Sampler(state), Some(lease)))
+    })
+}

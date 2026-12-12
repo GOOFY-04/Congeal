@@ -1,0 +1,623 @@
+"""A bounded user-mode compatibility lab for the local test programs. Not a security boundary."""
+import ctypes as ct
+import math,hashlib
+import os,sys,time,struct,platform,collections
+from pathlib import Path
+BASE=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(BASE/'build/deps'))
+import unicorn as u
+from unicorn.arm64_const import UC_ARM64_REG_X0 as X0, UC_ARM64_REG_X16 as X16, UC_ARM64_REG_LR as LR, UC_ARM64_REG_SP as SP, UC_ARM64_REG_PC as PC, UC_ARM64_REG_NZCV as NZCV
+from image import Image, executable, require
+
+MASK=(1<<64)-1
+HEAP=0x200000000
+STACK=0x300000000
+GATE=0x400000000
+RETURN=GATE+0xfffc
+LIBM={'acos':math.acos,'atan2':math.atan2,'cos':math.cos,'exp2':math.exp2,'sin':math.sin,
+      'pow':math.pow,'log':math.log,'fmod':math.fmod,'fmodf':math.fmod,'tanf':math.tan}
+P=ct.c_void_p
+Q=ct.c_uint64
+U=ct.c_uint32
+S=ct.c_char_p
+
+class Metal:
+    def __init__(self):
+        lib=ct.CDLL(str(BASE/'build/reverse_molten.dll'))
+        self.lib=lib
+        for name,out,args in [('device',P,[ct.c_int32]),('name',S,[P]),('destroy',None,[P]),
+                ('library',P,[P,P,Q,U]),('function',P,[P,S]),('last_error',S,[])]:
+            fn=getattr(lib,'rm_'+name)
+            fn.argtypes=args
+            fn.restype=out
+            setattr(self,name,fn)
+    def pick(self):
+        for i in range(8):
+            h=self.device(i)
+            if not h:continue
+            if b'RTX 4060' in self.name(h):return h
+            self.destroy(h)
+        raise RuntimeError('no Vulkan RTX 4060 device')
+    def checked(self,h):
+        if not h:raise RuntimeError(self.last_error())
+        return h
+    def render(self,device,vs,fs,vertex,fragment,start,count):
+        host=ct.CDLL(str(BASE/'build/guest-render.dll'))
+        host.guestFrame.argtypes=[P,P,P,P,U,P,U,U,U,P,U]
+        host.guestFrame.restype=ct.c_int
+        host.frameError.argtypes=[]
+        host.frameError.restype=S
+        pixels=ct.create_string_buffer(320*180*4)
+        n=host.guestFrame(device,vs,fs,vertex,len(vertex),fragment,len(fragment),start,count,pixels,len(pixels))
+        if n<0:raise RuntimeError(host.frameError())
+        return pixels.raw,n
+
+class EventLoopReady(NotImplementedError):
+    """NSApplication is running. Dispatch further callbacks outside emu_start."""
+
+class Darwin:
+    def __init__(self,path,*,diagnostic=False,frameworks=None):
+        require(platform.machine().lower() in ('amd64','x86_64'),'expected x86-64 host')
+        self.image=Image(executable(path).read_bytes())
+        self.uc=u.Uc(u.UC_ARCH_ARM64,u.UC_MODE_ARM)
+        # One reusable C batch for the fixed ARM64 calling convention. The
+        # stock reg_read_batch path allocates ctypes arrays on every syscall.
+        self._arg_ids=(ct.c_int*9)(*range(X0,X0+8),LR)
+        self._arg_values=(Q*9)()
+        self._arg_ptrs=(P*9)(*(ct.addressof(self._arg_values)+i*8 for i in range(9)))
+        self._batch=getattr(self.uc,'_do_reg_read_batch',None) if u.__version__=='2.1.4' else None
+        self.heap_size=(320 if diagnostic else 64)<<20
+        self.uc.mem_map(HEAP,self.heap_size,3)
+        self.top=HEAP
+        self.sizes={}
+        self.uc.mem_map(STACK,0x200000,3)
+        self.uc.mem_map(GATE,0x10000,5)
+        self.uc.mem_write(RETURN,struct.pack('<I',0xd503201f))
+        self.blocks=set()
+        self.events=collections.Counter()
+        self.stdout=bytearray()
+        self.stderr=bytearray()
+        self.stdin=bytearray()
+        self.exit_status=None
+        self.maps={}
+        self.page=0x500000000
+        self.objects={}
+        self.classes={}
+        self.selectors={}
+        self.pools=[]
+        self.swift={}
+        self.metal=None
+        self.trace=[]
+        self.frame=None
+        self.path=Path(path)
+        self.objc=self.kit=self.abi=self.foundation=self.metal_abi=None
+        self.recent=collections.deque(maxlen=18)
+        self.transitions=[]
+        self.pipeline=None
+        self.encoder=None
+        self.window=None
+        self.audio=None
+        self.metal_functions={}
+        self.frameworks=frameworks if frameworks is not None else any(
+            name=='__objc_classlist' for seg,name in self.image.sections)
+        syms=['objc_getClass','objc_lookUpClass','sel_registerName','sel_getName',
+              'objc_msgSend','objc_autoreleasePoolPush','objc_autoreleasePoolPop','objc_retain',
+              'objc_release','objc_autorelease','objc_retainAutoreleasedReturnValue','objc_autoreleaseReturnValue',
+              'swift_allocObject','swift_retain','swift_release','swift_retainCount','swift_deallocObject',
+              'swift_bridgeObjectRetain','swift_bridgeObjectRelease','swift_unknownObjectRetain',
+              'swift_unknownObjectRelease','getpid','write','read','close','exit','_exit','malloc','free','calloc',
+              'memset','memcpy','memmove','strlen','strcmp','gettimeofday','MTLCreateSystemDefaultDevice',
+              '__chkstk_darwin','__stack_chk_fail']
+        if self.frameworks:
+            from objc_registry import ObjCRegistry
+            from appkit import AppKit
+            from swift_abi import SwiftABI
+            self.objc=ObjCRegistry(self)
+            self.kit=AppKit(self)
+            self.abi=SwiftABI(self)
+            self.kit.run_callback=self._launch
+            syms+=['objc_allocWithZone','objc_alloc','objc_opt_self','objc_msgSendSuper2',
+                   'CACurrentMediaTime','CFAbsoluteTimeGetCurrent','bzero','malloc_size']
+            syms+=sorted(self.abi.functions)
+            from foundation import Foundation
+            self.foundation=Foundation(self)
+            syms+=sorted(self.foundation.functions)
+            from metal_abi import MetalABI
+            self.metal_abi=MetalABI(self)
+            from pipeline_abi import PipelineABI
+            self.pipeline=PipelineABI(self)
+            from encoder_abi import EncoderABI
+            self.encoder=EncoderABI(self)
+            from coregraphics import CoreGraphics
+            self.cg=CoreGraphics(self)
+            from blocks_abi import Blocks
+            self.callbacks=Blocks(self)
+            from audio_abi import AudioABI
+            self.audio=AudioABI(self)
+            syms+=list(self.audio.functions)
+            syms+=list(self.callbacks.functions)+['swift_stdlib_random']
+            syms+=sorted(self.cg.functions)
+            syms+=list(LIBM)+['lab_event_loop']
+            syms+=['object_getClass','fflush','$s6Darwin6stdoutSpySo7__sFILEVGvg','memcmp','memset_pattern16']
+            self.stdout_file=self.alloc(152)
+            syms=list(dict.fromkeys(syms))
+        stubs={'_'+s:GATE+4*i for i,s in enumerate(syms)}
+        stubs['dyld_stub_binder']=GATE+4*len(syms)
+        self.imports={v:k for k,v in stubs.items()}
+        self.uc.mem_write(GATE,struct.pack('<I',0xd65f03c0)*len(stubs)) # ret to ARM caller
+        # Darwin's stack canary is a data import, never a callable trampoline.
+        stubs['___stack_chk_guard']=self.bytes(os.urandom(8))
+        nfunctions=len(self.imports)
+        if self.frameworks:
+            self.objc.bind(stubs)
+            self.callbacks.bind(stubs)
+            stubs.update(self.kit.stubs)
+            self.abi.bind(stubs)
+            stubs['_matrix_identity_float4x4']=self.bytes(struct.pack('<16f',*(float(i%5==0) for i in range(16))))
+            stubs['_matrix_identity_float3x3']=self.bytes(struct.pack('<12f',*(float(i%5==0) for i in range(12))))
+            self.event_gate=stubs['_lab_event_loop']
+            if self.foundation:stubs.update(self.foundation.data)
+        self.missing=sorted(set(self.image.binds.values())-stubs.keys())
+        if diagnostic:
+            # Each absent symbol gets its own *unmapped* page. Touching it
+            # stops the guest, and never returns a fake success to an app.
+            self.unresolved={}
+            for index,name in enumerate(self.missing):
+                addr=0x40000000000+(index<<16)
+                self.unresolved[addr]=name
+                stubs[name]=addr
+            self.uc.hook_add(u.UC_HOOK_MEM_INVALID,self._invalid)
+        self.image.map(self.uc,stubs)
+        if self.objc:self.objc.register()
+        self.uc.hook_add(u.UC_HOOK_CODE,self._service,begin=GATE,end=GATE+4*nfunctions-1)
+        self.uc.hook_add(u.UC_HOOK_INTR,self._trap)
+        if self.frameworks and hasattr(u,'UC_HOOK_EDGE_GENERATED'):
+            # Record newly translated edges once, without a Python callback
+            # for every iteration of CPU pixel loops on the full app.
+            self.uc.hook_add(u.UC_HOOK_EDGE_GENERATED,self._edge)
+        else:
+            self.uc.hook_add(u.UC_HOOK_BLOCK,lambda uc,addr,size,user:self.blocks.add(addr))
+    def _edge(self,uc,current,previous,user):
+        self.blocks.add(current.pc)
+        self.blocks.add(previous.pc)
+    def _invalid(self,uc,access,addr,size,value,user):
+        key=(addr+0x8000)&~0xffff
+        if key in self.unresolved:
+            self.trace.append('unresolved '+self.unresolved[key]+' offset='+str(addr-key))
+        else:
+            self.trace.append('invalid guest address '+hex(addr))
+        return False
+    def alloc(self,n,alignment=16):
+        require(0<n<=64*1024**2 and 0<alignment<=65536 and not alignment&(alignment-1),'invalid allocation')
+        v=(self.top+alignment-1)&-alignment
+        require(v+n<=HEAP+self.heap_size,'lab heap exhausted')
+        self.top=v+n
+        self.sizes[v]=n
+        return v
+    def bytes(self,data):
+        p=self.alloc(len(data))
+        self.uc.mem_write(p,data)
+        return p
+    def text(self,ptr):
+        data=bytearray()
+        for i in range(4096):
+            c=self.uc.mem_read(ptr+i,1)[0]
+            if not c:return data.decode('utf-8')
+            data.append(c)
+        raise ValueError('unterminated string')
+    def obj(self,kind,data=None,auto=False):
+        v=self.alloc(32)
+        self.objects[v]=[kind,data,1]
+        if auto:self.autorelease(v)
+        return v
+    def autorelease(self,p):
+        if p and self.pools:self.pools[-1][1].append(p)
+        return p
+    def ref(self,p,d):
+        if not p:return 0
+        if self.objc and p in self.objc.records:return p
+        if self.abi and (p in self.swift or p in self.abi.immortal):return self.abi.ref(p,d)
+        if p in self.classes.values():return p
+        require(p in self.objects,'unrecognized object')
+        ob=self.objects[p]
+        ob[2]+=d
+        if not ob[2]:
+            if ob[0]=='MTLTexture' and self.metal_abi:self.metal_abi.release_texture(p)
+            if ob[0]=='MTLBuffer' and self.metal_abi:self.metal_abi.release_buffer(p)
+            if self.objc:self.objc.drop_refs(p)
+            if ob[0] in ('MTLDevice','MTLLibrary','MTLFunction'):self.metal.destroy(ob[1])
+            del self.objects[p]
+        return p
+    def handle(self,p,typ):
+        require(self.objects.get(p,[None])[0]==typ,'wrong receiver, expected '+typ)
+        return self.objects[p][1]
+    def message(self,p,selector,a,b,c=0):
+        if not p:return 0
+        op=self.text(selector)
+        self.events['msg.'+op]+=1
+        if op=='retain':return self.ref(p,1)
+        if op=='release':self.ref(p,-1);return 0
+        if op=='autorelease':return self.autorelease(p)
+        typ,value,refs=self.objects[p]
+        if op=='retainCount':return refs
+        if op=='class':return self.cls(typ) if typ!='Class' else p
+        if typ=='Class':
+            if value=='NSString' and op=='stringWithUTF8String:':return self.obj(value,self.text(a),True)
+            if value=='MTLRenderPassDescriptor' and op=='renderPassDescriptor':
+                return self.obj(value,{},True)
+            if value=='MTLRenderPipelineDescriptor' and op=='new':return self.obj(value,{})
+            if op in ('alloc','new'):return self.obj(value)
+        if op=='init':return p
+        if typ=='NSString':
+            if op=='initWithUTF8String:':self.objects[p][1]=self.text(a);return p
+            if op=='length':return len(value.encode('utf-16le'))//2
+            if op=='UTF8String':return self.bytes(value.encode()+b'\0')
+            if op=='isEqualToString:':return int(a in self.objects and self.objects[a][1]==value)
+        if typ=='MTLDevice':
+            if op=='newCommandQueue':return self.obj('MTLCommandQueue',p)
+            if op=='newLibraryWithSource:options:error:' and self.frameworks:
+                # A single pre-existing cache entry, keyed on the actual MSL
+                # sent by this image. No invocation of swiftc or metal.exe.
+                require(not b,'unsupported MTLCompileOptions')
+                source=self.handle(a,'NSString').encode()
+                key=hashlib.sha256(source).hexdigest()
+                if key!='1d282f504c7387cf8f29d485d183f4b104e2864a28bed1cee4f42c9cc692392a':
+                    raise NotImplementedError('uncached MSL '+key)
+                data=(BASE/'build/Pebble.metallib').read_bytes()
+                require(hashlib.sha256(data).hexdigest()=='72b386f412b4530fbe38b32ffdc40e73b0b82eaa3aeeb84eb31640ff3d5f7bb0',
+                        'unexpected cached Metal library')
+                handle=self.metal.checked(self.metal.library(value,data,len(data),0))
+                self.trace.append('MSL cache hit '+key)
+                if c:self.uc.mem_write(c,bytes(8))
+                return self.obj('MTLLibrary',handle)
+            if op=='newRenderPipelineStateWithDescriptor:error:':
+                desc=self.handle(a,'MTLRenderPipelineDescriptor')
+                return self.obj('MTLRenderPipelineState',(p,desc['vs'],desc['fs']))
+            if op=='name':
+                s=self.metal.name(value).decode()
+                self.trace.append('device='+s)
+                return self.obj('NSString',s,True)
+            if op=='newLibraryWithFile:error:':
+                path=self.handle(a,'NSString')
+                require(path=='Pebble.metallib','only local Pebble library in this test')
+                data=(BASE/'build'/path).read_bytes()
+                handle=self.metal.checked(self.metal.library(value,data,len(data),0))
+                self.trace.append('metallib=%d bytes'%len(data))
+                return self.obj('MTLLibrary',handle)
+        if typ=='MTLLibrary' and op=='newFunctionWithName:':
+            sym=self.handle(a,'NSString')
+            if not self.frameworks:require(sym in ('sky_vs','sky_fs'),'only the sky pass is bound on the probe bridge')
+            require(sym.isascii() and sym.isidentifier() and len(sym)<128,'invalid Metal function name')
+            fn=self.metal.checked(self.metal.function(value,sym.encode()))
+            self.trace.append('MTLFunction='+sym)
+            obj=self.obj('MTLFunction',fn)
+            self.metal_functions[obj]=sym
+            return obj
+        if typ=='MTLRenderPipelineDescriptor' and op in ('setVertexFunction:','setFragmentFunction:'):
+            self.handle(a,'MTLFunction')
+            value['vs' if op=='setVertexFunction:' else 'fs']=a
+            return 0
+        if typ=='MTLCommandQueue' and op=='commandBuffer':
+            return self.obj('MTLCommandBuffer',dict(device=value,status=0),True)
+        if typ=='MTLCommandBuffer':
+            if op=='renderCommandEncoderWithDescriptor:':
+                self.handle(a,'MTLRenderPassDescriptor')
+                require(value['status']==0 and 'begun' not in value,'bad encoder state')
+                value['begun']=True
+                return self.obj('MTLRenderCommandEncoder',value,True)
+            if op=='commit':
+                require(value.get('ended') and value['status']==0,'invalid commit')
+                device,vs,fs=self.handle(value['pipeline'],'MTLRenderPipelineState')
+                require(value['device']==device,'device mismatch')
+                self.frame,n=self.metal.render(self.handle(device,'MTLDevice'),
+                    self.handle(vs,'MTLFunction'),self.handle(fs,'MTLFunction'),
+                    value['vertex'],value['fragment'],*value['draw'])
+                self.trace.append('GPU completed: %d records, %d BGRA bytes'%(n,len(self.frame)))
+                value['status']=4
+                return 0
+            if op=='status':return value['status']
+            if op=='waitUntilCompleted':
+                require(value['status']==4,'GPU work incomplete')
+                return 0
+        if typ=='MTLRenderCommandEncoder':
+            require(not value.get('ended'),'encoder ended')
+            if op=='setRenderPipelineState:':
+                self.handle(a,'MTLRenderPipelineState')
+                value['pipeline']=a
+                return 0
+            if op in ('setVertexBytes:length:atIndex:','setFragmentBytes:length:atIndex:'):
+                require(c==1 and b==128,'sky uniform layout mismatch')
+                value['vertex' if op.startswith('setVertex') else 'fragment']=bytes(self.uc.mem_read(a,b))
+                return 0
+            if op=='drawPrimitives:vertexStart:vertexCount:':
+                require((a,b,c)==(3,0,3) and 'draw' not in value,'single full-screen triangle required')
+                value['draw']=(b,c)
+                return 0
+            if op=='endEncoding':
+                value['ended']=True
+                return 0
+        raise NotImplementedError(typ+' '+op)
+    def cls(self,name):
+        if self.objc:return self.objc.cls(name)
+        if name not in ('NSObject','NSString','MTLRenderPipelineDescriptor','MTLRenderPassDescriptor'):return 0
+        if name not in self.classes:self.classes[name]=self.obj('Class',name)
+        return self.classes[name]
+    def branch(self,pc,*args):
+        require(pc and not pc%4,'invalid guest branch')
+        for i,value in enumerate(args):self.uc.reg_write(X0+i,value&MASK)
+        self.uc.reg_write(PC,pc)
+        return None
+    def _launch(self,delegate,notification):
+        op='applicationDidFinishLaunching:'
+        addr=self.objc.resolve(delegate,op)
+        if not addr:raise NotImplementedError('guest delegate has no '+op)
+        self.transitions.append([op,hex(addr)])
+        # Launch is a callback inside NSApplication.run. Returning from the
+        # delegate is not an application exit and must not resume main().
+        self.uc.reg_write(LR,self.event_gate)
+        return self.branch(addr,delegate,self.objc.sel(op),notification)
+    def dispatch(self,super_call,p,sel,*args):
+        current=0
+        if super_call:
+            p,current=struct.unpack('<QQ',self.uc.mem_read(p,16))
+            self.uc.reg_write(X0,p)
+        if not p:return 0
+        op=self.text(sel)
+        imp=self.objc.resolve(p,op,current)
+        if imp:
+            self.transitions.append([op,hex(imp)])
+            self.events['imp.'+op]+=1
+            return self.branch(imp)
+        self.recent.append('msg '+op+' '+hex(p))
+        if super_call:
+            if op=='init' and self.objc.name(self.objc.superclass(current))=='NSObject':return p
+            val=self.objc.view_super_init(p,op,args[0])
+            if val is not NotImplemented:return val
+        res=self.kit.message(p,op,*args)
+        if res is NotImplemented and self.audio:res=self.audio.message(p,op,args)
+        if res is NotImplemented and self.objects.get(p,[None])[0]=='NSWindow':
+            if self.window is None:
+                from window import Window
+                self.window=Window(self)
+            res=self.window.message(p,op,args)
+        if res is NotImplemented and self.foundation:res=self.foundation.message(p,op,*args)
+        if res is NotImplemented and self.metal_abi:res=self.metal_abi.send(p,op,args)
+        if res is NotImplemented and self.pipeline:res=self.pipeline.send(p,op,args)
+        if res is NotImplemented and self.encoder:res=self.encoder.send(p,op,args)
+        if res is not NotImplemented:
+            self.events['msg.'+op]+=1
+            return res
+        if op=='init' and self.objects.get(p,[None])[0] not in ('NSObject','NSString','MTLRenderPipelineDescriptor'):
+            raise NotImplementedError('init '+str(self.objects.get(p,[None])[0]))
+        return self.message(p,sel,*args[:3])
+    def service(self,name,a,b,c,d,*rest):
+        if self.frameworks:
+            if name in self.cg.functions:return self.cg.call(name,a,b,c,d,*rest)
+            if name=='object_getClass':return self.objc.class_of(a) if a else 0
+            if name=='$s6Darwin6stdoutSpySo7__sFILEVGvg':return self.stdout_file
+            if name=='fflush':
+                require(a in (0,self.stdout_file),'unsupported stream')
+                return 0  # stdout writes append directly to the guest log
+            if name=='memcmp':
+                require(c<=64<<20,'memcmp length')
+                if not c:return 0
+                left,right=self.uc.mem_read(a,c),self.uc.mem_read(b,c)
+                return (left>right)-(left<right)
+            if name=='memset_pattern16':
+                require(c<=64<<20,'pattern length')
+                if c:self.uc.mem_write(a,(bytes(self.uc.mem_read(b,16))*((c+15)//16))[:c])
+                return 0
+            if self.audio and name in self.audio.functions:return self.audio.call(name,a,b,c,d,*rest)
+            if name in self.callbacks.functions:return self.callbacks.call(name,a,b,c,d)
+            if name=='swift_stdlib_random':
+                require(b<=1<<20,'oversized random buffer')
+                if b:self.uc.mem_write(a,os.urandom(b))
+                return 0
+            if name=='lab_event_loop':
+                raise EventLoopReady('NSApplication.run event loop after delegate return')
+            if name in LIBM:
+                from unicorn.arm64_const import UC_ARM64_REG_D0,UC_ARM64_REG_S0
+                base,fmt=(UC_ARM64_REG_S0,'f') if name in ('tanf','fmodf') else (UC_ARM64_REG_D0,'d')
+                n=2 if name in ('atan2','fmod','fmodf','pow') else 1
+                args=[struct.unpack('<'+fmt,self.uc.reg_read(base+i).to_bytes(struct.calcsize(fmt),'little'))[0] for i in range(n)]
+                val=LIBM[name](*args)
+                self.uc.reg_write(base,int.from_bytes(struct.pack('<'+fmt,val),'little'))
+                return None
+            if name=='malloc_size':return self.sizes.get(a,0)
+            if name in ('objc_msgSend','objc_msgSendSuper2'):
+                return self.dispatch(name=='objc_msgSendSuper2',a,b,c,d,*rest)
+            if name=='objc_opt_self':
+                if a in getattr(self,'unresolved',{}):
+                    raise NotImplementedError('unresolved '+self.unresolved[a])
+                require(not a or a in self.objects,'unknown ObjC receiver')
+                return a
+            if name in ('objc_allocWithZone','objc_alloc'):
+                if a in getattr(self,'unresolved',{}):
+                    raise NotImplementedError('unresolved '+self.unresolved[a])
+                val=self.kit.alloc(a)
+                return self.objc.alloc_instance(a) if val is NotImplemented else val
+            if name in ('CACurrentMediaTime','CFAbsoluteTimeGetCurrent'):
+                from unicorn.arm64_const import UC_ARM64_REG_D0
+                t=time.perf_counter() if name=='CACurrentMediaTime' else time.time()-978307200
+                self.uc.reg_write(UC_ARM64_REG_D0,struct.unpack('<Q',struct.pack('<d',t))[0])
+                return 0
+            if name=='bzero':
+                require(b<=64*1024**2,'oversized bzero')
+                if b:self.uc.mem_write(a,bytes(b))
+                return 0
+            if self.foundation and name in self.foundation.functions:
+                v=self.foundation.call(name,a,b,c,d,*rest)
+                if v is not NotImplemented:return v
+            if name in self.abi.functions:
+                return self.abi.call(name,a,b,c,d,*rest)
+        if name in ('objc_getClass','objc_lookUpClass'):return self.cls(self.text(a))
+        if name=='sel_registerName':
+            s=self.text(a)
+            if s not in self.selectors:self.selectors[s]=self.bytes(s.encode()+b'\0')
+            return self.selectors[s]
+        if name=='sel_getName':return a
+        if name=='objc_msgSend':return self.message(a,b,c,d,rest[0])
+        if name=='objc_autoreleasePoolPush':
+            token=self.alloc(8)
+            self.pools.append((token,[]))
+            return token
+        if name=='objc_autoreleasePoolPop':
+            token,items=self.pools.pop()
+            require(a==token,'autorelease pool order')
+            for p in reversed(items):self.ref(p,-1)
+            return 0
+        if name in ('objc_retain','objc_retainAutoreleasedReturnValue'):return self.ref(a,1)
+        if name=='objc_release':self.ref(a,-1);return 0
+        if name in ('objc_autorelease','objc_autoreleaseReturnValue'):return self.autorelease(a)
+        if name=='swift_allocObject':
+            require(b>=16 and c<=65535,'bad Swift heap header')
+            p=self.alloc(b,max(16,c+1))
+            self.uc.mem_write(p,struct.pack('<QQ',a,0))
+            self.swift[p]=1
+            return p
+        if name.startswith('swift_'):
+            if not a:return 0
+            if name in ('swift_unknownObjectRetain','swift_unknownObjectRelease') and a in self.objects:
+                return self.ref(a,1 if name.endswith('Retain') else -1)
+            require(a in self.swift,'unsupported Swift object')
+            if name=='swift_retainCount':return self.swift[a]
+            if name=='swift_deallocObject':del self.swift[a];return 0
+            retain=name.lower().endswith('retain')
+            self.swift[a]+=1 if retain else -1
+            if self.swift[a]==0:del self.swift[a]
+            return a if retain else 0
+        if name=='MTLCreateSystemDefaultDevice':
+            if not self.metal:self.metal=Metal()
+            return self.obj('MTLDevice',self.metal.pick())
+        if name=='malloc':return self.alloc(max(1,a))
+        if name=='calloc':return self.alloc(max(1,a*b))
+        if name=='free':return 0 # Arena storage is reclaimed at VM teardown.
+        if name=='strlen':return len(self.text(a).encode())
+        if name=='strcmp':
+            x,y=self.text(a),self.text(b)
+            return (x>y)-(x<y)
+        if name in ('memcpy','memmove','memset'):
+            require(c<=64*1024**2,'copy length')
+            if c:self.uc.mem_write(a,bytes([b&255])*c if name=='memset' else bytes(self.uc.mem_read(b,c)))
+            return a
+        no={'getpid':20,'write':4,'read':3,'close':6,'exit':1,'_exit':1,'gettimeofday':116}.get(name)
+        if no is not None:
+            v,err=self.syscall(no,a,b,c,d,*rest)
+            return -1 if err else v
+        raise NotImplementedError('import '+name)
+    def _service(self,uc,pc,size,user):
+        name=self.imports[pc][1:]
+        self.events[name]+=1
+        if name=='__stack_chk_fail':raise RuntimeError('guest stack check failed')
+        if name=='__chkstk_darwin':
+            # ARM64 clang passes the byte count in x9 and adjusts SP after
+            # this call. Our guest stack is already committed. Preserve x0.
+            end=uc.reg_read(SP)
+            size=uc.reg_read(X0+9)
+            require(STACK<=end-size<=end<=STACK+0x200000,'guest stack overflow')
+            return
+        if self._batch:
+            # The common copy-on-write query only reads x0. Use the same
+            # Swift reference table as the full call, without materializing
+            # eight unused arguments and a formatted stack trace each time.
+            if self.frameworks and name=='swift_isUniquelyReferenced_nonNull_native':
+                err=self._batch(self._arg_ids,self._arg_ptrs,1)
+                if err:raise u.UcError(err)
+                self._arg_values[0]=self.abi.unique(self._arg_values[0])
+                err=uc._do_reg_write_batch(self._arg_ids,self._arg_ptrs,1)
+                if err:raise u.UcError(err)
+                return
+            err=self._batch(self._arg_ids,self._arg_ptrs,9)
+            if err:raise u.UcError(err)
+            args=self._arg_values[:8]
+            lr=self._arg_values[8]
+        else:
+            args=uc.reg_read_batch(self._arg_ids[:8])
+            lr=uc.reg_read(LR)
+        self.recent.append((hex(lr),name,*(hex(x) for x in args[:4])))
+        value=self.service(name,*args)
+        if value is not None:uc.reg_write(X0,value&MASK)
+    def syscall(self,nr,a,b,c,d,*rest):
+        # No host file paths, arbitrary descriptors or network forwarding.
+        self.events['sys.'+str(nr)]+=1
+        if nr==1:self.exit_status=a&255;self.uc.emu_stop();return 0,0
+        if nr==20:return os.getpid(),0
+        if nr==3:
+            if a!=0:return 0,9
+            size=min(c,len(self.stdin))
+            if size:self.uc.mem_write(b,bytes(self.stdin[:size]));del self.stdin[:size]
+            return size,0
+        if nr==4:
+            if a not in (1,2):return 0,9
+            stream=self.stdout if a==1 else self.stderr
+            if c>1024**2-len(stream):return 0,22
+            if c:stream.extend(self.uc.mem_read(b,c))
+            return c,0
+        if nr==6:return 0,9
+        if nr==116:
+            sec,nsec=divmod(time.time_ns(),10**9)
+            if a:self.uc.mem_write(a,struct.pack('<qi4x',sec,nsec//1000))
+            return 0,0
+        if nr==197:
+            if a or not b or b>16*1024**2 or d&0x1002!=0x1002 or c&~3:return 0,22
+            size=(b+16383)&~16383
+            if self.page+size>0x504000000:return 0,12
+            ptr=self.page;self.page+=size
+            self.uc.mem_map(ptr,size,c)
+            self.maps[ptr]=size
+            return ptr,0
+        if nr==73:
+            if not b or self.maps.get(a)!=(b+16383)&~16383:return 0,22
+            self.uc.mem_unmap(a,self.maps.pop(a));return 0,0
+        return 0,78 # Darwin ENOSYS
+    def _trap(self,uc,no,user):
+        pc=uc.reg_read(PC)
+        require(no==2 and bytes(uc.mem_read(pc-4,4))==struct.pack('<I',0xd4001001),'unsupported CPU trap')
+        n=uc.reg_read(X16)
+        args=[uc.reg_read(X0+i) for i in range(8)]
+        try:v,err=self.syscall(n,*args)
+        except u.UcError:v,err=0,14
+        flags=uc.reg_read(NZCV)&~(1<<29)
+        uc.reg_write(NZCV,flags|((1<<29) if err else 0))
+        uc.reg_write(X0,err or v)
+    def call(self,fn,*args):
+        require(len(args)<=8,'too many arguments')
+        pc=fn if isinstance(fn,int) else self.image.symbols[fn]
+        for i in range(8):self.uc.reg_write(X0+i,args[i]&MASK if i<len(args) else 0)
+        self.uc.reg_write(SP,STACK+0x1fff00)
+        self.uc.reg_write(LR,RETURN)
+        self.exit_status=None
+        # Per-instruction limits apply to every guest call. A separate
+        # watchdog thread is useful only for full program startup.
+        self.uc.emu_start(pc,RETURN,timeout=(900_000_000 if self.frameworks else 10_000_000)
+                          if pc==self.image.entry else 0,
+                          count=2_000_000_000 if self.frameworks else 4_000_000)
+        if self.exit_status is not None:return self.exit_status
+        require(self.uc.reg_read(PC)==RETURN,'call exceeded execution limits')
+        return self.uc.reg_read(X0)
+    def main(self,argv):
+        self.argv=list(argv)
+        strings=[self.bytes(a.encode()+b'\0') for a in argv]
+        a=self.bytes(struct.pack('<'+'Q'*(len(strings)+3),*strings,0,0,0))
+        env=a+8*(len(strings)+1)
+        return self.call(self.image.entry,len(strings),a,env,env+8)&0xffffffff
+    def close(self):
+        if self.window:self.window.close()
+        if self.audio:self.audio.close()
+        if self.encoder:self.encoder.close()
+        if self.pipeline:self.pipeline.close()
+        if self.metal_abi:self.metal_abi.close()
+        if self.foundation:self.foundation.close()
+        if self.metal:
+            for kind,h,rc in reversed(list(self.objects.values())):
+                if kind in ('MTLDevice','MTLLibrary','MTLFunction'):self.metal.destroy(h)
+        self.objects.clear()
+
+
+if __name__=='__main__':
+    vm=Darwin(sys.argv[1])
+    try:sys.exit(vm.main(sys.argv[1:]))
+    finally:
+        sys.stdout.buffer.write(vm.stdout)
+        sys.stderr.buffer.write(vm.stderr)
+        vm.close()

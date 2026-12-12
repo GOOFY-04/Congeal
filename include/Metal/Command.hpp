@@ -1,0 +1,140 @@
+#pragma once
+#include "Metal.hpp"
+namespace MTL {
+class ComputeCommandEncoder;
+class BlitCommandEncoder;
+class RenderCommandEncoder;
+class CommandEncoder;
+class CommandBuffer final : public NS::Object {
+  public:
+    using Handler = std::function<void(CommandBuffer *)>;
+    ComputeCommandEncoder *computeCommandEncoder();
+    BlitCommandEncoder *blitCommandEncoder();
+    RenderCommandEncoder *renderCommandEncoder(RenderPassDescriptor *);
+    void encodeWait(Event *, uint64_t);
+    void encodeSignal(Event *, uint64_t);
+    void addCompletedHandler(Handler);
+    void commit();
+    void waitUntilCompleted();
+    void waitUntilScheduled();
+    CommandBufferStatus status() const;
+    NS::Error *error() const;
+    size_t recordedCommandCount() const;
+
+  private:
+    friend class CommandEncoder;
+    friend class CommandQueue;
+    explicit CommandBuffer(CommandQueue *);
+    ~CommandBuffer() override;
+    struct Impl;
+    std::unique_ptr<Impl> p;
+    uint64_t begin(RMOp, ResourceObject *resource = nullptr);
+    RMRecord &append(uint64_t token, RMOp op, ResourceObject *a = nullptr, ResourceObject *b = nullptr,
+                     UInteger slot = 0);
+    static void complete(void *) noexcept;
+};
+class CommandEncoder : public NS::Object {
+    NS::SharedPtr<CommandBuffer> owner_;
+    uint64_t token_;
+
+  protected:
+    CommandEncoder(CommandBuffer *cb, uint64_t token) : owner_(NS::RetainPtr(cb)), token_(token) {}
+    RMRecord &emit(RMOp op, ResourceObject *a = nullptr, ResourceObject *b = nullptr,
+                   UInteger slot = 0) {
+        return owner_->append(token_, op, a, b, slot);
+    }
+    void bytes(RMOp, const void *, UInteger length, UInteger slot);
+
+  public:
+    void endEncoding() { emit(RMOp::End); }
+};
+class ComputeCommandEncoder final : public CommandEncoder {
+    friend class CommandBuffer;
+    using CommandEncoder::CommandEncoder;
+    void dispatch(RMOp op, Size grid, Size local);
+
+  public:
+    void setComputePipelineState(ComputePipelineState *p) { emit(RMOp::UseCompute, p); }
+    void setBuffer(Buffer *b, UInteger off, UInteger index) {
+        emit(RMOp::ComputeBuffer, b, nullptr, index).args[0] = off;
+    }
+    void setBufferOffset(UInteger off, UInteger index) {
+        emit(RMOp::ComputeOffset, nullptr, nullptr, index).args[0] = off;
+    }
+    void setTexture(Texture *t, UInteger index) { emit(RMOp::ComputeTexture, t, nullptr, index); }
+    void setSamplerState(SamplerState *s, UInteger index) {
+        emit(RMOp::ComputeSampler, s, nullptr, index);
+    }
+    void setBytes(const void *src, UInteger n, UInteger index) {
+        bytes(RMOp::ComputeBytes, src, n, index);
+    }
+    void setThreadgroupMemoryLength(UInteger n, UInteger index) {
+        emit(RMOp::ThreadgroupBytes, nullptr, nullptr, index).args[0] = n;
+    }
+    void dispatchThreads(Size grid, Size local) { dispatch(RMOp::Threads, grid, local); }
+    void dispatchThreadgroups(Size groups, Size local) { dispatch(RMOp::Groups, groups, local); }
+    void dispatchThreadgroups(Buffer *indirect, UInteger offset, Size local);
+    void memoryBarrier() { emit(RMOp::MemoryBarrier); }
+    void waitForFence(Fence *f) { emit(RMOp::WaitFence, f); }
+    void updateFence(Fence *f) { emit(RMOp::SignalFence, f); }
+};
+class BlitCommandEncoder final : public CommandEncoder {
+    friend class CommandBuffer;
+    using CommandEncoder::CommandEncoder;
+
+  public:
+    void copyFromBuffer(Buffer *, UInteger, Buffer *, UInteger, UInteger);
+    void copyFromBuffer(Buffer *, UInteger, UInteger, UInteger, Size, Texture *, UInteger, UInteger,
+                        Origin);
+    void copyFromTexture(Texture *, UInteger, UInteger, Origin, Size, Buffer *, UInteger, UInteger,
+                         UInteger);
+    void copyFromTexture(Texture *, UInteger, UInteger, Origin, Size, Texture *, UInteger, UInteger,
+                         Origin);
+    void fillBuffer(Buffer *, NS::Range, uint8_t);
+    void generateMipmaps(Texture *t) { emit(RMOp::GenerateMipmaps, t); }
+    void waitForFence(Fence *f) { emit(RMOp::WaitFence, f); }
+    void updateFence(Fence *f) { emit(RMOp::SignalFence, f); }
+};
+class RenderCommandEncoder final : public CommandEncoder {
+    friend class CommandBuffer;
+    using CommandEncoder::CommandEncoder;
+
+  public:
+    void setRenderPipelineState(RenderPipelineState *p) { emit(RMOp::UseRender, p); }
+    void setVertexBuffer(Buffer *b, UInteger off, UInteger i) {
+        emit(RMOp::VertexBuffer, b, nullptr, i).args[0] = off;
+    }
+    void setFragmentBuffer(Buffer *b, UInteger off, UInteger i) {
+        emit(RMOp::FragmentBuffer, b, nullptr, i).args[0] = off;
+    }
+    void setVertexBufferOffset(UInteger off, UInteger i) {
+        emit(RMOp::VertexOffset, nullptr, nullptr, i).args[0] = off;
+    }
+    void setFragmentBufferOffset(UInteger off, UInteger i) {
+        emit(RMOp::FragmentOffset, nullptr, nullptr, i).args[0] = off;
+    }
+    void setVertexBytes(const void *src, UInteger n, UInteger i) {
+        bytes(RMOp::VertexBytes, src, n, i);
+    }
+    void setFragmentBytes(const void *src, UInteger n, UInteger i) {
+        bytes(RMOp::FragmentBytes, src, n, i);
+    }
+    void setVertexTexture(Texture *t, UInteger i) { emit(RMOp::VertexTexture, t, nullptr, i); }
+    void setFragmentTexture(Texture *t, UInteger i) { emit(RMOp::FragmentTexture, t, nullptr, i); }
+    void setVertexSamplerState(SamplerState *s, UInteger i) {
+        emit(RMOp::VertexSampler, s, nullptr, i);
+    }
+    void setFragmentSamplerState(SamplerState *s, UInteger i) {
+        emit(RMOp::FragmentSampler, s, nullptr, i);
+    }
+    void setViewport(Viewport);
+    void setScissorRect(ScissorRect);
+    void setCullMode(CullMode c) { emit(RMOp::Cull, nullptr, nullptr, c); }
+    void setFrontFacingWinding(Winding w) { emit(RMOp::Winding, nullptr, nullptr, w); }
+    void drawPrimitives(PrimitiveType, UInteger vertexStart, UInteger vertexCount,
+                        UInteger instanceCount = 1, UInteger baseInstance = 0);
+    void drawIndexedPrimitives(PrimitiveType, UInteger indexCount, IndexType, Buffer *, UInteger offset,
+                               UInteger instanceCount = 1, Integer baseVertex = 0,
+                               UInteger baseInstance = 0);
+};
+} // namespace MTL

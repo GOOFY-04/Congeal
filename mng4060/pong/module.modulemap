@@ -1,0 +1,4 @@
+module PongHost {
+    header "PongHost.h"
+    export *
+}

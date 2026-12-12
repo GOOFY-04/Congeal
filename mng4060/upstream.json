@@ -1,0 +1,21 @@
+{
+  "repo": "ly05010419/MacNativeGames",
+  "revision": "d8c1cf58b6dcd8c67542467bb262ae321cc1637c",
+  "files": {
+    "LICENSE": "LICENSE",
+    "THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+    "tests/smaa_gpu_probe.m": "smaa_gpu_probe.m",
+    "games/totk/third_party/d2r_gfx/gfx/nvn/totk_smaa.h": "totk_smaa.h",
+    "games/totk/third_party/d2r_gfx/gfx/nvn/totk_smaa_config.h": "totk_smaa_config.h",
+    "games/totk/third_party/d2r_gfx/gfx/nvn/totk_smaa_shader.h": "totk_smaa_shader.h",
+    "games/totk/third_party/d2r_gfx/gfx/nvn/totk_fxaa_shader.h": "totk_fxaa_shader.h",
+    "games/totk/third_party/d2r_gfx/gfx/nvn/totk_fxaa_quality.h": "totk_fxaa_quality.h",
+    "games/totk/third_party/d2r_gfx/gfx/nvn/totk_spatial_aa_options.h": "totk_spatial_aa_options.h",
+    "games/totk/third_party/smaa/AreaTex.h": "AreaTex.h",
+    "games/totk/third_party/smaa/SearchTex.h": "SearchTex.h",
+    "games/totk/third_party/smaa/LICENSE.txt": "smaa-license.txt",
+    "games/totk/third_party/fxaa/LICENSE.txt": "fxaa-license.txt",
+    "games/odyssey/third_party/d2r_gfx/gfx/tex/nvn_bctc.metal": "odyssey-symlink.txt",
+    "shared/third_party/d2r_gfx/gfx/tex/nvn_bctc.metal": "nvn_bctc.metal"
+  }
+}
