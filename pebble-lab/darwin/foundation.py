@@ -13,6 +13,7 @@ import struct
 import time
 
 from image import require
+from world_codec import WorldCodec
 from unicorn.arm64_const import (UC_ARM64_REG_D0 as D0, UC_ARM64_REG_X1 as X1,
     UC_ARM64_REG_X8 as RESULT, UC_ARM64_REG_X20 as SELF, UC_ARM64_REG_X21 as ERROR)
 
@@ -128,7 +129,7 @@ PREPARE = {
 
 
 class Foundation:
-    functions = SQL | set(META) | set(QOS_VALUES) | {
+    functions = SQL | set(META) | set(QOS_VALUES) | WorldCodec.functions | {
         APPEND, APPEND_DIR, BRIDGE_URL, PATH, ARRAY, UTF8, ENC_UTF8, CONTENTS, OPTIONS,
         SPACES, TRIM, CONTAINS, COMPONENTS, REPLACE, FORMAT, PRINT,
         FILE_URL, PARENT, EXTENSION, LAST, STEM, ARGUMENTS, NS_NOT_FOUND,
@@ -142,9 +143,11 @@ class Foundation:
     def __init__(self, vm):
         self.vm = vm
         self.abi = vm.abi
+        self.world = WorldCodec(self)
         self.abi.layout.update(LAYOUT)
         self.abi.layout.setdefault('s4Int8V', (1, 1, 0, 0))
         self.data = {'_$s' + FREQ + '7inherityA2EmFWC': vm.bytes(bytes(4))}
+        self.data.update(self.world.data)
         # Opaque identities consumed only by _format. Never call through these.
         self.data.update({name: vm.alloc(8) for name in VARARG.values()})
         self.manager = self.main_queue = 0
@@ -415,6 +418,8 @@ class Foundation:
 
     def call(self, name, a=0, b=0, c=0, d=0, e=0, f=0, *rest):
         vm, abi = self.vm, self.abi
+        if name in self.world.functions:
+            return self.world.call(name, a, b, c, d, e)
         if name in SQL:
             return self._sqlite(name[8:], a, b, c, d, e)
         if name in META:

@@ -1,7 +1,7 @@
 """Diagnose a real signed app, stopping at the first unimplemented dependency."""
 from pathlib import Path
 from collections import Counter
-from runtime import Darwin,PC,u,executable,BASE
+from runtime import Darwin,PC,u,executable,BASE,EventLoopReady
 import sys,hashlib,json
 
 def category(name):
@@ -25,18 +25,26 @@ def diagnose(path):
           'distinct imports',info['imports'],'unresolved',len(vm.missing),info['groups'])
     print('matching symbols:',[s for s in im.symbols if any(x in s for x in ('mix32','hash2','hash3','RandomXV4next','_main'))][:13])
     try:
-        result=vm.main([exe.name])
-        info['exit']=result
-        print('LC_MAIN exit',result)
+        try:
+            result=vm.main([exe.name])
+            info['exit']=result
+            print('LC_MAIN exit',result)
+        except EventLoopReady:
+            from event_loop import Display
+            display=Display(vm)
+            display.start()
+            info['display']=display.report()
+            info['guestFrame']=vm.encoder.last
+            print('LC_MAIN reached MTKView present',info['display'])
     except (u.UcError,ValueError,NotImplementedError,KeyError,RuntimeError) as e:
         info['stop']=str(e)
         print('STOP',type(e).__name__,str(e))
     finally:
         info.update(blocks=len(vm.blocks),events=dict(vm.events),pc=hex(vm.uc.reg_read(PC)),trace=vm.trace)
-        print('blocks',info['blocks'],'pc',info['pc'],'trace',vm.trace[-3:],'events',info['events'])
+        print('blocks',info['blocks'],'pc',info['pc'],'trace',vm.trace[-3:],'events',sum(vm.events.values()))
         vm.close()
     (BASE/'out'/(exe.name+'-imports.json')).write_text(json.dumps(info,indent=2),encoding='utf-8')
-    return 'stop' not in info and info['exit']==0
+    return 'stop' not in info and (info.get('exit')==0 or info.get('display',{}).get('frames',0)>0)
 
 if __name__=='__main__':
     results=[diagnose(p) for p in sys.argv[1:]]

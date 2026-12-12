@@ -138,7 +138,8 @@ class Darwin:
             syms+=list(self.callbacks.functions)+['swift_stdlib_random']
             syms+=sorted(self.cg.functions)
             syms+=list(LIBM)+['lab_event_loop']
-            syms+=['object_getClass','fflush','$s6Darwin6stdoutSpySo7__sFILEVGvg','memcmp','memset_pattern16']
+            syms+=['object_getClass','fflush','$s6Darwin6stdoutSpySo7__sFILEVGvg','memcmp','memset_pattern16',
+                   'CGRectGetHeight']
             self.stdout_file=self.alloc(152)
             syms=list(dict.fromkeys(syms))
         stubs={'_'+s:GATE+4*i for i,s in enumerate(syms)}
@@ -393,6 +394,8 @@ class Darwin:
     def service(self,name,a,b,c,d,*rest):
         if self.frameworks:
             if name in self.cg.functions:return self.cg.call(name,a,b,c,d,*rest)
+            if name=='CGRectGetHeight':
+                return self.kit._return_doubles(abs(self.kit._doubles(4)[3]))
             if name=='object_getClass':return self.objc.class_of(a) if a else 0
             if name=='$s6Darwin6stdoutSpySo7__sFILEVGvg':return self.stdout_file
             if name=='fflush':
@@ -517,16 +520,6 @@ class Darwin:
             require(STACK<=end-size<=end<=STACK+0x200000,'guest stack overflow')
             return
         if self._batch:
-            # The common copy-on-write query only reads x0. Use the same
-            # Swift reference table as the full call, without materializing
-            # eight unused arguments and a formatted stack trace each time.
-            if self.frameworks and name=='swift_isUniquelyReferenced_nonNull_native':
-                err=self._batch(self._arg_ids,self._arg_ptrs,1)
-                if err:raise u.UcError(err)
-                self._arg_values[0]=self.abi.unique(self._arg_values[0])
-                err=uc._do_reg_write_batch(self._arg_ids,self._arg_ptrs,1)
-                if err:raise u.UcError(err)
-                return
             err=self._batch(self._arg_ids,self._arg_ptrs,9)
             if err:raise u.UcError(err)
             args=self._arg_values[:8]

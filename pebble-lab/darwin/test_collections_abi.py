@@ -259,6 +259,31 @@ def object_array(vm):
 if __name__ == '__main__':
     vm = Darwin(sys.argv[1] if len(sys.argv) > 1 else APP, diagnostic=True)
     try:
+        abi=vm.abi
+        addr=abi.symbols['_swift_isUniquelyReferenced_nonNull_native']
+        p=abi.array('Si',2,2)
+        for q in (0,abi.empty['array'],p):
+            assert vm.call(addr,q)==abi.unique(q)
+        for delta in (1,1,-1,-1,-1):
+            abi.ref(p,delta)
+            assert vm.call(addr,p)==abi.unique(p)
+        print('PASS native COW import agrees with reference counts')
+        p=abi.array('Si',1,1)
+        hold=abi.symbols['_swift_unownedRetain']
+        promote=abi.symbols['_swift_unownedRetainStrong']
+        drop=abi.symbols['_swift_unownedRelease']
+        assert vm.call(hold,p)==p and vm.swift[p]==1
+        assert vm.call(promote,p)==p and vm.swift[p]==2
+        abi.ref(p,-2)
+        try:
+            vm.call(promote,p)
+        except ValueError as exc:
+            assert 'expired' in str(exc)
+        else:
+            raise AssertionError('expired unowned reference was revived')
+        vm.call(drop,p)
+        assert p not in abi.unowned
+        print('PASS unowned lifetime, promotion and expiration')
         recipe_delete(vm)
         string_bridge(vm)
         random_pick(vm)

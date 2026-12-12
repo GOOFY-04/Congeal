@@ -16,6 +16,10 @@ def exercise(vm):
     abi = vm.abi
     string = next(x for x in abi.extensions if isinstance(x, StringABI))
     reg = abi.reg
+    for sample in ('A','§','あ','🗻','中abc','a long UTF-8 string with 🌱'):
+        first = vm.call('_$sSlsE5first7ElementQzSgvgSS17UnicodeScalarViewV_Tg5',*abi.string(sample))
+        check(first==ord(sample[0]), 'guest first Unicode scalar')
+    print('PASS original ARM64 first Unicode scalar, inline and heap strings')
 
     def run(prefix, *args):
         key, = [f for f in string.functions if f.startswith(prefix)]

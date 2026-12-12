@@ -89,7 +89,7 @@ class AppKit:
     classes = frozenset("""
         NSApplication NSMenu NSMenuItem NSString NSWindow NSNotification
         NSProcessInfo NSLock NSBundle NSDictionary NSArray NSNumber AVAudioEngine
-        NSDateFormatter NSRunLoop NSRegularExpression NSTextCheckingResult
+        NSDateFormatter NSRunLoop NSRegularExpression NSTextCheckingResult NSEvent
     """.split())
 
     def __init__(self, vm):
@@ -215,6 +215,9 @@ class AppKit:
         return NotImplemented
 
     def _app(self, p, v, op, a):
+        if op == 'terminate:':
+            v['terminationRequested'] = True
+            return 0
         if op == 'setDelegate:':
             # AppKit keeps a weak reference. Delegate lifetime remains guest-owned.
             require(not a or a in self.vm.objects, 'invalid application delegate')
@@ -268,6 +271,21 @@ class AppKit:
             return NotImplemented
         if op in ('frame', 'bounds', 'drawableSize'):
             return self._return_doubles(*v[op])
+        if op == 'window':
+            window = v.get('window', 0)
+            return window if window in self.vm.objects else 0
+        if op == 'convertPoint:fromView:':
+            # Pebble's GameView is the unflipped content view of its window.
+            # NSPoint uses d0/d1 while the source object remains in x2.
+            x, y = self._doubles(2)
+            if a == p:
+                return self._return_doubles(x, y)
+            if a:
+                return NotImplemented
+            bx, by, bw, bh = v['bounds']
+            fx, fy, fw, fh = v['frame']
+            require(fw and fh, 'zero-size GameView')
+            return self._return_doubles(bx + (x-fx)*bw/fw, by + (y-fy)*bh/fh)
         names = ('device', 'delegate', 'colorPixelFormat', 'depthStencilPixelFormat',
                  'preferredFramesPerSecond', 'framebufferOnly', 'paused', 'enableSetNeedsDisplay')
         if op == 'isPaused':
@@ -345,6 +363,16 @@ class AppKit:
             return p
         if kind == 'NSApplication':
             return self._app(p, v, op, a)
+        if kind == 'NSEvent':
+            if op == 'locationInWindow' and 'locationInWindow' in v:
+                return self._return_doubles(*v['locationInWindow'])
+            if op in ('keyCode', 'modifierFlags', 'buttonNumber', 'clickCount', 'isARepeat'):
+                return int(v.get(op, 1 if op == 'clickCount' else 0))
+            if op in ('characters', 'charactersIgnoringModifiers'):
+                text = v.get(op, '\x1b' if v.get('keyCode') == 53 else None)
+                return self.nsstring(text, True) if text is not None else 0
+            if op in ('deltaX', 'deltaY') and op in v:
+                return self._return_doubles(v[op])
         if kind == 'NSRegularExpression':
             return self._regex(p, v, op, a, b, c, rest)
         if kind == 'NSTextCheckingResult':
@@ -474,6 +502,9 @@ class AppKit:
                 return 0
             if op == 'alphaValue':
                 return self._return_doubles(v['alphaValue'])
+            if op == 'backingScaleFactor':
+                # Host coordinates have already been mapped to guest pixels.
+                return self._return_doubles(1.)
             if op == 'frame':
                 return self._return_doubles(*v['frame'])
             if op in ('styleMask', 'backingType'):
@@ -498,7 +529,13 @@ class AppKit:
                 v[op[3].lower()+op[4:-1]] = a
                 return 0
             if op == 'setContentView:':
+                old = self.vm.objects.get(v.get('contentView', 0))
+                new = self.vm.objects.get(a)
                 self._set_object(v, 'contentView', a)
+                if old and isinstance(old[1], dict):
+                    old[1].pop('window', None)
+                if new and isinstance(new[1], dict):
+                    new[1]['window'] = p
                 return 0
             if op == 'makeFirstResponder:':
                 if a and a not in self.vm.objects:

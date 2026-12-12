@@ -1,12 +1,13 @@
 """One optional Win32 preview of a guest NSWindow, owned by the calling thread.
 
-The host displays only supplied BGRA readbacks. It does not synthesize frames,
-drive guest gameplay or forward keyboard and mouse events to the application.
+The host displays only supplied BGRA readbacks. Optional local window input is
+queued here and delivered by the caller between guest invocations.
 """
 import ctypes as ct
 import math
 import threading
 import time
+from collections import deque
 from ctypes import wintypes as w
 
 from image import require
@@ -18,6 +19,8 @@ WS_OVERLAPPEDWINDOW = 0x00cf0000
 WS_EX_LAYERED = 0x80000
 WM_PAINT, WM_CLOSE, WM_COMMAND, WM_KEYDOWN = 15, 16, 0x111, 0x100
 WM_DESTROY, WM_SIZE, WM_ERASEBKGND, WM_QUIT = 2, 5, 20, 18
+WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x200, 0x201, 0x202
+WM_CAPTURECHANGED, WM_KILLFOCUS, WM_KEYUP = 0x215, 8, 0x101
 
 
 class Class(ct.Structure):
@@ -83,6 +86,9 @@ bind(user, 'PeekMessageW', B, ct.POINTER(w.MSG), w.HWND, U, U, U)
 bind(user, 'TranslateMessage', B, ct.POINTER(w.MSG))
 bind(user, 'DispatchMessageW', LRESULT, ct.POINTER(w.MSG))
 bind(user, 'GetKeyState', ct.c_short, I)
+bind(user, 'SetCapture', w.HWND, w.HWND)
+bind(user, 'GetCapture', w.HWND)
+bind(user, 'ReleaseCapture', B)
 bind(user, 'MsgWaitForMultipleObjectsEx', w.DWORD, w.DWORD, P, w.DWORD, w.DWORD, w.DWORD)
 bind(gdi, 'PatBlt', B, w.HDC, I, I, I, I, w.DWORD)
 bind(gdi, 'StretchDIBits', I, w.HDC, I, I, I, I, I, I, I, I, P, ct.POINTER(Bitmap), U, w.DWORD)
@@ -105,6 +111,10 @@ class Window:
         self._frame = None
         self._position = None
         self.closed = False
+        self.input_enabled = False
+        self.events = deque(maxlen=256)
+        self._pressed = None
+        self._esc = False
 
     def _thread(self):
         require(threading.get_ident() == self._owner, 'preview must use its creating thread')
@@ -215,6 +225,71 @@ class Window:
             checked(user.UpdateWindow(self.hwnd))
             self._thread()
 
+    def _viewport(self, width, height):
+        info = self._frame[1]
+        scale = min(width/info.width, height/-info.height)
+        dw, dh = max(1, round(info.width*scale)), max(1, round(-info.height*scale))
+        return (width-dw)//2, (height-dh)//2, dw, dh
+
+    def _drawable_point(self, width, height, lp, clamp=False):
+        """Invert the same integer letterbox rectangle used by StretchDIBits."""
+        if not self._frame or width <= 0 or height <= 0:
+            return None
+        left, top, dw, dh = self._viewport(width, height)
+        x, y = ct.c_short(lp & 0xffff).value-left, ct.c_short((lp >> 16) & 0xffff).value-top
+        if not clamp and not (0 <= x < dw and 0 <= y < dh):
+            return None
+        info = self._frame[1]
+        return (max(0, min(info.width-1, x*info.width//dw)),
+                max(0, min(-info.height-1, y*-info.height//dh)))
+
+    def _input(self, hwnd, msg, wp, lp):
+        # Never enter Unicorn from a Win32 callback, including during capture
+        # changes or nested messages sent by SetCapture/ReleaseCapture.
+        if msg in (WM_KILLFOCUS, WM_CAPTURECHANGED):
+            if self._pressed is not None:
+                self.events.append(('mouseUp:', *self._pressed))
+                self._pressed = None
+            if msg == WM_KILLFOCUS:
+                if self._esc:
+                    self.events.append(('keyUp:', 53, 0))
+                    self._esc = False
+                if user.GetCapture() == hwnd:
+                    user.ReleaseCapture()
+            return False
+        if msg in (WM_KEYDOWN, WM_KEYUP) and wp == 0x1b:
+            down = msg == WM_KEYDOWN
+            if down != self._esc and not (down and lp & (1 << 30)):
+                self.events.append(('keyDown:' if down else 'keyUp:', 53, 0))
+                self._esc = down
+            return True
+        if msg not in (WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP):
+            return False
+        bounds = w.RECT()
+        checked(user.GetClientRect(hwnd, ct.byref(bounds)))
+        point = self._drawable_point(bounds.right, bounds.bottom, lp, self._pressed is not None)
+        if msg == WM_LBUTTONUP:
+            if self._pressed is not None:
+                self.events.append(('mouseUp:', *(point or self._pressed)))
+                self._pressed = None
+                if user.GetCapture() == hwnd:
+                    user.ReleaseCapture()
+        elif point is not None and msg == WM_LBUTTONDOWN:
+            if self._pressed is None:
+                self._pressed = point
+                self.events.append(('mouseDown:', *point))
+                if self._shown:
+                    user.SetCapture(hwnd)
+        elif point is not None:
+            selector = 'mouseMoved:'
+            if self._pressed is not None:
+                self._pressed = point
+                selector = 'mouseDragged:'
+            if self.events and self.events[-1][0] == selector:
+                self.events.pop()
+            self.events.append((selector, *point))
+        return True
+
     def _draw(self, dc, width, height):
         if width <= 0 or height <= 0:
             return
@@ -223,9 +298,7 @@ class Window:
             return
         data, info = self._frame
         src_w, src_h = info.width, -info.height
-        scale = min(width/src_w, height/src_h)
-        dw, dh = max(1, round(src_w*scale)), max(1, round(src_h*scale))
-        x, y = (width-dw)//2, (height-dh)//2
+        x, y, dw, dh = self._viewport(width, height)
         # Clear only the unused bands, keeping the previous frame visible
         # until the next one has been transferred.
         for rect in ((0, 0, x, height), (x+dw, 0, width-x-dw, height),
@@ -246,6 +319,8 @@ class Window:
 
     def _dispatch(self, hwnd, msg, wp, lp):
         try:
+            if self.input_enabled and self._input(hwnd, msg, wp, lp):
+                return 0
             if msg == WM_PAINT:
                 ps = Paint()
                 dc = checked(user.BeginPaint(hwnd, ct.byref(ps)))
@@ -296,6 +371,8 @@ class Window:
                 self._thread()
             if not self.hwnd or not self.visible or not self._alpha:
                 return
+            if self.input_enabled and self.events:
+                return
             remaining = end - time.monotonic() if end else 1.
             if remaining <= 0:
                 return
@@ -315,4 +392,7 @@ class Window:
             checked(user.UnregisterClassW(self._class, self._instance))
             self._instance = None
         self._proc = self._frame = None
+        self.events.clear()
+        self._pressed = None
+        self._esc = self.input_enabled = False
         self.closed = True

@@ -3,8 +3,9 @@ import ctypes as ct
 import struct
 from ctypes import wintypes as w
 
-from runtime import BASE, Darwin
-from window import Window, Bitmap, bind, checked, user, gdi, WM_COMMAND
+from runtime import BASE, Darwin, X0
+from window import (Window, Bitmap, bind, checked, user, gdi, WM_COMMAND, WM_KEYDOWN,
+                    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_KILLFOCUS)
 
 
 def check(value, reason):
@@ -40,6 +41,69 @@ def draw_offscreen(window):
         if bitmap:
             checked(gdi.DeleteObject(bitmap))
         checked(gdi.DeleteDC(dc))
+
+
+def input_translation(vm, preview, window):
+    """Inject only local messages into the hidden test object's handler."""
+    def point(x, y):
+        return (x & 0xffff) | ((y & 0xffff) << 16)
+
+    def send(obj, op, *args):
+        return vm.dispatch(False, obj, vm.objc.sel(op), *args, *([0]*(6-len(args))))
+
+    preview.present(bytes(16*9*4), 16, 9)
+    check(preview._drawable_point(160, 120, point(0, 14)) is None, 'letterbox ignored')
+    check(preview._drawable_point(160, 120, point(0, 15)) == (0, 0), 'top left')
+    check(preview._drawable_point(160, 120, point(159, 104)) == (15, 8), 'bottom right')
+    check(preview._drawable_point(180, 90, point(170, 45)) is None, 'right bar')
+    check(preview._drawable_point(180, 90, point(-1, 45), True) == (0, 4), 'signed capture x')
+    h = preview.hwnd
+    rect = w.RECT()
+    checked(user.GetClientRect(h, ct.byref(rect)))
+    x, y, width, height = preview._viewport(rect.right, rect.bottom)
+    center = point(x+width//2, y+height//2)
+    mapped = preview._drawable_point(rect.right, rect.bottom, center)
+    preview._dispatch(h, WM_MOUSEMOVE, 0, center)
+    check(not preview.events, 'input must be disabled by default')
+    preview.input_enabled = True
+    for msg, wp, lp in [
+        (WM_MOUSEMOVE, 0, point(x, y)), (WM_MOUSEMOVE, 0, center),
+        (WM_LBUTTONDOWN, 1, center), (WM_MOUSEMOVE, 1, point(x, y)),
+        (WM_LBUTTONUP, 0, point(-5, -9)), (WM_KEYDOWN, 27, 0),
+        (WM_KEYDOWN, 27, 1 << 30), (WM_KEYUP, 27, 0),
+        (WM_KEYDOWN, 27, 0), (WM_KILLFOCUS, 0, 0),
+    ]:
+        preview._dispatch(h, msg, wp, lp)
+    check(list(preview.events) == [
+        ('mouseMoved:', *mapped), ('mouseDown:', *mapped), ('mouseDragged:', 0, 0),
+        ('mouseUp:', 0, 0), ('keyDown:', 53, 0), ('keyUp:', 53, 0),
+        ('keyDown:', 53, 0), ('keyUp:', 53, 0),
+    ], 'input sequence')
+    preview.input_enabled = False
+    preview.events.clear()
+    vm.kit._return_doubles(0., 0., 640., 360.)
+    view = vm.objc.alloc_instance(vm.objc.cls('Pebble.GameView'))
+    vm.objc.view_super_init(view, 'initWithFrame:device:', 0)
+    send(window, 'setContentView:', view)
+    check(send(view, 'window') == window, 'missing owning NSWindow')
+    send(window, 'backingScaleFactor')
+    check(vm.kit._doubles(1) == [1.], 'drawable coordinates should be 1:1')
+    event = vm.obj('NSEvent', dict(locationInWindow=(320., 208.), keyCode=53, modifierFlags=0))
+    send(event, 'locationInWindow')
+    send(view, 'convertPoint:fromView:', 0)
+    check(vm.kit._doubles(2) == [320., 208.], 'point conversion through d0/d1')
+    check(send(event, 'keyCode') == 53 and not send(event, 'isARepeat'), 'escape key event')
+    check(vm.kit.string(send(event, 'characters')) == '\x1b', 'escape key character')
+    # Call the guest's real UI-space conversion. A detached controller uses
+    # the stock scale fallback of 1, and the height comes from CGRectGetHeight.
+    vm.uc.reg_write(X0 + 20, view)
+    fn, = [s for s in vm.image.symbols if 'GameViewC5uiPos' in s]
+    vm.call(fn, event)
+    check(vm.kit._doubles(2) == [320., 152.], 'guest coordinate conversion')
+    print('PASS ARM64 GameView.uiPos maps window point (320, 208) to UI point (320, 152)')
+    send(window, 'setContentView:', 0)
+    check(not send(view, 'window'), 'stale NSWindow link')
+    print('PASS mouse, Esc, focus loss, drawable coordinates, NSEvent and GameView bridge')
 
 
 def exercise(vm):
@@ -94,6 +158,8 @@ def exercise(vm):
             preview.reveal_preview()
             check(not user.IsWindowVisible(handle), 'headless preview was shown')
             draw_offscreen(preview)
+            if not i:
+                input_translation(vm, preview, guest)
             kit._return_doubles(1.)
             send(guest, 'setAlphaValue:')
             preview.run()

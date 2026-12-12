@@ -26,6 +26,7 @@ class SwiftABI:
         self.access={}
         self.immortal=set()
         self.weak={}
+        self.unowned={}
         self.deallocating=set()
         self.realizing=[]
         self.stack_objects=set()
@@ -72,6 +73,7 @@ class SwiftABI:
             swift_unknownObjectWeakInit swift_unknownObjectWeakAssign swift_unknownObjectWeakDestroy
             swift_unknownObjectWeakLoadStrong swift_weakInit swift_weakAssign swift_weakDestroy swift_weakLoadStrong
             swift_errorRetain swift_errorRelease swift_getWitnessTable swift_once swift_beginAccess swift_endAccess
+            swift_unownedRetain swift_unownedRetainStrong swift_unownedRelease
             swift_isUniquelyReferenced_native swift_isUniquelyReferenced_nonNull_native
             swift_isUniquelyReferenced_nonNull_bridgeObject
             $ss6HasherV5_hash4seed5bytes5countS2i_s6UInt64VSitFZ
@@ -108,6 +110,14 @@ class SwiftABI:
         self.layout['s28__ContiguousArrayStorageBaseC']=(8,8,0x10007,2045)
         self.ref_offsets['6Pebble9RGBAImageV']=(16,)
         self.ref_offsets['SS_SSSit']=(8,24)
+        # EntityRef is class-constrained. Its existential owns the object
+        # in word zero and carries a non-owning protocol witness in word one.
+        protocol='10PebbleCore9EntityRef'
+        descriptor=vm.image.symbols.get('_$s'+protocol+'Mp')
+        if descriptor:
+            self.descriptors[descriptor]=protocol
+            self.layout[protocol+'_p']=(16,16,0x10007,2045)
+            self.ref_offsets[protocol+'_p']=(0,)
         # Thick Swift functions consist of the entry PC and a retained context.
         # The function itself always executes as guest code.
         for signature in ('yyc','y10PebbleCore5WorldC_10PebbleCore15BlockEntityDataCtc',
@@ -169,6 +179,20 @@ class SwiftABI:
         return p
     def bind(self,stubs):
         self.symbols=stubs
+        # This import is called per color byte by the guest's animation
+        # interpolation. Run the query as ARM64 in our own import page.
+        # swift_initStackObject/allocate write 3 for a unique strong ref.
+        # Shared and immortal objects have different bits at +8. Keep the
+        # guarded Python path for the nullable and bridge-object variants.
+        from runtime import GATE
+        unique=GATE+0x8000
+        self.put(unique,'5I',
+                 0xb4000080, # cbz x0, ret
+                 0xf9400409, # ldr x9, [x0, #8]
+                 0xf1000d3f, # cmp x9, #3
+                 0x1a9f17e0, # cset w0, eq
+                 0xd65f03c0) # ret
+        stubs['_swift_isUniquelyReferenced_nonNull_native']=unique
         for name,ty in [('Bi64_', 's6UInt64V'),('Bi32_', 's6UInt32V'),('Bb','SO')]:
             stubs['_$s'+name+'WV']=self.get(self.meta(ty)-8)
         for name in sorted(set(self.vm.image.binds.values())):
@@ -187,7 +211,7 @@ class SwiftABI:
                 self.descriptors[stubs[name]]='s7CVarArg'
             if name in ('_$sSSSHsWP','_$sSayxGSTsMc','_$s8Dispatch0A13WorkItemFlagsVs10SetAlgebraAAMc',
                         '_$sSsSTsMc','_$sSsSysMc','_$sSSSysMc','_$sSSSlsMc','_$sSSSTsMc',
-                        '_$sSSs7CVarArg10FoundationMc',
+                        '_$sSSs7CVarArg10FoundationMc','_$sSiSzsMc',
                         '_$sSayxGSKsMc','_$sSayxGSlsMc','_$sSayxGSMsMc','_$sSis23CustomStringConvertiblesWP',
                         '_$ss5Int32Vs23CustomStringConvertiblesWP','_$ss6UInt32Vs23CustomStringConvertiblesWP',
                         '_$ss26DefaultStringInterpolationVs16TextOutputStreamsWP','_$sSSs25LosslessStringConvertiblesWP',
@@ -296,6 +320,7 @@ class SwiftABI:
         else:
             if self.vm.metal_abi and self.types.get(self.get(p))==ARR+'ySo9MTLBuffer_p3buf_Si5slicetG':
                 self.vm.metal_abi.destroy_staged(p)
+            self.put(p+8,'Q',0x100000003)
             del self.vm.swift[p]
         return p
     def unique(self,addr):
@@ -430,6 +455,12 @@ class SwiftABI:
             self.store_any(self.reg(8),vm.handle(a,'NSDictionary'))
             return 0
         if name=='swift_dynamicCast':
+            if self.types.get(c)=='SS8UTF8ViewV' and self.types.get(d)=='10Foundation15ContiguousBytes_p' and e==6:
+                # UTF8View can have non-contiguous backing. No conformance
+                # is installed, so Foundation must use the collection path.
+                owner=self.get(b+8)
+                if not owner>>63:self.ref(owner,-1)
+                return 0
             if self.types.get(c)!='yp' or e not in (0,2,4,6):
                 raise NotImplementedError('cast '+str(self.types.get(c,hex(c)))+' to '+str(self.types.get(d,hex(d))))
             source=self.get(b+24)
@@ -557,6 +588,18 @@ class SwiftABI:
             return vm.branch(b,c)
         if name=='swift_getWitnessTable':
             desc=self.descriptors.get(a,'')
+            # The two local WorldRecord conformances are consumed only by
+            # the Foundation bridge. Bind the actual guest metadata and
+            # witness descriptor instead of guessing a generic protocol.
+            if not desc:
+                base='_$s10PebbleCore11WorldRecordV'
+                syms=vm.image.symbols
+                for key in ('SEAAMc','SeAAMc'):
+                    if a and a==syms.get(base+key) and b==syms.get(base+'N'):
+                        self.local_type(syms[base+'Mn'])
+                        desc=(base+key)[1:]
+                        self.descriptors[a]=desc
+                        break
             require(desc.endswith('Mc') and b in self.types,'unimplemented witness '+hex(a)+' '+hex(b))
             if (a,b) not in self.tables:
                 ptr=vm.alloc(16);self.put(ptr,'QQ',a,b);self.tables[a,b]=ptr
@@ -593,6 +636,22 @@ class SwiftABI:
                 for i in range(b):self.ref(self.get(a+i*8),-1)
             elif not ty or self.layout[ty][2]&0x10000:raise NotImplementedError('arrayDestroy '+str(ty))
             return 0
+        if name.startswith('swift_unowned'):
+            # Unowned references never keep a value alive. Storage in this
+            # arena is not reused. A later promotion must check liveness.
+            if not a or a in self.immortal:return a
+            n=self.unowned.get(a,0)
+            if name=='swift_unownedRelease':
+                require(n>0,'unbalanced unowned release')
+                if n==1:del self.unowned[a]
+                else:self.unowned[a]=n-1
+                return 0
+            require(a in vm.swift and a not in self.deallocating,'expired Swift unowned reference')
+            if name=='swift_unownedRetainStrong':
+                require(n,'missing unowned reference')
+                return self.ref(a,1)
+            self.unowned[a]=n+1
+            return a
         if name.startswith(('swift_weak','swift_unknownObjectWeak')):
             op=name.split('eak')[-1]
             if op=='LoadStrong':
@@ -616,6 +675,7 @@ class SwiftABI:
             require(vm.swift.get(a)==1 and a not in self.immortal,'unknown/shared deallocation')
             if b:require(b<=vm.sizes.get(a,0),'class deallocation size')
             self.deallocating.discard(a)
+            self.put(a+8,'Q',0x100000003)
             del vm.swift[a]
             return 0
         if name.startswith('swift_') and ('retain' in name.lower() or 'release' in name.lower()):

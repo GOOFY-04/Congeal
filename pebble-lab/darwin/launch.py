@@ -182,7 +182,7 @@ def capture_title(vm, report):
     return raw
 
 
-def launch(check=False, title=True, visible=False, seconds=0):
+def launch(check=False, title=True, visible=False, seconds=0, continuous=False, menus=False):
     path = executable(APP)
     before = digest(path.read_bytes())
     require(before == EXPECTED, 'unexpected input binary, expected Actions 48993928041')
@@ -205,7 +205,7 @@ def launch(check=False, title=True, visible=False, seconds=0):
             status = dict(outcome='blocked', error=type(error).__name__, detail=str(error))
             if vm.trace and vm.trace[-1].startswith(('unresolved ', 'invalid guest')):
                 status['memory'] = vm.trace[-1]
-        print('LC_MAIN stopped', status, flush=True)
+        print('Launch status ', status, flush=True)
         report = snapshot(vm, status, start)
         report['display'] = display.report()
         if display.frames:
@@ -214,7 +214,9 @@ def launch(check=False, title=True, visible=False, seconds=0):
             target = BASE / 'out/arm64-frame.png'
             Image.frombytes('RGBA', (frame['width'], frame['height']), vm.encoder.frame, 'raw', 'BGRA').save(target)
             report['guestFrame']=dict(frame,image=target.name,bgraSHA256=digest(vm.encoder.frame))
-        if title:
+            report['menu']=display.menu()
+            print('ARM64 MTKView ', target, [b['label'] for b in report['menu']['buttons']])
+        if title and (check or not display.frames):
             try: raw = capture_title(vm, report)
             except (u.UcError, NotImplementedError, ValueError, RuntimeError) as error:
                 report['titleProbe'] = {'error':str(error)}
@@ -228,21 +230,72 @@ def launch(check=False, title=True, visible=False, seconds=0):
         print('Registries    ', {k:v['count'] for k,v in report['registries'].items()})
         m = report['metal']
         print('Metal         ', m.get('device'), m['pipelines'], 'pipelines,', len(m['textures']), 'textures')
-        print('Guest stop    ', status, report['pc'], report['lrSymbol'])
+        print('Guest state   ', status, report['pc'], report['lrSymbol'])
         print('Last call     ', report['recent'][-1:])
         print('Evidence      ', out)
         if check: verify(vm, report)
-        if visible and (display.frames or raw) and report['hasHWND']:
-            vm.window.visible=True
-            if display.frames:
-                vm.window.present(vm.encoder.frame,frame['width'],frame['height'])
-            else:
-                vm.window.present(raw,1280,720)
-                vm.window.reveal_preview()
-            vm.window.run(seconds)
+        try:
+            if menus:
+                report['navigation']=[]
+                test_navigation(display,report['navigation'])
+            if visible and (display.frames or raw) and report['hasHWND']:
+                vm.window.visible=True
+                if display.frames:
+                    vm.window.present(vm.encoder.frame,frame['width'],frame['height'])
+                    display.run(seconds,continuous)
+                else:
+                    vm.window.present(raw,1280,720)
+                    vm.window.reveal_preview()
+                    vm.window.run(seconds)
+            elif menus:
+                display.click('Quit Game')
+                require(vm.kit.snapshot().get('terminationRequested'), 'Quit Game did not request termination')
+                display.terminate()
+                print('PASS guest Quit Game and applicationWillTerminate:')
+        except (u.UcError, NotImplementedError, ValueError, RuntimeError) as error:
+            report['status']=dict(outcome='blocked', detail=str(error), phase=display.phase,
+                                  pc=hex(vm.uc.reg_read(PC)),lr=hex(vm.uc.reg_read(LR)),
+                                  caller=symbol(vm,vm.uc.reg_read(LR)), recent=list(vm.recent),
+                                  trace=vm.trace[-4:])
+            print('Session blocked',report['status'])
+            if check or menus:raise
+        finally:
+            report['session']=dict(display.report(),heapAllocated=vm.top-HEAP,
+                                   transitions=vm.transitions[-40:])
+            report['unchanged']=digest(path.read_bytes()) == before
+            out.write_text(json.dumps(report, indent=2), encoding='utf-8')
+            require(report['unchanged'], 'guest binary changed during session')
         return report
     finally:
         vm.close()
+
+
+def test_navigation(display, rows):
+    from PIL import Image
+    vm=display.vm
+    def shot(screen,filename):
+        display.draw()
+        menu=display.menu()
+        require(menu['screen'].endswith(screen), 'wrong menu after selection')
+        frame=vm.encoder.last
+        require(frame['status']==frame['blitStatus']==4,'navigation frame failed')
+        target=BASE/'out'/('arm64-'+filename+'.png')
+        Image.frombytes('RGBA',(frame['width'],frame['height']),vm.encoder.frame,'raw','BGRA').save(target)
+        rows.append(dict(menu,image=target.name,frame=display.frames,bgraSHA256=digest(vm.encoder.frame)))
+        print('PASS',screen,display.frames,target.name)
+    for label,screen in [('Singleplayer','WorldSelectScreen'), ('Credits','CreditsScreen'),('Options...','SettingsScreen')]:
+        display.click(label)
+        shot(screen,label.rstrip('.'))
+        if label=='Singleplayer':
+            display.click('Create New')
+            shot('WorldCreateScreen','Create')
+            display.escape()
+            display.draw()
+            require(display.menu()['screen'].endswith('WorldSelectScreen'),'Esc from world creation')
+        display.escape()
+        display.draw()
+        require(display.menu()['screen'].endswith('TitleScreen'),'Esc did not restore title')
+    print('PASS original GameView mouse, click and Escape')
 
 
 def verify(vm, r):
@@ -283,14 +336,29 @@ def verify(vm, r):
     require(title.get('status')==4 and title.get('blitStatus')==4 and
             [d['count'] for d in title['draws']]==[3,6], 'guest title encoder')
     print('PASS original ARM64 renderTitle on the initialized renderer')
+    require(r['status']['outcome']=='presented' and r['display']['frames']==1, 'guest did not present')
+    frame = r['guestFrame']
+    require(frame['status']==frame['blitStatus']==4 and (frame['width'],frame['height'])==(1440,810)
+            and [d['fragment'] for d in frame['draws']]==['title_fs','logo_fs','ui_fs']
+            and frame['draws'][-1]['count']>0, 'missing menu draw or failed GPU submission')
+    require([b['label'] for b in r['menu']['buttons']]==['Singleplayer','Credits','Options...','Quit Game'],
+            'missing title buttons')
+    require(r['display']['dispatchedBlocks']==6 and r['window']['alphaValue']==1 and
+            r['pendingMainQueueBlocks']==0,'window fallback')
+    require(atlas['width']==64 and atlas['height']==64 and len(m['decodedPNG'])>=1400 and
+            '784/789 tiles, 581 item icons, 25 animated' in r['stdout'], 'incomplete resource pack')
+    print('PASS application delegate, main queue, title buttons, MTKView present, 1440x810 GPU readback')
 
 
 if __name__ == '__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true', help='test startup through the renderer and separate title probe')
-    parser.add_argument('--window', action='store_true', help='display the guest title draw as a diagnostic preview')
+    parser.add_argument('--window', action='store_true', help='open a Win32 window for the original GameView')
+    parser.add_argument('--continuous', action='store_true', help='redraw even without input')
+    parser.add_argument('--menus', action='store_true', help='exercise menus using GameView events before showing the window')
     parser.add_argument('--seconds', type=float, default=0, help='close the preview after N seconds (default: manual)')
     options=parser.parse_args()
-    result = launch(check=options.check, visible=options.window, seconds=options.seconds)
-    if options.check: print('PASS launch prefix only. Full app status above.')
+    result = launch(check=options.check, visible=options.window, seconds=options.seconds,
+                    continuous=options.continuous, menus=options.menus)
+    if options.check: print('PASS original ARM64 startup and menu frame. World simulation not covered.')
     else: sys.exit(2 if result['status']['outcome']=='blocked' else result['status'].get('exit',0))
