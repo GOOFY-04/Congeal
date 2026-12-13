@@ -3,15 +3,19 @@ No guest pointers are passed to Windows Swift. Its DLL is used for scalar
 hashing and formatting Double values into a host-owned buffer.
 """
 import ctypes as ct
+from functools import lru_cache
 import os, struct, unicodedata, re
 from pathlib import Path
 from unicorn.arm64_const import UC_ARM64_REG_X0 as X, UC_ARM64_REG_X20 as SELF
 from appkit import swift_text, swift_words
 from image import require
+import swift_fast
 
 MASK=(1<<64)-1
 DICT='s18_DictionaryStorageC'
 ARR='s23_ContiguousArrayStorageC'
+PLAN='10PebbleCore13StructurePlanV'
+BE_VALUE='10PebbleCore7BEValueO'
 N='10Foundation12NotificationV'
 SPAWN='SS3mob_Sd6weightSi7minPackSi03maxD0t'
 class SwiftABI:
@@ -33,6 +37,8 @@ class SwiftABI:
         self.descriptors={}
         self.local_descriptors={v:k[3:-2] for k,v in vm.image.symbols.items()
                                 if k.startswith('_$s') and k.endswith('Mn')}
+        self.local_metadata={vm.image.symbols['_$s'+ty+'N']:p for p,ty in self.local_descriptors.items()
+                             if '_$s'+ty+'N' in vm.image.symbols}
         self.tables={}
         self.vwt_entries=['buffer_copy','destroy','copy','assign_copy','take','assign_take',
                           'enum_get','enum_store','enum_tag','enum_project','enum_inject']
@@ -44,7 +50,20 @@ class SwiftABI:
             'SS':(16,16,0x10007,4096),'SW':(16,16,7,0),'SO':(8,8,0x10007,2045),
             's6UInt16V_SSt':(24,24,0x10007,0),'SS_SSt':(32,32,0x30007,0),
             'SS_Sdt':(24,24,0x10007,0),
+            'SS_ypt':(48,48,0x30007,0),
+            'SS_SiSbt':(25,32,0x30007,0),
             'SS_SSSit':(40,40,0x30007,0), # (String,String,Int) PackUI sheet descriptors
+            'Si5count_Sd2mst':(16,16,7,0),
+            'SS3key_Si5count_Sd2mst5valuet':(32,32,0x30007,0),
+            'Si3key_10PebbleCore15BlockEntityDataC5valuet':(16,16,0x10007,0),
+            'SO5world_Si4timeyyc2fnt':(32,32,0x30007,0),
+            's5Int64V3key_10PebbleCore5ChunkC1cSi1dt':(24,24,0x10007,0),
+            's5SIMD3VySfG':(16,16,15,0),
+            's5SIMD4VySfG':(16,16,15,0),
+            's15CollectionOfOneVys5UInt8VG':(1,1,0,0),
+            's5SIMD3VySfG_A2Bt':(48,48,0x2000f,0),
+            's5SIMD4VySfG_A3Bt':(64,64,0x2000f,0),
+            '6Pebble10SectionGPUC3gpu_s5SIMD3VySfG3relSf4distt':(36,48,0x3000f,0),
             'SSSg':(16,16,0x10007,4095),
             's6UInt64V':(8,8,7,0),
             'yp':(32,32,0x30007,4096),'ypSg':(32,32,0x30007,4095),
@@ -73,7 +92,9 @@ class SwiftABI:
             swift_unknownObjectWeakInit swift_unknownObjectWeakAssign swift_unknownObjectWeakDestroy
             swift_unknownObjectWeakLoadStrong swift_weakInit swift_weakAssign swift_weakDestroy swift_weakLoadStrong
             swift_errorRetain swift_errorRelease swift_getWitnessTable swift_once swift_beginAccess swift_endAccess
+            _swift_stdlib_strtod_clocale
             swift_unownedRetain swift_unownedRetainStrong swift_unownedRelease
+            swift_isEscapingClosureAtFileLocation
             swift_isUniquelyReferenced_native swift_isUniquelyReferenced_nonNull_native
             swift_isUniquelyReferenced_nonNull_bridgeObject
             $ss6HasherV5_hash4seed5bytes5countS2i_s6UInt64VSitFZ
@@ -99,6 +120,9 @@ class SwiftABI:
         """.split())
         self.functions.update('lab_vwt_'+x for x in self.vwt_entries)
         self.lib=None
+        # Cache only pure scalar overloads keyed by their seed and all
+        # value bits. Pointer-based hashing must always see current bytes.
+        self.scalar_hash=lru_cache(maxsize=32768)(self.hashfn)
         from collections_abi import Collections
         from strings_abi import StringABI
         self.extensions=[Collections(self),StringABI(self)]
@@ -110,6 +134,14 @@ class SwiftABI:
         self.layout['s28__ContiguousArrayStorageBaseC']=(8,8,0x10007,2045)
         self.ref_offsets['6Pebble9RGBAImageV']=(16,)
         self.ref_offsets['SS_SSSit']=(8,24)
+        self.ref_offsets['SS_SiSbt']=(8,)
+        self.ref_offsets['SS_ypt']=(8,)
+        self.ref_offsets['Si3key_10PebbleCore15BlockEntityDataC5valuet']=(8,)
+        # ObjectIdentifier and the function PC are non-owning.
+        self.ref_offsets['SO5world_Si4timeyyc2fnt']=(24,)
+        self.ref_offsets['s5Int64V3key_10PebbleCore5ChunkC1cSi1dt']=(8,)
+        self.ref_offsets['SS3key_Si5count_Sd2mst5valuet']=(8,)
+        self.ref_offsets['6Pebble10SectionGPUC3gpu_s5SIMD3VySfG3relSf4distt']=(0,)
         # EntityRef is class-constrained. Its existential owns the object
         # in word zero and carries a non-owning protocol witness in word one.
         protocol='10PebbleCore9EntityRef'
@@ -172,7 +204,7 @@ class SwiftABI:
             self.put(table+(8*i if i<8 else 88+8*(i-8)),'Q',self.symbols['_lab_vwt_'+key])
         self.put(table+64,'QQII',sz,stride,flags,extra)
         p=self.vm.alloc(112)+16
-        kind=0x201 if name.endswith('O') else 0x301 if name.endswith('t') else 0x200
+        kind=0x202 if name.endswith('Sg') else 0x201 if name.endswith('O') else 0x301 if name.endswith('t') else 0x200
         self.put(p-8,'QQ',table,kind)
         self.metas[name]=p
         self.types[p]=name
@@ -193,23 +225,29 @@ class SwiftABI:
                  0x1a9f17e0, # cset w0, eq
                  0xd65f03c0) # ret
         stubs['_swift_isUniquelyReferenced_nonNull_native']=unique
+        swift_fast.install(self,stubs)
         for name,ty in [('Bi64_', 's6UInt64V'),('Bi32_', 's6UInt32V'),('Bb','SO')]:
             stubs['_$s'+name+'WV']=self.get(self.meta(ty)-8)
         for name in sorted(set(self.vm.image.binds.values())):
             if name.startswith('_$s') and name.endswith('N') and name[3:-1] in self.layout:
-                stubs[name]=self.meta(name[3:-1])-(8 if name=='_$sypN' else 0)
+                stubs[name]=self.meta(name[3:-1])-(8 if name in ('_$sypN','_$syXlN') else 0)
             if name.startswith('_$s') and name.endswith('Mn') and name[3:-2] in {*self.layout,ARR,DICT,'s11_SetStorageC','s17_NativeDictionaryV','s10_NativeSetV'}:
                 # Symbolic references consumed by the mangled-name reader only.
                 addr=self.vm.alloc(32)
                 self.descriptors[addr]=name[3:-2]
                 stubs[name]=addr
-            if name=='_$ss16PartialRangeFromVMn':
+            if name in ('_$ss5SIMD3VMn','_$ss5SIMD4VMn'):
                 stubs[name]=self.vm.alloc(32)
-                self.descriptors[stubs[name]]='s16PartialRangeFromV'
+                self.descriptors[stubs[name]]=name[3:-2]
+            if name in ('_$ss16PartialRangeFromVMn','_$ss15CollectionOfOneVMn'):
+                stubs[name]=self.vm.alloc(32)
+                self.descriptors[stubs[name]]=name[3:-2]
             if name=='_$ss7CVarArgMp':
                 stubs[name]=self.vm.alloc(32)
                 self.descriptors[stubs[name]]='s7CVarArg'
-            if name in ('_$sSSSHsWP','_$sSayxGSTsMc','_$s8Dispatch0A13WorkItemFlagsVs10SetAlgebraAAMc',
+            if name in ('_$sSSSHsWP','_$sxSgSHsSHRzlMc','_$sSayxGSTsMc','_$s8Dispatch0A13WorkItemFlagsVs10SetAlgebraAAMc',
+                        '_$sxSgSEsSERzlMc','_$sxSgSesSeRzlMc','_$sSayxGSEsSERzlMc','_$sSayxGSesSeRzlMc',
+                        '_$ss15CollectionOfOneVyxG10Foundation15ContiguousBytesADs5UInt8VRszlMc',
                         '_$sSsSTsMc','_$sSsSysMc','_$sSSSysMc','_$sSSSlsMc','_$sSSSTsMc',
                         '_$sSSs7CVarArg10FoundationMc','_$sSiSzsMc',
                         '_$sSayxGSKsMc','_$sSayxGSlsMc','_$sSayxGSMsMc','_$sSis23CustomStringConvertiblesWP',
@@ -243,6 +281,30 @@ class SwiftABI:
             require(0<=size<=stride<=1048576 and stride>0 and not flags&0x400000,
                     'incomplete layout '+ty)
             self.layout[ty]=(size,stride,flags,extra)
+            if ty=='10PebbleCore14EnchantmentDefV':
+                require((size,stride)==(120,120),'unexpected EnchantmentDef layout')
+                # Three strings, two closure contexts and a String? group.
+                self.ref_offsets[ty]=(8,24,56,80,96,112)
+            if ty=='10PebbleCore9ModelPartV':
+                require((size,stride)==(72,72),'unexpected ModelPart layout')
+                self.ref_offsets[ty]=(8,64)
+            if ty=='10PebbleCore13SectionMesherC8MaskDataV':
+                require((size,stride)==(48,48),'unexpected MaskData layout')
+                self.ref_offsets[ty]=(8,16,24)
+            if ty==BE_VALUE:
+                # BEValue.wxx reads the byte after the 16-byte payload.
+                # Only .str (tag 1) has a second-word object reference.
+                require((size,stride,extra)==(17,24,253),'unexpected BEValue layout')
+                self.ref_offsets[ty]=(8,)
+            if ty==PLAN:
+                # The guest's getEnumTagSinglePayload and optional destroy
+                # both use the String object's word at +8 for the nil case.
+                base=sym[prefix+'N']
+                require((size,stride)==(73,80) and extra>0 and
+                        [self.get(base+16+4*i,'I') for i in range(3)]==[0,16,24],
+                        'unexpected StructurePlan layout')
+                self.layout[ty+'Sg']=(size,stride,flags|0x200000,extra-1)
+                self.ref_offsets[ty]=self.ref_offsets[ty+'Sg']=(8,16)
             meta=sym.get(prefix+'N',sym.get(prefix+'Mf',0)+8)
             if meta>8 and self.get(meta-8)==w and self.get(meta+8)==addr:
                 self.types[meta]=ty
@@ -253,6 +315,12 @@ class SwiftABI:
             self.metas[ty]=p
             self.types[p]=ty
         return ty
+    def element_type(self,meta):
+        # Generic array imports can receive a direct metadata address even
+        # when the guest has never requested the type by mangled name.
+        if meta not in self.types and meta in self.local_metadata:
+            self.local_type(self.local_metadata[meta])
+        return self.types.get(meta)
     def decode_type(self,p,n):
         require(0<n<4096,'bad mangling size')
         s=bytes(self.uc.mem_read(p,n));i=0;out=''
@@ -282,7 +350,7 @@ class SwiftABI:
     def allocate(self,meta,size,mask):
         require(size>=16 and mask<=65535,'Swift object size or alignment')
         p=self.vm.alloc(size,max(16,mask+1))
-        self.put(p,'QQ',meta,3)
+        self.put(p,'Q',meta)
         self.vm.swift[p]=1
         return p
     def array(self,element,capacity,count=0):
@@ -316,7 +384,6 @@ class SwiftABI:
         require(rc>=0,'Swift over-release')
         if rc:
             self.vm.swift[p]=rc
-            self.put(p+8,'Q',((rc-1)<<33)|3)
         else:
             if self.vm.metal_abi and self.types.get(self.get(p))==ARR+'ySo9MTLBuffer_p3buf_Si5slicetG':
                 self.vm.metal_abi.destroy_staged(p)
@@ -337,7 +404,13 @@ class SwiftABI:
         # by NSJSONSerialization. Populate Swift's native hash buckets so
         # the unmodified guest performs the subsequent lookup and cast.
         require(depth<24,'JSON recursion limit')
-        if type(value)==bool:
+        if value is None:
+            # NSNull has object identity in an untyped JSON array.
+            obj=self.vm.foundation._new('NSNull',{})
+            self.put(ptr,'4Q',obj,0,0,self.meta('yXl'))
+        elif type(value)==float:
+            self.put(ptr,'dQQQ',value,0,0,self.meta('Sd'))
+        elif type(value)==bool:
             self.put(ptr,'4Q',int(value),0,0,self.meta('Sb'))
         elif isinstance(value,list):
             require(len(value)<=16384,'too many JSON items')
@@ -365,8 +438,28 @@ class SwiftABI:
                 self.store_any(self.get(p+56)+i*32,child,depth+1)
             self.put(p+16,'Q',len(value))
         else:raise NotImplementedError('unsupported JSON type '+type(value).__name__)
+    def active_offsets(self,ty,ptr):
+        if ty==PLAN+'Sg' and not self.get(ptr+8):return ()
+        if ty=='SS_ypt':
+            # The Any after the key holds 24 inline bytes plus metadata.
+            meta=self.get(ptr+40)
+            payload=self.types.get(meta)
+            if payload not in self.layout or self.layout[payload][0]>24:
+                raise NotImplementedError('unsupported String/Any payload '+str(payload or hex(meta)))
+            size,_,flags,_=self.layout[payload]
+            if not flags&0x10000:return (8,)
+            if payload in self.ref_offsets:
+                return (8,)+tuple(16+i for i in self.active_offsets(payload,ptr+16))
+            if size==8:return (8,16)
+            raise NotImplementedError('String/Any references '+payload)
+        if ty in (BE_VALUE,'SS_'+BE_VALUE+'t'):
+            off=0 if ty==BE_VALUE else 16
+            tag=self.get(ptr+off+16,'B')
+            require(tag<3,'invalid BEValue tag')
+            if tag!=1:return (8,) if off else ()
+        return self.ref_offsets[ty]
     def value_op(self,op,a,b,c,d):
-        meta=b if op=='destroy' else d if op=='enum_store' else c
+        meta=b if op in ('destroy','enum_tag','enum_project') else d if op=='enum_store' else c
         ty=self.types.get(meta)
         if not ty:raise NotImplementedError('VWT '+op+' '+hex(meta))
         sz,_,flags,_=self.layout[ty]
@@ -390,6 +483,13 @@ class SwiftABI:
                 self.put(a,'Q',0)
                 return a
             raise NotImplementedError('non-default Locale '+op)
+        if ty==PLAN+'Sg':
+            if op=='enum_tag':return int(not self.get(a+8))
+            if op=='enum_project':return 0
+            if op=='enum_inject':
+                require(b in (0,1),'invalid optional tag')
+                if b:self.uc.mem_write(a,bytes(sz))
+                return 0
         if op=='enum_inject':
             require(ty.endswith('AutoreleaseFrequencyO') and b<3,'enum tag')
             self.put(a,'B',b);return 0
@@ -403,11 +503,12 @@ class SwiftABI:
                     raise NotImplementedError('out-of-line Any '+payload)
                 if delta<0:self.value_op('destroy',ptr,actual,0,0)
                 else:
-                    for off in self.ref_offsets.get(payload,(0,) if self.layout[payload][2]&0x10000 else ()):
+                    for off in (self.active_offsets(payload,ptr) if payload in self.ref_offsets else
+                                (0,) if self.layout[payload][2]&0x10000 else ()):
                         ref=self.get(ptr+off)
                         if not ref>>63:self.ref(ref,1)
                 return
-            offsets=self.ref_offsets.get(ty,(0,) if ty==N or sz==8 else None)
+            offsets=self.active_offsets(ty,ptr) if ty in self.ref_offsets else (0,) if ty==N or sz==8 else None
             if offsets is None:raise NotImplementedError(op+' '+ty)
             for off in offsets:
                 ref=self.get(ptr+off)
@@ -430,6 +531,23 @@ class SwiftABI:
                 if result is NotImplemented:raise NotImplementedError(name)
                 return result
         if name.startswith('lab_vwt_'):return self.value_op(name[8:],a,b,c,d)
+        if name=='_swift_stdlib_strtod_clocale':
+            # Windows swiftCore has the same two-argument shim. Its result
+            # is a pointer into the host copy, never a guest address.
+            text=vm.text(a).encode('utf-8')
+            src=ct.create_string_buffer(text)
+            result=ct.c_double()
+            if self.lib is None:
+                self.lib=ct.CDLL(str(Path(__file__).resolve().parents[1]/'build/swiftCore.dll'))
+            fn=self.lib._swift_stdlib_strtod_clocale
+            fn.argtypes=[ct.c_char_p,ct.POINTER(ct.c_double)]
+            fn.restype=ct.c_void_p
+            end=fn(src,ct.byref(result))
+            if not end:return 0
+            consumed=end-ct.addressof(src)
+            require(0<=consumed<=len(text),'invalid numeric end pointer')
+            self.put(b,'d',result.value)
+            return a+consumed
         if name=='$ss13_decodeScalar_10startingAts7UnicodeO0B0V_Si12scalarLengthtSRys5UInt8VG_SitF':
             require(c<b and a and b<=1<<32, 'UTF-8 scalar out of bounds')
             lead=self.get(a+c,'B')
@@ -452,7 +570,7 @@ class SwiftABI:
             bits=a.bit_length()-6
             return (a+(1<<bits)-1)>>bits
         if name=='$ss018_bridgeAnyObjectToB0yypyXlSgF':
-            self.store_any(self.reg(8),vm.handle(a,'NSDictionary'))
+            self.store_any(self.reg(8),vm.foundation.json_object(a))
             return 0
         if name=='swift_dynamicCast':
             if self.types.get(c)=='SS8UTF8ViewV' and self.types.get(d)=='10Foundation15ContiguousBytes_p' and e==6:
@@ -464,10 +582,29 @@ class SwiftABI:
             if self.types.get(c)!='yp' or e not in (0,2,4,6):
                 raise NotImplementedError('cast '+str(self.types.get(c,hex(c)))+' to '+str(self.types.get(d,hex(d))))
             source=self.get(b+24)
+            if d==vm.objc.cls('NSNumber') and self.types.get(source) in ('Si','Sd','Sb'):
+                fmt={'Si':'q','Sd':'d','Sb':'?'}[self.types[source]]
+                self.put(a,'Q',vm.foundation._new('NSNumber',self.get(b,fmt)))
+                return 1
             require(source in self.types and d in self.types,'unknown cast type')
             if source==d:
                 self.value_op('take' if e&4 else 'copy',a,b,d,0)
                 return 1
+            if self.types[source]=='SayypG' and self.types[d] in ('SaySDySSypGG','SaySSG'):
+                # JSONSerialization returns [Any]. Swift's conditional cast
+                # succeeds only if every element has the requested type.
+                element=self.types[d][3:-1]
+                src=self.get(b)
+                n=self.get(src+16)
+                require(n<=16384,'oversized JSON array cast')
+                meta=self.meta(element)
+                if all(self.get(src+32+32*i+24)==meta for i in range(n)):
+                    dst=self.array(element,n,n) if n else self.empty['array']
+                    for i in range(n):
+                        self.value_op('copy',dst+32+i*self.layout[element][1],src+32+32*i,meta,0)
+                    self.put(a,'Q',dst)
+                    if e&4:self.value_op('destroy',b,source,0,0)
+                    return 1
             if e&2:self.value_op('destroy',b,source,0,0)
             return 0
         if name=='$sSqMa':
@@ -551,6 +688,10 @@ class SwiftABI:
             return self.meta(ty)
         if name=='swift_getObjCClassMetadata' or name=='swift_getObjCClassFromMetadata':
             require(a in vm.objc.records,'unknown ObjC metadata')
+            if a==vm.objc.cls('NSNumber'):
+                self.types[a]='So8NSNumberC'
+                self.metas['So8NSNumberC']=a
+                self.layout['So8NSNumberC']=(8,8,0x10007,2045)
             return a
         if name=='swift_getObjectType':
             return vm.objc.class_of(a) or self.get(a)
@@ -576,10 +717,11 @@ class SwiftABI:
                     if address==a and flags&0x20 and (flags|c)&1:
                         raise RuntimeError('conflicting Swift memory access at '+hex(a))
             self.access[b]=(a,c)
+            if c&1:swift_fast.sync_writers(self)
             return 0
         if name=='swift_endAccess':
             require(a in self.access,'unbalanced Swift endAccess')
-            del self.access[a]
+            if self.access.pop(a)[1]&1:swift_fast.sync_writers(self)
             return 0
         if name=='swift_once':
             if self.get(a)==MASK:return 0
@@ -588,11 +730,16 @@ class SwiftABI:
             return vm.branch(b,c)
         if name=='swift_getWitnessTable':
             desc=self.descriptors.get(a,'')
-            # The two local WorldRecord conformances are consumed only by
+            # These local Codable conformances are consumed only by
             # the Foundation bridge. Bind the actual guest metadata and
             # witness descriptor instead of guessing a generic protocol.
             if not desc:
-                base='_$s10PebbleCore11WorldRecordV'
+                local=self.element_type(b)
+                if local not in ('10PebbleCore11WorldRecordV','10PebbleCore10EntityDataV',
+                                 '10PebbleCore9ItemStackC','10PebbleCore12ActiveEffectV',
+                                 '10PebbleCore15BlockEntityDataC'):
+                    raise NotImplementedError('unknown Swift witness '+hex(a)+' for '+str(local))
+                base='_$s'+local
                 syms=vm.image.symbols
                 for key in ('SEAAMc','SeAAMc'):
                     if a and a==syms.get(base+key) and b==syms.get(base+'N'):
@@ -606,7 +753,7 @@ class SwiftABI:
             return self.tables[a,b]
         if name.startswith('swift_arrayInit'):
             if not c:return a
-            ty=self.types.get(d)
+            ty=self.element_type(d)
             if not ty:raise NotImplementedError('arrayInit element '+hex(d))
             _,stride,flags,_=self.layout[ty]
             require(c*stride<=16*1024**2,'array too large')
@@ -614,7 +761,7 @@ class SwiftABI:
             if flags&0x10000 and name.endswith('Copy'):
                 if ty in self.ref_offsets:
                     for i in range(c):
-                        for off in self.ref_offsets[ty]:
+                        for off in self.active_offsets(ty,b+i*stride):
                             ptr=struct.unpack_from('<Q',buf,i*stride+off)[0]
                             if not ptr>>63:self.ref(ptr,1)
                 elif stride==8:
@@ -623,13 +770,13 @@ class SwiftABI:
             self.uc.mem_write(a,buf)
             return a
         if name=='swift_arrayDestroy':
-            ty=self.types.get(c)
+            ty=self.element_type(c)
             require(b<=1048576,'invalid array count')
             if not b:return 0
             if ty in self.ref_offsets:
                 for i in range(b):
                     pos=a+i*self.layout[ty][1]
-                    for off in self.ref_offsets[ty]:
+                    for off in self.active_offsets(ty,pos):
                         ptr=self.get(pos+off)
                         if not ptr>>63:self.ref(ptr,-1)
             elif ty and self.layout[ty][2]&0x10000 and self.layout[ty][1]==8:
@@ -660,6 +807,11 @@ class SwiftABI:
             ptr=0 if op=='Destroy' else b
             self.weak[a]=ptr
             self.put(a,'Q',ptr);return a
+        if name=='swift_isEscapingClosureAtFileLocation':
+            # withoutActuallyEscaping checks that the temporary closure
+            # context is unique again after dispatch_sync releases its copy.
+            require(a in vm.swift and a not in self.deallocating,'invalid closure lifetime')
+            return int(vm.swift[a]!=1)
         if name.startswith('swift_isUniquelyReferenced'):
             return self.unique(a)
         if name=='swift_retainCount':return vm.swift.get(a,0)
@@ -684,13 +836,13 @@ class SwiftABI:
             if not (name.startswith('swift_bridge') and a>>63):self.ref(a,n if inc else -n)
             return a if inc else 0
         if name.startswith('$sSa28_allocateBuffer'):
-            if b not in self.types:raise NotImplementedError('array element metadata '+hex(b))
+            if not self.element_type(b):raise NotImplementedError('array element metadata '+hex(b))
             return self.array(self.types[b],a)
         if name=='$sSaMa':
             return self.pair(self.meta('Say'+self.types[b]+'G'),0)
         if name.startswith('$ss6HasherV5_hash'):
             require('count' not in name or c<=8,'too many hash bytes')
-            return self.hashfn(name,*((a,b,c) if 'count' in name else (a,b)))
+            return self.scalar_hash(name,*((a,b,c) if 'count' in name else (a,b)))
         if name=='$ss6HasherV5_seedABSi_tcfC':
             self.hashers[self.reg(8)]=(a,bytearray());return 0
         if name=='$sSS4hash4intoys6HasherVz_tF':

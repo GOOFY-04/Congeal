@@ -240,6 +240,17 @@ fn record(q: &Handle, cb: &rt::CommandBuffer, active: &mut Active, r: &Record) -
             _ => return Err("wrong command in compute encoder".into()),
         },
         Active::R(g) => match op {
+            DepthState => {
+                let mut desc = rt::DepthStencilDescriptor::default();
+                desc.depth_compare_function = r.n(0)?.try_into().map_err(describe)?;
+                desc.depth_write_enabled = a[1] != 0;
+                let state = q.ctx.dev.new_depth_stencil_state(&desc);
+                g.set_depth_stencil_state(Some(&state))
+            }
+            DepthBias => {
+                g.set_depth_bias(f[0] as f32, f[1] as f32, f[2] as f32);
+                Ok(())
+            }
             UseRender => g.set_render_pipeline_state(resource!(Render, r.a)),
             VertexBuffer => g.set_vertex_buffer(maybe!(Buffer), a[0], i),
             FragmentBuffer => g.set_fragment_buffer(maybe!(Buffer), a[0], i),

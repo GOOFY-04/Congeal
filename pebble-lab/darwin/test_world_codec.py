@@ -4,7 +4,7 @@ import sys
 
 from runtime import BASE, Darwin
 from foundation import RESULT, SELF, X1
-from world_codec import ENCODE, DECODE, WORLD
+from world_codec import ENCODE, DECODE, WORLD, ENTITY, EFFECT
 from test_foundation import SAVE, check
 
 FIND = '_$ss22__RawDictionaryStorageC4findys10_HashTableV6BucketV6bucket_Sb5foundtxSHRzlFSS_Tg5'
@@ -15,6 +15,24 @@ def run(path):
     vm = Darwin(path, frameworks=True, diagnostic=True)
     try:
         abi, fs = vm.abi, vm.foundation
+        item=dict(id=98,count=3,damage=2,label='测试',ench=[dict(id='test',lvl=1)],
+                  data=dict(charged=False,potion='test',trim=dict(pattern='A',material='B'),
+                            contents=[None,dict(id=7,count=1,damage=0,ench=[],data={})],
+                            priorWork=8,repairUnits=4,flight=2,sherds=['one','two'],lodestone=[-1,2,3,0]))
+        record=dict(type='container',x=-7,y=-51,z=98,items=[item,None],sherds=['hello',None],
+                    times=[0,1,2],glowing=False,lootSeed=-23,progress=0.75,lines=['测试'],item=item)
+        ptr=fs.world._make_block(record)
+        check(fs.world._block(ptr)==record,'block entity or occupied item slot changed')
+        check(fs.world._item(0) is None,'nil item')
+        print('PASS Swift block entity, nested inventory, optional fields, trim and enchantments')
+        for ty,fields in ((ENTITY,dict(variant=-1,sheared=False,open=1.125,gene='test',
+                                       swimTarget=[0.125,-36.5,120.0])),
+                          (EFFECT,dict(id='test',duration=2,amplifier=3,ambient=False))):
+            fs.world._layout(ty)
+            p=vm.alloc(abi.layout[ty][1])
+            fs.world._store(p,fields,ty)
+            check(fs.world._record(p,ty)==fields,'optional Codable fields changed')
+        print('PASS EntityData and ActiveEffect optionals')
         vm.uc.reg_write(SELF, vm.image.symbols[SAVE+'N'])
         db = vm.call(SAVE+'ACycfC')
 

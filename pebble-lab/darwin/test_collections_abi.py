@@ -130,6 +130,98 @@ def dictionary(vm, ty):
     print('PASS ARM64 Dictionary<' + ty + ', Si> insert + find 100, COW, shared resize, move resize, clear')
 
 
+def structure_plans(vm):
+    """Guest insert, copy, resize and clear for cached nil and real plans."""
+    from swift_abi import PLAN
+    abi = vm.abi
+    slot, src = vm.alloc(8), vm.alloc(80)
+    abi.put(slot,'Q',abi.empty['dictionary'])
+    suffix='SS_'+PLAN+'SgTg5'
+    pieces=abi.array('Si',1,1)
+    keys=[abi.string('cache'+str(i)) for i in range(16)]
+    for i,key in enumerate(keys):
+        vm.uc.reg_write(SELF,slot)
+        bucket=vm.call(MUTATING_FIND+suffix,*key,abi.unique(abi.get(slot)))
+        assert not abi.reg(1)&1
+        if i%2:
+            abi.put(src,'QQQ',*abi.string('village'),abi.ref(pieces,1))
+            abi.put(src+72,'B',1)
+        else:
+            # The piece word is undefined when the string word is nil.
+            abi.put(src,'QQQ',0,0,0xbad)
+        vm.call(INSERT+suffix,bucket,*key,src,abi.get(slot))
+        if i==3:old=abi.ref(abi.get(slot),1)
+    assert abi.layout[PLAN+'Sg'][:2]==(73,80)
+    for table,count in [(old,4),(abi.get(slot),16)]:
+        assert abi.get(table+16)==count
+        for i in range(count):
+            vm.uc.reg_write(SELF,table)
+            index=vm.call(FIND+'SS_Tg5',*keys[i])
+            assert abi.reg(1)&1
+            ptr=abi.get(table+56)+80*index
+            tag=vm.call('_$s'+PLAN+'wet',ptr,1,abi.meta(PLAN))
+            assert tag==1-i%2
+            if i%2:assert abi.get(ptr+16)==pieces
+        cell=vm.alloc(8)
+        abi.put(cell,'Q',table)
+        vm.uc.reg_write(SELF,cell)
+        vm.call(abi.symbols[NATIVE+'9removeAll8isUniqueySb_tF'],1)
+        assert not abi.get(table+16)
+    assert vm.swift[pieces]==1
+    print('PASS original ARM64 StructurePlan? nil tag, COW, resize and release')
+
+
+def block_values(vm):
+    from swift_abi import BE_VALUE
+    abi=vm.abi
+    abi.local_type(vm.image.symbols['_$s'+BE_VALUE+'Mn'])
+    ty='SS_'+BE_VALUE+'t'
+    meta=abi.meta(ty)
+    assert abi.layout[ty][:2]==(33,40)
+    src,dst=vm.alloc(120),vm.alloc(120)
+    def owned(text):
+        p=vm.alloc(16)
+        abi.put(p,'QQ',*abi.string(text))
+        vm.uc.reg_write(SELF,p)
+        vm.call(abi.symbols['_$ss11_StringGutsV4growyySiF'],64)
+        return abi.get(p),abi.get(p+8)
+    key=owned('this key is longer than fifteen bytes')
+    value=owned('this value is longer than fifteen bytes')
+    for i in range(3):
+        abi.put(src+40*i,'4QB',*key,*(value if i==1 else (1,0xbad)),i)
+    orig=(vm.swift[key[1]],vm.swift[value[1]])
+    vm.call(abi.symbols['_swift_arrayInitWithCopy'],dst,src,3,meta)
+    assert (vm.swift[key[1]],vm.swift[value[1]])==(orig[0]+3,orig[1]+1)
+    vm.call(abi.symbols['_swift_arrayDestroy'],dst,3,meta)
+    assert (vm.swift[key[1]],vm.swift[value[1]])==orig
+    print('PASS BEValue tag-dependent ownership in (String, BEValue) buffers')
+
+
+def hot_imports(vm):
+    abi=vm.abi
+    p=abi.array('Si',2,2)
+    for delta in (1,1,-1,-1,-1):
+        prev=vm.swift[p]
+        vm.call(abi.symbols['_swift_retain' if delta==1 else '_swift_release'],p)
+        assert vm.swift.get(p,0)==prev+delta
+        assert abi.get(p+8)==(((prev+delta-1)<<33)|3 if prev+delta else 0x100000003)
+    buf=vm.alloc(32)
+    abi.put(buf+8,'Q',3)
+    try:vm.call(abi.symbols['_swift_retain'],buf)
+    except NotImplementedError:pass
+    else:raise AssertionError('non-object accepted')
+    begin,end=(abi.symbols['_swift_'+s+'Access'] for s in ('begin','end'))
+    token=vm.alloc(32)
+    vm.call(begin,buf,token,0x21,0)
+    vm.call(begin,buf+8,0,0,0)
+    try:vm.call(begin,buf,0,0,0)
+    except RuntimeError as e:assert 'conflicting' in str(e)
+    else:raise AssertionError('Swift write conflict missed')
+    vm.call(end,token)
+    vm.call(begin,buf,0,0,0)
+    print('PASS fast ARC, final release, nonobject rejection and Swift access conflict')
+
+
 def string_set(vm):
     abi = vm.abi
     slot, result = vm.alloc(8), vm.alloc(16)
@@ -284,6 +376,9 @@ if __name__ == '__main__':
         vm.call(drop,p)
         assert p not in abi.unowned
         print('PASS unowned lifetime, promotion and expiration')
+        structure_plans(vm)
+        hot_imports(vm)
+        block_values(vm)
         recipe_delete(vm)
         string_bridge(vm)
         random_pick(vm)

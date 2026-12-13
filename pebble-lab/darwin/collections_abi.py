@@ -262,6 +262,11 @@ class Collections:
             yield from self._references('SS', p + 16)
         elif ty in ('SS_Sdt', 's6UInt16V_SSt'):
             yield from self._references('SS', p + (0 if ty == 'SS_Sdt' else 8))
+        elif ty in abi.ref_offsets:
+            for off in abi.active_offsets(ty,p):
+                ref = abi.get(p+off)
+                if not ref >> 63:
+                    yield ref
         elif size == 8 and (ty in ('SO', 'yXl', '10Foundation3URLV') or ty.startswith(('Say', 'SDy', 'Shy'))):
             yield abi.get(p)
         else:

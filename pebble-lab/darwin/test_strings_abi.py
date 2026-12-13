@@ -1,6 +1,7 @@
 """Exercise Swift String imports and the original ARM64 PebbleCore.prettify."""
 import hashlib
 import argparse
+import struct
 from pathlib import Path
 
 from runtime import BASE, Darwin, executable
@@ -20,6 +21,14 @@ def exercise(vm):
         first = vm.call('_$sSlsE5first7ElementQzSgvgSS17UnicodeScalarViewV_Tg5',*abi.string(sample))
         check(first==ord(sample[0]), 'guest first Unicode scalar')
     print('PASS original ARM64 first Unicode scalar, inline and heap strings')
+
+    for sample, expected in (('1.5', 1.5), ('-7.4E-7', -7.4e-7), ('1.2E+52', 1.2e52),
+                             ('1.42458217932142169', 1.42458217932142169), ('0x1.8p+1', 3.0),
+                             (' 1', None), ('1abc', None), ('xyz', None), ('', None)):
+        bits = vm.call('_$sSdySdSgxcSyRzlufCSS_Tt0g5', *abi.string(sample))
+        value = None if reg(1) else struct.unpack('<d', struct.pack('<Q', bits))[0]
+        check(value == expected, ('guest Double(String)', sample, value, expected))
+    print('PASS original ARM64 Double(String) decimal, exponent, hex and invalid inputs')
 
     def run(prefix, *args):
         key, = [f for f in string.functions if f.startswith(prefix)]

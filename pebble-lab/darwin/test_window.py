@@ -79,6 +79,17 @@ def input_translation(vm, preview, window):
         ('mouseUp:', 0, 0), ('keyDown:', 53, 0), ('keyUp:', 53, 0),
         ('keyDown:', 53, 0), ('keyUp:', 53, 0),
     ], 'input sequence')
+    from window import WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MOUSEWHEEL
+    preview.events.clear()
+    for msg,wp,lp in [(WM_KEYDOWN,ord('W'),0),(WM_KEYDOWN,ord('W'),1<<30),
+                      (WM_KEYDOWN,0x10,0),(WM_MOUSEWHEEL,120<<16,0),
+                      (WM_RBUTTONDOWN,2,center),(WM_RBUTTONUP,0,center),(WM_KILLFOCUS,0,0)]:
+        preview._dispatch(h,msg,wp,lp)
+    check(list(preview.events)==[
+        ('keyDown:',13,{'characters':'w'}),('flagsChanged:',1<<17,0),('scrollWheel:',0,1),
+        ('rightMouseDown:',*mapped),('rightMouseUp:',*mapped),
+        ('keyUp:',13,0),('flagsChanged:',0,0)],'gameplay keys, modifiers or mouse translation')
+    print('PASS Win32 gameplay keys, shift, wheel, secondary button and focus cleanup')
     preview.input_enabled = False
     preview.events.clear()
     vm.kit._return_doubles(0., 0., 640., 360.)

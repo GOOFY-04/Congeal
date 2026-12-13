@@ -89,7 +89,7 @@ class AppKit:
     classes = frozenset("""
         NSApplication NSMenu NSMenuItem NSString NSWindow NSNotification
         NSProcessInfo NSLock NSBundle NSDictionary NSArray NSNumber AVAudioEngine
-        NSDateFormatter NSRunLoop NSRegularExpression NSTextCheckingResult NSEvent
+        NSDateFormatter NSRunLoop NSRegularExpression NSTextCheckingResult NSEvent NSCursor
     """.split())
 
     def __init__(self, vm):
@@ -98,6 +98,7 @@ class AppKit:
         self.application = self.process = self.bundle = self.loop = 0
         self.run_callback = None
         self.launch_notification = 0
+        self.cursor_hides = 0
         self.env = {}
         self.stubs = {'_NSApp': vm.bytes(bytes(8))}
         self._owners = {}
@@ -185,6 +186,9 @@ class AppKit:
         return p
 
     def _class(self, p, name, op):
+        if name=='NSCursor' and op in ('hide','unhide'):
+            self.cursor_hides = max(0, self.cursor_hides+(1 if op=='hide' else -1))
+            return 0
         if op in ('alloc', 'allocWithZone:', 'new'):
             return self.alloc(p)
         if name == 'NSApplication' and op == 'sharedApplication':
@@ -371,7 +375,8 @@ class AppKit:
             if op in ('characters', 'charactersIgnoringModifiers'):
                 text = v.get(op, '\x1b' if v.get('keyCode') == 53 else None)
                 return self.nsstring(text, True) if text is not None else 0
-            if op in ('deltaX', 'deltaY') and op in v:
+            if op == 'hasPreciseScrollingDeltas':return int(v.get(op,False))
+            if op in ('deltaX', 'deltaY','scrollingDeltaY') and op in v:
                 return self._return_doubles(v[op])
         if kind == 'NSRegularExpression':
             return self._regex(p, v, op, a, b, c, rest)
@@ -456,6 +461,10 @@ class AppKit:
                 require(v['locked'], 'unbalanced unlock')
                 v['locked'] = False
                 return 0
+        if kind == 'NSNumber':
+            if op=='doubleValue':return self._return_doubles(float(v))
+            if op in ('integerValue','longLongValue','intValue'):return int(v)
+            if op=='boolValue':return int(bool(v))
         if kind == 'NSDateFormatter':
             if op in ('setDateStyle:', 'setTimeStyle:'):
                 require(a in (0,1), 'only noStyle and short style are implemented')

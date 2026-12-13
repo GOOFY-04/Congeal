@@ -1,53 +1,62 @@
 # 在 Windows 上运行原版 ARM64 Pebble.app
 
-## 暂停记录 · 2026-12-13
+## 本机验证 · 2026-12-13
 
-本机已暂停，未保留后台执行进程。源码和测试保存在私有仓库，应用、缓存、GPU 回读图和原始报告保留在本机。
+在 Windows x64 上从原版 Mach-O 的 `LC_MAIN` 启动，进入单人世界。游戏自行生成地形、照明、网格和 Metal 命令。ReverseMolten 经 Vulkan 在 NVIDIA GeForce RTX 4060 Laptop GPU 执行，回读 1440×810 BGRA 图像，由 Win32 窗口显示。无须 macOS 虚拟机，也无须在 Windows 重编译游戏。
 
-- **已通过**　启动原包，主队列回调 6 次，原版 MTKView 首帧 1440×810。窗口测试从启动到首帧约 51.8 秒，全程提交 11 帧，最后执行原版 `applicationWillTerminate:`。独立脚本验证了 Quit Game 的退出请求。鼠标与 Esc 通过原版 GameView 切换单人游戏、创建世界表单、制作人员和设置。Win32 输入转换另有隐藏窗口测试，未人工逐项点击。
-- **已通过**　原版 SaveDB 写入、列举、读取世界元数据。编码桥仅覆盖 WorldRecord、三个 DimState 和游戏规则，SQLite 仅在进程内有效。创建世界实测产生一条有效记录。磁盘存档、实时音频与进入世界游玩均未完成。
-- **停止位置**　选择 Singleplayer → Create New → Create World 后，原版启动区块生成时需要 `Dictionary<String, StructurePlan?>` 的可选值布局。最近一次停止于 `_NativeDictionary._copyOrMoveAndResize`，LR 为 `0x100139b6c`，错误为 `dictionary s18_DictionaryStorageCySS10PebbleCore13StructurePlanVSgG`。首次重试可从 `darwin/swift_abi.py` 的 `local_type`、`meta`、`dictionary` 和集合复制、析构路径开始。按真实值见证表核对布局。世界种子由游戏随机选取。
-- **其他测试**　单独的 ARM64 pebsmoke 仍停在 Swift SIMD4 元数据。NativeHash 正常退出。最近一次原包探测为 541 个导入中仍有 158 个未解析，已绑定项也有部分实现。较早的菜单报告有 170 个未解析项，生成时间早于存档与 unowned 支持。
+**当前适合兼容性验证。** 首次画面和区块生成需要数分钟，单帧可耗时数秒甚至数十秒。近景、植被、准星和 HUD 已可见，远景未生成完，局部可见悬空树叶。脚本验证了输入结果，尚未验证长时间手动游玩。
 
-窗口默认按输入重绘，`--continuous` 可持续绘制。菜单帧仍有明显延迟。暂停时保留了 `out/arm64-launch.json`、`out/arm64-window-check.log`、`out/arm64-world.json`、`out/arm64-world-probe.log` 和 `out/arm64-test_world_codec.log`。恢复时可在本目录分别复现菜单、元数据和世界生成。最后一项在当前阻塞点返回 2。
+## 在本机复现
 
-```powershell
-& .\run-arm64.cmd --check --menus --continuous --seconds 3
-python darwin/test_world_codec.py
-python darwin/world_probe.py
-```
+在 `pebble-lab` 下从 PowerShell 执行。也可双击启动脚本。每次运行使用独立的内存数据库。
 
-## 已验证的启动路径
+| 目的 | 命令 |
+| --- | --- |
+| 从标题菜单手动操作 | [run-arm64.cmd](run-arm64.cmd) 或 `& .\run-arm64.cmd --continuous` |
+| 自动从原版菜单创建固定种子世界，地形出来后显示窗口 | [run-arm64-world.cmd](run-arm64-world.cmd) 或 `& .\run-arm64-world.cmd` |
+| 短时窗口、脚本操作、退出并导出快照 | `& .\run-arm64-world.cmd --controls --save --seconds 5` |
+| 无窗口重复验证创建世界和存档 | `python darwin/world_probe.py --seed 1207954218 --controls --save` |
+| 在新进程执行原版 SaveDB 读取测试 | `python darwin/test_snapshot.py` |
+| 从上次快照继续，关窗时保留原快照 | [resume-arm64-world.cmd](resume-arm64-world.cmd) 或 `& .\resume-arm64-world.cmd` |
+| 在后台验证菜单读档和地形绘制 | `python darwin/world_probe.py --resume` |
+| 测试启动、菜单、鼠标和 Esc | `& .\run-arm64.cmd --check --menus --continuous --seconds 3` |
 
-在 Windows x64 上，现有 macOS ARM64 包从 Mach-O 的 `LC_MAIN` 启动，完成 `applicationDidFinishLaunching:`。兼容层调用注册的 `MTKViewDelegate`，游戏自行编码和提交带按钮、文字和贴图的菜单帧。Vulkan 设备为 NVIDIA GeForce RTX 4060 Laptop GPU。完整世界尚未验证。可双击 [run-arm64.cmd](run-arm64.cmd)，或在本目录运行下方命令。
+窗口脚本会先在控制台显示加载阶段。普通窗口默认按输入或队列工作重绘，`--continuous` 启用持续绘制。世界脚本在窗口出现后持续绘制。按 Esc 暂停或返回，WASD 移动，移动鼠标改变视角，滚轮切换快捷栏。鼠标只在客户区内隐藏，不会锁住桌面。关窗退出。`--seconds` 从显示窗口后开始计时，退出会等待正在执行的游戏回调完成。
 
-```powershell
-& .\run-arm64.cmd
-& .\run-arm64.cmd --check --seconds 3
-python darwin/launch.py --check
-```
+## 测试记录
 
-本机使用 [Actions 48993928041](https://github.com/GOOFY-04/pebble-arm64-lab/actions/runs/48993928041) 构建的 [上游 2419b8d](https://github.com/thebriangao/pebble/tree/2419b8d60f5bcdd99acb3b6b65e3a87d0b34e109)。启动前后检查 `input/actions-48993928041/Pebble.app/Contents/MacOS/Pebble` 的 SHA-256。
+固定种子通过原版 `GameView` 在创建表单中逐位输入。脚本依次点击 Singleplayer、Create New、Create World。读回的每项统计均来自本次原包执行，队列调度和随机内容会令计数变化。
+
+| 观察点 | 窗口复测结果 |
+| --- | --- |
+| 世界 | 3 个维度已初始化，当前维度内存中有 35 个区块，渲染器有 9 个分段。检查区块坐标、非空气方块和天空光范围。 |
+| 图形 | 末帧 8 个渲染阶段、39 次绘制，包括 5 次 `chunk_vs` 索引绘制，共 6,480 个地形索引。绘制和回读命令状态均为 4。 |
+| 输入 | 对原版 GameView 发送事件，检查 Esc 暂停与恢复、水平和垂直视角变化、快捷栏从 0 切换到 1、W 使位置改变。Win32 键鼠映射另有隐藏窗口测试。 |
+| 退出 | 窗口第 12 帧显示，第 13 帧后调用原版 `applicationWillTerminate:` 并退出。进程内记录的测试耗时 282.579 秒，含加载、脚本和存档。另一次无窗口验证耗时 197.212 秒。 |
+| 存档 | 原版选择写出 15 个 VCK1 区块。逐个对照存档与内存中的方块和生物群系，核对玩家的位置、视角、快捷栏及维度。SQLite 完整性检查通过。 |
+| 独立读回 | 新进程只读打开快照，复制到内存，再由 ARM64 `getWorld`、`getPlayer`、`getAdvancements`、`getChunkKeys`、`getChunk` 读取。区块数组、5 个实体、4 个方块实体与快照逐项匹配。非空物品栏、嵌套物品、附魔和装饰有额外构造样本。 |
+| 菜单读档 | 另一次无窗口启动从 Play Selected 进入同一世界。玩家的位置、视角、维度和快捷栏与退出前一致。第 10 帧有 5 次地形索引绘制，35 个区块已载入，正常退出。测试用时 364.027 秒。 |
+
+普通运行不会保留进度。只有 `--save` 在世界内退出并通过校验后才会替换本机的 `out/arm64-world.sqlite3`。这个诊断快照仅包含原版写出的区块，其余区块可能需要按种子生成。只使用本实验产生的可信快照。
+
+`--resume` 把快照只读复制到本次运行的内存数据库，从原版 Singleplayer 列表选中首行，点击 Play Selected。测试会在第一帧模拟前核对玩家位置、视角、维度和快捷栏，再检查地形提交。此次读档不会覆盖原快照，也不自动保存新的进度。读档和新建使用独立的输出报告。
+
+## 实现与限制
+
+- Unicorn 在 Windows 进程内动态翻译 ARM64。加载器处理 Mach-O 段、重定位和导入。宿主只在自己的导入区实现常用 Swift 引用计数等操作。未解析的导入在首次调用时停下并记录。
+- 注册 218 个 Objective-C 类和 218 个元类，解析 507 个选择器引用。补齐当前路径所需的 Swift 可选值、元组、字典、值见证和 JSON 类型，含 `StructurePlan?`、实体、容器和物品。布局及类型支持针对固定版本。
+- 原版注册 879 个方块、1,188 个物品、63 个生物群系和 741 个配方。兼容层载入原包资源，处理 Metal 多阶段渲染、阴影深度附件、深度状态、偏移、剔除和索引绘制。窗口通过同步回读和 GDI 显示。
+- 主队列、生成、网格及串行写入队列在单个 ARM64 执行线程上协作调度。新增读档绑定后，541 个导入中仍有 133 个未解析。已绑定符号也有部分实现。尚无通用 dyld、完整线程、文件系统和内存回收。客体堆上限 512 MiB，长时间运行可能耗尽。音频只有离线测试。兼容层不提供隔离边界。
+- [本机 x64 移植实验](README.md) 的 `play.cmd` 使用另行编译的宿主，帧率数据仅适用于该路径。
+
+## 本机输入与证据
+
+应用来自 [Actions 48993928041](https://github.com/GOOFY-04/pebble-arm64-lab/actions/runs/48993928041)，对应 [上游 2419b8d](https://github.com/thebriangao/pebble/tree/2419b8d60f5bcdd99acb3b6b65e3a87d0b34e109)。启动前后核对 `input/actions-48993928041/Pebble.app/Contents/MacOS/Pebble` 的 SHA-256。
 
 ```text
 cd5cc912b4674b5f8cbbffbed09fc11e81a7357e38f8776e73a44d780b2f72b7
 ```
 
-## 工程进度
+本机使用 Python、Pillow、regex、`build/deps` 中的 Unicorn 2.1.4、Windows Swift 运行库、支持深度命令的 `build/reverse_molten.dll` 和匹配的 `build/Pebble.metal`、`build/Pebble.metallib`。使用 `--save` 需要 Python 的 SQLite 支持 `Connection.serialize`。菜单校验模式从 `input/official/Sources/Pebble/main.swift` 核对键位。仓库只备份源码和说明。
 
-| 环节 | 已验证的行为 |
-| --- | --- |
-| Mach-O 与 Darwin | 读取程序段、修正重定位和导入，Unicorn 在用户态翻译 ARM64。缺失导入进入独立未映射页，记录首次访问。 |
-| Swift 与 Objective-C | 注册 218 个类和 218 个元类，解析 507 个选择器引用。实现本程序需要的部分元数据、值见证、字符串、集合、引用计数、Block 捕获和消息派发。 |
-| 游戏初始化 | 原版注册 879 个方块、1,188 个物品、63 个生物群系、741 个合成配方。校验模式核对 128 个按键查询。 |
-| Foundation 与资源 | SQLite 在内存创建四张表。原版 ZIP 读取器索引 3,399 个文件。Faithful 提供 784/789 个方块贴图、581 个物品图标、25 个动画和 20 张界面图，最终图集为 789 层 64×64。 |
-| 窗口 | Win32 承载 NSWindow 与 GameView。调度六次原版延迟回调，全屏不可用时应用自行回退到窗口模式。 |
-| 图形 | 24 条 Metal 图形管线。原包发起背景、标志、UI 三次绘制和 presentDrawable。ReverseMolten 经 Vulkan 提交，GPU 回读 1440×810 BGRA，窗口按比例显示。 |
-
-## 证据与边界
-
-- `out/arm64-launch.json` 记录原包摘要、执行阶段、导入、窗口、数据表和绘制。查看 `display` 与 `guestFrame` 核对真实委托呈现。`out/arm64-frame.png` 为原版菜单的 GPU 回读。
-- `titleProbe` 和 `out/arm64-title.png` 来自额外调用 `renderTitle` 的 1280×720 单独测试，只含背景与标志。
-- 本机依赖 Python、Pillow、regex、`build/deps` 中的 Unicorn 2.1.4、Windows Swift 运行库、`build/reverse_molten.dll` 和已有的 `build/Pebble.metal`、`build/Pebble.metallib`。使用与客体 MSL 匹配的缓存，启动不编译游戏。校验模式读取 `input/official/Sources/Pebble/main.swift` 核对键位。源码仓库不含这些本机输入与产物。
-- 只运行可信的本地样本。兼容层没有提供隔离边界。尚无完整的 dyld、线程、文件系统、对象析构或持久化存档。音频只做离线波形测试。启动可耗时一至数分钟，主机负载影响明显。
-- [其余实验与构建](README.md) 中的 `play.cmd` 使用另行编译的 x64 游戏宿主，性能和可玩性不能用于衡量本路径。
+[世界画面](out/arm64-world-frame.png) · [执行报告](out/arm64-world.json) · [窗口日志](out/arm64-world-window.log) · [读回日志](out/arm64-readback.log) · [读档画面](out/arm64-resume-frame.png) · [读档报告](out/arm64-resume.json) · [菜单画面](out/arm64-frame.png) · [启动报告](out/arm64-launch.json)

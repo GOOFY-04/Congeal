@@ -8,15 +8,21 @@ from unicorn.arm64_const import UC_ARM64_REG_X20 as SELF, UC_ARM64_REG_D0 as D0
 DRAW = '$sSo12CGContextRefa12CoreGraphicsE4draw_2in8byTilingySo07CGImageB0a_So6CGRectVSbtF'
 
 class CoreGraphics:
-    functions = frozenset(('CGImageSourceCreateWithData', 'CGImageSourceCreateImageAtIndex',
+    functions = frozenset(('CGAssociateMouseAndMouseCursorPosition',
+                           'CGImageSourceCreateWithData', 'CGImageSourceCreateImageAtIndex',
                            'CGImageGetWidth', 'CGImageGetHeight', 'CGColorSpaceCreateDeviceRGB',
                            'CGBitmapContextCreate', 'CGContextSetInterpolationQuality', DRAW))
     def __init__(self, vm):
         self.vm = vm
         self.images = []
+        self.associated = True
 
     def call(self, name, a, b, c, d, e, f, g, h):
         vm = self.vm
+        if name == 'CGAssociateMouseAndMouseCursorPosition':
+            require(a in (0,1), 'invalid cursor association')
+            self.associated = bool(a)
+            return 0
         if name == 'CGImageSourceCreateWithData':
             require(not b, 'unsupported ImageIO options')
             data = vm.handle(a, 'NSData')

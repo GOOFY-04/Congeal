@@ -8,6 +8,7 @@ import struct
 from contextlib import ExitStack
 
 from unicorn.arm64_const import UC_ARM64_REG_D0 as D0, UC_ARM64_REG_X20 as SELF, UC_ARM64_REG_SP as SP
+from unicorn.arm64_const import UC_ARM64_REG_S0 as S0
 from image import require
 from metal_abi import Record, _completed
 
@@ -15,6 +16,8 @@ RENDERER = '_$s6Pebble13WorldRendererC'
 TITLE = RENDERER + '11renderTitle3cmd3rpdSo23MTLRenderCommandEncoder_pSo16MTLCommandBuffer_p_So0H14PassDescriptorCtF'
 PASS = 'MTLRenderPassDescriptor'
 COLOR = 'MTLRenderPassColorAttachmentDescriptor'
+DEPTH = 'MTLRenderPassDepthAttachmentDescriptor'
+INDEXED = 'drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:'
 ENC = 'MTLRenderCommandEncoder'
 CMD = 'MTLCommandBuffer'
 DRAWABLE = 'CAMetalDrawable'
@@ -94,19 +97,42 @@ class EncoderABI:
         self._hold(cmd, device)
         return cmd
 
+    def _pass(self, p):
+        vm = self.vm
+        color = vm.obj(COLOR, dict(texture=0, clearColor=(0.,0.,0.,0.), loadAction=0, storeAction=0))
+        colors = vm.obj(COLOR+'Array', [color])
+        depth = vm.obj(DEPTH, dict(texture=0, clearDepth=1., loadAction=0, storeAction=0))
+        vm.objects[p][1] = dict(colorAttachments=colors, depthAttachment=depth)
+        vm.objc.owned_arrays[p] = (colors, depth)
+        vm.objc.owned_arrays[colors] = (color,)
+        return p
+
     def _begin(self, cmd, state, rpd):
         vm = self.vm
         require(not state['status'] and not state['encoder'], 'render encoder already active')
-        array = vm.handle(rpd, PASS)['colorAttachments']
+        desc = vm.handle(rpd, PASS)
+        array = desc['colorAttachments']
         color = vm.handle(vm.handle(array, COLOR + 'Array')[0], COLOR)
+        depth = vm.handle(desc['depthAttachment'], DEPTH) if 'depthAttachment' in desc else {}
         target = color['texture']
-        tex = vm.handle(target, 'MTLTexture')
-        require(tex['device'] == state['device'] and tex['usage'] & 4, 'invalid render target')
-        self._hold(cmd, target)
-        state['targets'].add(target)
-        start = Record(op=3, a=vm.metal_abi.textures[target])
+        z = depth.get('texture', 0)
+        require(target or z, 'missing render target')
+        dimensions = set()
+        for ptr in (target, z):
+            if not ptr:continue
+            tex = vm.handle(ptr, 'MTLTexture')
+            require(tex['device'] == state['device'] and tex['usage'] & 4, 'invalid render target')
+            require((ptr==z)==(tex['pixelFormat']==252), 'wrong attachment format')
+            self._hold(cmd, ptr)
+            dimensions.add((tex['width'],tex['height']))
+        require(len(dimensions)==1, 'attachment dimensions differ')
+        if target:state['targets'].add(target)
+        start = Record(op=3, a=vm.metal_abi.textures.get(target), b=vm.metal_abi.textures.get(z))
         start.args[:2] = color['loadAction'], color['storeAction']
         start.floats[:4] = color['clearColor']
+        if z:
+            start.args[3:7] = depth['loadAction'], depth['storeAction'], 7, 0
+            start.floats[4] = depth['clearDepth']
         viewport = Record(op=33)
         viewport.floats[:] = (0, 0, tex['width'], tex['height'], 0, 1)
         state['records'].extend([start, viewport])
@@ -129,6 +155,22 @@ class EncoderABI:
             self._hold(cmd, ptr)
             records.append(Record(op=22, a=vm.pipeline.native(ptr)))
             state['pipeline'] = ptr
+        elif op == 'setDepthStencilState:':
+            ptr = args[0]
+            if ptr:
+                require(vm.handle(ptr,'MTLDepthStencilState')['device']==state['device'],'wrong depth device')
+                self._hold(cmd,ptr)
+            record = Record(op=43)
+            record.args[:2] = vm.pipeline.depth_args(ptr) if ptr else (7,0)
+            records.append(record)
+        elif op == 'setDepthBias:slopeScale:clamp:':
+            record = Record(op=44)
+            record.floats[:3] = struct.unpack('<3f',struct.pack('<3I',*(vm.uc.reg_read(S0+i) for i in range(3))))
+            records.append(record)
+        elif op in ('setCullMode:', 'setFrontFacingWinding:'):
+            cull = op == 'setCullMode:'
+            require(args[0] <= (2 if cull else 1), 'invalid raster state')
+            records.append(Record(op=35 if cull else 36, slot=args[0]))
         elif op in BYTES:
             src, n, slot = args[:3]
             require(src and 0 < n <= 4096 and slot < 31, 'invalid inline shader arguments')
@@ -170,16 +212,27 @@ class EncoderABI:
                 native = vm.metal_abi.textures[ptr] if typ == 'MTLTexture' else vm.pipeline.native(ptr)
             state['textures' if typ == 'MTLTexture' else 'samplers'][opcode, slot] = ptr
             records.append(Record(op=opcode, slot=slot, a=native))
-        elif op in ('drawPrimitives:vertexStart:vertexCount:', 'drawPrimitives:vertexStart:vertexCount:instanceCount:'):
-            primitive, first, count = args[:3]
-            instances = args[3] if 'instanceCount:' in op else 1
+        elif op in (INDEXED, 'drawPrimitives:vertexStart:vertexCount:', 'drawPrimitives:vertexStart:vertexCount:instanceCount:'):
+            if op == INDEXED:
+                primitive, count, typ, buf, offset = args[:5]
+                desc = vm.handle(buf, 'MTLBuffer')
+                require(typ in (0,1) and desc['device']==state['device'] and offset%(2<<typ)==0
+                        and offset+count*(2<<typ)<=desc['length'], 'bad index buffer range')
+                self._hold(cmd, buf)
+                first, instances = 0, 1
+                record = Record(op=38, slot=primitive, a=vm.metal_abi.buffers[buf]['handle'])
+                record.args[:4] = count, typ, offset, instances
+            else:
+                primitive, first, count = args[:3]
+                instances = args[3] if 'instanceCount:' in op else 1
+                record = Record(op=37, slot=primitive)
+                record.args[:3] = first, count, instances
             require(primitive <= 4 and first + count <= 2**24 and instances <= 2**20,
                     'unsupported primitive or draw size')
             pipeline = vm.handle(state['pipeline'], 'MTLRenderPipelineState')
-            record = Record(op=37, slot=primitive)
-            record.args[:3] = first, count, instances
             records.append(record)
             state['draws'].append(dict(vertex=vm.metal_functions[pipeline['vertexFunction']],
+                                       indexed=op==INDEXED,
                                        fragment=vm.metal_functions.get(pipeline['fragmentFunction']),
                                        primitive=primitive, start=first, count=count, instances=instances,
                                        vertexBuffer=state['buffers'].get((23, 0), 0),
@@ -215,6 +268,7 @@ class EncoderABI:
             self.presented += 1
             self.last = dict(width=desc['width'], height=desc['height'], draws=state['draws'],
                              records=len(records), status=state['status'], presented=self.presented,
+                             passes=[dict(color=bool(r.a),depth=bool(r.b)) for r in records if r.op==3],
                              blitStatus=vm.metal_abi.blit_status,
                              clearColor=next((list(r.floats[:4]) for r in records
                                               if r.op == 3 and r.a == vm.metal_abi.textures[target]), None))
@@ -235,13 +289,29 @@ class EncoderABI:
             return value['texture']
         if kind == 'MTLCommandQueue' and op == 'commandBuffer':
             return self.vm.autorelease(self._command(value))
-        if kind == PASS and value and op == 'colorAttachments':
+        if kind == 'Class' and value == PASS and op in ('renderPassDescriptor','new'):
+            ptr = self._pass(self.vm.objc.alloc_instance(p))
+            return self.vm.autorelease(ptr) if op=='renderPassDescriptor' else ptr
+        if kind == PASS and op == 'init' and not value:
+            return self._pass(p)
+        if kind == PASS and value and op in ('colorAttachments','depthAttachment') and op in value:
             return value[op]
         if kind == COLOR + 'Array' and op == 'objectAtIndexedSubscript:':
             require(args[0] < len(value), 'invalid render attachment')
             return value[args[0]]
-        if kind == COLOR:
-            if op == 'setClearColor:':
+        if kind in (COLOR,DEPTH):
+            if op == 'setTexture:':
+                vm = self.vm
+                if args[0]:vm.handle(args[0], 'MTLTexture')
+                old = vm.objc.owned_arrays.pop(p, ())
+                if args[0]:vm.objc.owned_arrays[p] = (vm.ref(args[0],1),)
+                for child in old:vm.ref(child,-1)
+                value['texture'] = args[0]
+                return 0
+            if kind == DEPTH and op == 'setClearDepth:':
+                value['clearDepth'] = self.vm.kit._doubles(1)[0]
+                return 0
+            if kind == COLOR and op == 'setClearColor:':
                 # MTLClearColor is four doubles passed as a homogeneous aggregate.
                 bits = [self.vm.uc.reg_read(D0 + i) for i in range(4)]
                 value['clearColor'] = struct.unpack('<4d', struct.pack('<4Q', *bits))

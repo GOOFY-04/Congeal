@@ -60,7 +60,7 @@ class ObjCRegistry:
         NSAutoreleasePool AVAudioEngine NSFileManager NSURL OS_dispatch_queue NSError NSDate
         NSRunLoop NSDateFormatter NSRegularExpression NSTextCheckingResult
         AVAudioOutputNode AVAudioMixerNode AVAudioFormat AVAudioSourceNode
-        NSJSONSerialization NSEvent
+        NSJSONSerialization NSEvent NSCursor NSNull
     """.split())
     # Host objects use out-of-line state. A single ISA word in the instance
     # matches the first subclass ivar emitted for Pebble.GameView.

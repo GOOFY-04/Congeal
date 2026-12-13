@@ -8,6 +8,7 @@ sys.path.insert(0,str(BASE/'build/deps'))
 import unicorn as u
 from unicorn.arm64_const import UC_ARM64_REG_X0 as X0, UC_ARM64_REG_X16 as X16, UC_ARM64_REG_LR as LR, UC_ARM64_REG_SP as SP, UC_ARM64_REG_PC as PC, UC_ARM64_REG_NZCV as NZCV
 from image import Image, executable, require
+import simd_abi
 
 MASK=(1<<64)-1
 HEAP=0x200000000
@@ -66,7 +67,8 @@ class Darwin:
         self._arg_values=(Q*9)()
         self._arg_ptrs=(P*9)(*(ct.addressof(self._arg_values)+i*8 for i in range(9)))
         self._batch=getattr(self.uc,'_do_reg_read_batch',None) if u.__version__=='2.1.4' else None
-        self.heap_size=(320 if diagnostic else 64)<<20
+        self.heap_size=(512 if diagnostic else 64)<<20
+        self.event_timeout=None
         self.uc.mem_map(HEAP,self.heap_size,3)
         self.top=HEAP
         self.sizes={}
@@ -96,6 +98,7 @@ class Darwin:
         self.pipeline=None
         self.encoder=None
         self.window=None
+        self._until_poll=4096
         self.audio=None
         self.metal_functions={}
         self.frameworks=frameworks if frameworks is not None else any(
@@ -137,7 +140,7 @@ class Darwin:
             syms+=list(self.audio.functions)
             syms+=list(self.callbacks.functions)+['swift_stdlib_random']
             syms+=sorted(self.cg.functions)
-            syms+=list(LIBM)+['lab_event_loop']
+            syms+=list(LIBM)+['lab_event_loop',*simd_abi.FUNCTIONS]
             syms+=['object_getClass','fflush','$s6Darwin6stdoutSpySo7__sFILEVGvg','memcmp','memset_pattern16',
                    'CGRectGetHeight']
             self.stdout_file=self.alloc(152)
@@ -418,6 +421,7 @@ class Darwin:
                 return 0
             if name=='lab_event_loop':
                 raise EventLoopReady('NSApplication.run event loop after delegate return')
+            if name in simd_abi.FUNCTIONS:return simd_abi.call(self.uc,name)
             if name in LIBM:
                 from unicorn.arm64_const import UC_ARM64_REG_D0,UC_ARM64_REG_S0
                 base,fmt=(UC_ARM64_REG_S0,'f') if name in ('tanf','fmodf') else (UC_ARM64_REG_D0,'d')
@@ -509,8 +513,25 @@ class Darwin:
             return -1 if err else v
         raise NotImplementedError('import '+name)
     def _service(self,uc,pc,size,user):
+        # World generation can run for seconds inside one guest callback.
+        # Keep HWND responsive without re-entering the guest or its queues.
+        if self.window and self.window.input_enabled and self.window.hwnd:
+            self._until_poll-=1
+            if self._until_poll==0:
+                self._until_poll=4096
+                self.window.poll()
         name=self.imports[pc][1:]
         self.events[name]+=1
+        if self.frameworks and name.startswith('$ss6HasherV5_hash') and self._batch:
+            # These two Swift scalar hash imports only use x0..x2. Preserve
+            # original arguments for diagnostic failures, skip trace string
+            # allocation on the successful hot path.
+            n=3 if 'count' in name else 2
+            err=self._batch(self._arg_ids,self._arg_ptrs,n)
+            if err:raise u.UcError(err)
+            if n==2 or self._arg_values[2]<=8:
+                uc.reg_write(X0,self.abi.scalar_hash(name,*self._arg_values[:n]))
+                return
         if name=='__stack_chk_fail':raise RuntimeError('guest stack check failed')
         if name=='__chkstk_darwin':
             # ARM64 clang passes the byte count in x9 and adjusts SP after
@@ -580,11 +601,14 @@ class Darwin:
         self.uc.reg_write(SP,STACK+0x1fff00)
         self.uc.reg_write(LR,RETURN)
         self.exit_status=None
-        # Per-instruction limits apply to every guest call. A separate
-        # watchdog thread is useful only for full program startup.
-        self.uc.emu_start(pc,RETURN,timeout=(900_000_000 if self.frameworks else 10_000_000)
-                          if pc==self.image.entry else 0,
-                          count=2_000_000_000 if self.frameworks else 4_000_000)
+        # Full game callbacks can execute billions of instructions. Bound
+        # them by wall clock without injecting a counter at every instruction.
+        if self.event_timeout:
+            self.uc.emu_start(pc,RETURN,timeout=self.event_timeout)
+        else:
+            self.uc.emu_start(pc,RETURN,timeout=(900_000_000 if self.frameworks else 10_000_000)
+                              if pc==self.image.entry else 0,
+                              count=2_000_000_000 if self.frameworks else 4_000_000)
         if self.exit_status is not None:return self.exit_status
         require(self.uc.reg_read(PC)==RETURN,'call exceeded execution limits')
         return self.uc.reg_read(X0)

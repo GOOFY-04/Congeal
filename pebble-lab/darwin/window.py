@@ -21,6 +21,15 @@ WM_PAINT, WM_CLOSE, WM_COMMAND, WM_KEYDOWN = 15, 16, 0x111, 0x100
 WM_DESTROY, WM_SIZE, WM_ERASEBKGND, WM_QUIT = 2, 5, 20, 18
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x200, 0x201, 0x202
 WM_CAPTURECHANGED, WM_KILLFOCUS, WM_KEYUP = 0x215, 8, 0x101
+WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL = range(0x204,0x209)
+WM_SETCURSOR = 0x20
+# NSEvent.keyCode is a hardware code. Keep Windows menu accelerators local.
+KEYS = {ord(ch):code for ch,code in zip('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
+        (0,11,8,2,14,3,5,4,34,38,40,37,46,45,31,35,12,15,1,17,32,9,13,7,16,6,
+         29,18,19,20,21,23,22,26,28,25))}
+KEYS.update({8:51,9:48,13:36,27:53,32:49,37:123,38:126,39:124,40:125,46:117,
+             0xbd:27,0xbb:24,0xbc:43,0xbe:47,0xbf:44,0xc0:50})
+KEYS.update(enumerate((122,120,99,118,96,97,98,100,101,109,103,111),0x70))
 
 
 class Class(ct.Structure):
@@ -86,6 +95,7 @@ bind(user, 'PeekMessageW', B, ct.POINTER(w.MSG), w.HWND, U, U, U)
 bind(user, 'TranslateMessage', B, ct.POINTER(w.MSG))
 bind(user, 'DispatchMessageW', LRESULT, ct.POINTER(w.MSG))
 bind(user, 'GetKeyState', ct.c_short, I)
+bind(user, 'SetCursor', P, P)
 bind(user, 'SetCapture', w.HWND, w.HWND)
 bind(user, 'GetCapture', w.HWND)
 bind(user, 'ReleaseCapture', B)
@@ -114,7 +124,9 @@ class Window:
         self.input_enabled = False
         self.events = deque(maxlen=256)
         self._pressed = None
-        self._esc = False
+        self._keys = set()
+        self._buttons = {}
+        self._modifiers = 0
 
     def _thread(self):
         require(threading.get_ident() == self._owner, 'preview must use its creating thread')
@@ -246,33 +258,77 @@ class Window:
     def _input(self, hwnd, msg, wp, lp):
         # Never enter Unicorn from a Win32 callback, including during capture
         # changes or nested messages sent by SetCapture/ReleaseCapture.
+        if msg==WM_SETCURSOR and lp & 0xffff == 1 and self.vm.kit.cursor_hides:
+            # WM_SETCURSOR is local to our client area. Never change the
+            # desktop ShowCursor count or constrain the OS pointer.
+            user.SetCursor(None)
+            return True
         if msg in (WM_KILLFOCUS, WM_CAPTURECHANGED):
             if self._pressed is not None:
                 self.events.append(('mouseUp:', *self._pressed))
                 self._pressed = None
+            for op,point in self._buttons.values():
+                self.events.append((op,*point))
+            self._buttons.clear()
             if msg == WM_KILLFOCUS:
-                if self._esc:
-                    self.events.append(('keyUp:', 53, 0))
-                    self._esc = False
+                for key in sorted(self._keys):self.events.append(('keyUp:',key,0))
+                self._keys.clear()
+                if self._modifiers:
+                    self._modifiers=0
+                    self.events.append(('flagsChanged:',0,0))
                 if user.GetCapture() == hwnd:
                     user.ReleaseCapture()
             return False
-        if msg in (WM_KEYDOWN, WM_KEYUP) and wp == 0x1b:
+        if msg in (WM_KEYDOWN, WM_KEYUP):
             down = msg == WM_KEYDOWN
-            if down != self._esc and not (down and lp & (1 << 30)):
-                self.events.append(('keyDown:' if down else 'keyUp:', 53, 0))
-                self._esc = down
+            if wp in (0x10,0x11):
+                mask=1<<(17 if wp==0x10 else 18)
+                old=self._modifiers
+                self._modifiers=old|mask if down else old&~mask
+                if old!=self._modifiers:self.events.append(('flagsChanged:',self._modifiers,0))
+                return True
+            if wp not in KEYS or (wp in (ord('Q'),ord('M')) and down and user.GetKeyState(0x11)<0):
+                return False
+            key=KEYS[wp]
+            if down and key not in self._keys and not lp & (1<<30):
+                self._keys.add(key)
+                data=dict(modifierFlags=self._modifiers) if self._modifiers else {}
+                if ord('A')<=wp<=ord('Z'):
+                    data['characters']=chr(wp) if self._modifiers & (1<<17) else chr(wp).lower()
+                elif ord('0')<=wp<=ord('9') or wp==32:
+                    data['characters']=chr(wp)
+                elif wp in (0xbd,0xbb,0xbc,0xbe,0xbf,0xc0):
+                    data['characters']={0xbd:'-',0xbb:'=',0xbc:',',0xbe:'.',0xbf:'/',0xc0:'`'}[wp]
+                self.events.append(('keyDown:',key,data or 0))
+            elif not down and key in self._keys:
+                self._keys.remove(key)
+                self.events.append(('keyUp:',key,0))
             return True
-        if msg not in (WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP):
+        if msg==WM_MOUSEWHEEL:
+            self.events.append(('scrollWheel:',0,ct.c_short(wp>>16).value/120))
+            return True
+        if msg not in (WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN,
+                       WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP):
             return False
         bounds = w.RECT()
         checked(user.GetClientRect(hwnd, ct.byref(bounds)))
         point = self._drawable_point(bounds.right, bounds.bottom, lp, self._pressed is not None)
-        if msg == WM_LBUTTONUP:
+        if msg in (WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONUP):
+            key=msg&~1
+            if msg==key and point is not None:
+                stem='rightMouse' if key==WM_RBUTTONDOWN else 'otherMouse'
+                self.events.append((stem+'Down:',*point))
+                self._buttons[key]=(stem+'Up:',point)
+                if self._shown:user.SetCapture(hwnd)
+            elif msg!=key and key in self._buttons:
+                op,old=self._buttons.pop(key)
+                self.events.append((op,*(point or old)))
+                if not self._buttons and not self._pressed and user.GetCapture()==hwnd:user.ReleaseCapture()
+        elif msg == WM_LBUTTONUP:
             if self._pressed is not None:
                 self.events.append(('mouseUp:', *(point or self._pressed)))
                 self._pressed = None
-                if user.GetCapture() == hwnd:
+                if not self._buttons and user.GetCapture() == hwnd:
                     user.ReleaseCapture()
         elif point is not None and msg == WM_LBUTTONDOWN:
             if self._pressed is None:
@@ -356,19 +412,25 @@ class Window:
             self._error = exc
             return 0
 
+    def poll(self):
+        """Dispatch native messages only. Guest events wait for the owner loop."""
+        self._thread()
+        event = w.MSG()
+        while self.hwnd and user.PeekMessageW(ct.byref(event), self.hwnd, 0, 0, 1):
+            if event.message == WM_QUIT:
+                self._destroy()
+                break
+            user.TranslateMessage(ct.byref(event))
+            user.DispatchMessageW(ct.byref(event))
+            self._thread()
+
     def run(self, seconds=0):
         self._thread()
         require(math.isfinite(seconds) and seconds >= 0, 'invalid preview duration')
         end = time.monotonic()+seconds if seconds else None
-        event = w.MSG()
         while self.hwnd:
             self._sync()
-            while self.hwnd and user.PeekMessageW(ct.byref(event), self.hwnd, 0, 0, 1):
-                if event.message == WM_QUIT:
-                    return
-                user.TranslateMessage(ct.byref(event))
-                user.DispatchMessageW(ct.byref(event))
-                self._thread()
+            self.poll()
             if not self.hwnd or not self.visible or not self._alpha:
                 return
             if self.input_enabled and self.events:
@@ -394,5 +456,8 @@ class Window:
         self._proc = self._frame = None
         self.events.clear()
         self._pressed = None
-        self._esc = self.input_enabled = False
+        self._keys.clear()
+        self._buttons.clear()
+        self._modifiers = 0
+        self.input_enabled = False
         self.closed = True

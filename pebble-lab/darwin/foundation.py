@@ -72,8 +72,14 @@ DATA_BYTES = STORAGE + '6_bytesSvSgvg'
 DATA_LENGTH = STORAGE + '7_lengthSivg'
 DATA_OFFSET = STORAGE + '7_offsetSivg'
 DATA_INDEX = '$s10Foundation4DataV15_RepresentationOys5UInt8VSicig'
+DATA_SLICE = '$s10Foundation4DataV15_RepresentationOyACSnySiGcig'
+DATA_ITER = '10Foundation4DataV8IteratorV'
+DATA_COPY = '$s10Foundation4DataV13_copyContents12initializingAC8IteratorV_SitSrys5UInt8VG_tF'
 SUBDATA = '$s10Foundation4DataV7subdata2inACSnySiG_tF'
 DATA_TEXT = '$sSS10FoundationE4data8encodingSSSgAA4DataVh_SSAAE8EncodingVtcfC'
+REPLACE_DATA = '$s10Foundation4DataV15_RepresentationO15replaceSubrange_4with5countySnySiG_SVSgSitF'
+APPEND_RAW = '$s10Foundation4DataV15_RepresentationO6append10contentsOfySW_tF'
+APPEND_DATA = '$s10Foundation4DataV6appendyyACF'
 OPTIONS = '$ss10SetAlgebraPyxqd__ncSTRd__7ElementQyd__ACRtzlufCTj'
 CONCURRENT = '$s' + ATTR + '10concurrentAEvgZ'
 QUEUE_INIT = ('$s' + QUEUE + '5label3qos10attributes20autoreleaseFrequency6target'
@@ -134,10 +140,13 @@ class Foundation:
         SPACES, TRIM, CONTAINS, COMPONENTS, REPLACE, FORMAT, PRINT,
         FILE_URL, PARENT, EXTENSION, LAST, STEM, ARGUMENTS, NS_NOT_FOUND,
         TO_DATA, TO_NSDATA, DATA_BYTES, DATA_LENGTH, DATA_OFFSET, DATA_INDEX,
-        SUBDATA, DATA_TEXT, 'compression_decode_buffer',
+        SUBDATA, DATA_SLICE, DATA_TEXT, DATA_COPY, '$s'+DATA_ITER+'Ma', 'compression_decode_buffer',
+        REPLACE_DATA, APPEND_RAW, APPEND_DATA,
         STORAGE+'Ma', STORAGE+'6lengthACSi_tcfc', STORAGE+'5bytes6lengthACSVSg_Sitcfc',
         CONCURRENT, QUEUE_INIT, MAIN_QUEUE, NOW, AFTER, DATE_NOW, DATE_INIT,
         DATE_EPOCH, BRIDGE_DATE,
+        '$ss27_bridgeAnythingToObjectiveCyyXlxlF',
+        '$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF',
     }
 
     def __init__(self, vm):
@@ -335,17 +344,77 @@ class Foundation:
         require(first <= last <= len(data), 'invalid Data bounds')
         return data, first, last
 
+    def _edit_data(self,name,a,b,c,d):
+        # A Swift Data can be a 14-byte inline value or a tagged storage
+        # reference. Copy before mutating for overlapping and shared slices.
+        vm,abi=self.vm,self.abi
+        dest=vm.uc.reg_read(SELF)
+        lo,hi=abi.get(dest),abi.get(dest+8)
+        raw,start,end=self._slice(lo,hi)
+        if name==APPEND_DATA:
+            src,first,last=self._slice(a,b)
+            new=src[first:last]
+            left=right=end
+        else:
+            if name==REPLACE_DATA:
+                left,right,ptr,n=a,b,c,d
+                require(start<=left<=right<=end,'invalid Data replacement range')
+            else:
+                left=right=end
+                ptr,n=a,b-a
+            require(0<=n<=16<<20 and (ptr or not n),'invalid Data input')
+            new=bytes(vm.uc.mem_read(ptr,n)) if n else b''
+        size=left-start+len(new)+end-right
+        require(start==0 and size<=16<<20,'unsupported mutable Data bounds')
+        result=raw[:left]+new+raw[right:end]
+        if size<=14:
+            vm.uc.mem_write(dest,result.ljust(14,b'\0')+bytes((size,0)))
+        else:
+            obj=abi.allocate(self.storage_class,32,7)
+            self.mutable_data[obj]=(vm.bytes(result),size)
+            abi.put(dest,'QQ',size<<32,obj|(1<<62))
+        if hi>>62==1:abi.ref(hi&((1<<62)-1),-1)
+        return 0
+
+    def json_object(self,p,depth=0):
+        require(depth<24,'nested JSON object')
+        kind,value,_=self.vm.objects[p]
+        if kind=='NSNull':return None
+        if kind in ('NSString','NSDictionary'):return value
+        if kind=='NSArray':return [self.json_object(child,depth+1) for child in value]
+        raise NotImplementedError('JSON object '+kind)
+
     def message(self, p, op, a=0, b=0, c=0, d=0, *rest):
         vm = self.vm
+        if p==vm.cls('NSJSONSerialization') and op=='dataWithJSONObject:options:error:':
+            import json
+            require(b in (0,4),'unsupported JSON serialization options')
+            try:
+                raw=json.dumps(self.json_object(a),ensure_ascii=False,allow_nan=False,
+                               separators=(',',':')).encode('utf-8')
+            except (ValueError,TypeError,RecursionError):
+                if c:self._write(c,self._new('NSError',dict(code=3840),True))
+                return 0
+            require(len(raw)<=1<<20,'oversized serialized JSON')
+            return self._new('NSData',raw,True)
         if p==vm.cls('NSJSONSerialization') and op=='JSONObjectWithData:options:error:':
             import json
             raw=vm.handle(a,'NSData')
-            require(not b and len(raw)<=1<<20,'unsupported JSON options or size')
+            require(b in (0,4) and len(raw)<=1<<20,'unsupported JSON options or size')
             try:value=json.loads(raw.decode('utf-8-sig'))
             except (ValueError,UnicodeError):
                 if c:self._write(c,self._new('NSError',dict(code=3840),True))
                 return 0
-            if not isinstance(value,dict):raise NotImplementedError('non-dictionary JSON root')
+            if isinstance(value,list):
+                require(len(value)<=16384,'oversized JSON array')
+                values=[]
+                for item in value:
+                    if item is None:values.append(self._new('NSNull',{}))
+                    elif type(item)==str:values.append(vm.kit.nsstring(item))
+                    elif type(item)==dict:values.append(self._new('NSDictionary',item))
+                    else:raise NotImplementedError('unsupported JSON array item')
+                return vm.autorelease(vm.objc.array_taking_ownership(values))
+            if not isinstance(value,dict):raise NotImplementedError('unsupported JSON root')
             return self._new('NSDictionary',value,True)
         obj = vm.objects.get(p)
         if not obj:
@@ -418,6 +487,31 @@ class Foundation:
 
     def call(self, name, a=0, b=0, c=0, d=0, e=0, f=0, *rest):
         vm, abi = self.vm, self.abi
+        if name in (REPLACE_DATA,APPEND_RAW,APPEND_DATA):
+            return self._edit_data(name,a,b,c,d)
+        if name=='$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF':
+            require(abi.types.get(b)=='SS' and abi.types.get(c)=='yp','expected [String: Any]')
+            return self._new('NSDictionary',self.world._mapping(a,'yp'))
+        if name=='$ss27_bridgeAnythingToObjectiveCyyXlxlF':
+            ty=abi.types.get(b)
+            if ty=='SDySSypG':
+                return self._new('NSDictionary',self.world._mapping(abi.get(a),'yp'))
+            if ty=='SayypG':
+                ptr=abi.get(a)
+                n=abi.get(ptr+16)
+                require(n<=16384,'oversized JSON array')
+                items=[self.world._any(ptr+32+32*i,0) for i in range(n)]
+                if not all(isinstance(v,dict) or v is None for v in items):
+                    raise NotImplementedError('expected JSON object array')
+                return vm.objc.array_taking_ownership(self._new('NSDictionary',v) if v is not None
+                                                      else self._new('NSNull',{}) for v in items)
+            if ty=='SaySSG':
+                ptr=abi.get(a)
+                n=abi.get(ptr+16)
+                require(n<=16384,'oversized NSString array')
+                return vm.objc.array_taking_ownership(
+                    vm.kit.nsstring(self._string(ptr+32+16*i)) for i in range(n))
+            raise NotImplementedError('Objective-C bridge '+str(ty))
         if name in self.world.functions:
             return self.world.call(name, a, b, c, d, e)
         if name in SQL:
@@ -551,6 +645,27 @@ class Foundation:
                 vm.uc.mem_write(ptr,bytes(vm.uc.mem_read(a,n)))
             self.mutable_data[obj]=(ptr,n)
             return obj
+        if name=='$s'+DATA_ITER+'Ma':
+            # The specialized [UInt8](data) only destroys its exhausted
+            # opaque iterator. A cursor at end has no remaining ownership.
+            abi.layout[DATA_ITER]=(8,8,7,0)
+            return abi.pair(abi.meta(DATA_ITER),0)
+        if name==DATA_COPY:
+            raw,first,last=self._slice(d,e)
+            require(c>=last-first and c<=32<<20,'partial Data iterator unsupported')
+            if first!=last:vm.uc.mem_write(b,raw[first:last])
+            abi.put(a,'Q',last)
+            return last-first
+        if name == DATA_SLICE:
+            # Data[range] retains the original indices, unlike subdata(in:).
+            raw,first,last=self._slice(c,d)
+            require(first<=a<=b<=last,'invalid Data slice range')
+            if d>>62==1:
+                abi.ref(d&((1<<62)-1),1)
+                return abi.pair((b<<32)|a,d)
+            if not raw:return abi.pair(0,3<<62)
+            ptr=self._new('NSData',raw)
+            return abi.pair((b<<32)|a,ptr|(1<<62))
         if name == SUBDATA:
             raw, first, last = self._slice(c, d)
             require(first<=a<=b<=last, 'invalid subdata range')
