@@ -45,6 +45,7 @@ impl Drop for Lease {
 pub(crate) struct Context {
     pub dev: rt::Device,
     name: CString,
+    compute_limits: [u32; 5],
     samplers: Arc<Pool>,
     textures: Arc<Pool>,
 }
@@ -80,6 +81,13 @@ impl Context {
                 }
             };
             return Ok(Self {
+                compute_limits: [
+                    props.limits.max_compute_work_group_size[0],
+                    props.limits.max_compute_work_group_size[1],
+                    props.limits.max_compute_work_group_size[2],
+                    props.limits.max_compute_shared_memory_size,
+                    props.limits.max_compute_work_group_invocations,
+                ],
                 samplers: Pool::new(&dev, IndexClass::Sampler)?,
                 textures: Pool::new(&dev, IndexClass::Texture)?,
                 dev,
@@ -98,6 +106,7 @@ pub(crate) enum Object {
     Library(rt::Library),
     Function(Function),
     Buffer(rt::Buffer, rt::Block),
+    Heap(rt::Block, u64),
     Texture(rt::Texture),
     Sampler(rt::SamplerState),
     Compute(rt::ComputePipelineState),
@@ -108,6 +117,7 @@ pub(crate) enum Object {
 }
 pub struct Handle {
     pub(crate) obj: Object,
+    _heap: Option<rt::Block>,
     _lease: Option<Lease>,
     pub(crate) ctx: Arc<Context>,
 }
@@ -119,6 +129,7 @@ fn with_lease(ctx: &Arc<Context>, obj: Object, lease: Option<Lease>) -> *mut Han
     Box::into_raw(Box::new(Handle {
         obj,
         ctx: ctx.clone(),
+        _heap: None,
         _lease: lease,
     }))
 }
@@ -152,6 +163,13 @@ pub extern "C" fn rm_device(index: i32) -> *mut Handle {
 #[no_mangle]
 pub unsafe extern "C" fn rm_name(h: H) -> *const c_char {
     ffi(ptr::null(), || Ok(get(h)?.ctx.name.as_ptr()))
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_device_compute_limit(h: H, which: u32) -> u32 {
+    ffi(0, || {
+        get(h)?.ctx.compute_limits.get(which as usize).copied()
+            .ok_or_else(|| "unknown device compute limit".into())
+    })
 }
 #[no_mangle]
 pub unsafe extern "C" fn rm_object(h: H, kind: u32, n: u32) -> *mut Handle {
@@ -322,6 +340,12 @@ pub unsafe extern "C" fn rm_pipeline(
 pub unsafe extern "C" fn rm_pipeline_depth(
     h: H, first: H, fragment: H, graphics: *const Graphics, depth: u32,
 ) -> *mut Handle {
+    rm_pipeline_attachments(h, first, fragment, graphics, depth, 0)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_pipeline_attachments(
+    h: H, first: H, fragment: H, graphics: *const Graphics, depth: u32, stencil: u32,
+) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
         let stage = h.stage(first)?;
@@ -346,6 +370,9 @@ pub unsafe extern "C" fn rm_pipeline_depth(
             g.apply(&mut desc)?;
             if depth != 0 {
                 desc.depth_format = Some(depth.try_into().map_err(describe)?);
+            }
+            if stencil != 0 {
+                desc.stencil_format = Some(stencil.try_into().map_err(describe)?);
             }
             let state = h
                 .ctx
@@ -391,32 +418,112 @@ pub unsafe extern "C" fn rm_texture(
 ) -> *mut Handle {
     rm_texture_layers(h, pixel, width, height, usage, storage, levels, 0)
 }
+fn texture_desc(
+    pixel: u32, width: u32, height: u32, usage: u32, storage: u32, levels: u32, layers: u32, kind: u32,
+) -> Result<rt::TextureDescriptor> {
+    let mut desc = rt::TextureDescriptor::new(
+        kind.try_into().map_err(describe)?,
+        pixel.try_into().map_err(describe)?,
+        width,
+        height,
+    );
+    if usage & !0x37 != 0 {
+        return Err("unsupported texture usage".into());
+    }
+    desc.usage = usage.try_into().map_err(describe)?;
+    desc.storage_mode = match storage {
+        0 => rt::StorageMode::Shared,
+        2 => rt::StorageMode::Private,
+        _ => return Err("unsupported storage mode".into()),
+    };
+    desc.mipmap_level_count = levels;
+    desc.array_length = layers.max(1);
+    Ok(desc)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_texture_requirements(
+    h: H, pixel: u32, width: u32, height: u32, usage: u32, storage: u32, levels: u32, layers: u32,
+    kind: u32, out: *mut [u64; 2],
+) -> bool {
+    ffi(false, || {
+        let desc = texture_desc(pixel, width, height, usage, storage, levels, layers, kind)?;
+        let req = get(h)?.ctx.dev.heap_texture_size_and_align(&desc).map_err(describe)?;
+        *out.as_mut().ok_or("missing size and alignment")? = [req.size, req.align];
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_buffer_requirements(h: H, n: u64, options: u64, out: *mut [u64; 2]) -> bool {
+    ffi(false, || {
+        let req = get(h)?.ctx.dev.heap_buffer_size_and_align(n, options);
+        *out.as_mut().ok_or("missing size and alignment")? = [req.size, req.align];
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_private_heap(h: H, len: u64) -> *mut Handle {
+    ffi(ptr::null_mut(), || {
+        let h = get(h)?;
+        if len == 0 || len > rt::MAX_BUFFER_LENGTH {
+            return Err("invalid private heap length".into());
+        }
+        let block = h.ctx.dev.take_block(MemoryClass::Private, len).map_err(describe)?;
+        Ok(pack(&h.ctx, Object::Heap(block, len)))
+    })
+}
+fn private_range(h: &Handle) -> Result<(&rt::Block, rt::HeapRange)> {
+    let Object::Heap(block, len) = &h.obj else { return Err("expected private heap".into()) };
+    Ok((block, rt::HeapRange { block: block.id, offset: 0, len: *len }))
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_heap_buffer(h: H, offset: u64, len: u64) -> *mut Handle {
+    ffi(ptr::null_mut(), || {
+        let h = get(h)?;
+        let (block, range) = private_range(h)?;
+        let b = h.ctx.dev.new_heap_buffer(range, offset, len).map_err(describe)?;
+        Ok(pack(&h.ctx, Object::Buffer(b, block.clone())))
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_heap_texture(
+    h: H, offset: u64, pixel: u32, width: u32, height: u32, usage: u32, levels: u32, layers: u32,
+    kind: u32,
+) -> *mut Handle {
+    ffi(ptr::null_mut(), || {
+        let h = get(h)?;
+        let (block, range) = private_range(h)?;
+        let desc = texture_desc(pixel, width, height, usage, 2, levels, layers, kind)?;
+        let lease = if usage == 4 && matches!(pixel, 252 | 260) {
+            None
+        } else {
+            Some(h.ctx.textures.take(1).ok_or("texture indices exhausted")?)
+        };
+        let index = lease.as_ref().map(|l| l.ids[0]);
+        let t = h.ctx.dev.new_heap_texture(&desc, index, range, offset).map_err(describe)?;
+        let handle = with_lease(&h.ctx, Object::Texture(t), lease);
+        (*handle)._heap = Some(block.clone());
+        Ok(handle)
+    })
+}
 #[no_mangle]
 pub unsafe extern "C" fn rm_texture_layers(
     h: H, pixel: u32, width: u32, height: u32, usage: u32, storage: u32, levels: u32, layers: u32,
 ) -> *mut Handle {
+    rm_texture_typed(h, pixel, width, height, usage, storage, levels, layers,
+                     if layers == 0 { 2 } else { 3 })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_texture_typed(
+    h: H, pixel: u32, width: u32, height: u32, usage: u32, storage: u32, levels: u32, layers: u32,
+    kind: u32,
+) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
-        let mut desc = rt::TextureDescriptor::new(
-            if layers == 0 { rt::TextureType::Type2D } else { rt::TextureType::Type2DArray },
-            pixel.try_into().map_err(describe)?,
-            width,
-            height,
-        );
-        if usage & !7 != 0 {
-            return Err("unsupported texture usage".into());
-        }
-        desc.usage = usage.try_into().map_err(describe)?;
-        desc.storage_mode = match storage {
-            0 => rt::StorageMode::Shared,
-            2 => rt::StorageMode::Private,
-            _ => return Err("unsupported storage mode".into()),
-        };
-        desc.mipmap_level_count = levels;
-        desc.array_length = layers.max(1);
-        // A depth-only render target is never accessed by a shader. The runtime
-        // rejects an index for that case, but requires one for sampled depth.
-        if usage == 4 && pixel == rt::PixelFormat::Depth32Float as u32 {
+        let desc = texture_desc(pixel, width, height, usage, storage, levels, layers, kind)?;
+        // Render-target-only depth and combined depth/stencil attachments
+        // have no shader binding. Sampled depth still needs an index.
+        if usage == 4 && (pixel == rt::PixelFormat::Depth32Float as u32
+            || pixel == rt::PixelFormat::Depth32FloatStencil8 as u32) {
             let t = h.ctx.dev.new_texture(&desc, None).map_err(describe)?;
             return Ok(pack(&h.ctx, Object::Texture(t)));
         }
@@ -491,6 +598,13 @@ pub unsafe extern "C" fn rm_sampler(
 pub unsafe extern "C" fn rm_sampler_compare(
     h: H, min: u32, mag: u32, mip: u32, s: u32, t: u32, compare: u32,
 ) -> *mut Handle {
+    rm_sampler_ex(h, min, mag, mip, s, t, 0, compare, 1, 1, 0.0, f32::MAX, 0)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_sampler_ex(
+    h: H, min: u32, mag: u32, mip: u32, s: u32, t: u32, r: u32, compare: u32,
+    anisotropy: u32, normalized: u32, lod_min: f32, lod_max: f32, border: u32,
+) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
         let mut desc = rt::SamplerDescriptor::new();
@@ -499,6 +613,18 @@ pub unsafe extern "C" fn rm_sampler_compare(
         desc.mip_filter = mip.try_into().map_err(describe)?;
         desc.s_address_mode = s.try_into().map_err(describe)?;
         desc.t_address_mode = t.try_into().map_err(describe)?;
+        desc.r_address_mode = r.try_into().map_err(describe)?;
+        if !(1..=16).contains(&anisotropy) {
+            return Err("invalid sampler anisotropy".into());
+        }
+        desc.max_anisotropy = anisotropy;
+        if !lod_min.is_finite() || !lod_max.is_finite() || lod_min > lod_max {
+            return Err("invalid sampler LOD range".into());
+        }
+        desc.normalized_coordinates = normalized != 0;
+        desc.lod_min_clamp = lod_min;
+        desc.lod_max_clamp = lod_max;
+        desc.border_color = border.try_into().map_err(describe)?;
         desc.compare_function = compare.try_into().map_err(describe)?;
         let lease = h.ctx.samplers.take(1).ok_or("sampler indices exhausted")?;
         let state = h

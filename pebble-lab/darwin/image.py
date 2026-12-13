@@ -1,4 +1,4 @@
-"""Little-endian Apple Silicon MH_EXECUTE reader. No mapping into the host process."""
+"""Apple Silicon executables and explicitly supplied guest libraries."""
 from pathlib import Path
 import plistlib,struct
 from dataclasses import dataclass
@@ -41,7 +41,7 @@ class Segment:
     prot:int
 
 class Image:
-    def __init__(self,raw):
+    def __init__(self,raw,*,dylib=False):
         self.fat=raw[:4] in (b'\xca\xfe\xba\xbe',b'\xca\xfe\xba\xbf')
         if self.fat:
             is64=raw[3]==191
@@ -55,8 +55,14 @@ class Image:
                     break
             else:raise ValueError('no arm64 slice')
         magic,cpu,sub,kind,ncmds,sz,flags,_=get(raw,0,'8I')
-        require(magic==0xfeedfacf and cpu==0x100000c and sub&0xffffff==0 and kind==2,
-                'expected arm64 MH_EXECUTE (no arm64e)')
+        require(magic==0xfeedfacf and cpu==0x100000c and sub&0xffffff==0 and kind==(6 if dylib else 2),
+                'unexpected image type or architecture (requires arm64)')
+        self.dylib=dylib
+        self.install_name=None
+        self.rpaths=[]
+        self.exports={}
+        self.ordinals={}
+        self.initializers=[]
         require(0<ncmds<=4096 and 32+sz<=len(raw),'bad load command block')
         self.raw=raw
         self.segments=[]
@@ -88,6 +94,8 @@ class Image:
                     sec.append((name.rstrip(b'\0'),va,length,attr&255,first))
                     self.sections[(n,name.rstrip(b'\0').decode('ascii'))]=(va,length)
             elif cmd==0x80000028:entry=get(c,8,'Q')[0]
+            elif cmd==13:self.install_name=string(c,get(c,8,'I')[0])
+            elif cmd==0x8000001c:self.rpaths.append(string(c,get(c,8,'I')[0]))
             elif cmd==2:sym=get(c,8,'4I')
             elif cmd==11:ind=get(c,56,'2I')
             elif cmd==0x80000034:fix=get(c,8,'II')
@@ -95,12 +103,23 @@ class Image:
                 self.libs.append(string(c,get(c,8,'I')[0]))
             elif cmd==0x2c:require(get(c,16,'I')[0]==0,'encrypted Mach-O unsupported')
             off+=size
-        require(off==32+sz and entry is not None,'missing LC_MAIN or malformed command block')
+        require(off==32+sz and (dylib or entry is not None),'missing LC_MAIN or malformed command block')
         require(sum(s.size for s in self.segments)<=512*1024**2,'image too large')
         txt=next((s for s in self.segments if s.name=='__TEXT'),None)
-        require(txt and txt.prot&4 and txt.offset<=entry<txt.offset+txt.filesz,'entry outside executable text')
+        require(txt and txt.prot&4 and (dylib or txt.offset<=entry<txt.offset+txt.filesz),
+                'entry outside executable text')
         self.base=txt.address-txt.offset
-        self.entry=self.base+entry
+        self.entry=None if dylib else self.base+entry
+        if dylib:
+            for name,addr,size,typ,_ in sec:
+                require(typ!=9,'legacy dylib initializer pointers unsupported')
+                if typ==0x16:
+                    require(size%4==0 and size<=65536 and txt.address<=addr and
+                            addr+size<=txt.address+txt.filesz,'invalid initializer offsets')
+                    for j in range(0,size,4):
+                        init=self.base+get(raw,addr-self.base+j,'I')[0]
+                        require(init%4==0 and txt.address<=init<txt.address+txt.filesz,'invalid initializer')
+                        self.initializers.append(init)
         prev=0
         for s in sorted(self.segments,key=lambda s:s.address):
             require(s.address>=prev,'overlapping segments')
@@ -114,7 +133,9 @@ class Image:
                 no,tag,sect,desc,val=get(raw,npos+i*16,'IBBHQ')
                 nm=string(strings,no)
                 names.append(nm)
-                if tag&14==14 and nm:self.symbols[nm]=val
+                if tag&14==14 and nm:
+                    self.symbols[nm]=val
+                    if tag==0xf:self.exports[nm]=val
         if fix:
             self.style='chained'
             self.chains(span(raw,*fix))
@@ -135,6 +156,7 @@ class Image:
         require(ver==0 and sfmt==0 and fmt in (1,2,3) and n<=100000,'unsupported imports or compression')
         names=[]
         addends=[]
+        ordinals=[]
         for i in range(n):
             if fmt==1:
                 entry,=get(b,imports+4*i,'I')
@@ -144,6 +166,7 @@ class Image:
             else:
                 entry,add=get(b,imports+16*i,'Qq')
             names.append(string(b,strings+(entry>>(32 if fmt==3 else 9))))
+            ordinals.append(entry & (0xffff if fmt==3 else 0xff))
             addends.append(add)
         count=get(b,starts,'I')[0]
         require(count<=4096,'segment count')
@@ -168,6 +191,7 @@ class Image:
                         idx=a&0xffffff
                         require(idx<n,'bad import ordinal')
                         self.binds[va]=names[idx]
+                        self.ordinals[va]=ordinals[idx]
                         self.addends[va]=addends[idx]+((a>>24)&255)
                     else:
                         val=(a&((1<<36)-1))|(((a>>36)&255)<<56)
@@ -175,15 +199,31 @@ class Image:
                     step=(a>>51)&4095
                     if not step:break
                     loc+=step*4
-    def map(self,uc,stubs):
-        missing=sorted(set(self.binds.values())-stubs.keys())
+    def slide(self,delta):
+        """Slide one guest dylib with chained fixups before mapping it."""
+        require(self.dylib and self.style=='chained' and delta>=0 and not delta%16384,
+                'unsupported slide')
+        for s in self.segments:s.address+=delta
+        self.base+=delta
+        self.sections={k:(a+delta,n) for k,(a,n) in self.sections.items()}
+        self.symbols={k:a+delta for k,a in self.symbols.items()}
+        self.exports={k:a+delta for k,a in self.exports.items()}
+        self.rebases={k+delta:a+delta for k,a in self.rebases.items()}
+        self.binds={k+delta:name for k,name in self.binds.items()}
+        self.ordinals={k+delta:n for k,n in self.ordinals.items()}
+        self.addends={k+delta:n for k,n in self.addends.items()}
+        self.initializers=[p+delta for p in self.initializers]
+
+    def map(self,uc,stubs,resolved=None):
+        resolved=resolved or {}
+        missing=sorted({n for addr,n in self.binds.items() if addr not in resolved}-stubs.keys())
         if missing:raise NotImplementedError('unresolved imports (%d): '%len(missing)+', '.join(missing[:15]))
         for s in self.segments:
             uc.mem_map(s.address,(s.size+4095)&~4095,s.prot)
             if s.filesz:uc.mem_write(s.address,span(self.raw,s.offset,s.filesz))
         for addr,value in self.rebases.items():uc.mem_write(addr,struct.pack('<Q',value))
         for addr,nm in self.binds.items():
-            target=stubs[nm]+self.addends.get(addr,0)
+            target=(resolved[addr] if addr in resolved else stubs[nm])+self.addends.get(addr,0)
             require(0<=target<1<<64,'binding overflows')
             uc.mem_write(addr,struct.pack('<Q',target))
         for s in self.segments:

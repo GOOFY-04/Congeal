@@ -1,0 +1,91 @@
+// Exercise real indirect argument buffers independently of any guest app.
+#include <Metal/Metal.hpp>
+#include <cstdint>
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+
+template <class T> NS::SharedPtr<T> own(T *v, NS::Error **e = nullptr) {
+    if (!v)
+        throw std::runtime_error(e && *e ? (*e)->localizedDescription()->utf8String()
+                                         : rm_last_error());
+    return NS::TransferPtr(v);
+}
+
+int main(int argc, char **argv) {
+    try {
+        if (argc != 3) throw std::runtime_error("usage: indirect.exe <file.metallib> <GPU substring>");
+        auto pool = own(NS::AutoreleasePool::alloc()->init());
+        NS::SharedPtr<MTL::Device> device;
+        for (uint32_t i = 0; i < 8; ++i) {
+            auto candidate = own(MTL::CreateDeviceAtIndex(i));
+            if (std::string(candidate->name()->utf8String()).find(argv[2]) != std::string::npos) {
+                device = candidate;
+                break;
+            }
+        }
+        if (!device) throw std::runtime_error("Requested Vulkan device unavailable");
+        auto queue = own(device->newCommandQueue());
+        NS::Error *err = nullptr;
+        auto lib = own(device->newLibrary(NS::String::string(argv[1]), &err), &err);
+        auto fn = [&](const char *s) { return own(lib->newFunction(NS::String::string(s))); };
+        auto cs = fn("commands"), vs = fn("tile"), fs = fn("paint");
+        auto kernel = own(device->newComputePipelineState(cs.get(), &err), &err);
+        auto pd = own(MTL::RenderPipelineDescriptor::alloc()->init());
+        pd->setVertexFunction(vs.get());
+        pd->setFragmentFunction(fs.get());
+        pd->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatBGRA8Unorm);
+        auto pipeline = own(device->newRenderPipelineState(pd.get(), &err), &err);
+
+        constexpr uint32_t w = 1920, h = 1080;
+        auto td = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatBGRA8Unorm, w, h, false);
+        td->setStorageMode(MTL::StorageModePrivate);
+        td->setUsage(MTL::TextureUsageRenderTarget);
+        auto target = own(device->newTexture(td));
+        auto result = own(device->newBuffer(w * h * 4, MTL::ResourceStorageModeShared));
+        auto args = own(device->newBuffer(64, MTL::ResourceStorageModePrivate));
+        const uint16_t index[] = {99, 99, 1, 2, 3, 99};
+        auto indices = own(device->newBuffer(index, sizeof index, MTL::ResourceStorageModeShared));
+
+        auto cmd = queue->commandBuffer();
+        auto c = cmd->computeCommandEncoder();
+        c->setComputePipelineState(kernel.get());
+        c->setBuffer(args.get(), 0, 0);
+        c->dispatchThreadgroups({1, 1, 1}, {1, 1, 1});
+        c->endEncoding();
+        auto pass = MTL::RenderPassDescriptor::renderPassDescriptor();
+        auto color = pass->colorAttachments()->object(0);
+        color->setTexture(target.get());
+        color->setLoadAction(MTL::LoadActionClear);
+        color->setClearColor({0, 0, 0, 1});
+        color->setStoreAction(MTL::StoreActionStore);
+        auto draw = cmd->renderCommandEncoder(pass);
+        draw->setRenderPipelineState(pipeline.get());
+        draw->drawPrimitives(MTL::PrimitiveTypeTriangle, args.get(), 16);
+        draw->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle, MTL::IndexTypeUInt16, indices.get(),
+                                    2, args.get(), 32);
+        draw->endEncoding();
+        auto read = cmd->blitCommandEncoder();
+        read->copyFromTexture(target.get(), 0, 0, {0, 0, 0}, {w, h, 1}, result.get(), 0, w * 4, 0);
+        read->endEncoding();
+        cmd->commit();
+        cmd->waitUntilCompleted();
+
+        const auto *pixels = static_cast<const uint32_t *>(result->contents());
+        uint32_t white = 0, errors = 0;
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                bool inside = x >= 460 && x < 1460 && y >= 40 && y < 1040;
+                uint32_t pixel = pixels[y * w + x];
+                white += pixel == 0xffffffff;
+                errors += pixel != (inside ? 0xffffffff : 0xff000000);
+            }
+        }
+        std::printf("%s, 1920x1080, 2 x 500000 indirect instances, white=%u, mismatches=%u\n",
+                    device->name()->utf8String(), white, errors);
+        return errors || white != 1000000;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+}

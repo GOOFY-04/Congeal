@@ -16,12 +16,16 @@ ASYNC = ('$sSo17OS_dispatch_queueC8DispatchE5async5group3qos5flags7executey'
 
 
 class Blocks:
-    functions = ('_Block_copy', '_Block_release', 'lab_copy_done', 'dispatch_sync', AFTER, ASYNC)
+    functions = ('_Block_copy','_Block_release','_Block_object_assign','_Block_object_dispose',
+                 'lab_copy_done','lab_metal_next','dispatch_sync',AFTER,ASYNC)
 
     def __init__(self, vm):
         self.vm = vm
         self.stack_class = vm.alloc(32)
         self.heap_class = vm.alloc(32)
+        self.global_class = vm.alloc(32)
+        self.metal_stack=[]
+        self.byrefs={}
         self.copies = {}
         self.continuations = []
         self.pending = []
@@ -32,44 +36,119 @@ class Blocks:
 
     def bind(self, stubs):
         stubs['__NSConcreteStackBlock'] = self.stack_class
+        stubs['__NSConcreteGlobalBlock']=self.global_class
+        self.next_handler=stubs['_lab_metal_next']
         self.resume = stubs['_lab_copy_done']
+
+    def copy_block(self,a):
+        vm,get,put=self.vm,self.vm.abi.get,self.vm.abi.put
+        if not a or get(a)==self.global_class:return a,0
+        if a in self.copies:return self._retain(a),0
+        require(get(a)==self.stack_class,'unsupported block class')
+        flags,desc=get(a+8,'I'),get(a+24)
+        n=get(desc+8)
+        require(32<=n<=65536 and not (flags&0x11000000),'unsupported block layout')
+        dst=vm.bytes(bytes(vm.uc.mem_read(a,n)))
+        put(dst,'QI',self.heap_class,(flags&0xfe000000)|0x1000002)
+        self.copies[dst]=1
+        if flags&0x2000000:
+            self.continuations.append((vm.uc.reg_read(LR),dst))
+            vm.uc.reg_write(LR,self.resume)
+            return dst,vm.branch(get(desc+16),dst,a)
+        return dst,0
+
+    def handlers(self,cmd,blocks):
+        # The Vulkan work has completed. Run both queues in registration
+        # order on the translated thread, never from a driver callback.
+        if not blocks:return 0
+        self.metal_stack.append((self.vm.uc.reg_read(LR),self.vm.ref(cmd,1),
+                                 deque((fn,ptr) for ptr in blocks for fn in ('invoke','release'))))
+        return self._advance()
+
+    def _advance(self):
+        vm=self.vm
+        lr,cmd,work=self.metal_stack[-1]
+        while work:
+            action,block=work.popleft()
+            vm.uc.reg_write(LR,self.next_handler)
+            if action=='invoke':return vm.branch(vm.abi.get(block+16),block,cmd)
+            if self._release(block) is None:return None
+        self.metal_stack.pop()
+        vm.ref(cmd,-1)
+        vm.uc.reg_write(LR,lr)
+        return 0
+
+    def _refbits(self,p):
+        flags=self.vm.abi.get(p+8,'I')&0xff000000
+        self.vm.abi.put(p+8,'I',flags|(2*self.copies[p]))
 
     def _retain(self, p):
         require(p in self.copies, 'expected a copied block')
         self.copies[p] += 1
-        self.vm.abi.put(p+8, 'I', 0x43000000 | (2*self.copies[p]))
+        self._refbits(p)
         return p
 
     def _release(self, p):
         if not p: return 0
         vm, get = self.vm, self.vm.abi.get
-        if get(p) == self.stack_class: return 0
+        if get(p) in (self.stack_class,self.global_class):return 0
         require(p in self.copies, 'unknown heap block')
         self.copies[p] -= 1
         if self.copies[p]:
-            vm.abi.put(p+8, 'I', 0x43000000 | (2*self.copies[p]))
+            self._refbits(p)
             return 0
         del self.copies[p]
+        if not get(p+8,'I')&0x2000000:return 0
         return vm.branch(get(get(p+24)+24), p)
 
     def call(self, name, a, b, c, d):
         vm = self.vm
         get, put = vm.abi.get, vm.abi.put
+        if name=='lab_metal_next':return self._advance()
+        if name=='_Block_object_assign':
+            if c&255==8:
+                # __block fields contain a forwarding pointer. The first
+                # escaping copy moves the cell, including its captured value.
+                cell=get(b+8)
+                if cell not in self.byrefs:
+                    flags,n=get(cell+16,'I'),get(cell+20,'I')
+                    require(cell==b and 24<=n<=65536,'invalid byref cell')
+                    dst=vm.bytes(bytes(vm.uc.mem_read(cell,n)))
+                    put(cell+8,'Q',dst)
+                    put(dst+8,'QI',dst,(flags&0xfe000000)|0x1000004)
+                    self.byrefs[dst]=2
+                    put(a,'Q',dst)
+                    if flags&0x2000000:
+                        require(n>=40,'truncated byref helpers')
+                        return vm.branch(get(cell+24),dst,cell)
+                else:
+                    self.byrefs[cell]+=1
+                    put(a,'Q',cell)
+                return 0
+            if c&255==131:
+                put(a,'Q',b)
+                return 0
+            require(c&255==3,'unsupported block field '+str(c))
+            put(a,'Q',vm.ref(b,1))
+            return 0
+        if name=='_Block_object_dispose':
+            if b&255==8:
+                cell=get(a+8)
+                if cell not in self.byrefs:
+                    require(cell==a and not get(a+16,'I')&0x1000000,'unknown byref cell')
+                    return 0
+                self.byrefs[cell]-=1
+                if not self.byrefs[cell]:
+                    del self.byrefs[cell]
+                    if get(cell+16,'I')&0x2000000:return vm.branch(get(cell+32),cell)
+                return 0
+            if b&255==131:return 0
+            require(b&255==3,'unsupported block field '+str(b))
+            vm.ref(a,-1)
+            return 0
         if name == '_Block_copy':
-            if not a: return 0
-            if a in self.copies: return self._retain(a)
-            require(get(a) == self.stack_class, 'unsupported block class')
-            flags, desc = get(a+8,'I'), get(a+24)
-            if flags != 0x42000000 or get(desc+8) != 48:
-                raise NotImplementedError('unsupported Swift block capture layout')
-            # Handle the arm64 signature + copy/dispose layout with one
-            # captured function and one strong Swift context reference.
-            dst = vm.bytes(bytes(vm.uc.mem_read(a,48)))
-            put(dst,'QI',self.heap_class,flags | 0x1000002)
-            self.copies[dst] = 1
-            self.continuations.append((vm.uc.reg_read(LR),dst))
-            vm.uc.reg_write(LR,self.resume)
-            return vm.branch(get(desc+16),dst,a)
+            dst,result=self.copy_block(a)
+            return None if result is None else dst
         if name == 'lab_copy_done':
             lr, dst = self.continuations.pop()
             vm.uc.reg_write(LR,lr)

@@ -90,6 +90,8 @@ class AppKit:
         NSApplication NSMenu NSMenuItem NSString NSWindow NSNotification
         NSProcessInfo NSLock NSBundle NSDictionary NSArray NSNumber AVAudioEngine
         NSDateFormatter NSRunLoop NSRegularExpression NSTextCheckingResult NSEvent NSCursor
+        NSRunningApplication NSScreen NSNotificationCenter NSView CAMetalLayer NSColor NSColorSpace
+        MTLCompileOptions NSBitmapImageRep NSImage
     """.split())
 
     def __init__(self, vm):
@@ -102,6 +104,8 @@ class AppKit:
         self.env = {}
         self.stubs = {'_NSApp': vm.bytes(bytes(8))}
         self._owners = {}
+        self.focus_stack=[]
+        self.window_titles=[]
         if '_NSRunLoopCommonModes' in vm.image.binds.values():
             ptr = self.nsstring('kCFRunLoopCommonModes')
             self.stubs['_NSRunLoopCommonModes'] = vm.bytes(struct.pack('<Q', ptr))
@@ -113,8 +117,8 @@ class AppKit:
         self._initialize(p)
         return p
 
-    def _initialize(self, p):
-        kind = self.vm.objects[p][0]
+    def _initialize(self, p, kind=None):
+        kind = kind or self.vm.objects[p][0]
         if kind == 'NSApplication':
             value = dict(delegate=0, mainMenu=0, windowsMenu=0, activationPolicy=0,
                          running=False, active=False, launchRequested=False)
@@ -186,6 +190,30 @@ class AppKit:
         return p
 
     def _class(self, p, name, op):
+        if name=='NSColor' and op in ('blackColor','clearColor','whiteColor'):
+            c=float(op=='whiteColor')
+            return self._new(name,(c,c,c,float(op!='clearColor')),True)
+        if name=='CAMetalLayer' and op=='layer':return self._new(name,{},True)
+        if (name,op) in (('NSRunningApplication','currentApplication'),
+                         ('NSNotificationCenter','defaultCenter')):
+            if not hasattr(self,'singletons'):self.singletons={}
+            if name not in self.singletons:self.singletons[name]=self._new(name,{})
+            return self.singletons[name]
+        if name=='NSScreen' and op in ('screens','mainScreen'):
+            if not hasattr(self,'screen'):
+                import ctypes
+                metrics=ctypes.windll.user32.GetSystemMetrics
+                self.screen=self._new('NSScreen',dict(frame=(0,0,metrics(0),metrics(1))))
+            if op=='mainScreen':return self.screen
+            return self._new('NSArray',[self.screen],True)
+        if name=='NSCursor' and op in ('operationNotAllowedCursor','arrowCursor','IBeamCursor',
+              'pointingHandCursor','openHandCursor','closedHandCursor','crosshairCursor',
+              'resizeLeftRightCursor','resizeUpDownCursor','resizeLeftCursor','resizeRightCursor',
+              'resizeUpCursor','resizeDownCursor','dragCopyCursor','dragLinkCursor',
+              'contextualMenuCursor','disappearingItemCursor'):
+            if not hasattr(self,'cursors'):self.cursors={}
+            if op not in self.cursors:self.cursors[op]=self.vm.obj(name,dict(shape=op))
+            return self.cursors[op]
         if name=='NSCursor' and op in ('hide','unhide'):
             self.cursor_hides = max(0, self.cursor_hides+(1 if op=='hide' else -1))
             return 0
@@ -219,6 +247,20 @@ class AppKit:
         return NotImplemented
 
     def _app(self, p, v, op, a):
+        if op=='setPresentationOptions:' and not a:
+            v['presentationOptions']=a
+            return 0
+        if op=='presentationOptions':return v.get('presentationOptions',0)
+        if op=='finishLaunching':
+            v.update(launchRequested=True,running=True)
+            delegate=self._app(p,v,'delegate',0)
+            selector='applicationDidFinishLaunching:'
+            if delegate and self.vm.objc.resolve(delegate,selector):
+                note=self._new('NSNotification',dict(name='NSApplicationDidFinishLaunchingNotification',
+                                                    object=p,userInfo=0),True)
+                return self.vm.branch(self.vm.objc.resolve(delegate,selector),
+                                      delegate,self.vm.objc.sel(selector),note)
+            return 0
         if op == 'terminate:':
             v['terminationRequested'] = True
             return 0
@@ -234,6 +276,8 @@ class AppKit:
                 return 0
             v['activationPolicy'] = a
             return 1
+        if op=='setMenu:':op='setMainMenu:'
+        if op=='menu':op='mainMenu'
         if op in ('setMainMenu:', 'setWindowsMenu:'):
             self._set_object(v, 'mainMenu' if op == 'setMainMenu:' else 'windowsMenu', a, 'NSMenu')
             return 0
@@ -351,22 +395,98 @@ class AppKit:
         kind, v, _ = self.vm.objects[p]
         if not isinstance(op, str):
             op = self.vm.text(op)
+        if kind=='NSString' and op=='stringByAppendingString:':
+            return self.nsstring(v+self.string(a),True)
         if kind in ('MTKView', '_TtC6Pebble8GameView', 'Pebble.GameView'):
             return self._view(p, v, op, a)
+        if kind!='Class' and kind not in self.classes:
+            # Preserve the guest ISA and method overrides. Properties of an
+            # inherited AppKit implementation are held outside the guest.
+            for record in self.objc.hierarchy(self.objc.cls(kind)):
+                if record.is_host and record.name in ('NSWindow','NSView'):
+                    kind=record.name
+                    break
         name = v if kind == 'Class' else kind
         if name not in self.classes:
             return NotImplemented
         if kind == 'Class':
             if name == 'NSString' and op == 'stringWithUTF8String:':
-                return self.nsstring(self.vm.text(a), True)
+                return self.nsstring(self.vm.text(a,4<<20), True)
             return self._class(p, name, op)
         if v is None:
-            self._initialize(p)
+            self._initialize(p,kind)
             v = self.vm.objects[p][1]
         if op == 'init':
             return p
         if kind == 'NSApplication':
+            if op=='nextEventMatchingMask:untilDate:inMode:dequeue:' and not b and self.vm.extension:
+                # Nonblocking poll on a headless window with no input source.
+                return 0
+            if op=='setApplicationIconImage:':
+                self._set_object(v,'icon',a,'NSImage')
+                return 0
+            if op=='applicationIconImage':return v.get('icon',0)
             return self._app(p, v, op, a)
+        if kind=='NSBitmapImageRep':
+            if op==('initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:'
+                    'hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:'):
+                from unicorn.arm64_const import UC_ARM64_REG_SP
+                sp=self.vm.uc.reg_read(UC_ARM64_REG_SP)
+                planar,space,stride,bpp=struct.unpack('<B7xQQQ',self.vm.uc.mem_read(sp,32))
+                bits,samples,alpha=rest
+                require(not planar and bits==8 and samples in (3,4) and
+                        bool(alpha&1)==(samples==4) and self.string(space)=='NSDeviceRGBColorSpace',
+                        'expected interleaved RGB(A) bitmap')
+                stride=stride or b*samples
+                require(b and c and bpp in (0,samples*8) and b*samples<=stride and stride*c<=64<<20,
+                        'invalid bitmap layout')
+                ptr=self.vm.abi.get(a) if a else self.vm.alloc(stride*c)
+                v.update(bitmapData=ptr,bytesPerRow=stride,pixelsWide=b,pixelsHigh=c,bitsPerPixel=samples*8)
+                return p
+            if op=='draw':
+                if not self.focus_stack:return 0
+                dest=self.vm.handle(self.focus_stack[-1],'NSImage')
+                if tuple(dest['size'])!=(v['pixelsWide'],v['pixelsHigh']):return 0
+                size=v['bytesPerRow']*v['pixelsHigh']
+                dest.update(bitmap=bytes(self.vm.uc.mem_read(v['bitmapData'],size)),stride=v['bytesPerRow'])
+                return 1
+            if op in v:return v[op]
+        if kind=='NSImage':
+            if op=='initWithSize:':
+                v.update(size=self._doubles(2),reps=[])
+                return p
+            if op=='addRepresentation:':
+                self.vm.handle(a,'NSBitmapImageRep')
+                v['reps'].append(self.vm.ref(a,1))
+                return 0
+            if op=='size':return self._return_doubles(*v['size'])
+            if op=='lockFocus':
+                self.focus_stack.append(p)
+                return 0
+            if op=='unlockFocus':
+                require(self.focus_stack.pop()==p,'unbalanced image focus')
+                return 0
+        if kind=='NSCursor' and op=='set':
+            self.vm.ref(p,1)
+            self.vm.ref(getattr(self,'current_cursor',0),-1)
+            self.current_cursor=p
+            return 0
+        if kind=='MTLCompileOptions':
+            if op in ('setFastMathEnabled:','setLanguageVersion:','setPreprocessorMacros:'):
+                v[op[3].lower()+op[4:-1]]=a
+                return 0
+            if op in ('fastMathEnabled','languageVersion','preprocessorMacros'):
+                return v.get(op,{'fastMathEnabled':1,'languageVersion':0,'preprocessorMacros':0}[op])
+        if kind=='NSRunningApplication' and op=='activateWithOptions:':
+            self.vm.handle(self.application,'NSApplication')['active']=True
+            return 1
+        if kind=='NSScreen':
+            if op in ('frame','visibleFrame'):return self._return_doubles(*v['frame'])
+            if op=='backingScaleFactor':return self._return_doubles(1.)
+            if op=='localizedName':return self.nsstring('Windows primary display',True)
+        if kind=='NSNotificationCenter' and op=='addObserver:selector:name:object:':
+            v.setdefault('observers',[]).append((a,b,c,rest[0]))
+            return 0
         if kind == 'NSEvent':
             if op == 'locationInWindow' and 'locationInWindow' in v:
                 return self._return_doubles(*v['locationInWindow'])
@@ -407,6 +527,9 @@ class AppKit:
                 require(0 <= a < len(v['items']), 'invalid NSMenu index')
                 return v['items'][a]
         if kind == 'NSMenuItem':
+            if op=='setTarget:':
+                v['target']=a
+                return 0
             if op == 'initWithTitle:action:keyEquivalent:':
                 return self._menu_item(p, a, b, c)
             if op == 'setSubmenu:':
@@ -427,12 +550,13 @@ class AppKit:
             if op == 'environment':
                 return self._new('NSDictionary', self.env.copy(), True)
             if op == 'processName':
-                return self.nsstring('Pebble', True)
+                argv=getattr(self.vm,'argv',())
+                return self.nsstring(argv[0].rsplit('/',1)[-1] if argv else 'Pebble',True)
         if kind == 'NSString':
             if op == 'substringWithRange:':
                 return self.nsstring(_nsrange(v, a, b), True)
             if op == 'initWithUTF8String:':
-                self.vm.objects[p][1] = self.vm.text(a)
+                self.vm.objects[p][1] = self.vm.text(a,4<<20)
                 return p
             if op == 'length':
                 return len(v.encode('utf-16le')) // 2
@@ -444,6 +568,13 @@ class AppKit:
                 return self.vm.ref(p, 1)
         if kind in ('NSDictionary', 'NSArray') and op == 'count':
             return len(v)
+        if kind=='NSArray' and op=='countByEnumeratingWithState:objects:count:':
+            start=self.vm.abi.get(a)
+            n=min(c,max(0,len(v)-start))
+            if n:
+                self.vm.abi.put(b,str(n)+'Q',*v[start:start+n])
+                self.vm.abi.put(a,'QQQ',start+n,b,a+24)
+            return n
         if kind == 'NSDictionary' and op in ('objectForKey:', 'objectForKeyedSubscript:'):
             key = self.string(a)
             return self.nsstring(v[key], True) if key in v else 0
@@ -498,12 +629,37 @@ class AppKit:
                 v['attached'].add(self.vm.ref(a, 1))
                 return 0
         if kind == 'NSWindow':
+            if op=='setBackgroundColor:':
+                self._set_object(v,'backgroundColor',a,'NSColor')
+                return 0
             if op == 'initWithContentRect:styleMask:backing:defer:':
                 frame = self._doubles(4)
                 require(all(map(math.isfinite, frame)) and min(frame[2:]) > 0, 'invalid window rectangle')
                 v.update(frame=tuple(frame), styleMask=a, backingType=b,
                          deferred=bool(c), alphaValue=1.0)
                 return p
+            if op in ('setReleasedWhenClosed:','setRestorable:','setOpaque:','setHasShadow:',
+                      'setLevel:','setIgnoresMouseEvents:','setOneShot:','setStyleMask:'):
+                v[op[3].lower()+op[4:-1]]=a
+                return 0
+            if op in ('makeKeyAndOrderFront:','orderFront:','makeKeyWindow'):
+                v.update(visible=True,keyWindow=True)
+                if kind!=self.vm.objects[p][0] or self.vm.extension:return 0
+            if op=='isVisible':return int(v.get('visible',False))
+            if op in ('orderOut:','close') and self.vm.extension:
+                v.update(visible=False,keyWindow=False)
+                return 0
+            if op=='attachedSheet':return v.get('attachedSheet',0)
+            if op=='isKeyWindow':return int(v.get('keyWindow',False))
+            if op=='mouseLocationOutsideOfEventStream' and self.vm.extension:
+                return self._return_doubles(*v.get('mouse',(-1.,-1.)))
+            if op=='screen':return self._class(self.objc.cls('NSScreen'),'NSScreen','mainScreen')
+            if op=='center' and self.vm.extension:
+                screen=self._class(self.objc.cls('NSScreen'),'NSScreen','mainScreen')
+                _,_,w,h=self.vm.handle(screen,'NSScreen')['frame']
+                _,_,width,height=v['frame']
+                v['frame']=((w-width)/2,(h-height)/2,width,height)
+                return 0
             if op == 'setAlphaValue:':
                 alpha = self._doubles(1)[0]
                 require(math.isfinite(alpha), 'invalid window alpha')
@@ -531,6 +687,8 @@ class AppKit:
                 return 0
             if op == 'setTitle:':
                 v['title'] = self.string(a)
+                if self.vm.extension and v['title'] not in self.window_titles and len(self.window_titles)<32:
+                    self.window_titles.append(v['title'])
                 return 0
             if op == 'title':
                 return self.nsstring(v['title'], True)
@@ -545,6 +703,8 @@ class AppKit:
                     old[1].pop('window', None)
                 if new and isinstance(new[1], dict):
                     new[1]['window'] = p
+                    if 'frame' in v and self.vm.extension:
+                        new[1]['frame']=(0.,0.,*v['frame'][2:])
                 return 0
             if op == 'makeFirstResponder:':
                 if a and a not in self.vm.objects:
@@ -553,6 +713,34 @@ class AppKit:
                 return 1
             if op in ('contentView', 'delegate', 'acceptsMouseMovedEvents', 'collectionBehavior', 'firstResponder'):
                 return v[op]
+        if kind=='NSView':
+            if op in ('initWithFrame:','setFrame:'):
+                v['frame']=tuple(self._doubles(4))
+                return p if op.startswith('init') else 0
+            if op in ('frame','bounds'):
+                frame=v.get('frame',(0,0,0,0))
+                return self._return_doubles(*(frame if op=='frame' else (0,0,*frame[2:])))
+            if op in ('setWantsLayer:','setAutoresizingMask:','setPostsFrameChangedNotifications:'):
+                v[op[3].lower()+op[4:-1]]=a
+                return 0
+            if op=='setLayer:':
+                self._set_object(v,'layer',a)
+                return 0
+            if op in ('window','layer','wantsLayer'):return v.get(op,0)
+        if kind=='CAMetalLayer':
+            if op=='setDevice:':
+                self._set_object(v,'device',a,'MTLDevice')
+                return 0
+            if op in ('setPixelFormat:','setFramebufferOnly:','setDisplaySyncEnabled:',
+                      'setPresentsWithTransaction:','setOpaque:','setMaximumDrawableCount:'):
+                v[op[3].lower()+op[4:-1]]=a
+                return 0
+            if op in ('setDrawableSize:','setFrame:','setContentsScale:'):
+                v[op[3].lower()+op[4:-1]]=self._doubles(2 if op=='setDrawableSize:' else
+                                                           4 if op=='setFrame:' else 1)
+                return 0
+            if op in v and not op.endswith(':'):
+                return self._return_doubles(*v[op]) if isinstance(v[op],(list,tuple)) else v[op]
         return NotImplemented
 
     def _menu_tree(self, addr, path=()):

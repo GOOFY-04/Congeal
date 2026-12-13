@@ -61,6 +61,9 @@ class ObjCRegistry:
         NSRunLoop NSDateFormatter NSRegularExpression NSTextCheckingResult
         AVAudioOutputNode AVAudioMixerNode AVAudioFormat AVAudioSourceNode
         NSJSONSerialization NSEvent NSCursor NSNull
+        NSRunningApplication NSScreen NSView NSNotificationCenter CAMetalLayer NSColor NSColorSpace
+        MTLCompileOptions MTLComputePipelineDescriptor MTLHeapDescriptor NSBitmapImageRep NSImage
+        MTLStageInputOutputDescriptor
     """.split())
     # Host objects use out-of-line state. A single ISA word in the instance
     # matches the first subclass ivar emitted for Pebble.GameView.

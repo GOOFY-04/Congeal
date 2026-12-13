@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <memory>
 #include <limits>
+#include <type_traits>
 
 namespace MTL {
 using NS::Integer;
@@ -86,6 +87,16 @@ enum PrimitiveType : uint32_t {
     PrimitiveTypeTriangleStrip
 };
 enum IndexType : uint32_t { IndexTypeUInt16, IndexTypeUInt32 };
+struct DrawPrimitivesIndirectArguments {
+    uint32_t vertexCount, instanceCount, vertexStart, baseInstance;
+};
+struct DrawIndexedPrimitivesIndirectArguments {
+    uint32_t indexCount, instanceCount, indexStart;
+    int32_t baseVertex;
+    uint32_t baseInstance;
+};
+static_assert(sizeof(DrawPrimitivesIndirectArguments) == 16);
+static_assert(sizeof(DrawIndexedPrimitivesIndirectArguments) == 20);
 enum LoadAction : uint32_t { LoadActionDontCare, LoadActionLoad, LoadActionClear };
 enum StoreAction : uint32_t { StoreActionDontCare, StoreActionStore };
 enum CullMode : uint32_t { CullModeNone, CullModeFront, CullModeBack };
@@ -265,6 +276,10 @@ class SamplerDescriptor final : public detail::Descriptor<SamplerDescriptor> {
     SamplerMinMagFilter min_ = SamplerMinMagFilterNearest, mag_ = SamplerMinMagFilterNearest;
     SamplerMipFilter mip_ = SamplerMipFilterNotMipmapped;
     SamplerAddressMode s_ = SamplerAddressModeClampToEdge, t_ = SamplerAddressModeClampToEdge;
+    SamplerAddressMode r_ = SamplerAddressModeClampToEdge;
+    uint32_t anisotropy_ = 1;
+    float lodMin_ = 0, lodMax_ = 3.402823466e+38F;
+    bool normalized_ = true;
 
   public:
     void setMinFilter(SamplerMinMagFilter v) { min_ = v; }
@@ -272,6 +287,11 @@ class SamplerDescriptor final : public detail::Descriptor<SamplerDescriptor> {
     void setMipFilter(SamplerMipFilter v) { mip_ = v; }
     void setSAddressMode(SamplerAddressMode v) { s_ = v; }
     void setTAddressMode(SamplerAddressMode v) { t_ = v; }
+    void setRAddressMode(SamplerAddressMode v) { r_ = v; }
+    void setMaxAnisotropy(UInteger v) { anisotropy_ = v > 16 ? 0 : uint32_t(v); }
+    void setNormalizedCoordinates(bool v) { normalized_ = v; }
+    void setLodMinClamp(float v) { lodMin_ = v; }
+    void setLodMaxClamp(float v) { lodMax_ = v; }
 };
 class VertexAttributeDescriptor {
     friend class Device;

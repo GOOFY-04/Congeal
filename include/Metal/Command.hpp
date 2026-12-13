@@ -133,6 +133,13 @@ class RenderCommandEncoder final : public CommandEncoder {
     void setFrontFacingWinding(Winding w) { emit(RMOp::Winding, nullptr, nullptr, w); }
     void drawPrimitives(PrimitiveType, UInteger vertexStart, UInteger vertexCount,
                         UInteger instanceCount = 1, UInteger baseInstance = 0);
+    // Keep drawPrimitives(type, 0, count) unambiguous for integer zero.
+    template <typename B, std::enable_if_t<std::is_same_v<B, Buffer>, int> = 0>
+    void drawPrimitives(PrimitiveType t, B *indirect, UInteger offset) {
+        emit(RMOp::DrawIndirect, indirect, nullptr, t).args[0] = offset;
+    }
+    void drawIndexedPrimitives(PrimitiveType, IndexType, Buffer *indices, UInteger indexOffset,
+                               Buffer *indirect, UInteger offset);
     void drawIndexedPrimitives(PrimitiveType, UInteger indexCount, IndexType, Buffer *, UInteger offset,
                                UInteger instanceCount = 1, Integer baseVertex = 0,
                                UInteger baseInstance = 0);

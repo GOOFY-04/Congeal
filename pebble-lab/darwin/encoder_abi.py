@@ -17,8 +17,12 @@ TITLE = RENDERER + '11renderTitle3cmd3rpdSo23MTLRenderCommandEncoder_pSo16MTLCom
 PASS = 'MTLRenderPassDescriptor'
 COLOR = 'MTLRenderPassColorAttachmentDescriptor'
 DEPTH = 'MTLRenderPassDepthAttachmentDescriptor'
+STENCIL = 'MTLRenderPassStencilAttachmentDescriptor'
 INDEXED = 'drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:'
+INDIRECT = 'drawPrimitives:indirectBuffer:indirectBufferOffset:'
+INDEXED_INDIRECT = 'drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:'
 ENC = 'MTLRenderCommandEncoder'
+COMPUTE = 'MTLComputeCommandEncoder'
 CMD = 'MTLCommandBuffer'
 DRAWABLE = 'CAMetalDrawable'
 VIEWS = ('MTKView', '_TtC6Pebble8GameView', 'Pebble.GameView')
@@ -42,6 +46,9 @@ class EncoderABI:
         self.active = {}
         self.frame = None
         self.presented = 0
+        self.submissions=0
+        self.completed_draws=0
+        self.completed_dispatches=0
         self.drawables = {}
 
     def close(self):
@@ -102,8 +109,9 @@ class EncoderABI:
         color = vm.obj(COLOR, dict(texture=0, clearColor=(0.,0.,0.,0.), loadAction=0, storeAction=0))
         colors = vm.obj(COLOR+'Array', [color])
         depth = vm.obj(DEPTH, dict(texture=0, clearDepth=1., loadAction=0, storeAction=0))
-        vm.objects[p][1] = dict(colorAttachments=colors, depthAttachment=depth)
-        vm.objc.owned_arrays[p] = (colors, depth)
+        stencil=vm.obj(STENCIL,dict(texture=0,clearStencil=0,loadAction=0,storeAction=0))
+        vm.objects[p][1] = dict(colorAttachments=colors, depthAttachment=depth,stencilAttachment=stencil)
+        vm.objc.owned_arrays[p] = (colors, depth, stencil)
         vm.objc.owned_arrays[colors] = (color,)
         return p
 
@@ -116,13 +124,17 @@ class EncoderABI:
         depth = vm.handle(desc['depthAttachment'], DEPTH) if 'depthAttachment' in desc else {}
         target = color['texture']
         z = depth.get('texture', 0)
+        stencil=vm.handle(desc['stencilAttachment'],STENCIL) if 'stencilAttachment' in desc else {}
+        if stencil.get('texture'):
+            require(stencil['texture']==z and vm.handle(z,'MTLTexture')['pixelFormat']==260,
+                    'only shared depth/stencil attachments supported')
         require(target or z, 'missing render target')
         dimensions = set()
         for ptr in (target, z):
             if not ptr:continue
             tex = vm.handle(ptr, 'MTLTexture')
             require(tex['device'] == state['device'] and tex['usage'] & 4, 'invalid render target')
-            require((ptr==z)==(tex['pixelFormat']==252), 'wrong attachment format')
+            require((ptr==z)==(tex['pixelFormat'] in (252,260)), 'wrong attachment format')
             self._hold(cmd, ptr)
             dimensions.add((tex['width'],tex['height']))
         require(len(dimensions)==1, 'attachment dimensions differ')
@@ -133,6 +145,8 @@ class EncoderABI:
         if z:
             start.args[3:7] = depth['loadAction'], depth['storeAction'], 7, 0
             start.floats[4] = depth['clearDepth']
+            if stencil.get('texture'):
+                start.args[7:11]=1,stencil['loadAction'],stencil['storeAction'],stencil['clearStencil']
         viewport = Record(op=33)
         viewport.floats[:] = (0, 0, tex['width'], tex['height'], 0, 1)
         state['records'].extend([start, viewport])
@@ -144,9 +158,79 @@ class EncoderABI:
         state['encoder'] = vm.obj(ENC, cmd, True)
         return state['encoder']
 
+    def _compute(self,cmd,state,op,args):
+        vm=self.vm
+        records=state['records']
+        require(len(records)<65536,'too many compute records')
+        def resource(ptr,kind):
+            require(vm.handle(ptr,kind)['device']==state['device'],'cross-device compute binding')
+            self._hold(cmd,ptr)
+            return ptr
+        def triple(p):return struct.unpack('<3Q',vm.uc.mem_read(p,24))
+        if op=='endEncoding':
+            record=Record(op=4)
+            state['encoder']=0
+        elif op=='setComputePipelineState:':
+            state['pipeline']=resource(args[0],'MTLComputePipelineState')
+            record=Record(op=11,a=vm.pipeline.compute[args[0]])
+        elif op=='setBuffer:offset:atIndex:':
+            buf,off,slot=args[:3]
+            require(slot<31,'compute buffer slot')
+            if buf:
+                resource(buf,'MTLBuffer')
+                require(off<vm.objects[buf][1]['length'],'compute buffer offset')
+            state['buffers'][12,slot]=buf
+            record=Record(op=12,slot=slot,a=vm.metal_abi.buffers[buf]['handle'] if buf else None)
+            record.args[0]=off
+        elif op=='setBufferOffset:atIndex:':
+            off,slot=args[:2]
+            buf=state['buffers'].get((12,slot))
+            require(buf and off<vm.handle(buf,'MTLBuffer')['length'],'compute buffer offset')
+            record=Record(op=14,slot=slot)
+            record.args[0]=off
+        elif op=='setBytes:length:atIndex:':
+            p,n,slot=args[:3]
+            require(p and 0<n<=4096 and slot<31,'inline compute data')
+            buf=ct.create_string_buffer(bytes(vm.uc.mem_read(p,n)))
+            state['data'].append(buf)
+            record=Record(op=13,slot=slot,data=ct.addressof(buf),length=n)
+        elif op in ('setTexture:atIndex:','setSamplerState:atIndex:'):
+            ptr,slot=args[:2]
+            tex=op=='setTexture:atIndex:'
+            require(slot<(128 if tex else 16),'compute binding index')
+            native=None
+            if ptr:
+                resource(ptr,'MTLTexture' if tex else 'MTLSamplerState')
+                native=vm.metal_abi.textures[ptr] if tex else vm.pipeline.native(ptr)
+            record=Record(op=15 if tex else 16,slot=slot,a=native)
+        elif op=='setThreadgroupMemoryLength:atIndex:':
+            require(args[1]<31,'threadgroup memory slot')
+            record=Record(op=17,slot=args[1])
+            record.args[0]=args[0]
+        elif op in ('dispatchThreads:threadsPerThreadgroup:','dispatchThreadgroups:threadsPerThreadgroup:'):
+            require(state['pipeline'],'missing compute pipeline')
+            record=Record(op=18 if op.startswith('dispatchThreads:') else 19)
+            record.args[:3]=triple(args[0])
+            record.args[3:6]=triple(args[1])
+        elif op=='dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:':
+            buf,off,threads=args[:3]
+            resource(buf,'MTLBuffer')
+            require(state['pipeline'] and off%4==0 and off+12<=vm.objects[buf][1]['length'],
+                    'invalid indirect compute arguments')
+            record=Record(op=20,a=vm.metal_abi.buffers[buf]['handle'])
+            record.args[0]=off
+            record.args[1:4]=triple(threads)
+        elif op=='memoryBarrierWithScope:':record=Record(op=21)
+        else:return NotImplemented
+        records.append(record)
+        return 0
+
     def _encode(self, cmd, state, op, args):
         vm = self.vm
         records = state['records']
+        if op.startswith(('drawPrimitives:', 'drawIndexedPrimitives:')):
+            typ=vm.handle(state['pipeline'],'MTLRenderPipelineState').get('topology',0)
+            require(args[0]<=4 and typ in (0,(1,2,2,3,3)[args[0]]),'primitive topology mismatch')
         require(len(records) < 65536, 'too many render records')
         if op == 'setRenderPipelineState:':
             ptr = args[0]
@@ -166,6 +250,23 @@ class EncoderABI:
         elif op == 'setDepthBias:slopeScale:clamp:':
             record = Record(op=44)
             record.floats[:3] = struct.unpack('<3f',struct.pack('<3I',*(vm.uc.reg_read(S0+i) for i in range(3))))
+            records.append(record)
+        elif op=='setTriangleFillMode:':
+            require(args[0]==0,'wireframe unavailable')
+        elif op=='setDepthClipMode:':
+            require(args[0]==0,'depth clamping unavailable')
+        elif op=='setStencilReferenceValue:':
+            # Rejected at pipeline creation if stencil comparison is enabled.
+            state['stencilReferenceValue']=args[0]&255
+        elif op in ('setViewport:','setViewports:count:'):
+            require(op=='setViewport:' or args[1]==1,'multiple viewports unsupported')
+            record=Record(op=33)
+            record.floats[:]=struct.unpack('<6d',vm.uc.mem_read(args[0],48))
+            records.append(record)
+        elif op in ('setScissorRect:','setScissorRects:count:'):
+            require(op=='setScissorRect:' or args[1]==1,'multiple scissor rectangles unsupported')
+            record=Record(op=34)
+            record.args[:4]=struct.unpack('<4Q',vm.uc.mem_read(args[0],32))
             records.append(record)
         elif op in ('setCullMode:', 'setFrontFacingWinding:'):
             cull = op == 'setCullMode:'
@@ -212,27 +313,62 @@ class EncoderABI:
                 native = vm.metal_abi.textures[ptr] if typ == 'MTLTexture' else vm.pipeline.native(ptr)
             state['textures' if typ == 'MTLTexture' else 'samplers'][opcode, slot] = ptr
             records.append(Record(op=opcode, slot=slot, a=native))
-        elif op in (INDEXED, 'drawPrimitives:vertexStart:vertexCount:', 'drawPrimitives:vertexStart:vertexCount:instanceCount:'):
-            if op == INDEXED:
+        elif op in (INDIRECT,INDEXED_INDIRECT):
+            # Keep GPU-produced arguments on the GPU, including those
+            # generated earlier in the same command buffer.
+            indexed=op==INDEXED_INDIRECT
+            if indexed:
+                primitive,typ,indices,start,buf,offset=args[:6]
+                desc=vm.handle(indices,'MTLBuffer')
+                require(typ in (0,1) and desc['device']==state['device'] and
+                        start%(2<<typ)==0 and start<desc['length'],'invalid indirect index buffer')
+            else:primitive,buf,offset=args[:3]
+            desc=vm.handle(buf,'MTLBuffer')
+            require(primitive<=4 and desc['device']==state['device'] and offset%4==0 and
+                    offset+(20 if indexed else 16)<=desc['length'],'invalid indirect arguments')
+            pipeline=vm.handle(state['pipeline'],'MTLRenderPipelineState')
+            self._hold(cmd,buf)
+            handle=vm.metal_abi.buffers[buf]['handle']
+            if indexed:
+                self._hold(cmd,indices)
+                record=Record(op=46,slot=primitive,a=vm.metal_abi.buffers[indices]['handle'],b=handle)
+                record.args[:3]=typ,start,offset
+            else:
+                record=Record(op=45,slot=primitive,a=handle)
+                record.args[0]=offset
+            records.append(record)
+            state['draws'].append(dict(vertex=vm.metal_functions[pipeline['vertexFunction']],
+                                       fragment=vm.metal_functions.get(pipeline['fragmentFunction']),
+                                       primitive=primitive,indexed=indexed,indirect=True,
+                                       indirectOffset=offset))
+        elif op in (INDEXED,INDEXED+'instanceCount:',INDEXED+'instanceCount:baseVertex:baseInstance:',
+                    'drawPrimitives:vertexStart:vertexCount:', 'drawPrimitives:vertexStart:vertexCount:instanceCount:',
+                    'drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:'):
+            if op.startswith(INDEXED):
                 primitive, count, typ, buf, offset = args[:5]
                 desc = vm.handle(buf, 'MTLBuffer')
                 require(typ in (0,1) and desc['device']==state['device'] and offset%(2<<typ)==0
                         and offset+count*(2<<typ)<=desc['length'], 'bad index buffer range')
                 self._hold(cmd, buf)
-                first, instances = 0, 1
+                first, instances = 0, args[5] if 'instanceCount:' in op else 1
                 record = Record(op=38, slot=primitive, a=vm.metal_abi.buffers[buf]['handle'])
                 record.args[:4] = count, typ, offset, instances
+                if 'baseVertex:' in op:
+                    base,inst=struct.unpack('<qQ',vm.uc.mem_read(vm.uc.reg_read(SP),16))
+                    require(-(1<<31)<=base<1<<31,'invalid base vertex')
+                    record.args[4:6]=base&0xffffffff,inst
             else:
                 primitive, first, count = args[:3]
                 instances = args[3] if 'instanceCount:' in op else 1
                 record = Record(op=37, slot=primitive)
                 record.args[:3] = first, count, instances
+                if 'baseInstance:' in op:record.args[3]=args[4]
             require(primitive <= 4 and first + count <= 2**24 and instances <= 2**20,
                     'unsupported primitive or draw size')
             pipeline = vm.handle(state['pipeline'], 'MTLRenderPipelineState')
             records.append(record)
             state['draws'].append(dict(vertex=vm.metal_functions[pipeline['vertexFunction']],
-                                       indexed=op==INDEXED,
+                                       indexed=op.startswith(INDEXED),
                                        fragment=vm.metal_functions.get(pipeline['fragmentFunction']),
                                        primitive=primitive, start=first, count=count, instances=instances,
                                        vertexBuffer=state['buffers'].get((23, 0), 0),
@@ -247,7 +383,8 @@ class EncoderABI:
 
     def _submit(self, cmd, state):
         vm, lib = self.vm, self.vm.metal_abi.lib
-        require(not state['status'] and not state['encoder'] and state['records'], 'invalid render commit')
+        # A command buffer may carry completion handlers and no encoders.
+        require(not state['status'] and not state['encoder'], 'invalid render commit')
         records = (Record * len(state['records']))(*state['records'])
         device = vm.handle(state['device'], 'MTLDevice')
         with ExitStack() as stack:
@@ -259,23 +396,34 @@ class EncoderABI:
             vm.metal.checked(lib.rm_wait(cb, False))
             state['status'] = lib.rm_status(cb)
             require(state['status'] == 4, 'GPU render command did not complete')
-        if state['present']:
-            target = vm.handle(state['present'], DRAWABLE)['texture']
-            desc = vm.handle(target, 'MTLTexture')
-            raw = vm.metal_abi.blit_readback(target)
-            require(len(raw) == desc['width'] * desc['height'] * 4, 'incomplete drawable')
-            self.frame = raw
-            self.presented += 1
-            self.last = dict(width=desc['width'], height=desc['height'], draws=state['draws'],
-                             records=len(records), status=state['status'], presented=self.presented,
-                             passes=[dict(color=bool(r.a),depth=bool(r.b)) for r in records if r.op==3],
-                             blitStatus=vm.metal_abi.blit_status,
-                             clearColor=next((list(r.floats[:4]) for r in records
-                                              if r.op == 3 and r.a == vm.metal_abi.textures[target]), None))
-            vm.trace.append('CAMetalDrawable presented %dx%d' % (desc['width'], desc['height']))
+        if state['present']:self._present(state['present'],state)
         self._cancel(cmd)
+        self.submissions+=1
+        self.completed_draws+=len(state['draws'])
+        self.completed_dispatches+=sum(r.op in (18,19,20) for r in records)
         vm.trace.append('Metal GPU completed %d records, %d guest draws' %
                         (len(records), len(state['draws'])))
+        return vm.callbacks.handlers(cmd,state.pop('scheduled',[])+state.pop('completed',[]))
+
+    def _present(self,drawable,state):
+        vm=self.vm
+        records=state['records']
+        target = vm.handle(drawable, DRAWABLE)['texture']
+        require(state['status']==4 and target in state['targets'] and not state.get('displayed'),
+                'drawable is not a completed target')
+        state['displayed']=True
+        desc = vm.handle(target, 'MTLTexture')
+        raw = vm.metal_abi.blit_readback(target)
+        require(len(raw) == desc['width'] * desc['height'] * 4, 'incomplete drawable')
+        self.frame = raw
+        self.presented += 1
+        self.last = dict(width=desc['width'], height=desc['height'], draws=state['draws'],
+                         records=len(records), status=state['status'], presented=self.presented,
+                         passes=[dict(color=bool(r.a),depth=bool(r.b)) for r in records if r.op==3],
+                         blitStatus=vm.metal_abi.blit_status,
+                         clearColor=next((list(r.floats[:4]) for r in records
+                                          if r.op == 3 and r.a == vm.metal_abi.textures[target]), None))
+        vm.trace.append('CAMetalDrawable presented %dx%d' % (desc['width'], desc['height']))
         return 0
 
     def send(self, p, op, args):
@@ -283,10 +431,16 @@ class EncoderABI:
         if not obj:
             return NotImplemented
         kind, value, _ = obj
+        if kind=='CAMetalLayer' and op=='nextDrawable':
+            if not value.get('device') or 'drawableSize' not in value:return 0
+            return self._current(p,dict(value,colorPixelFormat=value.get('pixelFormat',80)),'currentDrawable')
         if kind in VIEWS and op in ('currentDrawable', 'currentRenderPassDescriptor'):
             return self._current(p, value, op)
         if kind == DRAWABLE and op == 'texture':
             return value['texture']
+        if kind==DRAWABLE and op=='present' and self.vm.callbacks.metal_stack:
+            _,cmd,_=self.vm.callbacks.metal_stack[-1]
+            return self._present(p,self.vm.handle(cmd,CMD))
         if kind == 'MTLCommandQueue' and op == 'commandBuffer':
             return self.vm.autorelease(self._command(value))
         if kind == 'Class' and value == PASS and op in ('renderPassDescriptor','new'):
@@ -294,12 +448,18 @@ class EncoderABI:
             return self.vm.autorelease(ptr) if op=='renderPassDescriptor' else ptr
         if kind == PASS and op == 'init' and not value:
             return self._pass(p)
-        if kind == PASS and value and op in ('colorAttachments','depthAttachment') and op in value:
+        if kind == PASS and value and op in ('colorAttachments','depthAttachment','stencilAttachment') and op in value:
             return value[op]
         if kind == COLOR + 'Array' and op == 'objectAtIndexedSubscript:':
             require(args[0] < len(value), 'invalid render attachment')
             return value[args[0]]
-        if kind in (COLOR,DEPTH):
+        if kind in (COLOR,DEPTH,STENCIL):
+            if kind==COLOR and op=='clearColor':return self.vm.kit._return_doubles(*value[op])
+            if kind==DEPTH and op=='clearDepth':return self.vm.kit._return_doubles(value[op])
+            if kind==STENCIL and op=='clearStencil':return value[op]
+            if kind==STENCIL and op=='setClearStencil:':
+                value['clearStencil']=args[0]&255
+                return 0
             if op == 'setTexture:':
                 vm = self.vm
                 if args[0]:vm.handle(args[0], 'MTLTexture')
@@ -322,6 +482,22 @@ class EncoderABI:
             if op in ('texture', 'loadAction', 'storeAction'):
                 return value[op]
         if kind == CMD and 'records' in value:
+            if op in ('computeCommandEncoder','computeCommandEncoderWithDispatchType:'):
+                require(not value['status'] and not value['encoder'],'active command encoder')
+                require(op=='computeCommandEncoder' or args[0]==0,'parallel compute unsupported')
+                value['records'].append(Record(op=2))
+                value['pipeline']=0
+                value['buffers'].clear()
+                value['encoder']=self.vm.obj(COMPUTE,p,True)
+                return value['encoder']
+            if op in ('addScheduledHandler:','addCompletedHandler:'):
+                require(not value['status'] and args[0],'invalid command handler')
+                block,result=self.vm.callbacks.copy_block(args[0])
+                value.setdefault('scheduled' if op=='addScheduledHandler:' else 'completed',[]).append(block)
+                return result
+            if op=='waitUntilScheduled':
+                require(value['status'] in (3,4),'GPU command not scheduled')
+                return 0
             if op == 'renderCommandEncoderWithDescriptor:':
                 return self._begin(p, value, args[0])
             if op == 'presentDrawable:':
@@ -338,10 +514,11 @@ class EncoderABI:
                 return 0
             if op == 'status':
                 return value['status']
-        if kind == ENC and isinstance(value, int) and op not in (
+        if kind in (ENC,COMPUTE) and isinstance(value, int) and op not in (
                 'retain', 'release', 'autorelease', 'class', 'retainCount'):
             state = self.vm.handle(value, CMD)
             require(state['encoder'] == p, 'render encoder no longer active')
+            if kind==COMPUTE:return self._compute(value,state,op,args)
             return self._encode(value, state, op, args)
         return NotImplemented
 

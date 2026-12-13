@@ -22,6 +22,7 @@ class Graphics(ct.Structure):
 
 VERTEX = 'MTLVertexDescriptor'
 PIPELINE = 'MTLRenderPipelineDescriptor'
+COMPUTE = 'MTLComputePipelineDescriptor'
 DEPTH = 'MTLDepthStencilDescriptor'
 SAMPLER = 'MTLSamplerDescriptor'
 COLOR = 'MTLRenderPipelineColorAttachmentDescriptor'
@@ -29,24 +30,38 @@ ATTR = 'MTLVertexAttributeDescriptor'
 LAYOUT = 'MTLVertexBufferLayoutDescriptor'
 
 DEFAULTS = {
+    'MTLStageInputOutputDescriptor':dict(indexType=0,indexBufferIndex=0),
+    COMPUTE: dict(computeFunction=0,label=0,threadGroupSizeIsMultipleOfThreadExecutionWidth=0,
+                  maxTotalThreadsPerThreadgroup=0,supportIndirectCommandBuffers=0,
+                  stageInputDescriptor=0),
     VERTEX: {},
     PIPELINE: dict(vertexFunction=0, fragmentFunction=0, vertexDescriptor=0,
-                   depthAttachmentPixelFormat=0, label=0),
-    DEPTH: dict(depthCompareFunction=7, depthWriteEnabled=0, label=0),
+                   rasterSampleCount=1, alphaToCoverageEnabled=0, alphaToOneEnabled=0,
+                   rasterizationEnabled=1, inputPrimitiveTopology=0, supportIndirectCommandBuffers=0,
+                   # Tessellation options are inert for non-patch draws.
+                   maxTessellationFactor=16, tessellationPartitionMode=0, tessellationFactorScaleEnabled=0,
+                   tessellationFactorFormat=0, tessellationControlPointIndexType=0,
+                   tessellationFactorStepFunction=0, tessellationOutputWindingOrder=0,
+                   depthAttachmentPixelFormat=0, stencilAttachmentPixelFormat=0, label=0),
+    DEPTH: dict(depthCompareFunction=7, depthWriteEnabled=0, frontFaceStencil=0, backFaceStencil=0, label=0),
     SAMPLER: dict(minFilter=0, magFilter=0, mipFilter=0, sAddressMode=0,
-                  tAddressMode=0, compareFunction=0, label=0),
+                  tAddressMode=0, rAddressMode=0, compareFunction=0, maxAnisotropy=1,
+                  normalizedCoordinates=1, lodMinClamp=0., lodMaxClamp=3.402823466e38, borderColor=0, label=0),
     ATTR: dict(format=0, offset=0, bufferIndex=0),
     LAYOUT: dict(stride=0, stepFunction=1, stepRate=1),
-    COLOR: dict(pixelFormat=0, blendingEnabled=0, sourceRGBBlendFactor=1,
+    COLOR: dict(pixelFormat=0, writeMask=15, blendingEnabled=0, sourceRGBBlendFactor=1,
                 destinationRGBBlendFactor=0, rgbBlendOperation=0, sourceAlphaBlendFactor=1,
                 destinationAlphaBlendFactor=0, alphaBlendOperation=0),
 }
 ARRAYS = {
+    ('MTLStageInputOutputDescriptor', 'attributes'): (ATTR, 31),
+    ('MTLStageInputOutputDescriptor', 'layouts'): (LAYOUT, 31),
     (VERTEX, 'attributes'): (ATTR, 31),
     (VERTEX, 'layouts'): (LAYOUT, 31),
     (PIPELINE, 'colorAttachments'): (COLOR, 8),
 }
-REFERENCES = {'vertexFunction': 'MTLFunction', 'fragmentFunction': 'MTLFunction',
+REFERENCES = {'stageInputDescriptor':'MTLStageInputOutputDescriptor',
+              'computeFunction':'MTLFunction','vertexFunction': 'MTLFunction', 'fragmentFunction': 'MTLFunction',
               'vertexDescriptor': VERTEX, 'label': 'NSString'}
 BOOL_FIELDS = {'blendingEnabled', 'depthWriteEnabled'}
 
@@ -56,6 +71,7 @@ class PipelineABI:
         self.vm = vm
         self.lib = None
         self.pipelines = {}
+        self.compute = {}
         self.samplers = {}
         self._owned = {}
 
@@ -64,10 +80,12 @@ class PipelineABI:
             return self.lib
         require(ct.sizeof(Graphics) == 776, 'RMGraphics ABI mismatch')
         lib = self.vm.metal.lib
-        lib.rm_pipeline_depth.argtypes = [P, P, P, ct.POINTER(Graphics), U]
-        lib.rm_pipeline_depth.restype = P
-        lib.rm_sampler_compare.argtypes = [P, U, U, U, U, U, U]
-        lib.rm_sampler_compare.restype = P
+        lib.rm_pipeline_attachments.argtypes = [P,P,P,ct.POINTER(Graphics),U,U]
+        lib.rm_pipeline_attachments.restype = P
+        lib.rm_compute_limit.argtypes = [P,U]
+        lib.rm_compute_limit.restype = U
+        lib.rm_sampler_ex.argtypes = [P]+[U]*9+[ct.c_float,ct.c_float,U]
+        lib.rm_sampler_ex.restype = P
         self.lib = lib
         return lib
 
@@ -79,7 +97,7 @@ class PipelineABI:
             self.vm.ref(old, -1)
 
     def close(self):
-        for states in (self.pipelines, self.samplers):
+        for states in (self.pipelines, self.samplers, self.compute):
             for handle in states.values():
                 self.vm.metal.destroy(handle)
             states.clear()
@@ -113,6 +131,7 @@ class PipelineABI:
         if any(c['pixelFormat'] for i, c in colors.items() if i):
             raise NotImplementedError('ReverseMolten single color attachment only')
         c = colors.get(0, DEFAULTS[COLOR])
+        require(c.get('writeMask',15)==15,'partial color mask unsupported')
         g = Graphics(c['pixelFormat'], c['blendingEnabled'], c['sourceRGBBlendFactor'],
                      c['destinationRGBBlendFactor'], c['rgbBlendOperation'],
                      c['sourceAlphaBlendFactor'], c['destinationAlphaBlendFactor'],
@@ -130,8 +149,8 @@ class PipelineABI:
         d = vm.handle(state['device'], 'MTLDevice')
         vs = vm.handle(state['vertexFunction'], 'MTLFunction')
         fs = vm.handle(state['fragmentFunction'], 'MTLFunction') if state['fragmentFunction'] else None
-        return self._bind().rm_pipeline_depth(d, vs, fs, ct.byref(state['graphics']),
-                                               state['depthAttachmentPixelFormat'])
+        return self._bind().rm_pipeline_attachments(d,vs,fs,ct.byref(state['graphics']),
+            state['depthAttachmentPixelFormat'],state['stencilAttachmentPixelFormat'])
 
     def _error(self):
         raw = self.vm.metal.last_error()
@@ -140,9 +159,19 @@ class PipelineABI:
     def _pipeline(self, device, descriptor, error):
         vm = self.vm
         desc = vm.handle(descriptor, PIPELINE)
+        require(desc.get('rasterSampleCount',1)==1 and desc.get('rasterizationEnabled',1)
+                and not any(desc.get(k) for k in ('alphaToCoverageEnabled','alphaToOneEnabled',
+                                                  'supportIndirectCommandBuffers')),
+                'unsupported raster pipeline options')
+        require(not desc.get('stencilAttachmentPixelFormat') or
+                desc['stencilAttachmentPixelFormat']==desc['depthAttachmentPixelFormat']==260,
+                'expected combined depth/stencil attachment')
         require(desc['vertexFunction'], 'missing vertex function')
+        require(desc.get('inputPrimitiveTopology',0) in (0,1,2,3),'invalid primitive topology class')
         g = self._graphics(desc)
         state = dict(device=device, vertexFunction=desc['vertexFunction'],
+                     topology=desc.get('inputPrimitiveTopology',0),
+                     stencilAttachmentPixelFormat=desc.get('stencilAttachmentPixelFormat',0),
                      fragmentFunction=desc['fragmentFunction'], graphics=g, label=desc['label'],
                      depthAttachmentPixelFormat=desc['depthAttachmentPixelFormat'])
         require(g.pixel or state['depthAttachmentPixelFormat'], 'pipeline has no attachment')
@@ -153,6 +182,7 @@ class PipelineABI:
                 raise RuntimeError('reverse_molten.dll lacks depth-only render pipelines. '
                                    'Rebuild the backend with shadow-pass support. ' + reason)
             vm.trace.append('Metal render pipeline failed: ' + reason)
+            vm.pipeline_failures.append(dict(stage='render',reason=reason))
             if error:
                 obj = vm.obj('NSError', dict(domain='ReverseMolten', code=1,
                                              localizedDescription=reason), True)
@@ -166,6 +196,36 @@ class PipelineABI:
                         (g.pixel, state['depthAttachmentPixelFormat'], g.blend))
         if error:
             vm.uc.mem_write(error, bytes(8))
+        return ptr
+
+    def _compute(self,device,desc,error):
+        vm=self.vm
+        fn=desc['computeFunction']
+        if desc.get('stageInputDescriptor'):
+            stage=vm.handle(desc['stageInputDescriptor'],'MTLStageInputOutputDescriptor')
+            require(not any(a['format'] for a in self._entries(stage,'attributes',ATTR).values()),
+                    'nonempty compute stage inputs unsupported')
+        require(not desc.get('supportIndirectCommandBuffers'),'compute ICB unavailable')
+        lib=self._bind()
+        native=vm.handle(device,'MTLDevice')
+        def build(shader):return lib.rm_pipeline_attachments(native,shader,None,None,0,0)
+        h=build(vm.handle(fn,'MTLFunction'))
+        if not h:
+            reason=self._error()
+            from msl import retry_compute
+            h=retry_compute(vm,native,fn,build,reason)
+        if not h:
+            vm.trace.append('Metal compute pipeline failed: '+reason)
+            if error:vm.abi.put(error,'Q',vm.obj('NSError',dict(reason=reason),True))
+            return 0
+        ptr=vm.obj('MTLComputePipelineState',dict(device=device,label=desc.get('label',0),
+                   threadExecutionWidth=lib.rm_compute_limit(h,0),
+                   maxTotalThreadsPerThreadgroup=lib.rm_compute_limit(h,1)))
+        self._retain(ptr,'device',device)
+        self._retain(ptr,'label',desc.get('label',0))
+        self.compute[ptr]=h
+        if error:vm.abi.put(error,'Q',0)
+        vm.trace.append('Metal compute pipeline ready: '+vm.metal_functions[fn])
         return ptr
 
     def native(self, ptr):
@@ -183,8 +243,9 @@ class PipelineABI:
         state['device'] = device
         native = vm.handle(device, 'MTLDevice')
         values = [state[k] for k in ('minFilter', 'magFilter', 'mipFilter',
-                                    'sAddressMode', 'tAddressMode', 'compareFunction')]
-        handle = self._bind().rm_sampler_compare(native, *values)
+                                    'sAddressMode','tAddressMode','rAddressMode','compareFunction','maxAnisotropy')]
+        handle = self._bind().rm_sampler_ex(native, *values, state['normalizedCoordinates']&1,
+            state['lodMinClamp'],state['lodMaxClamp'],state['borderColor'])
         if not handle:
             vm.trace.append('Metal sampler failed: ' + self._error())
             return 0
@@ -192,11 +253,13 @@ class PipelineABI:
         self.samplers[ptr] = handle
         self._retain(ptr, 'device', device)
         self._retain(ptr, 'label', state['label'])
-        vm.trace.append('Metal sampler ready min=%d mag=%d mip=%d s=%d t=%d compare=%d' % tuple(values))
+        vm.trace.append('Metal sampler ready min=%d mag=%d mip=%d s=%d t=%d r=%d compare=%d aniso=%d' % tuple(values))
         return ptr
 
     def _depth(self, device, descriptor):
         state = self.vm.handle(descriptor, DEPTH).copy()
+        require(not state.get('frontFaceStencil') and not state.get('backFaceStencil'),
+                'non-default stencil tests unsupported')
         require(state['depthCompareFunction'] < 8, 'invalid Metal depth compare function')
         state['device'] = device
         ptr = self.vm.obj('MTLDepthStencilState', state)
@@ -224,12 +287,23 @@ class PipelineABI:
                 vm.objects[ptr][1] = DEFAULTS[value].copy()
             return vm.autorelease(ptr) if op == 'vertexDescriptor' else ptr
         if kind == 'MTLDevice':
+            if op=='newComputePipelineStateWithDescriptor:options:reflection:error:':
+                desc,options,reflection,error=args[:4]
+                require(not options and not reflection,'compute reflection unavailable')
+                return self._compute(p,vm.handle(desc,COMPUTE),error)
+            if op=='newComputePipelineStateWithFunction:error:':
+                return self._compute(p,dict(computeFunction=args[0]),args[1])
             if op == 'newRenderPipelineStateWithDescriptor:error:':
                 return self._pipeline(p, *args[:2])
+            if op=='newRenderPipelineStateWithDescriptor:options:reflection:error:':
+                desc,options,reflection,error=args[:4]
+                require(not options and not reflection,'render reflection unavailable')
+                return self._pipeline(p,desc,error)
             if op == 'newSamplerStateWithDescriptor:':
                 return self._sampler(p, args[0])
             if op == 'newDepthStencilStateWithDescriptor:':
                 return self._depth(p, args[0])
+        if kind=='MTLComputePipelineState' and op in value:return value[op]
         if kind in ('MTLRenderPipelineState', 'MTLSamplerState', 'MTLDepthStencilState'):
             return value[op] if op in ('label', 'device') else NotImplemented
         if kind in (ATTR + 'Array', LAYOUT + 'Array', COLOR + 'Array'):
@@ -243,6 +317,15 @@ class PipelineABI:
             vm.objects[p][1] = DEFAULTS[kind].copy()
             return p
         require(value is not None, 'uninitialized ' + kind)
+        if kind==PIPELINE:op={'sampleCount':'rasterSampleCount','setSampleCount:':'setRasterSampleCount:'}.get(op,op)
+        if kind==SAMPLER and op in ('setLodMinClamp:','setLodMaxClamp:','lodMinClamp','lodMaxClamp'):
+            from unicorn.arm64_const import UC_ARM64_REG_S0
+            if op.startswith('set'):
+                bits=vm.uc.reg_read(UC_ARM64_REG_S0)
+                value['l'+op[4:-1]]=struct.unpack('<f',struct.pack('<I',bits))[0]
+            else:
+                vm.uc.reg_write(UC_ARM64_REG_S0,struct.unpack('<I',struct.pack('<f',value[op]))[0])
+            return 0
         if (kind, op) in ARRAYS:
             return self._array(value, kind, op)
         if op.startswith('is') and op[2:3].isupper():

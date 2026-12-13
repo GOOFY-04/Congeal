@@ -2,6 +2,8 @@
 
 Windows x64 上的 Metal 到 Vulkan 兼容层，支持 C++ 源码接入，也有一条实验性的 ARM64 Mach-O 二进制运行路径。
 
+**通用图形测试**　[GravityMark 1.89 macOS ARM64](GRAVITYMARK.md) 已通过 RTX 4060 的 1920×1080 启动画面读回。原版程序确认了 100 万小行星参数，延迟光照计算着色器仍阻塞场景创建，暂无跑分。独立的 C++ 和 Objective-C 间接绘制测试已各自通过百万实例逐像素校验。
+
 **当前里程碑**　[原版 ARM64 Pebble.app](pebble-lab/ARM64.md) 已在 Windows x64 上从原包进入单人世界。原版代码生成区块、照明和网格，经 MTKView 和 ReverseMolten 在 RTX 4060 Laptop GPU 上绘制 1440×810 地形和 HUD。已验证窗口显示、脚本输入、退出存档和在新进程调用原版 SaveDB 读回快照。运行仍需数分钟，远景有缺口，尚未达到实时游玩水平。
 
 仓库备份源码、测试与进度。应用包、第三方游戏资源、工具链、着色器缓存、二进制及本地运行报告不随仓库分发。[Windows 本机移植测试](pebble-lab/README.md) 单独记录另一条运行路径。

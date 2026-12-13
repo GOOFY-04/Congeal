@@ -181,7 +181,9 @@ void Texture::transfer(bool write, void *data, UInteger pitch, Region r, UIntege
 SamplerState *Device::newSamplerState(const SamplerDescriptor *d) {
     if (!d)
         throw std::invalid_argument("missing sampler descriptor");
-    return new SamplerState(rm_sampler(native(), d->min_, d->mag_, d->mip_, d->s_, d->t_));
+    return new SamplerState(rm_sampler_ex(native(), d->min_, d->mag_, d->mip_, d->s_, d->t_,
+                                          d->r_, 0, d->anisotropy_, d->normalized_,
+                                          d->lodMin_, d->lodMax_, 0));
 }
 
 struct CommandBuffer::Impl {
@@ -381,6 +383,10 @@ void RenderCommandEncoder::setScissorRect(ScissorRect r) {
 void RenderCommandEncoder::drawPrimitives(PrimitiveType t, UInteger start, UInteger n,
                                           UInteger instances, UInteger base) {
     args(emit(RMOp::Draw, nullptr, nullptr, t), {start, n, instances, base});
+}
+void RenderCommandEncoder::drawIndexedPrimitives(PrimitiveType t, IndexType type, Buffer *indices,
+                                                 UInteger indexOffset, Buffer *indirect, UInteger offset) {
+    args(emit(RMOp::DrawIndexedIndirect, indices, indirect, t), {type, indexOffset, offset});
 }
 void RenderCommandEncoder::drawIndexedPrimitives(PrimitiveType t, UInteger n, IndexType type,
                                                  Buffer *indices, UInteger offset, UInteger instances,

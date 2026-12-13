@@ -151,6 +151,22 @@ fn record(q: &Handle, cb: &rt::CommandBuffer, active: &mut Active, r: &Record) -
                     _ => return Err("invalid depth store action".into()),
                 };
                 z.clear_depth = f[4];
+                if a[7] != 0 {
+                    let stencil = &mut pass.stencil_attachment;
+                    stencil.texture = z.texture.clone();
+                    stencil.load_action = match a[8] {
+                        0 => rt::LoadAction::DontCare,
+                        1 => rt::LoadAction::Load,
+                        2 => rt::LoadAction::Clear,
+                        _ => return Err("invalid stencil load action".into()),
+                    };
+                    stencil.store_action = match a[9] {
+                        0 => rt::StoreAction::DontCare,
+                        1 => rt::StoreAction::Store,
+                        _ => return Err("invalid stencil store action".into()),
+                    };
+                    stencil.clear_stencil = r.n(10)?;
+                }
             }
             let mut encoder = cb.render_command_encoder(&pass).map_err(describe)?;
             if !r.b.is_null() {
@@ -293,6 +309,21 @@ fn record(q: &Handle, cb: &rt::CommandBuffer, active: &mut Active, r: &Record) -
                 r.n(1)?,
                 r.n(2)?,
                 r.n(3)?,
+            ),
+            DrawIndirect => g.draw_primitives_indirect(
+                i.try_into().map_err(describe)?,
+                resource!(Buffer, r.a),
+                a[0],
+            ),
+            DrawIndexedIndirect => g.draw_indexed_primitives_indirect(
+                i.try_into().map_err(describe)?,
+                rt::IndexBuffer {
+                    buffer: resource!(Buffer, r.a),
+                    offset: a[1],
+                    index_type: r.n(0)?.try_into().map_err(describe)?,
+                },
+                resource!(Buffer, r.b),
+                a[2],
             ),
             DrawIndexed => g.draw_indexed_primitives(
                 i.try_into().map_err(describe)?,

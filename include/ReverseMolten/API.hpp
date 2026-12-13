@@ -29,6 +29,8 @@ extern "C" {
 const char *rm_last_error();
 RMHandle *rm_device(int32_t);
 const char *rm_name(RMRef);
+// Workgroup size X, Y, Z, shared memory bytes, maximum invocations.
+uint32_t rm_device_compute_limit(RMRef, uint32_t);
 void rm_destroy(RMHandle *);
 RMHandle *rm_object(RMRef, uint32_t, uint32_t);
 RMHandle *rm_buffer(RMRef, uint64_t, uint32_t, const void *);
@@ -41,14 +43,29 @@ RMHandle *rm_pipeline(RMRef, RMRef, RMRef, const RMGraphics *);
 // At least one attachment is required. args[3..6] are depth load, store,
 // compare, write. floats[4] is clear depth. Zero depthFormat disables depth.
 RMHandle *rm_pipeline_depth(RMRef, RMRef, RMRef, const RMGraphics *, uint32_t depthFormat);
+RMHandle *rm_pipeline_attachments(RMRef, RMRef, RMRef, const RMGraphics *, uint32_t depthFormat,
+                                  uint32_t stencilFormat);
 uint32_t rm_compute_limit(RMRef, uint32_t);
 RMHandle *rm_texture(RMRef, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+bool rm_buffer_requirements(RMRef, uint64_t length, uint64_t options, uint64_t out[2]);
+RMHandle *rm_private_heap(RMRef, uint64_t size);
+RMHandle *rm_heap_buffer(RMRef heap, uint64_t offset, uint64_t length);
+RMHandle *rm_heap_texture(RMRef heap, uint64_t offset, uint32_t pixel, uint32_t width,
+                          uint32_t height, uint32_t usage, uint32_t levels, uint32_t layers, uint32_t kind);
+RMHandle *rm_texture_typed(RMRef device, uint32_t pixel, uint32_t width, uint32_t height,
+                           uint32_t usage, uint32_t storage, uint32_t levels, uint32_t layers, uint32_t kind);
+bool rm_texture_requirements(RMRef, uint32_t pixel, uint32_t width, uint32_t height,
+                             uint32_t usage, uint32_t storage, uint32_t levels,
+                             uint32_t layers, uint32_t kind, uint64_t out[2]);
 bool rm_region(RMRef, bool, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, void *, size_t);
 RMHandle *rm_sampler(RMRef, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 // Zero layers selects a plain 2D texture, positive selects 2D array (including one layer).
 RMHandle *rm_texture_layers(RMRef, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t layers);
 bool rm_region_slice(RMRef, bool, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, void *, size_t, uint32_t slice);
 RMHandle *rm_sampler_compare(RMRef, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t compare);
+RMHandle *rm_sampler_ex(RMRef, uint32_t min, uint32_t mag, uint32_t mip, uint32_t s,
+                        uint32_t t, uint32_t r, uint32_t compare, uint32_t anisotropy,
+                        uint32_t normalized, float lodMin, float lodMax, uint32_t border);
 RMHandle *rm_record(RMRef, const RMRecord *, size_t);
 bool rm_commit(RMRef, void (*)(void *), void *);
 uint32_t rm_status(RMRef);

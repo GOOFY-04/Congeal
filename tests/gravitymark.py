@@ -1,0 +1,255 @@
+"""Run the unmodified GravityMark 1.89 macOS arm64 bundle on the Windows Metal bridge.
+
+The startup gate checks an actual GPU readback. It never treats a loading
+screen or the app title as a benchmark result. Use only trusted inputs.
+"""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import struct
+import sys
+import time
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / 'target/gravitymark'
+sys.path.insert(0, str(ROOT / 'pebble-lab/darwin'))
+from runtime import Darwin, PC
+from image import get, span, require
+from libsystem import LibSystem
+from PIL import Image
+
+CWD = '/Applications/GravityMark_1.89.app/Contents/MacOS'
+ARGV = [
+    CWD + '/GravityMark',
+    *(
+        '-metal -width 1920 -height 1080 -asteroids 1000000 -fullscreen 0 -temporal 1 -vsync 0 '
+        '-raster 0 -meshlet 0 -raytracing 0 -nosensors 1 -sensors 0 -benchmark 1 -count 1 -close 1'
+    ).split(),
+]
+EXPECTED = {
+    'MacOS/GravityMark': '3dfbcf93aee88beaaa71278d5931de939f73307081bff1899b4e8a69b5006fc0',
+    'MacOS/libTellusim_arm64.dylib': '062ecf052e2097d52e5e2736750dd34222fac57ebc4b9ba968d1a708fc4290d0',
+    'data.zip': '03aaed1da2f19261d292d097d394fb1d1bd81699367242e0ee1f2ab334e08534',
+    'browser.zip': 'c9f7b919b8c570ce85cdf5104d462229e266bb6b7028fb5ac9858e236bd32657',
+}
+
+
+def hashes(contents):
+    result = {}
+    for name in EXPECTED:
+        with (contents / name).open('rb') as stream:
+            result[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
+    return result
+
+
+def code_pages(raw):
+    """Check the embedded SHA-256 page table, without asserting signer trust."""
+    offset = 32
+    for _ in range(get(raw, 0, '8I')[4]):
+        cmd, size = get(raw, offset, 'II')
+        if cmd == 0x1D:
+            loc, n = get(raw, offset + 8, 'II')
+            sig = span(raw, loc, n)
+            magic, length, entries = struct.unpack_from('>3I', sig)
+            require(magic == 0xFADE0CC0 and length <= n, 'invalid signature container')
+            for i in range(entries):
+                kind, start = struct.unpack_from('>2I', sig, 12 + 8 * i)
+                if kind != 0:
+                    continue
+                magic, _, _, _, table, _, _, count, end, width, alg, _, page = struct.unpack_from(
+                    '>9I4B', sig, start
+                )
+                require(
+                    magic == 0xFADE0C02
+                    and alg == 2
+                    and width == 32
+                    and page == 12
+                    and end == loc
+                    and count == (end + 4095) // 4096,
+                    'unexpected CodeDirectory',
+                )
+                for j in range(count):
+                    digest = hashlib.sha256(raw[j * 4096 : min(end, (j + 1) * 4096)]).digest()
+                    require(digest == span(sig, start + table + width * j, width), 'code page mismatch')
+                return count
+        offset += size
+    raise ValueError('missing code signature')
+
+
+def run(args):
+    contents = args.app.resolve() / 'Contents'
+    OUT.mkdir(parents=True, exist_ok=True)
+    stem = 'metal-1080p-1m' + ('-msl23' if args.msl23 else '-strict')
+    report = OUT / (stem + '.json')
+    log = OUT / (stem + '.log')
+    require(hashes(contents) == EXPECTED, 'expected stock macOS GravityMark 1.89 files')
+    resources, archives = {}, {}
+    for name in ('data.zip', 'browser.zip'):
+        resources[CWD.rsplit('/', 1)[0] + '/' + name] = contents / name
+        with zipfile.ZipFile(contents / name) as archive:
+            require(archive.testzip() is None, 'resource CRC failed')
+            archives[name] = len(archive.infolist())
+    system = LibSystem(CWD, resources)
+    vm = Darwin(
+        contents / 'MacOS/GravityMark',
+        diagnostic=True,
+        libraries=[contents / 'MacOS/libTellusim_arm64.dylib'],
+        extension=system,
+        runtime_compilation=True,
+        msl_ceiling=0x20003 if args.msl23 else None,
+    )
+    vm.event_timeout = args.timeout * 1000000
+    vm.msl_retry = args.retry_optimization
+    vm.metal_abi.max_buffer = 2 << 30
+    vm.metal_abi.buffer_limit = 4 << 30
+    vm.metal_abi.texture_limit = 1 << 30
+    vm.metal_abi.heap_limit = 1 << 30
+    try:
+        pages = [code_pages(img.raw) for img in vm.image.images]
+        result = dict(
+            app='GravityMark 1.89 macOS arm64',
+            argv=ARGV,
+            mode=stem,
+            sha256=EXPECTED,
+            archiveEntries=archives,
+            verifiedArm64CodePages=pages,
+            deviceRequested='RTX 4060',
+            presentation='offscreen',
+            timeoutSeconds=args.timeout,
+            linkedImports=len(vm.image.resolved[vm.image.main]),
+            externalSymbols=len(set(vm.image.binds.values())),
+            unresolved=len(vm.missing),
+            status='incomplete',
+            fps=None,
+            score=None,
+        )
+        start = time.monotonic()
+        try:
+            result['exitCode'] = vm.main(ARGV)
+        except Exception as exc:
+            result.update(
+                status='blocked',
+                error=type(exc).__name__,
+                reason=str(exc)[:512],
+                pc=hex(vm.uc.reg_read(PC)),
+                trace=vm.trace[-6:],
+                recent=list(vm.recent)[-4:],
+            )
+        stdout = vm.stdout.decode(errors='replace')
+        stderr = vm.stderr.decode(errors='replace')
+        log.write_text(stdout + '\n--- stderr ---\n' + stderr, encoding='utf-8')
+        device = [vm.metal.name(h).decode() for k, h, _ in vm.objects.values() if k == 'MTLDevice']
+        titles = vm.kit.window_titles
+        textures = [
+            [v['pixelFormat'], v['width'], v['height']]
+            for k, v, _ in vm.objects.values()
+            if k == 'MTLTexture'
+        ]
+        enc = vm.encoder
+        result.update(
+            elapsedSeconds=round(time.monotonic() - start, 3),
+            device=device,
+            titles=titles,
+            inputUnchanged=hashes(contents) == EXPECTED,
+            constructors=vm.initialized,
+            enteredMain=vm.entered_main,
+            threads=len(system.threads.threads),
+            contextSwitches=system.threads.switches,
+            compilations=vm.compilations,
+            computePipelines=len(vm.pipeline.compute),
+            renderPipelines=len(vm.pipeline.pipelines),
+            pipelineFailures=vm.pipeline_failures,
+            retryOptimization=vm.msl_retry,
+            renderManagerRequested='Creating RenderManager' in stdout,
+            renderManagerFailed="can't create RenderManager" in stderr,
+            textures=textures,
+            textureBytes=vm.metal_abi.texture_bytes,
+            privateHeapBytes=vm.metal_abi.heap_bytes,
+            bufferBytes=vm.metal_abi.buffer_bytes,
+            gpuSubmissions=enc.submissions,
+            completedDraws=enc.completed_draws,
+            completedDispatches=enc.completed_dispatches,
+            lastSelectors=list(vm.last_selectors),
+            scheduler=[
+                dict(id=t.ident, state=t.wait[0] if t.wait else 'exited' if t.exited else 'runnable')
+                for t in system.threads.threads.values()
+            ],
+            threadAtStop=system.threads.current.ident,
+            resourceAccess=system.paths[-10:],
+            presented=enc.presented,
+            lastFrame=enc.last,
+            log=log.name,
+            sceneManagerRequested='Creating SceneManager' in stdout,
+        )
+        if enc.frame:
+            w, h = enc.last['width'], enc.last['height']
+            image = Image.frombytes('RGBA', (w, h), enc.frame, 'raw', 'BGRA')
+            path = OUT / (stem + '.png')
+            image.save(path)
+            result.update(
+                frame=path.name,
+                bgraSha256=hashlib.sha256(enc.frame).hexdigest(),
+                nonuniform=any(lo != hi for lo, hi in image.getextrema()[:3]),
+            )
+        ok = (
+            result['inputUnchanged']
+            and vm.entered_main
+            and vm.initialized == len(vm.image.initializers)
+            and any('RTX 4060' in name for name in device)
+            and any('Metal 1,000,000' in s for s in titles)
+            and 'Creating 1920x1080 Metal Window' in stdout
+            and '313 files' in stdout
+            and enc.completed_draws
+            and enc.presented
+            and enc.last['status'] == 4
+            and (enc.last['width'], enc.last['height']) == (1920, 1080)
+            and result.get('nonuniform')
+            and result['sceneManagerRequested']
+            and result['renderPipelines']
+            and result['computePipelines']
+        )
+        result['startupVerified'] = bool(ok)
+        failed = [p for p in vm.pipeline_failures if not any(a['accepted'] for a in p.get('attempts', []))]
+        rejected = [c for c in vm.compilations if not c['accepted'] and 'optimization' not in c]
+        if result['renderManagerFailed'] or rejected:
+            if 'reason' in result:
+                result['guestStop'] = result.pop('reason')
+            result['status'] = 'blocked'
+            if failed and result['renderManagerFailed']:
+                result['reason'] = 'RenderManager pipeline failed: ' + failed[0]['reason']
+            elif rejected:
+                result['reason'] = rejected[0].get('error', 'MSL compilation failed')
+            else:
+                result['reason'] = 'Application failed to create its RenderManager'
+        report.write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+        print(report)
+        print('Startup', result['startupVerified'], device, titles)
+        print('GPU submissions', enc.submissions, 'draws', enc.completed_draws, 'frames', enc.presented)
+        print('Benchmark', result['status'], result.get('reason', ''))
+        print('No verified score or FPS.')
+        return 0 if args.check_startup and ok else 2
+    finally:
+        vm.close()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--app', type=Path, default=OUT / 'GravityMark Installer/GravityMark_1.89.app')
+    parser.add_argument('--timeout', type=int, default=300)
+    parser.add_argument(
+        '--retry-optimization',
+        action='store_true',
+        help='Retry unsupported compute lowering with other compiler optimization levels',
+    )
+    parser.add_argument(
+        '--msl23', action='store_true', help='Explicitly cap MSL at 2.3 for older Apple tools'
+    )
+    parser.add_argument(
+        '--check-startup', action='store_true', help='Use startup readback as the test gate'
+    )
+    args = parser.parse_args()
+    require(1 <= args.timeout <= 3600, 'timeout must be between 1 and 3600 seconds')
+    sys.exit(run(args))

@@ -15,8 +15,10 @@ HEAP=0x200000000
 STACK=0x300000000
 GATE=0x400000000
 RETURN=GATE+0xfffc
-LIBM={'acos':math.acos,'atan2':math.atan2,'cos':math.cos,'exp2':math.exp2,'sin':math.sin,
-      'pow':math.pow,'log':math.log,'fmod':math.fmod,'fmodf':math.fmod,'tanf':math.tan}
+LIBM={name:getattr(math,name) for name in
+      'acos acosh asin asinh atan atan2 atanh cbrt cos cosh exp exp2 fmod log log10 log2 pow sin sinh tan tanh'.split()}
+LIBM['__exp10']=lambda x:10.**x
+LIBM.update({k+'f':fn for k,fn in LIBM.items()})
 P=ct.c_void_p
 Q=ct.c_uint64
 U=ct.c_uint32
@@ -57,10 +59,29 @@ class EventLoopReady(NotImplementedError):
     """NSApplication is running. Dispatch further callbacks outside emu_start."""
 
 class Darwin:
-    def __init__(self,path,*,diagnostic=False,frameworks=None):
+    def __init__(self,path,*,diagnostic=False,frameworks=None,libraries=(),extension=None,
+                 runtime_compilation=False,msl_ceiling=None):
         require(platform.machine().lower() in ('amd64','x86_64'),'expected x86-64 host')
         self.image=Image(executable(path).read_bytes())
+        if libraries:
+            from loader import LinkedImage
+            self.image=LinkedImage(self.image,libraries)
+        self.initialized=0
+        self.entered_main=False
+        self.extension=extension
+        self.runtime_compilation=runtime_compilation
+        self.msl_ceiling=msl_ceiling
+        self.compilations=[]
+        self.msl_cache={}
+        self.library_sources={}
+        self.function_sources={}
+        self.msl_retry=False
+        self.pipeline_failures=[]
         self.uc=u.Uc(u.UC_ARCH_ARM64,u.UC_MODE_ARM)
+        if libraries:
+            # ARMv8.1 LSE atomics used by recent Apple toolchains.
+            from unicorn.arm64_const import UC_CPU_ARM64_MAX
+            self.uc.ctl_set_cpu_model(UC_CPU_ARM64_MAX)
         # One reusable C batch for the fixed ARM64 calling convention. The
         # stock reg_read_batch path allocates ctypes arrays on every syscall.
         self._arg_ids=(ct.c_int*9)(*range(X0,X0+8),LR)
@@ -94,6 +115,7 @@ class Darwin:
         self.path=Path(path)
         self.objc=self.kit=self.abi=self.foundation=self.metal_abi=None
         self.recent=collections.deque(maxlen=18)
+        self.last_selectors=collections.deque(maxlen=24)
         self.transitions=[]
         self.pipeline=None
         self.encoder=None
@@ -142,9 +164,12 @@ class Darwin:
             syms+=sorted(self.cg.functions)
             syms+=list(LIBM)+['lab_event_loop',*simd_abi.FUNCTIONS]
             syms+=['object_getClass','fflush','$s6Darwin6stdoutSpySo7__sFILEVGvg','memcmp','memset_pattern16',
-                   'CGRectGetHeight']
+                   'CGRectGetHeight','MTLCopyAllDevices']
             self.stdout_file=self.alloc(152)
             syms=list(dict.fromkeys(syms))
+        if extension:
+            extension.attach(self)
+            syms+=sorted(set(extension.functions)-set(syms))
         stubs={'_'+s:GATE+4*i for i,s in enumerate(syms)}
         stubs['dyld_stub_binder']=GATE+4*len(syms)
         self.imports={v:k for k,v in stubs.items()}
@@ -161,6 +186,7 @@ class Darwin:
             stubs['_matrix_identity_float3x3']=self.bytes(struct.pack('<12f',*(float(i%5==0) for i in range(12))))
             self.event_gate=stubs['_lab_event_loop']
             if self.foundation:stubs.update(self.foundation.data)
+        if extension:extension.bind(stubs)
         self.missing=sorted(set(self.image.binds.values())-stubs.keys())
         if diagnostic:
             # Each absent symbol gets its own *unmapped* page. Touching it
@@ -173,6 +199,7 @@ class Darwin:
             self.uc.hook_add(u.UC_HOOK_MEM_INVALID,self._invalid)
         self.image.map(self.uc,stubs)
         if self.objc:self.objc.register()
+        if extension:extension.register()
         self.uc.hook_add(u.UC_HOOK_CODE,self._service,begin=GATE,end=GATE+4*nfunctions-1)
         self.uc.hook_add(u.UC_HOOK_INTR,self._trap)
         if self.frameworks and hasattr(u,'UC_HOOK_EDGE_GENERATED'):
@@ -202,13 +229,18 @@ class Darwin:
         p=self.alloc(len(data))
         self.uc.mem_write(p,data)
         return p
-    def text(self,ptr):
+    def cstring(self,ptr,limit=4<<20):
         data=bytearray()
-        for i in range(4096):
-            c=self.uc.mem_read(ptr+i,1)[0]
-            if not c:return data.decode('utf-8')
-            data.append(c)
+        while len(data)<limit:
+            size=min(4096-(ptr&4095),limit-len(data),4096 if limit>4096 else 128)
+            chunk=self.uc.mem_read(ptr,size)
+            end=chunk.find(0)
+            if end>=0:return bytes(data+chunk[:end])
+            data.extend(chunk)
+            ptr+=size
         raise ValueError('unterminated string')
+    def text(self,ptr,limit=4096):
+        return self.cstring(ptr,limit).decode('utf-8')
     def obj(self,kind,data=None,auto=False):
         v=self.alloc(32)
         self.objects[v]=[kind,data,1]
@@ -226,8 +258,13 @@ class Darwin:
         ob=self.objects[p]
         ob[2]+=d
         if not ob[2]:
+            if ob[0]=='NSImage':
+                for rep in ob[1].get('reps',[]):self.ref(rep,-1)
             if ob[0]=='MTLTexture' and self.metal_abi:self.metal_abi.release_texture(p)
             if ob[0]=='MTLBuffer' and self.metal_abi:self.metal_abi.release_buffer(p)
+            if ob[0]=='MTLHeap' and self.metal_abi:self.metal_abi.release_heap(p)
+            if ob[0]=='MTLLibrary':self.library_sources.pop(p,None)
+            if ob[0]=='MTLFunction':self.function_sources.pop(p,None)
             if self.objc:self.objc.drop_refs(p)
             if ob[0] in ('MTLDevice','MTLLibrary','MTLFunction'):self.metal.destroy(ob[1])
             del self.objects[p]
@@ -258,14 +295,39 @@ class Darwin:
             if op=='UTF8String':return self.bytes(value.encode()+b'\0')
             if op=='isEqualToString:':return int(a in self.objects and self.objects[a][1]==value)
         if typ=='MTLDevice':
+            if op in ('isHeadless','isLowPower','isRemovable','hasUnifiedMemory'):return 0
+            # Expose only the subset implemented by this Metal front end.
+            if op=='supportsTextureSampleCount:':return int(a==1)
+            if op in ('supportsShaderBarycentricCoordinates','areBarycentricCoordsSupported',
+                      'supports32BitFloatFiltering','supports32BitMSAA','supportsQueryTextureLOD',
+                      'supportsRaytracing','supportsRaytracingFromRender','supportsFunctionPointers',
+                      'supportsDynamicLibraries','supportsRenderDynamicLibraries',
+                      'supportsPlacementSparse','supportsPullModelInterpolation','supportsBCTextureCompression',
+                      'supportsRasterOrderGroups','supportsCounterSampling:','supportsFamily:',
+                      'supportsFeatureSet:','areProgrammableSamplePositionsSupported',
+                      'argumentBuffersSupport','readWriteTextureSupport','barycentricCoordsSupported',
+                      'isDepth24Stencil8PixelFormatSupported','isProgrammableSamplePositionsSupported',
+                      'isBCTextureCompressionSupported','isRasterOrderGroupsSupported'):
+                return 0
+            if op=='maxBufferLength':return self.metal_abi.max_buffer
+            if op=='recommendedMaxWorkingSetSize':return self.metal_abi.buffer_limit+self.metal_abi.texture_limit
+            if op=='currentAllocatedSize':return self.metal_abi.buffer_bytes+self.metal_abi.texture_bytes
+            if op in ('maxThreadgroupMemoryLength','maxThreadsPerThreadgroup'):
+                limit=self.metal.lib.rm_device_compute_limit
+                limit.argtypes=[P,U]
+                limit.restype=U
+                if op=='maxThreadgroupMemoryLength':return limit(value,3)
+                self.abi.put(self.uc.reg_read(X0+8),'3Q',*(limit(value,i) for i in range(3)))
+                return 0
             if op=='newCommandQueue':return self.obj('MTLCommandQueue',p)
             if op=='newLibraryWithSource:options:error:' and self.frameworks:
-                # A single pre-existing cache entry, keyed on the actual MSL
-                # sent by this image. No invocation of swiftc or metal.exe.
-                require(not b,'unsupported MTLCompileOptions')
+                options=self.handle(b,'MTLCompileOptions') if b else {}
                 source=self.handle(a,'NSString').encode()
                 key=hashlib.sha256(source).hexdigest()
-                if key!='1d282f504c7387cf8f29d485d183f4b104e2864a28bed1cee4f42c9cc692392a':
+                if self.runtime_compilation:
+                    from msl import compile_library
+                    return compile_library(self,value,source,options,c)
+                if options or key!='1d282f504c7387cf8f29d485d183f4b104e2864a28bed1cee4f42c9cc692392a':
                     raise NotImplementedError('uncached MSL '+key)
                 data=(BASE/'build/Pebble.metallib').read_bytes()
                 require(hashlib.sha256(data).hexdigest()=='72b386f412b4530fbe38b32ffdc40e73b0b82eaa3aeeb84eb31640ff3d5f7bb0',
@@ -296,6 +358,7 @@ class Darwin:
             self.trace.append('MTLFunction='+sym)
             obj=self.obj('MTLFunction',fn)
             self.metal_functions[obj]=sym
+            if p in self.library_sources:self.function_sources[obj]=self.library_sources[p]
             return obj
         if typ=='MTLRenderPipelineDescriptor' and op in ('setVertexFunction:','setFragmentFunction:'):
             self.handle(a,'MTLFunction')
@@ -323,7 +386,7 @@ class Darwin:
             if op=='waitUntilCompleted':
                 require(value['status']==4,'GPU work incomplete')
                 return 0
-        if typ=='MTLRenderCommandEncoder':
+        if typ=='MTLRenderCommandEncoder' and isinstance(value,dict):
             require(not value.get('ended'),'encoder ended')
             if op=='setRenderPipelineState:':
                 self.handle(a,'MTLRenderPipelineState')
@@ -367,6 +430,9 @@ class Darwin:
             self.uc.reg_write(X0,p)
         if not p:return 0
         op=self.text(sel)
+        if self.extension:self.last_selectors.append(op)
+        if p in getattr(self,'unresolved',{}):
+            raise NotImplementedError('unresolved '+self.unresolved[p])
         imp=self.objc.resolve(p,op,current)
         if imp:
             self.transitions.append([op,hex(imp)])
@@ -378,6 +444,9 @@ class Darwin:
             val=self.objc.view_super_init(p,op,args[0])
             if val is not NotImplemented:return val
         res=self.kit.message(p,op,*args)
+        if res is NotImplemented and self.objects.get(p,[None])[0]=='NSError' and op=='localizedDescription':
+            info=self.handle(p,'NSError')
+            return self.kit.nsstring(info.get('reason',info.get('localizedDescription','')),True)
         if res is NotImplemented and self.audio:res=self.audio.message(p,op,args)
         if res is NotImplemented and self.objects.get(p,[None])[0]=='NSWindow':
             if self.window is None:
@@ -391,6 +460,8 @@ class Darwin:
         if res is not NotImplemented:
             self.events['msg.'+op]+=1
             return res
+        if op=='init' and self.objc.superclass(self.objc.class_of(p))==self.objc.cls('NSObject'):
+            return p
         if op=='init' and self.objects.get(p,[None])[0] not in ('NSObject','NSString','MTLRenderPipelineDescriptor'):
             raise NotImplementedError('init '+str(self.objects.get(p,[None])[0]))
         return self.message(p,sel,*args[:3])
@@ -424,8 +495,8 @@ class Darwin:
             if name in simd_abi.FUNCTIONS:return simd_abi.call(self.uc,name)
             if name in LIBM:
                 from unicorn.arm64_const import UC_ARM64_REG_D0,UC_ARM64_REG_S0
-                base,fmt=(UC_ARM64_REG_S0,'f') if name in ('tanf','fmodf') else (UC_ARM64_REG_D0,'d')
-                n=2 if name in ('atan2','fmod','fmodf','pow') else 1
+                base,fmt=(UC_ARM64_REG_S0,'f') if name.endswith('f') else (UC_ARM64_REG_D0,'d')
+                n=2 if name.removesuffix('f') in ('atan2','fmod','pow') else 1
                 args=[struct.unpack('<'+fmt,self.uc.reg_read(base+i).to_bytes(struct.calcsize(fmt),'little'))[0] for i in range(n)]
                 val=LIBM[name](*args)
                 self.uc.reg_write(base,int.from_bytes(struct.pack('<'+fmt,val),'little'))
@@ -493,13 +564,22 @@ class Darwin:
             self.swift[a]+=1 if retain else -1
             if self.swift[a]==0:del self.swift[a]
             return a if retain else 0
+        if name=='MTLCopyAllDevices':
+            # This runtime exposes one Vulkan adapter. Keep one identity
+            # across enumeration and default-device queries.
+            dev=self.service('MTLCreateSystemDefaultDevice',0,0,0,0,0,0,0,0)
+            return self.objc.array_taking_ownership([dev])
         if name=='MTLCreateSystemDefaultDevice':
+            if self.extension and getattr(self,'default_device',0) in self.objects:
+                return self.ref(self.default_device,1)
             if not self.metal:self.metal=Metal()
-            return self.obj('MTLDevice',self.metal.pick())
+            self.default_device=self.obj('MTLDevice',self.metal.pick())
+            if self.extension:self.ref(self.default_device,1)
+            return self.default_device
         if name=='malloc':return self.alloc(max(1,a))
         if name=='calloc':return self.alloc(max(1,a*b))
         if name=='free':return 0 # Arena storage is reclaimed at VM teardown.
-        if name=='strlen':return len(self.text(a).encode())
+        if name=='strlen':return len(self.cstring(a))
         if name=='strcmp':
             x,y=self.text(a),self.text(b)
             return (x>y)-(x<y)
@@ -538,7 +618,11 @@ class Darwin:
             # this call. Our guest stack is already committed. Preserve x0.
             end=uc.reg_read(SP)
             size=uc.reg_read(X0+9)
-            require(STACK<=end-size<=end<=STACK+0x200000,'guest stack overflow')
+            base,limit=STACK,0x200000
+            if self.extension:
+                t=self.extension.threads.current
+                base,limit=t.stack,t.size
+            require(base<=end-size<=end<=base+limit,'guest stack overflow')
             return
         if self._batch:
             err=self._batch(self._arg_ids,self._arg_ptrs,9)
@@ -549,7 +633,9 @@ class Darwin:
             args=uc.reg_read_batch(self._arg_ids[:8])
             lr=uc.reg_read(LR)
         self.recent.append((hex(lr),name,*(hex(x) for x in args[:4])))
-        value=self.service(name,*args)
+        if self.extension and name in self.extension.functions:
+            value=self.extension.call(name,*args)
+        else:value=self.service(name,*args)
         if value is not None:uc.reg_write(X0,value&MASK)
     def syscall(self,nr,a,b,c,d,*rest):
         # No host file paths, arbitrary descriptors or network forwarding.
@@ -603,7 +689,9 @@ class Darwin:
         self.exit_status=None
         # Full game callbacks can execute billions of instructions. Bound
         # them by wall clock without injecting a counter at every instruction.
-        if self.event_timeout:
+        if self.extension:
+            self.extension.threads.run(pc,RETURN,self.event_timeout or 10_000_000)
+        elif self.event_timeout:
             self.uc.emu_start(pc,RETURN,timeout=self.event_timeout)
         else:
             self.uc.emu_start(pc,RETURN,timeout=(900_000_000 if self.frameworks else 10_000_000)
@@ -617,8 +705,14 @@ class Darwin:
         strings=[self.bytes(a.encode()+b'\0') for a in argv]
         a=self.bytes(struct.pack('<'+'Q'*(len(strings)+3),*strings,0,0,0))
         env=a+8*(len(strings)+1)
+        for init in getattr(self.image,'initializers',()):
+            self.call(init,len(strings),a,env,env+8)
+            if self.exit_status is not None:return self.exit_status
+            self.initialized+=1
+        self.entered_main=True
         return self.call(self.image.entry,len(strings),a,env,env+8)&0xffffffff
     def close(self):
+        if self.extension:self.extension.close()
         if self.window:self.window.close()
         if self.audio:self.audio.close()
         if self.encoder:self.encoder.close()
