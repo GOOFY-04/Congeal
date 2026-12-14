@@ -2,7 +2,7 @@
 
 Windows x64 上的 Metal 到 Vulkan 兼容层，支持 C++ 源码接入，也有一条实验性的 ARM64 Mach-O 二进制运行路径。
 
-**通用图形测试**　[GravityMark 1.89 macOS ARM64](GRAVITYMARK.md) 已通过 RTX 4060 的 1920×1080 启动画面读回。原版程序确认了 100 万小行星参数，延迟光照计算着色器仍阻塞场景创建，暂无跑分。独立的 C++ 和 Objective-C 间接绘制测试已各自通过百万实例逐像素校验。
+**通用图形测试**　[GravityMark 1.89 macOS ARM64](GRAVITYMARK.md) 在 Windows 的 RTX 4060 上通过 100 万小行星场景初始化，开始 1920×1080 Metal 基准。原先触发 `HandleUse` 的延迟光照管线已成功创建。当前使用 MSL 2.3 兼容模式，准备首帧时缺少纹理视图接口，暂无跑分。独立的 C++ 和 Objective-C 间接绘制均通过百万实例逐像素校验。纹理选择与局部资源表已用 Apple M3 原生 Metal 和 RTX 4060 Vulkan 验证。
 
 **当前里程碑**　[原版 ARM64 Pebble.app](pebble-lab/ARM64.md) 已在 Windows x64 上从原包进入单人世界。原版代码生成区块、照明和网格，经 MTKView 和 ReverseMolten 在 RTX 4060 Laptop GPU 上绘制 1440×810 地形和 HUD。已验证窗口显示、脚本输入、退出存档和在新进程调用原版 SaveDB 读回快照。运行仍需数分钟，远景有缺口，尚未达到实时游玩水平。
 
@@ -37,6 +37,10 @@ add_custom_command(TARGET myApp POST_BUILD
 
 ## 构建
 
+AIR 前端通过 Cargo 补丁引入，具体版本与修改范围见 [依赖与来源](THIRD_PARTY.md)。需要 Git 与 tar，首次构建前可用 `cargo fetch --locked` 取回上游依赖。
+
+引入多渲染目标后，两种 C++ 颜色附件数组都扩展至 8 个槽位。升级时请同步更新头文件、前端库与 DLL，并重新编译使用旧描述符的 C++ 代码。
+
 源码根目录下执行 `./build.ps1`。构建依赖 Rust 1.98 或更高版本的 `stable-x86_64-pc-windows-gnu` 工具链、MinGW-w64、Visual Studio 2022 的 x64 C++ 工具以及 Apple Metal Developer Tools for Windows。使用 `-Frontend MSVC` 或 `-Frontend GNU` 可只生成相应的 C++ 库。Rust 后端仍使用 GNU 工具链。依赖已缓存时可传 `-Offline`。使用 `-SkipShaders` 可跳过示例着色器构建。
 
 - `Device::newLibrary(path, error)` 和 `newLibraryFromBytes` 接受上游能解析的 metallib 或 AIR。程序创建管线时，后端按实际 Vulkan 设备描述处理着色器和绑定。
@@ -61,6 +65,6 @@ C++ 前端在 `commit()` 前保存完整的编码序列，立即复制 `setBytes
 
 ## 范围
 
-已编写直接和间接计算派发、Buffer 与二维纹理复制、动态采样器、顶点描述符、单颜色附件、混合、裁剪、普通与索引绘制、Compute 和 Blit Fence、Event 等接口。支持范围还取决于 AIR、资源格式及设备能力。上游报告的精度差异可能影响输出。
+已编写直接和间接计算派发、Buffer 与二维纹理复制、动态采样器、顶点描述符、多颜色附件、逐附件写入掩码与混合、裁剪、普通与索引绘制、Compute 和 Blit Fence、Event 等接口。支持范围还取决于 AIR、资源格式及设备能力。上游报告的精度差异可能影响输出。
 
-当前没有 Objective-C 或 Swift 二进制兼容、macOS 应用加载、CAMetalLayer 窗口呈现、完整 Metal 3、深度模板、多颜色附件、通用 Argument Buffer、Resolve Hook 或 WiCi MFP/MIR1 网络桥。已有 Resolve 工程没有被修改。未验证芯片兼容性、实际像素、性能和跨设备等价性。
+实验性的 ARM64 路径覆盖了部分 Objective-C、Swift、macOS 应用加载、离屏 CAMetalLayer 和深度模板操作。当前仍缺少完整 Metal 3、通用 Argument Buffer、Resolve Hook 和 WiCi MFP/MIR1 网络桥。已有 Resolve 工程没有被修改。测试范围限于文中列出的应用、设备与用例。

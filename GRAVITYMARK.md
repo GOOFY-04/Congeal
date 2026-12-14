@@ -1,6 +1,6 @@
 # GravityMark 1.89 的 macOS Metal 测试
 
-2026-12-13 在 Windows x64 和 NVIDIA GeForce RTX 4060 Laptop GPU 上测试。**启动和离屏读回通过，百万小行星基准未完成**。最后一张图是带有初始化计时的加载界面。程序没有开始正式的基准计时，没有可报告的 FPS 或分数。
+2026-12-14 在 Windows x64 和 NVIDIA GeForce RTX 4060 Laptop GPU 上复测。**第 172 次请求的延迟光照管线创建成功，原版通过百万小行星场景初始化，启动了 1920×1080 Metal 基准**。准备首个基准帧时缺少纹理视图接口，最后读回画面仍显示初始化计时，没有可报告的 FPS 或分数。以下进展使用显式 MSL 2.3 兼容模式。
 
 ## 复现
 
@@ -12,7 +12,7 @@
 
 ```powershell
 .\run-gravitymark.ps1
-.\run-gravitymark.ps1 -Msl23 -RetryOptimization -CheckStartup -SkipBuild
+.\run-gravitymark.ps1 -Msl23 -TimeoutSeconds 1200 -SkipBuild
 ```
 
 脚本构建本机 DLL 并复制到 `pebble-lab/build`。已构建且后端没有改动时可用 `-SkipBuild`。默认看门狗为 300 秒，可用 `-TimeoutSeconds` 调整。严格模式与兼容模式各自输出 `target/gravitymark/metal-1080p-1m-<strict|msl23>.json` 和同名日志。有画面时还会写入 PNG。读取 JSON 中的 `frame` 字段确认该次执行有读回。各次运行的帧数随编译耗时而变。
@@ -41,18 +41,40 @@ macOS arm64 主程序 + 随包 dylib
 
 Windows 提取 DMG 时 7-Zip 19 报告过 HFS 头警告。启动器校验两个 Mach-O 和两个资源包的 SHA-256，校验 ARM64 代码目录的 130 与 3140 个页哈希，以及两个 ZIP 中 313 和 14 项的 CRC。这些检查用于检测文件损坏和变化，未验证 Apple 签名信任链。原始 DMG 的 SHA-256 为 `3e6538e488977cff803d7da9f54f1430a96a5500c2a7e865e76eba628f340399`。
 
-## 2026-12-13 的结果
+## 2026-12-14 的结果
 
 | 观察点 | 本机结果 |
 | --- | --- |
 | 载入 | 解析 783 个应用到随包库的导入，完成 70 个初始化函数。318 个外部符号中还有 94 个未绑定，实际访问将报错 |
 | 请求参数 | 原版窗口标题为 `GravityMark 1.89 Metal 1,000,000`，实际读回 1920×1080 BGRA |
 | 严格模式 | 本机 Apple Windows 编译器拒绝 `-std=metal3.0`，没有完成绘制 |
-| 兼容模式 | 185 次原始库请求，另有 10 次优化重试。成功创建 162 条计算管线和 11 条图形管线 |
-| 一次兼容模式复测 | 28 次提交，100 次绘制，1 次计算派发，21 次离屏呈现。包含初始化与退出清理，不能用来计算帧率 |
-| 失败位置 | 进入 `Creating RenderManager`，延迟光照 `DEFERRED_LIGHT_SHADER` 的计算管线创建失败，原程序退出码 1 |
+| 修复前 | 185 次原始库请求，另有 10 次优化重试。成功创建 162 条计算管线和 11 条图形管线 |
+| 句柄修复后 | 240 次原始库请求，无优化重试，成功创建 191 条计算管线和 24 条图形管线。随后遇到不支持的光栅化配置 |
+| 转发光栅化选项后 | 270 次库请求，191 条计算管线和 40 条图形管线，通过 `Creating RenderManager`，进入 `Rasterization Mode` 和 `Creating Scene`。单次分配 64 MiB 加 105 字节时超过原有上限 |
+| 扩大客体堆后 | 场景创建使用约 810 MiB 客体堆，第 272 次库请求后遇到颜色写入掩码限制 |
+| 颜色掩码修复后 | 282 次库请求，191 条计算管线和 45 条图形管线。单次绘制需要多个颜色附件，客体桥在构建管线描述符时拒绝了该请求 |
+| 多颜色附件接通后 | 287 次库请求，194 条计算管线和 47 条图形管线。原版成功创建了四附件管线，日志依次出现 `Creating 1,000,000 Asteroids` 和 `Updating Scene`。随后 2 GiB 客体堆耗尽 |
+| 客体内存复用后 | 290 次库请求全部接受，197 条计算管线和 47 条图形管线，未记录管线失败。累计复用约 2.06 GiB，堆地址高水位约 1.39 GiB。程序在 511.6 秒时报告就绪并开始基准 |
 
-失败来自 [metal2vulkan 的资源句柄处理](https://github.com/steelbrain/metal2vulkan/blob/be289d6d80ebe0f837402283ef1805ba4ab09677/crates/metal2vulkan/src/lower/access/handle.rs)。默认编译结果在 `compute_main` 的块 1、指令 32 得到 `Lowering(Access) / HandleUse`。九组编译优化重试仍然得到 `HandleUse`，另一组 `-O0` 得到 `PointerStore`。下一步是为转换器补充资源句柄选择支持，分别用下述独立用例和原版程序验证。
+最后一轮兼容模式日志如下。511.6 秒是加载和初始化时间。该次执行共有 317 次 GPU 提交、1,268 次绘制和 312 次离屏呈现，未验证首个正式基准帧。没有用这些计数计算帧率。
+
+```text
+Creating 1,000,000 Asteroids
+Updating Scene
+GravityMark 1.89 Metal is Ready in 511.6 s
+Starting 1920x1080 Metal Benchmark
+Resizing 1920x1080 frame
+```
+
+当前阻塞点是 [Objective-C 纹理桥](pebble-lab/darwin/metal_abi.py) 未实现 `newTextureViewWithPixelFormat:textureType:levels:slices:`。客体传入像素格式 125、纹理类型 2。后端有 [new_texture_view](https://github.com/steelbrain/metal2vulkan/blob/be289d6d80ebe0f837402283ef1805ba4ab09677/crates/metal2vulkan-runtime/src/texture.rs#L6006)，后续需转发级别和切片范围，验证视图与父纹理共享存储、写入可见性和生命周期。四颜色附件管线的像素格式按槽位依次为 115、110、90、70。
+
+此前 `DEFERRED_LIGHT_SHADER` 在 `compute_main` 的块 1、指令 32 遇到 [资源句柄处理](https://github.com/steelbrain/metal2vulkan/blob/be289d6d80ebe0f837402283ef1805ba4ab09677/crates/metal2vulkan/src/lower/access/handle.rs) 的 `Access(HandleUse)`。修复前后输入均为 23,274 字节，SHA-256 为 `14899337d328418f0a53f9bee0f22f270c1b324de843c430778cb79260439e89`。这次同一输入在第一次编译后即创建 Vulkan 计算管线。检查报告的 `deferredLight.ready`、`compilations[171].compute` 及 `retryOptimization` 可复核。哈希只用于结果比对，转译器不识别应用和着色器名。
+
+[局部资源表处理](air/src/local_tables.rs) 将小型线程私有数组的动态读取拆成常量下标读取，由已有的单次写入分析验证对象没有逃逸，写入覆盖完整字节且在所有到达读取的路径上均已执行。只在能消除候选读取时保留结果。相同宽度的指针通过整数临时保存后，恢复原类型的句柄。每次处理一个动态下标，数组至多 32 项，每个入口最多增加 4096 条中间指令。无法确认安全的情况交回原有检查。
+
+原版程序需要关闭光栅化的纯顶点管线，颜色格式为 80，深度格式为 260。新接口 `rm_pipeline_raster` 向 Vulkan 后端转发采样数、光栅化、Alpha 和间接命令缓冲区标志，原有接口保持默认值。验证范围是单采样纯顶点管线及已有的普通绘制。关闭光栅化但保留片元函数时，上游仍返回 `StageMismatch`，多采样纹理及间接命令缓冲区执行仍有限制。
+
+本测试的客体堆从 512 MiB 按需增长，最初扩容至 2 GiB，复用内存后上限设为 3 GiB，单次分配最多 512 MiB。大块复制和填充按 1 MiB 分块，重叠复制按地址方向处理。`LibSystem` 为客体的 malloc 和 C++ new 维护单独的分配记录，按最小适用空闲块复用，释放时合并相邻块。calloc 会清零复用的内存。框架对象和 ABI 内部存储仍按客体进程生命周期回收。报告中的 `guestHeapUsed` 表示堆地址高水位，`guestReusedBytes` 为累计复用量，`guestLiveMallocBytes` 只统计仍在用的客体分配及对齐填充。Metal 缓冲区总量上限为 5 GiB。其他客体的默认限额不变。
 
 兼容层只向客体暴露一个执行核心，多个线程按指令数轮转。回调在 GPU 完成后按调度、完成的顺序在客体线程执行。没有窗口交互，设备枚举只选择 RTX 4060。客体只能读取显式列出的资源包，日志和客体缓存留在内存中。外部进程与网络未转发，因此系统信息探测会有缺项。日志中的 5 GiB 是测试配置的资源预算，并非显卡物理显存。
 
@@ -62,19 +84,45 @@ Windows 提取 DMG 时 7-Zip 19 报告过 HFS 头警告。启动器校验两个 
 .\tests\indirect.ps1
 python tests/indirect_guest.py
 python tests/depth_only.py
+python tests/guest_heap.py
+python tests/mrt.py
 ```
 
 前两项共用仓库自写的 [indirect.metal](tests/indirect.metal)。计算内核在 GPU 私有缓冲区生成非索引和索引两条间接绘制命令，每条 50 万个实例，每个实例覆盖一个像素。读回 1920×1080 的画面，逐像素检查中央 1000×1000 区域和四周边界。两个接口各自得到 100 万白色像素和零差异。另测无效间接偏移、堆生命周期、立方体纹理分配、缓冲区填充和复制。该工作量不代表 GravityMark 场景的几何量或性能。
 
-Objective-C 测试需要前一项生成的 metallib、与本次构建匹配的 `pebble-lab/build/reverse_molten.dll` 和一个客体地址空间。默认使用本机 PebbleProbe.app，也可用 `--guest` 指定受信任的兼容 Mach-O。测试直接驱动选择器，不启动该应用。深度回归另需原有的 Pebble.metallib。
+Objective-C 测试需要前一项生成的 metallib、与本次构建匹配的 `pebble-lab/build/reverse_molten.dll` 和一个客体地址空间。默认使用本机 PebbleProbe.app，也可用 `--guest` 指定受信任的兼容 Mach-O。测试直接驱动选择器，不启动该应用。深度回归另需原有的 Pebble.metallib。开启光栅化时，64×64 深度图中有 1152 个像素的深度为 0.25，关闭后全部 4096 个像素保持清屏值 1.0。客体堆测试覆盖 64 MiB 加 105 字节分配、跨块重叠复制、填充、对齐和容量限制。
+
+颜色写入掩码在 `rm_pipeline_color_mask` 中按 Metal 的位序传入。Objective-C 测试还会验证禁止写入、四个单通道及混合掩码 13，逐字节检查 1920×1080 BGRA 的目标像素和其余清屏区域。
+
+### 多渲染目标
+
+`rm_pipeline_mrt` 接收 8 个独立的颜色描述符，保留槽位、混合设置和写入掩码。`Render` 之前的 `RenderColor` 记录指定额外的绑定。兼容层在同一个 Vulkan 渲染通道内同时写入多个目标。原有单附件 C 接口仍可用。C++ 前端的描述符布局已变化，需用新版头文件与库一起重新编译。
+
+[mrt.metal](tests/mrt.metal) 的片元函数向两个位置分别输出黄色和青色。`tests/indirect.ps1` 同时编译 [C++ 多目标测试](tests/mrt.cpp)，使用不同的清屏值和通道掩码。MinGW 和 MSVC 分别通过两张 64×64 BGRA8 图的逐像素校验。[Objective-C 测试](tests/mrt.py) 在两张 65×37 RGBA8 纹理上测试两组掩码，合计 9,620 个像素符合预期。另测单独清除第 7 号槽、录制后解绑、拒绝越界、重复和不完整的附件记录。这里验证的是单采样二维纹理。
 
 ### 资源句柄最小用例
 
 ```powershell
 python tests/handles.py
-python tests/handles.py --strict
+python tests/handle_gpu.py
+python tests/xcode_guest.py
 ```
 
-[handles.metal](tests/handles.metal) 包含 8 个独立编写的 MSL 2.3 计算内核，不依赖 GravityMark 的资源。它们使用上述客体地址空间，只检查管线创建，不派发 GPU 工作。7 个用例通过。`selected` 在纹理数组元素和单独绑定的纹理之间做条件选择，随后采样，触发 `Access(HandleUse)`。在两个分支中分别采样的 `selected_color` 和只在同一数组内选择的 `selected_index` 均通过。
+[handles.metal](tests/handles.metal) 包含 8 个独立编写的计算内核。`selected` 在纹理数组元素和单独绑定的纹理之间做条件选择，随后采样。旧版在此返回 `Access(HandleUse)`。[AIR 规范化](air/src/handle_select.rs) 将局部槽与资源数组地址之间的选择改写为句柄值选择，交给已有的资源索引和 SPIR-V 生成逻辑处理。它只接受能证明来源、类型及读写关系的局部存储和非原子读取，不提前采样纹理。
 
-默认测试仅将 `selected` 的这一特定错误标为预期失败（XFAIL）。`--strict` 对任何失败都返回 1。该用例复现了相同的错误类别，尚无法据此确定 GravityMark 内部触发错误的具体操作。
+前两项可用 `--guest` 指定客体，用 `--metallib` 指定预编译库。第一项要求 8 个内核全部创建管线，第二项在 RTX 4060 上派发 `selected`、`selected_color` 和 `selected_index`，交换最近邻与线性采样器，逐通道检查 48 个 `float4`。本机 MSL 2.3 与 Xcode 16.4 的 MSL 2.3、3.0 各两种数学模式共 5 组，40 次管线创建和 240 个向量均通过。其中 80 个向量来自原先失败的 `selected`。
+
+第三项使用仓库 [macOS Actions 构建](https://github.com/GOOFY-04/ReverseMolten/actions/runs/49213425335) 的独立测试产物，默认目录为 `target/macos-metal/49213425335`。新构建需传入产物目录和可信的 `--manifest-sha256`。校验 12 份库与 ARM64 测试程序后，分别运行两个版本的间接绘制。GPU 读回的语言版本标记为 230 和 300，两个百万实例图像的 1920×1080 像素均与预期完全一致。这项测试只使用仓库源码，不能证明 GravityMark 的运行时 MSL 3.0 已可编译。
+
+运行 `python tests/handle_arrays.py` 另测两个曾触发 `HandleUse` 的场景。相同下标访问两个纹理数组时，编译器可能先选择数组基址再索引。现在对等长同类数组分别计算候选句柄，按条件选择。运行时采样器与 `constexpr sampler` 混合时，只识别 AIR 元数据已声明的常量采样器。两项测试合计 32 个 `float4` 通过。
+
+### 在 Apple M3 与 RTX 4060 上对照
+
+在 Windows 运行 `python tests/handle_joins.py`。在 Mac 的仓库根目录执行以下命令，只需要系统框架和命令行开发工具。
+
+```sh
+clang -fobjc-arc -framework Metal -framework Foundation tests/native_handle_joins.m -o joins
+./joins tests/handle_joins.metal
+```
+
+两个平台都读取 [handle_joins.metal](tests/handle_joins.metal)。测试覆盖嵌套选择、分别索引两个数组后跨基本块合并，以及固定字段和动态数组共存的局部结构体。每个用例分别使用最近邻和线性过滤。Windows MSL 2.3 经 Vulkan 执行，Apple M3 用原生 Metal 运行时分别编译 MSL 2.3 和 3.0，每组 128 个 `float4` 均与逐通道期望值一致。
