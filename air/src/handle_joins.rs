@@ -147,17 +147,25 @@ fn promote_joins(
     body: Body,
     parts: &ModuleParts,
     ep: &EntryPoint,
+    static_samplers: &[crate::abi::StaticSampler],
     params: &[TypeId],
     m: &mut Meter,
 ) -> Result<Body, Error> {
     if !body.insts.iter().any(|(_, i)| {
-        matches!(i.kind, K::Phi { .. })
-            && matches!(
-                parts.types.get(i.ty),
-                Some(Type::Ptr {
-                    space: AddrSpace::Thread
-                })
-            )
+        matches!(
+            i.kind,
+            K::Phi { .. }
+                | K::Select {
+                    t: Value::Arg(_),
+                    f: Value::Arg(_),
+                    ..
+                }
+        ) && matches!(
+            parts.types.get(i.ty),
+            Some(Type::Ptr {
+                space: AddrSpace::Thread
+            })
+        )
     }) {
         return Ok(body);
     }
@@ -167,17 +175,140 @@ fn promote_joins(
             body: &body,
             parts,
             ep,
+            static_samplers,
             params,
             uses: &uses,
         };
         let mut edit = None;
-        // The temporary instruction ids beyond the body are references
-        // to the incoming loads. Resolve all operands after laying out the
+        // When the same index is used in both arms, the compiler may select
+        // array bases before indexing. Only split a single-use projection
+        // of identically sized by-value descriptor arrays. Both loads then
+        // represent slot arithmetic, never speculative image reads.
+        let array_choice = |read: &Inst| {
+            let K::Load {
+                ptr: Value::Inst(addr),
+                volatile: false,
+                atomic: None,
+                range: None,
+                speculative: false,
+                align: Some(align),
+            } = read.kind
+            else {
+                return None;
+            };
+            if align.bytes() < 8 || uses.get(addr.index())?.count != 1 {
+                return None;
+            }
+            let gep = body.insts.get(addr)?;
+            let K::Gep {
+                base: Value::Inst(sel),
+                src_ty,
+                indices,
+                ..
+            } = &gep.kind
+            else {
+                return None;
+            };
+            if uses.get(sel.index())?.count != 1 || cx.pointer(gep.ty)? != AddrSpace::Thread {
+                return None;
+            }
+            let select = body.insts.get(*sel)?;
+            let K::Select {
+                c,
+                t: t @ Value::Arg(_),
+                f: f @ Value::Arg(_),
+                ..
+            } = select.kind
+            else {
+                return None;
+            };
+            let (class, n, ty) = cx.resource(t)?;
+            if n == 0
+                || cx.resource(f)? != (class, n, ty)
+                || ty != select.ty
+                || cx.pointer(ty)? != AddrSpace::Thread
+            {
+                return None;
+            }
+            let space = cx.pointer(read.ty)?;
+            if !matches!(
+                (class, space),
+                (AbiHandle::Texture(_), AddrSpace::Device)
+                    | (AbiHandle::Sampler, AddrSpace::Constant)
+            ) || parts.data_layout.pointer(space.raw()).size_bits != 64
+            {
+                return None;
+            }
+            let Type::Array { elem, len } = parts.types.get(*src_ty)? else {
+                return None;
+            };
+            if *len != u64::from(n) {
+                return None;
+            }
+            match indices.as_ref() {
+                [zero, _] if int(parts, *zero) == Some(0) && *elem == read.ty => {}
+                [zero, _, field]
+                    if int(parts, *zero) == Some(0)
+                        && int(parts, *field) == Some(0)
+                        && matches!(parts.types.get(*elem)?,Type::Struct{fields,..} if fields.as_ref()==[read.ty]) =>
+                    {}
+                _ => return None,
+            }
+            Some((*sel, addr, c, [t, f]))
+        };
+        // Temporary ids beyond the body are resolved after laying out the
         // new blocks, including forward references from unrelated PHIs.
-        let mut inserts = std::collections::BTreeMap::<BlockId, Vec<(InstId, Inst)>>::new();
+        let mut inserts = std::collections::BTreeMap::<InstId, Vec<(InstId, Inst)>>::new();
         let mut next = body.insts.len();
+        let mut insert =
+            |at: InstId, inst: Inst, m: &mut Meter, held: &mut usize| -> Result<Value, Error> {
+                let id = InstId::from_index(next).ok_or_else(|| invariant("join ids"))?;
+                next += 1;
+                let list = inserts.entry(at).or_default();
+                m.reserve(list, 1)?;
+                let bytes = inst.kind.heap_bytes();
+                m.charge(bytes)?;
+                *held += std::mem::size_of::<(InstId, Inst)>() + bytes;
+                list.push((id, inst));
+                Ok(Value::Inst(id))
+            };
         for (load, read) in body.insts.iter() {
             m.tick(1)?;
+            if let Some((sel, addr, c, mut arms)) = array_choice(read) {
+                if edit.is_none() {
+                    edit = Some(BodyEdit::keep_all(&body, m, held)?);
+                }
+                let Some(e) = edit.as_mut() else { continue };
+                for arm in &mut arms {
+                    let mut gep = body
+                        .insts
+                        .get(addr)
+                        .ok_or_else(|| invariant("array address"))?
+                        .clone();
+                    if let K::Gep { base, .. } = &mut gep.kind {
+                        *base = *arm;
+                    }
+                    let pointer = insert(load, gep, m, held)?;
+                    let mut value = read.clone();
+                    if let K::Load { ptr, .. } = &mut value.kind {
+                        *ptr = pointer;
+                    }
+                    *arm = insert(load, value, m, held)?;
+                }
+                let [t, f] = arms;
+                e.delete(sel);
+                e.delete(addr);
+                e.rewrite.insert(
+                    load,
+                    K::Select {
+                        c,
+                        t,
+                        f,
+                        fmf: FastMath::NONE,
+                    },
+                );
+                continue;
+            }
             let Some((phi, projector, values)) = cx.join(load) else {
                 continue;
             };
@@ -195,21 +326,20 @@ fn promote_joins(
                 return Err(invariant("missing phi"));
             };
             for ((operand, pred), v) in incoming.iter_mut().zip(values) {
-                if matches!(v, Value::Arg(_)) {
+                if matches!(v, Value::Arg(_) | Value::Const(_)) {
                     *operand = v;
                     continue;
                 }
-                let id = InstId::from_index(next).ok_or_else(|| invariant("join ids"))?;
-                next += 1;
                 let mut new = read.clone();
                 if let K::Load { ptr, .. } = &mut new.kind {
                     *ptr = v;
                 }
-                let list = inserts.entry(*pred).or_default();
-                m.reserve(list, 1)?;
-                *held += std::mem::size_of::<(InstId, Inst)>();
-                list.push((id, new));
-                *operand = Value::Inst(id);
+                let term = body
+                    .blocks
+                    .get(*pred)
+                    .and_then(|b| b.inst_ids().next_back())
+                    .ok_or_else(|| invariant("join predecessor"))?;
+                *operand = insert(term, new, m, held)?;
             }
             e.rewrite.insert(phi, replacement);
             e.retype.insert(phi, read.ty);
@@ -229,7 +359,7 @@ fn promote_joins(
                     .ok_or_else(|| invariant("join index"))? = Some(new);
                 Ok(())
             };
-        for (bid, block) in body.blocks.iter() {
+        for (_, block) in body.blocks.iter() {
             let start =
                 InstId::from_index(out.insts.len()).ok_or_else(|| invariant("join start"))?;
             for id in block.inst_ids() {
@@ -238,11 +368,9 @@ fn promote_joins(
                     .insts
                     .get(id)
                     .ok_or_else(|| invariant("join instruction"))?;
-                if old.kind.is_terminator() {
-                    if let Some(list) = inserts.remove(&bid) {
-                        for (i, x) in list {
-                            push(&mut out, i, x, m)?;
-                        }
+                if let Some(list) = inserts.remove(&id) {
+                    for (i, x) in list {
+                        push(&mut out, i, x, m)?;
                     }
                 }
                 if edit.delete.get(id.index()) == Some(&true)

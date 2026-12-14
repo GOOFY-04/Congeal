@@ -68,7 +68,7 @@ fn main() {
     let raw = fs::read_to_string(&canon).unwrap();
     let entry = "    let (forwarded, changed) = forward::forward(body, &parts, &params, m)?;";
     assert_eq!(raw.matches(entry).count(), 1);
-    let hook = "    let body = handle_select::promote(body, &parts, ep, &params, m)?;
+    let hook = "    let body = handle_select::promote(body, &parts, ep, &abi.static_samplers, &params, m)?;
     let (body, promoted) = local_tables::promote(body, &mut parts, ep, &params, m)?;";
     fs::write(
         canon,

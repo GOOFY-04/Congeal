@@ -23,6 +23,7 @@ struct Context<'a> {
     body: &'a Body,
     parts: &'a ModuleParts,
     ep: &'a EntryPoint,
+    static_samplers: &'a [crate::abi::StaticSampler],
     params: &'a [TypeId],
     uses: &'a [Uses],
 }
@@ -42,6 +43,16 @@ struct Choice {
 
 impl Context<'_> {
     fn resource(&self, value: Value) -> Option<(AbiHandle, u32, TypeId)> {
+        // Only a sampler identified by AIR metadata is an eligible global.
+        if let Value::Const(c) = value {
+            let ty = self.parts.consts.ty(c)?;
+            if self.pointer(ty)? != AddrSpace::Constant {
+                return None;
+            }
+            let (global, path) = super::const_loads::field_address(self.body, self.parts, value)?;
+            return (path.is_empty() && self.static_samplers.iter().any(|s| s.global == global))
+                .then_some((AbiHandle::Sampler, 1, ty));
+        }
         let Value::Arg(id) = value else { return None };
         let p = self.ep.params.get(id.index())?;
         if p.param != id.raw() || p.predicate.is_some() {
@@ -204,6 +215,7 @@ pub(super) fn promote(
     body: Body,
     parts: &ModuleParts,
     ep: &EntryPoint,
+    static_samplers: &[crate::abi::StaticSampler],
     params: &[TypeId],
     m: &mut Meter,
 ) -> Result<Body, Error> {
@@ -214,7 +226,7 @@ pub(super) fn promote(
     {
         return Ok(body);
     }
-    let body = promote_joins(body, parts, ep, params, m)?;
+    let body = promote_joins(body, parts, ep, static_samplers, params, m)?;
     if !body
         .insts
         .iter()
@@ -228,6 +240,7 @@ pub(super) fn promote(
             body: &body,
             parts,
             ep,
+            static_samplers,
             params,
             uses: &uses,
         };

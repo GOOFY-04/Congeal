@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'pebble-lab/darwin'))
 
 
-def exercise(vm, metallib, source_path, cases, sampler_count):
+def exercise(vm, metallib, source_path, cases, sampler_count, fixed_nearest):
     from image import require
     from msl import compile_library
 
@@ -89,7 +89,8 @@ def exercise(vm, metallib, source_path, cases, sampler_count):
             pixels = vm.uc.mem_read(addr, size)
             for i, actual in enumerate(struct.iter_unpack('<4f', pixels)):
                 slot = slots[i]
-                weight = 0.5 if (i % sampler_count) ^ flip else 1.0
+                linear = (i % sampler_count) ^ flip
+                weight = 0.5 if linear and i not in fixed_nearest.get(entry, ()) else 1.0
                 expected = (slot, weight, (slot + 1) * weight, 1)
                 require(actual == expected, f'{entry} flip={flip} lane={i}: {actual} != {expected}')
         print(entry, 'PASS', 2 * len(slots), 'float4 samples')
@@ -98,7 +99,7 @@ def exercise(vm, metallib, source_path, cases, sampler_count):
     require(vm.encoder.completed_dispatches == 2 * len(cases), 'missing GPU dispatches')
 
 
-def run(source_path, cases, sampler_count):
+def run(source_path, cases, sampler_count, fixed_nearest=None):
     from runtime import Darwin
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -107,7 +108,7 @@ def run(source_path, cases, sampler_count):
     args = parser.parse_args()
     vm = Darwin(args.guest, diagnostic=True, frameworks=True)
     try:
-        exercise(vm, args.metallib, source_path, cases, sampler_count)
+        exercise(vm, args.metallib, source_path, cases, sampler_count, fixed_nearest or {})
     finally:
         vm.close()
 
