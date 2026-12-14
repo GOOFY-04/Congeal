@@ -5,6 +5,7 @@ environment, subprocesses or network traffic.
 """
 
 import struct, time, posixpath, io, re
+from bisect import bisect_left, insort
 from image import require
 from threads import Threads
 from unicorn.arm64_const import (
@@ -24,7 +25,7 @@ class LibSystem:
         set(
             """
         __cxa_atexit __cxa_guard_acquire __cxa_guard_release __cxa_guard_abort setjmp longjmp
-        _Znwm _Znam _ZdlPv _ZdaPv __error getuid getcwd getenv setenv unsetenv
+        malloc calloc free _Znwm _Znam _ZdlPv _ZdaPv __error getuid getcwd getenv setenv unsetenv
         __memcpy_chk __memset_chk realloc memchr strcpy strncpy strcat strchr strrchr
         strncmp strstr strtol atof time
         objc_storeStrong objc_retainAutorelease objc_retainAutoreleaseReturnValue
@@ -59,6 +60,61 @@ class LibSystem:
         self.mapped = {}
         self.iterators = set()
         self.handles = {}
+        # Only guest malloc/new allocations enter this pool. Framework objects
+        # and ABI bookkeeping keep their original arena lifetime.
+        self.live = {}
+        self.free_by_size = []
+        self.by_start = {}
+        self.by_end = {}
+        self.reused_bytes = 0
+
+    def _insert_span(self, p, size):
+        self.by_start[p] = size
+        self.by_end[p + size] = size
+        insort(self.free_by_size, (size, p))
+
+    def _remove_span(self, p, size):
+        del self.by_start[p]
+        del self.by_end[p + size]
+        self.free_by_size.pop(bisect_left(self.free_by_size, (size, p)))
+
+    def _malloc(self, n, zero=False):
+        n = max(1, n)
+        vm = self.vm
+        require(n <= vm.allocation_limit, 'invalid guest allocation size')
+        size = (n + 15) & -16
+        i = bisect_left(self.free_by_size, (size, 0))
+        if i < len(self.free_by_size):
+            length, p = self.free_by_size[i]
+            self._remove_span(p, length)
+            if length > size:
+                self._insert_span(p + size, length - size)
+            self.reused_bytes += n
+            if zero:
+                vm.copy_memory(p, 0, n, True)
+        else:
+            p = vm.alloc(size)
+        self.live[p] = size
+        vm.sizes[p] = n
+        return p
+
+    def _free(self, p):
+        if not p:
+            return 0
+        require(p in self.live, 'invalid guest free')
+        size = self.live.pop(p)
+        del self.vm.sizes[p]
+        left = self.by_end.get(p)
+        if left:
+            p -= left
+            self._remove_span(p, left)
+            size += left
+        right = self.by_start.get(p + size)
+        if right:
+            self._remove_span(p + size, right)
+            size += right
+        self._insert_span(p, size)
+        return 0
 
     def close(self):
         for stream, *_ in self.streams.values():
@@ -197,14 +253,18 @@ class LibSystem:
             if name.endswith('release'):
                 self.put(a, 'B', 1)
             return 0
-        if name in ('_Znwm', '_Znam'):
-            return vm.alloc(max(1, a))
-        if name in ('_ZdlPv', '_ZdaPv'):
-            return 0
+        if name in ('malloc', '_Znwm', '_Znam'):
+            return self._malloc(a)
+        if name == 'calloc':
+            return self._malloc(a * b, zero=True)
+        if name in ('free', '_ZdlPv', '_ZdaPv'):
+            return self._free(a)
         if name == 'realloc':
-            p = vm.alloc(max(1, b))
+            require(not a or a in self.live, 'invalid guest realloc')
+            p = self._malloc(b)
             if a and b:
                 vm.copy_memory(p, a, min(vm.sizes[a], b))
+            self._free(a)
             return p
         if name in ('__memcpy_chk', '__memset_chk'):
             require(c <= d, 'checked copy overflow')

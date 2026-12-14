@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'pebble-lab/darwin'))
 from runtime import Darwin, HEAP, u
 from image import require
+from libsystem import LibSystem
 
 
 def rejected(fn, message):
@@ -52,6 +53,35 @@ def test():
     rejected(lambda: vm.copy_memory(base, base, vm.allocation_limit + 1), 'copy length')
     require(vm.top == top and vm.heap_size == 128 << 20, 'failed allocation changed the arena')
     print('PASS large allocation, chunked fill, overlapping transfers, alignment and capacity limits')
+
+    syslib = LibSystem()
+    syslib.vm = vm
+
+    def call(name, a, b=0):
+        return syslib.call(name, a, b, 0, 0, 0, 0, 0, 0)
+
+    left = call('malloc', 25)
+    mid = call('_Znam', 32)
+    right = call('_Znwm', 17)
+    top = vm.top
+    vm.copy_memory(left, 0xa5, 96, True)
+    call('free', left)
+    call('_ZdlPv', right)
+    call('_ZdaPv', mid)
+    require(syslib.free_by_size == [(96, left)], 'coalescing failed')
+    p = call('calloc', 3, 16)
+    require(p == left and vm.uc.mem_read(p, 48) == bytes(48), 'dirty calloc')
+    vm.uc.mem_write(p, b'preserve me')
+    rejected(lambda: call('realloc', p, vm.allocation_limit + 1), 'invalid guest allocation')
+    q = call('realloc', p, 17)
+    require(q == p + 48 and vm.uc.mem_read(q, 11) == b'preserve me', 'realloc copy')
+    require(vm.sizes[q] == 17 and vm.top == top and p not in vm.sizes, 'realloc accounting')
+    call('free', q)
+    call('free', 0)
+    rejected(lambda: call('free', q), 'invalid guest free')
+    rejected(lambda: call('free', base), 'invalid guest free')
+    require(syslib.free_by_size == [(96, left)] and not syslib.live, 'pool leak')
+    print('PASS best fit, split, merge, calloc, realloc, double free and arena separation')
 
 
 if __name__ == '__main__':

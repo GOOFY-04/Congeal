@@ -93,7 +93,7 @@ class Darwin:
         self._batch=getattr(self.uc,'_do_reg_read_batch',None) if u.__version__=='2.1.4' else None
         self.heap_size=(512 if diagnostic else 64)<<20
         self.heap_limit=self.heap_size if heap_limit is None else heap_limit
-        require(self.heap_size <= self.heap_limit <= 2<<30 and not self.heap_limit % (64<<20),
+        require(self.heap_size <= self.heap_limit <= min(3<<30, STACK-HEAP) and not self.heap_limit % (64<<20),
                 'invalid guest heap limit')
         require(0 < allocation_limit <= min(512<<20,self.heap_limit), 'invalid guest allocation limit')
         self.allocation_limit=allocation_limit
