@@ -346,7 +346,23 @@ pub unsafe extern "C" fn rm_pipeline_depth(
 pub unsafe extern "C" fn rm_pipeline_attachments(
     h: H, first: H, fragment: H, graphics: *const Graphics, depth: u32, stencil: u32,
 ) -> *mut Handle {
+    rm_pipeline_raster(h, first, fragment, graphics, depth, stencil, 1, 0)
+}
+
+// Keep RMGraphics and the original entry points ABI-compatible. The new
+// options describe the pipeline. Texture and pass validation is separate.
+#[no_mangle]
+pub unsafe extern "C" fn rm_pipeline_raster(
+    h: H, first: H, fragment: H, graphics: *const Graphics, depth: u32, stencil: u32,
+    samples: u32, flags: u32,
+) -> *mut Handle {
     ffi(ptr::null_mut(), || {
+        if flags & !15 != 0 || !matches!(samples, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
+            return Err("invalid raster pipeline options".into());
+        }
+        if graphics.is_null() && (flags != 0 || samples != 1) {
+            return Err("raster options on compute pipeline".into());
+        }
         let h = get(h)?;
         let stage = h.stage(first)?;
         let mut lease = None;
@@ -360,10 +376,15 @@ pub unsafe extern "C" fn rm_pipeline_attachments(
             Ok(ids)
         };
         let obj = if let Some(g) = graphics.as_ref() {
-            if g.pixel == 0 && depth == 0 {
+            if g.pixel == 0 && depth == 0 && flags & 1 == 0 {
                 return Err("render pipeline requires a color or depth format".into());
             }
             let mut desc = rt::RenderPipelineDescriptor::new(stage);
+            desc.raster_sample_count = samples;
+            desc.rasterization_enabled = flags & 1 == 0;
+            desc.alpha_to_coverage = flags & 2 != 0;
+            desc.alpha_to_one = flags & 4 != 0;
+            desc.support_indirect_command_buffers = flags & 8 != 0;
             if !fragment.is_null() {
                 desc.fragment = Some(h.stage(fragment)?)
             }

@@ -38,6 +38,13 @@ def compile_library(vm, device, source, options, error, optimization=None):
         accepted=False,
     )
     vm.compilations.append(record)
+    if vm.msl_progress and len(vm.compilations) % 25 == 0:
+        print(
+            f'MSL requests {len(vm.compilations)}, compute {len(vm.pipeline.compute)}, '
+            f'render {len(vm.pipeline.pipelines)}, draws {vm.encoder.completed_draws}, '
+            f'presents {vm.encoder.presented}',
+            flush=True,
+        )
     record['requestedVersion'] = f'{requested >> 16}.{requested & 65535}'
     if v != requested:
         record['compatibilityMode'] = True
@@ -92,6 +99,8 @@ def compile_library(vm, device, source, options, error, optimization=None):
     if error:
         vm.abi.put(error, 'Q', 0)
     ptr = vm.obj('MTLLibrary', handle)
+    if vm.msl_progress:
+        vm.library_records[ptr] = record
     if vm.msl_retry and not optimization:
         vm.library_sources[ptr] = (source, options.copy(), record['sha256'])
     return ptr
@@ -101,6 +110,9 @@ def retry_compute(vm, device, fn, build, reason):
     # Ask the compiler for other legal lowerings of identical MSL. Preserve
     # the requested math mode and fail closed if the translator rejects all.
     failure = dict(stage='compute', function=vm.metal_functions[fn], reason=reason, attempts=[])
+    if fn in vm.function_records:
+        failure['sha256'] = vm.function_records[fn]['sha256']
+        print(f"Pipeline failed {failure['sha256'][:16]} {reason[:300]}", flush=True)
     vm.pipeline_failures.append(failure)
     if fn not in vm.function_sources or 'Lowering(Access)' not in reason:
         return 0

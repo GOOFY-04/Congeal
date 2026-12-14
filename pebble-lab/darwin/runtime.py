@@ -72,6 +72,9 @@ class Darwin:
         self.runtime_compilation=runtime_compilation
         self.msl_ceiling=msl_ceiling
         self.compilations=[]
+        self.msl_progress=False
+        self.library_records={}
+        self.function_records={}
         self.msl_cache={}
         self.library_sources={}
         self.function_sources={}
@@ -265,6 +268,8 @@ class Darwin:
             if ob[0]=='MTLHeap' and self.metal_abi:self.metal_abi.release_heap(p)
             if ob[0]=='MTLLibrary':self.library_sources.pop(p,None)
             if ob[0]=='MTLFunction':self.function_sources.pop(p,None)
+            if ob[0]=='MTLLibrary':self.library_records.pop(p,None)
+            if ob[0]=='MTLFunction':self.function_records.pop(p,None)
             if self.objc:self.objc.drop_refs(p)
             if ob[0] in ('MTLDevice','MTLLibrary','MTLFunction'):self.metal.destroy(ob[1])
             del self.objects[p]
@@ -359,6 +364,7 @@ class Darwin:
             obj=self.obj('MTLFunction',fn)
             self.metal_functions[obj]=sym
             if p in self.library_sources:self.function_sources[obj]=self.library_sources[p]
+            if p in self.library_records:self.function_records[obj]=self.library_records[p]
             return obj
         if typ=='MTLRenderPipelineDescriptor' and op in ('setVertexFunction:','setFragmentFunction:'):
             self.handle(a,'MTLFunction')

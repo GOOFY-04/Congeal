@@ -34,6 +34,7 @@ def api(path):
         ('last_error', S, []), ('device', P, [ct.c_int32]), ('name', S, [P]), ('destroy', None, [P]),
         ('library', P, [P, P, Q, U]), ('function', P, [P, S]),
         ('pipeline_depth', P, [P, P, P, ct.POINTER(Graphics), U]),
+        ('pipeline_raster', P, [P, P, P, ct.POINTER(Graphics), U, U, U, U]),
         ('object', P, [P, U, U]), ('buffer', P, [P, Q, U, P]), ('contents', P, [P]),
         ('texture', P, [P, U, U, U, U, U, U]), ('record', P, [P, ct.POINTER(Record), Q]),
         ('commit', B, [P, Done, P]), ('wait', B, [P, B]), ('status', U, [P]),
@@ -81,6 +82,10 @@ def test(dll, metallib, gpu):
               'pipeline accepted with neither color nor depth')
         d32 = 252
         pipeline = own(lib.rm_pipeline_depth(device, vs, None, ct.byref(g), d32))
+        raster_args = (device, vs, None, ct.byref(g), d32, 0)
+        check(not lib.rm_pipeline_raster(*raster_args, 3, 0), 'accepted unsupported sample count')
+        check(not lib.rm_pipeline_raster(*raster_args, 1, 16), 'accepted unknown raster flag')
+        disabled = own(lib.rm_pipeline_raster(*raster_args, 1, 1))
         print('PASS shadow_vs pipeline, zero color attachments, no fragment stage')
         w, h = 64, 64
         queue = own(lib.rm_object(device, 1, 4))
@@ -114,6 +119,14 @@ def test(dll, metallib, gpu):
         cleared = values.count(1.)
         check(drawn + cleared == w*h and drawn == 1152, 'unexpected depth coverage')
         print('PASS D32Float readback,', drawn, 'pixels at 0.25 and', cleared, 'at 1.0')
+        commands[1] = Record(22, 0, disabled)
+        disabled_cmd = own(lib.rm_record(queue, (Record*len(commands))(*commands), len(commands)))
+        checked(lib.rm_commit(disabled_cmd, callback, None))
+        checked(lib.rm_wait(disabled_cmd, False))
+        check(lib.rm_status(disabled_cmd) == 4, 'raster discard submission incomplete')
+        after = ct.string_at(checked(lib.rm_contents(out)), w*h*4)
+        check(after == struct.pack('<f', 1.) * (w*h), 'rasterization disabled but depth was written')
+        print('PASS rasterization disabled, all', w*h, 'depth samples retained the clear value')
 
 
 if __name__ == '__main__':

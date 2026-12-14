@@ -16,7 +16,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'target/gravitymark'
 sys.path.insert(0, str(ROOT / 'pebble-lab/darwin'))
-from runtime import Darwin, PC
+from runtime import Darwin, PC, BASE
 from image import get, span, require
 from libsystem import LibSystem
 from PIL import Image
@@ -35,6 +35,25 @@ EXPECTED = {
     'data.zip': '03aaed1da2f19261d292d097d394fb1d1bd81699367242e0ee1f2ab334e08534',
     'browser.zip': 'c9f7b919b8c570ce85cdf5104d462229e266bb6b7028fb5ac9858e236bd32657',
 }
+
+# Regression marker from the original 1.89 request that failed with Access(HandleUse).
+# It is used only to inspect the report, never to select a compiler or modify a shader.
+DEFERRED_LIGHT = '14899337d328418f0a53f9bee0f22f270c1b324de843c430778cb79260439e89'
+
+
+def deferred_light_status(records):
+    matches = [
+        (i, c, p)
+        for i, c in enumerate(records, 1)
+        if c['sha256'] == DEFERRED_LIGHT and 'optimization' not in c
+        for p in c.get('compute', ())
+        if p['function'] == 'compute_main'
+    ]
+    return dict(
+        sha256=DEFERRED_LIGHT,
+        requests=[i for i, _, _ in matches],
+        ready=bool(matches) and all(c['accepted'] and p['ready'] for _, c, p in matches),
+    )
 
 
 def hashes(contents):
@@ -103,6 +122,7 @@ def run(args):
     )
     vm.event_timeout = args.timeout * 1000000
     vm.msl_retry = args.retry_optimization
+    vm.msl_progress = True
     vm.metal_abi.max_buffer = 2 << 30
     vm.metal_abi.buffer_limit = 4 << 30
     vm.metal_abi.texture_limit = 1 << 30
@@ -113,6 +133,7 @@ def run(args):
             app='GravityMark 1.89 macOS arm64',
             argv=ARGV,
             mode=stem,
+            backendSha256=hashlib.sha256((BASE / 'build/reverse_molten.dll').read_bytes()).hexdigest(),
             sha256=EXPECTED,
             archiveEntries=archives,
             verifiedArm64CodePages=pages,
@@ -161,6 +182,12 @@ def run(args):
             compilations=vm.compilations,
             computePipelines=len(vm.pipeline.compute),
             renderPipelines=len(vm.pipeline.pipelines),
+            rasterVariants=[
+                dict(flags=state['rasterFlags'], samples=state['rasterSampleCount'],
+                     color=state['graphics'].pixel, depth=state['depthAttachmentPixelFormat'])
+                for kind, state, _ in vm.objects.values()
+                if kind == 'MTLRenderPipelineState' and (state['rasterFlags'] or state['rasterSampleCount'] != 1)
+            ],
             pipelineFailures=vm.pipeline_failures,
             retryOptimization=vm.msl_retry,
             renderManagerRequested='Creating RenderManager' in stdout,
@@ -212,6 +239,8 @@ def run(args):
             and result['computePipelines']
         )
         result['startupVerified'] = bool(ok)
+        result['deferredLight'] = deferred_light_status(vm.compilations)
+        result['lastCompilation'] = vm.compilations[-1]['sha256'] if vm.compilations else None
         failed = [p for p in vm.pipeline_failures if not any(a['accepted'] for a in p.get('attempts', []))]
         rejected = [c for c in vm.compilations if not c['accepted'] and 'optimization' not in c]
         if result['renderManagerFailed'] or rejected:
@@ -227,6 +256,7 @@ def run(args):
         report.write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
         print(report)
         print('Startup', result['startupVerified'], device, titles)
+        print('Deferred light pipeline', result['deferredLight'])
         print('GPU submissions', enc.submissions, 'draws', enc.completed_draws, 'frames', enc.presented)
         print('Benchmark', result['status'], result.get('reason', ''))
         print('No verified score or FPS.')

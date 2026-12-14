@@ -37,6 +37,17 @@ def exercise(vm):
     send(color, 'setPixelFormat:', 80)
     pipeline = send(device, 'newRenderPipelineStateWithDescriptor:error:', desc, 0)
     require(kernel and pipeline, 'failed to build indirect pipelines')
+    # Vertex-only pass with color + depth/stencil formats still specified.
+    send(desc, 'setFragmentFunction:', 0)
+    send(desc, 'setDepthAttachmentPixelFormat:', 260)
+    send(desc, 'setStencilAttachmentPixelFormat:', 260)
+    send(desc, 'setRasterizationEnabled:', 0)
+    require(not send(desc, 'isRasterizationEnabled'), 'rasterization descriptor did not change')
+    discard = send(device, 'newRenderPipelineStateWithDescriptor:error:', desc, 0)
+    require(discard and vm.handle(discard, 'MTLRenderPipelineState')['rasterFlags'] == 1,
+            f'failed to build a rasterizer-discard pipeline {vm.pipeline_failures}')
+    require(vm.handle(pipeline, 'MTLRenderPipelineState')['rasterFlags'] == 0,
+            'descriptor mutated the original pipeline')
 
     hd = vm.objc.alloc_instance(vm.objc.cls('MTLHeapDescriptor'))
     send(hd, 'init')

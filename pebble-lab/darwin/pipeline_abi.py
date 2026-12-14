@@ -63,7 +63,8 @@ ARRAYS = {
 REFERENCES = {'stageInputDescriptor':'MTLStageInputOutputDescriptor',
               'computeFunction':'MTLFunction','vertexFunction': 'MTLFunction', 'fragmentFunction': 'MTLFunction',
               'vertexDescriptor': VERTEX, 'label': 'NSString'}
-BOOL_FIELDS = {'blendingEnabled', 'depthWriteEnabled'}
+BOOL_FIELDS = {'blendingEnabled', 'depthWriteEnabled', 'rasterizationEnabled',
+               'alphaToCoverageEnabled', 'alphaToOneEnabled', 'supportIndirectCommandBuffers'}
 
 
 class PipelineABI:
@@ -82,6 +83,9 @@ class PipelineABI:
         lib = self.vm.metal.lib
         lib.rm_pipeline_attachments.argtypes = [P,P,P,ct.POINTER(Graphics),U,U]
         lib.rm_pipeline_attachments.restype = P
+        if hasattr(lib, 'rm_pipeline_raster'):
+            lib.rm_pipeline_raster.argtypes = [P,P,P,ct.POINTER(Graphics),U,U,U,U]
+            lib.rm_pipeline_raster.restype = P
         lib.rm_compute_limit.argtypes = [P,U]
         lib.rm_compute_limit.restype = U
         lib.rm_sampler_ex.argtypes = [P]+[U]*9+[ct.c_float,ct.c_float,U]
@@ -149,8 +153,13 @@ class PipelineABI:
         d = vm.handle(state['device'], 'MTLDevice')
         vs = vm.handle(state['vertexFunction'], 'MTLFunction')
         fs = vm.handle(state['fragmentFunction'], 'MTLFunction') if state['fragmentFunction'] else None
-        return self._bind().rm_pipeline_attachments(d,vs,fs,ct.byref(state['graphics']),
-            state['depthAttachmentPixelFormat'],state['stencilAttachmentPixelFormat'])
+        lib = self._bind()
+        args = (d, vs, fs, ct.byref(state['graphics']), state['depthAttachmentPixelFormat'],
+                state['stencilAttachmentPixelFormat'])
+        if state['rasterFlags'] or state['rasterSampleCount'] != 1:
+            require(hasattr(lib, 'rm_pipeline_raster'), 'rebuild reverse_molten.dll for raster pipeline options')
+            return lib.rm_pipeline_raster(*args, state['rasterSampleCount'], state['rasterFlags'])
+        return lib.rm_pipeline_attachments(*args)
 
     def _error(self):
         raw = self.vm.metal.last_error()
@@ -159,10 +168,12 @@ class PipelineABI:
     def _pipeline(self, device, descriptor, error):
         vm = self.vm
         desc = vm.handle(descriptor, PIPELINE)
-        require(desc.get('rasterSampleCount',1)==1 and desc.get('rasterizationEnabled',1)
-                and not any(desc.get(k) for k in ('alphaToCoverageEnabled','alphaToOneEnabled',
-                                                  'supportIndirectCommandBuffers')),
-                'unsupported raster pipeline options')
+        samples = desc.get('rasterSampleCount', 1)
+        require(samples in (1, 2, 4, 8, 16, 32, 64), 'invalid raster sample count')
+        flags = (int(not desc.get('rasterizationEnabled', 1))
+                 | (int(bool(desc.get('alphaToCoverageEnabled'))) << 1)
+                 | (int(bool(desc.get('alphaToOneEnabled'))) << 2)
+                 | (int(bool(desc.get('supportIndirectCommandBuffers'))) << 3))
         require(not desc.get('stencilAttachmentPixelFormat') or
                 desc['stencilAttachmentPixelFormat']==desc['depthAttachmentPixelFormat']==260,
                 'expected combined depth/stencil attachment')
@@ -170,11 +181,12 @@ class PipelineABI:
         require(desc.get('inputPrimitiveTopology',0) in (0,1,2,3),'invalid primitive topology class')
         g = self._graphics(desc)
         state = dict(device=device, vertexFunction=desc['vertexFunction'],
+                     rasterFlags=flags, rasterSampleCount=samples,
                      topology=desc.get('inputPrimitiveTopology',0),
                      stencilAttachmentPixelFormat=desc.get('stencilAttachmentPixelFormat',0),
                      fragmentFunction=desc['fragmentFunction'], graphics=g, label=desc['label'],
                      depthAttachmentPixelFormat=desc['depthAttachmentPixelFormat'])
-        require(g.pixel or state['depthAttachmentPixelFormat'], 'pipeline has no attachment')
+        require(g.pixel or state['depthAttachmentPixelFormat'] or flags & 1, 'pipeline has no attachment')
         handle = self._compile(state)
         if not handle:
             reason = self._error()
@@ -182,7 +194,8 @@ class PipelineABI:
                 raise RuntimeError('reverse_molten.dll lacks depth-only render pipelines. '
                                    'Rebuild the backend with shadow-pass support. ' + reason)
             vm.trace.append('Metal render pipeline failed: ' + reason)
-            vm.pipeline_failures.append(dict(stage='render',reason=reason))
+            vm.pipeline_failures.append(dict(stage='render',reason=reason, rasterFlags=flags,
+                                             samples=samples, color=g.pixel, depth=state['depthAttachmentPixelFormat']))
             if error:
                 obj = vm.obj('NSError', dict(domain='ReverseMolten', code=1,
                                              localizedDescription=reason), True)
@@ -214,6 +227,9 @@ class PipelineABI:
             reason=self._error()
             from msl import retry_compute
             h=retry_compute(vm,native,fn,build,reason)
+        if fn in vm.function_records:
+            record=vm.function_records[fn]
+            record.setdefault('compute',[]).append(dict(function=vm.metal_functions[fn],ready=bool(h)))
         if not h:
             vm.trace.append('Metal compute pipeline failed: '+reason)
             if error:vm.abi.put(error,'Q',vm.obj('NSError',dict(reason=reason),True))
