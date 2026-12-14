@@ -16,7 +16,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'target/gravitymark'
 sys.path.insert(0, str(ROOT / 'pebble-lab/darwin'))
-from runtime import Darwin, PC, BASE
+from runtime import Darwin, PC, BASE, HEAP
 from image import get, span, require
 from libsystem import LibSystem
 from PIL import Image
@@ -118,13 +118,14 @@ def run(args):
         libraries=[contents / 'MacOS/libTellusim_arm64.dylib'],
         extension=system,
         runtime_compilation=True,
+        heap_limit=2 << 30, allocation_limit=512 << 20,
         msl_ceiling=0x20003 if args.msl23 else None,
     )
     vm.event_timeout = args.timeout * 1000000
     vm.msl_retry = args.retry_optimization
     vm.msl_progress = True
     vm.metal_abi.max_buffer = 2 << 30
-    vm.metal_abi.buffer_limit = 4 << 30
+    vm.metal_abi.buffer_limit = 5 << 30
     vm.metal_abi.texture_limit = 1 << 30
     vm.metal_abi.heap_limit = 1 << 30
     try:
@@ -175,6 +176,11 @@ def run(args):
             device=device,
             titles=titles,
             inputUnchanged=hashes(contents) == EXPECTED,
+            guestHeapUsed=vm.top - HEAP,
+            guestHeapMapped=vm.heap_size,
+            guestHeapLimit=vm.heap_limit,
+            guestAllocationLimit=vm.allocation_limit,
+            creatingScene='Creating Scene\n' in stdout.replace('\r\n', '\n'),
             constructors=vm.initialized,
             enteredMain=vm.entered_main,
             threads=len(system.threads.threads),
@@ -183,10 +189,12 @@ def run(args):
             computePipelines=len(vm.pipeline.compute),
             renderPipelines=len(vm.pipeline.pipelines),
             rasterVariants=[
-                dict(flags=state['rasterFlags'], samples=state['rasterSampleCount'],
+                dict(flags=state['rasterFlags'], samples=state['rasterSampleCount'], writeMask=state['writeMask'],
                      color=state['graphics'].pixel, depth=state['depthAttachmentPixelFormat'])
                 for kind, state, _ in vm.objects.values()
-                if kind == 'MTLRenderPipelineState' and (state['rasterFlags'] or state['rasterSampleCount'] != 1)
+                if kind == 'MTLRenderPipelineState' and (
+                    state['rasterFlags'] or state['rasterSampleCount'] != 1 or state['writeMask'] != 15
+                )
             ],
             pipelineFailures=vm.pipeline_failures,
             retryOptimization=vm.msl_retry,

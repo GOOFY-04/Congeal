@@ -50,6 +50,9 @@ enum RMRasterFlags : uint32_t {
 };
 RMHandle *rm_pipeline_raster(RMRef, RMRef, RMRef, const RMGraphics *, uint32_t depthFormat,
                              uint32_t stencilFormat, uint32_t samples, uint32_t flags);
+// Metal color write mask for attachment zero. R=8, G=4, B=2, A=1.
+RMHandle *rm_pipeline_color_mask(RMRef, RMRef, RMRef, const RMGraphics *, uint32_t depthFormat,
+                                 uint32_t stencilFormat, uint32_t samples, uint32_t flags, uint32_t mask);
 uint32_t rm_compute_limit(RMRef, uint32_t);
 RMHandle *rm_texture(RMRef, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 bool rm_buffer_requirements(RMRef, uint64_t length, uint64_t options, uint64_t out[2]);

@@ -204,7 +204,7 @@ class LibSystem:
         if name == 'realloc':
             p = vm.alloc(max(1, b))
             if a and b:
-                write(p, bytes(read(a, min(vm.sizes[a], b))))
+                vm.copy_memory(p, a, min(vm.sizes[a], b))
             return p
         if name in ('__memcpy_chk', '__memset_chk'):
             require(c <= d, 'checked copy overflow')

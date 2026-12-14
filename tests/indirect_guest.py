@@ -130,6 +130,31 @@ def exercise(vm):
     border = bytes(40 * 1920 * 4)
     require(vm.encoder.frame == border + row * 1000 + border, 'unexpected BGRA image')
     print(vm.metal.name(native).decode(), 'PASS Metal compute, heap, both indirect draws, 2073600 pixels')
+    # Verify Metal's R=8 / G=4 / B=2 / A=1 against BGRA bytes after a zero clear.
+    send(desc, 'setRasterizationEnabled:', 1)
+    send(desc, 'setDepthAttachmentPixelFormat:', 0)
+    send(desc, 'setStencilAttachmentPixelFormat:', 0)
+    send(desc, 'setFragmentFunction:', shader('paint'))
+    for mask in (0, 8, 4, 2, 1, 13):
+        send(color, 'setWriteMask:', mask)
+        masked = send(device, 'newRenderPipelineStateWithDescriptor:error:', desc, 0)
+        require(masked, f'mask {mask} pipeline rejected {vm.pipeline_failures}')
+        dst = send(layer, 'nextDrawable')
+        send(attachment, 'setTexture:', send(dst, 'texture'))
+        cb = send(send(device, 'newCommandQueue'), 'commandBuffer')
+        enc = send(cb, 'renderCommandEncoderWithDescriptor:', render_pass)
+        send(enc, 'setRenderPipelineState:', masked)
+        send(enc, 'drawPrimitives:vertexStart:vertexCount:', 3, 0, 3)
+        send(enc, 'endEncoding')
+        send(cb, 'presentDrawable:', dst)
+        send(cb, 'commit')
+        send(cb, 'waitUntilCompleted')
+        pixel = bytes(255 if mask & bit else 0 for bit in (2, 4, 8, 1))
+        offset = (40 * 1920 + 460) * 4
+        expected = bytearray(1920 * 1080 * 4)
+        expected[offset:offset+4] = pixel
+        require(vm.encoder.frame == expected, f'BGRA write mask mismatch {mask}')
+    print('PASS 6 Metal color write masks, including zero and individual components')
     vm.ref(buf, -1)
     require(heap not in vm.metal_abi.heaps, 'heap outlived last buffer')
 

@@ -356,7 +356,18 @@ pub unsafe extern "C" fn rm_pipeline_raster(
     h: H, first: H, fragment: H, graphics: *const Graphics, depth: u32, stencil: u32,
     samples: u32, flags: u32,
 ) -> *mut Handle {
+    rm_pipeline_color_mask(h, first, fragment, graphics, depth, stencil, samples, flags, 15)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rm_pipeline_color_mask(
+    h: H, first: H, fragment: H, graphics: *const Graphics, depth: u32, stencil: u32,
+    samples: u32, flags: u32, mask: u32,
+) -> *mut Handle {
     ffi(ptr::null_mut(), || {
+        if mask > 15 || (graphics.is_null() && mask != 15) {
+            return Err("invalid color write mask".into());
+        }
         if flags & !15 != 0 || !matches!(samples, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
             return Err("invalid raster pipeline options".into());
         }
@@ -389,6 +400,18 @@ pub unsafe extern "C" fn rm_pipeline_raster(
                 desc.fragment = Some(h.stage(fragment)?)
             }
             g.apply(&mut desc)?;
+            if let Some(color) = &mut desc.color_attachments[0] {
+                use metal::ColorWriteMask as Mask;
+                // MTLColorWriteMask orders red through alpha from bit 3 to 0.
+                color.write_mask = Mask::NONE;
+                for (bit, component) in [
+                    (8, Mask::RED), (4, Mask::GREEN), (2, Mask::BLUE), (1, Mask::ALPHA),
+                ] {
+                    if mask & bit != 0 {
+                        color.write_mask = color.write_mask.union(component);
+                    }
+                }
+            }
             if depth != 0 {
                 desc.depth_format = Some(depth.try_into().map_err(describe)?);
             }

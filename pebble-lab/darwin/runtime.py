@@ -60,7 +60,7 @@ class EventLoopReady(NotImplementedError):
 
 class Darwin:
     def __init__(self,path,*,diagnostic=False,frameworks=None,libraries=(),extension=None,
-                 runtime_compilation=False,msl_ceiling=None):
+                 runtime_compilation=False,msl_ceiling=None,heap_limit=None,allocation_limit=64<<20):
         require(platform.machine().lower() in ('amd64','x86_64'),'expected x86-64 host')
         self.image=Image(executable(path).read_bytes())
         if libraries:
@@ -92,6 +92,11 @@ class Darwin:
         self._arg_ptrs=(P*9)(*(ct.addressof(self._arg_values)+i*8 for i in range(9)))
         self._batch=getattr(self.uc,'_do_reg_read_batch',None) if u.__version__=='2.1.4' else None
         self.heap_size=(512 if diagnostic else 64)<<20
+        self.heap_limit=self.heap_size if heap_limit is None else heap_limit
+        require(self.heap_size <= self.heap_limit <= 2<<30 and not self.heap_limit % (64<<20),
+                'invalid guest heap limit')
+        require(0 < allocation_limit <= min(512<<20,self.heap_limit), 'invalid guest allocation limit')
+        self.allocation_limit=allocation_limit
         self.event_timeout=None
         self.uc.mem_map(HEAP,self.heap_size,3)
         self.top=HEAP
@@ -222,12 +227,27 @@ class Darwin:
             self.trace.append('invalid guest address '+hex(addr))
         return False
     def alloc(self,n,alignment=16):
-        require(0<n<=64*1024**2 and 0<alignment<=65536 and not alignment&(alignment-1),'invalid allocation')
+        require(0<n<=self.allocation_limit and 0<alignment<=65536 and not alignment&(alignment-1),
+                f'invalid allocation size={n} alignment={alignment} limit={self.allocation_limit}')
         v=(self.top+alignment-1)&-alignment
-        require(v+n<=HEAP+self.heap_size,'lab heap exhausted')
+        require(v+n<=HEAP+self.heap_limit,'lab heap exhausted')
+        if v+n>HEAP+self.heap_size:
+            chunk=64<<20
+            new_size=(v+n-HEAP+chunk-1)&-chunk
+            self.uc.mem_map(HEAP+self.heap_size,new_size-self.heap_size,3)
+            self.heap_size=new_size
         self.top=v+n
         self.sizes[v]=n
         return v
+    def copy_memory(self,dst,src,size,fill=False):
+        # Preserve memmove semantics across chunks without a full-size host copy.
+        require(0<=size<=self.allocation_limit,'copy length')
+        backward=not fill and src<dst<src+size
+        for pos in range(0,size,1<<20):
+            n=min(1<<20,size-pos)
+            off=size-pos-n if backward else pos
+            data=bytes([src&255])*n if fill else bytes(self.uc.mem_read(src+off,n))
+            self.uc.mem_write(dst+off,data)
     def bytes(self,data):
         p=self.alloc(len(data))
         self.uc.mem_write(p,data)
@@ -526,8 +546,7 @@ class Darwin:
                 self.uc.reg_write(UC_ARM64_REG_D0,struct.unpack('<Q',struct.pack('<d',t))[0])
                 return 0
             if name=='bzero':
-                require(b<=64*1024**2,'oversized bzero')
-                if b:self.uc.mem_write(a,bytes(b))
+                self.copy_memory(a,0,b,True)
                 return 0
             if self.foundation and name in self.foundation.functions:
                 v=self.foundation.call(name,a,b,c,d,*rest)
@@ -590,8 +609,10 @@ class Darwin:
             x,y=self.text(a),self.text(b)
             return (x>y)-(x<y)
         if name in ('memcpy','memmove','memset'):
-            require(c<=64*1024**2,'copy length')
-            if c:self.uc.mem_write(a,bytes([b&255])*c if name=='memset' else bytes(self.uc.mem_read(b,c)))
+            if 0<c<=1<<20:
+                self.uc.mem_write(a,bytes([b&255])*c if name=='memset' else bytes(self.uc.mem_read(b,c)))
+            elif c:
+                self.copy_memory(a,b,c,name=='memset')
             return a
         no={'getpid':20,'write':4,'read':3,'close':6,'exit':1,'_exit':1,'gettimeofday':116}.get(name)
         if no is not None:
