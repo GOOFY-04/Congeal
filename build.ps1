@@ -21,9 +21,12 @@ try {
     Copy-Item -Path 'include/*' -Destination 'dist/include' -Recurse -Force
     if(Test-Path -LiteralPath 'examples'){Copy-Item -Path 'examples/*' -Destination 'dist/examples/' -Force}
     Copy-Item -Path 'licenses/*' -Destination 'dist/licenses' -Force
-    foreach($doc in 'README.md','THIRD_PARTY.md','ReverseMoltenConfig.cmake','Cargo.lock'){
+    foreach($doc in 'README.md','LICENSE','THIRD_PARTY.md','ReverseMoltenConfig.cmake','Cargo.lock'){
         if(Test-Path -LiteralPath $doc){Copy-Item -LiteralPath $doc -Destination 'dist/' -Force}
     }
+    New-Item -ItemType Directory -Path 'dist/docs/media' -Force | Out-Null
+    Copy-Item -LiteralPath 'docs/SDK.md' -Destination 'dist/docs/' -Force
+    Copy-Item -Path 'docs/media/*-LICENSE.txt' -Destination 'dist/docs/media/' -Force
     if($Frontend -ne 'MSVC'){
         Copy-Item -LiteralPath 'target/release/libreverse_molten.dll.a' -Destination 'dist/lib/' -Force
         & g++.exe -std=c++17 -O2 -Wall -Wextra -Iinclude -c src/Metal.cpp -o target/Metal-gnu.o

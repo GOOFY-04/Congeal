@@ -1,4 +1,7 @@
-param([long]$Id=48993928041,[string]$Repository='GOOFY-04/pebble-arm64-lab')
+param(
+    [Parameter(Mandatory)] [long]$Id,
+    [Parameter(Mandatory)] [string]$Repository
+)
 $ErrorActionPreference='Stop'
 Push-Location (Split-Path $PSScriptRoot -Parent)
 try {

@@ -1,9 +1,27 @@
-# 依赖与来源
+# Third-party notices
 
-ReverseMolten 的 C++ 接口、命令录制、C ABI、运行时桥和 Studio 示例位于本项目。Vulkan 执行和 AIR 翻译基于 [steelbrain/metal2vulkan](https://github.com/steelbrain/metal2vulkan/tree/be289d6d80ebe0f837402283ef1805ba4ab09677)，固定提交为 `be289d6d80ebe0f837402283ef1805ba4ab09677`。上游的许可证声明和文本见 `licenses/LICENSE` 及其同目录的 GPL 与 LGPL 文件。
+The [MIT License](LICENSE) covers Congeal's original code except for the [local AIR patch](air), which uses LGPL-3.0-or-later. Third-party code, libraries and artwork retain their own terms.
 
-本项目通过 Cargo 的 `[patch]` 替换 `metal2vulkan-air`。构建需要 Git 和 tar。[构建脚本](air/build.rs) 从 Cargo 已取回的 Git 数据库中验证该提交的 AIR 源码树，将其解包到构建输出目录，接入 [资源句柄规范化](air/src/handle_select.rs)。它保留共享检出目录原样。新增修改采用 LGPL-3.0-or-later。
+## GPU backend and shader translation
 
-`Cargo.lock` 给出依赖版本和来源。随附的 `licenses` 目录包含本机构建使用的 Rust crates 的许可文本。此交付面向本地开发，未进行对外分发合规审查。
+Congeal uses [steelbrain/metal2vulkan at be289d6](https://github.com/steelbrain/metal2vulkan/tree/be289d6d80ebe0f837402283ef1805ba4ab09677) for AIR translation and Vulkan execution. The upstream license offers GPL-2.0-or-later or LGPL-3.0-or-later. See the [upstream notice](licenses/LICENSE) and the [GPL 2.0](licenses/LICENSE-GPL-2.0), [GPL 3.0](licenses/LICENSE-GPL-3.0) and [LGPL 3.0](licenses/LICENSE-LGPL-3.0) texts.
 
-[MoltenVK](https://github.com/KhronosGroup/MoltenVK) 供架构参考。此项目与 Khronos、Apple 无隶属关系。SDK 未包含 Apple Metal Developer Tools、Apple 框架或 MoltenVK 运行库。
+The [Cargo patch](Cargo.toml) replaces `metal2vulkan-air`. Its [build script](air/build.rs) verifies the pinned AIR source tree from Cargo's Git database, extracts it into the build output directory and applies the [resource-handle changes](air/src/handle_select.rs). It leaves the shared checkout intact. The local AIR modifications are licensed under LGPL-3.0-or-later.
+
+[Cargo.lock](Cargo.lock) identifies the Rust dependencies and revisions. The [licenses directory](licenses) contains upstream and dependency notices. Those notices cover the corresponding components only.
+
+## ARM64 runtime and demo
+
+The experimental loader uses [Unicorn](https://github.com/unicorn-engine/unicorn) for ARM64 execution. Install it separately for guest tests.
+
+The [Pebble recording](docs/media/pebble-arm64.mp4) and [animated preview](docs/media/pebble-arm64.gif) show [Pebble by Brian Gao](https://github.com/thebriangao/pebble/tree/2419b8d60f5bcdd99acb3b6b65e3a87d0b34e109). See [Pebble's MIT license](docs/media/PEBBLE-LICENSE.txt).
+
+Textures and GUI visible in the recording come from [Faithful 32x by the Faithful team and contributors](https://faithfulpack.net/). The [Faithful license included with the application](docs/media/FAITHFUL-LICENSE.txt) applies to that artwork. The recording is provided for a noncommercial demonstration. See also the [Faithful license page](https://faithfulpack.net/license).
+
+## Other experiments
+
+The Windows source port of [PongMetal](https://github.com/Razormaron/PongMetal) uses rendering tests from [MacNativeGames](https://github.com/ly05010419/MacNativeGames). The [experiment notes](mng4060/README.md) link the pinned sources, upstream licenses and notices for SMAA, FXAA and Swift.
+
+## Project scope
+
+[MoltenVK](https://github.com/KhronosGroup/MoltenVK) is an architectural reference. Congeal is independent of Apple, Khronos, Tellusim and the projects cited above. This repository does not distribute Apple frameworks, Apple Metal Developer Tools, the MoltenVK runtime, game bundles or standalone texture packs.

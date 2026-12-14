@@ -112,7 +112,9 @@ python tests/xcode_guest.py
 
 前两项可用 `--guest` 指定客体，用 `--metallib` 指定预编译库。第一项要求 8 个内核全部创建管线，第二项在 RTX 4060 上派发 `selected`、`selected_color` 和 `selected_index`，交换最近邻与线性采样器，逐通道检查 48 个 `float4`。本机 MSL 2.3 与 Xcode 16.4 的 MSL 2.3、3.0 各两种数学模式共 5 组，40 次管线创建和 240 个向量均通过。其中 80 个向量来自原先失败的 `selected`。
 
-第三项使用仓库 [macOS Actions 构建](https://github.com/GOOFY-04/ReverseMolten/actions/runs/49213425335) 的独立测试产物，默认目录为 `target/macos-metal/49213425335`。新构建需传入产物目录和可信的 `--manifest-sha256`。校验 12 份库与 ARM64 测试程序后，分别运行两个版本的间接绘制。GPU 读回的语言版本标记为 230 和 300，两个百万实例图像的 1920×1080 像素均与预期完全一致。这项测试只使用仓库源码，不能证明 GravityMark 的运行时 MSL 3.0 已可编译。
+第三项使用 [macOS 构建工作流](.github/workflows/metal.yml) 生成的独立测试产物。本次测试的默认目录为 `target/macos-metal/49213425335`，产物未随仓库分发。复测时可手动运行该工作流，在一天的保留期内下载并解压 `macos-metal`，将解压目录作为第一个参数传给 `tests/xcode_guest.py`，并用 `--manifest-sha256` 指定可信的清单哈希。
+
+校验 12 份库与 ARM64 测试程序后，分别运行两个版本的间接绘制。GPU 读回的语言版本标记为 230 和 300，两个百万实例图像的 1920×1080 像素均与预期完全一致。这项测试只使用仓库源码，不能证明 GravityMark 的运行时 MSL 3.0 已可编译。
 
 运行 `python tests/handle_arrays.py` 另测两个曾触发 `HandleUse` 的场景。相同下标访问两个纹理数组时，编译器可能先选择数组基址再索引。现在对等长同类数组分别计算候选句柄，按条件选择。运行时采样器与 `constexpr sampler` 混合时，只识别 AIR 元数据已声明的常量采样器。两项测试合计 32 个 `float4` 通过。
 

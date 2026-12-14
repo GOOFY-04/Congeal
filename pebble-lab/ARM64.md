@@ -8,7 +8,7 @@
 
 ## 在本机复现
 
-在 `pebble-lab` 下从 PowerShell 执行。也可双击启动脚本。每次运行使用独立的内存数据库。
+先按[本机输入与证据](#本机输入与证据)准备应用包、依赖和着色器。在 `pebble-lab` 下从 PowerShell 执行，也可双击启动脚本。每次运行使用独立的内存数据库。
 
 | 目的 | 命令 |
 | --- | --- |
@@ -51,12 +51,19 @@
 
 ## 本机输入与证据
 
-应用来自 [Actions 48993928041](https://github.com/GOOFY-04/pebble-arm64-lab/actions/runs/48993928041)，对应 [上游 2419b8d](https://github.com/thebriangao/pebble/tree/2419b8d60f5bcdd99acb3b6b65e3a87d0b34e109)。启动前后核对 `input/actions-48993928041/Pebble.app/Contents/MacOS/Pebble` 的 SHA-256。
+测试使用 [Pebble 上游提交 2419b8d](https://github.com/thebriangao/pebble/tree/2419b8d60f5bcdd99acb3b6b65e3a87d0b34e109) 的 macOS ARM64 构建，构建过程见 [Pebble 工作流参考](ci/pebble.yml)。脚本默认从 `input/actions-48993928041/Pebble.app` 加载应用包。下方是本次测试启动前后核对的 `Contents/MacOS/Pebble` 的 SHA-256，其他构建的哈希可能不同。
 
 ```text
 cd5cc912b4674b5f8cbbffbed09fc11e81a7357e38f8776e73a44d780b2f72b7
 ```
 
-本机使用 Python、Pillow、regex、`build/deps` 中的 Unicorn 2.1.4、Windows Swift 运行库、支持深度命令的 `build/reverse_molten.dll` 和匹配的 `build/Pebble.metal`、`build/Pebble.metallib`。使用 `--save` 需要 Python 的 SQLite 支持 `Connection.serialize`。菜单校验模式从 `input/official/Sources/Pebble/main.swift` 核对键位。仓库只备份源码和说明。
+本机使用 Python、Pillow、regex、`build/deps` 中的 Unicorn 2.1.4、Windows Swift 运行库、支持深度命令的 `build/reverse_molten.dll` 和匹配的 `build/Pebble.metal`、`build/Pebble.metallib`。使用 `--save` 需要 Python 的 SQLite 支持 `Connection.serialize`。菜单校验模式从 `input/official/Sources/Pebble/main.swift` 核对键位。仓库不含这些本机依赖、应用包和测试输出。
 
-[世界画面](out/arm64-world-frame.png) · [执行报告](out/arm64-world.json) · [窗口日志](out/arm64-world-window.log) · [读回日志](out/arm64-readback.log) · [读档画面](out/arm64-resume-frame.png) · [读档报告](out/arm64-resume.json) · [菜单画面](out/arm64-frame.png) · [启动报告](out/arm64-launch.json)
+本次验证的输出保存在 `pebble-lab/out/` 目录下。
+
+| 验证阶段 | 本地输出 |
+| --- | --- |
+| 启动菜单 | `arm64-frame.png`、`arm64-launch.json` |
+| 创建世界 | `arm64-world-frame.png`、`arm64-world.json`、`arm64-world-window.log` |
+| 独立读回 | `arm64-readback.log` |
+| 菜单读档 | `arm64-resume-frame.png`、`arm64-resume.json` |
