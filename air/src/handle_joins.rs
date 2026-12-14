@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// Included in canon::handle_select. A thread-pointer PHI can join resource
+// arrays with different origins. Join the loaded handles instead. No CFG
+// edge is split and no memory access is moved onto an untaken path.
+use super::rewrite::invariant;
+use crate::ir::{Block, BlockId, Inst};
+
+fn count_uses(body: &Body, m: &mut Meter, held: &mut usize) -> Result<Vec<Uses>, Error> {
+    let mut uses = filled(m, held, body.insts.len(), Uses::default())?;
+    for (id, i) in body.insts.iter() {
+        m.tick(1)?;
+        i.kind.for_each_value(|v| {
+            if let Value::Inst(x) = v {
+                if let Some(u) = uses.get_mut(x.index()) {
+                    u.count = u.count.saturating_add(1);
+                    match i.kind {
+                        K::Store { ptr, .. } if ptr == v => u.store = Some(id),
+                        K::Cast {
+                            op: CastOp::IntToPtr,
+                            ..
+                        } => u.cast = Some(id),
+                        _ => {}
+                    }
+                }
+            }
+        });
+    }
+    Ok(uses)
+}
+
+impl Context<'_> {
+    // A scalar alloca is only ever stored once and used once by the PHI.
+    // The store dominates the incoming edge. It will be removed by forward.
+    fn saved(&self, slot: InstId, pred: BlockId, ty: TypeId) -> Option<(AbiHandle, Value)> {
+        let K::Alloca {
+            ty: element, count, ..
+        } = self.body.insts.get(slot)?.kind
+        else {
+            return None;
+        };
+        let u = self.uses.get(slot.index())?;
+        if u.count != 2 || element != ty || int(self.parts, count) != Some(1) {
+            return None;
+        }
+        let store = u.store?;
+        let K::Store {
+            ptr,
+            val,
+            volatile: false,
+            atomic: None,
+            ..
+        } = self.body.insts.get(store)?.kind
+        else {
+            return None;
+        };
+        let b = self.body.blocks.get(pred)?;
+        if ptr != Value::Inst(slot)
+            || (store >= self.body.blocks.get(BlockId::new(0))?.end
+                && !(b.start <= store && store < b.end))
+        {
+            return None;
+        }
+        let (class, 1, scalar) = self.resource(val)? else {
+            return None;
+        };
+        (ty == scalar).then_some((class, val))
+    }
+
+    fn join(&self, load: InstId) -> Option<(InstId, Option<InstId>, [Value; 2])> {
+        let inst = |i| self.body.insts.get(i);
+        let read = inst(load)?;
+        let K::Load {
+            ptr: Value::Inst(addr),
+            volatile: false,
+            atomic: None,
+            range: None,
+            speculative: false,
+            align,
+        } = read.kind
+        else {
+            return None;
+        };
+        let space = self.pointer(read.ty)?;
+        if !matches!(space, AddrSpace::Device | AddrSpace::Constant)
+            || self.parts.data_layout.pointer(space.raw()).size_bits != 64
+            || align?.bytes() < 8
+            || self.uses.get(addr.index())?.count != 1
+        {
+            return None;
+        }
+        let (phi, projector) = match &inst(addr)?.kind {
+            K::Gep {
+                base: Value::Inst(id),
+                indices,
+                ..
+            } if indices.len() <= 4 && indices.iter().all(|v| int(self.parts, *v) == Some(0)) => {
+                (*id, Some(addr))
+            }
+            _ => (addr, None),
+        };
+        let K::Phi { incoming, .. } = &inst(phi)?.kind else {
+            return None;
+        };
+        if incoming.len() != 2
+            || self.pointer(inst(phi)?.ty)? != AddrSpace::Thread
+            || self.uses.get(phi.index())?.count != 1
+        {
+            return None;
+        }
+        let blocks = self.body.blocks.values();
+        let b = blocks.as_slice().partition_point(|b| b.end <= phi);
+        let dest = BlockId::from_index(b)?;
+        if load >= self.body.blocks.get(dest)?.end {
+            return None;
+        }
+        let mut class = None;
+        let mut values = [Value::Inst(phi); 2];
+        for ((v, pred), dst) in incoming.iter().zip(&mut values) {
+            let Value::Inst(id) = *v else { return None };
+            let (kind, val) = if let Some(saved) = self.saved(id, *pred, read.ty) {
+                saved
+            } else {
+                // Only read a descriptor array on a dedicated incoming edge.
+                // A nested select is handled by the ordinary select pass.
+                let term = self.body.blocks.get(*pred)?.inst_ids().next_back()?;
+                if *pred >= dest || !matches!(inst(term)?.kind, K::Br { dest:d, .. } if d==dest) {
+                    return None;
+                }
+                let resource = if matches!(inst(id)?.kind, K::Select { .. }) {
+                    let inner = self.selected(load, id, None)?;
+                    self.resource(inner.handle)?.0
+                } else {
+                    self.array_class(*v)?
+                };
+                (resource, *v)
+            };
+            if class.replace(kind).is_some_and(|old| old != kind) {
+                return None;
+            }
+            *dst = val;
+        }
+        Some((phi, projector, values))
+    }
+}
+
+fn promote_joins(
+    body: Body,
+    parts: &ModuleParts,
+    ep: &EntryPoint,
+    params: &[TypeId],
+    m: &mut Meter,
+) -> Result<Body, Error> {
+    if !body.insts.iter().any(|(_, i)| {
+        matches!(i.kind, K::Phi { .. })
+            && matches!(
+                parts.types.get(i.ty),
+                Some(Type::Ptr {
+                    space: AddrSpace::Thread
+                })
+            )
+    }) {
+        return Ok(body);
+    }
+    let new_body = scoped(m, |m, held| {
+        let uses = count_uses(&body, m, held)?;
+        let cx = Context {
+            body: &body,
+            parts,
+            ep,
+            params,
+            uses: &uses,
+        };
+        let mut edit = None;
+        // The temporary instruction ids beyond the body are references
+        // to the incoming loads. Resolve all operands after laying out the
+        // new blocks, including forward references from unrelated PHIs.
+        let mut inserts = std::collections::BTreeMap::<BlockId, Vec<(InstId, Inst)>>::new();
+        let mut next = body.insts.len();
+        for (load, read) in body.insts.iter() {
+            m.tick(1)?;
+            let Some((phi, projector, values)) = cx.join(load) else {
+                continue;
+            };
+            if edit.is_none() {
+                edit = Some(BodyEdit::keep_all(&body, m, held)?);
+            }
+            let Some(e) = edit.as_mut() else { continue };
+            let mut replacement = body
+                .insts
+                .get(phi)
+                .ok_or_else(|| invariant("missing phi"))?
+                .kind
+                .clone();
+            let K::Phi { incoming, .. } = &mut replacement else {
+                return Err(invariant("missing phi"));
+            };
+            for ((operand, pred), v) in incoming.iter_mut().zip(values) {
+                if matches!(v, Value::Arg(_)) {
+                    *operand = v;
+                    continue;
+                }
+                let id = InstId::from_index(next).ok_or_else(|| invariant("join ids"))?;
+                next += 1;
+                let mut new = read.clone();
+                if let K::Load { ptr, .. } = &mut new.kind {
+                    *ptr = v;
+                }
+                let list = inserts.entry(*pred).or_default();
+                m.reserve(list, 1)?;
+                *held += std::mem::size_of::<(InstId, Inst)>();
+                list.push((id, new));
+                *operand = Value::Inst(id);
+            }
+            e.rewrite.insert(phi, replacement);
+            e.retype.insert(phi, read.ty);
+            if let Some(p) = projector {
+                e.delete(p);
+            }
+            e.replace(load, Value::Inst(phi));
+        }
+        let Some(edit) = edit else { return Ok(None) };
+        let mut remap = filled(m, held, next, None)?;
+        let mut out = Body::with_capacity(next, body.blocks.len(), m)?;
+        let mut push =
+            |out: &mut Body, id: InstId, inst: Inst, m: &mut Meter| -> Result<(), Error> {
+                let new = out.push_inst(inst, m)?;
+                *remap
+                    .get_mut(id.index())
+                    .ok_or_else(|| invariant("join index"))? = Some(new);
+                Ok(())
+            };
+        for (bid, block) in body.blocks.iter() {
+            let start =
+                InstId::from_index(out.insts.len()).ok_or_else(|| invariant("join start"))?;
+            for id in block.inst_ids() {
+                m.tick(1)?;
+                let old = body
+                    .insts
+                    .get(id)
+                    .ok_or_else(|| invariant("join instruction"))?;
+                if old.kind.is_terminator() {
+                    if let Some(list) = inserts.remove(&bid) {
+                        for (i, x) in list {
+                            push(&mut out, i, x, m)?;
+                        }
+                    }
+                }
+                if edit.delete.get(id.index()) == Some(&true)
+                    || matches!(edit.replace.get(id.index()), Some(Some(_)))
+                {
+                    continue;
+                }
+                let ty = edit.retype.get(&id).copied().unwrap_or(old.ty);
+                let kind = edit.rewrite.get(&id).unwrap_or(&old.kind).clone();
+                push(&mut out, id, Inst { ty, kind }, m)?;
+            }
+            let end = InstId::from_index(out.insts.len()).ok_or_else(|| invariant("join end"))?;
+            out.blocks.push(
+                Block {
+                    start,
+                    end,
+                    name: block.name,
+                },
+                m,
+            )?;
+        }
+        for i in out.insts.values_mut() {
+            m.tick(1)?;
+            let mut valid = true;
+            i.kind.for_each_value_mut(|v| {
+                if let Value::Inst(id) = v {
+                    if let Some(Some(Value::Inst(phi))) = edit.replace.get(id.index()) {
+                        *id = *phi;
+                    }
+                    if let Some(Some(new)) = remap.get(id.index()) {
+                        *id = *new;
+                    } else {
+                        valid = false;
+                    }
+                }
+            });
+            if !valid {
+                return Err(invariant("join operand"));
+            }
+        }
+        Ok(Some(out))
+    })?;
+    if let Some(b) = new_body {
+        body.release(m);
+        Ok(b)
+    } else {
+        Ok(body)
+    }
+}
