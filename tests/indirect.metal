@@ -4,6 +4,8 @@ using namespace metal;
 // GPU-written MTLDrawPrimitivesIndirectArguments and
 // MTLDrawIndexedPrimitivesIndirectArguments at offsets 16 and 32.
 kernel void commands(device uint *args [[buffer(0)]]) {
+    // The guest reads this word back to confirm the actual compiler dialect.
+    args[0] = __METAL_VERSION__;
     args[4] = 3;
     args[5] = 500000;
     args[6] = 0;
