@@ -269,8 +269,9 @@ pub unsafe extern "C" fn rm_function(h: H, name: *const c_char) -> *mut Handle {
     })
 }
 
+// RMGraphics and RMColorAttachment share these first eight uint32_t fields.
 #[repr(C)]
-pub struct Graphics {
+struct ColorSettings {
     pixel: u32,
     blend: u32,
     src_rgb: u32,
@@ -279,26 +280,54 @@ pub struct Graphics {
     src_a: u32,
     dst_a: u32,
     op_a: u32,
+}
+#[repr(C)]
+pub struct ColorAttachment {
+    settings: ColorSettings,
+    mask: u32,
+}
+#[repr(C)]
+pub struct Graphics {
+    color: ColorSettings,
     attr: [[u32; 3]; 31],
     layout: [[u32; 3]; 31],
 }
-impl Graphics {
-    fn apply(&self, desc: &mut rt::RenderPipelineDescriptor) -> Result<()> {
-        // MTLPixelFormatInvalid means this attachment is absent. In particular
-        // a shadow-map pipeline still needs the vertex layout below.
-        if self.pixel != 0 {
-            let mut c = rt::ColorAttachmentDescriptor::new(
-                rt::PixelFormat::try_from(self.pixel).map_err(describe)?,
-            );
-            c.blending_enabled = self.blend != 0;
-            c.source_rgb_blend_factor = self.src_rgb.try_into().map_err(describe)?;
-            c.destination_rgb_blend_factor = self.dst_rgb.try_into().map_err(describe)?;
-            c.rgb_blend_operation = self.op_rgb.try_into().map_err(describe)?;
-            c.source_alpha_blend_factor = self.src_a.try_into().map_err(describe)?;
-            c.destination_alpha_blend_factor = self.dst_a.try_into().map_err(describe)?;
-            c.alpha_blend_operation = self.op_a.try_into().map_err(describe)?;
-            desc.color_attachments[0] = Some(c);
+const _: () = assert!(std::mem::size_of::<ColorAttachment>() == 36);
+const _: () = assert!(std::mem::size_of::<Graphics>() == 776);
+impl ColorSettings {
+    fn descriptor(&self, mask: u32) -> Result<Option<rt::ColorAttachmentDescriptor>> {
+        use metal::ColorWriteMask as Mask;
+        if mask > 15 {
+            return Err("invalid color write mask".into());
         }
+        // Preserve absent slots so fragment output indices remain stable.
+        if self.pixel == 0 {
+            return Ok(None);
+        }
+        let mut c = rt::ColorAttachmentDescriptor::new(
+            rt::PixelFormat::try_from(self.pixel).map_err(describe)?,
+        );
+        c.blending_enabled = self.blend != 0;
+        c.source_rgb_blend_factor = self.src_rgb.try_into().map_err(describe)?;
+        c.destination_rgb_blend_factor = self.dst_rgb.try_into().map_err(describe)?;
+        c.rgb_blend_operation = self.op_rgb.try_into().map_err(describe)?;
+        c.source_alpha_blend_factor = self.src_a.try_into().map_err(describe)?;
+        c.destination_alpha_blend_factor = self.dst_a.try_into().map_err(describe)?;
+        c.alpha_blend_operation = self.op_a.try_into().map_err(describe)?;
+        // MTLColorWriteMask orders red through alpha from bit 3 to 0.
+        c.write_mask = Mask::NONE;
+        for (bit, component) in [
+            (8, Mask::RED), (4, Mask::GREEN), (2, Mask::BLUE), (1, Mask::ALPHA),
+        ] {
+            if mask & bit != 0 {
+                c.write_mask = c.write_mask.union(component);
+            }
+        }
+        Ok(Some(c))
+    }
+}
+impl Graphics {
+    fn apply_vertex(&self, desc: &mut rt::RenderPipelineDescriptor) -> Result<()> {
         let mut v = rt::VertexDescriptor::new();
         for (i, &[format, off, binding]) in self.attr.iter().enumerate() {
             if format != 0 {
@@ -364,6 +393,27 @@ pub unsafe extern "C" fn rm_pipeline_color_mask(
     h: H, first: H, fragment: H, graphics: *const Graphics, depth: u32, stencil: u32,
     samples: u32, flags: u32, mask: u32,
 ) -> *mut Handle {
+    pipeline(h, first, fragment, graphics, depth, stencil, samples, flags, mask, None)
+}
+
+// colors points to all eight slots, including slot 0. Only the vertex layout
+// is taken from graphics when the attachment array is supplied.
+#[no_mangle]
+pub unsafe extern "C" fn rm_pipeline_mrt(
+    h: H, first: H, fragment: H, graphics: *const Graphics, depth: u32, stencil: u32,
+    samples: u32, flags: u32, colors: *const ColorAttachment,
+) -> *mut Handle {
+    if graphics.is_null() || colors.is_null() {
+        return ffi(ptr::null_mut(), || Err("missing MRT pipeline descriptor".into()));
+    }
+    let slots = &*colors.cast::<[ColorAttachment; 8]>();
+    pipeline(h, first, fragment, graphics, depth, stencil, samples, flags, 15, Some(slots))
+}
+
+unsafe fn pipeline(
+    h: H, first: H, fragment: H, graphics: *const Graphics, depth: u32, stencil: u32,
+    samples: u32, flags: u32, mask: u32, colors: Option<&[ColorAttachment; 8]>,
+) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         if mask > 15 || (graphics.is_null() && mask != 15) {
             return Err("invalid color write mask".into());
@@ -387,9 +437,6 @@ pub unsafe extern "C" fn rm_pipeline_color_mask(
             Ok(ids)
         };
         let obj = if let Some(g) = graphics.as_ref() {
-            if g.pixel == 0 && depth == 0 && flags & 1 == 0 {
-                return Err("render pipeline requires a color or depth format".into());
-            }
             let mut desc = rt::RenderPipelineDescriptor::new(stage);
             desc.raster_sample_count = samples;
             desc.rasterization_enabled = flags & 1 == 0;
@@ -399,19 +446,17 @@ pub unsafe extern "C" fn rm_pipeline_color_mask(
             if !fragment.is_null() {
                 desc.fragment = Some(h.stage(fragment)?)
             }
-            g.apply(&mut desc)?;
-            if let Some(color) = &mut desc.color_attachments[0] {
-                use metal::ColorWriteMask as Mask;
-                // MTLColorWriteMask orders red through alpha from bit 3 to 0.
-                color.write_mask = Mask::NONE;
-                for (bit, component) in [
-                    (8, Mask::RED), (4, Mask::GREEN), (2, Mask::BLUE), (1, Mask::ALPHA),
-                ] {
-                    if mask & bit != 0 {
-                        color.write_mask = color.write_mask.union(component);
-                    }
+            if let Some(colors) = colors {
+                for (out, slot) in desc.color_attachments.iter_mut().zip(colors) {
+                    *out = slot.settings.descriptor(slot.mask)?;
                 }
+            } else {
+                desc.color_attachments[0] = g.color.descriptor(mask)?;
             }
+            if depth == 0 && desc.rasterization_enabled && desc.color_attachments.iter().all(Option::is_none) {
+                return Err("render pipeline requires a color or depth format".into());
+            }
+            g.apply_vertex(&mut desc)?;
             if depth != 0 {
                 desc.depth_format = Some(depth.try_into().map_err(describe)?);
             }

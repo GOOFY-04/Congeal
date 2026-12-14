@@ -11,11 +11,20 @@ from image import require
 P, U = ct.c_void_p, ct.c_uint32
 
 
+COLOR_FIELDS = [
+    ('pixel', U), ('blend', U), ('srcRGB', U), ('dstRGB', U), ('opRGB', U),
+    ('srcAlpha', U), ('dstAlpha', U), ('opAlpha', U),
+]
+
+
+class ColorAttachment(ct.Structure):
+    """RMColorAttachment from include/ReverseMolten/API.hpp."""
+    _fields_ = COLOR_FIELDS + [('writeMask', U)]
+
+
 class Graphics(ct.Structure):
     """RMGraphics from include/ReverseMolten/API.hpp."""
-    _fields_ = [
-        ('pixel', U), ('blend', U), ('srcRGB', U), ('dstRGB', U), ('opRGB', U),
-        ('srcAlpha', U), ('dstAlpha', U), ('opAlpha', U),
+    _fields_ = COLOR_FIELDS + [
         ('attributes', (U * 3) * 31), ('layouts', (U * 3) * 31),
     ]
 
@@ -80,6 +89,7 @@ class PipelineABI:
         if self.lib is not None:
             return self.lib
         require(ct.sizeof(Graphics) == 776, 'RMGraphics ABI mismatch')
+        require(ct.sizeof(ColorAttachment) == 36, 'RMColorAttachment ABI mismatch')
         lib = self.vm.metal.lib
         lib.rm_pipeline_attachments.argtypes = [P,P,P,ct.POINTER(Graphics),U,U]
         lib.rm_pipeline_attachments.restype = P
@@ -89,6 +99,9 @@ class PipelineABI:
         if hasattr(lib, 'rm_pipeline_color_mask'):
             lib.rm_pipeline_color_mask.argtypes = [P,P,P,ct.POINTER(Graphics),U,U,U,U,U]
             lib.rm_pipeline_color_mask.restype = P
+        if hasattr(lib, 'rm_pipeline_mrt'):
+            lib.rm_pipeline_mrt.argtypes = [P,P,P,ct.POINTER(Graphics),U,U,U,U,ct.POINTER(ColorAttachment)]
+            lib.rm_pipeline_mrt.restype = P
         lib.rm_compute_limit.argtypes = [P,U]
         lib.rm_compute_limit.restype = U
         lib.rm_sampler_ex.argtypes = [P]+[U]*9+[ct.c_float,ct.c_float,U]
@@ -135,22 +148,30 @@ class PipelineABI:
 
     def _graphics(self, desc):
         colors = self._entries(desc, 'colorAttachments', COLOR)
+
+        def snapshot(index):
+            c = colors.get(index, DEFAULTS[COLOR])
+            mask = c.get('writeMask', 15)
+            require(0 <= mask <= 15, 'invalid color write mask')
+            return (c['pixelFormat'], c['blendingEnabled'], c['sourceRGBBlendFactor'],
+                    c['destinationRGBBlendFactor'], c['rgbBlendOperation'],
+                    c['sourceAlphaBlendFactor'], c['destinationAlphaBlendFactor'],
+                    c['alphaBlendOperation'], mask)
+
+        first = snapshot(0)
+        g = Graphics(*first[:-1])
+        mrt = None
         if any(c['pixelFormat'] for i, c in colors.items() if i):
-            raise NotImplementedError('ReverseMolten single color attachment only')
-        c = colors.get(0, DEFAULTS[COLOR])
-        mask = c.get('writeMask', 15)
-        require(0 <= mask <= 15, 'invalid color write mask')
-        g = Graphics(c['pixelFormat'], c['blendingEnabled'], c['sourceRGBBlendFactor'],
-                     c['destinationRGBBlendFactor'], c['rgbBlendOperation'],
-                     c['sourceAlphaBlendFactor'], c['destinationAlphaBlendFactor'],
-                     c['alphaBlendOperation'])
+            # Keep the same slot numbers as the fragment function's [[color(n)]].
+            # Do not retain references to live, mutable Metal descriptors.
+            mrt = (ColorAttachment * 8)(*(snapshot(i) for i in range(8)))
         if desc['vertexDescriptor']:
             vertex = self.vm.handle(desc['vertexDescriptor'], VERTEX)
             for i, a in self._entries(vertex, 'attributes', ATTR).items():
                 g.attributes[i][:] = a['format'], a['offset'], a['bufferIndex']
             for i, layout in self._entries(vertex, 'layouts', LAYOUT).items():
                 g.layouts[i][:] = layout['stride'], layout['stepFunction'], layout['stepRate']
-        return g, mask
+        return g, first[-1], mrt
 
     def _compile(self, state):
         vm = self.vm
@@ -160,6 +181,10 @@ class PipelineABI:
         lib = self._bind()
         args = (d, vs, fs, ct.byref(state['graphics']), state['depthAttachmentPixelFormat'],
                 state['stencilAttachmentPixelFormat'])
+        if state['mrtColors'] is not None:
+            require(hasattr(lib, 'rm_pipeline_mrt'), 'rebuild reverse_molten.dll for multiple color attachments')
+            return lib.rm_pipeline_mrt(*args, state['rasterSampleCount'], state['rasterFlags'],
+                                       state['mrtColors'])
         if state['writeMask'] != 15:
             require(hasattr(lib, 'rm_pipeline_color_mask'), 'rebuild reverse_molten.dll for color masks')
             return lib.rm_pipeline_color_mask(*args, state['rasterSampleCount'], state['rasterFlags'],
@@ -187,23 +212,30 @@ class PipelineABI:
                 'expected combined depth/stencil attachment')
         require(desc['vertexFunction'], 'missing vertex function')
         require(desc.get('inputPrimitiveTopology',0) in (0,1,2,3),'invalid primitive topology class')
-        g, mask = self._graphics(desc)
+        g, mask, mrt = self._graphics(desc)
         state = dict(device=device, vertexFunction=desc['vertexFunction'],
-                     rasterFlags=flags, rasterSampleCount=samples, writeMask=mask,
+                     rasterFlags=flags, rasterSampleCount=samples, writeMask=mask, mrtColors=mrt,
                      topology=desc.get('inputPrimitiveTopology',0),
                      stencilAttachmentPixelFormat=desc.get('stencilAttachmentPixelFormat',0),
                      fragmentFunction=desc['fragmentFunction'], graphics=g, label=desc['label'],
                      depthAttachmentPixelFormat=desc['depthAttachmentPixelFormat'])
-        require(g.pixel or state['depthAttachmentPixelFormat'] or flags & 1, 'pipeline has no attachment')
+        require(g.pixel or mrt is not None or state['depthAttachmentPixelFormat'] or flags & 1,
+                'pipeline has no attachment')
         handle = self._compile(state)
         if not handle:
             reason = self._error()
-            if not g.pixel and not state['fragmentFunction'] and 'MTLPixelFormat' in reason:
+            if not g.pixel and mrt is None and not state['fragmentFunction'] and 'MTLPixelFormat' in reason:
                 raise RuntimeError('reverse_molten.dll lacks depth-only render pipelines. '
                                    'Rebuild the backend with shadow-pass support. ' + reason)
             vm.trace.append('Metal render pipeline failed: ' + reason)
-            vm.pipeline_failures.append(dict(stage='render',reason=reason, rasterFlags=flags, writeMask=mask,
-                                             samples=samples, color=g.pixel, depth=state['depthAttachmentPixelFormat']))
+            failure = dict(stage='render', reason=reason, rasterFlags=flags, writeMask=mask,
+                           samples=samples, color=g.pixel, depth=state['depthAttachmentPixelFormat'])
+            if mrt is not None:
+                failure['mrtColors'] = [
+                    dict(slot=i, pixel=c.pixel, blend=c.blend, writeMask=c.writeMask)
+                    for i, c in enumerate(mrt) if c.pixel
+                ]
+            vm.pipeline_failures.append(failure)
             if error:
                 obj = vm.obj('NSError', dict(domain='ReverseMolten', code=1,
                                              localizedDescription=reason), True)

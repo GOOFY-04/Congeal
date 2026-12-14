@@ -104,7 +104,10 @@ RenderPipelineState *Device::newRenderPipelineState(const RenderPipelineDescript
     return attempt<RenderPipelineState>(error, [&]() {
         if (!d || !d->vs_)
             throw std::invalid_argument("vertex entry missing");
-        auto g = d->colors_.entries[0].state_;
+        RMGraphics g{};
+        std::array<RMColorAttachment, 8> colors{};
+        for (size_t i = 0; i < colors.size(); ++i)
+            colors[i] = d->colors_.entries[i].state_;
         if (d->vd_) {
             for (unsigned i = 0; i < 31; ++i) {
                 const auto &a = *d->vd_->attributes()->object(i);
@@ -117,7 +120,8 @@ RenderPipelineState *Device::newRenderPipelineState(const RenderPipelineDescript
                 g.layouts[i][2] = l.rate_;
             }
         }
-        return new RenderPipelineState(rm_pipeline(native(), raw(d->vs_.get()), raw(d->fs_.get()), &g));
+        return new RenderPipelineState(rm_pipeline_mrt(native(), raw(d->vs_.get()), raw(d->fs_.get()),
+                                                       &g, 0, 0, 1, 0, colors.data()));
     });
 }
 Buffer *Device::newBuffer(UInteger length, ResourceOptions opts) {
@@ -239,17 +243,26 @@ ComputeCommandEncoder *CommandBuffer::computeCommandEncoder() {
 RenderCommandEncoder *CommandBuffer::renderCommandEncoder(RenderPassDescriptor *d) {
     if (!d)
         throw std::invalid_argument("missing render pass");
-    auto &c = *d->colorAttachments()->object(0);
-    if (!c.texture_)
-        throw std::invalid_argument("color attachment 0 missing");
-    auto token = begin(RMOp::Render, c.texture_.get());
-    auto &r = p->records.back();
-    args(r, {c.load_, c.store_, c.level_});
-    auto v = c.clear_;
-    r.floats[0] = v.red;
-    r.floats[1] = v.green;
-    r.floats[2] = v.blue;
-    r.floats[3] = v.alpha;
+    p->idle();
+    auto &colors = d->colorAttachments()->entries;
+    auto encode = [](RMRecord &r, const RenderPassColorAttachmentDescriptor &c) {
+        args(r, {c.load_, c.store_, c.level_});
+        r.floats[0] = c.clear_.red;
+        r.floats[1] = c.clear_.green;
+        r.floats[2] = c.clear_.blue;
+        r.floats[3] = c.clear_.alpha;
+    };
+    bool found = false;
+    for (size_t i = 1; i < colors.size(); ++i) {
+        if (auto *texture = colors[i].texture_.get()) {
+            encode(append(0, RMOp::RenderColor, texture, nullptr, i), colors[i]);
+            found = true;
+        }
+    }
+    if (!found && !colors[0].texture_)
+        throw std::invalid_argument("missing color attachment");
+    auto token = begin(RMOp::Render, colors[0].texture_.get());
+    encode(p->records.back(), colors[0]);
     return NS::autorelease(new RenderCommandEncoder(this, token));
 }
 void CommandBuffer::encodeWait(Event *e, uint64_t value) {

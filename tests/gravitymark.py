@@ -188,6 +188,12 @@ def run(args):
             compilations=vm.compilations,
             computePipelines=len(vm.pipeline.compute),
             renderPipelines=len(vm.pipeline.pipelines),
+            mrtPipelines=[
+                [dict(slot=i, pixel=c.pixel, writeMask=c.writeMask, blend=bool(c.blend))
+                 for i, c in enumerate(state['mrtColors']) if c.pixel]
+                for kind, state, _ in vm.objects.values()
+                if kind == 'MTLRenderPipelineState' and state.get('mrtColors') is not None
+            ],
             rasterVariants=[
                 dict(flags=state['rasterFlags'], samples=state['rasterSampleCount'], writeMask=state['writeMask'],
                      color=state['graphics'].pixel, depth=state['depthAttachmentPixelFormat'])

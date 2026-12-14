@@ -22,6 +22,10 @@ struct RMGraphics {
     uint32_t pixel{}, blend{}, srcRGB{1}, dstRGB{}, opRGB{}, srcAlpha{1}, dstAlpha{}, opAlpha{};
     uint32_t attributes[31][3]{}, layouts[31][3]{};
 };
+struct RMColorAttachment {
+    uint32_t pixel{}, blend{}, srcRGB{1}, dstRGB{}, opRGB{}, srcAlpha{1}, dstAlpha{}, opAlpha{}, writeMask{15};
+};
+static_assert(sizeof(RMColorAttachment) == 36);
 static_assert(sizeof(void *) == 8 && sizeof(RMRecord) == 184 && sizeof(RMGraphics) == 776,
               "ReverseMolten requires the native 64-bit ABI");
 
@@ -53,6 +57,12 @@ RMHandle *rm_pipeline_raster(RMRef, RMRef, RMRef, const RMGraphics *, uint32_t d
 // Metal color write mask for attachment zero. R=8, G=4, B=2, A=1.
 RMHandle *rm_pipeline_color_mask(RMRef, RMRef, RMRef, const RMGraphics *, uint32_t depthFormat,
                                  uint32_t stencilFormat, uint32_t samples, uint32_t flags, uint32_t mask);
+// All eight color slots come from colors (pixel 0 means unused). RMGraphics supplies the vertex layout.
+// Precede Render with one RenderColor record per extra attachment, slot 1..7.
+// Both opcodes use a for texture, args[0..2] for load/store/level and floats[0..3] for clear RGBA.
+RMHandle *rm_pipeline_mrt(RMRef, RMRef, RMRef, const RMGraphics *, uint32_t depthFormat,
+                          uint32_t stencilFormat, uint32_t samples, uint32_t flags,
+                          const RMColorAttachment colors[8]);
 uint32_t rm_compute_limit(RMRef, uint32_t);
 RMHandle *rm_texture(RMRef, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 bool rm_buffer_requirements(RMRef, uint64_t length, uint64_t options, uint64_t out[2]);

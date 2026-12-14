@@ -10,14 +10,18 @@ try {
         if ($LASTEXITCODE) { throw 'Rust build failed' }
     }
     Copy-Item -LiteralPath "$TargetDir/release/reverse_molten.dll" -Destination $out -Force
-    & "$bin/metal.exe" '-std=macos-metal2.3' -target 'air64-apple-macosx13.0' -c tests/indirect.metal -o "$out/indirect.air"
-    if ($LASTEXITCODE) { throw 'Metal compile failed' }
-    & "$bin/metallib.exe" "$out/indirect.air" -o "$out/indirect.metallib"
-    if ($LASTEXITCODE) { throw 'Metal link failed' }
-    g++ -std=c++17 -Wall -Wextra -O2 -Iinclude tests/indirect.cpp src/Metal.cpp "$TargetDir/release/libreverse_molten.dll.a" -static -o "$out/indirect.exe"
-    if ($LASTEXITCODE) { throw 'C++ build failed' }
-    & "$out/indirect.exe" "$out/indirect.metallib" $GPU
-    if ($LASTEXITCODE) { throw "Indirect validation failed with code $LASTEXITCODE" }
+    g++ -std=c++17 -Wall -Wextra -O2 -Iinclude -c src/Metal.cpp -o "$out/Metal.o"
+    if ($LASTEXITCODE) { throw 'C++ frontend build failed' }
+    foreach ($case in 'indirect', 'mrt') {
+        & "$bin/metal.exe" '-std=macos-metal2.3' -target 'air64-apple-macosx13.0' -c "tests/$case.metal" -o "$out/$case.air"
+        if ($LASTEXITCODE) { throw "$case Metal compile failed" }
+        & "$bin/metallib.exe" "$out/$case.air" -o "$out/$case.metallib"
+        if ($LASTEXITCODE) { throw "$case Metal link failed" }
+        g++ -std=c++17 -Wall -Wextra -O2 -Iinclude "tests/$case.cpp" "$out/Metal.o" "$TargetDir/release/libreverse_molten.dll.a" -static -o "$out/$case.exe"
+        if ($LASTEXITCODE) { throw "$case C++ build failed" }
+        & "$out/$case.exe" "$out/$case.metallib" $GPU
+        if ($LASTEXITCODE) { throw "$case validation failed with code $LASTEXITCODE" }
+    }
 } finally {
     Pop-Location
 }

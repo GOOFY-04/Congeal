@@ -120,28 +120,36 @@ class EncoderABI:
         require(not state['status'] and not state['encoder'], 'render encoder already active')
         desc = vm.handle(rpd, PASS)
         array = desc['colorAttachments']
-        color = vm.handle(vm.handle(array, COLOR + 'Array')[0], COLOR)
+        colors = [vm.handle(p, COLOR) for p in vm.handle(array, COLOR + 'Array')]
+        targets = [color['texture'] for color in colors]
         depth = vm.handle(desc['depthAttachment'], DEPTH) if 'depthAttachment' in desc else {}
-        target = color['texture']
         z = depth.get('texture', 0)
         stencil=vm.handle(desc['stencilAttachment'],STENCIL) if 'stencilAttachment' in desc else {}
         if stencil.get('texture'):
             require(stencil['texture']==z and vm.handle(z,'MTLTexture')['pixelFormat']==260,
                     'only shared depth/stencil attachments supported')
-        require(target or z, 'missing render target')
+        require(any(targets) or z, 'missing render target')
         dimensions = set()
-        for ptr in (target, z):
+        for slot, ptr in enumerate([*targets, z]):
             if not ptr:continue
             tex = vm.handle(ptr, 'MTLTexture')
             require(tex['device'] == state['device'] and tex['usage'] & 4, 'invalid render target')
-            require((ptr==z)==(tex['pixelFormat'] in (252,260)), 'wrong attachment format')
+            require((slot == len(targets)) == (tex['pixelFormat'] in (252,260)), 'wrong attachment format')
             self._hold(cmd, ptr)
             dimensions.add((tex['width'],tex['height']))
         require(len(dimensions)==1, 'attachment dimensions differ')
-        if target:state['targets'].add(target)
-        start = Record(op=3, a=vm.metal_abi.textures.get(target), b=vm.metal_abi.textures.get(z))
-        start.args[:2] = color['loadAction'], color['storeAction']
-        start.floats[:4] = color['clearColor']
+        start = Record(op=3, b=vm.metal_abi.textures.get(z))
+        for slot, target in enumerate(targets):
+            if not target:
+                continue
+            state['targets'].add(target)
+            color = colors[slot]
+            record = Record(op=47, slot=slot) if slot else start
+            record.a = vm.metal_abi.textures[target]
+            record.args[:2] = color['loadAction'], color['storeAction']
+            record.floats[:4] = color['clearColor']
+            if slot:
+                state['records'].append(record)
         if z:
             start.args[3:7] = depth['loadAction'], depth['storeAction'], 7, 0
             start.floats[4] = depth['clearDepth']
@@ -419,10 +427,11 @@ class EncoderABI:
         self.presented += 1
         self.last = dict(width=desc['width'], height=desc['height'], draws=state['draws'],
                          records=len(records), status=state['status'], presented=self.presented,
-                         passes=[dict(color=bool(r.a),depth=bool(r.b)) for r in records if r.op==3],
+                         passes=[dict(color=bool(r.a or (i and records[i-1].op == 47)),depth=bool(r.b))
+                                 for i, r in enumerate(records) if r.op==3],
                          blitStatus=vm.metal_abi.blit_status,
                          clearColor=next((list(r.floats[:4]) for r in records
-                                          if r.op == 3 and r.a == vm.metal_abi.textures[target]), None))
+                                          if r.op in (3, 47) and r.a == vm.metal_abi.textures[target]), None))
         vm.trace.append('CAMetalDrawable presented %dx%d' % (desc['width'], desc['height']))
         return 0
 
@@ -451,7 +460,13 @@ class EncoderABI:
         if kind == PASS and value and op in ('colorAttachments','depthAttachment','stencilAttachment') and op in value:
             return value[op]
         if kind == COLOR + 'Array' and op == 'objectAtIndexedSubscript:':
-            require(args[0] < len(value), 'invalid render attachment')
+            require(0 <= args[0] < 8, 'invalid render attachment')
+            while len(value) <= args[0]:
+                child = self.vm.obj(COLOR, dict(texture=0, clearColor=(0.,0.,0.,0.),
+                                                 loadAction=0, storeAction=0))
+                value.append(child)
+                owned = self.vm.objc.owned_arrays
+                owned[p] = (*owned.get(p, ()), child)
             return value[args[0]]
         if kind in (COLOR,DEPTH,STENCIL):
             if kind==COLOR and op=='clearColor':return self.vm.kit._return_doubles(*value[op])

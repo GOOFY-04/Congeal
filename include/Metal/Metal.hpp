@@ -99,6 +99,13 @@ static_assert(sizeof(DrawPrimitivesIndirectArguments) == 16);
 static_assert(sizeof(DrawIndexedPrimitivesIndirectArguments) == 20);
 enum LoadAction : uint32_t { LoadActionDontCare, LoadActionLoad, LoadActionClear };
 enum StoreAction : uint32_t { StoreActionDontCare, StoreActionStore };
+enum ColorWriteMask : uint32_t {
+    ColorWriteMaskNone = 0, ColorWriteMaskAlpha = 1, ColorWriteMaskBlue = 2,
+    ColorWriteMaskGreen = 4, ColorWriteMaskRed = 8, ColorWriteMaskAll = 15
+};
+constexpr ColorWriteMask operator|(ColorWriteMask a, ColorWriteMask b) {
+    return ColorWriteMask(uint32_t(a) | uint32_t(b));
+}
 enum CullMode : uint32_t { CullModeNone, CullModeFront, CullModeBack };
 enum Winding : uint32_t { WindingClockwise, WindingCounterClockwise };
 enum SamplerMinMagFilter : uint32_t { SamplerMinMagFilterNearest, SamplerMinMagFilterLinear };
@@ -322,10 +329,12 @@ class VertexDescriptor final : public detail::Descriptor<VertexDescriptor> {
 };
 class RenderPipelineColorAttachmentDescriptor {
     friend class Device;
-    RMGraphics state_;
+    RMColorAttachment state_;
 
   public:
     void setPixelFormat(PixelFormat v) { state_.pixel = v; }
+    void setWriteMask(ColorWriteMask mask) { state_.writeMask = mask; }
+    ColorWriteMask writeMask() const { return ColorWriteMask(state_.writeMask); }
     void setBlendingEnabled(bool v) { state_.blend = v; }
     void setSourceRGBBlendFactor(BlendFactor v) { state_.srcRGB = v; }
     void setSourceAlphaBlendFactor(BlendFactor v) { state_.srcAlpha = v; }
@@ -339,7 +348,7 @@ class RenderPipelineDescriptor final : public detail::Descriptor<RenderPipelineD
     friend class Device;
     NS::SharedPtr<Function> vs_, fs_;
     NS::SharedPtr<VertexDescriptor> vd_;
-    detail::Table<RenderPipelineColorAttachmentDescriptor, 1> colors_;
+    detail::Table<RenderPipelineColorAttachmentDescriptor, 8> colors_;
 
   public:
     void setVertexFunction(Function *f) { vs_ = NS::RetainPtr(f); }
@@ -357,13 +366,14 @@ class RenderPassColorAttachmentDescriptor {
 
   public:
     void setTexture(Texture *t) { texture_ = NS::RetainPtr(t); }
+    Texture *texture() const { return texture_.get(); }
     void setLevel(UInteger level) { level_ = level; }
     void setLoadAction(LoadAction a) { load_ = a; }
     void setStoreAction(StoreAction a) { store_ = a; }
     void setClearColor(ClearColor c) { clear_ = c; }
 };
 class RenderPassDescriptor final : public detail::Descriptor<RenderPassDescriptor> {
-    detail::Table<RenderPassColorAttachmentDescriptor, 1> colors_;
+    detail::Table<RenderPassColorAttachmentDescriptor, 8> colors_;
 
   public:
     static RenderPassDescriptor *renderPassDescriptor() {

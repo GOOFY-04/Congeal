@@ -75,7 +75,13 @@ impl Active {
         Ok(())
     }
 }
-fn record(q: &Handle, cb: &rt::CommandBuffer, active: &mut Active, r: &Record) -> Result<()> {
+fn record(
+    q: &Handle,
+    cb: &rt::CommandBuffer,
+    active: &mut Active,
+    r: &Record,
+    extra_colors: &[Record],
+) -> Result<()> {
     use Op::*;
     let op = opcode(r.op)?;
     let a = r.args;
@@ -116,25 +122,36 @@ fn record(q: &Handle, cb: &rt::CommandBuffer, active: &mut Active, r: &Record) -
         Render => {
             active.idle()?;
             let mut pass = rt::RenderPassDescriptor::default();
-            if r.a.is_null() && r.b.is_null() {
+            if r.a.is_null() && r.b.is_null() && extra_colors.is_empty() {
                 return Err("render pass requires a color or depth texture".into());
             }
-            if !r.a.is_null() {
-                let c = &mut pass.color_attachments[0];
-                c.texture = Some(resource!(Texture, r.a).clone());
-                c.load_action = match a[0] {
+            let first = (!r.a.is_null()).then_some((0, r));
+            for (slot, color) in first
+                .into_iter()
+                .chain(extra_colors.iter().map(|c| (c.slot as usize, c)))
+            {
+                let c = pass
+                    .color_attachments
+                    .get_mut(slot)
+                    .ok_or("invalid color slot")?;
+                if c.texture.is_some() {
+                    return Err("duplicate color slot".into());
+                }
+                c.texture = Some(resource!(Texture, color.a).clone());
+                c.load_action = match color.args[0] {
                     0 => rt::LoadAction::DontCare,
                     1 => rt::LoadAction::Load,
                     2 => rt::LoadAction::Clear,
                     _ => return Err("invalid load action".into()),
                 };
-                c.store_action = match a[1] {
+                c.store_action = match color.args[1] {
                     0 => rt::StoreAction::DontCare,
                     1 => rt::StoreAction::Store,
                     _ => return Err("invalid store action".into()),
                 };
-                c.clear_color = rt::ClearColor::new(f[0], f[1], f[2], f[3]);
-                c.level = r.n(2)?;
+                let rgba = color.floats;
+                c.clear_color = rt::ClearColor::new(rgba[0], rgba[1], rgba[2], rgba[3]);
+                c.level = color.n(2)?;
             }
             if !r.b.is_null() {
                 let z = &mut pass.depth_attachment;
@@ -174,7 +191,9 @@ fn record(q: &Handle, cb: &rt::CommandBuffer, active: &mut Active, r: &Record) -
                 tests.depth_compare_function = r.n(5)?.try_into().map_err(describe)?;
                 tests.depth_write_enabled = a[6] != 0;
                 let state = q.ctx.dev.new_depth_stencil_state(&tests);
-                encoder.set_depth_stencil_state(Some(&state)).map_err(describe)?;
+                encoder
+                    .set_depth_stencil_state(Some(&state))
+                    .map_err(describe)?;
             }
             *active = Active::R(encoder);
             return Ok(());
@@ -356,12 +375,25 @@ pub unsafe extern "C" fn rm_record(queue: H, records: *const Record, count: usiz
             if records.is_null() || count > isize::MAX as usize / std::mem::size_of::<Record>() {
                 return Err("invalid record array".into());
             }
-            for (i, r) in std::slice::from_raw_parts(records, count)
-                .iter()
-                .enumerate()
-            {
-                record(q, &cb, &mut active, r)
+            let records = std::slice::from_raw_parts(records, count);
+            let mut begin = 0;
+            for (i, r) in records.iter().enumerate() {
+                if r.op == Op::RenderColor as u32 {
+                    active.idle()?;
+                    if !(1..=7).contains(&r.slot) || r.a.is_null() || i - begin >= 7 {
+                        return Err(format!("command {i}: invalid extra color attachment"));
+                    }
+                    continue;
+                }
+                if begin != i && r.op != Op::Render as u32 {
+                    return Err(format!("command {i}: expected Render after RenderColor"));
+                }
+                record(q, &cb, &mut active, r, &records[begin..i])
                     .map_err(|e| format!("command {i} (opcode {}): {e}", r.op))?;
+                begin = i + 1;
+            }
+            if begin != records.len() {
+                return Err("missing Render after RenderColor".into());
             }
         }
         active.idle()?;
