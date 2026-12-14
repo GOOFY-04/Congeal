@@ -31,7 +31,8 @@ try {
         & ar.exe rcs dist/lib/libReverseMoltenCpp.a target/Metal-gnu.o
         Confirm-CompilerExitCode 'MinGW archive'
         if(Test-Path -LiteralPath 'examples/Studio.cpp'){
-            & g++.exe -std=c++17 -O2 -Wall -Wextra -Iinclude examples/Studio.cpp -Ldist/lib -lReverseMoltenCpp -lreverse_molten -static -o dist/bin/Studio-gnu.exe
+            # A previous MSVC build may have left an older reverse_molten.lib in the same directory.
+            & g++.exe -std=c++17 -O2 -Wall -Wextra -Iinclude examples/Studio.cpp dist/lib/libReverseMoltenCpp.a dist/lib/libreverse_molten.dll.a -static -o dist/bin/Studio-gnu.exe
             Confirm-CompilerExitCode 'MinGW Studio'
         }
     }
