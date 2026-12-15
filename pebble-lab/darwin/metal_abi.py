@@ -35,6 +35,10 @@ def slices(desc):
 BLIT = 'MTLBlitCommandEncoder'
 UPLOAD = ('copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:'
           'sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:')
+COPY_IMAGE = ('copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:'
+              'toTexture:destinationSlice:destinationLevel:destinationOrigin:')
+DOWNLOAD = ('copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:'
+            'toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:')
 
 
 @Done
@@ -58,6 +62,7 @@ class MetalABI:
         vm.abi.ref_offsets[staged] = (0,)
         self.textures = {}
         self.texture_sizes = {}
+        self.texture_views_created = 0
         self.heaps={}
         self.placements={}
         self.heap_bytes=0
@@ -87,6 +92,7 @@ class MetalABI:
             ('texture_layers', P, [P, U, U, U, U, U, U, U]),
             ('texture_requirements',B,[P]+[U]*8+[ct.POINTER(Q)]),
             ('texture_typed',P,[P]+[U]*8),
+            ('texture_view',P,[P]+[U]*6),
             ('buffer_requirements',B,[P,Q,Q,ct.POINTER(Q)]),
             ('private_heap',P,[P,Q]),
             ('heap_buffer',P,[P,Q,Q]),
@@ -109,7 +115,8 @@ class MetalABI:
     def close(self):
         for ptr in tuple(self.buffers):
             self.release_buffer(ptr)
-        for ptr in tuple(self.textures):
+        # Release views before their parent textures, including nested views.
+        for ptr in reversed(tuple(self.textures)):
             self.release_texture(ptr)
         for ptr in tuple(self.heaps):
             self.release_heap(ptr)
@@ -275,12 +282,45 @@ class MetalABI:
             vm.metal.destroy(handle)
             raise
 
+    def _texture_view(self, parent, pixel, kind, level, levels, layer, layers):
+        vm = self.vm
+        src = vm.handle(parent, 'MTLTexture')
+        require(parent in self.textures and len(self.textures) < 1024, 'invalid view parent or texture limit')
+        require(pixel in FORMATS and kind in (2, 3, 5, 6), 'unsupported view format or type')
+        # ARM64 NSRange members are 64-bit. Validate before narrowing to the C ABI.
+        require(0 <= level and 0 < levels and level + levels <= src['mipmapLevelCount'],
+                'invalid view level range')
+        require(0 <= layer and 0 < layers and layer + layers <= slices(src),
+                'invalid view slice range')
+        require((kind != 2 or layers == 1) and (kind != 5 or layers == 6)
+                and (kind != 6 or layers % 6 == 0), 'incompatible view slice count')
+        desc = dict(src, pixelFormat=pixel, textureType=kind, mipmapLevelCount=levels,
+                    width=max(1, src['width'] >> level), height=max(1, src['height'] >> level),
+                    arrayLength=layers // 6 if kind in (5, 6) else layers,
+                    parentTexture=parent, parentRelativeLevel=level, parentRelativeSlice=layer)
+        handle = vm.metal.checked(self.lib.rm_texture_view(
+            self.textures[parent], pixel, kind, level, levels, layer, layers))
+        try:
+            ptr = vm.obj('MTLTexture', desc)
+            self.devices[ptr] = vm.ref(src['device'], 1)
+            vm.ref(parent, 1)
+            self.textures[ptr] = handle
+            self.texture_sizes[ptr] = 0  # The backing allocation is charged to the root.
+            self.texture_views_created += 1
+            return ptr
+        except BaseException:
+            vm.metal.destroy(handle)
+            raise
+
     def release_texture(self, ptr):
         if ptr in self.textures:
+            parent = self.vm.handle(ptr, 'MTLTexture').get('parentTexture')
             self.vm.metal.destroy(self.textures.pop(ptr))
             self.texture_bytes -= self.texture_sizes.pop(ptr)
             self._unplace(ptr)
             self.vm.ref(self.devices.pop(ptr), -1)
+            if parent:
+                self.vm.ref(parent, -1)
 
     def _region(self, texture, region, level, address, pitch, write, layer=0, image_pitch=0):
         # MTLRegion is a six-word aggregate passed indirectly on Darwin ARM64.
@@ -425,6 +465,40 @@ class MetalABI:
             vm.encoder._hold(cmd,tex)
             records.append(Record(op=10,a=self.textures[tex]))
             return 0
+        if op in (COPY_IMAGE, DOWNLOAD):
+            tex, layer, level, origin, size, target = args[:6]
+            tail = struct.unpack('<3Q', vm.uc.mem_read(vm.uc.reg_read(SP), 24))
+            xyz = struct.unpack('<3Q', vm.uc.mem_read(origin, 24))
+            w, h, depth = struct.unpack('<3Q', vm.uc.mem_read(size, 24))
+
+            def place(t, m, s, pos):
+                x, y, z = pos
+                desc = vm.handle(t, 'MTLTexture')
+                require(t in self.textures and desc['device'] == state['device'], 'bad blit texture')
+                require(m < desc['mipmapLevelCount'] and s < slices(desc), 'bad blit subresource')
+                require(w and h and depth == 1 and not z and
+                        x+w <= max(1, desc['width'] >> m) and y+h <= max(1, desc['height'] >> m),
+                        'bad blit extent')
+                return (*pos, m, s)
+
+            src = place(tex, level, layer, xyz)
+            if op == COPY_IMAGE:
+                dst_layer, dst_level, dst_origin = tail
+                dst = place(target, dst_level, dst_layer, struct.unpack('<3Q', vm.uc.mem_read(dst_origin, 24)))
+                rec = Record(op=7, a=self.textures[tex], b=self.textures[target])
+                rec.args[:] = *src, *dst, w, h
+            else:
+                off, pitch, image_pitch = tail
+                buf = vm.handle(target, 'MTLBuffer')
+                row, rows, _ = layout(vm.handle(tex, 'MTLTexture')['pixelFormat'], w, h)
+                require(buf['device'] == state['device'] and target in self.buffers and pitch >= row
+                        and off + pitch * (rows-1) + row <= buf['length'], 'bad download range')
+                rec = Record(op=9, a=self.textures[tex], b=self.buffers[target]['handle'])
+                rec.args[:11] = off, pitch, image_pitch, w, h, depth, *src
+            vm.encoder._hold(cmd, tex)
+            vm.encoder._hold(cmd, target)
+            records.append(rec)
+            return 0
         if op != UPLOAD:
             return NotImplemented
         # Darwin arm64 passes MTLSize and MTLOrigin indirectly. The last
@@ -558,6 +632,13 @@ class MetalABI:
         if kind in ('MTLTextureDescriptor', 'MTLTexture') and isinstance(value, dict) and op in value:
             return value[op]
         if kind == 'MTLTexture':
+            if op == 'newTextureViewWithPixelFormat:textureType:levels:slices:':
+                return self._texture_view(receiver, *args[:6])
+            if op == 'newTextureViewWithPixelFormat:':
+                return self._texture_view(receiver, args[0], value.get('textureType', 2),
+                                          0, value['mipmapLevelCount'], 0, slices(value))
+            if op in ('parentTexture', 'parentRelativeLevel', 'parentRelativeSlice'):
+                return 0  # View properties are returned by the descriptor lookup above.
             if op == 'arrayLength':
                 return value.get(op, 1)
             if op == 'textureType':

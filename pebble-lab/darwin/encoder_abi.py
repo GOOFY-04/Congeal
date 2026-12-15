@@ -49,6 +49,8 @@ class EncoderABI:
         self.submissions=0
         self.completed_draws=0
         self.completed_dispatches=0
+        self.on_complete = None
+        self.on_present = None
         self.drawables = {}
 
     def close(self):
@@ -228,6 +230,15 @@ class EncoderABI:
             record=Record(op=20,a=vm.metal_abi.buffers[buf]['handle'])
             record.args[0]=off
             record.args[1:4]=triple(threads)
+        elif op == 'memoryBarrierWithResources:count:':
+            address, count = args[:2]
+            require(0 < count <= 4096 and address, 'invalid compute barrier list')
+            for (ptr,) in struct.iter_unpack('<Q', vm.uc.mem_read(address, count * 8)):
+                kind = vm.objects.get(ptr, (None,))[0]
+                require(kind in ('MTLTexture', 'MTLBuffer'), 'invalid compute barrier resource')
+                resource(ptr, kind)
+            # The backend's encoder-wide compute barrier covers this resource subset.
+            record = Record(op=21)
         elif op=='memoryBarrierWithScope:':record=Record(op=21)
         else:return NotImplemented
         records.append(record)
@@ -404,6 +415,8 @@ class EncoderABI:
             vm.metal.checked(lib.rm_wait(cb, False))
             state['status'] = lib.rm_status(cb)
             require(state['status'] == 4, 'GPU render command did not complete')
+        if self.on_complete:
+            self.on_complete(state)
         if state['present']:self._present(state['present'],state)
         self._cancel(cmd)
         self.submissions+=1
@@ -433,6 +446,8 @@ class EncoderABI:
                          clearColor=next((list(r.floats[:4]) for r in records
                                           if r.op in (3, 47) and r.a == vm.metal_abi.textures[target]), None))
         vm.trace.append('CAMetalDrawable presented %dx%d' % (desc['width'], desc['height']))
+        if self.on_present:
+            self.on_present(self.last, raw)
         return 0
 
     def send(self, p, op, args):

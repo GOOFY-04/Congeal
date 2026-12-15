@@ -573,6 +573,20 @@ pub unsafe extern "C" fn rm_heap_buffer(h: H, offset: u64, len: u64) -> *mut Han
         Ok(pack(&h.ctx, Object::Buffer(b, block.clone())))
     })
 }
+// Mirror the runtime's shader reachability for both images and their views.
+// Empty usage means unknown. A depth-only attachment needs no descriptor index.
+fn texture_lease(ctx: &Context, pixel: rt::PixelFormat, usage: rt::TextureUsage) -> Result<Option<Lease>> {
+    use rt::TextureUsage as U;
+    let reached = usage.is_empty()
+        || usage.intersects(U::SHADER_READ | U::SHADER_WRITE | U::BLOCK_WRITES_ONLY)
+        || (usage.contains(U::RENDER_TARGET) && !metal::format::is_depth_stencil(pixel));
+    if reached {
+        Ok(Some(ctx.textures.take(1).ok_or("texture indices exhausted")?))
+    } else {
+        Ok(None)
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rm_heap_texture(
     h: H, offset: u64, pixel: u32, width: u32, height: u32, usage: u32, levels: u32, layers: u32,
@@ -582,11 +596,7 @@ pub unsafe extern "C" fn rm_heap_texture(
         let h = get(h)?;
         let (block, range) = private_range(h)?;
         let desc = texture_desc(pixel, width, height, usage, 2, levels, layers, kind)?;
-        let lease = if usage == 4 && matches!(pixel, 252 | 260) {
-            None
-        } else {
-            Some(h.ctx.textures.take(1).ok_or("texture indices exhausted")?)
-        };
+        let lease = texture_lease(&h.ctx, desc.pixel_format, desc.usage)?;
         let index = lease.as_ref().map(|l| l.ids[0]);
         let t = h.ctx.dev.new_heap_texture(&desc, index, range, offset).map_err(describe)?;
         let handle = with_lease(&h.ctx, Object::Texture(t), lease);
@@ -609,20 +619,32 @@ pub unsafe extern "C" fn rm_texture_typed(
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
         let desc = texture_desc(pixel, width, height, usage, storage, levels, layers, kind)?;
-        // Render-target-only depth and combined depth/stencil attachments
-        // have no shader binding. Sampled depth still needs an index.
-        if usage == 4 && (pixel == rt::PixelFormat::Depth32Float as u32
-            || pixel == rt::PixelFormat::Depth32FloatStencil8 as u32) {
-            let t = h.ctx.dev.new_texture(&desc, None).map_err(describe)?;
-            return Ok(pack(&h.ctx, Object::Texture(t)));
-        }
-        let lease = h.ctx.textures.take(1).ok_or("texture indices exhausted")?;
-        let t = h
-            .ctx
-            .dev
-            .new_texture(&desc, Some(lease.ids[0]))
-            .map_err(describe)?;
-        Ok(with_lease(&h.ctx, Object::Texture(t), Some(lease)))
+        let lease = texture_lease(&h.ctx, desc.pixel_format, desc.usage)?;
+        let index = lease.as_ref().map(|l| l.ids[0]);
+        let t = h.ctx.dev.new_texture(&desc, index).map_err(describe)?;
+        Ok(with_lease(&h.ctx, Object::Texture(t), lease))
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_texture_view(
+    h: H, pixel: u32, kind: u32, base_level: u32, level_count: u32, base_slice: u32, slice_count: u32,
+) -> *mut Handle {
+    ffi(ptr::null_mut(), || {
+        let h = get(h)?;
+        let Object::Texture(parent) = &h.obj else {
+            return Err("texture view requires a texture".into());
+        };
+        let levels = base_level..base_level.checked_add(level_count).ok_or("level range overflow")?;
+        let slices = base_slice..base_slice.checked_add(slice_count).ok_or("slice range overflow")?;
+        let pixel = pixel.try_into().map_err(describe)?;
+        let kind = kind.try_into().map_err(describe)?;
+        let lease = texture_lease(&h.ctx, pixel, parent.descriptor().usage)?;
+        let index = lease.as_ref().map(|l| l.ids[0]);
+        let t = parent.new_texture_view(pixel, kind, levels, slices, index).map_err(describe)?;
+        let handle = with_lease(&h.ctx, Object::Texture(t), lease);
+        // Heap allocations must also survive the destruction of the parent's C handle.
+        (*handle)._heap = h._heap.clone();
+        Ok(handle)
     })
 }
 #[no_mangle]

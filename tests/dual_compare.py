@@ -1,0 +1,89 @@
+"""Offline negative controls for the two-host comparator. No SSH or GPU needed."""
+
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import compare_metal as dual  # noqa: E402
+
+
+def fixture(version):
+    return b"".join(data for _, _, data in dual.expected(version, "all"))
+
+
+class ReadbackTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.windows = fixture(230)
+        cls.mac = cls.windows + fixture(300)
+
+    def failures(self, mac, windows):
+        return {c["check"]: c for c in dual.evaluate(mac, windows, "all") if c["mismatches"]}
+
+    def test_equal_wrong_pixels(self):
+        # Comparing only the two GPUs would miss the same rendering bug on both.
+        x, y = 1200, 37
+        i = 128 * 16 + (y * 1920 + x) * 4
+        tampered = bytearray(self.windows)
+        tampered[i] = 1
+        other = bytearray(self.mac)
+        other[i] = other[i + len(tampered)] = 1
+        failures = self.failures(other, tampered)
+        self.assertEqual(len(failures), 3)
+        for failure in failures.values():
+            self.assertEqual(failure["mismatches"], 1)
+            self.assertEqual(failure["first"]["x"], x)
+            self.assertEqual(failure["first"]["y"], y)
+
+    def test_sampler_and_heap(self):
+        data = bytearray(self.windows)
+        data[3 * 16 + 8] ^= 1
+        data[-1] ^= 1
+        failures = self.failures(self.mac, data)
+        self.assertEqual(len(failures), 6)
+        for prefix in ("windows.230", "windows.230-mac.230", "windows.230-mac.300"):
+            self.assertEqual(failures[prefix + ".nested.nearest"]["first"]["index"], 3)
+            self.assertEqual(failures[prefix + ".views.heap_release"]["first"]["index"], 3)
+
+    def test_compiler_version(self):
+        failures = self.failures(self.windows * 2, self.windows)
+        self.assertEqual(set(failures), {"mac.300.indirect.msl"})
+
+    def test_truncated_and_extra_bytes(self):
+        for mac in (self.mac[:-1], self.mac + b"\0"):
+            with self.assertRaises(RuntimeError):
+                self.failures(mac, self.windows)
+        with self.assertRaises(RuntimeError):
+            dual.evaluate(self.mac, self.windows, "all", xcode=True)
+
+    def test_manifest_and_library(self):
+        source, library = b"fixture", b"MTLBfixture"
+        row = dict(
+            file=dual.XCODE_LIB,
+            version="3.0",
+            source="tests/indirect.metal",
+            fastMath=True,
+            sha256=hashlib.sha256(source).hexdigest(),
+            librarySha256=hashlib.sha256(library).hexdigest(),
+        )
+        manifest = json.dumps(dict(schema=1, libraries=[row])).encode()
+        digest = hashlib.sha256(manifest).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "manifest.json").write_bytes(manifest)
+            (path / dual.XCODE_LIB).write_bytes(library)
+            self.assertEqual(dual.xcode_library(path, digest, source), library)
+            for sha, src in (("0" * 64, source), (digest, source + b"x")):
+                with self.assertRaises(RuntimeError):
+                    dual.xcode_library(path, sha, src)
+            (path / dual.XCODE_LIB).write_bytes(library + b"x")
+            with self.assertRaises(RuntimeError):
+                dual.xcode_library(path, digest, source)
+
+
+if __name__ == "__main__":
+    unittest.main()
