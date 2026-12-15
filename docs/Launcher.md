@@ -68,6 +68,14 @@ The tested Xcode 16.4 set produced the same 1920 × 1080 image with MSL 2.3 and 
 
 ## Geekbench Metal
 
+The [local validation summary](Geekbench-Metal.json) includes SHA-256 digests of the macOS archives, ARM64 executables, workload files and runtime components. All three tested versions listed the selected RTX 4060 Laptop GPU and exited with code 0 in device enumeration mode.
+
+Two runs of **6.7.1** each reached result handling after all [eight compute workloads](https://www.geekbench.com/doc/geekbench6-gpu-compute-workloads.pdf). Each completed 6,306 Metal command buffers and 34,550 dispatches. The bridge accepted 896 runtime library requests across 12 distinct source hashes with no pipeline failures or language version fallback. The guest then tried to upload results. Its worker and parent returned 255 after the offline error. No official score is available.
+
+The two runs used the stock Unicorn wheel and the optional vector engine. All 3,291 managed upload records matched, as did inline compute data in all 3,699 submissions with inline bindings. The dispatch grids matched in 5,528 of 6,066 compute submissions. Of 660 synchronized buffers, 540 matched byte for byte by hash. Differences occurred in Horizon Detection, Feature Matching and Particle Physics. A separate repeat using the same vector engine also produced different hashes. The comparison intentionally fails on these differences. The cause is unresolved. Native numerical parity has not been established. The timings include hashing, warm caches and concurrent host activity.
+
+### Run the original command-line app
+
 Obtain your own macOS build from Primate Labs ([Geekbench 6](https://www.geekbench.com/legacy/), [Geekbench 7](https://www.geekbench.com/download/mac/)). Extract the complete bundle with its Resources directory. The example assumes it is in the working directory. Set `$app` to your copy of either version.
 
 ```powershell

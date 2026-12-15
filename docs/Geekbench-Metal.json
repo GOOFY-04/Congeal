@@ -1,0 +1,209 @@
+{
+  "schema": 1,
+  "host": "Windows x64",
+  "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "backend": "Vulkan",
+  "guest": "macOS ARM64",
+  "guestNetwork": false,
+  "score": null,
+  "backendSha256": "444fff52595daf22efc4200afbf5fbc7052463b68ab6fb1500decd22ff41fc20",
+  "libcxxSha256": "8efb4eeb3f8dc067cc2b78822d1c2112c57dce875ebb34ea297b3df21c01b3ae",
+  "engine": "Unicorn 2.1.4",
+  "engineSha256": {
+    "vectors": "8e74f79b003d7e5d1739be8d4971a4e5b9185c2939d862399554edbe8662d4e8",
+    "wheel": "010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1"
+  },
+  "packages": {
+    "6.7.1": {
+      "archiveSha256": "0cceb31fce4f40af265292c3ffe050ceb509aeabe647240dde73842e62401008",
+      "parentArm64Sha256": "b6cdffb58f336a5339ebddfee62ea32416fa181fd4b21690519ef456130a07d4",
+      "resourcesSha256": {
+        "geekbench6": "f82d24a42623019d4c1b349636278409b271e4384ffbb1293d6072dd90a1895c",
+        "geekbench_aarch64": "eadf81b27b00db097785f798b25019a0529d86b4521217f3141d59970be1e9be",
+        "geekbench-workload.plar": "9c31be18bc5fd6aad6e8992c1c84562596d49f291140816626719027b563e614",
+        "geekbench.plar": "37147119620bd912d4140478f46faf9ed89b63281866d7c977765949c1edc2b3"
+      },
+      "parentFixups": "dyld",
+      "workerFixups": "dyld",
+      "deviceList": {
+        "outcome": "device-listed",
+        "exitCode": 0,
+        "dispatches": 0
+      }
+    },
+    "7.1.0": {
+      "archiveSha256": "9361240d2cf448d5f0833d8b86aa323b9ff5d2a8f73f3cd81b321271fe4a18a8",
+      "parentArm64Sha256": "e260038905e113ae825af32bf47330cc3ce461cdfecc38721826dc2b81e491b9",
+      "resourcesSha256": {
+        "geekbench7": "9b94cac80170812d8d1f2429c1c4879a209eba5e7ef1c207ef3b16f89610204b",
+        "geekbench_aarch64": "3a6ce8c66aaa6047f05147baf5963a947c5938518faaa1bf09fca0a05d1118f6",
+        "geekbench-workload.plxr": "0f7f578005775cb934272c0bf4837f730e680d66891d56764d0ebb2f1adb2bcf",
+        "geekbench.plxr": "a390a930275370c3c9db690e43f159593b0a204e01714102cab2aa4189f36bd1"
+      },
+      "parentFixups": "chained",
+      "workerFixups": "chained",
+      "deviceList": {
+        "outcome": "device-listed",
+        "exitCode": 0,
+        "dispatches": 0
+      }
+    },
+    "7.1.2": {
+      "archiveSha256": "7d667fad2c30cf762daa93d933f34881f6f171e77f40a8deb14ba9c5a692d52f",
+      "parentArm64Sha256": "073bea0a94f2558fe2269c90fbe6e6c482e3b4cb7eb12f7e0fbbe664d5307c6c",
+      "resourcesSha256": {
+        "geekbench7": "e0d5327f274e347efb238dd287b20f1fd4ec1421fb79f79ae43d47d8244fa369",
+        "geekbench_aarch64": "a49fedbe51c3ed977366bd1c871f1f74863dbb99b88fa3f3c6e4b7da73f45f86",
+        "geekbench-workload.plxr": "0f7f578005775cb934272c0bf4837f730e680d66891d56764d0ebb2f1adb2bcf",
+        "geekbench.plxr": "e96081b6c1530d63ce2e8b5ced0a4d98dd4f96b9e74d7ca670b930dec2d5e613"
+      },
+      "parentFixups": "chained",
+      "workerFixups": "chained",
+      "deviceList": {
+        "outcome": "device-listed",
+        "exitCode": 0,
+        "dispatches": 0
+      }
+    }
+  },
+  "runs": [
+    {
+      "version": "6.7.1",
+      "engine": "vectors",
+      "runtimeRevision": "37d973e4ee6913e863b087b62d68d4d695e3a319",
+      "outcome": "workloads-complete-offline",
+      "reachedResults": true,
+      "deniedNetworkCalls": 1,
+      "guestExitCode": 255,
+      "score": null,
+      "elapsedSeconds": 699.109,
+      "backendSeconds": 35.046233,
+      "submissions": 6306,
+      "backendBatches": 10826,
+      "dispatches": 34550,
+      "cpuEncodedIndirectDispatches": 0,
+      "computePipelines": 3362,
+      "pipelineFailures": 0,
+      "mslVersions": {
+        "2.3": 896
+      },
+      "acceptedLibraries": 896,
+      "distinctSources": 12,
+      "diskCacheHits": 12,
+      "versionFallbacks": 0,
+      "managedUploadBytes": 7069917348,
+      "managedReadbackBytes": 4535078080,
+      "hashedBuffers": 660,
+      "managedSha256": "aabcb32c16666384c460181a6d566c6b4f475daa50d53aa2e469798e61af004e"
+    },
+    {
+      "version": "6.7.1",
+      "engine": "wheel",
+      "runtimeRevision": "37d973e4ee6913e863b087b62d68d4d695e3a319",
+      "outcome": "workloads-complete-offline",
+      "reachedResults": true,
+      "deniedNetworkCalls": 1,
+      "guestExitCode": 255,
+      "score": null,
+      "elapsedSeconds": 964.906,
+      "backendSeconds": 28.762282,
+      "submissions": 6306,
+      "backendBatches": 10826,
+      "dispatches": 34550,
+      "cpuEncodedIndirectDispatches": 0,
+      "computePipelines": 3362,
+      "pipelineFailures": 0,
+      "mslVersions": {
+        "2.3": 896
+      },
+      "acceptedLibraries": 896,
+      "distinctSources": 12,
+      "diskCacheHits": 12,
+      "versionFallbacks": 0,
+      "managedUploadBytes": 7069917348,
+      "managedReadbackBytes": 4535078080,
+      "hashedBuffers": 660,
+      "managedSha256": "a04ab6bef9a1a970ff3cdad84ebf32d3ba0d962c01554113ef75068d10ebbfe5"
+    }
+  ],
+  "comparison671": {
+    "runs": [0, 1],
+    "values": [
+      "matching",
+      "compared"
+    ],
+    "readbackDigestMatches": false,
+    "totals": {
+      "uploads": [3291, 3291],
+      "readbacks": [540, 660],
+      "grids": [5528, 6066],
+      "inline": [3699, 3699]
+    },
+    "workloads": [
+      {
+        "workload": "Background Blur",
+        "dispatches": 8246,
+        "uploads": [374, 374],
+        "readbacks": [20, 20],
+        "grids": [1262, 1438],
+        "inline": [1064, 1064]
+      },
+      {
+        "workload": "Face Detection",
+        "dispatches": 8594,
+        "uploads": [467, 467],
+        "readbacks": [60, 60],
+        "grids": [1185, 1342],
+        "inline": [875, 875]
+      },
+      {
+        "workload": "Horizon Detection",
+        "dispatches": 3043,
+        "uploads": [123, 123],
+        "readbacks": [20, 60],
+        "grids": [641, 661],
+        "inline": [580, 580]
+      },
+      {
+        "workload": "Edge Detection",
+        "dispatches": 1981,
+        "uploads": [21, 21],
+        "readbacks": [20, 20],
+        "grids": [381, 401],
+        "inline": [380, 380]
+      },
+      {
+        "workload": "Gaussian Blur",
+        "dispatches": 682,
+        "uploads": [42, 42],
+        "readbacks": [20, 20],
+        "grids": [161, 161],
+        "inline": [140, 140]
+      },
+      {
+        "workload": "Feature Matching",
+        "dispatches": 6399,
+        "uploads": [2159, 2159],
+        "readbacks": [380, 440],
+        "grids": [1716, 1841],
+        "inline": [480, 480]
+      },
+      {
+        "workload": "Stereo Matching",
+        "dispatches": 863,
+        "uploads": [63, 63],
+        "readbacks": [20, 20],
+        "grids": [141, 161],
+        "inline": [140, 140]
+      },
+      {
+        "workload": "Particle Physics",
+        "dispatches": 4742,
+        "uploads": [42, 42],
+        "readbacks": [0, 20],
+        "grids": [41, 61],
+        "inline": [40, 40]
+      }
+    ]
+  }
+}
