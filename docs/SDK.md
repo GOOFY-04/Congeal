@@ -1,10 +1,20 @@
 # Congeal C++ SDK
 
-The SDK exposes a C++17 subset of Metal and Foundation on Windows x64. The package and binary names retain `ReverseMolten` so existing integrations continue to work. Start with the [Studio walkthrough](../README.md#run-the-studio-example).
+Congeal was originally named ReverseMolten. The SDK exposes a C++17 subset of Metal and Foundation on Windows x64. Existing applications can keep the `ReverseMolten` CMake package, `reverse_molten.dll` and `rm_*` exports.
+
+## Run Studio from the SDK
+
+Use a Vulkan 1.3 driver that meets the [backend requirements](https://github.com/steelbrain/metal2vulkan/tree/be289d6d80ebe0f837402283ef1805ba4ab09677/crates/metal2vulkan-runtime#floor). Run the following command from the SDK root, which is `dist/` in a source checkout.
+
+```powershell
+.\bin\Studio-gnu.exe .\bin\Studio.metallib .\Studio.bmp
+```
+
+For the MSVC build, use `Studio.exe` in place of `Studio-gnu.exe`. The program renders offscreen and overwrites `Studio.bmp`. A build made with `-SkipShaders` needs a matching library supplied separately.
 
 ## Build options
 
-Run `.\build.ps1` in the repository root. The default build produces both C++ front ends. Choose `-Frontend GNU` for MinGW-w64 or `-Frontend MSVC` for Visual Studio 2022 with the x64 C++ tools. The Rust backend uses `stable-x86_64-pc-windows-gnu` in both cases. Use `-Offline` once Cargo dependencies are cached. Use `-SkipShaders` if you already have a compatible library and want to skip compiling the Studio shader.
+To build from source, follow the [repository walkthrough](https://github.com/GOOFY-04/Congeal#run-the-studio-example). Run `.\build.ps1` in the repository root. The default build produces both C++ front ends. Choose `-Frontend GNU` for MinGW-w64 or `-Frontend MSVC` for Visual Studio 2022 with the x64 C++ tools. The Rust backend uses `stable-x86_64-pc-windows-gnu` in both cases. Use `-Offline` once Cargo dependencies are cached. Use `-SkipShaders` to omit the Studio shader build.
 
 The build generates the following files under `dist/`.
 
@@ -60,3 +70,13 @@ If recording or submission fails, `commit()` throws and no completion notificati
 Create an `NS::AutoreleasePool` on each calling thread and drain nested pools in reverse order each frame. Use `NS::TransferPtr` for owned `new`, `alloc` or `Create` results and `NS::RetainPtr` for objects that must survive a pool. Synchronize CPU access to shared storage. Private buffers return a null pointer from `contents()`. Wait for outstanding GPU work and release resources before exiting.
 
 `RMRecord` contains process-local pointers. It cannot be serialized or sent over a network.
+
+## Preparing a release
+
+The [MIT License](../LICENSE) covers original Congeal code except for the AIR patch. The Rust backend incorporates metal2vulkan and the modified AIR translator under [LGPL-3.0-or-later](../licenses/LICENSE-LGPL-3.0). That code is linked into `reverse_molten.dll`. The [third-party notices](../THIRD_PARTY.md) describe separate terms for dependencies and demo assets.
+
+Run `python tests/sdk_docs.py` from the source checkout to check the SDK's local links and compare packaged notices with the originals. This uses a temporary directory and requires PowerShell. It leaves existing SDK builds untouched.
+
+1. **Source release.** Identify the exact source revision. Retain the license texts, change notices, Rust manifests and lockfile, AIR modifications and build scripts. The public tree references upstream dependencies by revision. A Git archive of this tree alone omits those dependency sources.
+2. **Binary SDK.** Build in a fresh checkout and record the commit, toolchains and build options. Incremental builds can leave older executables, checksums and shader libraries in `dist/`. Check the file list and run the packaged example for every included front end. The SDK contains the example source and dependency notices. Its contents alone cannot rebuild the backend.
+3. **Rebuild and relink.** When distributing a binary, make the matching library sources, changes, application code and build instructions available together so recipients can rebuild the DLL with a modified library. Include the pinned upstream sources and check that the documented build works with them. Preserve the [GPLv3](../licenses/LICENSE-GPL-3.0) and [LGPLv3](../licenses/LICENSE-LGPL-3.0) texts and review LGPL section 4 and GPL section 6 for the distribution method. Keep third-party toolchains, application bundles and game assets outside the SDK.

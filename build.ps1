@@ -14,19 +14,13 @@ try {
     if($Offline){$flags += '--offline'}
     & cargo +stable-x86_64-pc-windows-gnu @flags
     Confirm-CompilerExitCode 'Vulkan backend'
-    foreach($dir in 'dist/bin','dist/lib','dist/include','dist/examples','dist/licenses'){
+    foreach($dir in 'dist/bin','dist/lib','dist/include','dist/examples'){
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
     Copy-Item -LiteralPath 'target/release/reverse_molten.dll' -Destination 'dist/bin/' -Force
     Copy-Item -Path 'include/*' -Destination 'dist/include' -Recurse -Force
     if(Test-Path -LiteralPath 'examples'){Copy-Item -Path 'examples/*' -Destination 'dist/examples/' -Force}
-    Copy-Item -Path 'licenses/*' -Destination 'dist/licenses' -Force
-    foreach($doc in 'README.md','LICENSE','THIRD_PARTY.md','ReverseMoltenConfig.cmake','Cargo.lock'){
-        if(Test-Path -LiteralPath $doc){Copy-Item -LiteralPath $doc -Destination 'dist/' -Force}
-    }
-    New-Item -ItemType Directory -Path 'dist/docs/media' -Force | Out-Null
-    Copy-Item -LiteralPath 'docs/SDK.md' -Destination 'dist/docs/' -Force
-    Copy-Item -Path 'docs/media/*-LICENSE.txt' -Destination 'dist/docs/media/' -Force
+    Copy-Item -LiteralPath 'ReverseMoltenConfig.cmake' -Destination 'dist/' -Force
     if($Frontend -ne 'MSVC'){
         Copy-Item -LiteralPath 'target/release/libreverse_molten.dll.a' -Destination 'dist/lib/' -Force
         & g++.exe -std=c++17 -O2 -Wall -Wextra -Iinclude -c src/Metal.cpp -o target/Metal-gnu.o
@@ -52,5 +46,6 @@ try {
         & (Join-Path $MetalBin 'metallib.exe') target/Studio.air -o dist/bin/Studio.metallib
         Confirm-CompilerExitCode 'Metal library'
     }
-    Write-Output "ReverseMolten SDK: $PSScriptRoot\dist"
+    & .\tools\stage_sdk_docs.ps1
+    Write-Output 'Congeal SDK (ReverseMolten CMake package) built in dist/'
 } finally { Pop-Location }
