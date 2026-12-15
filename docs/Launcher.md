@@ -125,6 +125,8 @@ python.exe -B tests/launcher.py
 
 The parent tests legacy dyld fixups and the child uses chained fixups. The child checks specialization, reflection, a no-copy guest address, a four-byte update after encoding, two GPU readbacks of 4,096 values, a completion handler and the buffer deallocator. It also confirms a disconnected Foundation client returns no response. The harness checks bundle resource reads from Foundation, separation of host and guest environments, successful and nonzero child exits and unchanged inputs. An independent Python calculation verifies the digest of both GPU outputs.
 
+A second pass checks three CPU-encoded [indirect compute commands](https://developer.apple.com/documentation/metal/mtlindirectcomputecommand), a direct dispatch and three independent readbacks. Congeal expands a fixed range of indirect commands at commit. Serial encoders preserve range barriers, explicit command barriers, buffer bindings and pipeline inheritance. This subset does not support GPU-generated commands, GPU-selected ranges or indirect render command buffers. The launcher reports completed indirect dispatches in `cpuEncodedIndirectDispatches` as a subset of `dispatches`.
+
 ## Optional CPU acceleration
 
 The default engine is the separately installed Unicorn 2.1.4 wheel. On x86-64-v3 hosts, an optional local AArch64-only build can reduce guest CPU time. This build requires CMake, Ninja, MinGW-w64 GCC, Git for Windows with its Unix tools, curl, tar and Python. Keep the binaries on a compatible machine.

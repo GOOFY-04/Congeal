@@ -39,6 +39,8 @@ ATTR = 'MTLVertexAttributeDescriptor'
 LAYOUT = 'MTLVertexBufferLayoutDescriptor'
 
 DEFAULTS = {
+    'MTLIndirectCommandBufferDescriptor': dict(commandTypes=0, inheritBuffers=0,
+                                             inheritPipelineState=0, maxKernelBufferBindCount=0),
     'MTLStageInputOutputDescriptor':dict(indexType=0,indexBufferIndex=0),
     COMPUTE: dict(computeFunction=0,label=0,threadGroupSizeIsMultipleOfThreadExecutionWidth=0,
                   maxTotalThreadsPerThreadgroup=0,supportIndirectCommandBuffers=0,
@@ -73,7 +75,8 @@ REFERENCES = {'stageInputDescriptor':'MTLStageInputOutputDescriptor',
               'computeFunction':'MTLFunction','vertexFunction': 'MTLFunction', 'fragmentFunction': 'MTLFunction',
               'vertexDescriptor': VERTEX, 'label': 'NSString'}
 BOOL_FIELDS = {'blendingEnabled', 'depthWriteEnabled', 'rasterizationEnabled',
-               'alphaToCoverageEnabled', 'alphaToOneEnabled', 'supportIndirectCommandBuffers'}
+               'alphaToCoverageEnabled', 'alphaToOneEnabled', 'supportIndirectCommandBuffers',
+               'inheritPipelineState', 'inheritBuffers'}
 
 
 class PipelineABI:
@@ -267,7 +270,6 @@ class PipelineABI:
             stage=vm.handle(desc['stageInputDescriptor'],'MTLStageInputOutputDescriptor')
             require(not any(a['format'] for a in self._entries(stage,'attributes',ATTR).values()),
                     'nonempty compute stage inputs unsupported')
-        require(not desc.get('supportIndirectCommandBuffers'),'compute ICB unavailable')
         lib=self._bind()
         native=vm.handle(device,'MTLDevice')
         def build(shader):return lib.rm_pipeline_attachments(native,shader,None,None,0,0)
@@ -284,6 +286,7 @@ class PipelineABI:
             if error:vm.abi.put(error,'Q',vm.obj('NSError',dict(reason=reason),True))
             return 0
         ptr=vm.obj('MTLComputePipelineState',dict(device=device,label=desc.get('label',0),
+                   supportIndirectCommandBuffers=desc.get('supportIndirectCommandBuffers', 0),
                    threadExecutionWidth=lib.rm_compute_limit(h,0),
                    maxTotalThreadsPerThreadgroup=lib.rm_compute_limit(h,1)))
         self._retain(ptr,'device',device)
@@ -393,7 +396,6 @@ class PipelineABI:
             if op == 'newDepthStencilStateWithDescriptor:':
                 return self._depth(p, args[0])
         if kind=='MTLComputePipelineState' and op in value:return value[op]
-        if kind=='MTLComputePipelineState' and op=='supportIndirectCommandBuffers':return 0
         if kind in ('MTLRenderPipelineState', 'MTLSamplerState', 'MTLDepthStencilState'):
             return value[op] if op in ('label', 'device') else NotImplemented
         if kind in (ATTR + 'Array', LAYOUT + 'Array', COLOR + 'Array'):

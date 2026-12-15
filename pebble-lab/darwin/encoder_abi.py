@@ -13,6 +13,7 @@ from unicorn.arm64_const import UC_ARM64_REG_D0 as D0, UC_ARM64_REG_X20 as SELF,
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0
 from image import require
 from metal_abi import Record, _completed, slices
+import indirect_compute
 
 RENDERER = '_$s6Pebble13WorldRendererC'
 TITLE = RENDERER + '11renderTitle3cmd3rpdSo23MTLRenderCommandEncoder_pSo16MTLCommandBuffer_p_So0H14PassDescriptorCtF'
@@ -87,6 +88,7 @@ class EncoderABI:
         self.longest_batch_seconds=0.0
         self.completed_draws=0
         self.completed_dispatches=0
+        self.indirect_dispatches=0
         self.readback_hash = None
         self.hashed_buffers = 0
         self.on_complete = None
@@ -235,6 +237,16 @@ class EncoderABI:
         elif op=='setComputePipelineState:':
             state['pipeline']=resource(args[0],'MTLComputePipelineState')
             record=Record(op=11,a=vm.pipeline.compute[args[0]])
+        elif op=='useResource:usage:':
+            ptr,usage=args[:2]
+            kind=vm.objects.get(ptr, (None,))[0]
+            require(kind in ('MTLTexture', 'MTLBuffer') and usage and not usage & ~7,
+                    'unsupported compute resource usage')
+            resource(ptr,kind)
+            return 0
+        elif op=='executeCommandsInBuffer:withRange:':
+            indirect_compute.encode(self,cmd,state,*args[:3])
+            return 0
         elif op=='setBuffer:offset:atIndex:':
             buf,off,slot=args[:3]
             require(slot<31,'compute buffer slot')
@@ -244,20 +256,27 @@ class EncoderABI:
             state['buffers'][12,slot]=buf
             record=Record(op=12,slot=slot,a=vm.metal_abi.buffers[buf]['handle'] if buf else None)
             record.args[0]=off
+            state['computeBindings'][slot]=record
         elif op=='setBufferOffset:atIndex:':
             off,slot=args[:2]
             buf=state['buffers'].get((12,slot))
             require(buf and off<vm.handle(buf,'MTLBuffer')['length'],'compute buffer offset')
             record=Record(op=14,slot=slot)
             record.args[0]=off
+            updated=Record(op=12,slot=slot,a=vm.metal_abi.buffers[buf]['handle'])
+            updated.args[0]=off
+            state['computeBindings'][slot]=updated
         elif op=='setBytes:length:atIndex:':
             p,n,slot=args[:3]
             require(p and 0<n<=4096 and slot<31,'inline compute data')
             buf=ct.create_string_buffer(bytes(vm.uc.mem_read(p,n)))
             state['data'].append(buf)
             record=Record(op=13,slot=slot,data=ct.addressof(buf),length=n)
+            state['buffers'].pop((12,slot),None)
+            state['computeBindings'][slot]=record
         elif op in ('setTexture:atIndex:','setSamplerState:atIndex:'):
             ptr,slot=args[:2]
+            state['indirectUnsupportedBindings']=True
             tex=op=='setTexture:atIndex:'
             require(slot<(128 if tex else 16),'compute binding index')
             native=None
@@ -266,6 +285,7 @@ class EncoderABI:
                 native=vm.metal_abi.textures[ptr] if tex else vm.pipeline.native(ptr)
             record=Record(op=15 if tex else 16,slot=slot,a=native)
         elif op=='setThreadgroupMemoryLength:atIndex:':
+            state['indirectUnsupportedBindings']=True
             require(args[1]<31,'threadgroup memory slot')
             record=Record(op=17,slot=args[1])
             record.args[0]=args[0]
@@ -480,7 +500,7 @@ class EncoderABI:
         vm, lib = self.vm, self.vm.metal_abi.lib
         # A command buffer may carry completion handlers and no encoders.
         require(not state['status'] and not state['encoder'], 'invalid render commit')
-        records = state['records']
+        records, indirect_count = indirect_compute.expand(self, cmd, state)
         uploads, pending = vm.metal_abi.pending_uploads(self.active[cmd])
         device = vm.handle(state['device'], 'MTLDevice')
         with ExitStack() as stack:
@@ -524,6 +544,7 @@ class EncoderABI:
                 self.hashed_buffers += 1
         state['status'] = 4
         self.submissions+=1
+        self.indirect_dispatches+=indirect_count
         self.completed_draws+=len(state['draws'])
         if self.on_complete:
             self.on_complete(state)
@@ -562,6 +583,10 @@ class EncoderABI:
         if not obj:
             return NotImplemented
         kind, value, _ = obj
+        if kind in (indirect_compute.COMMAND, indirect_compute.ICB, 'MTLDevice'):
+            reply = indirect_compute.message(self.vm, p, kind, value, op, args)
+            if reply is not NotImplemented:
+                return reply
         if kind=='CAMetalLayer' and op=='nextDrawable':
             if not value.get('device') or 'drawableSize' not in value:return 0
             return self._current(p,dict(value,colorPixelFormat=value.get('pixelFormat',80)),'currentDrawable')
@@ -638,6 +663,8 @@ class EncoderABI:
                 value['records'].append(Record(op=2))
                 value['pipeline']=0
                 value['buffers'].clear()
+                value['computeBindings']={}
+                value['indirectUnsupportedBindings']=False
                 value['encoder']=self.vm.obj(COMPUTE,p,True)
                 return value['encoder']
             if op in ('addScheduledHandler:','addCompletedHandler:'):

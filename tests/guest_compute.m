@@ -76,6 +76,16 @@ __attribute__((objc_root_class))
 @interface MTLComputePipelineDescriptor
 + (id)new;
 - (void)setComputeFunction:(id)fn;
+- (void)setSupportIndirectCommandBuffers:(signed char)enabled;
+@end
+
+__attribute__((objc_root_class))
+@interface MTLIndirectCommandBufferDescriptor
++ (id)new;
+- (void)setCommandTypes:(Size)mask;
+- (void)setInheritBuffers:(signed char)inherit;
+- (void)setInheritPipelineState:(signed char)inherit;
+- (void)setMaxKernelBufferBindCount:(Size)n;
 @end
 
 __attribute__((objc_root_class))
@@ -101,6 +111,17 @@ __attribute__((objc_root_class))
 - (id)computeCommandEncoder;
 - (id)blitCommandEncoder;
 - (void)setComputePipelineState:(id)p;
+- (signed char)supportIndirectCommandBuffers;
+- (id)newBufferWithLength:(Size)n options:(Size)opts;
+- (id)newIndirectCommandBufferWithDescriptor:(id)desc maxCommandCount:(Size)count options:(Size)opts;
+- (id)indirectComputeCommandAtIndex:(Size)index;
+- (void)resetWithRange:(Range)range;
+- (void)setKernelBuffer:(id)buffer offset:(Size)offset atIndex:(Size)index;
+- (void)concurrentDispatchThreadgroups:(Grid)groups threadsPerThreadgroup:(Grid)threads;
+- (void)concurrentDispatchThreads:(Grid)grid threadsPerThreadgroup:(Grid)threads;
+- (void)setBarrier;
+- (void)useResource:(id)resource usage:(Size)usage;
+- (void)executeCommandsInBuffer:(id)buffer withRange:(Range)range;
 - (void)setBuffer:(id)b offset:(Size)n atIndex:(Size)slot;
 - (void)dispatchThreadgroups:(Grid)groups threadsPerThreadgroup:(Grid)threads;
 - (void)synchronizeResource:(id)resource;
@@ -114,6 +135,80 @@ __attribute__((objc_root_class))
 
 static id str(const char *s) { return [NSString stringWithUTF8String:s]; }
 static unsigned callbacks, completions;
+
+static int indirect_compute(id dev, id pso) {
+    if (![pso supportIndirectCommandBuffers]) return 41;
+    id queue = [dev newCommandQueue];
+    id table = [MTLIndirectCommandBufferDescriptor new];
+    [table setCommandTypes:32 | 64];
+    [table setInheritPipelineState:0];
+    [table setInheritBuffers:0];
+    [table setMaxKernelBufferBindCount:1];
+    id icb = [dev newIndirectCommandBufferWithDescriptor:table maxCommandCount:5 options:0];
+    if (!icb) return 42;
+    id a = [dev newBufferWithLength:16384 options:16];
+    id b = [dev newBufferWithLength:16384 options:16];
+    unsigned *first = [a contents], *second = [b contents];
+    for (unsigned i = 0; i < 4096; ++i) {
+        first[i] = i;
+        second[i] = 2*i;
+    }
+    [a didModifyRange:(Range){0, 16384}];
+    [b didModifyRange:(Range){0, 16384}];
+    for (Size i = 0; i < 5; ++i) {
+        id slot = [icb indirectComputeCommandAtIndex:i];
+        [slot setComputePipelineState:pso];
+        [slot setKernelBuffer:b offset:0 atIndex:0];
+        if (i == 3) {
+            [slot setBarrier];
+            [slot concurrentDispatchThreads:(Grid){4096,1,1} threadsPerThreadgroup:(Grid){64,1,1}];
+        } else {
+            [slot concurrentDispatchThreadgroups:(Grid){64,1,1} threadsPerThreadgroup:(Grid){64,1,1}];
+        }
+    }
+    [icb resetWithRange:(Range){2,1}];
+    id cmd = [queue commandBuffer];
+    id enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:a offset:0 atIndex:0];
+    [enc useResource:b usage:3];
+    [enc executeCommandsInBuffer:icb withRange:(Range){1,3}];
+    [enc dispatchThreadgroups:(Grid){64,1,1} threadsPerThreadgroup:(Grid){64,1,1}];
+    [enc endEncoding];
+    id blit = [cmd blitCommandEncoder];
+    [blit synchronizeResource:a];
+    [blit synchronizeResource:b];
+    [blit endEncoding];
+    [icb release];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    for (unsigned i = 0; i < 4096; ++i) {
+        if (first[i] != 3*i+17 || second[i] != 18*i+68) return 43;
+    }
+    [table setInheritPipelineState:1];
+    [table setInheritBuffers:1];
+    icb = [dev newIndirectCommandBufferWithDescriptor:table maxCommandCount:1 options:0];
+    id slot = [icb indirectComputeCommandAtIndex:0];
+    [slot concurrentDispatchThreadgroups:(Grid){64,1,1} threadsPerThreadgroup:(Grid){64,1,1}];
+    cmd = [queue commandBuffer];
+    enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:a offset:0 atIndex:0];
+    [enc executeCommandsInBuffer:icb withRange:(Range){0,1}];
+    [enc endEncoding];
+    blit = [cmd blitCommandEncoder];
+    [blit synchronizeResource:a];
+    [blit endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    for (unsigned i = 0; i < 4096; ++i) if (first[i] != 9*i+68) return 44;
+    [a release];
+    [b release];
+    [icb release];
+    [table release];
+    [queue release];
+    return 0;
+}
 
 static int check_bundle(void) {
     id process = [NSProcessInfo processInfo];
@@ -179,11 +274,13 @@ int main(int argc, const char **argv) {
         if (!special || error) return 13;
         id desc = [MTLComputePipelineDescriptor new];
         [desc setComputeFunction:special];
+        if (argv[1][1] == 'I') [desc setSupportIndirectCommandBuffers:1];
         id info = 0;
         id pso = [dev newComputePipelineStateWithDescriptor:desc options:1 reflection:&info error:&error];
         if (!pso || error || [[info bindings] count] != 1) return 14;
         id binding = [[info bindings] objectAtIndex:0];
         if ([binding index] != 0 || [binding access] != 1) return 15;
+        if (argv[1][1] == 'I') return indirect_compute(dev, pso);
 
         void *mem;
         if (posix_memalign(&mem, 16384, 16384)) return 20;

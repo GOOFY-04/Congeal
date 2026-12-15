@@ -66,7 +66,7 @@ class ObjCRegistry:
         NSRunningApplication NSScreen NSView NSNotificationCenter CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions MTLComputePipelineDescriptor MTLHeapDescriptor NSBitmapImageRep NSImage
         MTLStageInputOutputDescriptor MTLFunctionConstantValues MTLFunctionConstant
-        MTLComputePipelineReflection MTLBinding
+        MTLComputePipelineReflection MTLBinding MTLIndirectCommandBufferDescriptor
     """.split())
     # Host objects use out-of-line state. A single ISA word in the instance
     # matches the first subclass ivar emitted for Pebble.GameView.

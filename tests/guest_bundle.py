@@ -32,13 +32,22 @@ def reference_digest():
     return digest.hexdigest()
 
 
+def indirect_digest():
+    digest = hashlib.sha256()
+    for scale, offset in ((3, 17), (18, 68), (9, 68)):
+        digest.update(struct.pack('<Q', 16384))
+        for i in range(4096):
+            digest.update(struct.pack('<I', scale*i + offset))
+    return digest.hexdigest()
+
+
 def run(gpu):
     original = files()
     check(len(original) == 5, 'run tools/build-guest-compute.sh to build the demo')
     with tempfile.TemporaryDirectory() as td:
         for index, (entry, arg, code) in enumerate((
                 (['--cli'], 'TBundle', 0), (['--cli'], 'Bad', 10), ([], 'TBundle', 0),
-                (['--entry', 'Resources/ComputeGuest'], 'Bad', 10))):
+                (['--entry', 'Resources/ComputeGuest'], 'Bad', 10), (['--cli'], 'TICB', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet',
                        *(['--digest-readbacks'] if entry else []),
@@ -51,7 +60,7 @@ def run(gpu):
             check(data['backend'] == 'Vulkan' and data['guestNetwork'] is False, 'unexpected backend or network')
             check(data['status'] == 'guest-exited' and data['exitCode'] == result.returncode == code,
                   'unexpected launcher exit')
-            check(not any(s in content for s in ('invalid.invalid', 'TBundle', 'Compute Demo', 'http://',
+            check(not any(s in content for s in ('invalid.invalid', 'TBundle', 'TICB', 'Compute Demo', 'http://',
                                                  'https://', 'argv', 'UserName', ':/', ':\\', 'PASS ARM64')),
                   'raw inputs or console text in report')
             processes = data['processes']
@@ -69,6 +78,13 @@ def run(gpu):
             if code:
                 check(not worker['dispatches'] and not worker['deniedNetworkCalls'], 'unexpected guest side effects')
                 continue
+            if arg == 'TICB':
+                for key, value in dict(submissions=2, dispatches=4, cpuEncodedIndirectDispatches=3,
+                                       backendBatches=2, synchronizedBuffers=3, managedUploadBytes=32768,
+                                       managedReadbackBytes=49152, hashedBuffers=3, pipelineFailures=0,
+                                       managedSha256=indirect_digest()).items():
+                    check(worker[key] == value, 'unexpected indirect result ' + key)
+                continue
             for key, value in dict(submissions=2, dispatches=2, backendBatches=2, noCopyBuffers=1,
                                    managedBuffers=1, synchronizedBuffers=2, managedUploadBytes=16388,
                                    managedReadbackBytes=32768, peakStagingBytes=16384, acceptedLibraries=1,
@@ -80,7 +96,7 @@ def run(gpu):
                   worker['managedSha256'] == (reference_digest() if entry else None),
                   'GPU readback differs from independent host result')
     check(files() == original, 'demo bundle changed')
-    print('PASS default, --cli and --entry, guest resources, child exit 0 and 10, offline handling and readback digest')
+    print('PASS default, --cli and --entry, guest resources, exit 0 and 10, offline handling, direct and indirect digests')
 
 
 if __name__ == '__main__':

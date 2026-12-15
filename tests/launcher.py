@@ -15,6 +15,7 @@ from metal_abi import MetalABI, Record
 from runner import failure, diagnostic, record_lines
 from swift_abi import SwiftABI
 import math_abi
+import indirect_compute as icb
 import posix_abi
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_FPCR as FPCR, UC_ARM64_REG_FPSR as FPSR
 from geekbench import WORKLOADS, PARENT, INPUTS, summarize
@@ -426,6 +427,57 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(result['exitCode'], 255)
         self.assertEqual(result['outcome'], 'workloads-complete-offline')
         self.assertIsNone(result['score'])
+
+
+class IndirectTests(unittest.TestCase):
+    def setUp(self):
+        self.table = dict(device=1, size=8, commands={}, commandTypes=icb.GROUPS,
+                          inheritBuffers=False, inheritPipelineState=False, maxKernelBufferBindCount=1)
+        self.state = dict(device=1, records=[], computeBindings={}, pipeline=0)
+        self.vm = Guest(False)
+        self.vm.objects[10] = [icb.ICB, self.table, 1]
+        self.vm.objects[11] = [icb.COMMAND, dict(owner=10), 1]
+        self.vm.objc.owned_arrays = {}
+        self.vm.pipeline = SimpleNamespace(compute={})
+        self.table['commands'][2] = 11
+        self.encoder = SimpleNamespace(vm=self.vm, _hold=lambda *_: None)
+        self.send('reset')
+
+    def send(self, name, *args):
+        return icb.message(self.vm, 11, icb.COMMAND, self.vm.objects[11][1], name, args)
+
+    def test_indirect_boundaries_and_disabled_types(self):
+        for first, length in ((-1, 1), (8, 1), (9, 0), (0, 9), (2, -1)):
+            with self.assertRaises(ValueError):
+                icb.encode(self.encoder, 1, self.state, 10, first, length)
+        icb.encode(self.encoder, 1, self.state, 10, 8, 0)
+        self.assertEqual(self.state['records'], [])
+        with self.assertRaisesRegex(ValueError, 'indirect dispatch'):
+            self.send('concurrentDispatchThreads:threadsPerThreadgroup:', LEFT, LEFT)
+        with self.assertRaisesRegex(ValueError, 'indirect compute binding'):
+            self.send('setKernelBuffer:offset:atIndex:', 0, 0, 1)
+        self.state['indirectUnsupportedBindings'] = True
+        with self.assertRaisesRegex(ValueError, 'resource type'):
+            icb.encode(self.encoder, 1, self.state, 10, 0, 1)
+
+    def test_indirect_late_reset_and_barrier_position(self):
+        vm = self.vm
+        self.table.update(inheritBuffers=True, inheritPipelineState=True)
+        self.state['pipeline'] = 12
+        vm.objects[12] = ['MTLComputePipelineState', dict(supportIndirectCommandBuffers=1), 1]
+        vm.uc.mem_write(LEFT, struct.pack('<3Q', 32, 1, 1))
+        with self.assertRaises(ValueError):
+            self.send('setKernelBuffer:offset:atIndex:', 0, 0, 0)
+        self.send('concurrentDispatchThreadgroups:threadsPerThreadgroup:', LEFT, LEFT)
+        self.send('setBarrier')
+        icb.encode(self.encoder, 1, self.state, 10, 2, 1)
+        before, count = icb.expand(self.encoder, 1, self.state)
+        self.assertEqual(([r.op for r in before], count), ([21, 21, 19, 21], 1))
+        self.send('clearBarrier')
+        self.assertEqual([r.op for r in icb.expand(self.encoder, 1, self.state)[0]], [21, 19, 21])
+        self.send('reset')
+        after, count = icb.expand(self.encoder, 1, self.state)
+        self.assertEqual(([r.op for r in after], count), ([21, 21], 0))
 
 
 class BufferTests(unittest.TestCase):

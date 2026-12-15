@@ -66,6 +66,7 @@ def counters(vm):
         queryMPS=vm.events['MPSSupportsMTLDevice'],
         computeEncoders=vm.events['msg.computeCommandEncoder'],
         dispatches=enc.completed_dispatches,
+        cpuEncodedIndirectDispatches=enc.indirect_dispatches,
         draws=enc.completed_draws, presents=enc.presented,
         textureViews=metal.texture_views_created, peakTextureViews=metal.peak_texture_views,
         managedBuffers=metal.managed_buffers, synchronizedBuffers=metal.synchronized_buffers,
