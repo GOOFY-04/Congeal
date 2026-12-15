@@ -1,8 +1,9 @@
 """Check that benchmark scene capture rejects misleading startup evidence."""
 
+import time
 import unittest
 from types import SimpleNamespace
-from gravitymark import FrameCaptured, SceneCapture, ProgressLog, failed_record
+from gravitymark import HEAP, FrameCaptured, ProgressLog, SceneCapture, failed_record
 from metal_abi import Record
 
 
@@ -113,6 +114,22 @@ class SceneEvidence(unittest.TestCase):
         self.assertEqual(proof['indirectDraws'], 1)
         self.assertEqual(proof['mrtDraws'], 1)
         self.assertEqual(proof['maxColors'], 2)
+
+    def test_full_pass_continues_past_both_capture_stops(self):
+        self.vm.stdout = ProgressLog()
+        self.vm.top = HEAP + 640
+        self.vm.metal_abi = SimpleNamespace(buffer_bytes=32, texture_bytes=48)
+        self.tracker = SceneCapture(self.vm, limit=1, benchmark=True)
+        self.start()
+        for index in range(3):
+            self.tracker.complete(scene())
+            self.tracker.present(dict(self.frame, presented=318 + index), self.varied)
+        self.assertEqual(len(self.tracker.candidates), 3)
+        for item in self.tracker.candidates:
+            self.assertTrue(item['variedInterior'])
+            self.assertEqual(item['draws'], 1)
+            self.assertEqual(item['guestHeapBytes'], 640)
+            self.assertLessEqual(item['elapsedSeconds'], time.monotonic() - self.vm.stdout.start + .001)
 
 
 if __name__ == '__main__':

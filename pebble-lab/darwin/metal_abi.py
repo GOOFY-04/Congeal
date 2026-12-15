@@ -63,6 +63,11 @@ class MetalABI:
         self.textures = {}
         self.texture_sizes = {}
         self.texture_views_created = 0
+        self.live_texture_views = 0
+        self.peak_texture_views = 0
+        # Views have a native handle but no additional backing allocation.
+        # Keep the original combined cap unless a larger handle budget is chosen.
+        self.texture_handle_limit = 1024
         self.heaps={}
         self.placements={}
         self.heap_bytes=0
@@ -264,8 +269,9 @@ class MetalABI:
                 desc['mipmapLevelCount'])
         if requirements is not None:
             return vm.metal.checked(self.lib.rm_texture_requirements(*args,layers,kind,requirements))
-        require(len(self.textures) < 1024 and self.texture_bytes + size <= self.texture_limit,
-                'lab texture limit')
+        require(len(self.textures) < self.texture_handle_limit, 'lab texture handle limit')
+        require(len(self.textures) - self.live_texture_views < 1024, 'lab texture allocation count limit')
+        require(self.texture_bytes + size <= self.texture_limit, 'lab texture byte limit')
         if placement:
             require(desc['storageMode']==2,'private heap requires a private texture')
             handle=vm.metal.checked(self.lib.rm_heap_texture(*placement,*args[1:5],args[6],layers,kind))
@@ -285,7 +291,8 @@ class MetalABI:
     def _texture_view(self, parent, pixel, kind, level, levels, layer, layers):
         vm = self.vm
         src = vm.handle(parent, 'MTLTexture')
-        require(parent in self.textures and len(self.textures) < 1024, 'invalid view parent or texture limit')
+        require(parent in self.textures, 'invalid texture view parent')
+        require(len(self.textures) < self.texture_handle_limit, 'lab texture handle limit')
         require(pixel in FORMATS and kind in (2, 3, 5, 6), 'unsupported view format or type')
         # ARM64 NSRange members are 64-bit. Validate before narrowing to the C ABI.
         require(0 <= level and 0 < levels and level + levels <= src['mipmapLevelCount'],
@@ -307,6 +314,8 @@ class MetalABI:
             self.textures[ptr] = handle
             self.texture_sizes[ptr] = 0  # The backing allocation is charged to the root.
             self.texture_views_created += 1
+            self.live_texture_views += 1
+            self.peak_texture_views = max(self.peak_texture_views, self.live_texture_views)
             return ptr
         except BaseException:
             vm.metal.destroy(handle)
@@ -320,6 +329,7 @@ class MetalABI:
             self._unplace(ptr)
             self.vm.ref(self.devices.pop(ptr), -1)
             if parent:
+                self.live_texture_views -= 1
                 self.vm.ref(parent, -1)
 
     def _region(self, texture, region, level, address, pitch, write, layer=0, image_pitch=0):

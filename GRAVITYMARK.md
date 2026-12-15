@@ -1,6 +1,23 @@
 # GravityMark 1.89 的 macOS Metal 测试
 
-测试平台为 Windows x64 和 NVIDIA GeForce RTX 4060 Laptop GPU。原版 macOS ARM64 应用以 1920×1080、一百万小行星和 Metal 渲染器运行。以下进展使用显式 MSL 2.3 兼容模式，暂无完整跑分或 FPS。
+测试平台为 Windows x64 和 NVIDIA GeForce RTX 4060 Laptop GPU。原版 macOS ARM64 应用以 1920×1080、一百万小行星和 Metal 渲染器运行。以下结果使用显式 MSL 2.3 兼容模式。
+
+## 2026-12-15 完整跑分
+
+| 完成的测试 | 程序分数 | 平均 FPS | 程序计时 | 正式呈现 | 绘制调用 | 计算派发 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 首次完成 | 74 | 0.3 | 281.8 秒 | 73 | 1,060,165 | 12,546 |
+| 调整纹理对象上限后 | 168 | 0.7 | 240.9 秒 | 167 | 2,286,758 | 28,714 |
+
+应用选择 Metal、光栅化和时间抗锯齿，关闭垂直同步、网格着色和光线追踪。两次运行都打开了本机编译库缓存和 Vulkan 管线缓存。分数和 FPS 取自 `Benchmark Finished` 之后的程序输出，绘制和计算统计来自基准期间完成的 GPU 命令。不能用呈现次数推算得分。
+
+中间一次复测在第 77 次正式呈现后达到 1,024 个纹理对象的上限，未得到成绩。完整模式现在允许总计 16,384 个纹理和视图对象，底层纹理仍最多 1,024 个，纹理存储预算仍为 1 GiB。视图共享父纹理存储，保留独立的对象生命周期。其他模式仍使用 1,024 个对象的默认上限。两次成绩的差距不能单独归因于对象上限调整。
+
+两次完成的测试都记录到 `Benchmark Finished`、`GravityMark 1.89 Done` 和客体退出码 0。应用输入在测试前后的哈希相同，两次使用相同的 Vulkan 后端 DLL。每次运行均成功处理 294 次编译库请求，其中 269 次命中磁盘缓存，创建 197 条计算管线和 49 条图形管线。完整测试的计时包括 ARM64 单线程调度、Objective-C 桥接、Metal 转 Vulkan、GPU 等待和每次呈现的离屏回读。高光仍偏亮，视觉一致性有待与原生 Metal 画面对照。没有上传排行榜。
+
+首次完成时的 333 次加载呈现和调整后的 322 次加载呈现都不进入场景统计。程序逐帧报告保留一个初始时间点和一个开始时间点，其后各条时间记录与正式 GPU 呈现逐一对应。首次完成时，首个正式呈现前的间隔为 131.23 秒，约占程序计时的 46.6%。后续 72 次呈现耗时合计 150.60 秒，中位数为 1.684 秒。首次运行时采集器尚未自动识别得分，原始 JSON 保留空成绩，已通过[独立复核](tests/verify_gravitymark.py)从程序日志和逐帧记录验证结果。
+
+复测的首个正式呈现占 100.93 秒，约占正式计时的 41.9%。后续 166 个间隔合计 140.00 秒，中位数 0.840 秒。含初始化和退出清理，客体全程耗时 772.55 秒。记录到 167 个不同的像素摘要，首次有明显场景内容的是第 3 次正式呈现。退出时桥接层还保留着 1,857 个纹理视图，已达到本次运行的视图峰值。放宽对象数量上限解决了本次中断，视图何时释放仍需排查。
 
 ## 2026-12-15 首次取得可见场景
 
@@ -34,25 +51,37 @@
 
 本机使用 x64 Python 3.11 或更高版本、Unicorn 2.1.4、Pillow、现有的 `pebble-lab` 运行环境、GNU Rust 工具链、MinGW-w64 和 Metal Developer Tools for Windows。可用 `RM_METAL_BIN` 指定包含 `metal.exe` 与 `metallib.exe` 的绝对目录。脚本默认在 `target/gravitymark/GravityMark Installer/GravityMark_1.89.app` 查找应用。其他位置通过 `-App` 传入。
 
-从仓库根目录执行下列命令。以下是使用本地缓存复现首帧的方式。新目录第一次执行时需要编译缓存中尚不存在的库。
+从仓库根目录执行。以下示例开启本地缓存。空目录首次执行时需要编译尚未缓存的库。
 
 ```powershell
 $env:RM_METALLIB_CACHE = [IO.Path]::GetFullPath('target/gravitymark/library-cache')
 $env:RM_PIPELINE_CACHE = (New-Item -ItemType Directory -Force -Path 'target/gravitymark/pipeline-cache').FullName
+.\run-gravitymark.ps1 -Msl23 -Benchmark -TimedSlices
+if ($LASTEXITCODE -ne 0) { throw 'Benchmark did not pass verification' }
+python tests/verify_gravitymark.py --report target/gravitymark/metal-1080p-1m-msl23-full.json
+```
+
+`-Benchmark` 额外传入 `-status 1` 和 `-times`。时间文件写入客体临时目录，再由采集器导出到本机。完整模式的看门狗默认为 7,200 秒，可用 `-TimeoutSeconds` 调整。测试文件名带 `-full` 后缀，包含 JSON、日志、末帧 PNG 和 `.times.txt`。重复测试前应先保存该组文件。未完成时只认可当前 JSON 中明确关联的文件。
+
+[成绩校验器](tests/gravitymark_result.py)只读取程序完成单轮基准后输出的结果。它检查分辨率、API、抗锯齿、小行星设置、退出码、原始输入、GPU 绘制、帧序和时间差，并逐帧比对客体时间与本机呈现时间。逐帧报告第四列的索引在一次完整运行内也会变化。轮次以 `Count: 1` 和程序结束标志确认。用 `python tests/benchmark_result.py` 和 `python tests/scene_capture.py` 运行离线回归。
+
+只需首张可见场景时可单独执行以下命令。首帧测试不能给出完整分数。
+
+```powershell
 .\run-gravitymark.ps1 -Msl23 -FirstFrame -TimedSlices -SceneLimit 16 -TimeoutSeconds 3600
 python tests/verify_gravitymark.py
 ```
 
 单独执行 `.\run-gravitymark.ps1` 可测试原始语言版本。仅检查启动时可执行 `.\run-gravitymark.ps1 -Msl23 -CheckStartup -TimeoutSeconds 1200 -SkipBuild`。同一语言模式重复测试会覆盖对应报告，需留存时先备份报告、日志和 PNG。
 
-脚本构建本机 DLL 并复制到 `pebble-lab/build`。已构建且后端没有改动时可用 `-SkipBuild`。默认看门狗为 300 秒，可用 `-TimeoutSeconds` 调整。严格模式与兼容模式各自输出 `target/gravitymark/metal-1080p-1m-<strict|msl23>.json` 和同名日志。有画面时还会写入 PNG。读取 JSON 中的 `frame` 字段确认该次执行有读回。各次运行的帧数随编译耗时而变。
+脚本构建本机 DLL 并复制到 `pebble-lab/build`。已构建且后端没有改动时可用 `-SkipBuild`。非完整模式的默认看门狗为 300 秒，可用 `-TimeoutSeconds` 调整。严格模式与兼容模式各自输出 `target/gravitymark/metal-1080p-1m-<strict|msl23>.json` 和同名日志。有画面时还会写入 PNG。读取 JSON 中的 `frame` 字段确认该次执行有读回。各次运行的帧数随编译耗时而变。
 
 - 默认退出码 2 表示尚未验证基准结果。程序自己的退出码在 `exitCode` 中。
 - `-TimedSlices` 启用实验性的 ARM64 调度。通过 SVC 进入宿主函数，在调用返回后检查 25 毫秒时间片。首次使用时通过 MinGW-w64 的 `gcc.exe` 编译[计时回调](pebble-lab/darwin/slice_clock.c)到 `pebble-lab/build`。在长计算循环中每 4096 个翻译块检查一次时钟，从下一块开始前同步让出执行权。未启用时，多线程仍按指令数轮转。两种模式都只在一个执行线程上运行客体 ARM64 指令。
 - [离线复核](tests/verify_gravitymark.py)检查当前应用包、后端 DLL、报告、日志和 PNG。可通过 `--app`、`--dll` 和 `--report` 指定自己的文件，PNG 和日志需与报告同名。脚本将 PNG 解码回 BGRA 后重新计算摘要，检查管线结果和正式场景的 GPU 工作量。它只验证文件的一致性，不能鉴定文件来源或替代目视确认。
 - 多次测试可选用本地编译缓存。在仓库根目录执行 `$env:RM_METALLIB_CACHE = [IO.Path]::GetFullPath('target/gravitymark/library-cache')`，目录需可信且位于本地。默认关闭。缓存键包含源码摘要、实际编译参数和工具链信息，每次磁盘读取都校验长度和 SHA-256。缓存包含编译后的客体程序数据，请勿上传。启用后 `compilations[].diskCacheHit` 标明是否从磁盘复用。删除环境变量即可关闭缓存。
 - `-FirstFrame` 在客体输出正式基准启动标志后统计已完成的 GPU 工作。要求一帧内有多颜色附件绘制、深度附件和计算派发，最终画面和回读均完成，且图像与加载画面不同。返回 0 还要求原版输入、场景、指定 GPU、管线和读回检查全部通过。通过后还要目视检查 PNG 中的场景内容。该选项在捕获时结束诊断运行，不提供 FPS。
-- `-SceneLimit` 控制正式启动后最多检查的呈现次数，默认 12 次。首次提交曾有 15,398 次绘制却只显示标题和角标。为排除此类画面，脚本检查中央 1440×810 区域，要求至少 64 种颜色且至少 1% 像素的 8 位亮度达到 4。逐次数据在 `scenePresentations` 中，超过 4096 种颜色记为 4097。这个条件只用于筛选，还需查看实际画面。
+- `-SceneLimit` 只控制 `-FirstFrame` 模式下正式启动后最多检查的呈现次数，默认 12 次。首次提交曾有 15,398 次绘制却只显示标题和角标。为排除此类画面，脚本检查中央 1440×810 区域，要求至少 64 种颜色且至少 1% 像素的 8 位亮度达到 4。逐次数据在 `scenePresentations` 中，超过 4096 种颜色记为 4097。这个条件只用于筛选，还需查看实际画面。
 - `-CheckStartup` 只改变测试判定。返回 0 要求原始输入保持一致、构造函数和主入口已执行、标题与日志确认目标设置、管线创建成功、实际提交绘制并读回非单色 1080p 图像，以及程序请求创建场景管理器。它允许后续基准创建失败。完整状态仍由 `status`、`reason`、`pipelineFailures` 及客体日志说明。
 - `-Msl23` 仅限制编译时的语言版本，不编辑应用或着色器文本。`-RetryOptimization` 对后端拒绝的计算管线尝试不同的编译优化选项，维持相同的数学模式。没有使用替代着色器。这些选项不能证明符合 Metal 3 的语义。
 
@@ -103,7 +132,7 @@ Resizing 1920x1080 frame
 
 当时的阻塞点是 [Objective-C 纹理桥](pebble-lab/darwin/metal_abi.py) 缺少纹理视图接口。客体传入像素格式 125、纹理类型 2。现已接到后端的 [new_texture_view](https://github.com/steelbrain/metal2vulkan/blob/be289d6d80ebe0f837402283ef1805ba4ab09677/crates/metal2vulkan-runtime/src/texture.rs#L6006)。四颜色附件管线的像素格式按槽位依次为 115、110、90、70。
 
-此前 `DEFERRED_LIGHT_SHADER` 在 `compute_main` 的块 1、指令 32 遇到 [资源句柄处理](https://github.com/steelbrain/metal2vulkan/blob/be289d6d80ebe0f837402283ef1805ba4ab09677/crates/metal2vulkan/src/lower/access/handle.rs) 的 `Access(HandleUse)`。修复前后输入均为 23,274 字节，SHA-256 为 `14899337d328418f0a53f9bee0f22f270c1b324de843c430778cb79260439e89`。这次同一输入在第一次编译后即创建 Vulkan 计算管线。检查报告的 `deferredLight.ready`、`compilations[171].compute` 及 `retryOptimization` 可复核。哈希只用于结果比对，转译器不识别应用和着色器名。
+此前 `DEFERRED_LIGHT_SHADER` 在 `compute_main` 的块 1、指令 32 遇到 [资源句柄处理](https://github.com/steelbrain/metal2vulkan/blob/be289d6d80ebe0f837402283ef1805ba4ab09677/crates/metal2vulkan/src/lower/access/handle.rs) 的 `Access(HandleUse)`。修复前后输入均为 23,274 字节，SHA-256 为 `14899337d328418f0a53f9bee0f22f270c1b324de843c430778cb79260439e89`。这次同一输入在第一次编译后即创建 Vulkan 计算管线。复核时，先读报告中的 `deferredLight.ready` 和 `retryOptimization`，再用 `deferredLight.requests` 列出的请求序号（从 1 开始）查找对应的 `compilations[].compute`。哈希只用于结果比对，转译器不识别应用和着色器名。
 
 [局部资源表处理](air/src/local_tables.rs) 将小型线程私有数组的动态读取拆成常量下标读取，由已有的单次写入分析验证对象没有逃逸，写入覆盖完整字节且在所有到达读取的路径上均已执行。只在能消除候选读取时保留结果。相同宽度的指针通过整数临时保存后，恢复原类型的句柄。每次处理一个动态下标，数组至多 32 项，每个入口最多增加 4096 条中间指令。无法确认安全的情况交回原有检查。
 

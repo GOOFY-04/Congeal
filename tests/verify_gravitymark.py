@@ -10,15 +10,17 @@ import json
 from pathlib import Path
 
 from PIL import Image
-from gravitymark import ARGV, BASE, EXPECTED, OUT, deferred_light_status, hashes, require
+from gravitymark import ARGV, BASE, BENCHMARK_ARGV, EXPECTED, OUT, deferred_light_status, hashes, require
+from gravitymark_result import verified_metrics
 
 
 def verify(report, app, dll):
     data = json.loads(report.read_text(encoding='utf-8'))
-    require(data['status'] == 'frame-captured' and data['startupVerified'], 'no scene captured')
+    full = data['argv'] == BENCHMARK_ARGV
+    require((full or data['status'] == 'frame-captured') and data['startupVerified'], 'no scene captured')
     require(data['sha256'] == EXPECTED == hashes(app / 'Contents') and data['inputUnchanged'],
             'application digest mismatch')
-    require(data['argv'] == ARGV and data['verifiedArm64CodePages'] == [130, 3140],
+    require((full or data['argv'] == ARGV) and data['verifiedArm64CodePages'] == [130, 3140],
             'unexpected benchmark input')
     require(data['backendSha256'] == hashlib.sha256(dll.read_bytes()).hexdigest(),
             'the local backend has changed')
@@ -29,9 +31,7 @@ def verify(report, app, dll):
     require(data['compilations'] and all(c['accepted'] for c in data['compilations']),
             'failed shader compilation')
     require(deferred_light_status(data['compilations'])['ready'], 'missing deferred lighting pipeline')
-    require(data['score'] is None and data['fps'] is None, 'a capture cannot establish a benchmark score')
-
-    log = report.with_suffix('.log').read_text(encoding='utf-8')
+    log = report.with_suffix('.log').read_text(encoding='utf-8').split('\n--- stderr ---\n')[0]
     markers = ('Creating 1920x1080 Metal Window', 'Creating 1,000,000 Asteroids',
                'Updating Scene', 'Starting 1920x1080 Metal Benchmark')
     pos = 0
@@ -42,11 +42,14 @@ def verify(report, app, dll):
             (frame['width'], frame['height']) == (1920, 1080), 'incomplete GPU readback')
     scene = data['scenePresentations'][-1]
     require(scene['presented'] == frame['presented'] == data['presented'], 'presentation mismatch')
-    require(all(scene[key] > 0 for key in ('draws', 'dispatches', 'depthPasses', 'mrtDraws',
-                                          'indirectDraws', 'computeBarriers')), 'missing scene workload')
-    require(scene['maxColors'] >= 4 and data['textureViews'] > 0, 'missing MRT or texture views')
-    require(scene.get('variedInterior') and scene['bgraSha256'] != data['lastLoadingBgraSha256'],
-            'loading or title-only presentation')
+    # A completed pass may fade to black or show a results screen at the end.
+    # Check the workload on a visible scene, and the saved PNG on the final present.
+    evidence = data['scenePresentations'] if full else [scene]
+    require(data['textureViews'] and any(
+        s['maxColors'] >= 4 and s['variedInterior'] and s['bgraSha256'] != data['lastLoadingBgraSha256']
+        and all(s[key] > 0 for key in ('draws', 'dispatches', 'depthPasses', 'mrtDraws',
+                                       'indirectDraws', 'computeBarriers')) for s in evidence),
+        'missing visible scene workload')
     path = report.with_suffix('.png')
     require(path.name == data['frame'], 'unexpected frame name')
     with Image.open(path) as image:
@@ -58,8 +61,21 @@ def verify(report, app, dll):
         colors = middle.getcolors(4096)
         count = len(colors) if colors else 4097
         lit = sum(middle.convert('L').histogram()[4:])
-        require(count == scene['interiorColors'] and count >= 64 and
-                lit == scene['interiorLitPixels'] and lit >= 11664, 'insufficient interior detail')
+        require(count == scene['interiorColors'] and lit == scene['interiorLitPixels'] and
+                (count >= 64 and lit >= 11664) == scene['variedInterior'], 'incorrect interior metrics')
+    if full:
+        path = report.with_suffix('.times.txt')
+        require(data.get('times') == path.name, 'missing frame-time report')
+        raw_times = path.read_bytes()
+        require(hashlib.sha256(raw_times).hexdigest() == data['timesSha256'], 'frame-time digest mismatch')
+        metrics = verified_metrics(data, log, raw_times)
+        if data['status'] == 'benchmark-finished':
+            require(all(data[k] == v for k, v in metrics.items()), 'logged benchmark metrics differ')
+        else:
+            require(data['score'] is None and data['fps'] is None and 'reason' not in data,
+                    'benchmark report was rejected')
+        return dict(**metrics, scenePresentations=len(evidence), bgraSha256=digest)
+    require(data['score'] is None and data['fps'] is None, 'a capture cannot establish a benchmark score')
     return dict(bgraSha256=digest, draws=scene['draws'], dispatches=scene['dispatches'],
                 presented=scene['presented'], lit=lit, sceneOrdinal=len(data['scenePresentations']))
 
@@ -77,4 +93,5 @@ if __name__ == '__main__':
             raise SystemExit('Verification failed. ' + str(exc)) from None
         raise SystemExit('Verification failed. Missing or invalid local inputs.') from None
     print('PASS', proof)
-    print('Inspect the PNG visually before reporting a rendered asteroid scene.')
+    if 'score' not in proof:
+        print('Inspect the PNG visually before reporting a rendered asteroid scene.')

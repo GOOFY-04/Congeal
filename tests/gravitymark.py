@@ -21,6 +21,7 @@ from runtime import Darwin, PC, BASE, HEAP  # noqa: E402
 from image import get, span, require  # noqa: E402
 from libsystem import LibSystem  # noqa: E402
 from PIL import Image  # noqa: E402
+from gravitymark_result import verified_metrics  # noqa: E402
 
 CWD = '/Applications/GravityMark_1.89.app/Contents/MacOS'
 ARGV = [
@@ -30,6 +31,8 @@ ARGV = [
         '-raster 0 -meshlet 0 -raytracing 0 -nosensors 1 -sensors 0 -benchmark 1 -count 1 -close 1'
     ).split(),
 ]
+TIMES = '/tmp/gravitymark-times.txt'
+BENCHMARK_ARGV = [*ARGV, '-status', '1', '-times', TIMES]
 EXPECTED = {
     'MacOS/GravityMark': '3dfbcf93aee88beaaa71278d5931de939f73307081bff1899b4e8a69b5006fc0',
     'MacOS/libTellusim_arm64.dylib': '062ecf052e2097d52e5e2736750dd34222fac57ebc4b9ba968d1a708fc4290d0',
@@ -144,7 +147,8 @@ class ProgressLog(bytearray):
     """Report only known milestones, never arbitrary guest console text."""
     stages = (b'Creating SceneManager', b'Creating RenderManager', b'Creating Scene',
               b'Creating 1,000,000 Asteroids', b'Updating Scene',
-              b'Starting 1920x1080 Metal Benchmark', b'Resizing 1920x1080 frame')
+              b'Starting 1920x1080 Metal Benchmark', b'Resizing 1920x1080 frame',
+              b'Benchmark Finished', b'Benchmark Canceled')
 
     def __init__(self):
         super().__init__()
@@ -157,6 +161,8 @@ class ProgressLog(bytearray):
         while (end := self.find(b'\n', self.offset)) >= 0:
             line = self[self.offset:end].rstrip()
             self.offset = end + 1
+            if metric := re.search(rb'(?:Score|Time|FPS): [0-9.]+(?: s)?$', line):
+                print('Guest reported', metric[0].decode('ascii'), flush=True)
             for stage in self.stages:
                 label = stage.decode()
                 if line.endswith(stage) and label not in self.times:
@@ -166,9 +172,10 @@ class ProgressLog(bytearray):
 
 
 class SceneCapture:
-    def __init__(self, vm, limit=12):
+    def __init__(self, vm, limit=12, benchmark=False):
         self.vm = vm
         self.limit = limit
+        self.benchmark = benchmark
         self.started = False
         self.candidates = []
         self.stats = dict(submissions=0, draws=0, dispatches=0, indirectDraws=0,
@@ -224,8 +231,16 @@ class SceneCapture:
                      variedInterior=interior, interiorColors=min(ncolors, 4097), interiorLitPixels=active,
                      bgraSha256=hashlib.sha256(raw).hexdigest())
         self.candidates.append(stats)
-        print('Post-start presentation', stats, flush=True)
         self.stats = dict.fromkeys(self.stats, 0)
+        if self.benchmark:
+            vm = self.vm
+            stats.update(elapsedSeconds=round(time.monotonic() - vm.stdout.start, 4),
+                         guestHeapBytes=vm.top - HEAP,
+                         bufferBytes=vm.metal_abi.buffer_bytes,
+                         textureBytes=vm.metal_abi.texture_bytes)
+            print('Benchmark frame', len(self.candidates), json.dumps(stats), flush=True)
+            return
+        print('Post-start presentation', stats, flush=True)
         if (interior and stats['mrtDraws'] and stats['depthPasses'] and stats['dispatches']
                 and stats['bgraSha256'] != self.loading_hash
                 and frame['status'] == frame['blitStatus'] == 4
@@ -239,6 +254,9 @@ def run(args):
     contents = args.app.resolve() / 'Contents'
     OUT.mkdir(parents=True, exist_ok=True)
     stem = 'metal-1080p-1m' + ('-msl23' if args.msl23 else '-strict')
+    argv = BENCHMARK_ARGV if args.benchmark else ARGV
+    if args.benchmark:
+        stem += '-full'
     report = OUT / (stem + '.json')
     log = OUT / (stem + '.log')
     require(hashes(contents) == EXPECTED, 'expected stock macOS GravityMark 1.89 files')
@@ -264,16 +282,20 @@ def run(args):
     vm.metal_abi.max_buffer = 2 << 30
     vm.metal_abi.buffer_limit = 5 << 30
     vm.metal_abi.texture_limit = 1 << 30
+    # Repeated mip views may remain guest-owned across many frames. Keep
+    # distinct handles and the existing limits on backing images and bytes.
+    if args.benchmark:
+        vm.metal_abi.texture_handle_limit = 16384
     vm.metal_abi.heap_limit = 1 << 30
-    capture = SceneCapture(vm, args.scene_limit)
+    capture = SceneCapture(vm, args.scene_limit, args.benchmark)
     vm.encoder.on_complete = capture.complete
-    if args.first_frame:
+    if args.first_frame or args.benchmark:
         vm.encoder.on_present = capture.present
     try:
         pages = [code_pages(img.raw) for img in vm.image.images]
         result = dict(
             app='GravityMark 1.89 macOS arm64',
-            argv=ARGV,
+            argv=argv,
             mode=stem,
             backendSha256=hashlib.sha256((BASE / 'build/reverse_molten.dll').read_bytes()).hexdigest(),
             sha256=EXPECTED,
@@ -294,7 +316,7 @@ def run(args):
         start = time.monotonic()
         vm.stdout = ProgressLog()
         try:
-            result['exitCode'] = vm.main(ARGV)
+            result['exitCode'] = vm.main(argv)
         except FrameCaptured:
             result.update(status='frame-captured')
         except Exception as exc:
@@ -310,6 +332,13 @@ def run(args):
         stdout = vm.stdout.decode(errors='replace')
         stderr = vm.stderr.decode(errors='replace')
         log.write_text(stdout + '\n--- stderr ---\n' + stderr, encoding='utf-8')
+        if args.benchmark:
+            raw_times = system.files.get(TIMES)
+            if raw_times:
+                timing_path = OUT / (stem + '.times.txt')
+                timing_path.write_bytes(raw_times)
+                result['times'] = timing_path.name
+                result['timesSha256'] = hashlib.sha256(raw_times).hexdigest()
         device = [vm.metal.name(h).decode() for k, h, _ in vm.objects.values() if k == 'MTLDevice']
         titles = vm.kit.window_titles
         textures = [
@@ -366,6 +395,9 @@ def run(args):
             textures=textures,
             textureBytes=vm.metal_abi.texture_bytes,
             textureViews=vm.metal_abi.texture_views_created,
+            textureHandleLimit=vm.metal_abi.texture_handle_limit,
+            peakTextureViews=vm.metal_abi.peak_texture_views,
+            liveTextureViewsAtExit=vm.metal_abi.live_texture_views,
             resourceBarriers=vm.events['msg.memoryBarrierWithResources:count:'],
             lastLoadingBgraSha256=capture.loading_hash,
             sceneWork=capture.stats,
@@ -429,12 +461,23 @@ def run(args):
                 result['reason'] = rejected[0].get('error', 'MSL compilation failed')
             else:
                 result['reason'] = 'Application failed to create its RenderManager'
+        if args.benchmark and result['status'] == 'incomplete':
+            try:
+                metrics = verified_metrics(result, stdout, raw_times)
+            except ValueError as exc:
+                result['reason'] = str(exc)
+            else:
+                result.update(status='benchmark-finished', **metrics)
         report.write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
         print(report.relative_to(ROOT))
         print('Startup', result['startupVerified'], device, titles)
         print('Deferred light pipeline', result['deferredLight'])
         print('GPU submissions', enc.submissions, 'draws', enc.completed_draws, 'frames', enc.presented)
         print('Benchmark', result['status'], result.get('reason', ''))
+        if result['status'] == 'benchmark-finished':
+            print('GravityMark score', result['score'], 'FPS', result['fps'],
+                  'seconds', result['benchmarkSeconds'])
+            return 0
         print('No verified score or FPS.')
         if args.first_frame:
             return 0 if (ok and result['status'] == 'frame-captured' and not failed
@@ -448,8 +491,9 @@ def run(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--app', type=Path, default=OUT / 'GravityMark Installer/GravityMark_1.89.app')
-    parser.add_argument('--timeout', type=int, default=300)
+    parser.add_argument('--timeout', type=int, help='Seconds, default 300 or 7200 for a full benchmark')
     parser.add_argument('--first-frame', action='store_true', help='Capture a post-start scene drawable')
+    parser.add_argument('--benchmark', action='store_true', help='Run one full pass and save the guest frame times')
     parser.add_argument('--scene-limit', type=int, default=12, help='Maximum post-start presentations to inspect')
     parser.add_argument('--timed-slices', action='store_true', help='Use wall-clock ARM64 scheduling and SVC import gates')
     parser.add_argument(
@@ -464,6 +508,9 @@ if __name__ == '__main__':
         '--check-startup', action='store_true', help='Use startup readback as the test gate'
     )
     args = parser.parse_args()
+    if args.timeout is None:
+        args.timeout = 7200 if args.benchmark else 300
     require(1 <= args.scene_limit <= 240, 'invalid scene presentation limit')
-    require(1 <= args.timeout <= 3600, 'timeout must be between 1 and 3600 seconds')
+    require(not args.benchmark or not (args.first_frame or args.check_startup), 'conflicting run modes')
+    require(1 <= args.timeout <= 86400, 'timeout must be between 1 and 86400 seconds')
     sys.exit(run(args))

@@ -1,0 +1,111 @@
+"""Read the stock GravityMark 1.89 output without constructing a score from frame counts."""
+
+import math
+import re
+from statistics import median
+
+
+def check(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def result_from_log(stdout):
+    """Return only values printed by the application during one complete pass."""
+    start = 'Starting 1920x1080 Metal Benchmark'
+    check(stdout.count(start) == 1, 'missing or repeated benchmark start')
+    lines = stdout.split(start)[1].splitlines()
+    # Only match an entire message body. A later error mentioning "Score"
+    # or a progress overlay must not be mistaken for a result.
+    lines = [re.sub(r'^M:\s*[\d:.]+(?: (?:us|ms|s))?:\s*', '', line.strip()) for line in lines]
+    check(not any('Benchmark Canceled' in line for line in lines), 'benchmark canceled')
+    check(lines.count('Benchmark Finished') == 1 and lines.count('GravityMark 1.89 Done') == 1,
+          'missing or repeated completion message')
+    check([line for line in lines if line.startswith('Count:')] == ['Count: 1'],
+          'expected one benchmark pass')
+    check('Benchmark loop' not in lines, 'unexpected extra benchmark pass')
+    end = lines.index('Benchmark Finished')
+    done = lines.index('GravityMark 1.89 Done')
+    check(lines.index('Count: 1') < end < done, 'invalid completion order')
+    summary = lines[end+1:done]
+    for line in ('API: Metal', 'Platform: macOS', 'Resolution: 1920x1080',
+                 'Antialiasing: Temporal', 'Asteroids: 1,000,000'):
+        check([s for s in summary if s.startswith(line.split(':')[0] + ':')] == [line],
+              'unexpected benchmark configuration')
+
+    def value(pattern):
+        matches = [m[1] for line in summary if (m := re.fullmatch(pattern, line))]
+        check(len(matches) == 1, 'missing or ambiguous benchmark metric')
+        return matches[0]
+
+    score = int(value(r'Score: (\d+)'))
+    duration = float(value(r'Time: (\d+\.\d+) s'))
+    fps = float(value(r'FPS: (\d+\.\d+)'))
+    check(math.isfinite(fps) and math.isfinite(duration) and duration > 0, 'invalid benchmark metrics')
+    return dict(score=score, fps=fps, benchmarkSeconds=duration)
+
+
+def frame_times(raw, scenes=None):
+    """Read the program's -times file and optionally align it with the GPU readbacks."""
+    check(raw and len(raw) <= 16 << 20, 'missing or oversized frame-time report')
+    rows = []
+    for line in raw.decode('ascii').splitlines():
+        m = re.fullmatch(r'\s*(\d+):\s+(\d+\.\d+)\s+(\d+\.\d+)\s+(\d+)\s*', line)
+        check(m, 'invalid frame-time record')
+        i, stamp, delta, pass_id = int(m[1]), float(m[2]), float(m[3]), int(m[4])
+        check(math.isfinite(stamp) and math.isfinite(delta), 'invalid timer value')
+        if rows:
+            check(i == rows[-1][0] + 1, 'nonconsecutive frame numbers')
+            check(stamp >= rows[-1][1], 'frame timestamps out of order')
+            check(abs(stamp - rows[-1][1] - delta) < .000002, 'timestamp and delta disagree')
+            # One invocation with -count 1 can visit several pass indices.
+            # The application reports completion separately from this column.
+            check(pass_id >= rows[-1][3], 'pass index moved backwards')
+        else:
+            check(i == 0 and delta == 0 and pass_id == 0, 'missing initial timestamp')
+        rows.append((i, stamp, delta, pass_id))
+    check(len(rows) >= 3 and rows[-1][1] > rows[1][1], 'missing timed interval')
+    if scenes is not None:
+        # The app records a baseline and a start tick before the first presentation.
+        check(len(rows) == len(scenes) + 2, 'frame-time and presentation counts disagree')
+        # The guest and host clocks have distinct origins. Their offsets should
+        # stay close across the entire pass, including fades and slow frames.
+        offsets = [s['elapsedSeconds'] - r[1] for s, r in zip(scenes, rows[2:], strict=True)]
+        check(all(map(math.isfinite, offsets)) and max(offsets) - min(offsets) <= 1,
+              'guest frame times do not align with host presentations')
+    intervals = [r[2] for r in rows[1:]]
+    return dict(timestamps=len(rows), intervals=len(intervals), passIndices=sorted({r[3] for r in rows}),
+                start=rows[0][1], end=rows[-1][1], deltaSum=round(math.fsum(intervals), 6),
+                measuredSpan=round(rows[-1][1] - rows[1][1], 6), firstPresentSeconds=rows[2][2],
+                medianSeconds=median(intervals), maxSeconds=max(intervals))
+
+
+def verified_metrics(data, stdout, raw_times):
+    check(data.get('exitCode') == 0 and data['status'] in ('incomplete', 'benchmark-finished'),
+          'the guest did not exit cleanly')
+    check(data['startupVerified'] and data['inputUnchanged'] and data['creatingAsteroids']
+          and data['updatingScene'] and data['deferredLight']['ready']
+          and not data['pipelineFailures'], 'benchmark setup or pipeline verification failed')
+    scenes = data['scenePresentations']
+    check(any(s['variedInterior'] and s['indirectDraws'] and s['dispatches'] and s['mrtDraws']
+              and s['depthPasses'] and s['bgraSha256'] != data['lastLoadingBgraSha256'] for s in scenes),
+          'no visible scene with GPU work')
+    check(scenes[-1]['presented'] == data['presented'] and
+          all(b['presented'] == a['presented'] + 1 for a, b in zip(scenes, scenes[1:])),
+          'incomplete presentation record')
+    result = result_from_log(stdout)
+    timing = frame_times(raw_times, scenes)
+    check(abs(timing['measuredSpan'] - result['benchmarkSeconds']) <= .1, 'inconsistent frame-time duration')
+    check(abs(timing['intervals'] / timing['measuredSpan'] - result['fps']) <= .051,
+          'inconsistent reported FPS')
+    check(result['benchmarkSeconds'] <= data['elapsedSeconds'] + 0.1, 'invalid benchmark duration')
+    begin = data['milestones'].get('Starting 1920x1080 Metal Benchmark')
+    end = data['milestones'].get('Benchmark Finished')
+    check(begin is not None and end is not None and 0 <= begin < end <= data['elapsedSeconds'],
+          'missing or invalid host milestones')
+    # Milestones and readbacks are rounded to milliseconds and 0.1 ms respectively.
+    check(begin - .001 <= scenes[0]['elapsedSeconds'] and scenes[-1]['elapsedSeconds'] <= end + .001
+          and all(a['elapsedSeconds'] <= b['elapsedSeconds'] for a, b in zip(scenes, scenes[1:])),
+          'invalid host presentation order')
+    check(abs(end - begin - result['benchmarkSeconds']) <= 1, 'host and guest timing disagree')
+    return dict(**result, frameTimes=timing)

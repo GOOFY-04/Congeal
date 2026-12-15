@@ -60,6 +60,47 @@ def exercise(vm):
             'texture reference leak')
     print('PASS nested RGBA32Float view dispatch, range validation, aliasing and parent lifetime')
 
+    # Hold more than 1024 distinct view handles over a single allocation,
+    # then free one, reuse capacity and verify the last view retains its root.
+    initial_count = len(abi.textures)
+    original_limit = abi.texture_handle_limit
+    prior_live = abi.live_texture_views
+    require(original_limit == 1024, 'unexpected default texture object budget')
+    root = send(device, 'newTextureWithDescriptor:', desc)
+    held = [send(root, view, 125, 2, 2, 1, 2, 1) for _ in range(1024 - len(abi.textures))]
+    try:
+        send(root, view, 125, 2, 2, 1, 2, 1)
+    except ValueError as exc:
+        require(str(exc) == 'lab texture handle limit', 'wrong texture refusal')
+    else:
+        raise AssertionError('texture handle cap ignored')
+    abi.texture_handle_limit = 2048
+    byte_limit = abi.texture_limit
+    abi.texture_limit = charged
+    try:
+        send(device, 'newTextureWithDescriptor:', desc)
+    except ValueError as exc:
+        require(str(exc) == 'lab texture byte limit', 'unexpected backing allocation error')
+    else:
+        raise AssertionError('relaxed handle cap also relaxed the texture byte limit')
+    held += [send(root, view, 125, 2, 2, 1, 2, 1) for _ in range(64)]
+    abi.texture_limit = byte_limit
+    require(len(abi.textures) == 1088 and abi.live_texture_views == prior_live + len(held) and
+            abi.peak_texture_views >= len(held) and abi.texture_bytes == charged, 'view accounting')
+    require(len({abi.textures[p] for p in held}) == len(held), 'duplicate view handles')
+    abi.texture_handle_limit = len(abi.textures)
+    vm.ref(held.pop(), -1)
+    held.append(send(root, view, 125, 2, 2, 1, 2, 1))
+    vm.ref(root, -1)
+    abi._region(held[0], region, 0, vm.bytes(data), 64, True)
+    require(abi.readback(held[-1]) == data, 'view storage changed when exceeding 1024 handles')
+    for ptr in held:
+        vm.ref(ptr, -1)
+    abi.texture_handle_limit = original_limit
+    require(len(abi.textures) == initial_count and abi.live_texture_views == prior_live
+            and abi.texture_bytes == before and root not in abi.textures, 'live view leak')
+    print('PASS bounded texture handle expansion, aliasing, release and slot reuse')
+
     # Dispatch a write and read through the resource-array barrier in a single encoder.
     source = (ROOT / 'tests/dual_views.metal').read_bytes()
     lib = vm.obj('MTLLibrary', vm.metal.checked(vm.metal.library(
