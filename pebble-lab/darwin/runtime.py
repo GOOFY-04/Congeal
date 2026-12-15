@@ -623,7 +623,9 @@ class Darwin:
                 base,fmt=(UC_ARM64_REG_S0,'f') if single else (UC_ARM64_REG_D0,'d')
                 n=2 if binary else 1
                 args=[struct.unpack('<'+fmt,self.uc.reg_read(base+i).to_bytes(struct.calcsize(fmt),'little'))[0] for i in range(n)]
-                val=LIBM[name](*args)
+                try:val=LIBM[name](*args)
+                except (ValueError,OverflowError):val=math_abi.exceptional(name,*args)
+                if single:val=ct.c_float(val).value
                 self.uc.reg_write(base,int.from_bytes(struct.pack('<'+fmt,val),'little'))
                 return None
             if name=='malloc_size':return self.sizes.get(a,0)

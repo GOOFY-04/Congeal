@@ -21,6 +21,24 @@ def parameters(name):
     return single, binary
 
 
+def exceptional(name, a, b=None):
+    """Return the C libm value when Python raises on a pole, domain or range error."""
+    single, binary = parameters(name)
+    stem = name[:-1] if single else name
+    # The normal path computes at double precision before rounding to the
+    # guest register width. Use the same convention at the domain edges.
+    if stem == '__exp10':
+        stem, a, b, binary = 'pow', 10.0, a, True
+    if stem not in ('exp', 'exp2', 'expm1', 'pow', 'sqrt', 'log', 'log1p', 'log10', 'log2',
+                    'acos', 'acosh', 'asin', 'atanh', 'cos', 'cosh', 'sin', 'sinh', 'tan',
+                    'fmod', 'hypot'):
+        raise ValueError('unsupported libm exception')
+    fn = getattr(ct.CDLL('ucrtbase.dll'), stem)
+    fn.argtypes = [ct.c_double] * (2 if binary else 1)
+    fn.restype = ct.c_double
+    return fn(a, b) if binary else fn(a)
+
+
 class ScalarCalls:
     """Reusable S/D register transfers for scalar-only C math imports.
 
@@ -45,7 +63,10 @@ class ScalarCalls:
             err = self.read(reg + 1, pb)
         if err:
             raise u.UcError(err)
-        a.value = func(a.value, b.value) if pb is not None else func(a.value)
+        try:
+            a.value = func(a.value, b.value) if pb is not None else func(a.value)
+        except (ValueError, OverflowError):
+            a.value = exceptional(name, a.value, b.value if pb is not None else None)
         err = self.write(reg, pa)
         if err:
             raise u.UcError(err)

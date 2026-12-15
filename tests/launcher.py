@@ -127,6 +127,15 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(failure(None, NotImplementedError('import foo')),
                          {'kind': 'UnresolvedImport', 'symbol': 'foo'})
         self.assertNotIn('symbol', failure(None, NotImplementedError('import /private/work')))
+        try:
+            entry_path('../private/text')
+        except ValueError as exc:
+            detail = failure(None, exc)
+            self.assertEqual(detail['operation'], 'bundle.entry_path')
+            self.assertGreater(detail['line'], 0)
+            self.assertNotIn('private', str(detail))
+        else:
+            self.fail('expected invalid entry')
 
     def test_stdout_offsets(self):
         enc = SimpleNamespace(submissions=2, completed_dispatches=41)
@@ -271,6 +280,37 @@ class MemoryTests(unittest.TestCase):
 
 
 class MathTests(unittest.TestCase):
+    def test_ieee_domain_and_range_results(self):
+        import math
+        from runtime import LIBM
+        from unicorn.arm64_const import UC_ARM64_REG_D0 as D0
+        cases = [('logf', 0., 0., -math.inf), ('log1p', -1., 0., -math.inf),
+                 ('pow', -0., -3., -math.inf), ('powf', -2., 0.5, math.nan),
+                 ('sqrt', -1., 0., math.nan), ('sinf', math.inf, 0., math.nan),
+                 ('expf', 100., 0., math.inf), ('exp', 1000., 0., math.inf),
+                 ('__exp10f', 1000., 0., math.inf), ('atanhf', -1., 0., -math.inf),
+                 ('fmodf', 1., 0., math.nan), ('sinh', -1000., 0., -math.inf)]
+        vm = Guest(False, timed=True, symbols=tuple(LIBM))
+        vm.audio = None
+        vm.callbacks = SimpleNamespace(functions=set(), deallocators=[])
+        vm.extension.threads = SimpleNamespace(slice_end=float('inf'))
+        for name, a, b, expected in cases:
+            fmt, reg = ('<f', S0) if name.endswith('f') else ('<d', D0)
+            for fast in (False, True):
+                with self.subTest(name=name, fast=fast):
+                    for i, value in enumerate((a, b)):
+                        vm.uc.reg_write(reg+i, int.from_bytes(struct.pack(fmt, value), 'little'))
+                    if fast:
+                        vm.uc.reg_write(LR, RETURN)
+                        vm.uc.emu_start(vm.stubs['_'+name], RETURN, count=12)
+                    else:
+                        vm.service(name, 0, 0, 0, 0)
+                    result, = struct.unpack(fmt, vm.uc.reg_read(reg).to_bytes(struct.calcsize(fmt), 'little'))
+                    if math.isnan(expected):
+                        self.assertTrue(math.isnan(result))
+                    else:
+                        self.assertEqual(result, expected)
+
     def test_scalar_call_gate(self):
         from runtime import LIBM
         from unicorn.arm64_const import UC_ARM64_REG_Q0 as Q0, UC_ARM64_REG_D0 as D0

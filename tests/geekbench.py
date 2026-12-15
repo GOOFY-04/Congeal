@@ -205,7 +205,8 @@ def run(opts):
     print(json.dumps(details, indent=2))
     if data.get('stop'):
         stop = data['stop']
-        print('Guest stop', stop['kind'], stop.get('symbol', stop.get('lastSelector', '')))
+        print('Guest stop', stop['kind'], stop.get('symbol', stop.get('lastSelector', '')),
+              stop.get('operation', ''), stop.get('line', ''))
     if opts.save:
         opts.save.parent.mkdir(exist_ok=True, parents=True)
         with opts.save.open('x', encoding='utf-8') as out:

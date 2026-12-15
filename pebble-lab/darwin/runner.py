@@ -89,6 +89,19 @@ def counters(vm):
 def failure(vm, exc):
     """Keep reports free of arguments, host paths, environment and arbitrary guest strings."""
     info = dict(kind=type(exc).__name__)
+    # Identify the failing bridge operation without storing exception text,
+    # locals or a traceback. The guest can control all three.
+    frame = exc.__traceback__
+    bridge = Path(__file__).resolve().parent
+    while frame is not None:
+        code = frame.tb_frame.f_code
+        module = Path(code.co_filename)
+        if (module.parent == bridge and module.suffix == '.py'
+                and re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_]*', module.stem)
+                and code.co_name.isidentifier() and code.co_name != 'require'):
+            info['operation'] = f'{module.stem}.{code.co_name}'
+            info['line'] = frame.tb_lineno
+        frame = frame.tb_next
     if isinstance(exc, EventLoopReady):
         info['kind'] = 'AppKitEventLoop'
     if isinstance(exc, (ValueError, RuntimeError)) and 'execution timeout' in str(exc):
@@ -101,7 +114,7 @@ def failure(vm, exc):
         symbol = re.fullmatch(r'unresolved ([_A-Za-z0-9.$]+) offset=-?\d+', vm.trace[-1])
         if symbol:
             info.update(kind='UnresolvedImport', symbol=symbol[1][:128])
-    if (vm is not None and isinstance(exc, NotImplementedError) and 'symbol' not in info
+    if (vm is not None and isinstance(exc, (NotImplementedError, ValueError)) and 'symbol' not in info
             and vm.last_selectors):
         sel = vm.last_selectors[-1]
         if re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_:]{0,159}', sel):
