@@ -50,7 +50,7 @@ $env:RM_METALLIB_CACHE = [IO.Path]::GetFullPath('target/shader-cache')
 $env:RM_PIPELINE_CACHE = [IO.Path]::GetFullPath('target/pipeline-cache')
 ```
 
-For local diagnostics, `--digest-transfers` includes `--digest-readbacks` and adds a hash, size, offset and command counters for each of the first 16,384 managed transfers per process. The report marks a truncated list. Uploads reflect modified staging ranges at commit. Readbacks reflect final synchronized values at completion. This option excludes shared buffers, textures and inline constants. It adds significant CPU work and can expose hashes of small inputs. Keep these reports private.
+For local diagnostics, `--digest-transfers` includes `--digest-readbacks` and adds a hash, size, offset and command counters for each of the first 16,384 managed transfers per process. Uploads reflect modified staging ranges at commit. Readbacks reflect final synchronized values at completion. A separate list records up to 16,384 compute submissions with hashes of grid parameters and inline bindings, plus a count of directly requested invocations. For GPU-selected grids only the indirect offset and group size enter the hash. The report marks each truncated list. Shared buffers, textures and shader specialization constants are outside these hashes. This option adds significant CPU work and can expose hashes of small inputs. Keep these reports private.
 
 ## Xcode libraries for runtime MSL requests
 

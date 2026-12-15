@@ -104,6 +104,11 @@ def run(gpu):
                       'unexpected managed transfers')
                 check(transfers[2]['sha256'] == hashlib.sha256(struct.pack('<I', 5)).hexdigest(),
                       'hash does not cover the actual modified subrange')
+                launches = worker['dispatchDigests']
+                check(not worker['dispatchDigestsTruncated'] and len(launches) == 2
+                      and all(t['directInvocations'] == 4096 and t['count'] == 1
+                              and t['inlineSha256'] is None for t in launches)
+                      and launches[0]['gridSha256'] == launches[1]['gridSha256'], 'invalid dispatch trace')
             else:
                 check('managedSha256' not in last and 'hashedBuffers' not in last and
                       'transferDigests' not in worker, 'unexpected digest')

@@ -10,7 +10,7 @@ import unittest
 from guest_compares import Guest, LEFT, RIGHT, LR, PC, RETURN, X0
 from bundle import Program, entry_path
 from dyld_info import fixups
-from encoder_abi import compute_batches
+from encoder_abi import EncoderABI, compute_batches
 from guest_exec import GuestProcess
 from metal_abi import MetalABI, Record
 from runner import failure, diagnostic, record_lines
@@ -521,6 +521,13 @@ class BenchmarkTests(unittest.TestCase):
                       managedUploadBytes=4, managedReadbackBytes=64)
         check_transfers(worker)
         check_transfers(dict(worker, synchronizedBuffers=2, managedReadbackBytes=128))
+        grid = dict(submission=1, count=1, directInvocations=64, inlineBindings=0,
+                    gridSha256='3'*64, inlineSha256=None)
+        worker.update(dispatchDigestsTruncated=False, dispatchDigests=[grid])
+        check_transfers(worker)
+        for bad in (dict(count=2), dict(inlineBindings=1), dict(submission=-1), dict(gridSha256='oops')):
+            with self.subTest(bad=bad), self.assertRaises((TypeError, ValueError)):
+                check_transfers(dict(worker, dispatchDigests=[dict(grid, **bad)]))
         for bad in (dict(transferDigestsTruncated=True), dict(managedUploadBytes=5), dict(dispatches=0),
                     dict(transferDigests=[readback, upload]), dict(transferDigests=[upload]),
                     dict(transferDigests=[upload, dict(readback, offset=1)])):
@@ -580,6 +587,29 @@ class IndirectTests(unittest.TestCase):
 
 
 class BufferTests(unittest.TestCase):
+    def test_launch_parameters_are_separate_from_geometry(self):
+        import ctypes as ct
+        enc = EncoderABI(None)
+        inline = ct.create_string_buffer(b'xyz')
+        data = Record(op=13, data=ct.addressof(inline), slot=3, length=3)
+        records = [Record(op=2), data, Record(op=18), Record(op=19), Record(op=20), Record(op=4)]
+        for record in records[2:5]:
+            record.args[:6] = 4, 3, 2, 4, 2, 1
+        enc._digest_launches(records)
+        inline.value = b'abc'
+        enc._digest_launches(records)
+        records[2].args[0] = 5
+        enc._digest_launches(records)
+        first, second, third = enc.dispatch_log
+        self.assertEqual(first['count'], 3)
+        self.assertEqual(first['directInvocations'], 24+24*8)
+        self.assertEqual(first['inlineBindings'], 1)
+        self.assertEqual(first['gridSha256'], second['gridSha256'])
+        self.assertNotEqual(first['inlineSha256'], second['inlineSha256'])
+        self.assertEqual(second['inlineSha256'], third['inlineSha256'])
+        self.assertNotEqual(second['gridSha256'], third['gridSha256'])
+        self.assertNotIn('xyz', str(first))
+
     def test_upload_exactly_the_modified_ranges(self):
         e = dict(handle=100, staging=101, dirty=[])
         api = MetalABI.__new__(MetalABI)

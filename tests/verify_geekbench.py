@@ -74,6 +74,25 @@ def check_transfers(worker):
         check(readbacks == worker['hashedBuffers'] and upload_bytes == worker['managedUploadBytes']
               and (readbacks != worker['synchronizedBuffers'] or download_bytes == worker['managedReadbackBytes']),
               'missing transfer records')
+    if 'dispatchDigests' in worker:
+        rows = worker['dispatchDigests']
+        partial = worker['dispatchDigestsTruncated']
+        check(isinstance(rows, list) and len(rows) <= 16384 and type(partial) is bool
+              and (not partial or len(rows) == 16384), 'invalid dispatch log')
+        previous = count = 0
+        for row in rows:
+            bindings = row['inlineBindings']
+            check(all(type(row[key]) is int and row[key] >= 0
+                      for key in ('submission', 'count', 'directInvocations', 'inlineBindings'))
+                  and previous < row['submission'] <= worker['submissions'] and row['count'] > 0
+                  and re.fullmatch('[0-9a-f]{64}', row['gridSha256'])
+                  and ((not bindings and row['inlineSha256'] is None)
+                       or (bindings and re.fullmatch('[0-9a-f]{64}', row['inlineSha256']))),
+                  'invalid dispatch record')
+            previous = row['submission']
+            count += row['count']
+        check(count <= worker['dispatches'] if partial else count == worker['dispatches'],
+              'dispatch count differs from log')
 
 
 def compare_readbacks(first, second):

@@ -72,7 +72,8 @@ def counters(vm):
         managedBuffers=metal.managed_buffers, synchronizedBuffers=metal.synchronized_buffers,
         managedUploadBytes=metal.uploaded_bytes, managedReadbackBytes=metal.downloaded_bytes,
         hashedBuffers=enc.hashed_buffers,
-        **(dict(transferDigests=enc.transfer_log, transferDigestsTruncated=enc.transfer_log_truncated)
+        **(dict(transferDigests=enc.transfer_log, transferDigestsTruncated=enc.transfer_log_truncated,
+                dispatchDigests=enc.dispatch_log, dispatchDigestsTruncated=enc.dispatch_log_truncated)
            if enc.transfer_log is not None else {}),
         managedSha256=enc.readback_hash.hexdigest() if enc.hashed_buffers else None,
         peakStagingBytes=metal.managed_peak, diskCacheHits=sum(bool(r.get('diskCacheHit')) for r in vm.compilations),

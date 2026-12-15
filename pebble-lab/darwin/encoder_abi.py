@@ -94,6 +94,8 @@ class EncoderABI:
         self.hashed_buffers = 0
         self.transfer_log = None
         self.transfer_log_truncated = False
+        self.dispatch_log = []
+        self.dispatch_log_truncated = False
         self.on_complete = None
         self.on_present = None
         self.drawables = {}
@@ -520,6 +522,33 @@ class EncoderABI:
             log.append(dict(submission=self.submissions+1, dispatches=self.completed_dispatches,
                             direction=direction, offset=offset, size=size, sha256=digest.hexdigest()))
 
+    def _digest_launches(self, records):
+        """Describe launch geometry without serializing native addresses or inline data."""
+        if len(self.dispatch_log) >= 16384:
+            self.dispatch_log_truncated = True
+            return
+        grids, parameters = hashlib.sha256(), hashlib.sha256()
+        count = inline = invocations = 0
+        for record in records:
+            op = record.op
+            if op in (18, 19, 20):
+                # For indirect grids only the byte offset and group dimensions
+                # are known without forcing another synchronization.
+                dimensions = record.args[:4 if op == 20 else 6]
+                grids.update(struct.pack('<I' + 'Q'*len(dimensions), op, *dimensions))
+                if op != 20:
+                    invocations += math.prod(dimensions[:3 if op == 18 else 6])
+                count += 1
+            elif op == 13:
+                require(record.data and 0 < record.length <= 4096, 'invalid inline compute data')
+                parameters.update(struct.pack('<II', record.slot, record.length))
+                parameters.update(ct.string_at(record.data, record.length))
+                inline += 1
+        if count:
+            self.dispatch_log.append(dict(submission=self.submissions+1, count=count,
+                                          directInvocations=invocations, gridSha256=grids.hexdigest(),
+                                          inlineBindings=inline, inlineSha256=parameters.hexdigest() if inline else None))
+
     def _submit(self, cmd, state):
         vm, lib = self.vm, self.vm.metal_abi.lib
         # A command buffer may carry completion handlers and no encoders.
@@ -527,6 +556,7 @@ class EncoderABI:
         records, indirect_count = indirect_compute.expand(self, cmd, state)
         uploads, pending = vm.metal_abi.pending_uploads(self.active[cmd])
         if self.transfer_log is not None:
+            self._digest_launches(records)
             for transfer in uploads:
                 if transfer.op == 5:
                     data = vm.metal.checked(lib.rm_contents(transfer.a))
