@@ -72,6 +72,8 @@ def counters(vm):
         managedBuffers=metal.managed_buffers, synchronizedBuffers=metal.synchronized_buffers,
         managedUploadBytes=metal.uploaded_bytes, managedReadbackBytes=metal.downloaded_bytes,
         hashedBuffers=enc.hashed_buffers,
+        **(dict(transferDigests=enc.transfer_log, transferDigestsTruncated=enc.transfer_log_truncated)
+           if enc.transfer_log is not None else {}),
         managedSha256=enc.readback_hash.hexdigest() if enc.hashed_buffers else None,
         peakStagingBytes=metal.managed_peak, diskCacheHits=sum(bool(r.get('diskCacheHit')) for r in vm.compilations),
         noCopyBuffers=metal.no_copy_buffers, peakBufferBytes=metal.buffer_peak,
@@ -225,8 +227,10 @@ class Launcher:
             vm.stdout = Output(None if options.quiet else sys.stdout.buffer,
                                checkpoint if options.checkpoints else None)
             vm.stderr = Output(None if options.quiet else sys.stderr.buffer)
-            if options.digest_readbacks:
+            if options.digest_readbacks or options.digest_transfers:
                 vm.encoder.readback_hash = hashlib.sha256()
+            if options.digest_transfers:
+                vm.encoder.transfer_log = []
             if options.progress:
                 def progress():
                     enc = vm.encoder
@@ -334,6 +338,8 @@ def parser():
                            help='include stdout byte offsets and GPU counters in the report (no text)')
             c.add_argument('--digest-readbacks', action='store_true',
                            help='hash synchronized managed buffers after each completed command')
+            c.add_argument('--digest-transfers', action='store_true',
+                           help='also hash individual managed uploads and readbacks for local comparison')
             c.add_argument('--report', type=Path, help='write a local JSON execution report')
             c.add_argument('--frame', type=Path, help='save the last presented frame to a PNG')
     return p

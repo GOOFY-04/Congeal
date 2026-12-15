@@ -50,7 +50,8 @@ def run(gpu):
                 (['--entry', 'Resources/ComputeGuest'], 'Bad', 10), (['--cli'], 'TICB', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
-                       *(['--digest-readbacks'] if entry else []),
+                       *(['--digest-transfers'] if arg == 'TBundle' and entry else
+                         ['--digest-readbacks'] if entry else []),
                        '--report', str(report), '--gpu', gpu, '--timeout', '90', *entry, str(APP), '--', arg]
             env = dict(os.environ, CONGEAL_PRIVATE_TEST='marker')
             result = subprocess.run(command, capture_output=True, timeout=150, cwd=ROOT, env=env)
@@ -96,8 +97,16 @@ def run(gpu):
             if entry:
                 check(last['hashedBuffers'] == 2 and last['managedSha256'] == reference_digest(),
                       'stdout checkpoint differs from independent GPU result')
+                transfers = worker['transferDigests']
+                check(not worker['transferDigestsTruncated'] and
+                      [(d['direction'], d['offset'], d['size']) for d in transfers] ==
+                      [('upload', 0, 16384), ('readback', 0, 16384), ('upload', 4, 4), ('readback', 0, 16384)],
+                      'unexpected managed transfers')
+                check(transfers[2]['sha256'] == hashlib.sha256(struct.pack('<I', 5)).hexdigest(),
+                      'hash does not cover the actual modified subrange')
             else:
-                check('managedSha256' not in last and 'hashedBuffers' not in last, 'unexpected digest')
+                check('managedSha256' not in last and 'hashedBuffers' not in last and
+                      'transferDigests' not in worker, 'unexpected digest')
             check(worker['hashedBuffers'] == (2 if entry else 0) and
                   worker['managedSha256'] == (reference_digest() if entry else None),
                   'GPU readback differs from independent host result')

@@ -191,6 +191,7 @@ def run(opts):
         args = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run',
                 '--cli', '--gpu', opts.gpu, '--checkpoints',
                 *(['--digest-readbacks'] if opts.digest_readbacks else []),
+                *(['--digest-transfers'] if opts.digest_transfers else []),
                 '--timeout', str(opts.timeout), '--progress', str(opts.progress),
                 '--report', str(report), str(root.parent), '--']
         args.extend(['--gpu', 'Metal'] if opts.benchmark else ['--gpu-list'])
@@ -221,6 +222,7 @@ if __name__ == '__main__':
     p.add_argument('--gpu', default='')
     p.add_argument('--benchmark', action='store_true', help='run the Metal workloads, offline')
     p.add_argument('--digest-readbacks', action='store_true', help='hash managed buffer readbacks')
+    p.add_argument('--digest-transfers', action='store_true', help='hash individual managed transfers')
     p.add_argument('--timeout', type=int, default=10800)
     p.add_argument('--progress', type=int, default=0, help='report safe milestones to stderr every N seconds')
     p.add_argument('--save', type=Path, help='create a new local JSON report')

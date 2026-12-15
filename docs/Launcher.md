@@ -50,6 +50,8 @@ $env:RM_METALLIB_CACHE = [IO.Path]::GetFullPath('target/shader-cache')
 $env:RM_PIPELINE_CACHE = [IO.Path]::GetFullPath('target/pipeline-cache')
 ```
 
+For local diagnostics, `--digest-transfers` includes `--digest-readbacks` and adds a hash, size, offset and command counters for each of the first 16,384 managed transfers per process. The report marks a truncated list. Uploads reflect modified staging ranges at commit. Readbacks reflect final synchronized values at completion. This option excludes shared buffers, textures and inline constants. It adds significant CPU work and can expose hashes of small inputs. Keep these reports private.
+
 ## Xcode libraries for runtime MSL requests
 
 For trusted programs whose MSL sources are known at build time, use the [macOS builder](../tools/build_metal.py) or its [Actions workflow](../.github/workflows/metal.yml). It builds the MetalGuest executable and twelve shader variants with a manifest. Copy the output directory to the Windows machine and provide the manifest SHA-256 from the trusted build record. The libraries and guest executable are separate local inputs.

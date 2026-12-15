@@ -20,7 +20,7 @@ import indirect_compute as icb
 import posix_abi
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_FPCR as FPCR, UC_ARM64_REG_FPSR as FPSR
 from geekbench import WORKLOADS, PARENT, INPUTS, summarize
-from verify_geekbench import check_readbacks, compare_readbacks
+from verify_geekbench import check_readbacks, check_transfers, compare_readbacks
 from libc_fast import _install_memory
 
 
@@ -472,6 +472,20 @@ class BenchmarkTests(unittest.TestCase):
         worker.update(hashedBuffers=2, synchronizedBuffers=2, managedSha256='3'*64)
         with self.assertRaisesRegex(ValueError, 'without a readback'):
             check_readbacks(dict(worker, checkpoints=[mark, dict(mark, managedSha256='2'*64)]))
+
+    def test_transfer_diagnostics(self):
+        upload = dict(submission=1, dispatches=0, direction='upload', offset=4, size=4, sha256='a'*64)
+        readback = dict(submission=1, dispatches=1, direction='readback', offset=0, size=64, sha256='b'*64)
+        worker = dict(transferDigests=[upload, readback], transferDigestsTruncated=False,
+                      submissions=1, dispatches=1, hashedBuffers=1, synchronizedBuffers=1,
+                      managedUploadBytes=4, managedReadbackBytes=64)
+        check_transfers(worker)
+        check_transfers(dict(worker, synchronizedBuffers=2, managedReadbackBytes=128))
+        for bad in (dict(transferDigestsTruncated=True), dict(managedUploadBytes=5), dict(dispatches=0),
+                    dict(transferDigests=[readback, upload]), dict(transferDigests=[upload]),
+                    dict(transferDigests=[upload, dict(readback, offset=1)])):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check_transfers(dict(worker, **bad))
 
 
 class IndirectTests(unittest.TestCase):

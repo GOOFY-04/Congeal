@@ -4,6 +4,7 @@ The Windows host supplies an offscreen equivalent of an MTKView drawable.
 The guest selects every pipeline, uniform, source texture, sampler and draw.
 """
 import ctypes as ct
+import hashlib
 import math
 import struct
 import time
@@ -91,6 +92,8 @@ class EncoderABI:
         self.indirect_dispatches=0
         self.readback_hash = None
         self.hashed_buffers = 0
+        self.transfer_log = None
+        self.transfer_log_truncated = False
         self.on_complete = None
         self.on_present = None
         self.drawables = {}
@@ -496,12 +499,38 @@ class EncoderABI:
             return NotImplemented
         return 0
 
+    def _digest_transfer(self, direction, address, size, offset=0, cumulative=None):
+        """Optional bounded diagnostic, limited to the bytes actually transferred."""
+        log = self.transfer_log
+        if log is not None and len(log) >= 16384:
+            self.transfer_log_truncated = True
+            log = None
+        if log is None and cumulative is None:
+            return
+        digest = hashlib.sha256() if log is not None else None
+        if cumulative is not None:
+            cumulative.update(struct.pack('<Q', size))
+        for pos in range(0, size, 1 << 20):
+            chunk = ct.string_at(address+offset+pos, min(size-pos, 1 << 20))
+            if cumulative is not None:
+                cumulative.update(chunk)
+            if digest is not None:
+                digest.update(chunk)
+        if digest is not None:
+            log.append(dict(submission=self.submissions+1, dispatches=self.completed_dispatches,
+                            direction=direction, offset=offset, size=size, sha256=digest.hexdigest()))
+
     def _submit(self, cmd, state):
         vm, lib = self.vm, self.vm.metal_abi.lib
         # A command buffer may carry completion handlers and no encoders.
         require(not state['status'] and not state['encoder'], 'invalid render commit')
         records, indirect_count = indirect_compute.expand(self, cmd, state)
         uploads, pending = vm.metal_abi.pending_uploads(self.active[cmd])
+        if self.transfer_log is not None:
+            for transfer in uploads:
+                if transfer.op == 5:
+                    data = vm.metal.checked(lib.rm_contents(transfer.a))
+                    self._digest_transfer('upload', data, transfer.args[2], transfer.args[0])
         device = vm.handle(state['device'], 'MTLDevice')
         with ExitStack() as stack:
             queue = vm.metal.checked(lib.rm_object(device, 1, 64))
@@ -538,9 +567,7 @@ class EncoderABI:
                 entry = vm.metal_abi.buffers[ptr]
                 require(size <= entry['size'], 'invalid managed readback size')
                 data = vm.metal.checked(lib.rm_contents(entry['staging']))
-                self.readback_hash.update(struct.pack('<Q', size))
-                for offset in range(0, size, 1 << 20):
-                    self.readback_hash.update(ct.string_at(data+offset, min(size-offset, 1 << 20)))
+                self._digest_transfer('readback', data, size, cumulative=self.readback_hash)
                 self.hashed_buffers += 1
         state['status'] = 4
         self.submissions+=1

@@ -43,6 +43,39 @@ def check_readbacks(worker):
         previous, value = current, current_value
 
 
+def check_transfers(worker):
+    if 'transferDigests' not in worker:
+        return
+    records = worker['transferDigests']
+    truncated = worker['transferDigestsTruncated']
+    check(isinstance(records, list) and len(records) <= 16384 and type(truncated) is bool
+          and (not truncated or len(records) == 16384), 'invalid transfer log')
+    last_submission = dispatches = readbacks = upload_bytes = download_bytes = 0
+    for transfer in records:
+        number, current = transfer['submission'], transfer['dispatches']
+        kind, offset, size = transfer['direction'], transfer['offset'], transfer['size']
+        check(type(number) is type(current) is type(offset) is type(size) is int
+              and 0 < number <= worker['submissions'] and number >= last_submission
+              and dispatches <= current <= worker['dispatches'] and offset >= 0 and size > 0
+              and kind in ('upload', 'readback') and re.fullmatch('[0-9a-f]{64}', transfer['sha256']),
+              'invalid transfer record')
+        if kind == 'upload':
+            upload_bytes += size
+        else:
+            check(offset == 0, 'invalid readback offset')
+            readbacks += 1
+            download_bytes += size
+        last_submission, dispatches = number, current
+    # Repeat synchronizations in one command buffer count every copy, but
+    # only the final value of each staging allocation can be observed.
+    check(readbacks <= worker['hashedBuffers'] and upload_bytes <= worker['managedUploadBytes']
+          and download_bytes <= worker['managedReadbackBytes'], 'transfer counters exceeded')
+    if not truncated:
+        check(readbacks == worker['hashedBuffers'] and upload_bytes == worker['managedUploadBytes']
+              and (readbacks != worker['synchronizedBuffers'] or download_bytes == worker['managedReadbackBytes']),
+              'missing transfer records')
+
+
 def compare_readbacks(first, second):
     """Compare two independently verified offline runs with the same inputs."""
     a, b = first['check'], second['check']
@@ -132,6 +165,7 @@ def verify(data, app, backend, library, engine=None):
         total += stage['dispatches']
     check(total == worker['dispatches'] == last['dispatches'], 'dispatch total mismatch')
     check_readbacks(worker)
+    check_transfers(worker)
 
 
 def main():
