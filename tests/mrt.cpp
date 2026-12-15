@@ -4,6 +4,128 @@
 #include <stdexcept>
 #include <string>
 
+namespace {
+using namespace MTL;
+
+template <typename Fn> void reject(Fn fn) {
+    try {
+        fn();
+    } catch (const std::logic_error &) {
+        return;
+    }
+    throw std::runtime_error("Invalid subresource accepted");
+}
+
+void cubeFaces(Device *dev) {
+    constexpr auto format = PixelFormatRGBA8Unorm;
+    auto td = TextureDescriptor::texture2DDescriptor(format, 8, 8, true);
+    td->setArrayLength(2);
+    reject([&] { NS::TransferPtr(dev->newTexture(td)); }); // A plain 2D texture has one layer.
+    td->setTextureType(TextureTypeCubeArray);
+    auto root = NS::TransferPtr(dev->newTexture(td));
+    auto all = NS::TransferPtr(root->newTextureView(format));
+    auto cube = NS::TransferPtr(all->newTextureView(format, TextureTypeCube, {1, 1}, {6, 6}));
+    auto face = NS::TransferPtr(cube->newTextureView(format, TextureType2D, {0, 1}, {5, 1}));
+    if (all->arrayLength() != 2 || cube->arrayLength() != 1 || face->width() != 4 ||
+        cube->parentRelativeSlice() != 6 || face->parentRelativeSlice() != 5)
+        throw std::runtime_error("Cube array shape");
+    reject([&] { NS::TransferPtr(all->newTextureView(format, TextureTypeCube, {1, 1}, {6, 5})); });
+    reject([&] { NS::TransferPtr(cube->newTextureView(format, TextureType2D, {0, 1}, {6, 1})); });
+    std::array<uint32_t, 16> pixels{}, result{};
+    for (unsigned i = 0; i < pixels.size(); ++i) pixels[i] = 0xaa000000u + i;
+    face->replaceRegion({0, 0, 4, 4}, 0, pixels.data(), 16);
+    root->getBytes(result.data(), 16, sizeof result, {0, 0, 4, 4}, 1, 11);
+    if (pixels != result) throw std::runtime_error("Cube face readback mismatch");
+    std::puts("PASS cube array views, face indexing and aliasing");
+}
+
+void subresources(Device *dev, CommandQueue *queue, RenderPipelineState *pipeline) {
+    constexpr UInteger w = 16, h = 8;
+    const auto pixel = PixelFormatBGRA8Unorm;
+    auto td = TextureDescriptor::texture2DDescriptor(pixel, w*4, h*4, false);
+    td->setTextureType(TextureType2DArray);
+    td->setArrayLength(4);
+    td->setMipmapLevelCount(3);
+    td->setUsage(TextureUsageRenderTarget | TextureUsageShaderRead | TextureUsagePixelFormatView);
+    auto pass = RenderPassDescriptor::renderPassDescriptor();
+    auto a = pass->colorAttachments()->object(0);
+    auto b = pass->colorAttachments()->object(1);
+    std::array<NS::SharedPtr<Texture>, 2> leaf;
+    std::array<uint32_t, w*h> marker;
+    marker.fill(0x1a2b3c4d);
+    for (unsigned i = 0; i < 2; ++i) {
+        auto root = NS::TransferPtr(dev->newTexture(td));
+        root->replaceRegion({0, 0, w, h}, 2, 1, marker.data(), w*4, sizeof marker);
+        auto middle = NS::TransferPtr(root->newTextureView(pixel, TextureType2DArray, {1,2}, {1,3}));
+        auto last = NS::TransferPtr(middle->newTextureView(pixel, TextureType2D, {1,1}, {i+1,1}));
+        leaf[i] = NS::TransferPtr(last->newTextureView(pixel));
+        if (root->parentTexture() || middle->arrayLength() != 3 || middle->mipmapLevelCount() != 2 ||
+            last->textureType() != TextureType2D || last->parentRelativeSlice() != i+1 ||
+            leaf[i]->width() != w || leaf[i]->height() != h || leaf[i]->parentRelativeLevel() != 0 ||
+            leaf[i]->usage() != td->usage() || leaf[i]->storageMode() != StorageModeShared)
+            throw std::runtime_error("Invalid texture view descriptor");
+        reject([&] { NS::TransferPtr(root->newTextureView(pixel, TextureType2D, {3,1}, {0,1})); });
+        reject([&] { NS::TransferPtr(root->newTextureView(pixel, TextureType2D, {0,0}, {0,1})); });
+        reject([&] { NS::TransferPtr(root->newTextureView(pixel, TextureType2D, {0,1}, {0,2})); });
+        reject([&] { NS::TransferPtr(root->newTextureView(pixel, TextureType2D, {0,1}, {1,~UInteger(0)})); });
+    }
+    // Only the leaf owns its chain now. Draw through different ancestors,
+    // read through the leaves, and check another slice remains untouched.
+    for (unsigned i = 0; i < 2; ++i) {
+        auto middle = leaf[i]->parentTexture()->parentTexture();
+        auto root = middle->parentTexture();
+        if (!root || root->arrayLength() != 4 || middle->parentRelativeLevel() != 1 ||
+            middle->parentRelativeSlice() != 1)
+            throw std::runtime_error("View lost its immediate parent");
+        auto dest = pass->colorAttachments()->object(i);
+        dest->setTexture(i ? middle : root);
+        dest->setLevel(i ? 1 : 2);
+        dest->setSlice(2);
+        dest->setDepthPlane(0);
+        dest->setLoadAction(LoadActionClear);
+        dest->setStoreAction(StoreActionStore);
+        dest->setClearColor(i ? ClearColor{1,0,0,0} : ClearColor{0,0,1,0});
+    }
+    if (a->level() != 2 || b->level() != 1 || a->slice() != 2 || b->slice() != 2 || a->depthPlane())
+        throw std::runtime_error("Attachment selectors");
+    auto cmd = queue->commandBuffer();
+    reject([&] { a->setDepthPlane(1); });
+    b->setSlice(3);
+    reject([&] { cmd->renderCommandEncoder(pass); });
+    b->setSlice(2);
+    a->setLevel(3);
+    reject([&] { cmd->renderCommandEncoder(pass); });
+    a->setLevel(1);
+    reject([&] { cmd->renderCommandEncoder(pass); });
+    if (cmd->recordedCommandCount()) throw std::runtime_error("Invalid pass left records behind");
+    a->setLevel(2);
+    auto draw = cmd->renderCommandEncoder(pass);
+    for (auto dest : {a, b}) {
+        dest->setTexture(nullptr);
+        dest->setLevel(0);
+        dest->setSlice(0);
+    }
+    draw->setRenderPipelineState(pipeline);
+    draw->setViewport({0, 0, w, h, 0, 1});
+    draw->drawPrimitives(PrimitiveTypeTriangle, 0, 3);
+    draw->endEncoding();
+    cmd->commit();
+    cmd->waitUntilCompleted();
+    if (cmd->status() != CommandBufferStatusCompleted) throw std::runtime_error("MRT command failed");
+    for (unsigned i = 0; i < 2; ++i) {
+        std::array<uint32_t, w*h> pixels{};
+        leaf[i]->getBytes(pixels.data(), w*4, {0,0,w,h}, 0);
+        for (auto value : pixels)
+            if (value != (i ? 0xffff00ffu : 0x00ff00ffu))
+                throw std::runtime_error("Wrong subresource rendered");
+        auto root = leaf[i]->parentTexture()->parentTexture()->parentTexture();
+        root->getBytes(pixels.data(), w*4, sizeof pixels, {0,0,w,h}, 2, 1);
+        if (pixels != marker) throw std::runtime_error("Adjacent slice modified");
+    }
+    std::puts("PASS nested views, retained parents, nonzero MRT mips and slices, neighboring slices");
+}
+} // namespace
+
 int main(int argc, char **argv) {
     using namespace MTL;
     try {
@@ -64,6 +186,8 @@ int main(int argc, char **argv) {
             if (pixels[i] != (i < n * n ? 0x00ff00ffu : 0xffff00ffu))
                 throw std::runtime_error("MRT clear/mask readback mismatch at pixel " + std::to_string(i));
         std::printf("%s PASS C++ MRT, 2 x %u BGRA pixels\n", dev->name()->utf8String(), n*n);
+        subresources(dev.get(), queue.get(), pipeline.get());
+        cubeFaces(dev.get());
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "%s\n", e.what());

@@ -10,7 +10,7 @@ from contextlib import ExitStack
 from unicorn.arm64_const import UC_ARM64_REG_D0 as D0, UC_ARM64_REG_X20 as SELF, UC_ARM64_REG_SP as SP
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0
 from image import require
-from metal_abi import Record, _completed
+from metal_abi import Record, _completed, slices
 
 RENDERER = '_$s6Pebble13WorldRendererC'
 TITLE = RENDERER + '11renderTitle3cmd3rpdSo23MTLRenderCommandEncoder_pSo16MTLCommandBuffer_p_So0H14PassDescriptorCtF'
@@ -130,6 +130,8 @@ class EncoderABI:
         if stencil.get('texture'):
             require(stencil['texture']==z and vm.handle(z,'MTLTexture')['pixelFormat']==260,
                     'only shared depth/stencil attachments supported')
+            require(all(stencil.get(k, 0) == depth.get(k, 0) for k in ('level', 'slice')),
+                    'depth and stencil subresources differ')
         require(any(targets) or z, 'missing render target')
         dimensions = set()
         for slot, ptr in enumerate([*targets, z]):
@@ -137,8 +139,12 @@ class EncoderABI:
             tex = vm.handle(ptr, 'MTLTexture')
             require(tex['device'] == state['device'] and tex['usage'] & 4, 'invalid render target')
             require((slot == len(targets)) == (tex['pixelFormat'] in (252,260)), 'wrong attachment format')
+            attachment = depth if slot == len(targets) else colors[slot]
+            level, layer = attachment.get('level', 0), attachment.get('slice', 0)
+            require(0 <= level < tex.get('mipmapLevelCount', 1), 'invalid attachment level')
+            require(0 <= layer < slices(tex), 'invalid attachment slice')
             self._hold(cmd, ptr)
-            dimensions.add((tex['width'],tex['height']))
+            dimensions.add((max(1, tex['width'] >> level), max(1, tex['height'] >> level)))
         require(len(dimensions)==1, 'attachment dimensions differ')
         start = Record(op=3, b=vm.metal_abi.textures.get(z))
         for slot, target in enumerate(targets):
@@ -149,16 +155,21 @@ class EncoderABI:
             record = Record(op=47, slot=slot) if slot else start
             record.a = vm.metal_abi.textures[target]
             record.args[:2] = color['loadAction'], color['storeAction']
+            record.args[2] = color.get('level', 0)
+            record.args[11] = color.get('slice', 0)
             record.floats[:4] = color['clearColor']
             if slot:
                 state['records'].append(record)
         if z:
+            require(max(depth.get('level', 0), depth.get('slice', 0)) <= 0xffff,
+                    'depth subresource exceeds record range')
+            start.slot = depth.get('level', 0) | (depth.get('slice', 0) << 16)
             start.args[3:7] = depth['loadAction'], depth['storeAction'], 7, 0
             start.floats[4] = depth['clearDepth']
             if stencil.get('texture'):
                 start.args[7:11]=1,stencil['loadAction'],stencil['storeAction'],stencil['clearStencil']
         viewport = Record(op=33)
-        viewport.floats[:] = (0, 0, tex['width'], tex['height'], 0, 1)
+        viewport.floats[:] = (0, 0, *next(iter(dimensions)), 0, 1)
         state['records'].extend([start, viewport])
         state['pipeline'] = 0
         state['textures'].clear()
@@ -415,13 +426,13 @@ class EncoderABI:
             vm.metal.checked(lib.rm_wait(cb, False))
             state['status'] = lib.rm_status(cb)
             require(state['status'] == 4, 'GPU render command did not complete')
+        self.submissions+=1
+        self.completed_draws+=len(state['draws'])
+        self.completed_dispatches+=sum(r.op in (18,19,20) for r in records)
         if self.on_complete:
             self.on_complete(state)
         if state['present']:self._present(state['present'],state)
         self._cancel(cmd)
-        self.submissions+=1
-        self.completed_draws+=len(state['draws'])
-        self.completed_dispatches+=sum(r.op in (18,19,20) for r in records)
         vm.trace.append('Metal GPU completed %d records, %d guest draws' %
                         (len(records), len(state['draws'])))
         return vm.callbacks.handlers(cmd,state.pop('scheduled',[])+state.pop('completed',[]))
@@ -484,6 +495,13 @@ class EncoderABI:
                 owned[p] = (*owned.get(p, ()), child)
             return value[args[0]]
         if kind in (COLOR,DEPTH,STENCIL):
+            if op in ('level', 'slice', 'depthPlane'):
+                return value.get(op, 0)
+            if op in ('setLevel:', 'setSlice:', 'setDepthPlane:'):
+                field = op[3].lower() + op[4:-1]
+                require(field != 'depthPlane' or args[0] == 0, '3D attachments unsupported')
+                value[field] = args[0]
+                return 0
             if kind==COLOR and op=='clearColor':return self.vm.kit._return_doubles(*value[op])
             if kind==DEPTH and op=='clearDepth':return self.vm.kit._return_doubles(value[op])
             if kind==STENCIL and op=='clearStencil':return value[op]

@@ -27,7 +27,24 @@ The build generates the following files under `dist/`.
 | `examples/Studio.cpp` and `examples/Studio.metal` | Example host and shader source |
 | `bin/Studio.exe` and `bin/Studio-gnu.exe` | MSVC and MinGW examples that share `bin/Studio.metallib` |
 
-Match the front end to your compiler. MSVC builds require the x64 Visual C++ runtime. Update headers, libraries and DLL together. Recompile clients that still use the older single-color attachment descriptors. The current descriptors have eight slots.
+Match the front end to your compiler. MSVC builds require the x64 Visual C++ runtime. Update headers, libraries and DLL together. Recompile clients when upgrading to the texture-view API. The C++ layouts for textures, texture descriptors and render pass color attachments have changed. The C record remains 184 bytes.
+
+## Texture views
+
+The C++ front end supports 2D, 2D array, cube and cube array textures. Use `Texture::newTextureView` with a format alone to keep the existing ranges. The four-argument form selects a format, type, range of mip levels and range of slices. Both ranges are relative to the immediate parent. A cube contributes six face slices. Views retain their parents and share the same allocation.
+
+Use `setLevel` and `setSlice` on a render pass color attachment to select the destination. For example, the following code renders into one mip of the second layer of a 2D array with render-target usage.
+
+```cpp
+auto view = NS::TransferPtr(array->newTextureView(
+    array->pixelFormat(), MTL::TextureType2DArray, NS::Range::Make(1, 1), NS::Range::Make(0, 2)));
+auto color = pass->colorAttachments()->object(0);
+color->setTexture(view.get());
+color->setLevel(0); // Parent mip 1
+color->setSlice(1);
+```
+
+The [C++ regression test](https://github.com/GOOFY-04/Congeal/blob/main/tests/mrt.cpp) verifies writes to multiple attachments, nested views and the contents of adjacent slices.
 
 ## CMake
 

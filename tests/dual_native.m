@@ -130,7 +130,8 @@ static void views(id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
         texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:4 height:4 mipmapped:YES];
     td.textureType = MTLTextureType2DArray;
     td.arrayLength = 2;
-    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+               MTLTextureUsagePixelFormatView | MTLTextureUsageRenderTarget;
     td.storageMode = MTLStorageModeShared;
     id<MTLTexture> parent = [gpu newTextureWithDescriptor:td];
     MTLRegion region = MTLRegionMake2D(0,0,2,2), one = MTLRegionMake2D(0,0,1,1);
@@ -140,6 +141,25 @@ static void views(id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
         textureType:MTLTextureType2D levels:NSMakeRange(1,1) slices:NSMakeRange(1,1)];
     check(view && view.width == 2 && view.height == 2 && view.mipmapLevelCount == 1, "view-descriptor");
     id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    MTLRenderPassColorAttachmentDescriptor *color = pass.colorAttachments[0];
+    color.texture = parent;
+    color.level = 1;
+    color.slice = 1;
+    color.loadAction = MTLLoadActionClear;
+    color.storeAction = MTLStoreActionStore;
+    color.clearColor = MTLClearColorMake(0.625,0.75,0.125,1);
+    [[cmd renderCommandEncoderWithDescriptor:pass] endEncoding];
+    execute(cmd);
+    color.texture = nil;
+    float pixels[16];
+    [view getBytes:pixels bytesPerRow:32 fromRegion:region mipmapLevel:0];
+    emit(pixels, 64);
+    [parent getBytes:pixels bytesPerRow:32 bytesPerImage:0 fromRegion:region mipmapLevel:1 slice:0];
+    emit(pixels, 64);
+    [parent getBytes:pixels bytesPerRow:16 bytesPerImage:0 fromRegion:one mipmapLevel:2 slice:1];
+    emit(pixels, 16);
+    cmd = [queue commandBuffer];
     id<MTLComputeCommandEncoder> c = [cmd computeCommandEncoder];
     [c setComputePipelineState:kernel(lib, @"paint_view")];
     [c setTexture:view atIndex:0];

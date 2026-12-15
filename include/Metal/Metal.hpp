@@ -54,11 +54,18 @@ enum CommandBufferStatus : uint32_t {
     CommandBufferStatusCompleted,
     CommandBufferStatusError
 };
+enum TextureType : uint32_t {
+    TextureType2D = 2,
+    TextureType2DArray = 3,
+    TextureTypeCube = 5,
+    TextureTypeCubeArray = 6
+};
 enum TextureUsage : uint32_t {
     TextureUsageUnknown = 0,
     TextureUsageShaderRead = 1,
     TextureUsageShaderWrite = 2,
-    TextureUsageRenderTarget = 4
+    TextureUsageRenderTarget = 4,
+    TextureUsagePixelFormatView = 16
 };
 inline TextureUsage operator|(TextureUsage a, TextureUsage b) {
     return TextureUsage(uint32_t(a) | uint32_t(b));
@@ -236,7 +243,8 @@ class Fence final : public ResourceObject {
 };
 class TextureDescriptor final : public detail::Descriptor<TextureDescriptor> {
     PixelFormat format_ = PixelFormatRGBA8Unorm;
-    UInteger w_ = 1, h_ = 1, mips_ = 1;
+    TextureType type_ = TextureType2D;
+    UInteger w_ = 1, h_ = 1, mips_ = 1, layers_ = 1;
     StorageMode mode_ = StorageModeShared;
     TextureUsage usage_ = TextureUsageShaderRead;
 
@@ -244,12 +252,16 @@ class TextureDescriptor final : public detail::Descriptor<TextureDescriptor> {
     static TextureDescriptor *texture2DDescriptor(PixelFormat format, UInteger w, UInteger h,
                                                   bool mipmapped);
     void setPixelFormat(PixelFormat p) { format_ = p; }
+    void setTextureType(TextureType type) { type_ = type; }
+    void setArrayLength(UInteger count) { layers_ = count; }
     void setWidth(UInteger w) { w_ = w; }
     void setHeight(UInteger h) { h_ = h; }
     void setMipmapLevelCount(UInteger count) { mips_ = count; }
     void setStorageMode(StorageMode m) { mode_ = m; }
     void setUsage(TextureUsage u) { usage_ = u; }
     PixelFormat pixelFormat() const { return format_; }
+    TextureType textureType() const { return type_; }
+    UInteger arrayLength() const { return layers_; }
     UInteger width() const { return w_; }
     UInteger height() const { return h_; }
     UInteger mipmapLevelCount() const { return mips_; }
@@ -258,24 +270,45 @@ class TextureDescriptor final : public detail::Descriptor<TextureDescriptor> {
 };
 class Texture final : public ResourceObject {
     PixelFormat format_;
-    UInteger w_, h_, levels_;
+    TextureType type_;
+    UInteger w_, h_, levels_, layers_;
     StorageMode mode_;
-    void transfer(bool, void *, UInteger, Region, UInteger);
+    TextureUsage usage_;
+    NS::SharedPtr<Texture> parent_;
+    UInteger parentLevel_{}, parentSlice_{};
+    void transfer(bool, void *, UInteger, Region, UInteger, UInteger, UInteger);
 
   public:
     Texture(RMHandle *h, const TextureDescriptor &d)
-        : ResourceObject(h), format_(d.pixelFormat()), w_(d.width()), h_(d.height()),
-          levels_(d.mipmapLevelCount()), mode_(d.storageMode()) {}
+        : ResourceObject(h), format_(d.pixelFormat()), type_(d.textureType()), w_(d.width()),
+          h_(d.height()), levels_(d.mipmapLevelCount()), layers_(d.arrayLength()),
+          mode_(d.storageMode()), usage_(d.usage()) {}
     PixelFormat pixelFormat() const { return format_; }
+    TextureType textureType() const { return type_; }
+    UInteger arrayLength() const { return layers_; }
     UInteger width() const { return w_; }
     UInteger height() const { return h_; }
+    UInteger depth() const { return 1; }
     UInteger mipmapLevelCount() const { return levels_; }
     StorageMode storageMode() const { return mode_; }
+    TextureUsage usage() const { return usage_; }
+    Texture *parentTexture() const { return parent_.get(); }
+    UInteger parentRelativeLevel() const { return parentLevel_; }
+    UInteger parentRelativeSlice() const { return parentSlice_; }
+    Texture *newTextureView(PixelFormat);
+    Texture *newTextureView(PixelFormat, TextureType, NS::Range levels, NS::Range slices);
     void replaceRegion(Region r, UInteger level, const void *data, UInteger row) {
-        transfer(true, const_cast<void *>(data), row, r, level);
+        replaceRegion(r, level, 0, data, row, 0);
+    }
+    void replaceRegion(Region r, UInteger level, UInteger slice, const void *data, UInteger row,
+                       UInteger image) {
+        transfer(true, const_cast<void *>(data), row, r, level, slice, image);
     }
     void getBytes(void *data, UInteger row, Region r, UInteger level) {
-        transfer(false, data, row, r, level);
+        getBytes(data, row, 0, r, level, 0);
+    }
+    void getBytes(void *data, UInteger row, UInteger image, Region r, UInteger level, UInteger slice) {
+        transfer(false, data, row, r, level, slice, image);
     }
 };
 class SamplerDescriptor final : public detail::Descriptor<SamplerDescriptor> {
@@ -362,12 +395,19 @@ class RenderPassColorAttachmentDescriptor {
     LoadAction load_ = LoadActionDontCare;
     StoreAction store_ = StoreActionStore;
     ClearColor clear_;
-    UInteger level_{};
+    UInteger level_{}, slice_{};
 
   public:
     void setTexture(Texture *t) { texture_ = NS::RetainPtr(t); }
     Texture *texture() const { return texture_.get(); }
     void setLevel(UInteger level) { level_ = level; }
+    UInteger level() const { return level_; }
+    void setSlice(UInteger slice) { slice_ = slice; }
+    UInteger slice() const { return slice_; }
+    void setDepthPlane(UInteger plane) {
+        if (plane) throw std::out_of_range("3D render attachments unsupported");
+    }
+    UInteger depthPlane() const { return 0; }
     void setLoadAction(LoadAction a) { load_ = a; }
     void setStoreAction(StoreAction a) { store_ = a; }
     void setClearColor(ClearColor c) { clear_ = c; }

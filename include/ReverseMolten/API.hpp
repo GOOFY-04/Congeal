@@ -59,7 +59,9 @@ RMHandle *rm_pipeline_color_mask(RMRef, RMRef, RMRef, const RMGraphics *, uint32
                                  uint32_t stencilFormat, uint32_t samples, uint32_t flags, uint32_t mask);
 // All eight color slots come from colors (pixel 0 means unused). RMGraphics supplies the vertex layout.
 // Precede Render with one RenderColor record per extra attachment, slot 1..7.
-// Both opcodes use a for texture, args[0..2] for load/store/level and floats[0..3] for clear RGBA.
+// Both opcodes use a for texture, args[0..2] for load/store/level, args[11] for slice,
+// and floats[0..3] for clear RGBA. Render's color slot is always zero. For Render only,
+// b is depth/stencil, with level in slot bits 0..15 and slice in bits 16..31.
 RMHandle *rm_pipeline_mrt(RMRef, RMRef, RMRef, const RMGraphics *, uint32_t depthFormat,
                           uint32_t stencilFormat, uint32_t samples, uint32_t flags,
                           const RMColorAttachment colors[8]);

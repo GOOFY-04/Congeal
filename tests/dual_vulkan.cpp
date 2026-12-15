@@ -101,8 +101,8 @@ static void indirect(RMRef device, RMRef queue, RMRef lib) {
 
 #ifndef CORE_ONLY
 static void views(RMRef device, RMRef queue, RMRef lib) {
-    // RGBA32Float, shared, shader read/write, pixel format views, 3 mips, 2 slices.
-    auto parent = own(rm_texture_layers(device, 125, 4, 4, 0x13, 0, 3, 2), "parent");
+    // Shared RGBA32Float render target with shader read/write and pixel format views.
+    auto parent = own(rm_texture_layers(device, 125, 4, 4, 0x17, 0, 3, 2), "parent");
     auto upload = [&](unsigned level, unsigned slice, unsigned side, const float *data) {
         check(rm_region_slice(parent.get(), true, level, 0, 0, side, side, side*16,
                               const_cast<float*>(data), side*side*16, slice), "upload");
@@ -116,6 +116,14 @@ static void views(RMRef device, RMRef queue, RMRef lib) {
     upload(1, 0, 2, adjacent);
     upload(2, 1, 1, last_mip);
     auto view = own(rm_texture_view(parent.get(), 125, 2, 1, 1, 1, 1), "texture-view");
+    RMRecord clear{RMOp::Render, 0, parent.get(), nullptr, {2,1,1}, {0.625,0.75,0.125,1}};
+    clear.args[11] = 1;
+    execute(queue, {clear, {RMOp::End}});
+    float pixels[16];
+    check(rm_region(view.get(), false, 0, 0, 0, 2, 2, 32, pixels, sizeof(pixels)), "rendered-view");
+    emit(pixels, sizeof(pixels));
+    read(1, 0, 2);
+    read(2, 1, 1);
     auto paint = kernel(device, lib, "paint_view");
     execute(queue, {
         {RMOp::Compute}, {RMOp::UseCompute, 0, paint.get()}, {RMOp::ComputeTexture, 0, view.get()},

@@ -152,10 +152,15 @@ fn record(
                 let rgba = color.floats;
                 c.clear_color = rt::ClearColor::new(rgba[0], rgba[1], rgba[2], rgba[3]);
                 c.level = color.n(2)?;
+                c.slice = color.n(11)?;
             }
             if !r.b.is_null() {
                 let z = &mut pass.depth_attachment;
                 z.texture = Some(resource!(Texture, r.b).clone());
+                // Render has an implicit color slot 0. Use its reserved slot field
+                // for the shared depth/stencil subresource without growing Record.
+                z.level = r.slot & 0xffff;
+                z.slice = r.slot >> 16;
                 z.load_action = match a[3] {
                     0 => rt::LoadAction::DontCare,
                     1 => rt::LoadAction::Load,
@@ -171,6 +176,8 @@ fn record(
                 if a[7] != 0 {
                     let stencil = &mut pass.stencil_attachment;
                     stencil.texture = z.texture.clone();
+                    stencil.level = z.level;
+                    stencil.slice = z.slice;
                     stencil.load_action = match a[8] {
                         0 => rt::LoadAction::DontCare,
                         1 => rt::LoadAction::Load,

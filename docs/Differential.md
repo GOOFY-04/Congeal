@@ -28,7 +28,8 @@ The Mac compiles and runs the harness in a temporary directory. A shell trap rem
 | --- | --- |
 | [Resource selection](../tests/handle_joins.metal) | Compare all 128 `float4` results for nested texture selection, two arrays and a local resource table. Each kernel uses both nearest and linear filtering across two passes. |
 | [Indirect drawing](../tests/indirect.metal) | A compute kernel writes arguments for 500,000 non-indexed and 500,000 indexed instances. Compare all 2,073,600 BGRA8 pixels and check the GPU-written `__METAL_VERSION__` word against the requested dialect. |
-| [Shared texture views](../tests/dual_views.metal) | Make a 2D RGBA32Float view of mip 1, slice 1 of a two-layer array. Write through the view, read the parent and check that adjacent subresources retain their values. Update a texel in the parent, drop the parent handle and read the view on the GPU. |
+| [Render attachments](../tests/dual_vulkan.cpp) | Clear mip 1, slice 1 of a two-layer RGBA32Float texture. Read the result through a 2D view and verify that adjacent slices and mip levels remain unchanged. |
+| [Shared texture views](../tests/dual_views.metal) | Write through the same view from a compute shader, read the parent and check the adjacent subresources again. Update a texel in the parent, drop the parent handle and read the view on the GPU. |
 | [Private heap views](../tests/dual_views.metal) | Clear a 2D view of a placement-heap texture as a render attachment. Read back the parent's mip through a blit. Clear the parent, release parent and heap handles, then read the view in a compute kernel. |
 
 These inputs use exactly representable values. A one-bit difference is a failure. Both compilers and GPU implementations can differ for other workloads. The million-instance test is a synthetic rasterization test and provides no GravityMark score or measured scene frame.
@@ -45,6 +46,6 @@ The tool verifies the manifest digest, `tests/indirect.metal` digest, library me
 
 ## Results
 
-On 2026-12-15 an Apple M3 and an NVIDIA GeForce RTX 4060 Laptop GPU passed 68 source-based checks. With the shared Xcode 16.4 MSL 3.0 library they passed all 74 checks. The shader returned 230 for MSL 2.3 and 300 for MSL 3.0. The 1920 × 1080 BGRA8 image SHA-256 was `fc2dd5f17c2c19387e8d5981b7a94eaed205aa3bbc073d39a0b4366cb7c1c6b1` on both devices in every run.
+On 2026-12-15 an Apple M3 and an NVIDIA GeForce RTX 4060 Laptop GPU passed 83 source-based checks. With the shared Xcode 16.4 MSL 3.0 library they passed all 89 checks. The shader returned 230 for MSL 2.3 and 300 for MSL 3.0. The 1920 × 1080 BGRA8 image SHA-256 was `fc2dd5f17c2c19387e8d5981b7a94eaed205aa3bbc073d39a0b4366cb7c1c6b1` on both devices in every run.
 
 Each run writes a JSON report under `target/differential/`. The default file is `all.json`. Other modes use `core.json` or add the `-xcode3` suffix. Reports contain GPU names, input and DLL hashes, and the size, digest and mismatch count of each check. Failures include the first differing lane or pixel as raw bytes. The process returns nonzero for setup errors, truncated output or mismatches. To test failure detection offline, run `python tests/dual_compare.py`.

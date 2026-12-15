@@ -160,6 +160,9 @@ def expected(version, mode):
     yield "indirect.msl", "uint32", struct.pack("<I", version)
     if mode == "all":
         painted = b"".join(struct.pack("<4f", 1 + x + 2 * y, x, y, 1) for y in range(2) for x in range(2))
+        yield "attachment.view", "float4", struct.pack("<4f", 0.625, 0.75, 0.125, 1) * 4
+        yield "attachment.adjacent_slice", "float4", struct.pack("<16f", *range(11, 27))
+        yield "attachment.adjacent_mip", "float4", struct.pack("<4f", *range(31, 35))
         yield "views.parent", "float4", painted
         yield "views.adjacent_slice", "float4", struct.pack("<16f", *range(11, 27))
         yield "views.adjacent_mip", "float4", struct.pack("<4f", *range(31, 35))

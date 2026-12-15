@@ -21,6 +21,31 @@ template <class T, class Fn> T *attempt(NS::Error **error, Fn create) {
     }
 }
 RMRef raw(ResourceObject *obj) { return obj ? obj->native() : nullptr; }
+// A cube's arrayLength counts cubes, while Metal's slice indices count faces.
+UInteger faces(TextureType type) {
+    switch (type) {
+    case TextureType2D:
+    case TextureType2DArray:
+        return 1;
+    case TextureTypeCube:
+    case TextureTypeCubeArray:
+        return 6;
+    default:
+        throw std::invalid_argument("unsupported texture type");
+    }
+}
+void checkShape(TextureType type, UInteger layers, UInteger width, UInteger height) {
+    if (!layers || ((type == TextureType2D || type == TextureTypeCube) && layers != 1))
+        throw std::invalid_argument("invalid texture array length");
+    if (faces(type) == 6 && width != height)
+        throw std::invalid_argument("cube faces must be square");
+    detail::small(layers);
+    detail::small(layers * faces(type));
+}
+void checkRange(NS::Range range, UInteger total) {
+    if (!range.length || range.location >= total || range.length > total - range.location)
+        throw std::out_of_range("texture view subresource range");
+}
 uint64_t texelBytes(PixelFormat format) {
     switch (format) {
     case PixelFormatR8Unorm:
@@ -148,18 +173,56 @@ Texture *Device::newTexture(const TextureDescriptor *d) {
     if (!d)
         throw std::invalid_argument("missing texture descriptor");
     texelBytes(d->pixelFormat());
-    return new Texture(rm_texture(native(), d->pixelFormat(), detail::small(d->width()),
-                                  detail::small(d->height()), d->usage(), d->storageMode(),
-                                  detail::small(d->mipmapLevelCount())),
+    checkShape(d->textureType(), d->arrayLength(), d->width(), d->height());
+    return new Texture(rm_texture_typed(native(), d->pixelFormat(), detail::small(d->width()),
+                                        detail::small(d->height()), d->usage(), d->storageMode(),
+                                        detail::small(d->mipmapLevelCount()), detail::small(d->arrayLength()),
+                                        d->textureType()),
                        *d);
 }
-void Texture::transfer(bool write, void *data, UInteger pitch, Region r, UInteger level) {
+Texture *Texture::newTextureView(PixelFormat format) {
+    return newTextureView(format, type_, {0, levels_}, {0, layers_ * faces(type_)});
+}
+Texture *Texture::newTextureView(PixelFormat format, TextureType type, NS::Range levels,
+                                 NS::Range slices) {
+    texelBytes(format);
+    checkRange(levels, levels_);
+    checkRange(slices, layers_ * faces(type_));
+    if (levels.location >= 32)
+        throw std::out_of_range("texture view mip level");
+    if (slices.length % faces(type))
+        throw std::invalid_argument("cube view needs six faces per cube");
+    auto layers = slices.length / faces(type);
+    auto width = std::max<UInteger>(1, w_ >> levels.location);
+    auto height = std::max<UInteger>(1, h_ >> levels.location);
+    checkShape(type, layers, width, height);
+    TextureDescriptor desc;
+    desc.setPixelFormat(format);
+    desc.setTextureType(type);
+    desc.setArrayLength(layers);
+    desc.setWidth(width);
+    desc.setHeight(height);
+    desc.setMipmapLevelCount(levels.length);
+    desc.setStorageMode(mode_);
+    desc.setUsage(usage_);
+    auto view = new Texture(rm_texture_view(native(), format, type, detail::small(levels.location),
+                                             detail::small(levels.length), detail::small(slices.location),
+                                             detail::small(slices.length)), desc);
+    view->parent_ = NS::RetainPtr(this);
+    view->parentLevel_ = levels.location;
+    view->parentSlice_ = slices.location;
+    return view;
+}
+void Texture::transfer(bool write, void *data, UInteger pitch, Region r, UInteger level,
+                       UInteger slice, UInteger image) {
     if (mode_ != StorageModeShared)
         throw std::invalid_argument("use a blit encoder for private textures");
     auto w = detail::small(r.size.width), h = detail::small(r.size.height);
     auto row = texelBytes(format_) * w;
     if (level >= levels_ || level >= 32)
         throw std::out_of_range("texture mip level");
+    if (slice >= layers_ * faces(type_))
+        throw std::out_of_range("texture slice");
     auto width = std::max<UInteger>(1, w_ >> level), height = std::max<UInteger>(1, h_ >> level);
     if (r.origin.x > width || r.origin.y > height || w > width - r.origin.x || h > height - r.origin.y)
         throw std::out_of_range("texture region outside mip level");
@@ -167,6 +230,8 @@ void Texture::transfer(bool write, void *data, UInteger pitch, Region r, UIntege
         pitch > (SIZE_MAX - row) / std::max(1u, h - 1))
         throw std::invalid_argument("invalid 2D texture transfer");
     auto n = pitch * (h - 1) + row;
+    if (image && image < n)
+        throw std::invalid_argument("texture image stride too small");
     // Rust's writable slice requires initialized bytes. Preserve caller-owned
     // padding between rows by reading into a tightly packed scratch image.
     std::vector<uint8_t> scratch;
@@ -174,9 +239,9 @@ void Texture::transfer(bool write, void *data, UInteger pitch, Region r, UIntege
         scratch.resize(row * h);
         n = scratch.size();
     }
-    if (!rm_region(native(), write, detail::small(level), detail::small(r.origin.x),
-                   detail::small(r.origin.y), w, h, write ? pitch : row, write ? data : scratch.data(),
-                   n))
+    if (!rm_region_slice(native(), write, detail::small(level), detail::small(r.origin.x),
+                         detail::small(r.origin.y), w, h, write ? pitch : row, write ? data : scratch.data(),
+                         n, detail::small(slice)))
         throw std::runtime_error(rm_last_error());
     if (!write)
         for (uint32_t y = 0; y < h; ++y)
@@ -245,8 +310,24 @@ RenderCommandEncoder *CommandBuffer::renderCommandEncoder(RenderPassDescriptor *
         throw std::invalid_argument("missing render pass");
     p->idle();
     auto &colors = d->colorAttachments()->entries;
+    // Validate the complete pass before appending any continuation records.
+    UInteger width = 0, height = 0;
+    for (const auto &c : colors) {
+        if (const auto *t = c.texture()) {
+            if (c.level() >= t->mipmapLevelCount() || c.level() >= 32 ||
+                c.slice() >= t->arrayLength() * faces(t->textureType()))
+                throw std::out_of_range("render attachment subresource");
+            auto w = std::max<UInteger>(1, t->width() >> c.level());
+            auto h = std::max<UInteger>(1, t->height() >> c.level());
+            if (width && (width != w || height != h))
+                throw std::invalid_argument("render attachment dimensions differ");
+            width = w;
+            height = h;
+        }
+    }
     auto encode = [](RMRecord &r, const RenderPassColorAttachmentDescriptor &c) {
         args(r, {c.load_, c.store_, c.level_});
+        r.args[11] = c.slice_;
         r.floats[0] = c.clear_.red;
         r.floats[1] = c.clear_.green;
         r.floats[2] = c.clear_.blue;

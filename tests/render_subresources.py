@@ -1,0 +1,201 @@
+"""Exercise Metal render attachment subresources through Objective-C and real Vulkan readback."""
+
+import argparse
+from pathlib import Path
+import struct
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'pebble-lab/darwin'))
+from runtime import Darwin  # noqa: E402
+from image import require  # noqa: E402
+from unicorn.arm64_const import UC_ARM64_REG_D0 as D0  # noqa: E402
+
+
+def exercise(vm):
+    def send(p, op, *args):
+        return vm.dispatch(False, p, vm.objc.sel(op), *args, *([0] * (6 - len(args))))
+
+    device = vm.service('MTLCreateSystemDefaultDevice', *([0] * 8))
+    native = vm.handle(device, 'MTLDevice')
+    print(vm.metal.name(native).decode())
+    queue = send(device, 'newCommandQueue')
+    abi = vm.metal_abi
+
+    def texture(pixel, width, height, private=False):
+        desc = vm.obj(
+            'MTLTextureDescriptor',
+            dict(
+                pixelFormat=pixel,
+                width=width,
+                height=height,
+                mipmapLevelCount=3,
+                arrayLength=3,
+                textureType=3,
+                usage=4,
+                storageMode=2 if private else 0,
+            ),
+        )
+        return send(device, 'newTextureWithDescriptor:', desc)
+
+    def descriptor():
+        return send(vm.objc.cls('MTLRenderPassDescriptor'), 'new')
+
+    def color(desc, index):
+        return send(send(desc, 'colorAttachments'), 'objectAtIndexedSubscript:', index)
+
+    def bind(attachment, tex, level, layer):
+        send(attachment, 'setTexture:', tex)
+        send(attachment, 'setLevel:', level)
+        send(attachment, 'setSlice:', layer)
+        send(attachment, 'setDepthPlane:', 0)
+        send(attachment, 'setLoadAction:', 2)
+        send(attachment, 'setStoreAction:', 1)
+        require(
+            (send(attachment, 'level'), send(attachment, 'slice'), send(attachment, 'depthPlane'))
+            == (level, layer, 0),
+            'attachment selector round-trip',
+        )
+
+    def submit(cmd, enc):
+        send(enc, 'endEncoding')
+        send(cmd, 'commit')
+        send(cmd, 'waitUntilCompleted')
+        require(send(cmd, 'status') == 4, 'incomplete render command')
+
+    def reject(rpd, expected):
+        cmd = send(queue, 'commandBuffer')
+        try:
+            send(cmd, 'renderCommandEncoderWithDescriptor:', rpd)
+        except ValueError as error:
+            require(expected in str(error), f'unexpected rejection: {error}')
+        else:
+            raise AssertionError(f'accepted invalid descriptor: {expected}')
+        finally:
+            vm.encoder._cancel(cmd)
+
+    targets = [texture(70, 44, 28), texture(70, 22, 14)]
+    depth = texture(252, 22, 14, True)
+    combined = texture(260, 22, 14, True)
+    check = descriptor()
+    c0, c1 = color(check, 0), color(check, 1)
+    d, s = send(check, 'depthAttachment'), send(check, 'stencilAttachment')
+    for attachment in (c0, c1, d, s):
+        require(
+            all(send(attachment, key) == 0 for key in ('level', 'slice', 'depthPlane')),
+            'default subresource',
+        )
+        try:
+            send(attachment, 'setDepthPlane:', 1)
+        except ValueError as error:
+            require('3D' in str(error), 'unexpected depth-plane rejection')
+        else:
+            raise AssertionError('accepted nonzero depth plane')
+    for attachment, tex in ((c0, targets[0]), (c1, targets[1]), (d, depth)):
+        for value in (-1, 3, 1 << 32):
+            bind(attachment, tex, value, 0)
+            reject(check, 'attachment level')
+            bind(attachment, tex, 0, value)
+            reject(check, 'attachment slice')
+        send(attachment, 'setTexture:', 0)
+    bind(c0, targets[0], 2, 1)
+    bind(c1, targets[1], 0, 2)
+    reject(check, 'dimensions')
+    bind(c1, targets[1], 1, 2)
+    bind(d, depth, 0, 1)
+    reject(check, 'dimensions')
+    bind(d, combined, 1, 1)
+    for mip, layer in ((1, 2), (0, 1)):
+        bind(s, combined, mip, layer)
+        reject(check, 'subresources differ')
+    bind(s, combined, 1, 1)
+    cmd = send(queue, 'commandBuffer')
+    submit(cmd, send(cmd, 'renderCommandEncoderWithDescriptor:', check))
+    print('PASS color, depth and stencil selectors, ranges, dimension checks and shared D32S8 clear')
+
+    # Initialize every subresource independently, including unselected siblings.
+    def contents(tex, level, layer, data=None):
+        width, height = [max(1, send(tex, key) >> level) for key in ('width', 'height')]
+        region = (0, 0, 0, width, height, 1)
+        if data is None:
+            return abi._region(tex, region, level, 0, width * 4, False, layer)
+        abi._region(tex, region, level, vm.bytes(data), width * 4, True, layer)
+
+    originals = {}
+    for slot, tex in enumerate(targets):
+        for level in range(3):
+            for layer in range(3):
+                pixels = (send(tex, 'width') >> level) * (send(tex, 'height') >> level)
+                data = bytes((16 + slot, 32 + level, 48 + layer, 64)) * pixels
+                contents(tex, level, layer, data)
+                originals[slot, level, layer] = data
+
+    # Mip 2 of 44x28 and mip 1 of 22x14 both produce an 11x7 viewport.
+    source = (ROOT / 'tests/mrt.metal').read_bytes()
+    lib = vm.obj('MTLLibrary', vm.metal.checked(vm.metal.library(native, source, len(source), 1)))
+    pd = send(vm.objc.cls('MTLRenderPipelineDescriptor'), 'new')
+    for stage in ('Vertex', 'Fragment'):
+        fn = send(lib, 'newFunctionWithName:', vm.kit.nsstring('mrt_' + stage.lower()))
+        send(pd, f'set{stage}Function:', fn)
+    rpd = descriptor()
+    for i, (level, layer) in enumerate(((2, 1), (1, 2))):
+        send(color(pd, i), 'setPixelFormat:', 70)
+        bind(color(rpd, i), targets[i], level, layer)
+    state = send(device, 'newRenderPipelineStateWithDescriptor:error:', pd, vm.alloc(8))
+    require(state, 'MRT pipeline rejected')
+    cmd = send(queue, 'commandBuffer')
+    enc = send(cmd, 'renderCommandEncoderWithDescriptor:', rpd)
+    # The encoder must have captured the selected mips, slices and viewport.
+    for slot in range(2):
+        bind(color(rpd, slot), targets[slot], 0, 0)
+    viewport = [r for r in vm.handle(cmd, 'MTLCommandBuffer')['records'] if r.op == 33]
+    require(len(viewport) == 1 and tuple(viewport[0].floats) == (0, 0, 11, 7, 0, 1), 'wrong mip viewport')
+    send(enc, 'setRenderPipelineState:', state)
+    send(enc, 'drawPrimitives:vertexStart:vertexCount:', 3, 0, 3)
+    submit(cmd, enc)
+    require(vm.encoder.completed_draws == 1, 'missing MRT draw')
+    originals[0, 2, 1] = b'\xff\xff\x00\xff' * 77
+    originals[1, 1, 2] = b'\x00\xff\xff\xff' * 77
+    for (slot, level, layer), data in originals.items():
+        actual = contents(targets[slot], level, layer)
+        require(actual == data, f'color {slot} mip {level} slice {layer} differs')
+    print(
+        'PASS MRT mip and slice selection, 2 x 77 pixels, 16 unchanged siblings and descriptor snapshot'
+    )
+
+    # The private depth array has no CPU mapping. Read each chosen subresource via a GPU blit.
+    def read_depth(level, layer):
+        w, h = 22 >> level, 14 >> level
+        pitch = 256
+
+        def encode(record, dst):
+            record.op, record.a, record.b = 9, abi.textures[depth], dst
+            record.args[:6] = (0, pitch, pitch * h, w, h, 1)
+            record.args[9:11] = level, layer
+
+        raw = abi._download(native, h * pitch, encode)
+        return b''.join(raw[y * pitch : y * pitch + w * 4] for y in range(h))
+
+    depth_pass = descriptor()
+    z = send(depth_pass, 'depthAttachment')
+    values = [(0, 2, 0.125), (1, 1, 0.25), (1, 2, 0.75)]
+    for level, layer, value in values:
+        bind(z, depth, level, layer)
+        vm.uc.reg_write(D0, struct.unpack('<Q', struct.pack('<d', value))[0])
+        send(z, 'setClearDepth:')
+        cmd = send(queue, 'commandBuffer')
+        submit(cmd, send(cmd, 'renderCommandEncoderWithDescriptor:', depth_pass))
+    for level, layer, value in values:
+        expected = struct.pack('<f', value) * ((22 >> level) * (14 >> level))
+        require(read_depth(level, layer) == expected, f'depth mip {level} slice {layer} differs')
+    print('PASS private Depth32Float mip and slice selection, distinct clears and GPU blit readbacks')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--guest', type=Path, default=ROOT / 'pebble-lab/build/PebbleProbe.app')
+    machine = Darwin(parser.parse_args().guest, diagnostic=True, frameworks=True)
+    try:
+        exercise(machine)
+    finally:
+        machine.close()
