@@ -2,7 +2,23 @@
 
 测试平台为 Windows x64 和 NVIDIA GeForce RTX 4060 Laptop GPU。原版 macOS ARM64 应用以 1920×1080、一百万小行星和 Metal 渲染器运行。以下进展使用显式 MSL 2.3 兼容模式，暂无完整跑分或 FPS。
 
-## 2026-12-15 的进展
+## 2026-12-15 首次取得可见场景
+
+在 Windows 本机从头运行，未使用 macOS 虚拟机或远端 GPU。正式启动后的第 3 次呈现得到第一张可见的 1920×1080 场景。已目视确认中央受光行星、行星阴影和环绕的小行星带。画面高光偏亮，尚未用同一机位的原生 Metal 帧验证视觉一致性。百万小行星是应用参数与生成日志确认的场景规模，不能推断屏幕上每一颗都可见。
+
+本次使用[同步调度版运行时](https://github.com/GOOFY-04/Congeal/tree/f0844947ac1592f37350b483173450ec099ead48)，开启本机编译库和 Vulkan 管线缓存。第 310.4 秒开始创建 100 万颗小行星，第 417.5 秒更新场景，第 673.7 秒启动正式基准，第 824.6 秒结束捕获。此前有 349 次加载呈现。这个耗时包含启动、编译和场景生成，不能用于估算帧率。
+
+| 正式呈现序号 | GPU 提交 | 绘制 | 其中间接绘制 | 计算派发 | 中央区域达到亮度阈值的像素 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3 | 15,203 | 15,198 | 191 | 0 |
+| 2 | 5 | 13,803 | 13,798 | 211 | 0 |
+| 3 | 3 | 14,228 | 14,224 | 138 | 921,950 |
+
+第 3 次呈现包含 4 次深度通道，最多同时使用 4 个颜色附件。14,220 次绘制使用多个颜色附件。GPU 命令和回读均为完成状态。PNG 解码为 BGRA 后的 SHA-256 为 `49b3f6fbc3fc5ce3c914c049865ba02cdc4f03dc5ebb69a22ae954b3f5901626`，与 GPU 读回一致。这是本次运行的摘要，不作为跨次运行的固定期望值。
+
+累计创建 217 个纹理视图，记录 419 次资源屏障。294 次库请求全部成功，其中 269 次命中磁盘缓存。290 次使用 MSL 2.3 上限，4 次保留应用请求的 MSL 1.2。创建了 197 条计算管线和 49 条图形管线，没有使用优化重试，未记录管线失败。公开的[测试摘要](docs/GravityMark-1.89.json)仅保留复核所需的参数、计数和摘要，原始应用、缓存和截图留在本机。
+
+## 纹理视图和渲染附件
 
 已接通 `newTextureViewWithPixelFormat:textureType:levels:slices:` 和只传像素格式的变体。两个 NSRange 按 Darwin ARM64 的四个 64 位字段传入，先验证边界，再交给 Vulkan 后端。视图共享原图存储，保留直接父对象和堆分配，独立管理资源索引。首次重测创建了 28 个视图，随后停在计算编码器的 `memoryBarrierWithResources:count:`。现在会校验资源数组中的对象、设备和生命周期，并通过后端的计算编码器屏障同步。
 
@@ -18,15 +34,16 @@
 
 本机使用 x64 Python 3.11 或更高版本、Unicorn 2.1.4、Pillow、现有的 `pebble-lab` 运行环境、GNU Rust 工具链、MinGW-w64 和 Metal Developer Tools for Windows。可用 `RM_METAL_BIN` 指定包含 `metal.exe` 与 `metallib.exe` 的绝对目录。脚本默认在 `target/gravitymark/GravityMark Installer/GravityMark_1.89.app` 查找应用。其他位置通过 `-App` 传入。
 
-从仓库根目录执行下列命令。第一条按应用请求的语言版本编译，第二条显式启用兼容测试，并检查 GPU 读回。
+从仓库根目录执行下列命令。以下是使用本地缓存复现首帧的方式。新目录第一次执行时需要编译缓存中尚不存在的库。
 
 ```powershell
-.\run-gravitymark.ps1
-.\run-gravitymark.ps1 -Msl23 -TimeoutSeconds 1200 -SkipBuild
-.\run-gravitymark.ps1 -Msl23 -FirstFrame -TimeoutSeconds 3600
+$env:RM_METALLIB_CACHE = [IO.Path]::GetFullPath('target/gravitymark/library-cache')
+$env:RM_PIPELINE_CACHE = (New-Item -ItemType Directory -Force -Path 'target/gravitymark/pipeline-cache').FullName
 .\run-gravitymark.ps1 -Msl23 -FirstFrame -TimedSlices -SceneLimit 16 -TimeoutSeconds 3600
 python tests/verify_gravitymark.py
 ```
+
+单独执行 `.\run-gravitymark.ps1` 可测试原始语言版本。仅检查启动时可执行 `.\run-gravitymark.ps1 -Msl23 -CheckStartup -TimeoutSeconds 1200 -SkipBuild`。同一语言模式重复测试会覆盖对应报告，需留存时先备份报告、日志和 PNG。
 
 脚本构建本机 DLL 并复制到 `pebble-lab/build`。已构建且后端没有改动时可用 `-SkipBuild`。默认看门狗为 300 秒，可用 `-TimeoutSeconds` 调整。严格模式与兼容模式各自输出 `target/gravitymark/metal-1080p-1m-<strict|msl23>.json` 和同名日志。有画面时还会写入 PNG。读取 JSON 中的 `frame` 字段确认该次执行有读回。各次运行的帧数随编译耗时而变。
 
@@ -74,7 +91,7 @@ Windows 提取 DMG 时 7-Zip 19 报告过 HFS 头警告。启动器校验两个 
 | 多颜色附件接通后 | 287 次库请求，194 条计算管线和 47 条图形管线。原版成功创建了四附件管线，日志依次出现 `Creating 1,000,000 Asteroids` 和 `Updating Scene`。随后 2 GiB 客体堆耗尽 |
 | 客体内存复用后 | 290 次库请求全部接受，197 条计算管线和 47 条图形管线，未记录管线失败。累计复用约 2.06 GiB，堆地址高水位约 1.39 GiB。程序在 511.6 秒时报告就绪并开始基准 |
 
-最后一轮兼容模式日志如下。511.6 秒是加载和初始化时间。该次执行共有 317 次 GPU 提交、1,268 次绘制和 312 次离屏呈现，未验证首个正式基准帧。没有用这些计数计算帧率。
+12 月 14 日的兼容模式日志如下。511.6 秒是当时的加载和初始化时间。该次执行共有 317 次 GPU 提交、1,268 次绘制和 312 次离屏呈现，未验证首个正式基准帧。没有用这些计数计算帧率。
 
 ```text
 Creating 1,000,000 Asteroids
