@@ -20,6 +20,57 @@ def sha256(path):
         return hashlib.file_digest(src, 'sha256').hexdigest()
 
 
+def check_readbacks(worker):
+    """Require consistent cumulative digests when checkpoint hashing was enabled."""
+    count = worker.get('hashedBuffers', 0)
+    digest = worker.get('managedSha256')
+    check(type(count) is int and ((count == 0 and digest is None)
+          or (0 < count <= worker['synchronizedBuffers'] and isinstance(digest, str)
+              and re.fullmatch('[0-9a-f]{64}', digest))), 'invalid managed buffer digest')
+    checkpoints = worker['checkpoints']
+    if not any('hashedBuffers' in mark or 'managedSha256' in mark for mark in checkpoints):
+        return  # Pre-checkpoint reports may contain only the final aggregate.
+    previous, value = 0, None
+    for mark in checkpoints:
+        current, current_value = mark['hashedBuffers'], mark['managedSha256']
+        check(type(current) is int and previous <= current <= count,
+              'invalid checkpoint buffer count')
+        check((not current and current_value is None) or
+              (current and isinstance(current_value, str) and re.fullmatch('[0-9a-f]{64}', current_value)),
+              'invalid checkpoint digest')
+        check(previous != current or value == current_value, 'changed digest without a readback')
+        check(current != count or current_value == digest, 'checkpoint digest differs from final result')
+        previous, value = current, current_value
+
+
+def compare_readbacks(first, second):
+    """Compare two independently verified offline runs with the same inputs."""
+    a, b = first['check'], second['check']
+    check(a['mode'] == b['mode'] == 'benchmark' and a['version'] == b['version']
+          and first['sha256'] == second['sha256'] and a['stages'] == b['stages'],
+          'different benchmark inputs or dispatch counts')
+    left, right = (data['execution']['processes'][1] for data in (first, second))
+    check(left.get('hashedBuffers') and right.get('hashedBuffers'), 'both runs need --digest-readbacks')
+    check(left['hashedBuffers'] == right['hashedBuffers']
+          and left['managedReadbackBytes'] == right['managedReadbackBytes'],
+          'different readback sizes or buffer counts')
+    if left['managedSha256'] != right['managedSha256']:
+        # Common stdout boundaries can locate the first affected workload.
+        # Digests are cumulative. A mismatching prefix says nothing about
+        # individual buffers beyond that boundary.
+        def boundaries(worker):
+            return {m['dispatches']: (m['hashedBuffers'], m['managedSha256'])
+                    for m in worker['checkpoints'] if 'managedSha256' in m}
+        x, y = boundaries(left), boundaries(right)
+        end = 0
+        for stage in a['stages']:
+            end += stage['dispatches']
+            if end in x and end in y and x[end] != y[end]:
+                raise ValueError('readback digest differs by end of ' + stage['workload'])
+        raise ValueError('different managed readback digests')
+    return left['hashedBuffers'], left['managedSha256']
+
+
 def verify(data, app, backend, library, engine=None):
     test, runtime = data['check'], data['execution']
     version = test['version']
@@ -80,11 +131,7 @@ def verify(data, app, backend, library, engine=None):
               'workload dispatch boundary missing')
         total += stage['dispatches']
     check(total == worker['dispatches'] == last['dispatches'], 'dispatch total mismatch')
-    count = worker.get('hashedBuffers', 0)
-    digest = worker.get('managedSha256')
-    check((count == 0 and digest is None) or (0 < count <= worker['synchronizedBuffers']
-          and isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest)),
-          'invalid managed buffer digest')
+    check_readbacks(worker)
 
 
 def main():
@@ -94,10 +141,20 @@ def main():
     p.add_argument('--backend', type=Path, default=ROOT/'target/release/reverse_molten.dll')
     p.add_argument('--library', type=Path, default=ROOT/'pebble-lab/build/libc++.1.dylib')
     p.add_argument('--engine', type=Path, help='optionally check the exact engine DLL')
+    p.add_argument('--compare-readbacks', type=Path, help='also verify a second run and compare GPU readbacks')
+    p.add_argument('--second-engine', type=Path, help='optionally check the second engine DLL')
     args = p.parse_args()
+    if args.second_engine and not args.compare_readbacks:
+        p.error('--second-engine requires --compare-readbacks')
     try:
         data = json.loads(args.report.read_text(encoding='utf-8'))
         verify(data, args.app, args.backend, args.library, args.engine)
+        if args.compare_readbacks:
+            check(not args.report.samefile(args.compare_readbacks), 'same report supplied twice')
+            other = json.loads(args.compare_readbacks.read_text(encoding='utf-8'))
+            verify(other, args.app, args.backend, args.library, args.second_engine)
+            count, digest = compare_readbacks(data, other)
+            print('MATCH', count, 'managed readbacks', digest)
     except (OSError, KeyError, TypeError, ValueError, IndexError, AttributeError) as e:
         print('FAIL', str(e) if type(e) is ValueError else type(e).__name__, file=sys.stderr)
         return 1

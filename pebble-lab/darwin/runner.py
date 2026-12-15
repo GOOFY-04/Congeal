@@ -127,8 +127,14 @@ def record_lines(log, data, size, encoder, start):
         if pos < 0:
             break
         offset = pos + 1
-        log.append(dict(bytes=size-len(data)+offset, dispatches=encoder.completed_dispatches,
-                        submissions=encoder.submissions, elapsedSeconds=round(time.monotonic()-start, 3)))
+        mark = dict(bytes=size-len(data)+offset, dispatches=encoder.completed_dispatches,
+                    submissions=encoder.submissions, elapsedSeconds=round(time.monotonic()-start, 3))
+        if getattr(encoder, 'readback_hash', None) is not None:
+            # A digest copy has constant size and leaves the running hash
+            # intact. No extra reads of guest or GPU memory are needed.
+            mark.update(hashedBuffers=encoder.hashed_buffers, managedSha256=(
+                encoder.readback_hash.hexdigest() if encoder.hashed_buffers else None))
+        log.append(mark)
 
 
 class Output(bytearray):

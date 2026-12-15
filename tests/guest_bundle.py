@@ -49,7 +49,7 @@ def run(gpu):
                 (['--cli'], 'TBundle', 0), (['--cli'], 'Bad', 10), ([], 'TBundle', 0),
                 (['--entry', 'Resources/ComputeGuest'], 'Bad', 10), (['--cli'], 'TICB', 0))):
             report = Path(td)/f'execution-{index}.json'
-            command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet',
+            command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--digest-readbacks'] if entry else []),
                        '--report', str(report), '--gpu', gpu, '--timeout', '90', *entry, str(APP), '--', arg]
             env = dict(os.environ, CONGEAL_PRIVATE_TEST='marker')
@@ -92,6 +92,12 @@ def run(gpu):
                                    versionFallbacks=0, implicitStdlib=1).items():
                 check(worker[key] == value, 'unexpected counter ' + key)
             check(worker['device'] and worker['outputBytes'] and not worker['errorBytes'], 'unexpected output')
+            last = worker['checkpoints'][-1]
+            if entry:
+                check(last['hashedBuffers'] == 2 and last['managedSha256'] == reference_digest(),
+                      'stdout checkpoint differs from independent GPU result')
+            else:
+                check('managedSha256' not in last and 'hashedBuffers' not in last, 'unexpected digest')
             check(worker['hashedBuffers'] == (2 if entry else 0) and
                   worker['managedSha256'] == (reference_digest() if entry else None),
                   'GPU readback differs from independent host result')

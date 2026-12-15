@@ -98,6 +98,14 @@ python.exe -I -B tests/verify_geekbench.py $app target/verified.json
 
 The last command rechecks the saved counters, dispatch boundaries and digests against local files without executing the guest again. Add `--engine target/guest-engine/vectors/unicorn.dll` to check an optional vector engine build. Keep your original backend and guest library for verification. The check cannot authenticate a report.
 
+For a reproducibility check, add `--digest-readbacks` to two benchmark runs of the same app. Use different output files. The verifier checks both reports before comparing the synchronized buffer count, total bytes and SHA-256 digest.
+
+```powershell
+python.exe -I -B tests/verify_geekbench.py $app target/first.json --compare-readbacks target/second.json
+```
+
+Use `--engine` and `--second-engine` to check each DLL when comparing engines. With `--checkpoints` and `--digest-readbacks` together, the launcher records the cumulative hash at each stdout line. The harness selects checkpoints automatically. A mismatch can be narrowed to the first differing workload boundary when both reports have those hashes. Identical digests establish agreement for the bytes read back in those runs. They do not validate bytes that stayed on the GPU or establish equivalence with native Metal.
+
 Guest networking is disabled. Foundation synchronous requests return a disconnected error. The original CLI can exit nonzero after completing all GPU workloads. The launcher preserves that code. The test harness distinguishes complete offline workload coverage from a clean benchmark exit and from a published score. It does not simulate server replies, unlock features or derive scores from time or dispatch counts. Primate Labs lists offline results as a [Pro feature](https://www.geekbench.com/editions/). License activation and online submission are outside this test.
 
 ### Reading a report

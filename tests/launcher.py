@@ -1,4 +1,5 @@
 """Local launcher invariants. No commercial applications, drivers or downloads required."""
+import hashlib
 from pathlib import Path
 import plistlib
 import struct
@@ -19,6 +20,7 @@ import indirect_compute as icb
 import posix_abi
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_FPCR as FPCR, UC_ARM64_REG_FPSR as FPSR
 from geekbench import WORKLOADS, PARENT, INPUTS, summarize
+from verify_geekbench import check_readbacks, compare_readbacks
 from libc_fast import _install_memory
 
 
@@ -137,6 +139,17 @@ class BundleTests(unittest.TestCase):
                          [(6, 41), (12, 41), (19, 43)])
         record_lines(log, b'\n'*2000, 2019, enc, 0)
         self.assertEqual(len(log), 1024)
+
+    def test_readback_checkpoint_is_cumulative(self):
+        enc = SimpleNamespace(submissions=0, completed_dispatches=0, hashed_buffers=0,
+                              readback_hash=hashlib.sha256())
+        log = []
+        for n, chunk in enumerate((b'', b'one', b'two')):
+            enc.hashed_buffers = n
+            enc.readback_hash.update(chunk)
+            record_lines(log, b'\n', n+1, enc, 0)
+        self.assertEqual([(m['hashedBuffers'], m['managedSha256']) for m in log], [
+            (0, None), (1, hashlib.sha256(b'one').hexdigest()), (2, hashlib.sha256(b'onetwo').hexdigest())])
 
 
 class DyldTests(unittest.TestCase):
@@ -427,6 +440,38 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(result['exitCode'], 255)
         self.assertEqual(result['outcome'], 'workloads-complete-offline')
         self.assertIsNone(result['score'])
+
+    def test_compare_readbacks(self):
+        def result(first, last):
+            worker = dict(managedReadbackBytes=8192, hashedBuffers=2,
+                          managedSha256=last, synchronizedBuffers=2,
+                          checkpoints=[dict(dispatches=3, hashedBuffers=1, managedSha256=first),
+                                       dict(dispatches=24, hashedBuffers=2, managedSha256=last)])
+            check_readbacks(worker)
+            return dict(check=self.summary(b'Uploading results\n'), sha256=INPUTS[self.version],
+                        execution=dict(processes=[{}, worker]))
+        a, b, c = '1'*64, '2'*64, '3'*64
+        self.assertEqual(compare_readbacks(result(a, b), result(a, b)), (2, b))
+        with self.assertRaisesRegex(ValueError, 'Background Blur'):
+            compare_readbacks(result(a, b), result(c, c))
+        with self.assertRaisesRegex(ValueError, 'Particle Physics'):
+            compare_readbacks(result(a, b), result(a, c))
+        missing = result(a, b)
+        missing['execution']['processes'][1]['hashedBuffers'] = 0
+        with self.assertRaisesRegex(ValueError, 'digest-readbacks'):
+            compare_readbacks(result(a, b), missing)
+
+    def test_checkpoint_digest_invariants(self):
+        mark = dict(hashedBuffers=1, managedSha256='1'*64)
+        worker = dict(**mark, synchronizedBuffers=1, checkpoints=[mark])
+        check_readbacks(worker)
+        for bad in (dict(hashedBuffers=True), dict(hashedBuffers=2),
+                    dict(managedSha256='2'*64), dict(managedSha256=None)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check_readbacks(dict(worker, checkpoints=[dict(mark, **bad)]))
+        worker.update(hashedBuffers=2, synchronizedBuffers=2, managedSha256='3'*64)
+        with self.assertRaisesRegex(ValueError, 'without a readback'):
+            check_readbacks(dict(worker, checkpoints=[mark, dict(mark, managedSha256='2'*64)]))
 
 
 class IndirectTests(unittest.TestCase):
