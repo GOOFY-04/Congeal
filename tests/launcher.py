@@ -20,7 +20,7 @@ import indirect_compute as icb
 import posix_abi
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_FPCR as FPCR, UC_ARM64_REG_FPSR as FPSR
 from geekbench import WORKLOADS, PARENT, INPUTS, summarize
-from verify_geekbench import check_readbacks, check_transfers, compare_readbacks
+from verify_geekbench import check_readbacks, check_transfers, compare_readbacks, transfer_comparison
 from libc_fast import _install_memory
 
 
@@ -512,6 +512,27 @@ class BenchmarkTests(unittest.TestCase):
         worker.update(hashedBuffers=2, synchronizedBuffers=2, managedSha256='3'*64)
         with self.assertRaisesRegex(ValueError, 'without a readback'):
             check_readbacks(dict(worker, checkpoints=[mark, dict(mark, managedSha256='2'*64)]))
+
+    def test_stage_comparison_does_not_propagate_a_mismatch(self):
+        def result(seed):
+            worker = dict(transferDigestsTruncated=False, dispatchDigestsTruncated=False,
+                          transferDigests=[], dispatchDigests=[], checkpoints=[])
+            for i in range(1, 9):
+                worker['checkpoints'].append(dict(dispatches=3*i, submissions=i))
+                worker['dispatchDigests'].append(dict(submission=i, count=3, gridSha256='1'*64,
+                                                      inlineBindings=0, inlineSha256=None))
+                for direction, digest in [('upload', '4'), ('readback', seed if i == 2 else '2')]:
+                    worker['transferDigests'].append(dict(direction=direction, submission=i,
+                        offset=0, size=16, sha256=digest*64))
+            return dict(check=self.summary(b'Uploading results\n'), sha256=INPUTS[self.version],
+                        execution=dict(processes=[{}, worker]))
+        left, right = result('3'), result('5')
+        rows = transfer_comparison(left, right)
+        self.assertEqual([r['readbacks']['matches'] for r in rows], [1, 0, 1, 1, 1, 1, 1, 1])
+        self.assertTrue(all(r['grids']['matches'] == r['uploads']['matches'] == 1 for r in rows))
+        self.assertNotIn('3'*64, str(rows))
+        right['execution']['processes'][1]['transferDigestsTruncated'] = True
+        self.assertEqual(transfer_comparison(left, right), [])
 
     def test_transfer_diagnostics(self):
         upload = dict(submission=1, dispatches=0, direction='upload', offset=4, size=4, sha256='a'*64)

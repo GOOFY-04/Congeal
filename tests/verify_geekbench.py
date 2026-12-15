@@ -95,13 +95,60 @@ def check_transfers(worker):
               'dispatch count differs from log')
 
 
-def compare_readbacks(first, second):
-    """Compare two independently verified offline runs with the same inputs."""
+def comparable(first, second):
     a, b = first['check'], second['check']
     check(a['mode'] == b['mode'] == 'benchmark' and a['version'] == b['version']
           and first['sha256'] == second['sha256'] and a['stages'] == b['stages'],
           'different benchmark inputs or dispatch counts')
-    left, right = (data['execution']['processes'][1] for data in (first, second))
+    return first['execution']['processes'][1], second['execution']['processes'][1]
+
+
+def transfer_comparison(first, second):
+    """Compare each stage independently. Never print the underlying transfers."""
+    workers = comparable(first, second)
+    if any('transferDigests' not in w or w['transferDigestsTruncated'] for w in workers):
+        return []
+    launches = all('dispatchDigests' in w and not w['dispatchDigestsTruncated'] for w in workers)
+
+    def intervals(worker):
+        previous = total = 0
+        for stage in first['check']['stages']:
+            total += stage['dispatches']
+            end = next(m['submissions'] for m in worker['checkpoints'] if m['dispatches'] == total)
+            # The bridge may iterate independent modified buffers in any
+            # order. Compare their multiset within a submission. Readbacks
+            # keep the order requested by the guest.
+            rows = {'uploads': [], 'readbacks': []}
+            for item in worker['transferDigests']:
+                if previous < item['submission'] <= end:
+                    key = 'uploads' if item['direction'] == 'upload' else 'readbacks'
+                    rows[key].append((item['submission']-previous, item['size'], item['offset'], item['sha256']))
+            rows['uploads'].sort()
+            if launches:
+                rows.update(grids=[], inline=[])
+                for item in worker['dispatchDigests']:
+                    if previous < item['submission'] <= end:
+                        position = item['submission']-previous
+                        rows['grids'].append((position, item['count'], item['gridSha256']))
+                        if item['inlineBindings']:
+                            rows['inline'].append((position, item['inlineBindings'], item['inlineSha256']))
+            yield rows
+            previous = end
+
+    report = []
+    for stage, x, y in zip(first['check']['stages'], *map(intervals, workers), strict=True):
+        summary = dict(workload=stage['workload'])
+        for key, values in x.items():
+            other = y[key]
+            summary[key] = dict(matches=sum(a == b for a, b in zip(values, other)),
+                                first=len(values), second=len(other))
+        report.append(summary)
+    return report
+
+
+def compare_readbacks(first, second):
+    """Compare two independently verified offline runs with the same inputs."""
+    left, right = comparable(first, second)
     check(left.get('hashedBuffers') and right.get('hashedBuffers'), 'both runs need --digest-readbacks')
     check(left['hashedBuffers'] == right['hashedBuffers']
           and left['managedReadbackBytes'] == right['managedReadbackBytes'],
@@ -115,7 +162,7 @@ def compare_readbacks(first, second):
                     for m in worker['checkpoints'] if 'managedSha256' in m}
         x, y = boundaries(left), boundaries(right)
         end = 0
-        for stage in a['stages']:
+        for stage in first['check']['stages']:
             end += stage['dispatches']
             if end in x and end in y and x[end] != y[end]:
                 raise ValueError('readback digest differs by end of ' + stage['workload'])
@@ -206,6 +253,11 @@ def main():
             check(not args.report.samefile(args.compare_readbacks), 'same report supplied twice')
             other = json.loads(args.compare_readbacks.read_text(encoding='utf-8'))
             verify(other, args.app, args.backend, args.library, args.second_engine)
+            for stage in transfer_comparison(data, other):
+                name = stage.pop('workload')
+                print(name, *(f'{k} {v["matches"]}/{v["first"]}' if v["first"] == v["second"] else
+                              f'{k} lengths {v["first"]} vs {v["second"]}' for k, v in stage.items()),
+                      flush=True)
             count, digest = compare_readbacks(data, other)
             print('MATCH', count, 'managed readbacks', digest)
     except (OSError, KeyError, TypeError, ValueError, IndexError, AttributeError) as e:

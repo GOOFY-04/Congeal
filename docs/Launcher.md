@@ -108,6 +108,8 @@ python.exe -I -B tests/verify_geekbench.py $app target/first.json --compare-read
 
 Use `--engine` and `--second-engine` to check each DLL when comparing engines. With `--checkpoints` and `--digest-readbacks` together, the launcher records the cumulative hash at each stdout line. The harness selects checkpoints automatically. A mismatch can be narrowed to the first differing workload boundary when both reports have those hashes. Identical digests establish agreement for the bytes read back in those runs. They do not validate bytes that stayed on the GPU or establish equivalence with native Metal.
 
+With two complete `--digest-transfers` reports the comparison also prints independent counts for each stage. Uploads within one submission are sorted by size, offset and digest. Readbacks keep their original order. Grid counts compare submissions, including the order of their dispatches. Inline counts cover only submissions with inline compute bindings. A differing readback digest always produces a nonzero comparison exit, even when both coverage checks pass.
+
 Guest networking is disabled. Foundation synchronous requests return a disconnected error. The original CLI can exit nonzero after completing all GPU workloads. The launcher preserves that code. The test harness distinguishes complete offline workload coverage from a clean benchmark exit and from a published score. It does not simulate server replies, unlock features or derive scores from time or dispatch counts. Primate Labs lists offline results as a [Pro feature](https://www.geekbench.com/editions/). License activation and online submission are outside this test.
 
 ### Reading a report
