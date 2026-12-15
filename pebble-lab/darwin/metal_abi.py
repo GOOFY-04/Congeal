@@ -33,7 +33,7 @@ def resource_options(desc):
 def set_options(desc, options):
     # Metal packs CPU cache, storage and hazard tracking into independent
     # fields. Validate the whole value before changing the descriptor.
-    require(not options & ~0x331 and (options >> 4) & 15 != 3 and options >> 8 != 3,
+    require(not (options & ~0x331) and ((options >> 4) & 15) != 3 and (options >> 8) != 3,
             'unsupported texture resource options')
     for key, (shift, mask) in OPTION_FIELDS.items():
         value = (options >> shift) & mask
@@ -129,8 +129,6 @@ class MetalABI:
             ('texture_layers', P, [P, U, U, U, U, U, U, U]),
             ('texture_requirements',B,[P]+[U]*8+[ct.POINTER(Q)]),
             ('texture_typed',P,[P]+[U]*8),
-            ('linear_texture_alignment', Q, [P, U]),
-            ('buffer_texture', P, [P, U, U, U, U, Q, Q]),
             ('texture_view',P,[P]+[U]*6),
             ('buffer_requirements',B,[P,Q,Q,ct.POINTER(Q)]),
             ('private_heap',P,[P,Q]),
@@ -150,6 +148,18 @@ class MetalABI:
             fn.restype = result
             fn.argtypes = args
         self.lib = lib
+
+    def _linear_api(self):
+        # Older private lab builds can still use the non-linear subset.
+        self._bind()
+        for name, result, args in (
+            ('linear_texture_alignment', Q, [P, U]),
+            ('buffer_texture', P, [P, U, U, U, U, Q, Q]),
+        ):
+            fn = getattr(self.lib, 'rm_' + name, None)
+            if fn is None:
+                raise NotImplementedError('rebuild the Metal backend for buffer-backed textures')
+            fn.restype, fn.argtypes = result, args
 
     def close(self):
         # Release views before their parent textures, including nested views.
@@ -435,6 +445,7 @@ class MetalABI:
         layers = desc.get('arrayLength', 1)
         kind=desc.get('textureType',2)
         if linear:
+            self._linear_api()
             buf, offset, pitch = linear
             src = vm.handle(buf, 'MTLBuffer')
             self.last_linear = dict(width=w, height=h, pixelFormat=desc['pixelFormat'],
@@ -855,7 +866,7 @@ class MetalABI:
             return self._buffer(receiver, args[0], args[1])
         if kind == 'MTLDevice' and op == 'minimumLinearTextureAlignmentForPixelFormat:':
             require(args[0] in PIXEL_BYTES, 'invalid linear texture format')
-            self._bind()
+            self._linear_api()
             return vm.metal.checked(self.lib.rm_linear_texture_alignment(value, args[0]))
         if kind == 'MTLDevice' and op == 'newBufferWithBytesNoCopy:length:options:deallocator:':
             return self._borrow(receiver, *args[:4])
@@ -917,7 +928,7 @@ class MetalABI:
         if kind in ('MTLTextureDescriptor', 'MTLTexture') and isinstance(value, dict):
             if op == 'resourceOptions':
                 return resource_options(value)
-            if op in OPTION_FIELDS or op in ('buffer', 'bufferOffset', 'bufferBytesPerRow') and kind == 'MTLTexture':
+            if op in OPTION_FIELDS or (kind == 'MTLTexture' and op in ('buffer', 'bufferOffset', 'bufferBytesPerRow')):
                 return value.get(op, 0)
             if op in value:
                 return value[op]
