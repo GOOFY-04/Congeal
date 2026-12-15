@@ -388,6 +388,8 @@ class LibSystem:
         if name == 'realloc':
             require(not a or a in self.live, 'invalid guest realloc')
             p = self._malloc(b)
+            if not p:
+                return 0
             if a and b:
                 vm.copy_memory(p, a, min(vm.sizes[a], b))
             self._free(a)

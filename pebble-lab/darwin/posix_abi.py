@@ -371,6 +371,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
             return 22 if name == 'posix_memalign' else system.fail(22, 0)
         p = system._malloc(size, alignment=max(16, align))
         if name == 'posix_memalign':
+            if not p:
+                return 12
             system.put(a, 'Q', p)
             return 0
         return p

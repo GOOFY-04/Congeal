@@ -217,6 +217,42 @@ class ForkTests(unittest.TestCase):
         vm.uc.mem_write(LEFT, b'parent\0')
         vm.uc.mem_write(RIGHT, struct.pack('<QQ', LEFT, 0))
 
+    def test_release_large_allocations_and_preserve_failed_realloc(self):
+        from runtime import u
+        p, vm = self.proc, self.vm
+        p.threads.current = SimpleNamespace(errno=RIGHT+32)
+        vm.sizes, vm.allocation_limit = {}, 65536
+        p.large_limit = 4*65536
+        ptr = p.unary_imports['malloc'](65537)
+        self.assertEqual(p.large_live, 131072)
+        self.assertEqual((p.large_count, p.large_peak, ptr % 65536), (1, 131072, 0))
+        vm.copy_memory(ptr, 7, 65537, True)
+        self.assertEqual(vm.uc.mem_read(ptr+65536, 1), b'\x07')
+        with self.assertRaisesRegex(ValueError, 'copy length'):
+            vm.copy_memory(ptr+1, 7, 65553, True)
+        self.assertEqual(p.call('realloc', ptr, 4*65536, 0, 0, 0, 0, 0, 0), 0)
+        self.assertEqual(p.get(p.errno, 'I'), 12)
+        self.assertEqual(vm.sizes[ptr], 65537)
+        bigger = p.call('realloc', ptr, 70000, 0, 0, 0, 0, 0, 0)
+        self.assertEqual(vm.uc.mem_read(bigger+65536, 1), b'\x07')
+        with self.assertRaises(u.UcError):
+            vm.uc.mem_read(ptr, 1)
+        p.borrowed[bigger] = 65536
+        with self.assertRaisesRegex(ValueError, 'borrowed'):
+            p._free(bigger)
+        p.borrowed.clear()
+        p.unary_imports['_ZdlPv'](bigger)
+        self.assertEqual((p.large_live, p.live, vm.sizes, p.free_by_size), (0, {}, {}, []))
+        with self.assertRaisesRegex(ValueError, 'invalid guest free'):
+            p._free(bigger)
+        ptr = p.call('calloc', 65537, 2, 0, 0, 0, 0, 0, 0)
+        self.assertEqual(vm.uc.mem_read(ptr+65536, 8), bytes(8))
+        p._free(ptr)
+        self.assertEqual(p.call('calloc', 1<<63, 4, 0, 0, 0, 0, 0, 0), 0)
+        with self.assertRaises(MemoryError):
+            p.unary_imports['_Znwm'](p.large_limit+1)
+        self.assertEqual(p.large_failures, 3)
+
     def test_restores_parent_memory_and_registers(self):
         p, vm = self.proc, self.vm
         self.assertEqual(p._fork(), 0)

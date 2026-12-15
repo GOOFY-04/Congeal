@@ -79,6 +79,8 @@ def counters(vm):
         peakStagingBytes=metal.managed_peak, diskCacheHits=sum(bool(r.get('diskCacheHit')) for r in vm.compilations),
         noCopyBuffers=metal.no_copy_buffers, peakBufferBytes=metal.buffer_peak,
         peakMappedBytes=system.map_peak, heapBytes=vm.heap_size,
+        largeAllocations=system.large_count, largeAllocationFailures=system.large_failures,
+        largestLargeRequestBytes=system.largest_request, peakLargeAllocationBytes=system.large_peak,
         forkRequests=vm.events['fork']+vm.events['vfork'],
         deniedNetworkCalls=sum(vm.events[n] for n in ('socket', 'connect', 'getaddrinfo',
                                'msg.sendSynchronousRequest:returningResponse:error:')),
@@ -222,6 +224,7 @@ class Launcher:
             system.bundle, system.bundle_info = program.bundle, program.info
             system.executable = path
             system.map_limit = 3 << 30
+            system.large_limit = options.large_mib << 20
             if parent:
                 system.files = parent.files
                 system.env = parent.env.copy()
@@ -341,6 +344,8 @@ def parser():
             c.add_argument('--progress', type=int, default=0, metavar='SECONDS',
                            help='print cumulative counters to stderr periodically (0 disables)')
             c.add_argument('--buffer-mib', type=int, default=2048, help='Metal buffer budget in MiB')
+            c.add_argument('--large-mib', type=int, default=3072,
+                           help='separate guest malloc budget for requests above 512 MiB (default 3072)')
             c.add_argument('--texture-handles', type=int, default=1024,
                            help='maximum live textures plus views (default 1024)')
             c.add_argument('--msl23', action='store_true', help='opt in to an MSL 2.3 language ceiling')
@@ -397,6 +402,7 @@ def main(argv=None):
         require(1 <= opts.timeout <= 86400, 'timeout must be 1 to 86400 seconds')
         require(0 <= opts.progress <= 3600, 'progress must be 0 to 3600 seconds')
         require(1 <= opts.buffer_mib <= 6144, 'buffer budget must be 1 to 6144 MiB')
+        require(0 <= opts.large_mib <= 6144, 'large allocation budget must be 0 to 6144 MiB')
         require(1 <= opts.texture_handles <= 16384, 'texture handle limit must be 1 to 16384')
         require((opts.metal_manifest is None) == (opts.manifest_sha256 is None),
                 'supply --metal-manifest and --manifest-sha256 together')

@@ -47,9 +47,11 @@ def run(gpu):
     with tempfile.TemporaryDirectory() as td:
         for index, (entry, arg, code) in enumerate((
                 (['--cli'], 'TBundle', 0), (['--cli'], 'Bad', 10), ([], 'TBundle', 0),
-                (['--entry', 'Resources/ComputeGuest'], 'Bad', 10), (['--cli'], 'TICB', 0))):
+                (['--entry', 'Resources/ComputeGuest'], 'Bad', 10), (['--cli'], 'TICB', 0),
+                (['--cli'], 'TLarge', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
+                       '--large-mib', '513',
                        *(['--digest-transfers'] if arg == 'TBundle' and entry else
                          ['--digest-readbacks'] if entry else []),
                        '--report', str(report), '--gpu', gpu, '--timeout', '90', *entry, str(APP), '--', arg]
@@ -78,6 +80,12 @@ def run(gpu):
             check(worker['fixups'] == 'chained', 'missing chained fixups')
             if code:
                 check(not worker['dispatches'] and not worker['deniedNetworkCalls'], 'unexpected guest side effects')
+                continue
+            if arg == 'TLarge':
+                check(worker['largeAllocations'] == 2 and worker['largeAllocationFailures'] == 1
+                      and worker['largestLargeRequestBytes'] == (1024 << 20)+32768
+                      and worker['peakLargeAllocationBytes'] == (512 << 20)+65536
+                      and not worker['dispatches'], 'large guest allocation accounting')
                 continue
             if arg == 'TICB':
                 for key, value in dict(submissions=2, dispatches=4, cpuEncodedIndirectDispatches=3,
@@ -116,7 +124,7 @@ def run(gpu):
                   worker['managedSha256'] == (reference_digest() if entry else None),
                   'GPU readback differs from independent host result')
     check(files() == original, 'demo bundle changed')
-    print('PASS default, --cli and --entry, guest resources, exit 0 and 10, offline handling, direct and indirect digests')
+    print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, direct and indirect digests')
 
 
 if __name__ == '__main__':

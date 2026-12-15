@@ -6,6 +6,10 @@ typedef struct { Size location, length; } Range;
 typedef void (^Cleanup)(void *, Size);
 extern id MTLCreateSystemDefaultDevice(void);
 extern int posix_memalign(void **, Size, Size);
+extern void *malloc(Size);
+extern Size malloc_size(const void *);
+extern void *realloc(void *, Size);
+extern int *__error(void);
 extern void free(void *);
 extern int puts(const char *);
 
@@ -250,8 +254,27 @@ static int offline_client(void) {
     return 0;
 }
 
+static int large_guest_memory(void) {
+    const Size size = (512ul << 20) + 16384;
+    volatile unsigned char *bytes = malloc(size);
+    if (!bytes || (Size)bytes % 16384 || malloc_size((const void *)bytes) < size) return 51;
+    bytes[0] = 31;
+    bytes[size-1] = 93;
+    // The harness sets a 513 MiB budget. A failed realloc must leave the
+    // previous pages and their contents live until free.
+    *__error() = 0;
+    if (realloc((void *)bytes, size*2) || *__error() != 12) return 52;
+    if (bytes[0] != 31 || bytes[size-1] != 93) return 53;
+    free((void *)bytes);
+    void *aligned = 0;
+    if (posix_memalign(&aligned, 65536, size) || !aligned || (Size)aligned % 65536) return 54;
+    free(aligned);
+    return 0;
+}
+
 int main(int argc, const char **argv) {
     if (argc != 2 || argv[1][0] != 'T') return 10;
+    if (argv[1][1] == 'L') return large_guest_memory();
     @autoreleasepool {
         int status = argv[1][1] == 'B' ? check_bundle() : 0;
         if (status) return status;

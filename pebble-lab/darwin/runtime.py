@@ -309,7 +309,11 @@ class Darwin:
         return v
     def copy_memory(self,dst,src,size,fill=False):
         # Preserve memmove semantics across chunks without a full-size host copy.
-        require(0<=size<=self.allocation_limit,'copy length')
+        if size > self.allocation_limit:
+            region=getattr(getattr(self,'extension',None),'large_range',None)
+            require(region and (region(dst,size) or (not fill and region(src,size))), 'copy length')
+        else:
+            require(size>=0,'copy length')
         backward=not fill and src<dst<src+size
         for pos in range(0,size,1<<20):
             n=min(1<<20,size-pos)

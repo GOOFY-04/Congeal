@@ -28,6 +28,64 @@ class GuestProcess(LibSystem):
         self.arc_returns = True
         self.next_child = 0
         self.child_codes = []
+        # Keep large guest allocations out of the contiguous object arena.
+        # Page regions can be returned to the host immediately on free.
+        self.large_limit = 3 << 30
+        self.large_live = self.large_peak = 0
+        self.large_count = self.large_failures = self.largest_request = 0
+        self.large = {}
+        self.large_top = 0x10000000000  # above Metal mappings and below Swift markers
+        self.unary_imports['_Znwm'] = self.unary_imports['_Znam'] = self._new
+
+    def _new(self, n):
+        result = self._malloc(n)
+        if not result:
+            # Throwing operator new must not return a null pointer.
+            raise MemoryError('guest operator new failed')
+        return result
+
+    def _malloc(self, n, zero=False, alignment=16):
+        if n <= self.vm.allocation_limit:
+            return super()._malloc(n, zero, alignment)
+        require(0 < alignment <= 65536 and not alignment & (alignment-1), 'invalid large alignment')
+        self.largest_request = max(self.largest_request, min(n, (1 << 64)-1))
+        length = (n+65535) & -65536
+        base = self.large_top
+        if length > self.large_limit-self.large_live or base+length+65536 > 0x20000000000:
+            self.large_failures += 1
+            return self.fail(12, 0)  # ENOMEM, including overflowing calloc
+        try:
+            # New anonymous Unicorn regions are zero-filled and non-executable.
+            self.vm.uc.mem_map(base, length, u.UC_PROT_READ | u.UC_PROT_WRITE)
+        except u.UcError as error:
+            if error.errno != u.UC_ERR_NOMEM:
+                raise
+            self.large_failures += 1
+            return self.fail(12, 0)
+        self.large[base] = length
+        self.live[base] = (n+15) & -16
+        self.vm.sizes[base] = n
+        self.large_top += length+65536
+        self.large_live += length
+        self.large_count += 1
+        self.large_peak = max(self.large_peak, self.large_live)
+        return base
+
+    def _free(self, p):
+        if p not in self.large:
+            return super()._free(p)
+        require(p not in self.borrowed, 'free while borrowed by Metal')
+        length = self.large[p]
+        self.vm.uc.mem_unmap(p, length)
+        self.large_live -= length
+        del self.large[p], self.vm.sizes[p], self.live[p]
+        self.zone_allocations.pop(p, None)
+        if p+length+65536 == self.large_top:
+            self.large_top = p
+        return 0
+
+    def large_range(self, ptr, length):
+        return any(base <= ptr and ptr+length <= base+self.live[base] for base in self.large)
 
     def _mode(self, mode):
         self.vm.uc.ctl(u.UC_CTL_CONTEXT_MODE, u.UC_CTL_IO_WRITE, ct.c_int(mode))
