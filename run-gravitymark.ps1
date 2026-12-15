@@ -6,6 +6,7 @@ param(
     [switch]$FirstFrame,
     [switch]$TimedSlices,
     [switch]$SkipBuild,
+    [ValidateRange(1,240)][int]$SceneLimit = 12,
     [ValidateRange(1,3600)][int]$TimeoutSeconds = 300
 )
 $ErrorActionPreference = 'Stop'
@@ -24,7 +25,7 @@ try {
     if ($Msl23) { $flags += '--msl23' }
     if ($RetryOptimization) { $flags += '--retry-optimization' }
     if ($CheckStartup) { $flags += '--check-startup' }
-    if ($FirstFrame) { $flags += '--first-frame' }
+    if ($FirstFrame) { $flags += @('--first-frame', '--scene-limit', $SceneLimit) }
     if ($TimedSlices) { $flags += '--timed-slices' }
     python -u @flags
     $code = $LASTEXITCODE

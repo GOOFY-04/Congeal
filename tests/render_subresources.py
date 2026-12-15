@@ -78,6 +78,15 @@ def exercise(vm):
     depth = texture(252, 22, 14, True)
     combined = texture(260, 22, 14, True)
     check = descriptor()
+    require(send(check, 'renderTargetArrayLength') == 1, 'default render target length')
+    send(check, 'setRenderTargetArrayLength:', 1)
+    for count in (0, 2, 1 << 32):
+        try:
+            send(check, 'setRenderTargetArrayLength:', count)
+        except ValueError as error:
+            require('layered' in str(error), 'unexpected array-length rejection')
+        else:
+            raise AssertionError('unsupported array rendering accepted')
     c0, c1 = color(check, 0), color(check, 1)
     d, s = send(check, 'depthAttachment'), send(check, 'stencilAttachment')
     for attachment in (c0, c1, d, s):
@@ -151,8 +160,34 @@ def exercise(vm):
     viewport = [r for r in vm.handle(cmd, 'MTLCommandBuffer')['records'] if r.op == 33]
     require(len(viewport) == 1 and tuple(viewport[0].floats) == (0, 0, 11, 7, 0, 1), 'wrong mip viewport')
     send(enc, 'setRenderPipelineState:', state)
+    # Prebinding for other shader stages must not overwrite a vertex-stage binding.
+    command = vm.handle(cmd, 'MTLCommandBuffer')
+    sampler = send(device, 'newSamplerStateWithDescriptor:', send(vm.objc.cls('MTLSamplerDescriptor'), 'new'))
+    inactive = send(device, 'newBufferWithLength:options:', 256, 0)
+    send(enc, 'setVertexSamplerState:atIndex:', sampler, 0)
+    before = len(command['records'])
+    for stage, offset in (('Object', 32), ('Mesh', 64)):
+        send(enc, f'set{stage}SamplerState:atIndex:', sampler, 0)
+        send(enc, f'set{stage}SamplerState:atIndex:', 0, 0)
+        send(enc, f'set{stage}Texture:atIndex:', targets[0], 0)
+        send(enc, f'set{stage}Buffer:offset:atIndex:', inactive, 0, 0)
+        send(enc, f'set{stage}BufferOffset:atIndex:', offset, 0)
+        try:
+            send(enc, f'set{stage}BufferOffset:atIndex:', 256, 0)
+        except ValueError as error:
+            require('offset' in str(error), 'unexpected offset rejection')
+        else:
+            raise AssertionError('out-of-range stage offset accepted')
+    require(command['samplers'][27, 0] == sampler and len(command['records']) == before,
+            'inactive shader stage affected vertex pipeline')
+    for stage, offset in (('Object', 32), ('Mesh', 64)):
+        require(command['extraStages'][stage, 'MTLBuffer', 0] == (inactive, offset),
+                'inactive buffer binding corrupted')
+    vm.ref(inactive, -1)
+    require(inactive in abi.buffers, 'encoder dropped prebound buffer')
     send(enc, 'drawPrimitives:vertexStart:vertexCount:', 3, 0, 3)
     submit(cmd, enc)
+    require(inactive not in abi.buffers, 'encoder leaked prebound buffer')
     require(vm.encoder.completed_draws == 1, 'missing MRT draw')
     originals[0, 2, 1] = b'\xff\xff\x00\xff' * 77
     originals[1, 1, 2] = b'\x00\xff\xff\xff' * 77

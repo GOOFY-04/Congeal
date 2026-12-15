@@ -37,6 +37,14 @@ BINDINGS = {
 BYTES = {'setVertexBytes:length:atIndex:': 24, 'setFragmentBytes:length:atIndex:': 29}
 BUFFERS = {'setVertexBuffer:offset:atIndex:': 23, 'setFragmentBuffer:offset:atIndex:': 28}
 OFFSETS = {'setVertexBufferOffset:atIndex:': 25, 'setFragmentBufferOffset:atIndex:': 30}
+EXTRA_STAGES = {
+    f'set{stage}{binding}': (stage, kind)
+    for stage in ('Object', 'Mesh')
+    for binding, kind in (
+        ('SamplerState:atIndex:', 'MTLSamplerState'), ('Texture:atIndex:', 'MTLTexture'),
+        ('Buffer:offset:atIndex:', 'MTLBuffer'), ('BufferOffset:atIndex:', 'offset'),
+    )
+}
 
 
 class EncoderABI:
@@ -176,6 +184,7 @@ class EncoderABI:
         state['samplers'].clear()
         state['uniforms'].clear()
         state['buffers'].clear()
+        state['extraStages'] = {}
         state['encoder'] = vm.obj(ENC, cmd, True)
         return state['encoder']
 
@@ -332,6 +341,30 @@ class EncoderABI:
             record = Record(op=code, slot=slot)
             record.args[0] = offset
             records.append(record)
+        elif op in EXTRA_STAGES:
+            # Applications may prebind the same resources for every stage.
+            # A vertex/fragment pipeline cannot consume object or mesh bindings.
+            # Keep independent state and lifetime. Mesh pipelines and draws
+            # still fail explicitly until their execution is supported.
+            stage, kind = EXTRA_STAGES[op]
+            bindings = state.setdefault('extraStages', {})
+            ptr, slot = args[:2]
+            offset = 0
+            if kind == 'offset':
+                kind = 'MTLBuffer'
+                offset, ptr = ptr, bindings.get((stage, kind, slot), (0, 0))[0]
+                require(ptr, 'missing stage buffer')
+            elif kind == 'MTLBuffer':
+                offset, slot = args[1:3]
+            limit = {'MTLBuffer': 31, 'MTLSamplerState': 16, 'MTLTexture': 128}[kind]
+            require(0 <= slot < limit, 'bad stage binding index')
+            if ptr:
+                info = vm.handle(ptr, kind)
+                require(info['device'] == state['device'], 'cross-device binding')
+                if kind == 'MTLBuffer':
+                    require(0 <= offset < info['length'], 'invalid stage buffer offset')
+                self._hold(cmd, ptr)
+            bindings[stage, kind, slot] = (ptr, offset)
         elif op in BINDINGS:
             ptr, slot = args[:2]
             opcode, typ = BINDINGS[op]
@@ -483,6 +516,12 @@ class EncoderABI:
             return self.vm.autorelease(ptr) if op=='renderPassDescriptor' else ptr
         if kind == PASS and op == 'init' and not value:
             return self._pass(p)
+        if kind == PASS and value and op == 'renderTargetArrayLength':
+            return value.get('renderTargetArrayLength', 1)
+        if kind == PASS and value and op == 'setRenderTargetArrayLength:':
+            require(args[0] == 1, 'layered rendering unavailable')
+            value['renderTargetArrayLength'] = args[0]
+            return 0
         if kind == PASS and value and op in ('colorAttachments','depthAttachment','stencilAttachment') and op in value:
             return value[op]
         if kind == COLOR + 'Array' and op == 'objectAtIndexedSubscript:':

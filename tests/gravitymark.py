@@ -140,9 +140,35 @@ class FrameCaptured(Exception):
     """Stop this diagnostic run only after the drawable has been read back."""
 
 
+class ProgressLog(bytearray):
+    """Report only known milestones, never arbitrary guest console text."""
+    stages = (b'Creating SceneManager', b'Creating RenderManager', b'Creating Scene',
+              b'Creating 1,000,000 Asteroids', b'Updating Scene',
+              b'Starting 1920x1080 Metal Benchmark', b'Resizing 1920x1080 frame')
+
+    def __init__(self):
+        super().__init__()
+        self.start = time.monotonic()
+        self.offset = 0
+        self.times = {}
+
+    def extend(self, data):
+        super().extend(data)
+        while (end := self.find(b'\n', self.offset)) >= 0:
+            line = self[self.offset:end].rstrip()
+            self.offset = end + 1
+            for stage in self.stages:
+                label = stage.decode()
+                if line.endswith(stage) and label not in self.times:
+                    self.times[label] = round(time.monotonic() - self.start, 3)
+                    print(f'{self.times[label]:.1f}s {label}', flush=True)
+                    break
+
+
 class SceneCapture:
-    def __init__(self, vm):
+    def __init__(self, vm, limit=12):
         self.vm = vm
+        self.limit = limit
         self.started = False
         self.candidates = []
         self.stats = dict(submissions=0, draws=0, dispatches=0, indirectDraws=0,
@@ -182,16 +208,31 @@ class SceneCapture:
     def present(self, frame, raw):
         if not self.started:
             return
+        # The benchmark can show its title and logo over an entirely black
+        # scene during fade-in. Require varied RGB across the interior.
+        interior = False
+        ncolors = 0
+        active = 0
+        if len(raw) == 1920 * 1080 * 4:
+            area = Image.frombytes('RGBA', (1920, 1080), raw, 'raw', 'BGRA').crop(
+                (240, 135, 1680, 945)).convert('RGB')
+            colors = area.getcolors(4096)
+            ncolors = len(colors) if colors else 4097
+            active = sum(area.convert('L').histogram()[4:])
+            interior = ncolors >= 64 and active >= area.width * area.height // 100
         stats = dict(self.stats, presented=frame['presented'],
+                     variedInterior=interior, interiorColors=min(ncolors, 4097), interiorLitPixels=active,
                      bgraSha256=hashlib.sha256(raw).hexdigest())
         self.candidates.append(stats)
         print('Post-start presentation', stats, flush=True)
         self.stats = dict.fromkeys(self.stats, 0)
-        if (stats['mrtDraws'] and stats['depthPasses'] and stats['dispatches']
+        if (interior and stats['mrtDraws'] and stats['depthPasses'] and stats['dispatches']
                 and stats['bgraSha256'] != self.loading_hash
                 and frame['status'] == frame['blitStatus'] == 4
                 and (frame['width'], frame['height']) == (1920, 1080)):
             raise FrameCaptured()
+        if len(self.candidates) >= self.limit:
+            raise RuntimeError('no verified scene within the presentation limit')
 
 
 def run(args):
@@ -224,7 +265,7 @@ def run(args):
     vm.metal_abi.buffer_limit = 5 << 30
     vm.metal_abi.texture_limit = 1 << 30
     vm.metal_abi.heap_limit = 1 << 30
-    capture = SceneCapture(vm)
+    capture = SceneCapture(vm, args.scene_limit)
     vm.encoder.on_complete = capture.complete
     if args.first_frame:
         vm.encoder.on_present = capture.present
@@ -251,6 +292,7 @@ def run(args):
             score=None,
         )
         start = time.monotonic()
+        vm.stdout = ProgressLog()
         try:
             result['exitCode'] = vm.main(ARGV)
         except FrameCaptured:
@@ -278,6 +320,10 @@ def run(args):
         enc = vm.encoder
         result.update(
             elapsedSeconds=round(time.monotonic() - start, 3),
+            milestones=vm.stdout.times,
+            frequentImports=[(k, n) for k, n in vm.events.most_common()
+                             if k in system.functions or k in ('memcpy', 'memmove', 'memset', 'strlen',
+                                                              'strcmp', 'objc_msgSend')][:20],
             device=device,
             titles=titles,
             inputUnchanged=hashes(contents) == EXPECTED,
@@ -404,6 +450,7 @@ if __name__ == '__main__':
     parser.add_argument('--app', type=Path, default=OUT / 'GravityMark Installer/GravityMark_1.89.app')
     parser.add_argument('--timeout', type=int, default=300)
     parser.add_argument('--first-frame', action='store_true', help='Capture a post-start scene drawable')
+    parser.add_argument('--scene-limit', type=int, default=12, help='Maximum post-start presentations to inspect')
     parser.add_argument('--timed-slices', action='store_true', help='Use wall-clock ARM64 scheduling and SVC import gates')
     parser.add_argument(
         '--retry-optimization',
@@ -417,5 +464,6 @@ if __name__ == '__main__':
         '--check-startup', action='store_true', help='Use startup readback as the test gate'
     )
     args = parser.parse_args()
+    require(1 <= args.scene_limit <= 240, 'invalid scene presentation limit')
     require(1 <= args.timeout <= 3600, 'timeout must be between 1 and 3600 seconds')
     sys.exit(run(args))

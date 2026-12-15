@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from gravitymark import FrameCaptured, SceneCapture, failed_record
+from gravitymark import FrameCaptured, SceneCapture, ProgressLog, failed_record
 from metal_abi import Record
 
 
@@ -17,6 +17,11 @@ def scene():
 
 
 class SceneEvidence(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        row = b''.join(bytes((x % 256, x % 71, 120, 255)) for x in range(1920))
+        cls.varied = row * 1080
+
     def setUp(self):
         self.vm = SimpleNamespace(stdout=bytearray(), encoder=SimpleNamespace(
             frame=b'previous frame', presented=317))
@@ -34,6 +39,14 @@ class SceneEvidence(unittest.TestCase):
         self.tracker.complete(state(Record(op=3, a=1, b=3), Record(op=38)))
         self.tracker.present(self.frame, b'another nonuniform loading frame')
         self.assertEqual(self.tracker.candidates[-1]['mrtDraws'], 0)
+
+    def test_progress_is_line_based_and_deduplicated(self):
+        log = ProgressLog()
+        log.extend(b'M: time: Creating Scene')
+        self.assertFalse(log.times)
+        log.extend(b'Manager\r\nother output\nCreating Scene\nCreating Scene\n')
+        self.assertEqual(list(log.times), ['Creating SceneManager', 'Creating Scene'])
+        self.assertIn(b'other output\n', log)
 
     def test_record_diagnostics(self):
         tex = dict(width=32, height=16, pixelFormat=70, device=999)
@@ -56,19 +69,34 @@ class SceneEvidence(unittest.TestCase):
 
     def test_no_scene_on_stale_frame_or_failed_readback(self):
         self.start()
+        self.vm.encoder.frame = self.varied
         self.tracker.complete(scene())
         self.tracker.present(self.frame, self.vm.encoder.frame)
+        self.assertTrue(self.tracker.candidates[-1]['variedInterior'])
+        self.tracker.loading_hash = None
         for key, value in [('width', 1280), ('height', 720), ('status', 5), ('blitStatus', 5)]:
             self.tracker.complete(scene())
-            self.tracker.present({**self.frame, key: value}, b'new')
+            self.tracker.present({**self.frame, key: value}, self.varied)
         self.assertEqual(len(self.tracker.candidates), 5)
+
+    def test_title_over_black_and_blank_center(self):
+        self.start()
+        edge = 1920 * 100 * 4
+        self.tracker.limit = 3
+        for center in (b'\0\0\0\xff', b'\xff\xff\xff\xff'):
+            self.tracker.complete(scene())
+            self.tracker.present(self.frame, self.varied[:edge] + center*(1920*880) + self.varied[-edge:])
+            self.assertFalse(self.tracker.candidates[-1]['variedInterior'])
+        self.tracker.complete(scene())
+        with self.assertRaisesRegex(RuntimeError, 'presentation limit'):
+            self.tracker.present(self.frame, b'truncated')
 
     def test_preceding_presentation_cannot_supply_compute(self):
         self.start()
         self.tracker.complete(state(Record(op=2), Record(op=19), Record(op=4)))
         self.tracker.present(self.frame, b'one')
         self.tracker.complete(state(*scene()['records'][4:]))
-        self.tracker.present(self.frame, b'two')
+        self.tracker.present(self.frame, self.varied)
         self.assertEqual(self.tracker.candidates[-1]['dispatches'], 0)
 
     def test_scene_across_multiple_submissions(self):
@@ -77,7 +105,7 @@ class SceneEvidence(unittest.TestCase):
         self.tracker.complete(state(*commands[:4]))
         self.tracker.complete(state(*commands[4:]))
         with self.assertRaises(FrameCaptured):
-            self.tracker.present(self.frame, b'scene')
+            self.tracker.present(self.frame, self.varied)
         proof = self.tracker.candidates[-1]
         self.assertEqual(proof['submissions'], 2)
         self.assertEqual(proof['dispatches'], 1)
