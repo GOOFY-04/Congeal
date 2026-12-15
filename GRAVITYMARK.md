@@ -24,13 +24,15 @@
 .\run-gravitymark.ps1
 .\run-gravitymark.ps1 -Msl23 -TimeoutSeconds 1200 -SkipBuild
 .\run-gravitymark.ps1 -Msl23 -FirstFrame -TimeoutSeconds 3600
-.\run-gravitymark.ps1 -Msl23 -FirstFrame -TimedSlices -TimeoutSeconds 3600
+.\run-gravitymark.ps1 -Msl23 -FirstFrame -TimedSlices -SceneLimit 16 -TimeoutSeconds 3600
+python tests/verify_gravitymark.py
 ```
 
 脚本构建本机 DLL 并复制到 `pebble-lab/build`。已构建且后端没有改动时可用 `-SkipBuild`。默认看门狗为 300 秒，可用 `-TimeoutSeconds` 调整。严格模式与兼容模式各自输出 `target/gravitymark/metal-1080p-1m-<strict|msl23>.json` 和同名日志。有画面时还会写入 PNG。读取 JSON 中的 `frame` 字段确认该次执行有读回。各次运行的帧数随编译耗时而变。
 
 - 默认退出码 2 表示尚未验证基准结果。程序自己的退出码在 `exitCode` 中。
-- `-TimedSlices` 启用实验性的 ARM64 调度。通过 SVC 进入宿主函数，在调用返回后检查 25 毫秒时间片。长期没有宿主调用的计算循环由单独的看门狗打断。未启用时，多线程仍按指令数轮转。两种模式都只在一个执行线程上运行客体 ARM64 指令。
+- `-TimedSlices` 启用实验性的 ARM64 调度。通过 SVC 进入宿主函数，在调用返回后检查 25 毫秒时间片。首次使用时通过 MinGW-w64 的 `gcc.exe` 编译[计时回调](pebble-lab/darwin/slice_clock.c)到 `pebble-lab/build`。在长计算循环中每 4096 个翻译块检查一次时钟，从下一块开始前同步让出执行权。未启用时，多线程仍按指令数轮转。两种模式都只在一个执行线程上运行客体 ARM64 指令。
+- [离线复核](tests/verify_gravitymark.py)检查当前应用包、后端 DLL、报告、日志和 PNG。可通过 `--app`、`--dll` 和 `--report` 指定自己的文件，PNG 和日志需与报告同名。脚本将 PNG 解码回 BGRA 后重新计算摘要，检查管线结果和正式场景的 GPU 工作量。它只验证文件的一致性，不能鉴定文件来源或替代目视确认。
 - 多次测试可选用本地编译缓存。在仓库根目录执行 `$env:RM_METALLIB_CACHE = [IO.Path]::GetFullPath('target/gravitymark/library-cache')`，目录需可信且位于本地。默认关闭。缓存键包含源码摘要、实际编译参数和工具链信息，每次磁盘读取都校验长度和 SHA-256。缓存包含编译后的客体程序数据，请勿上传。启用后 `compilations[].diskCacheHit` 标明是否从磁盘复用。删除环境变量即可关闭缓存。
 - `-FirstFrame` 在客体输出正式基准启动标志后统计已完成的 GPU 工作。要求一帧内有多颜色附件绘制、深度附件和计算派发，最终画面和回读均完成，且图像与加载画面不同。返回 0 还要求原版输入、场景、指定 GPU、管线和读回检查全部通过。通过后还要目视检查 PNG 中的场景内容。该选项在捕获时结束诊断运行，不提供 FPS。
 - `-SceneLimit` 控制正式启动后最多检查的呈现次数，默认 12 次。首次提交曾有 15,398 次绘制却只显示标题和角标。为排除此类画面，脚本检查中央 1440×810 区域，要求至少 64 种颜色且至少 1% 像素的 8 位亮度达到 4。逐次数据在 `scenePresentations` 中，超过 4096 种颜色记为 4097。这个条件只用于筛选，还需查看实际画面。
@@ -95,6 +97,8 @@ Resizing 1920x1080 frame
 兼容层只向客体暴露一个执行核心。回调在 GPU 完成后按调度、完成的顺序在客体线程执行。没有窗口交互，设备枚举只选择 RTX 4060。客体只能读取显式列出的资源包，客体文件写入留在内存中。外部进程与网络未转发，因此系统信息探测会有缺项。日志中的 5 GiB 是测试配置的资源预算，并非显卡物理显存。
 
 大规模场景更新时，空闲块按大小和地址排序，分块存储。与原有平面列表相比，拆分和合并仅需移动局部数据，保留最小适用块和同大小优先低地址的分配规则。短字节比较和栈边界检查由受限 ARM64 例程执行。跨线程时重新发布当前栈的上下界，检查失败回退到宿主校验。报告中的 `frequentImports` 只统计进入宿主的调用。阶段耗时记录在 `milestones` 中，单位为秒，从测试启动开始累计。
+
+早期测试使用 Unicorn 2.1.4 的异步超时轮转，在本机 ARM64 循环中出现过程序计数器仍然指向加载指令、目标寄存器却已经更新的情况。再次执行会把数据当作地址读取，触发 `UC_ERR_READ_UNMAPPED`。调度测试使用两个相依的加载指令和两个计数器，反复保存和恢复上下文，检查暂停位置、寄存器与计数器是否一致。
 
 ## 独立回归测试
 

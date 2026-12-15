@@ -68,6 +68,7 @@ class Threads:
         self.ready = deque()
         self.switches = 0
         self.slice_end = float('inf')
+        self.clock = None
         self.yielded = False
 
     def pause(self, *wait):
@@ -186,6 +187,9 @@ class Threads:
 
     def run(self, pc, stop, timeout):
         uc = self.vm.uc
+        if self.vm.timed_slices and self.clock is None:
+            from slice_clock import SliceClock
+            self.clock = SliceClock(uc)
         bounds = getattr(self.vm, 'stack_bounds_address', None)
         published = None
         deadline = time.monotonic() + timeout / 1e6
@@ -205,9 +209,9 @@ class Threads:
             quantum = len(self.threads) > 1
             if self.vm.timed_slices:
                 self.slice_end = time.monotonic() + .025 if quantum else deadline
-                # Normally switch at a completed import. Only a long, import-free
-                # spin loop needs the asynchronous watchdog.
-                uc.emu_start(pc, stop, timeout=min(remaining, 1_000_000) if quantum else remaining)
+                # A timer thread can leave PC at a load whose destination has
+                # already changed. Stop synchronously before a translated block.
+                self.clock.run(uc, pc, stop, min(remaining, 25_000) if quantum else remaining)
             else:
                 uc.emu_start(pc, stop, timeout=remaining, count=2_000_000 if quantum else 0)
             if self.vm.exit_status is not None:

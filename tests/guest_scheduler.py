@@ -215,6 +215,30 @@ class SchedulerTests(unittest.TestCase):
             self.assertTrue(vm.scheduler.threads[2].exited)
             self.assertEqual(vm.uc.reg_read(X0), 1)
 
+    def test_resume_dependent_loads(self):
+        # A timeout in the middle of a translated block can expose a stale
+        # PC with a new register value. A replay of ldr w8,[x8] would then
+        # dereference the scalar instead of the pointer.
+        from slice_clock import SliceClock
+        from unicorn.arm64_const import UC_ARM64_REG_PC as PC
+        vm = SchedulerGuest()
+        clock = SliceClock(vm.uc)
+        pc = entry = CODE + 512
+        vm.uc.mem_write(LEFT, struct.pack('<Q', RIGHT))
+        vm.uc.mem_write(RIGHT, struct.pack('<I', 0x155B))
+        vm.uc.reg_write_batch([(X0 + 6, 0), (X0 + 7, 0), (X0 + 8, 0x155B)])
+        # ldr x8,[x19] / cbz x8,. / ldr w8,[x8] / add x6,x6,1 / add x7,x7,1 / b entry
+        vm.code(512, 0xF9400268, 0xB4000008, 0xB9400108, 0x910004C6, 0x910004E7, 0x17FFFFFB)
+        for _ in range(256):
+            clock.run(vm.uc, pc, RETURN, 100)
+            pc = vm.uc.reg_read(PC)
+            self.assertIn(pc, (entry, entry + 8))
+            self.assertEqual(vm.uc.reg_read(X0 + 8), RIGHT if pc == entry + 8 else 0x155B)
+            self.assertEqual(vm.uc.reg_read(X0 + 6), vm.uc.reg_read(X0 + 7))
+            ctx = vm.uc.context_save()
+            vm.uc.context_restore(ctx)
+        self.assertGreater(vm.uc.reg_read(X0 + 6), 1000)
+
     def test_deadline(self):
         vm = SchedulerGuest()
         vm.worker(208, 0)
