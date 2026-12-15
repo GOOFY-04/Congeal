@@ -21,7 +21,7 @@ import posix_abi
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_FPCR as FPCR, UC_ARM64_REG_FPSR as FPSR
 from geekbench import WORKLOADS, PARENT, INPUTS, summarize
 from verify_geekbench import check_readbacks, check_transfers, compare_readbacks, transfer_comparison
-from libc_fast import _install_memory
+from libc_fast import _install_memory, _install_scanners
 
 
 def thin(cpu=0x100000c, kind=2):
@@ -313,6 +313,60 @@ class MemoryTests(unittest.TestCase):
                 self.assertEqual(bytes(vm.uc.mem_read(RIGHT,8192)), raw[:8192-n]+bytes(n))
             self.assertEqual(vm.events['memcpy'], 1)
             self.assertEqual(vm.events['memmove'], 3)
+
+
+class ScanTests(unittest.TestCase):
+    def setUp(self):
+        names = ('strcspn', 'strspn', 'strtol', 'strtoll', 'strtoul', 'strtoull')
+        self.fast, self.ref = [Guest(False, timed=True, symbols=names) for _ in range(2)]
+        for vm in (self.fast, self.ref):
+            vm.extension.threads = SimpleNamespace(current=SimpleNamespace(errno=RIGHT+32), slice_end=float('inf'))
+            vm.extension.put = SwiftABI.put.__get__(vm)
+        _install_scanners(self.fast, self.fast.stubs)
+
+    def check(self, name, raw, charset=None, base=10, end=True):
+        def call(vm):
+            at = LEFT+4095-len(raw)
+            vm.uc.mem_write(at, raw+b'\0')
+            vm.uc.mem_write(RIGHT, bytes(64))
+            if charset is not None:
+                arg = RIGHT+4095-len(charset)
+                vm.uc.mem_write(arg, charset+b'\0')
+            else:
+                arg = RIGHT if end else 0
+            vm.uc.reg_write_batch([(X0, at), (X0+1, arg), (X0+2, base), (LR, RETURN)])
+            vm.uc.emu_start(vm.stubs['_'+name], RETURN, count=100000)
+            self.assertEqual(vm.uc.reg_read(PC), RETURN)
+            self.assertEqual(vm.uc.reg_read(LR), RETURN)
+            return vm.uc.reg_read(X0), bytes(vm.uc.mem_read(RIGHT, 40))
+        result = call(self.fast)
+        self.assertEqual(result, call(self.ref), (name, raw[:32], charset, base, end))
+        return result[0]
+
+    def test_short_set_scans_and_fallback(self):
+        import random
+        rng = random.Random(132)
+        for name in ('strspn', 'strcspn'):
+            self.assertEqual(self.check(name, b'', b''), 0)
+            for n in (1, 4, 255, 256, 257, 1024):
+                for k in (0, 1, 2, 14, 15, 16, 17, 32):
+                    self.check(name, rng.randbytes(n), rng.randbytes(k))
+            self.assertGreater(self.fast.events[name], 0)
+            self.assertLess(self.fast.events[name], self.ref.events[name])
+        self.assertEqual(self.check('strspn', b'\xff\xfe!', b'\xfe\xff'), 2)
+        self.assertEqual(self.check('strcspn', b'\xff\xfe!', b'!'), 2)
+        self.assertEqual(self.check('strspn', b'x'*260, b'x'), 260)
+        self.assertEqual(self.check('strcspn', b'y'*260, b'xyz'), 0)
+
+    def test_decimal_and_base_overflow_fallback(self):
+        for name in ('strtol', 'strtoll', 'strtoul', 'strtoull'):
+            for token in (b'0', b'-0', b'12/', b'-1467', b'+2', b'-3!', b'0x123', b' -2', b'009',
+                          b'--1', b'999999999999999999', b'18446744073709551615', b'-9223372036854775809'):
+                for base in (0, 10, 16):
+                    for end in (True, False):
+                        self.check(name, token, base=base, end=end)
+            self.assertGreater(self.fast.events[name], 0)
+            self.assertLess(self.fast.events[name], self.ref.events[name])
 
 
 class MathTests(unittest.TestCase):

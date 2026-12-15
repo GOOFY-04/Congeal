@@ -92,6 +92,51 @@ def _install_memory(vm, stubs):
         stubs[key] = pc
 
 
+def _install_scanners(vm, stubs):
+    """Keep short byte-set scans and ordinary decimal conversions inside ARM64."""
+    def emit(index, key, code):
+        if key not in stubs:
+            return
+        pc, original = GATE + 0x9600 + index*0x100, stubs[key]
+        require(GATE <= original < GATE+0x8000 and pc < GATE+0xb000 and len(code) < 64,
+                'scanner stub collision')
+        # Both loops branch here without changing any input registers or LR.
+        delta = (original-pc)//4-len(code)
+        words = [*code, 0x14000000 | (delta & 0x3ffffff)]
+        vm.uc.mem_write(pc, struct.pack('<%dI' % len(words), *words))
+        stubs[key] = pc
+
+    for index, name in enumerate(('_strcspn', '_strspn')):
+        emit(index, name, [
+            0xD2800009, 0x3869680A, 0x340001CA,  # x9=0 / load unsigned byte / done on NUL
+            0xD280000B, 0x386B682C,              # x11=0 / load byte from set
+            0x3400016C if index else 0x340000EC,  # end of set, stop for strspn
+            0x6B0A019F,                          # cmp w12,w10
+            0x540000A0 if index else 0x54000120,  # match, stop for strcspn
+            0x9100056B, 0xF100417F, 0x54FFFF43,  # advance while x11 < 16
+            0x14000007,                          # longer set, use original service
+            0x91000529, 0xF104013F, 0x54FFFE63,  # advance while x9 < 256
+            0x14000003, 0xAA0903E0, 0xD65F03C0,  # fallback / done, return x9
+        ])
+
+    # At most 18 decimal digits fit both signed and unsigned long. Slow
+    # path handles leading whitespace, other bases, prefixes and overflow.
+    for index, name in enumerate(('_strtol', '_strtoll', '_strtoul', '_strtoull'), 2):
+        emit(index, name, [
+            0x34000062, 0x7100285F, 0x540003E1,  # base zero or ten
+            0xAA0003E9, 0xD280000A, 0x5280000B, 0xD280014E,  # cursor, value, sign, radix
+            0x3940012C, 0x7100B59F, 0x1A9F17EB,  # load, cmp '-', cset w11,eq
+            0x54000060, 0x7100AD9F, 0x54000041, 0x38401D2C,  # consume optional sign
+            0x5100C18C, 0x7100259F, 0x54000228,  # require at least one digit
+            0x3500004C, 0x340001E2,              # base zero with leading zero needs slow path
+            0x9B0E314A, 0x38401D2C, 0x5100C18C,  # multiply-add, advance, subtract '0'
+            0x7100259F, 0x540000A8,              # exit on non-digit
+            0xCB00012D, 0xF10049BF, 0x540000E2, 0x17FFFFF8,  # limit and loop
+            0xB4000041, 0xF9000029,              # store end pointer only for success
+            0x7100017F, 0xDA8A0540, 0xD65F03C0,  # negate if needed and return
+        ])
+
+
 def install(vm, stubs):
     """Bind bounded byte loops outside the Python hook. Fast calls skip host event counters."""
     # Swift helper code and its write-tracking table end below offset 0x9000.
@@ -100,6 +145,7 @@ def install(vm, stubs):
     _install_stack_check(vm, stubs)
     if getattr(vm.extension, 'fast_memory', False):
         _install_memory(vm, stubs)
+        _install_scanners(vm, stubs)
     for i, key in enumerate(('_strncmp', '_memcmp')):
         if key not in stubs:
             continue

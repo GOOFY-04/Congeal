@@ -153,6 +153,8 @@ A second pass checks three CPU-encoded [indirect compute commands](https://devel
 
 ## Optional CPU acceleration
 
+The general launcher implements short byte scans (`strspn`, `strcspn`) and common decimal integer conversions as ARM64 helper routines. The helpers can read guest memory directly. Longer scans, other bases and potential overflow go through the full guest service. Like the existing short copy and comparison helpers, a successful fast call does not generate a host service event.
+
 The default engine is the separately installed Unicorn 2.1.4 wheel. On x86-64-v3 hosts, an optional local AArch64-only build can reduce guest CPU time. This build requires CMake, Ninja, MinGW-w64 GCC, Git for Windows with its Unix tools, curl, tar and Python. Keep the binaries on a compatible machine.
 
 ```powershell
