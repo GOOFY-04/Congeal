@@ -1,0 +1,192 @@
+"""Exercise the opt-in disk cache without Apple tools, shaders or a GPU.
+
+Only temporary fixtures are created. The compiler stand-in emits a small
+MTLB-shaped binary that the simulated Metal loader accepts.
+"""
+
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'pebble-lab/darwin'))
+import msl  # noqa: E402
+
+
+def fixture(serial):
+    return b'MTLB' + bytes(12) + struct.pack('<QQ', 32, serial)
+
+
+def guest():
+    return SimpleNamespace(
+        msl_ceiling=None,
+        msl_progress=False,
+        msl_retry=False,
+        msl_cache={},
+        compilations=[],
+        metal=SimpleNamespace(library=lambda device, data, size, kind: data, checked=lambda h: h),
+        obj=lambda kind, handle, *args: handle,
+        abi=SimpleNamespace(put=lambda *args: None),
+    )
+
+
+class CacheTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        self.cache = root / 'cache'
+        self.bin = root / 'sdk' / 'bin'
+        self.lib = self.bin.parent / 'lib' / 'clang' / 'release'
+        self.bin.mkdir(parents=True)
+        self.lib.mkdir(parents=True)
+        for name in ('metal.exe', 'metallib.exe', 'support.dll'):
+            (self.bin / name).write_bytes(b'1')
+        (self.lib / 'metal.a').write_bytes(b'1')
+        self.source = b'test-private-source-token'
+        self.serial = 0
+        self.calls = []
+        for p in (
+            patch.dict(os.environ, RM_METAL_BIN=str(self.bin), RM_METALLIB_CACHE=str(self.cache)),
+            patch.object(subprocess, 'run', self.invoke),
+            patch.object(subprocess, 'CREATE_NO_WINDOW', 0, create=True),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def invoke(self, cmd, *, cwd, **kwargs):
+        self.calls.append(cmd)
+        if cmd[0].name == 'metal.exe':
+            self.assertTrue((Path(cwd) / 'shader.metal').exists())
+        else:
+            self.serial += 1
+            (Path(cwd) / 'shader.metallib').write_bytes(fixture(self.serial))
+        return SimpleNamespace(returncode=0)
+
+    def build(self, vm=None, source=None, optimization=None, **options):
+        vm = vm or guest()
+        result = msl.compile_library(vm, 1, source or self.source, options, 0, optimization)
+        record = vm.compilations[-1]
+        self.assertTrue(record['accepted'])
+        return result, record.get('diskCacheHit')
+
+    def test_disabled_and_preloaded(self):
+        with patch.dict(os.environ, RM_METALLIB_CACHE=''):
+            vm = guest()
+            self.assertEqual(self.build(vm), (fixture(1), None))
+            self.assertEqual(self.build(vm), (fixture(1), None))
+            self.assertEqual(self.build(), (fixture(2), None))
+            self.assertFalse(self.cache.exists())
+        preloaded = guest()
+        key = (msl.hashlib.sha256(self.source).hexdigest(), 0x20003, True, None)
+        preloaded.msl_cache[key] = fixture(42)
+        self.assertEqual(self.build(preloaded), (fixture(42), False))
+        self.assertFalse(self.cache.exists())
+
+    def test_absolute_local_directory(self):
+        for invalid in ('relative/path', r'\\server\share\cache'):
+            with patch.dict(os.environ, RM_METALLIB_CACHE=invalid):
+                with self.assertRaisesRegex(ValueError, 'absolute local'):
+                    self.build()
+        self.assertFalse(self.calls)
+
+    def test_hits_and_keys(self):
+        vm = guest()
+        self.assertEqual(self.build(vm), (fixture(1), False))
+        self.assertEqual(self.build(vm), (fixture(1), False))
+        self.assertEqual(self.build(), (fixture(1), True))
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(
+            self.calls[0][1:],
+            [
+                '-std=macos-metal2.3',
+                '-target',
+                'air64-apple-macosx13.0',
+                '-ffast-math',
+                '-c',
+                'shader.metal',
+                '-o',
+                'shader.air',
+            ],
+        )
+        limited = guest()
+        limited.msl_ceiling = 0x20003
+        self.assertEqual(self.build(limited, languageVersion=0x30000), (fixture(1), True))
+        self.assertTrue(limited.compilations[-1]['compatibilityMode'])
+        self.assertEqual(self.build(languageVersion=0x30000), (fixture(2), False))
+        self.assertEqual(self.build(fastMathEnabled=0), (fixture(3), False))
+        self.assertEqual(self.build(optimization='-O3 -funroll-loops'), (fixture(4), False))
+        self.assertEqual(self.build(source=b'a different fixture'), (fixture(5), False))
+        with patch.object(msl, 'TARGET', 'different-target'):
+            self.assertEqual(self.build(vm), (fixture(6), False))
+        files = list(self.cache.iterdir())
+        self.assertEqual(len(files), 6)
+        for path in files:
+            self.assertRegex(path.name, r'^[a-f0-9]{64}\.rmmlib$')
+            self.assertNotIn(self.source, path.read_bytes())
+            self.assertNotIn(os.fsencode(self.bin), path.read_bytes())
+        self.assertNotIn(self.source.decode(), json.dumps(vm.compilations))
+        self.assertNotIn(str(self.bin), str(vm.compilations))
+
+    def test_toolchain(self):
+        vm = guest()
+        self.build(vm)
+        for i, path in enumerate(
+            (
+                self.bin / 'metal.exe',
+                self.bin / 'metallib.exe',
+                self.bin / 'support.dll',
+                self.lib / 'metal.a',
+            ),
+            2,
+        ):
+            path.write_bytes(b'changed')
+            self.assertEqual(self.build(vm), (fixture(i), False))
+            self.assertEqual(self.build(), (fixture(i), True))
+        dll = self.bin / 'support.dll'
+        ns = dll.stat().st_mtime_ns + 10_000_000_000
+        os.utime(dll, ns=(ns, ns))
+        self.assertEqual(self.build(), (fixture(6), False))
+
+    def test_corruption_and_wrong_key(self):
+        self.build()
+        (path,) = self.cache.iterdir()
+        saved = path.read_bytes()
+        for serial, bad in enumerate((saved[:-1], saved[:-1] + b'x', saved[:15], b''), 2):
+            path.write_bytes(bad)
+            self.assertEqual(self.build(), (fixture(serial), False))
+            self.assertEqual(self.build(), (fixture(serial), True))
+        self.build(source=b'another source')
+        (other,) = [p for p in self.cache.iterdir() if p != path]
+        path.write_bytes(other.read_bytes())
+        self.assertEqual(self.build(), (fixture(7), False))
+        with patch.object(msl, '_MAX_METALLIB', 31):
+            self.assertEqual(self.build(), (fixture(8), False))
+        self.assertEqual(self.build(), (fixture(7), True))
+
+    def test_failed_publication_and_compilation(self):
+        with patch.object(os, 'replace', side_effect=PermissionError):
+            self.assertEqual(self.build(), (fixture(1), False))
+        self.assertFalse(list(self.cache.iterdir()))
+        vm = guest()
+        failure = SimpleNamespace(returncode=1, stderr=self.source + os.fsencode(self.bin))
+        with patch.object(subprocess, 'run', return_value=failure):
+            self.assertEqual(msl.compile_library(vm, 1, self.source, {}, 0), 0)
+        self.assertFalse(vm.compilations[-1]['accepted'])
+        self.assertNotIn(self.source.decode(), str(vm.compilations))
+        self.assertNotIn(str(self.bin), str(vm.compilations))
+        self.assertFalse(list(self.cache.iterdir()))
+        self.assertFalse(vm.msl_cache)
+        self.assertEqual(self.build(), (fixture(2), False))
+
+
+if __name__ == '__main__':
+    unittest.main()

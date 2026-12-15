@@ -1,11 +1,138 @@
-"""Opt-in Apple runtime compiler for trusted guests, with explicit MSL versions."""
+"""Opt-in Apple runtime compiler for trusted guests, with explicit MSL versions.
 
+RM_METALLIB_CACHE must name an absolute, trusted, local directory. Checksums
+detect damage, not malicious replacement. No cache directory is used by default.
+"""
+
+from functools import lru_cache
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 from image import require
+
+TARGET = 'air64-apple-macosx13.0'
+_CACHE_MAGIC = b'RMMLIB\x01\0'
+_MAX_METALLIB = 32 << 20
+
+
+def _cache_dir(value):
+    path = Path(value)
+    require(
+        path.is_absolute() and not path.drive.startswith('\\\\') and not value.startswith('//'),
+        'RM_METALLIB_CACHE requires an absolute local directory',
+    )
+    if os.name == 'nt':
+        import ctypes
+
+        # Exclude mapped network shares as well as UNC and device paths.
+        def local(candidate):
+            require(
+                not candidate.drive.startswith('\\\\')
+                and ctypes.windll.kernel32.GetDriveTypeW(candidate.anchor) in (2, 3, 6),
+                'RM_METALLIB_CACHE requires a local drive',
+            )
+
+        local(path)
+        path = path.resolve()
+        local(path)
+    return path
+
+
+@lru_cache(maxsize=8)
+def _exe_digest(path, stat_key):
+    # Avoid rereading both large compiler executables on every shader request.
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _fingerprint(tool):
+    signature = []
+    for name in ('metal.exe', 'metallib.exe'):
+        path = tool / name
+        s = path.stat()
+        signature.append((name, _exe_digest(path, (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))))
+
+    # Windows DLLs sit next to the compiler. The Metal headers and target
+    # libraries sit in the adjacent lib/clang tree. Never serialize host paths.
+    # scandir provides cached Windows timestamps and sizes in one directory
+    # query, avoiding a separate file open per header on every compilation.
+    def scan(directory, prefix, recursive):
+        with os.scandir(directory) as entries:
+            for entry in sorted(entries, key=lambda item: os.path.normcase(item.name)):
+                label = prefix + entry.name
+                if recursive and entry.is_dir(follow_symlinks=False):
+                    scan(entry.path, label + '/', True)
+                elif entry.is_file() and (recursive or entry.name.lower().endswith(('.dll', '.lib', '.a'))):
+                    s = entry.stat()
+                    signature.append((label, s.st_size, s.st_mtime_ns))
+
+    scan(tool, 'bin/', False)
+    lib = tool.parent / 'lib'
+    if lib.is_dir():
+        scan(lib, 'lib/', True)
+    return signature
+
+
+def _cache_entry(directory, commands, source_hash):
+    flags = [cmd[1:] for cmd in commands]
+    signature = _fingerprint(commands[0][0].parent)
+    payload = json.dumps([source_hash, flags, signature], separators=(',', ':')).encode()
+    key = hashlib.sha256(_CACHE_MAGIC + payload).digest()
+    return directory / (key.hex() + '.rmmlib'), key
+
+
+def _valid_library(data):
+    return (
+        24 <= len(data) <= _MAX_METALLIB
+        and data[:4] == b'MTLB'
+        and int.from_bytes(data[16:24], 'little') == len(data)
+    )
+
+
+def _read_entry(path, key):
+    try:
+        if not path.is_file():
+            return None
+        with path.open('rb') as stream:
+            size = os.fstat(stream.fileno()).st_size - len(_CACHE_MAGIC) - 64
+            if not 24 <= size <= _MAX_METALLIB:
+                return None
+            if stream.read(len(_CACHE_MAGIC) + 32) != _CACHE_MAGIC + key:
+                return None
+            digest = stream.read(32)
+            data = stream.read(size + 1)
+        if len(data) == size and _valid_library(data) and hashlib.sha256(data).digest() == digest:
+            return data
+    except OSError:
+        pass
+    return None
+
+
+def _write_entry(path, key, data):
+    if not _valid_library(data):
+        return
+    temporary = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix='.tmp', delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(_CACHE_MAGIC + key + hashlib.sha256(data).digest())
+            stream.write(data)
+        os.replace(temporary, path)
+    except OSError:
+        # A read-only cache or a competing writer must not break compilation.
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
 
 OPTIMIZATIONS = (
     '-O1',
@@ -55,26 +182,43 @@ def compile_library(vm, device, source, options, error, optimization=None):
         require(optimization in OPTIMIZATIONS, 'unknown optimization')
         record['optimization'] = optimization
     key = (record['sha256'], v, fast, optimization)
+    commands = (
+        [
+            tool / 'metal.exe',
+            tag,
+            '-target',
+            TARGET,
+            *(optimization.split() if optimization else []),
+            '-ffast-math' if fast else '-fno-fast-math',
+            '-c',
+            'shader.metal',
+            '-o',
+            'shader.air',
+        ],
+        [tool / 'metallib.exe', 'shader.air', '-o', 'shader.metallib'],
+    )
+    directory = os.environ.get('RM_METALLIB_CACHE')
+    entry = None
+    if directory:
+        record['diskCacheHit'] = False
+        # Explicitly preloaded libraries (e.g. trusted Xcode artifacts) keep
+        # priority. Never write them into an Apple Windows compiler cache.
+        if key not in vm.msl_cache:
+            try:
+                entry = _cache_entry(_cache_dir(directory), commands, record['sha256'])
+                key += (entry[1],)
+            except OSError:
+                entry = None
     data = vm.msl_cache.get(key)
-    if data is None:
+    if data is None and entry:
+        data = _read_entry(*entry)
+        record['diskCacheHit'] = data is not None
+    compiled = data is None
+    if compiled:
         with tempfile.TemporaryDirectory(prefix='reverse-molten-') as temp:
             src = Path(temp) / 'shader.metal'
             src.write_bytes(source)
-            for cmd in (
-                [
-                    tool / 'metal.exe',
-                    tag,
-                    '-target',
-                    'air64-apple-macosx13.0',
-                    *(optimization.split() if optimization else []),
-                    '-ffast-math' if fast else '-fno-fast-math',
-                    '-c',
-                    'shader.metal',
-                    '-o',
-                    'shader.air',
-                ],
-                [tool / 'metallib.exe', 'shader.air', '-o', 'shader.metallib'],
-            ):
+            for cmd in commands:
                 result = subprocess.run(
                     cmd,
                     cwd=temp,
@@ -84,7 +228,9 @@ def compile_library(vm, device, source, options, error, optimization=None):
                 )
                 if result.returncode:
                     reason = result.stderr.decode(errors='replace')[:4096]
-                    record['error'] = reason.splitlines()[0][:200] if reason else 'compiler failed'
+                    # Keep detailed diagnostics inside the guest, not in a
+                    # published compilation record with source text or paths.
+                    record['error'] = f'{cmd[0].name} failed ({result.returncode})'
                     if error:
                         failure = vm.obj(
                             'NSError', dict(domain='MTLLibraryErrorDomain', code=3, reason=reason), True
@@ -92,9 +238,11 @@ def compile_library(vm, device, source, options, error, optimization=None):
                         vm.abi.put(error, 'Q', failure)
                     return 0
             data = (Path(temp) / 'shader.metallib').read_bytes()
-            if len(vm.msl_cache) < 128:
-                vm.msl_cache[key] = data
     handle = vm.metal.checked(vm.metal.library(device, data, len(data), 0))
+    if compiled and entry:
+        _write_entry(*entry, data)
+    if len(vm.msl_cache) < 128:
+        vm.msl_cache[key] = data
     record.update(accepted=True, libraryBytes=len(data))
     if error:
         vm.abi.put(error, 'Q', 0)
@@ -112,7 +260,7 @@ def retry_compute(vm, device, fn, build, reason):
     failure = dict(stage='compute', function=vm.metal_functions[fn], reason=reason, attempts=[])
     if fn in vm.function_records:
         failure['sha256'] = vm.function_records[fn]['sha256']
-        print(f"Pipeline failed {failure['sha256'][:16]} {reason[:300]}", flush=True)
+        print(f'Pipeline failed {failure["sha256"][:16]} {reason[:300]}', flush=True)
     vm.pipeline_failures.append(failure)
     if fn not in vm.function_sources or 'Lowering(Access)' not in reason:
         return 0
