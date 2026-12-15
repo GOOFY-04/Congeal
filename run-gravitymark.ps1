@@ -4,6 +4,7 @@ param(
     [switch]$RetryOptimization,
     [switch]$CheckStartup,
     [switch]$FirstFrame,
+    [switch]$TimedSlices,
     [switch]$SkipBuild,
     [ValidateRange(1,3600)][int]$TimeoutSeconds = 300
 )
@@ -24,6 +25,7 @@ try {
     if ($RetryOptimization) { $flags += '--retry-optimization' }
     if ($CheckStartup) { $flags += '--check-startup' }
     if ($FirstFrame) { $flags += '--first-frame' }
+    if ($TimedSlices) { $flags += '--timed-slices' }
     python -u @flags
     $code = $LASTEXITCODE
 } finally {

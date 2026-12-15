@@ -4,7 +4,9 @@
 
 ## 2026-12-15 的进展
 
-已接通 `newTextureViewWithPixelFormat:textureType:levels:slices:` 和只传像素格式的变体。两个 NSRange 按 Darwin ARM64 的四个 64 位字段传入，先验证边界，再交给 Vulkan 后端。视图共享原图存储，保留直接父对象和堆分配，独立管理资源索引。原版应用已创建 28 个视图，首次重测随后停在计算编码器的 `memoryBarrierWithResources:count:`。现已校验资源数组中的对象、设备和生命周期，并通过后端的计算编码器屏障同步。
+已接通 `newTextureViewWithPixelFormat:textureType:levels:slices:` 和只传像素格式的变体。两个 NSRange 按 Darwin ARM64 的四个 64 位字段传入，先验证边界，再交给 Vulkan 后端。视图共享原图存储，保留直接父对象和堆分配，独立管理资源索引。首次重测创建了 28 个视图，随后停在计算编码器的 `memoryBarrierWithResources:count:`。现在会校验资源数组中的对象、设备和生命周期，并通过后端的计算编码器屏障同步。
+
+修复屏障后，原版程序创建了 43 个纹理视图。正式场景的前两次 GPU 提交完成了 183 次计算派发和 140 次屏障，随后在 `MTLRenderPassColorAttachmentDescriptor setLevel:` 停止。颜色、深度和模板附件现已接入 `level` 与 `slice`，默认视口按所选 mip 计算。独立的[渲染附件测试](tests/render_subresources.py)验证了不同基础尺寸的双颜色附件、16 个相邻子资源、深度读回、深度模板一致性及范围错误。
 
 [双端测试](docs/Differential.md) 在 Apple M3 上运行原生 Metal，在 RTX 4060 上运行 Vulkan。共享纹理、私有堆、父对象释放后读取、不同 mip 和 slice 的内容均与预期一致。[Objective-C 桥测试](tests/texture_view.py) 另行验证嵌套视图、范围溢出、屏障前后 GPU 数据、跨纹理复制和带行间距的读回。
 
@@ -20,11 +22,14 @@
 .\run-gravitymark.ps1
 .\run-gravitymark.ps1 -Msl23 -TimeoutSeconds 1200 -SkipBuild
 .\run-gravitymark.ps1 -Msl23 -FirstFrame -TimeoutSeconds 3600
+.\run-gravitymark.ps1 -Msl23 -FirstFrame -TimedSlices -TimeoutSeconds 3600
 ```
 
 脚本构建本机 DLL 并复制到 `pebble-lab/build`。已构建且后端没有改动时可用 `-SkipBuild`。默认看门狗为 300 秒，可用 `-TimeoutSeconds` 调整。严格模式与兼容模式各自输出 `target/gravitymark/metal-1080p-1m-<strict|msl23>.json` 和同名日志。有画面时还会写入 PNG。读取 JSON 中的 `frame` 字段确认该次执行有读回。各次运行的帧数随编译耗时而变。
 
 - 默认退出码 2 表示尚未验证基准结果。程序自己的退出码在 `exitCode` 中。
+- `-TimedSlices` 启用实验性的 ARM64 调度。通过 SVC 进入宿主函数，在调用返回后检查 25 毫秒时间片。长期没有宿主调用的计算循环由单独的看门狗打断。未启用时，多线程仍按指令数轮转。两种模式都只在一个执行线程上运行客体 ARM64 指令。
+- 多次测试可选用本地编译缓存。在仓库根目录执行 `$env:RM_METALLIB_CACHE = [IO.Path]::GetFullPath('target/gravitymark/library-cache')`，目录需可信且位于本地。默认关闭。缓存键包含源码摘要、实际编译参数和工具链信息，每次磁盘读取都校验长度和 SHA-256。缓存包含编译后的客体程序数据，请勿上传。启用后 `compilations[].diskCacheHit` 标明是否从磁盘复用。删除环境变量即可关闭缓存。
 - `-FirstFrame` 在客体输出正式基准启动标志后统计已完成的 GPU 工作。要求一帧内有多颜色附件绘制、深度附件和计算派发，最终画面和回读均完成，且图像与加载画面不同。返回 0 还要求原版输入、场景、指定 GPU、管线和读回检查全部通过。通过后还要目视检查 PNG 中的场景内容。该选项在捕获时结束诊断运行，不提供 FPS。
 - `-CheckStartup` 只改变测试判定。返回 0 要求原始输入保持一致、构造函数和主入口已执行、标题与日志确认目标设置、管线创建成功、实际提交绘制并读回非单色 1080p 图像，以及程序请求创建场景管理器。它允许后续基准创建失败。完整状态仍由 `status`、`reason`、`pipelineFailures` 及客体日志说明。
 - `-Msl23` 仅限制编译时的语言版本，不编辑应用或着色器文本。`-RetryOptimization` 对后端拒绝的计算管线尝试不同的编译优化选项，维持相同的数学模式。没有使用替代着色器。这些选项不能证明符合 Metal 3 的语义。
@@ -84,7 +89,7 @@ Resizing 1920x1080 frame
 
 本测试的客体堆从 512 MiB 按需增长，最初扩容至 2 GiB，复用内存后上限设为 3 GiB，单次分配最多 512 MiB。大块复制和填充按 1 MiB 分块，重叠复制按地址方向处理。`LibSystem` 为客体的 malloc 和 C++ new 维护单独的分配记录，按最小适用空闲块复用，释放时合并相邻块。calloc 会清零复用的内存。框架对象和 ABI 内部存储仍按客体进程生命周期回收。报告中的 `guestHeapUsed` 表示堆地址高水位，`guestReusedBytes` 为累计复用量，`guestLiveMallocBytes` 只统计仍在用的客体分配及对齐填充。Metal 缓冲区总量上限为 5 GiB。其他客体的默认限额不变。
 
-兼容层只向客体暴露一个执行核心，多个线程按指令数轮转。回调在 GPU 完成后按调度、完成的顺序在客体线程执行。没有窗口交互，设备枚举只选择 RTX 4060。客体只能读取显式列出的资源包，日志和客体缓存留在内存中。外部进程与网络未转发，因此系统信息探测会有缺项。日志中的 5 GiB 是测试配置的资源预算，并非显卡物理显存。
+兼容层只向客体暴露一个执行核心。回调在 GPU 完成后按调度、完成的顺序在客体线程执行。没有窗口交互，设备枚举只选择 RTX 4060。客体只能读取显式列出的资源包，客体文件写入留在内存中。外部进程与网络未转发，因此系统信息探测会有缺项。日志中的 5 GiB 是测试配置的资源预算，并非显卡物理显存。
 
 ## 独立的 GPU 回归测试
 
@@ -94,6 +99,11 @@ python tests/indirect_guest.py
 python tests/depth_only.py
 python tests/guest_heap.py
 python tests/mrt.py
+python tests/render_subresources.py
+python tests/guest_compares.py
+python tests/guest_scheduler.py
+python tests/msl_cache.py
+python tests/scene_capture.py
 ```
 
 前两项共用仓库自写的 [indirect.metal](tests/indirect.metal)。计算内核在 GPU 私有缓冲区生成非索引和索引两条间接绘制命令，每条 50 万个实例，每个实例覆盖一个像素。读回 1920×1080 的画面，逐像素检查中央 1000×1000 区域和四周边界。两个接口各自得到 100 万白色像素和零差异。另测无效间接偏移、堆生命周期、立方体纹理分配、缓冲区填充和复制。该工作量不代表 GravityMark 场景的几何量或性能。

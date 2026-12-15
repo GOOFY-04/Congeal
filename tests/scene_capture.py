@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from gravitymark import FrameCaptured, SceneCapture
+from gravitymark import FrameCaptured, SceneCapture, failed_record
 from metal_abi import Record
 
 
@@ -34,6 +34,25 @@ class SceneEvidence(unittest.TestCase):
         self.tracker.complete(state(Record(op=3, a=1, b=3), Record(op=38)))
         self.tracker.present(self.frame, b'another nonuniform loading frame')
         self.assertEqual(self.tracker.candidates[-1]['mrtDraws'], 0)
+
+    def test_record_diagnostics(self):
+        tex = dict(width=32, height=16, pixelFormat=70, device=999)
+        extra = Record(op=47, a=300, slot=1)
+        extra.args[2], extra.args[11] = 1, 2
+        records = [extra, Record(op=3, a=301), Record(op=23, a=302), Record(op=38)]
+        self.vm.encoder.active = {10: set()}
+        self.vm.objects = {10: ('MTLCommandBuffer', dict(status=0, records=records), 1),
+                           11: ('MTLTexture', tex, 1)}
+        self.vm.metal_abi = SimpleNamespace(textures={11: 300}, buffers={12: dict(handle=302, size=64)})
+        failure = RuntimeError('command 3 (opcode 38): invalid draw')
+        context = failed_record(self.vm, failure)['context']
+        self.assertEqual(context[0], dict(index=0, op=47, slot=1, level=1, slice=2,
+                                          a=dict(width=32, height=16, pixelFormat=70)))
+        self.assertEqual(context[2]['a'], dict(bufferBytes=64))
+        self.assertIsNone(failed_record(self.vm, ValueError('some other error')))
+        self.vm.encoder.active[20] = set()
+        self.vm.objects[20] = self.vm.objects[10]
+        self.assertIsNone(failed_record(self.vm, failure))
 
     def test_no_scene_on_stale_frame_or_failed_readback(self):
         self.start()

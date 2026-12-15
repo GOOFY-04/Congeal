@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import struct
 import sys
 import time
@@ -16,10 +17,10 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'target/gravitymark'
 sys.path.insert(0, str(ROOT / 'pebble-lab/darwin'))
-from runtime import Darwin, PC, BASE, HEAP
-from image import get, span, require
-from libsystem import LibSystem
-from PIL import Image
+from runtime import Darwin, PC, BASE, HEAP  # noqa: E402
+from image import get, span, require  # noqa: E402
+from libsystem import LibSystem  # noqa: E402
+from PIL import Image  # noqa: E402
 
 CWD = '/Applications/GravityMark_1.89.app/Contents/MacOS'
 ARGV = [
@@ -98,6 +99,43 @@ def code_pages(raw):
     raise ValueError('missing code signature')
 
 
+def failed_record(vm, exception):
+    """Describe the last encoder and its bound resources without serializing handles."""
+    match = re.search(r'command (\d+) \(opcode (\d+)\)', str(exception))
+    if not match:
+        return None
+    index, opcode = map(int, match.groups())
+    current = []
+    for cmd in vm.encoder.active:
+        state = vm.objects[cmd][1]
+        records = state['records']
+        if not state['status'] and index < len(records) and records[index].op == opcode:
+            current.append(records)
+    if len(current) != 1:
+        return None
+    records = current[0]
+    start = next((i for i in range(index, -1, -1) if records[i].op in (1, 2, 3)), 0)
+    while start and records[start-1].op == 47:
+        start -= 1
+    textures = {h: vm.objects[ptr][1] for ptr, h in vm.metal_abi.textures.items()}
+    buffers = {b['handle']: b['size'] for b in vm.metal_abi.buffers.values()}
+    def summary(i):
+        rec = records[i]
+        item = dict(index=i, op=rec.op, slot=rec.slot)
+        if rec.op in (3, 47):
+            item.update(level=rec.args[2], slice=rec.args[11])
+        for name, handle in (('a', rec.a), ('b', rec.b)):
+            if handle in textures:
+                tex = textures[handle]
+                item[name] = {k: tex[k] for k in ('pixelFormat', 'width', 'height', 'mipmapLevelCount',
+                                                 'textureType', 'arrayLength', 'usage') if k in tex}
+            elif handle in buffers:
+                item[name] = dict(bufferBytes=buffers[handle])
+        return item
+    window = sorted(set(range(start, min(start+10, index+1))) | set(range(max(start, index-32), index+1)))
+    return dict(index=index, opcode=opcode, count=len(records), context=[summary(i) for i in window])
+
+
 class FrameCaptured(Exception):
     """Stop this diagnostic run only after the drawable has been read back."""
 
@@ -169,7 +207,7 @@ def run(args):
         with zipfile.ZipFile(contents / name) as archive:
             require(archive.testzip() is None, 'resource CRC failed')
             archives[name] = len(archive.infolist())
-    system = LibSystem(CWD, resources)
+    system = LibSystem(CWD, resources, timed_slices=args.timed_slices)
     vm = Darwin(
         contents / 'MacOS/GravityMark',
         diagnostic=True,
@@ -203,6 +241,8 @@ def run(args):
             deviceRequested='RTX 4060',
             presentation='offscreen',
             timeoutSeconds=args.timeout,
+            timedSlices=system.timed_slices,
+            fastCompares=system.fast_compares,
             linkedImports=len(vm.image.resolved[vm.image.main]),
             externalSymbols=len(set(vm.image.binds.values())),
             unresolved=len(vm.missing),
@@ -220,6 +260,7 @@ def run(args):
                 status='blocked',
                 error=type(exc).__name__,
                 reason=str(exc)[:512],
+                failedRecord=failed_record(vm, exc),
                 pc=hex(vm.uc.reg_read(PC)),
                 trace=vm.trace[-6:],
                 recent=list(vm.recent)[-4:],
@@ -255,6 +296,7 @@ def run(args):
             threads=len(system.threads.threads),
             contextSwitches=system.threads.switches,
             compilations=vm.compilations,
+            libraryDiskHits=sum(bool(c.get('diskCacheHit')) for c in vm.compilations),
             computePipelines=len(vm.pipeline.compute),
             renderPipelines=len(vm.pipeline.pipelines),
             mrtPipelines=[
@@ -362,6 +404,7 @@ if __name__ == '__main__':
     parser.add_argument('--app', type=Path, default=OUT / 'GravityMark Installer/GravityMark_1.89.app')
     parser.add_argument('--timeout', type=int, default=300)
     parser.add_argument('--first-frame', action='store_true', help='Capture a post-start scene drawable')
+    parser.add_argument('--timed-slices', action='store_true', help='Use wall-clock ARM64 scheduling and SVC import gates')
     parser.add_argument(
         '--retry-optimization',
         action='store_true',

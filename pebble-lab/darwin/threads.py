@@ -66,6 +66,7 @@ class Threads:
         self.threads = {1: self.main}
         self.ready = deque()
         self.switches = 0
+        self.slice_end = float('inf')
         self.yielded = False
 
     def pause(self, *wait):
@@ -192,8 +193,17 @@ class Threads:
             require(remaining > 0, 'guest execution timeout')
             # Yield on instruction boundaries even if a guest spin loop
             # makes no imports. A compiler callback can exceed a time slice.
-            quantum = 2_000_000 if len(self.threads) > 1 else 0
-            uc.emu_start(pc, stop, timeout=remaining, count=quantum)
+            # The SVC import path can safely resume a timed-out host call.
+            # Keep count disabled for its entire lifetime. Unicorn can reuse
+            # translated blocks without counting when toggling it mid-run.
+            quantum = len(self.threads) > 1
+            if self.vm.timed_slices:
+                self.slice_end = time.monotonic() + .025 if quantum else deadline
+                # Normally switch at a completed import. Only a long, import-free
+                # spin loop needs the asynchronous watchdog.
+                uc.emu_start(pc, stop, timeout=min(remaining, 1_000_000) if quantum else remaining)
+            else:
+                uc.emu_start(pc, stop, timeout=remaining, count=2_000_000 if quantum else 0)
             if self.vm.exit_status is not None:
                 return
             pc = uc.reg_read(LR if self.yielded else PC)

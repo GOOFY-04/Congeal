@@ -178,13 +178,9 @@ class Darwin:
         if extension:
             extension.attach(self)
             syms+=sorted(set(extension.functions)-set(syms))
-        stubs={'_'+s:GATE+4*i for i,s in enumerate(syms)}
-        stubs['dyld_stub_binder']=GATE+4*len(syms)
-        self.imports={v:k for k,v in stubs.items()}
-        self.uc.mem_write(GATE,struct.pack('<I',0xd65f03c0)*len(stubs)) # ret to ARM caller
+        stubs=self._import_stubs(syms)
         # Darwin's stack canary is a data import, never a callable trampoline.
         stubs['___stack_chk_guard']=self.bytes(os.urandom(8))
-        nfunctions=len(self.imports)
         if self.frameworks:
             self.objc.bind(stubs)
             self.callbacks.bind(stubs)
@@ -208,14 +204,31 @@ class Darwin:
         self.image.map(self.uc,stubs)
         if self.objc:self.objc.register()
         if extension:extension.register()
-        self.uc.hook_add(u.UC_HOOK_CODE,self._service,begin=GATE,end=GATE+4*nfunctions-1)
-        self.uc.hook_add(u.UC_HOOK_INTR,self._trap)
+        self._hook_imports()
         if self.frameworks and hasattr(u,'UC_HOOK_EDGE_GENERATED'):
             # Record newly translated edges once, without a Python callback
             # for every iteration of CPU pixel loops on the full app.
             self.uc.hook_add(u.UC_HOOK_EDGE_GENERATED,self._edge)
         else:
             self.uc.hook_add(u.UC_HOOK_BLOCK,lambda uc,addr,size,user:self.blocks.add(addr))
+    def _import_stubs(self,syms):
+        # A wall-clock timeout in an instruction hook can leave PC at the
+        # import even though the host has already replaced x0 with a result.
+        # SVC advances PC to the following RET before entering the callback.
+        self.timed_slices=getattr(self.extension,'timed_slices',False)
+        stub=struct.pack('<I',0xd65f03c0)  # ret to ARM caller
+        if self.timed_slices:
+            stub=struct.pack('<I',0xd4001021)+stub  # svc #0x81 ; ret
+        names=['_'+s for s in syms]+['dyld_stub_binder']
+        require(len(stub)*len(names)<=0x8000,'import page full')
+        stubs={name:GATE+len(stub)*i for i,name in enumerate(names)}
+        self.imports={v:k for k,v in stubs.items()}
+        self.uc.mem_write(GATE,stub*len(names))
+        return stubs
+    def _hook_imports(self):
+        if not self.timed_slices:
+            self.uc.hook_add(u.UC_HOOK_CODE,self._service,begin=GATE,end=GATE+4*len(self.imports)-1)
+        self.uc.hook_add(u.UC_HOOK_INTR,self._trap)
     def _edge(self,uc,current,previous,user):
         self.blocks.add(current.pc)
         self.blocks.add(previous.pc)
@@ -699,6 +712,13 @@ class Darwin:
         return 0,78 # Darwin ENOSYS
     def _trap(self,uc,no,user):
         pc=uc.reg_read(PC)
+        if self.timed_slices and no==2 and pc-4 in self.imports:
+            self._service(uc,pc-4,4,user)
+            # Stop at a completed trap (or the callback's redirected PC).
+            # Asynchronous preemption in a translated block can replay a load.
+            if time.monotonic() >= self.extension.threads.slice_end:
+                uc.emu_stop()
+            return
         require(no==2 and bytes(uc.mem_read(pc-4,4))==struct.pack('<I',0xd4001001),'unsupported CPU trap')
         n=uc.reg_read(X16)
         args=[uc.reg_read(X0+i) for i in range(8)]

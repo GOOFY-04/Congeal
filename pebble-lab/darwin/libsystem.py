@@ -42,8 +42,10 @@ class LibSystem:
         | Threads.functions
     )
 
-    def __init__(self, cwd='/', resources=None):
+    def __init__(self, cwd='/', resources=None, *, fast_compares=True, timed_slices=False):
         require(cwd.startswith('/'), 'absolute guest working directory')
+        self.fast_compares = fast_compares
+        self.timed_slices = timed_slices
         self.cwd = cwd
         self.env = {'HOME': '/Users/guest', 'TMPDIR': '/tmp/', 'LANG': 'en_US.UTF-8'}
         self.atexit = []
@@ -137,6 +139,9 @@ class LibSystem:
 
     def bind(self, stubs):
         vm = self.vm
+        if self.fast_compares:
+            from libc_fast import install
+            install(vm, stubs)
         self.symbols = dict(stubs)
         for name, p in [('___stdoutp', vm.stdout_file), ('___stderrp', self.stderr)]:
             stubs[name] = vm.bytes(struct.pack('<Q', p))
