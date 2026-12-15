@@ -29,17 +29,26 @@ INPUTS = {
         'geekbench-workload.plxr': '0f7f578005775cb934272c0bf4837f730e680d66891d56764d0ebb2f1adb2bcf',
         'geekbench.plxr': 'a390a930275370c3c9db690e43f159593b0a204e01714102cab2aa4189f36bd1',
     },
+    '7.1.2': {
+        'geekbench7': 'e0d5327f274e347efb238dd287b20f1fd4ec1421fb79f79ae43d47d8244fa369',
+        'geekbench_aarch64': 'a49fedbe51c3ed977366bd1c871f1f74863dbb99b88fa3f3c6e4b7da73f45f86',
+        'geekbench-workload.plxr': '0f7f578005775cb934272c0bf4837f730e680d66891d56764d0ebb2f1adb2bcf',
+        'geekbench.plxr': 'e96081b6c1530d63ce2e8b5ced0a4d98dd4f96b9e74d7ca670b930dec2d5e613',
+    },
 }
 PARENT = {
     '6.7.1': 'b6cdffb58f336a5339ebddfee62ea32416fa181fd4b21690519ef456130a07d4',
     '7.1.0': 'e260038905e113ae825af32bf47330cc3ce461cdfecc38721826dc2b81e491b9',
+    '7.1.2': '073bea0a94f2558fe2269c90fbe6e6c482e3b4cb7eb12f7e0fbbe664d5307c6c',
 }
+V7_WORKLOADS = ['Background Blur', 'Face Tracking', 'Super Resolution', 'Horizon Detection',
+                'Photo Filter', 'Video Filter', 'RAW', 'Feature Matching', 'Path Tracer',
+                'Particle Physics', 'Fluid Simulation']
 WORKLOADS = {
     '6.7.1': ['Background Blur', 'Face Detection', 'Horizon Detection', 'Edge Detection',
               'Gaussian Blur', 'Feature Matching', 'Stereo Matching', 'Particle Physics'],
-    '7.1.0': ['Background Blur', 'Face Tracking', 'Super Resolution', 'Horizon Detection',
-              'Photo Filter', 'Video Filter', 'RAW', 'Feature Matching', 'Path Tracer',
-              'Particle Physics', 'Fluid Simulation'],
+    '7.1.0': V7_WORKLOADS,
+    '7.1.2': V7_WORKLOADS,
 }
 
 
