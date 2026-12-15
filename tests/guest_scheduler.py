@@ -8,14 +8,18 @@ import unittest
 
 from guest_compares import Guest, LEFT, RIGHT, RETURN, X0
 from unicorn.arm64_const import UC_ARM64_REG_X19 as X19, UC_ARM64_REG_LR as LR, UC_ARM64_REG_X16 as X16
+from unicorn.arm64_const import UC_ARM64_REG_SP as SP, UC_ARM64_REG_NZCV as NZCV
 from threads import Threads
 
 CODE = 0x30000
 
 
 class SchedulerGuest(Guest):
-    def __init__(self, timed=True):
-        super().__init__(True, timed=timed, symbols=('probe', 'usleep', 'strncmp'))
+    def __init__(self, timed=True, fast=True):
+        super().__init__(fast, timed=timed, symbols=(
+            'probe', 'usleep', 'strncmp', '__chkstk_darwin', 'malloc', 'free',
+            '_Znwm', '_Znam', '_ZdlPv', '_ZdaPv',
+        ))
         self.uc.mem_map(CODE, 4096, 5)
         self.pools = []
         self.callbacks = SimpleNamespace(continuations=[], metal_stack=[])
@@ -81,6 +85,106 @@ class SchedulerGuest(Guest):
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_allocation_imports(self):
+        for timed in (False, True):
+            vm = SchedulerGuest(timed)
+            vm.allocation_limit = 8192
+            vm.sizes = {}
+            vm.alloc = lambda n: LEFT
+            def invoke(name, value):
+                vm.uc.reg_write_batch([(X0, value), (X0 + 1, 42), (LR, RETURN)])
+                vm.scheduler.run(vm.stubs['_' + name], RETURN, 1_000_000)
+                self.assertEqual(vm.uc.reg_read(X0 + 1), 42)
+                return vm.uc.reg_read(X0)
+            for alloc, release in [('malloc', 'free'), ('_Znwm', '_ZdlPv'), ('_Znam', '_ZdaPv')]:
+                ptr = invoke(alloc, 17)
+                self.assertEqual(ptr, LEFT)
+                self.assertEqual(vm.sizes[ptr], 17)
+                self.assertEqual(invoke(release, ptr), 0)
+                self.assertFalse(vm.extension.live)
+                self.assertEqual(vm.events[alloc], 1)
+            with self.assertRaisesRegex(ValueError, 'invalid guest free'):
+                invoke('free', LEFT)
+            self.assertEqual(vm.recent[-1][1], 'free')
+            with self.assertRaisesRegex(ValueError, 'allocation size'):
+                invoke('malloc', 8193)
+
+    def test_stack_check(self):
+        for timed in (False, True):
+            for fast in (False, True):
+                vm = SchedulerGuest(timed, fast)
+                check = vm.stubs['___chkstk_darwin']
+                t = vm.scheduler.main
+                end = t.stack + t.size
+                for flags in range(16):
+                    sp = end if flags & 1 else t.stack + 256
+                    size = sp - t.stack if flags & 2 else 0
+                    values = {X0 + i: 0x1A00000000 + i for i in range(16)}
+                    values.update({X0 + 9: size, SP: sp, LR: RETURN, NZCV: flags << 28})
+                    vm.uc.reg_write_batch(list(values.items()))
+                    vm.scheduler.run(check, RETURN, 1_000_000)
+                    for reg, value in values.items():
+                        self.assertEqual(vm.uc.reg_read(reg), value, (timed, fast, flags, reg))
+                self.assertEqual(vm.events['__chkstk_darwin'], 0 if fast else 16)
+                for sp, size in (
+                    (t.stack - 1, 0),
+                    (end + 1, 0),
+                    (t.stack, 1),
+                    (end, t.size + 1),
+                    (end, (1 << 64) - 1),
+                    ((1 << 64) - 1, (1 << 64) - 1),
+                    (0, 1),
+                ):
+                    vm.uc.reg_write_batch([(SP, sp), (X0 + 9, size), (NZCV, 0x90000000)])
+                    before = vm.events['__chkstk_darwin']
+                    with self.assertRaisesRegex(ValueError, 'guest stack overflow'):
+                        vm.scheduler.run(check, RETURN, 1_000_000)
+                    self.assertEqual(vm.events['__chkstk_darwin'], before + 1)
+                    self.assertEqual(vm.uc.reg_read(NZCV), 0x90000000)
+                    self.assertEqual(vm.uc.reg_read(X0 + 9), size)
+                    self.assertEqual(vm.uc.reg_read(SP), sp)
+
+    def test_switch_stack_bounds(self):
+        for timed in (False, True):
+            vm = SchedulerGuest(timed)
+            vm.worker(320, 0)
+            # Main: save LR, check stack, yield, check again, return.
+            vm.code(288, 0xAA1E03F8, 0xD63F02C0, 0xD2800000, 0xD63F02E0, 0xD63F02C0, 0xD65F0300)
+            # Worker: save LR, check its own stack and return.
+            vm.code(320, 0xAA1E03F8, 0xD63F02C0, 0xD65F0300)
+            t = vm.scheduler.main
+            vm.uc.reg_write_batch(
+                [
+                    (X19 + 3, vm.stubs['___chkstk_darwin']),
+                    (X19 + 4, vm.stubs['_usleep']),
+                    (X0 + 9, 256),
+                    (SP, t.stack + 256),
+                    (LR, RETURN),
+                ]
+            )
+            vm.scheduler.run(CODE + 288, RETURN, 2_000_000)
+            self.assertEqual(vm.scheduler.switches, 2)
+            self.assertTrue(vm.scheduler.threads[2].exited)
+            self.assertEqual(vm.events['__chkstk_darwin'], 0)
+            self.assertEqual(vm.events['usleep'], 1)
+            self.assertEqual(vm.uc.reg_read(SP), t.stack + 256)
+
+    def test_wrong_thread_stack(self):
+        for timed in (False, True):
+            vm = SchedulerGuest(timed)
+            main = vm.scheduler.main
+            vm.worker(352, main.stack + 256)
+            # Worker attempts to reuse a valid main-thread SP, then calls the helper.
+            vm.code(352, 0x9100001F, 0xD63F02C0)  # mov sp,x0 ; blr x22
+            vm.uc.reg_write_batch(
+                [(X19 + 3, vm.stubs['___chkstk_darwin']), (X0 + 9, 256), (SP, main.stack + 256), (X0, 0)]
+            )
+            with self.assertRaisesRegex(ValueError, 'guest stack overflow'):
+                vm.scheduler.run(vm.stubs['_usleep'], RETURN, 2_000_000)
+            self.assertEqual(vm.scheduler.current.ident, 2)
+            self.assertEqual(vm.events['__chkstk_darwin'], 1)
+            self.assertEqual(vm.uc.reg_read(X0), main.stack + 256)
+
     def test_timed_import_resume(self):
         for action in ('normal', 'tail', 'restore', 'pause'):
             with self.subTest(action=action):

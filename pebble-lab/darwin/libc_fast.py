@@ -1,7 +1,47 @@
-"""ARM64 libc short compares for LibSystem. Use only trusted inputs."""
+"""ARM64 bounded comparisons and per-thread stack checks for LibSystem."""
 
 import struct
 from runtime import GATE, RETURN, require
+
+
+def _install_stack_check(vm, stubs):
+    key = '___chkstk_darwin'
+    if key not in stubs:
+        return
+    original = stubs[key]
+    pc = GATE + 0x9100
+    # Keep mutable bounds on a different page to avoid invalidating the translated helper.
+    bounds = GATE + 0xB000
+    require(GATE <= original < GATE + 0x8000 and bounds + 16 < RETURN, 'stack helper stub collision')
+
+    def load_x17(index, address):
+        delta = (address - (pc + 4 * index)) // 4
+        require(-(1 << 18) <= delta < 1 << 18, 'stack bounds out of range')
+        return 0x58000011 | ((delta & 0x7FFFF) << 5)
+
+    # The stack is already committed. Check base <= SP <= end first, then
+    # compare x9 to SP-base without wrapping SP-x9. Clobber only IP0/IP1.
+    code = [
+        0xD53B4210,  # mrs x16, nzcv
+        load_x17(1, bounds + 8),  # ldr x17, end
+        0xEB3163FF,  # cmp sp, x17
+        0x54000108,  # b.hi slow
+        load_x17(4, bounds),  # ldr x17, base
+        0xEB3163F1,  # subs x17, sp, x17
+        0x540000A3,  # b.lo slow
+        0xEB09023F,  # cmp x17, x9
+        0x54000063,  # b.lo slow
+        0xD51B4210,  # msr nzcv, x16
+        0xD65F03C0,  # ret
+        0xD51B4210,  # slow: msr nzcv, x16
+    ]
+    delta = (original - pc) // 4 - len(code)
+    code.append(0x14000000 | (delta & 0x3FFFFFF))  # b original
+    vm.uc.mem_write(pc, struct.pack('<%dI' % len(code), *code))
+    # Until the scheduler publishes a valid interval every call takes the slow path.
+    vm.uc.mem_write(bounds, struct.pack('<QQ', (1 << 64) - 1, 0))
+    vm.stack_bounds_address = bounds
+    stubs[key] = pc
 
 
 def install(vm, stubs):
@@ -9,6 +49,7 @@ def install(vm, stubs):
     # Swift helper code and its write-tracking table end below offset 0x9000.
     entry = GATE + 0x9000
     require(max(vm.imports) < GATE + 0x8000, 'libc fast path import overlap')
+    _install_stack_check(vm, stubs)
     for i, key in enumerate(('_strncmp', '_memcmp')):
         if key not in stubs:
             continue

@@ -4,7 +4,11 @@ Arena objects live until VM teardown. No forwarding of host files, process
 environment, subprocesses or network traffic.
 """
 
-import struct, time, posixpath, io, re
+import io
+import posixpath
+import re
+import struct
+import time
 from bisect import bisect_left, insort
 from image import require
 from threads import Threads
@@ -18,6 +22,55 @@ from unicorn.arm64_const import (
 
 # The translated guest only ever exchanges jmp_buf with this pair of calls.
 PRESERVED = (*range(X19, X19 + 10), FP, LR, SP, *range(D8, D8 + 8))
+
+
+class FreeSpans:
+    """Best fit, then lowest address. Bound the cost of inserting into a fragmented arena."""
+
+    LIMIT = 512
+
+    def __init__(self):
+        self.blocks = []
+        self.ends = []
+
+    def find(self, size):
+        key = (size, 0)
+        i = bisect_left(self.ends, key)
+        if i < len(self.blocks):
+            block = self.blocks[i]
+            return block[bisect_left(block, key)]
+
+    def add(self, key):
+        if not self.blocks:
+            self.blocks.append([key])
+            self.ends.append(key)
+            return
+        i = min(bisect_left(self.ends, key), len(self.blocks) - 1)
+        block = self.blocks[i]
+        insort(block, key)
+        self.ends[i] = block[-1]
+        if len(block) > self.LIMIT:
+            split = len(block) // 2
+            left = block[:split]
+            del block[:split]
+            self.blocks.insert(i, left)
+            self.ends.insert(i, left[-1])
+
+    def remove(self, key):
+        i = bisect_left(self.ends, key)
+        block = self.blocks[i]
+        j = bisect_left(block, key)
+        require(block[j] == key, 'guest free span index mismatch')
+        block.pop(j)
+        if not block:
+            del self.blocks[i], self.ends[i]
+            return
+        self.ends[i] = block[-1]
+        if len(block) < self.LIMIT // 4 and len(self.blocks) > 1:
+            left = min(i, len(self.blocks) - 2)
+            if len(self.blocks[left]) + len(self.blocks[left + 1]) <= self.LIMIT:
+                self.blocks[left].extend(self.blocks.pop(left + 1))
+                del self.ends[left]
 
 
 class LibSystem:
@@ -65,29 +118,36 @@ class LibSystem:
         # Only guest malloc/new allocations enter this pool. Framework objects
         # and ABI bookkeeping keep their original arena lifetime.
         self.live = {}
-        self.free_by_size = []
+        self.spans = FreeSpans()
         self.by_start = {}
         self.by_end = {}
         self.reused_bytes = 0
+        # These C and C++ entry points take a single integer argument.
+        self.unary_imports = dict.fromkeys(('malloc', '_Znwm', '_Znam'), self._malloc)
+        self.unary_imports.update(dict.fromkeys(('free', '_ZdlPv', '_ZdaPv'), self._free))
+
+    @property
+    def free_by_size(self):
+        return [item for block in self.spans.blocks for item in block]
 
     def _insert_span(self, p, size):
         self.by_start[p] = size
         self.by_end[p + size] = size
-        insort(self.free_by_size, (size, p))
+        self.spans.add((size, p))
 
     def _remove_span(self, p, size):
         del self.by_start[p]
         del self.by_end[p + size]
-        self.free_by_size.pop(bisect_left(self.free_by_size, (size, p)))
+        self.spans.remove((size, p))
 
     def _malloc(self, n, zero=False):
         n = max(1, n)
         vm = self.vm
         require(n <= vm.allocation_limit, 'invalid guest allocation size')
         size = (n + 15) & -16
-        i = bisect_left(self.free_by_size, (size, 0))
-        if i < len(self.free_by_size):
-            length, p = self.free_by_size[i]
+        fit = self.spans.find(size)
+        if fit:
+            length, p = fit
             self._remove_span(p, length)
             if length > size:
                 self._insert_span(p + size, length - size)
@@ -258,12 +318,10 @@ class LibSystem:
             if name.endswith('release'):
                 self.put(a, 'B', 1)
             return 0
-        if name in ('malloc', '_Znwm', '_Znam'):
-            return self._malloc(a)
+        if name in self.unary_imports:
+            return self.unary_imports[name](a)
         if name == 'calloc':
             return self._malloc(a * b, zero=True)
-        if name in ('free', '_ZdlPv', '_ZdaPv'):
-            return self._free(a)
         if name == 'realloc':
             require(not a or a in self.live, 'invalid guest realloc')
             p = self._malloc(b)

@@ -6,6 +6,7 @@ the entire guest. All stacks are disjoint with unmapped guard intervals.
 
 from collections import deque
 from dataclasses import dataclass, field
+import struct
 import time
 from image import require
 from unicorn.arm64_const import (
@@ -185,9 +186,14 @@ class Threads:
 
     def run(self, pc, stop, timeout):
         uc = self.vm.uc
+        bounds = getattr(self.vm, 'stack_bounds_address', None)
+        published = None
         deadline = time.monotonic() + timeout / 1e6
         while True:
             t = self.current
+            if bounds is not None and t is not published:
+                uc.mem_write(bounds, struct.pack('<QQ', t.stack, t.stack + t.size))
+                published = t
             self.yielded = False
             remaining = int((deadline - time.monotonic()) * 1e6)
             require(remaining > 0, 'guest execution timeout')

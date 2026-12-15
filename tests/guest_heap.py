@@ -1,12 +1,14 @@
 """Bounded large guest allocations and overlapping transfers on a real Unicorn map."""
+from bisect import bisect_left, insort
 from pathlib import Path
+import random
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'pebble-lab/darwin'))
-from runtime import Darwin, HEAP, u
-from image import require
-from libsystem import LibSystem
+from runtime import Darwin, HEAP, u  # noqa: E402
+from image import require  # noqa: E402
+from libsystem import FreeSpans, LibSystem  # noqa: E402
 
 
 def rejected(fn, message):
@@ -18,7 +20,34 @@ def rejected(fn, message):
         raise AssertionError('out-of-budget request succeeded')
 
 
+def fragmented():
+    # Compare to the original flat best-fit order across splits and merges.
+    rng = random.Random(448)
+    spans, reference = FreeSpans(), []
+    keys = [(16 * rng.randint(1, 48), HEAP + 1024 * i) for i in range(16_384)]
+    rng.shuffle(keys)
+    for key in keys:
+        spans.add(key)
+        insort(reference, key)
+    require(len(spans.blocks) > 16, 'index did not split')
+    rng.shuffle(keys)
+    for n, key in enumerate(keys):
+        size = rng.randint(1, 800)
+        i = bisect_left(reference, (size, 0))
+        expected = reference[i] if i < len(reference) else None
+        require(spans.find(size) == expected, 'fragmented best fit')
+        spans.remove(key)
+        reference.pop(bisect_left(reference, key))
+        if n % 127 == 0:
+            require([block[-1] for block in spans.blocks] == spans.ends, 'bad block bounds')
+            require(all(len(block) <= spans.LIMIT for block in spans.blocks), 'oversized block')
+            require([x for block in spans.blocks for x in block] == reference, 'fragmented ordering')
+    require(not spans.blocks and not spans.ends and spans.find(1) is None, 'empty span index')
+    print('PASS 16,384 fragmented spans, best fit, address ties, splits and merges')
+
+
 def test():
+    fragmented()
     # Avoid an app fixture. Use the same allocator, service and mapping as the guest.
     vm = Darwin.__new__(Darwin)
     vm.uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)

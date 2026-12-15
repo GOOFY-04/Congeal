@@ -216,6 +216,7 @@ class Darwin:
         # import even though the host has already replaced x0 with a result.
         # SVC advances PC to the following RET before entering the callback.
         self.timed_slices=getattr(self.extension,'timed_slices',False)
+        self.unary_imports=getattr(self.extension,'unary_imports',{}) if self.timed_slices else {}
         stub=struct.pack('<I',0xd65f03c0)  # ret to ARM caller
         if self.timed_slices:
             stub=struct.pack('<I',0xd4001021)+stub  # svc #0x81 ; ret
@@ -642,6 +643,17 @@ class Darwin:
                 self.window.poll()
         name=self.imports[pc][1:]
         self.events[name]+=1
+        if self.unary_imports and (handler:=self.unary_imports.get(name)):
+            # Avoid fetching seven unused arguments and formatting diagnostic
+            # strings for every successful allocation in a large scene.
+            arg=uc.reg_read(X0)
+            try:
+                result=handler(arg)
+            except Exception:
+                self.recent.append((hex(uc.reg_read(LR)),name,hex(arg)))
+                raise
+            uc.reg_write(X0,result)
+            return
         if self.frameworks and name.startswith('$ss6HasherV5_hash') and self._batch:
             # These two Swift scalar hash imports only use x0..x2. Preserve
             # original arguments for diagnostic failures, skip trace string
