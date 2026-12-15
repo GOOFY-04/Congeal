@@ -1,0 +1,89 @@
+"""Run the synthetic ARM64 bundle and check successful and failing child exits."""
+import argparse
+import hashlib
+import json
+import os
+import struct
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = ROOT/'target/guest-compute/Compute Demo.app'
+
+
+def check(value, reason):
+    if not value:
+        raise ValueError(reason)
+
+
+def files():
+    return {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in APP.rglob('*') if p.is_file()}
+
+
+def reference_digest():
+    digest = hashlib.sha256()
+    values = list(range(4096))
+    for index, edit in enumerate((7, 5)):
+        values[index] = edit
+        values = [3*x+17 for x in values]
+        digest.update(struct.pack('<Q4096I', 4*len(values), *values))
+    return digest.hexdigest()
+
+
+def run(gpu):
+    original = files()
+    check(len(original) == 5, 'run tools/build-guest-compute.sh to build the demo')
+    with tempfile.TemporaryDirectory() as td:
+        for index, (entry, arg, code) in enumerate((
+                (['--cli'], 'TBundle', 0), (['--cli'], 'Bad', 10), ([], 'TBundle', 0),
+                (['--entry', 'Resources/ComputeGuest'], 'Bad', 10))):
+            report = Path(td)/f'execution-{index}.json'
+            command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet',
+                       *(['--digest-readbacks'] if entry else []),
+                       '--report', str(report), '--gpu', gpu, '--timeout', '90', *entry, str(APP), '--', arg]
+            env = dict(os.environ, CONGEAL_PRIVATE_TEST='marker')
+            result = subprocess.run(command, capture_output=True, timeout=150, cwd=ROOT, env=env)
+            check(not result.stdout and report.is_file(), 'quiet mode or report failed')
+            content = report.read_text(encoding='utf-8')
+            data = json.loads(content)
+            check(data['backend'] == 'Vulkan' and data['guestNetwork'] is False, 'unexpected backend or network')
+            check(data['status'] == 'guest-exited' and data['exitCode'] == result.returncode == code,
+                  'unexpected launcher exit')
+            check(not any(s in content for s in ('invalid.invalid', 'TBundle', 'Compute Demo', 'http://',
+                                                 'https://', 'argv', 'UserName', ':/', ':\\', 'PASS ARM64')),
+                  'raw inputs or console text in report')
+            processes = data['processes']
+            check(all(p['enteredMain'] and p['exitCode'] == code and not p['unboundImports']
+                      for p in processes), 'process entry or import resolution failed')
+            worker = processes[-1]
+            if entry == ['--cli']:
+                parent, worker = processes
+                check(parent['forkRequests'] == parent['execRequests'] == parent['waits'] == 1
+                      and parent['childExitCodes'] == [code] and worker['parent'] == parent['pid']
+                      and parent['fixups'] == 'dyld' and not parent['dispatches'], 'unexpected process tree')
+            else:
+                check(len(processes) == 1, 'unexpected worker process')
+            check(worker['fixups'] == 'chained', 'missing chained fixups')
+            if code:
+                check(not worker['dispatches'] and not worker['deniedNetworkCalls'], 'unexpected guest side effects')
+                continue
+            for key, value in dict(submissions=2, dispatches=2, backendBatches=2, noCopyBuffers=1,
+                                   managedBuffers=1, synchronizedBuffers=2, managedUploadBytes=16388,
+                                   managedReadbackBytes=32768, peakStagingBytes=16384, acceptedLibraries=1,
+                                   computePipelines=1, pipelineFailures=0, deniedNetworkCalls=1,
+                                   versionFallbacks=0, implicitStdlib=1).items():
+                check(worker[key] == value, 'unexpected counter ' + key)
+            check(worker['device'] and worker['outputBytes'] and not worker['errorBytes'], 'unexpected output')
+            check(worker['hashedBuffers'] == (2 if entry else 0) and
+                  worker['managedSha256'] == (reference_digest() if entry else None),
+                  'GPU readback differs from independent host result')
+    check(files() == original, 'demo bundle changed')
+    print('PASS default, --cli and --entry, guest resources, child exit 0 and 10, offline handling and readback digest')
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--gpu', default='')
+    run(p.parse_args().gpu)

@@ -1,4 +1,4 @@
-"""ARM64 bounded comparisons and per-thread stack checks for LibSystem."""
+"""ARM64 memory operations, bounded comparisons and stack checks for LibSystem."""
 
 import struct
 from runtime import GATE, RETURN, require
@@ -44,12 +44,62 @@ def _install_stack_check(vm, stubs):
     stubs[key] = pc
 
 
+def _install_memory(vm, stubs):
+    """Use ordinary guest loads/stores for short copies. Keep guards live.
+
+    No host pointer is derived from a guest register. Both copy directions
+    load a complete pair before the store, then handle the last 0..15 bytes
+    without crossing the requested range. Bulk copies use the original trap.
+    """
+    copy = [
+        0xF140045F, 0,                         # cmp x2,4096 / b.hi original
+        0xB4000222, 0xAA0003E9,               # cbz x2,done / mov x9,x0
+        0xCB01000A, 0xEB02015F, 0x540001C3,   # dst-src < len, reverse
+        0xF100405F, 0x540000E3,               # cmp x2,16 / b.lo tail
+        0xA8C12C2A, 0xA8812D2A,               # forward ldp/stp x10,x11
+        0xD1004042, 0xF100405F, 0x54FFFF82,   # advance by 16 and loop
+        0xB40000A2, 0x3840142A, 0x3800152A,   # cbz / tail ldrb/strb
+        0xF1000442, 0x54FFFFA1, 0xD65F03C0,   # subs / b.ne tail / ret
+        0x8B020129, 0x8B020021,               # reverse: dst+=len, src+=len
+        0xF100405F, 0x540000E3,
+        0xA9FF2C2A, 0xA9BF2D2A,               # reverse ldp/stp x10,x11
+        0xD1004042, 0xF100405F, 0x54FFFF82,
+        0xB4FFFEC2, 0x385FFC2A, 0x381FFD2A,
+        0xF1000442, 0x54FFFFA1, 0xD65F03C0,
+    ]
+    fill = [
+        0xB4000202, 0xAA0003E9,               # cbz x2,done / mov x9,x0
+        0x92401C2A, 0xAA0A214A,               # replicate low byte of x1
+        0xAA0A414A, 0xAA0A814A,
+        0xF100405F, 0x540000C3,
+        0xA881292A, 0xD1004042,               # stp x10,x10,[x9],16 / sub
+        0xF100405F, 0x54FFFFA2, 0xB4000082,
+        0x38001521, 0xF1000442, 0x54FFFFC1, 0xD65F03C0,
+    ]
+    for i, (key, routine) in enumerate((
+        ('_memcpy', copy), ('_memmove', copy),
+        ('_memset', [0xF140045F, 0] + fill),
+        ('_bzero', [0xF140043F, 0, 0xAA0103E2, 0x2A1F03E1] + fill),
+    )):
+        if key not in stubs:
+            continue
+        pc = GATE + 0x9200 + 0x100*i
+        target = stubs[key]
+        require(GATE <= target < GATE+0x8000 and len(routine)<=64, 'memory helper collision')
+        code = routine.copy()
+        code[1] = 0x54000008 | ((((target - pc - 4)//4) & 0x7ffff) << 5)
+        vm.uc.mem_write(pc, struct.pack('<%dI' % len(code), *code))
+        stubs[key] = pc
+
+
 def install(vm, stubs):
     """Bind bounded byte loops outside the Python hook. Fast calls skip host event counters."""
     # Swift helper code and its write-tracking table end below offset 0x9000.
     entry = GATE + 0x9000
     require(max(vm.imports) < GATE + 0x8000, 'libc fast path import overlap')
     _install_stack_check(vm, stubs)
+    if getattr(vm.extension, 'fast_memory', False):
+        _install_memory(vm, stubs)
     for i, key in enumerate(('_strncmp', '_memcmp')):
         if key not in stubs:
             continue

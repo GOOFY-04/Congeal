@@ -1,0 +1,178 @@
+"""Resolve a guest entry, resources and direct dylibs without searching host paths."""
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+import os
+import plistlib
+import posixpath
+import stat
+
+from image import FAT_MAGIC, MACH_MAGIC, Image, arm_executable, executable, require
+
+MAGIC = {MACH_MAGIC, *FAT_MAGIC}
+
+
+def _regular(path):
+    info = path.lstat()
+    return (not stat.S_ISLNK(info.st_mode)
+            and not getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _index(root, prefix):
+    """Read only plain files in Contents. Skip aliases and Windows junctions."""
+    pending = [root]
+    files = {}
+    count = 0
+    while pending:
+        directory = pending.pop()
+        with os.scandir(directory) as children:
+            for item in children:
+                count += 1
+                require(count <= 65536, 'too many bundle entries')
+                p = Path(item.path)
+                if not _regular(p) or ':' in item.name or '\\' in item.name:
+                    continue
+                rel = p.relative_to(root)
+                require(len(rel.parts) <= 64, 'bundle nesting limit')
+                if item.is_dir(follow_symlinks=False):
+                    pending.append(p)
+                elif item.is_file(follow_symlinks=False):
+                    files[prefix + '/' + rel.as_posix()] = p
+    return files
+
+
+def entry_path(value):
+    require(isinstance(value, str) and value and not any(c in value for c in ':\0'),
+            'invalid bundle entry')
+    name = value.replace('\\', '/')
+    require(all(p not in ('', '.', '..') for p in name.split('/')),
+            'entry must be relative to Contents')
+    return name
+
+
+@dataclass
+class Program:
+    entry: str
+    files: dict
+    info: dict
+    bundle: str | None = None
+
+    @classmethod
+    def open(cls, path, entry=None, *, discover=False):
+        given = Path(path).resolve(strict=True)
+        if given.is_file():
+            require(entry is None, '--entry needs an app bundle')
+            folder = next((p for p in given.parents if p.name == 'Contents'
+                           and p.parent.suffix.lower() == '.app'), None)
+            if folder is None:
+                name = '/Applications/' + entry_path(given.name)
+                return cls(name, {name: given}, {})
+            entry = given.relative_to(folder).as_posix()
+            given = folder.parent
+        require(given.is_dir() and given.suffix.lower() == '.app', 'expected an app bundle or Mach-O')
+        root = given / 'Contents'
+        require(_regular(root) and root.is_dir(), 'invalid Contents directory')
+        bundle = '/Applications/' + entry_path(given.name)
+        prefix = bundle + '/Contents'
+        files = _index(root, prefix)
+        plist = files.get(prefix + '/Info.plist')
+        require(plist and 0 < plist.stat().st_size <= 4 << 20, 'missing or invalid Info.plist')
+        info = plistlib.loads(plist.read_bytes())
+        require(isinstance(info, dict), 'invalid Info.plist root')
+        if entry is None and not discover:
+            name = entry_path(info.get('CFBundleExecutable'))
+            require('/' not in name, 'invalid CFBundleExecutable')
+            entry = 'MacOS/' + name
+        elif entry is None:
+            # Discovery does not require a usable GUI entry. An indexed
+            # companion may be the only executable on this architecture.
+            name = info.get('CFBundleExecutable')
+            if (not isinstance(name, str) or not name or name in ('.', '..')
+                    or any(c in name for c in '/\\:\0') or prefix+'/MacOS/'+name not in files):
+                return cls('', files, info, bundle)
+            entry = 'MacOS/' + name
+        selected = prefix + '/' + entry_path(entry)
+        require(selected in files, 'requested bundle entry is not a regular file in Contents')
+        return cls(selected, files, info, bundle)
+
+    def candidates(self):
+        """Discover Mach-O candidates without executing a bundle wrapper script."""
+        if not self.bundle:
+            return []
+        result = []
+        for guest, path in sorted(self.files.items()):
+            rel = guest[len(self.bundle+'/Contents/'):]
+            if (not rel.startswith(('MacOS/', 'Resources/', 'Helpers/'))
+                    or path.suffix.lower() in ('.dylib', '.so', '.bundle')):
+                continue
+            if arm_executable(path):
+                result.append(rel)
+        return result
+
+    def cli_entry(self, candidates):
+        """Resolve a single companion named after the bundle executable.
+
+        Require an exact name after case and separator normalization. Never
+        guess from arbitrary helper binaries or interpreter scripts.
+        """
+        if not self.bundle:
+            return None
+
+        def key(name):
+            return ''.join(ch for ch in name.casefold() if ch not in ' ._-')
+
+        executable_name = self.info.get('CFBundleExecutable')
+        if not isinstance(executable_name, str) or any(c in executable_name for c in '/\\:\0'):
+            return None
+        label = key(executable_name)
+        matches = [name for name in candidates
+                   if name.startswith(('Resources/', 'Helpers/')) and name.count('/') == 1
+                   and label and key(PurePosixPath(name).name) == label]
+        return matches[0] if len(matches) == 1 else None
+
+    def select_cli(self):
+        relative = self.cli_entry(self.candidates())
+        require(relative, 'no unique CLI companion, inspect the bundle and choose --entry')
+        self.entry = self.bundle + '/Contents/' + relative
+
+    def image(self, name):
+        require(name in self.files, 'unindexed executable')
+        path = self.files[name]
+        if self.bundle:
+            require(path.resolve(strict=True) == path and _regular(path) and path.is_file(),
+                    'bundle executable changed')
+        with path.open('rb') as stream:
+            require(stream.read(4) in MAGIC,
+                    'entry is not Mach-O, choose a binary using --entry relative to Contents')
+        return Image(executable(path).read_bytes())
+
+    def libraries(self, name, image, explicit=(), libcxx=None):
+        """Resolve only validated direct imports and opt-in guest libraries."""
+        base = posixpath.dirname(name)
+        by_name = {}
+        for path in explicit:
+            path = Path(path).resolve(strict=True)
+            require(path.name not in by_name and path.is_file(), 'invalid or duplicate guest library')
+            by_name[path.name] = path
+        if libcxx is not None:
+            by_name.setdefault('libc++.1.dylib', Path(libcxx))
+
+        def expand(s):
+            key, _, tail = s.partition('/')
+            if key in ('@executable_path', '@loader_path'):
+                return posixpath.normpath(posixpath.join(base, tail))
+            return None
+
+        resolved = []
+        for ref in image.libs:
+            leaf = PurePosixPath(ref).name
+            path = by_name.get(leaf)
+            if path is None:
+                if ref.startswith('@rpath/'):
+                    paths = [posixpath.normpath(posixpath.join(d, ref[7:]))
+                             for item in image.rpaths if (d := expand(item))]
+                else:
+                    paths = [expand(ref)]
+                path = next((self.files[p] for p in paths if p in self.files), None)
+            if path is not None and path not in resolved:
+                resolved.append(path)
+        return resolved

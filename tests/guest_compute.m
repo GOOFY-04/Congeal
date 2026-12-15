@@ -1,0 +1,246 @@
+// A freestanding Objective-C ABI and memory-lifetime test. No Apple SDK is
+// needed to cross-link this small ARM64 Mach-O. All work runs in the guest.
+typedef unsigned long Size;
+typedef struct { Size x, y, z; } Grid;
+typedef struct { Size location, length; } Range;
+typedef void (^Cleanup)(void *, Size);
+extern id MTLCreateSystemDefaultDevice(void);
+extern int posix_memalign(void **, Size, Size);
+extern void free(void *);
+extern int puts(const char *);
+
+__attribute__((objc_root_class))
+@interface NSString
++ (id)stringWithUTF8String:(const char *)string;
++ (id)stringWithFormat:(id)format, ...;
+- (const char *)UTF8String;
+@end
+
+__attribute__((objc_root_class))
+@interface NSURL
++ (id)URLWithString:(id)url;
+@end
+__attribute__((objc_root_class))
+@interface NSMutableURLRequest
++ (id)requestWithURL:(id)url;
+- (void)setHTTPMethod:(id)method;
+- (void)addValue:(id)value forHTTPHeaderField:(id)key;
+- (void)setHTTPBody:(id)data;
+@end
+__attribute__((objc_root_class))
+@interface NSURLConnection
++ (id)sendSynchronousRequest:(id)request returningResponse:(id *)response error:(id *)error;
+@end
+__attribute__((objc_root_class))
+@interface NSData
++ (id)dataWithBytes:(const void *)bytes length:(Size)size;
++ (id)dataWithContentsOfURL:(id)url;
+- (Size)length;
+- (const unsigned char *)bytes;
+- (long)code;
+- (id)domain;
+- (id)localizedDescription;
+@end
+
+__attribute__((objc_root_class))
+@interface NSFileManager
++ (id)defaultManager;
+- (signed char)fileExistsAtPath:(id)path isDirectory:(signed char *)dir;
+- (id)contentsAtPath:(id)path;
+@end
+
+__attribute__((objc_root_class))
+@interface NSBundle
++ (id)mainBundle;
+- (id)resourcePath;
+- (id)pathForResource:(id)name ofType:(id)extension;
+- (id)URLForResource:(id)name withExtension:(id)extension;
+@end
+
+__attribute__((objc_root_class))
+@interface NSProcessInfo
++ (id)processInfo;
+- (id)arguments;
+- (id)environment;
+- (id)objectForKey:(id)key;
+- (int)processIdentifier;
+@end
+
+__attribute__((objc_root_class))
+@interface MTLFunctionConstantValues
++ (id)new;
+- (void)setConstantValue:(const void *)value type:(Size)type withName:(id)name;
+@end
+
+__attribute__((objc_root_class))
+@interface MTLComputePipelineDescriptor
++ (id)new;
+- (void)setComputeFunction:(id)fn;
+@end
+
+__attribute__((objc_root_class))
+@interface MetalObjects
+- (id)newLibraryWithSource:(id)source options:(id)opts error:(id *)error;
+- (id)newFunctionWithName:(id)name;
+- (id)newFunctionWithName:(id)name constantValues:(id)values error:(id *)error;
+- (id)functionConstantsDictionary;
+- (Size)functionType;
+- (id)bindings;
+- (Size)count;
+- (id)objectAtIndex:(Size)index;
+- (Size)index;
+- (Size)access;
+- (id)newComputePipelineStateWithDescriptor:(id)desc options:(Size)flags
+                                 reflection:(id *)reflection error:(id *)error;
+- (id)newCommandQueue;
+- (id)newBufferWithBytesNoCopy:(void *)p length:(Size)n options:(Size)opts deallocator:(Cleanup)cleanup;
+- (void *)contents;
+- (Size)storageMode;
+- (void)didModifyRange:(Range)range;
+- (id)commandBuffer;
+- (id)computeCommandEncoder;
+- (id)blitCommandEncoder;
+- (void)setComputePipelineState:(id)p;
+- (void)setBuffer:(id)b offset:(Size)n atIndex:(Size)slot;
+- (void)dispatchThreadgroups:(Grid)groups threadsPerThreadgroup:(Grid)threads;
+- (void)synchronizeResource:(id)resource;
+- (void)endEncoding;
+- (void)addCompletedHandler:(void (^)(id))handler;
+- (Size)status;
+- (void)commit;
+- (void)waitUntilCompleted;
+- (void)release;
+@end
+
+static id str(const char *s) { return [NSString stringWithUTF8String:s]; }
+static unsigned callbacks, completions;
+
+static int check_bundle(void) {
+    id process = [NSProcessInfo processInfo];
+    id args = [process arguments], env = [process environment];
+    if ([args count] != 2 || [[args objectAtIndex:1] UTF8String][1] != 'B') return 34;
+    if ([process processIdentifier] <= 0 || ![env objectForKey:str("HOME")]
+        || [env objectForKey:str("CONGEAL_PRIVATE_TEST")]) return 35;
+    id bundle = [NSBundle mainBundle], manager = [NSFileManager defaultManager];
+    signed char folder = 0;
+    if (![manager fileExistsAtPath:[bundle resourcePath] isDirectory:&folder] || !folder) return 36;
+    id name = str("probe"), ext = str("bin");
+    id path = [bundle pathForResource:name ofType:ext];
+    id url = [bundle URLForResource:name withExtension:ext];
+    if (!path || !url || ![manager fileExistsAtPath:path isDirectory:&folder] || folder) return 37;
+    id data = [NSData dataWithContentsOfURL:url];
+    id second = [manager contentsAtPath:path];
+    if ([data length] != 4 || [second length] != 4) return 38;
+    if ([data bytes][0] != 0 || [data bytes][3] != 17 || [second bytes][2] != 5) return 39;
+    if ([manager contentsAtPath:str("/etc/hosts")] ||
+        [bundle pathForResource:str("../Info") ofType:str("plist")]) return 40;
+    return 0;
+}
+
+static int offline_client(void) {
+    id url = [NSURL URLWithString:str("https://invalid.invalid/")];
+    id request = [NSMutableURLRequest requestWithURL:url];
+    if (!request) return 30;
+    [request setHTTPMethod:str("POST")];
+    id mime = [NSString stringWithFormat:str("%@/%s"), str("text"), "plain"];
+    [request addValue:mime forHTTPHeaderField:str("Content-Type")];
+    [request setHTTPBody:[NSData dataWithBytes:"Test" length:4]];
+    id error = 0, response = url;
+    id data = [NSURLConnection sendSynchronousRequest:request returningResponse:&response error:&error];
+    if (data || response || !error || [error code] != -1009) return 31;
+    const char *domain = [[error domain] UTF8String];
+    const char expected[] = "NSURLErrorDomain";
+    if (!domain || ![[error localizedDescription] UTF8String]) return 32;
+    for (Size i = 0; i < sizeof(expected); ++i) if (expected[i] != domain[i]) return 33;
+    return 0;
+}
+
+int main(int argc, const char **argv) {
+    if (argc != 2 || argv[1][0] != 'T') return 10;
+    @autoreleasepool {
+        int status = argv[1][1] == 'B' ? check_bundle() : 0;
+        if (status) return status;
+        status = offline_client();
+        if (status) return status;
+        id dev = MTLCreateSystemDefaultDevice();
+        id error = 0;
+        id lib = [dev newLibraryWithSource:str(
+            "using namespace metal;\n"
+            "constant uint k [[function_constant(0)]];\n"
+            "kernel void adjust(device uint *a [[buffer(0)]], uint i [[thread_position_in_grid]]) { "
+            "a[i] = a[i]*3u + k; }\n") options:0 error:&error];
+        if (!lib || error) return 11;
+        id fn = [lib newFunctionWithName:str("adjust")];
+        if ([fn functionType] != 3 || [[fn functionConstantsDictionary] count] != 1) return 12;
+        id values = [MTLFunctionConstantValues new];
+        unsigned k = 17;
+        [values setConstantValue:&k type:33 withName:str("k")];
+        id special = [lib newFunctionWithName:str("adjust") constantValues:values error:&error];
+        if (!special || error) return 13;
+        id desc = [MTLComputePipelineDescriptor new];
+        [desc setComputeFunction:special];
+        id info = 0;
+        id pso = [dev newComputePipelineStateWithDescriptor:desc options:1 reflection:&info error:&error];
+        if (!pso || error || [[info bindings] count] != 1) return 14;
+        id binding = [[info bindings] objectAtIndex:0];
+        if ([binding index] != 0 || [binding access] != 1) return 15;
+
+        void *mem;
+        if (posix_memalign(&mem, 16384, 16384)) return 20;
+        unsigned *a = mem;
+        for (unsigned i = 0; i < 4096; ++i) a[i] = i;
+        id buffer = [dev newBufferWithBytesNoCopy:a length:16384 options:16
+                                      deallocator:^(void *ptr, Size n) {
+            if (ptr == a && n == 16384 && a[0] == 131) ++callbacks;
+        }];
+        if (!buffer || [buffer contents] != mem || [buffer storageMode] != 1) return 21;
+        a[0] = 7;
+        [buffer didModifyRange:(Range){0, 16384}];
+        id queue = [dev newCommandQueue];
+        id cmd = [queue commandBuffer];
+        id enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:buffer offset:0 atIndex:0];
+        [enc dispatchThreadgroups:(Grid){64,1,1} threadsPerThreadgroup:(Grid){64,1,1}];
+        [enc endEncoding];
+        id blit = [cmd blitCommandEncoder];
+        [blit synchronizeResource:buffer];
+        [blit endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (a[0] != 38 || callbacks != 0) return 22;
+        for (unsigned i = 1; i < 4096; ++i) if (a[i] != 3*i+17) return 24;
+
+        // Modify one CPU range after encoding. The second submit should
+        // upload only these four bytes before the dispatch.
+        cmd = [queue commandBuffer];
+        enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:buffer offset:0 atIndex:0];
+        [enc dispatchThreadgroups:(Grid){64,1,1} threadsPerThreadgroup:(Grid){64,1,1}];
+        [enc endEncoding];
+        blit = [cmd blitCommandEncoder];
+        [blit synchronizeResource:buffer];
+        [blit endEncoding];
+        [cmd addCompletedHandler:^(id done) {
+            if ([done status] == 4 && a[0] == 131 && a[1] == 32) ++completions;
+        }];
+        a[1] = 5;
+        [buffer didModifyRange:(Range){4,4}];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (completions != 1 || a[0] != 131 || a[1] != 32) return 25;
+        for (unsigned i = 2; i < 4096; ++i) if (a[i] != 9*i+68) return 26;
+        [buffer release];
+        if (callbacks != 1 || a[0] != 131) return 23;
+        free(mem);
+        [queue release];
+        [desc release];
+        [special release];
+        [values release];
+        [fn release];
+        [lib release];
+    }
+    puts("PASS ARM64 Metal: offline, 2 x 4096 values, partial upload, reflection, specialization, completion, deallocator");
+    return 0;
+}

@@ -14,7 +14,11 @@ Congeal's `reverse_molten.dll` includes the upstream translator and runtime unde
 
 The ARM64 experiments, recording and animated preview are separate from the C++ SDK. The SDK includes the media notices for attribution.
 
-The experimental loader uses [Unicorn](https://github.com/unicorn-engine/unicorn) for ARM64 execution. Install it separately for guest tests.
+The experimental loader uses [Unicorn 2.1.4](https://pypi.org/project/unicorn/2.1.4/) for ARM64 execution. Install it separately for guest tests. The optional local engine build uses the pinned source distribution. Unicorn identifies the engine as GPLv2. The ARM translator and vector helper files in its QEMU tree retain their LGPL-2.0-or-later notices. Locally generated binaries and MinGW dependencies stay outside the SDK and repository.
+
+The guest C++ build uses the build recipe and SDK stubs from [Scion](https://github.com/inigo99/scion/tree/86d31e817577e3e647cac49eb7182cf762bd4fc0) under MIT. It fetches [LLVM 18.1.8](https://github.com/llvm/llvm-project/releases/tag/llvmorg-18.1.8) sources for libc++, libc++abi and libunwind under Apache-2.0 WITH LLVM-exception. The resulting guest library is built locally. Keep all applicable upstream notices and terms with any redistribution.
+
+[Geekbench](https://www.geekbench.com/) belongs to Primate Labs. The tests use separately obtained macOS applications. Application binaries, workloads, shaders, licenses and results from the Geekbench Browser are excluded. Apple's Metal Developer Tools for Windows are a separate installation.
 
 The [Pebble recording](https://github.com/GOOFY-04/Congeal/blob/main/docs/media/pebble-arm64.mp4) and [animated preview](https://github.com/GOOFY-04/Congeal/blob/main/docs/media/pebble-arm64.gif) show [Pebble by Brian Gao](https://github.com/thebriangao/pebble/tree/2419b8d60f5bcdd99acb3b6b65e3a87d0b34e109). See [Pebble's MIT license](docs/media/PEBBLE-LICENSE.txt).
 

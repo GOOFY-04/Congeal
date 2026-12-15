@@ -1,0 +1,688 @@
+"""Small, process-local Darwin services for command line guests.
+
+Virtual paths and clocks below belong to the guest. No host environment,
+account information, subprocess or network interface is forwarded.
+"""
+import hashlib
+import ctypes as ct
+import math
+import os
+import re
+import struct
+import time
+
+from image import require
+import clocks
+
+FUNCTIONS = set("""
+CCRandomGenerateBytes arc4random arc4random_buf
+clGetPlatformIDs MPSSupportsMTLDevice _dyld_find_unwind_sections
+CC_MD5 CC_SHA1 CC_SHA256 CC_SHA512 strncat
+NSSearchPathForDirectoriesInDomains NSHomeDirectory NSTemporaryDirectory _tlv_bootstrap
+_NSGetEnviron _NSGetArgv _NSGetArgc getprogname
+CFPreferencesCopyAppValue CFPreferencesGetAppBooleanValue CFPreferencesGetAppIntegerValue
+_NSGetExecutablePath access isatty fileno getc fgetc realpath realpath$DARWIN_EXTSN
+lseek pread fstat bsearch qsort lab_compare_done getopt_long
+socket connect getaddrinfo freeaddrinfo
+wcslen wmemchr wmemcmp wmemcpy wmemset
+clock_gettime clock_getres mach_timebase_info mach_absolute_time mach_continuous_time
+mach_thread_self mach_host_self mach_port_deallocate host_statistics host_processor_info
+geteuid getegid getgid getppid sysconf getpagesize uname gethostname getentropy task_info
+malloc_create_zone malloc_destroy_zone malloc_default_zone malloc_set_zone_name malloc_zone_malloc
+malloc_zone_free malloc_zone_realloc malloc_zone_calloc malloc_zone_size malloc_zone_valloc
+posix_memalign aligned_alloc dladdr
+mbtowc mbtowc_l mbrtowc mbrtowc_l mbrlen_l btowc_l wctob_l mbsrtowcs_l mbsnrtowcs_l
+wcsrtombs_l wcsnrtombs_l
+wctomb wcrtomb_l ___mb_cur_max ___mb_cur_max_l
+__tolower __toupper ___tolower_l ___toupper_l __maskrune_l
+newlocale freelocale setlocale localeconv localeconv_l strcoll_l strxfrm_l asprintf_l
+strcspn strspn strnlen strdup strndup strlcpy strlcat __strlcpy_chk __strlcat_chk
+strtod strtof strtold strtod_l strtof_l strtold_l atof atoi atol atoll
+asprintf vasprintf vasprintf_l
+__strncpy_chk __memmove_chk vfprintf printf puts putchar
+""".split())
+
+
+_FLOAT = re.compile(
+    rb'\s*([+-]?(?:0x(?:[0-9a-f]+(?:\.[0-9a-f]*)?|\.[0-9a-f]+)(?:p[+-]?\d+)?'
+    rb'|(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|inf(?:inity)?|nan(?:\(\w*\))?))', re.I)
+
+
+def _floating(system, name, p, end):
+    from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_D0 as D0
+    vm = system.vm
+    match = _FLOAT.match(vm.cstring(p))
+    if end and name != 'atof':
+        system.put(end, 'Q', p + (match.end() if match else 0))
+    word = match[1].decode('ascii').lower() if match else '0'
+    token = word.lstrip('+-')
+    single = name in ('strtof', 'strtof_l')
+    if token.startswith('nan'):
+        result = math.copysign(math.nan, -1 if word.startswith('-') else 1)
+    elif token.startswith('inf'):
+        result = float(word)
+    else:
+        is_hex = token.startswith('0x')
+        try:
+            result = float.fromhex(word) if is_hex else float(word)
+        except OverflowError:
+            result = -math.inf if word.startswith('-') else math.inf
+        if single:
+            result = ct.c_float(result).value
+        significand = token.partition('p' if is_hex else 'e')[0]
+        if not math.isfinite(result) or (abs(result) < (2**-126 if single else 2**-1022)
+                                         and any(ch in '123456789abcdef' for ch in significand)):
+            system.put(system.errno, 'I', 34)  # ERANGE
+    vm.uc.reg_write(S0 if single else D0, int.from_bytes(
+        struct.pack('<f' if single else '<d', result), 'little'))
+    return None
+
+
+def rune_locale():
+    """Inlined Darwin ctype.h reads three 256-element tables at byte 60."""
+    data = bytearray(3208)
+    struct.pack_into('<8s32sQQi', data, 0, b'RuneMagA', b'NONE', 0, 0, -1)
+    for i in range(256):
+        c = bytes([i])
+        graph, printable = 32 < i < 127, 32 <= i < 127
+        xdigit = c in b'0123456789abcdefABCDEF'
+        flags = (c.isalpha(), i < 32 or i == 127, c.isdigit(), graph, c.islower(),
+                 graph and not c.isalnum(), c.isspace(), c.isupper(), xdigit,
+                 i in (9, 32), printable)
+        mask = sum(bit << (8+n) for n, bit in enumerate(flags))
+        if xdigit:
+            mask |= int(c, 16)
+        for n, value in enumerate((mask, c.lower()[0], c.upper()[0])):
+            struct.pack_into('<I', data, 60 + n*1024 + i*4, value)
+    return bytes(data)
+
+
+def _getopt(sys, argc, argv, spec, table, longindex):
+    """Parse a Darwin struct option array without exposing host arguments."""
+    vm, get, put = sys.vm, sys.get, sys.put
+    require(argc <= 65536, 'option count')
+    i = get(sys.optind, 'i')
+    if i <= 0:
+        i, sys.optpos = 1, 0
+    put(sys.optarg, 'Q', 0)
+    if i >= argc:
+        return -1
+    addr = get(argv + 8*i)
+    token = vm.cstring(addr)
+    short = vm.cstring(spec).lstrip(b'+-')
+    if token == b'-' or not token.startswith(b'-'):
+        return -1
+    if token == b'--':
+        put(sys.optind, 'I', i+1)
+        return -1
+    param = flag = 0
+    if token.startswith(b'--'):
+        key, sep, _ = token[2:].partition(b'=')
+        i += 1
+        put(sys.optind, 'I', i)
+        matches = []
+        for n in range(1024):
+            row = table + n*32
+            name = get(row)
+            if not name:
+                break
+            label = vm.cstring(name)
+            if label == key:
+                matches = [(n, row)]
+                break
+            if label.startswith(key):
+                matches.append((n, row))
+        if len(matches) != 1 or not key:
+            return ord('?')
+        index, row = matches[0]
+        has, flag, result = get(row+8, 'i'), get(row+16), get(row+24, 'i')
+        require(has in (0,1,2), 'invalid option argument kind')
+        if longindex:
+            put(longindex, 'i', index)
+        if sep:
+            if not has:
+                return ord('?')
+            param = addr + len(key) + 3
+    else:
+        pos = sys.optpos or 1
+        require(pos < len(token), 'invalid option cursor')
+        result = token[pos]
+        at = short.find(bytes([result]))
+        has = 0 if at == -1 else (2 if short[at+1:at+3] == b'::' else int(short[at+1:at+2] == b':'))
+        sys.optpos = 0 if has or pos+1 >= len(token) else pos+1
+        i += int(not sys.optpos)
+        put(sys.optind, 'I', i)
+        if at == -1 or result == ord(':'):
+            return ord('?')
+        if has and pos+1 < len(token):
+            param = addr + pos + 1
+    if has == 1 and not param:
+        if i >= argc:
+            return ord(':') if short.startswith(b':') else ord('?')
+        param = get(argv + i*8)
+        i += 1
+    put(sys.optarg, 'Q', param)
+    put(sys.optind, 'I', i)
+    if flag:
+        put(flag, 'i', result)
+        return 0
+    return result
+
+
+def _search(key, base, count, stride):
+    low, high = 0, count
+    while low < high:
+        mid = (low + high) // 2
+        ptr = base + mid * stride
+        cmp = yield key, ptr
+        if cmp == 0:
+            return ptr
+        if cmp < 0:
+            high = mid
+        else:
+            low = mid + 1
+    return 0
+
+
+def _sort(vm, base, count, stride):
+    # Sort indices while all comparator pointers still address array members.
+    order = list(range(count))
+    width = 1
+    while width < count:
+        for start in range(0, count, 2*width):
+            i, j = start, min(count, start + width)
+            limit, end = j, min(count, start + 2*width)
+            merged = []
+            while i < limit and j < end:
+                cmp = yield base + order[i]*stride, base + order[j]*stride
+                if cmp <= 0:
+                    merged.append(order[i])
+                    i += 1
+                else:
+                    merged.append(order[j])
+                    j += 1
+            order[start:end] = merged + order[i:limit] + order[j:end]
+        width *= 2
+    if count > 1:
+        raw = bytes(vm.uc.mem_read(base, count * stride))
+        vm.uc.mem_write(base, b''.join(raw[i*stride:(i+1)*stride] for i in order))
+    return 0
+
+
+def _compare(system, name, a, b, c, d, e):
+    from unicorn.arm64_const import UC_ARM64_REG_LR as LR
+    vm = system.vm
+    stack = system.threads.current.comparisons
+    if name != 'lab_compare_done':
+        count, size, cb = (c, d, e) if name == 'bsearch' else (b, c, d)
+        require(size and count * size <= 128 << 20 and len(stack) < 32, 'comparison range')
+        if name == 'qsort':
+            require(count <= 1 << 20, 'sort element limit')
+        gen = _search(a, b, c, d) if name == 'bsearch' else _sort(vm, a, b, c)
+        stack.append((gen, cb, vm.uc.reg_read(LR)))
+        result = None
+    else:
+        require(stack, 'missing comparison callback')
+        result = (a & 0x7fffffff) - (a & 0x80000000)
+    gen, cb, lr = stack[-1]
+    try:
+        left, right = gen.send(result)
+    except StopIteration as done:
+        stack.pop()
+        vm.uc.reg_write(LR, lr)
+        return done.value
+    vm.uc.reg_write(LR, system.symbols['_lab_compare_done'])
+    return vm.branch(cb, left, right)
+
+
+def call(system, name, a, b, c, d, e, f, g, h):
+    from unicorn.arm64_const import UC_ARM64_REG_SP as SP
+    vm = system.vm
+    text, read, write = vm.text, vm.uc.mem_read, vm.uc.mem_write
+    if name in ('atof', 'strtod', 'strtof', 'strtold', 'strtod_l', 'strtof_l', 'strtold_l'):
+        return _floating(system, name, a, b)
+    if name in ('atoi', 'atol', 'atoll'):
+        value = system.call('strtoll', a, 0, 10, 0, 0, 0, 0, 0)
+        return ct.c_int32(value).value if name == 'atoi' else value
+    if name == 'strndup':
+        require(b <= 4 << 20, 'strndup too large')
+        length = system.call('strnlen', a, b, 0, 0, 0, 0, 0, 0)
+        target = system._malloc(length + 1)
+        write(target, bytes(read(a, length)) + b'\0')
+        return target
+    # No host networking. Let applications handle an unavailable network
+    # through the normal Darwin error paths, without inventing any replies.
+    if name == 'socket':
+        return system.fail(47)  # EAFNOSUPPORT
+    if name == 'connect':
+        return system.fail(9)   # EBADF, no sockets can be created
+    if name == 'getaddrinfo':
+        if d:
+            system.put(d, 'Q', 0)
+        return 2                # EAI_AGAIN
+    if name == 'freeaddrinfo':
+        require(a == 0, 'unknown address list')
+        return 0
+    if name == '_dyld_find_unwind_sections':
+        for img in getattr(vm.image, 'images', [vm.image]):
+            if any(s.address <= a < s.address + s.size for s in img.segments):
+                dwarf = img.sections.get(('__TEXT', '__eh_frame'), (0, 0))
+                compact = img.sections.get(('__TEXT', '__unwind_info'), (0, 0))
+                system.put(b, 'QQQQQ', img.base, *dwarf, *compact)
+                return 1
+        return 0
+    if name == 'clGetPlatformIDs':
+        # This host provides Metal through Vulkan. It has no guest OpenCL ICD.
+        if (not b and not c) or (b and not a):
+            return -30
+        if c:
+            system.put(c, 'I', 0)
+        return -1001  # CL_PLATFORM_NOT_FOUND_KHR
+    if name == 'MPSSupportsMTLDevice':
+        return 0  # Metal Performance Shaders is a separate framework.
+    if name == 'getopt_long':
+        return _getopt(system, a, b, c, d, e)
+    if name in ('bsearch', 'qsort', 'lab_compare_done'):
+        return _compare(system, name, a, b, c, d, e)
+    if name == 'fstat':
+        if a not in (0, 1, 2) and a not in system.fds:
+            return system.fail(9)
+        buf = bytearray(144)
+        size = os.fstat(system.fds[a].fileno()).st_size if a in system.fds else 0
+        struct.pack_into('<IHHQII', buf, 0, 1, 0o100444 if a in system.fds else 0o10600, 1, a+1, 501, 20)
+        struct.pack_into('<qqi', buf, 96, size, (size + 511) // 512, 4096)
+        write(b, bytes(buf))
+        return 0
+    if name.startswith('CC_'):
+        length = b & 0xffffffff
+        require(length <= 512 << 20 and c, 'invalid digest input')
+        digest = hashlib.new(name[3:].lower(), usedforsecurity=False)
+        for offset in range(0, length, 1 << 20):
+            digest.update(read(a + offset, min(length-offset, 1 << 20)))
+        write(c, digest.digest())
+        return c
+    if name == 'strncat':
+        length = call(system, 'strnlen', b, c, 0, 0, 0, 0, 0, 0)
+        write(a + len(vm.cstring(a)), bytes(read(b, length)) + b'\0')
+        return a
+    if name == '_NSGetEnviron':
+        return system.environ_ptr
+    if name in ('_NSGetArgv','_NSGetArgc'):
+        return system.argv_ptr if name == '_NSGetArgv' else system.argc_ptr
+    if name == 'getprogname':
+        return vm.bytes(vm.argv[0].rsplit('/',1)[-1].encode() + b'\0')
+    if name.startswith('CFPreferences'):
+        # Each process starts with an empty, private defaults domain.
+        if name.startswith('CFPreferencesGet') and c:
+            write(c, b'\0')
+        return 0
+    if name == '_tlv_bootstrap':
+        t = system.threads.current
+        for image in getattr(vm.image, 'images', [vm.image]):
+            sections = {k: v for (_, k), v in image.sections.items() if k.startswith('__thread_')}
+            base, n = sections.get('__thread_vars', (0, 0))
+            if not (base <= a <= base+n-24 and (a-base) % 24 == 0):
+                continue
+            blocks = [sections[k] for k in ('__thread_data', '__thread_bss') if k in sections]
+            require(blocks and not sections.get('__thread_init'), 'unsupported TLS initializer')
+            start = min(pos for pos, _ in blocks)
+            size = max(pos + length for pos, length in blocks) - start
+            offset = system.get(a + 16)
+            require(offset < size <= 8 << 20, 'invalid thread local range')
+            if base not in t.local_blocks:
+                p = vm.alloc(size)
+                if '__thread_data' in sections:
+                    pos, count = sections['__thread_data']
+                    vm.copy_memory(p + pos - start, pos, count)
+                t.local_blocks[base] = p
+            return t.local_blocks[base] + offset
+        raise ValueError('invalid thread local descriptor')
+    if name in ('NSHomeDirectory', 'NSTemporaryDirectory'):
+        return vm.kit.nsstring('/Users/guest' if name == 'NSHomeDirectory' else '/tmp/', True)
+    if name == 'NSSearchPathForDirectoriesInDomains':
+        folder = {5: 'Library', 9: 'Documents', 13: 'Library/Caches',
+                  14: 'Library/Application Support', 15: 'Downloads'}.get(a)
+        paths = []
+        if b & 1 and folder:
+            path = ('/Users/guest/' if c else '~/') + folder
+            paths.append(vm.kit.nsstring(path, True))
+        return vm.obj('NSArray', paths, True)
+    if name == 'arc4random':
+        return int.from_bytes(os.urandom(4),'little')
+    if name in ('CCRandomGenerateBytes', 'arc4random_buf'):
+        require(b <= 1 << 20, 'oversized random buffer')
+        if b:
+            write(a, os.urandom(b))
+        return 0
+    if name == 'dladdr':
+        for image in getattr(vm.image, 'images', [vm.image]):
+            if not any(s.address <= a < s.address + s.size for s in image.segments):
+                continue
+            path = image.install_name or vm.argv[0]
+            symbol = max(((v, k) for k, v in image.symbols.items() if image.base <= v <= a),
+                         default=(0, ''))
+            system.put(b, '4Q', vm.bytes(path.encode() + b'\0'), image.base,
+                       vm.bytes(symbol[1].encode() + b'\0') if symbol[1] else 0, symbol[0])
+            return 1
+        return 0
+    if name in ('posix_memalign', 'aligned_alloc'):
+        align, size = (b, c) if name == 'posix_memalign' else (a, b)
+        if align < 8 or align > 65536 or align & (align-1) or (name == 'aligned_alloc' and size % align):
+            return 22 if name == 'posix_memalign' else system.fail(22, 0)
+        p = system._malloc(size, alignment=max(16, align))
+        if name == 'posix_memalign':
+            system.put(a, 'Q', p)
+            return 0
+        return p
+    if name in ('malloc_create_zone', 'malloc_default_zone'):
+        if name == 'malloc_default_zone' and system.default_zone:
+            return system.default_zone
+        require(len(system.zones) < 64, 'too many malloc zones')
+        handle = vm.alloc(256)
+        system.zones[handle] = ''
+        for idx, method in enumerate(('size', 'malloc', 'calloc', 'valloc', 'free', 'realloc')):
+            system.put(handle + 16 + idx * 8, 'Q', system.symbols['_malloc_zone_' + method])
+        if name == 'malloc_default_zone':
+            system.default_zone = handle
+        return handle
+    if name.startswith('malloc_'):
+        require(a in system.zones, 'unknown allocation zone')
+        if name == 'malloc_destroy_zone':
+            require(a != system.default_zone, 'cannot destroy default zone')
+            for ptr, zone in list(system.zone_allocations.items()):
+                if zone == a:
+                    system._free(ptr)
+            del system.zones[a]
+            return 0
+        if name == 'malloc_zone_size':
+            return system.live.get(b, 0) if system.zone_allocations.get(b, system.default_zone) == a else 0
+        if name == 'malloc_set_zone_name':
+            system.zones[a] = text(b) if b else ''
+            return 0
+        if name == 'malloc_zone_valloc':
+            p = system._malloc(b, True, 16384)
+        else:
+            p = system.call(name.removeprefix('malloc_zone_'), b, c, d, e, f, g, h, 0)
+        if p:
+            system.zone_allocations[p] = a
+        return p
+    if name == '_NSGetExecutablePath':
+        path = getattr(system, 'executable', vm.argv[0]).encode() + b'\0'
+        size = system.get(b, 'I')
+        if not a or size < len(path):
+            system.put(b, 'I', len(path))
+            return -1
+        write(a, path)
+        return 0
+    if name == 'access':
+        path = system.path(a)
+        if path not in system.dirs and path not in system.readonly and path not in system.files:
+            return system.fail(2)
+        if b & 2 and path not in system.files and not path.startswith(('/tmp/', '/Users/guest/')):
+            return system.fail(13)
+        return 0
+    if name in ('realpath', 'realpath$DARWIN_EXTSN'):
+        path = system.path(a)
+        if path not in system.dirs and path not in system.readonly and path not in system.files:
+            return system.fail(2, 0)
+        buf = path.encode() + b'\0'
+        if len(buf) > 1024:
+            return system.fail(63, 0)
+        dst = b or system._malloc(len(buf))
+        write(dst, buf)
+        return dst
+    if name == 'wcslen':
+        for n in range(1 << 20):
+            if not system.get(a + 4 * n, 'I'):
+                return n
+        raise ValueError('unterminated wide string')
+    if name.startswith('wmem'):
+        require(c <= 16 << 20, 'wide memory operation too large')
+        if name == 'wmemcpy':
+            vm.copy_memory(a, b, 4 * c)
+        elif name == 'wmemset' and c:
+            write(a, struct.pack('<I', b & 0xffffffff) * c)
+        elif name == 'wmemchr':
+            return next((p for p in range(a, a + 4*c, 4) if system.get(p, 'I') == b & 0xffffffff), 0)
+        elif name == 'wmemcmp':
+            for i in range(c):
+                left, right = system.get(a + 4*i, 'i'), system.get(b + 4*i, 'i')
+                if left != right:
+                    return 1 if left > right else -1
+            return 0
+        return a
+    if name == 'isatty':
+        return system.fail(25, 0)  # captured pipes
+    if name in ('lseek','pread'):
+        if a in (0, 1, 2):
+            return system.fail(29)
+        if a not in system.fds:
+            return system.fail(9)
+        file = system.fds[a]
+        if name == 'lseek':
+            if c not in (0, 1, 2):
+                return system.fail(22)
+            try:
+                return file.seek(b if b < 1 << 63 else b - (1 << 64), c)
+            except (ValueError, OSError, OverflowError):
+                return system.fail(22)
+        if d >= 1 << 63 or c > 64 << 20:
+            return system.fail(22)
+        saved = file.tell()
+        try:
+            file.seek(d)
+            raw = file.read(c)
+            if raw:
+                write(b, raw)
+            return len(raw)
+        finally:
+            file.seek(saved)
+    if name == 'fileno':
+        return {system.stdin: 0, vm.stdout_file: 1, system.stderr: 2}.get(a, -1)
+    if name in ('getc', 'fgetc'):
+        raw = system.stream(a).read(1)
+        return raw[0] if raw else -1
+    if name in ('printf', 'puts', 'putchar', 'vfprintf'):
+        if name == 'vfprintf':
+            payload = system.format(b, c)
+        else:
+            if name == 'printf':
+                payload = system.format(a, vm.uc.reg_read(SP))
+            elif name == 'puts':
+                payload = vm.cstring(a) + b'\n'
+            else:
+                payload = bytes([a & 255])
+            a = vm.stdout_file
+        system.put_bytes(a, payload)
+        return payload[0] if name == 'putchar' else len(payload)
+    if name == 'mach_timebase_info':
+        write(a, struct.pack('<II', 1, 1))
+        return 0
+    if name in ('mach_absolute_time', 'mach_continuous_time'):
+        return clocks.uptime_ns()
+    if name == 'mach_host_self':
+        return 0x201
+    if name == 'mach_port_deallocate':
+        return 0 if a == 0x101 and b in (0, 0x201, system.threads.current.ident) else 15
+    if name in ('host_statistics', 'host_processor_info', 'task_info'):
+        return 46  # KERN_NOT_SUPPORTED, no host CPU or VM accounting
+    if name == 'mach_thread_self':
+        return system.threads.current.ident
+    if name in ('clock_gettime', 'clock_getres'):
+        fn = {0: clocks.realtime_ns, 4: clocks.uptime_ns, 5: clocks.uptime_ns,
+              6: clocks.uptime_ns, 8: clocks.uptime_ns, 9: clocks.uptime_ns,
+              12: time.process_time_ns, 16: time.thread_time_ns}.get(a)
+        if fn is None:
+            return system.fail(22)
+        if name == 'clock_getres':
+            if b:
+                tick = clocks.utc_resolution_ns if a == 0 else clocks.resolution_ns
+                if a in (12, 16):
+                    label = 'process_time' if a == 12 else 'thread_time'
+                    tick = max(1, round(time.get_clock_info(label).resolution * 1e9))
+                write(b, struct.pack('<qq', *divmod(tick, 10**9)))
+            return 0
+        write(b, struct.pack('<qq', *divmod(fn(), 10**9)))
+        return 0
+    if name == 'uname':
+        fields = (b'Darwin', b'guest', b'22.0.0', b'Congeal user mode on Windows', b'arm64')
+        write(a, b''.join(item.ljust(256, b'\0') for item in fields))
+        return 0
+    if name == 'gethostname':
+        if b < 6:
+            return system.fail(63)
+        write(a, b'guest\0')
+        return 0
+    if name == 'getentropy':
+        if b > 256:
+            return system.fail(5)
+        if b:
+            write(a, os.urandom(b))
+        return 0
+    if name in ('getegid', 'getgid'):
+        return 20
+    if name == 'geteuid':
+        return 501
+    if name == 'getppid':
+        return getattr(system, 'ppid', 1)
+    if name == 'getpagesize':
+        return 16384
+    if name == 'sysconf':
+        props = {5: 256, 29: 16384, 57: 1, 58: 1, 200: vm.heap_limit // 16384}
+        return props[a] if a in props else system.fail(22)
+    if name in ('newlocale', 'setlocale'):
+        supported = ('', 'C', 'POSIX', 'C.UTF-8', 'en_US.UTF-8')
+        if b and text(b) not in supported:
+            return system.fail(2, 0)
+        if name == 'setlocale':
+            if b or not hasattr(system, 'locale_name'):
+                system.locale_name = vm.bytes((text(b) or 'en_US.UTF-8').encode() + b'\0' if b else b'C\0')
+            return system.locale_name
+        # Opaque locale handle, with C numeric and UTF-8 conversion semantics.
+        return system._malloc(16, zero=True)
+    if name == 'freelocale':
+        return system._free(a)
+    if name in ('localeconv', 'localeconv_l'):
+        if not hasattr(system, 'lconv'):
+            dot, empty = vm.bytes(b'.\0'), vm.bytes(b'\0')
+            system.lconv = vm.bytes(struct.pack('<10Q', dot, *([empty]*9)) + bytes([127])*16)
+        return system.lconv
+    if name == '__maskrune_l':
+        return system.get(system.runes + 60 + 4*a, 'I') & b if a < 256 else 0
+    if name == 'strcoll_l':
+        left, right = vm.cstring(a), vm.cstring(b)
+        return (left > right) - (left < right)
+    if name == 'strxfrm_l':
+        data = vm.cstring(b)
+        if c:
+            write(a, (data+b'\0')[:c])
+        return len(data)
+    if name in ('asprintf_l', 'vasprintf_l', 'asprintf', 'vasprintf'):
+        fmt, args = (c, d) if name.endswith('_l') else (b, c)
+        data = system.format(fmt, args if name.startswith('v') else vm.uc.reg_read(SP))
+        addr = system._malloc(len(data)+1)
+        write(addr, data+b'\0')
+        system.put(a, 'Q', addr)
+        return len(data)
+    if name in ('___mb_cur_max', '___mb_cur_max_l'):
+        return 4
+    if name in ('mbsrtowcs_l', 'mbsnrtowcs_l', 'wcsrtombs_l', 'wcsnrtombs_l'):
+        wide = name.startswith('wcs')
+        limit, count = (c, d) if name[3] == 'n' else (1 << 22, c)
+        ptr = system.get(b)
+        consumed = made = 0
+        while consumed < min(limit, 1 << 22) and (not a or made < count):
+            addr = ptr + consumed*(4 if wide else 1)
+            unit = system.get(addr, 'I' if wide else 'B')
+            if not unit:
+                if a:
+                    write(a + made*(1 if wide else 4), bytes(1 if wide else 4))
+                    system.put(b, 'Q', 0)
+                return made
+            try:
+                if wide:
+                    size, raw = 1, chr(unit).encode()
+                else:
+                    size = 1 if unit < 128 else 2 if unit < 224 else 3 if unit < 240 else 4
+                    if consumed + size > limit:
+                        break
+                    raw = struct.pack('<I', ord(bytes(read(addr, size)).decode()))
+            except (ValueError, TypeError, OverflowError):
+                if a:
+                    system.put(b, 'Q', addr)
+                return system.fail(92)
+            width = len(raw) if wide else 1
+            if a:
+                if made + width > count:
+                    break
+                write(a + made*(1 if wide else 4), raw)
+            made += width
+            consumed += size
+        if a:
+            system.put(b, 'Q', ptr + consumed*(4 if wide else 1))
+        return made
+    if name in ('mbtowc', 'mbtowc_l', 'mbrtowc', 'mbrtowc_l', 'mbrlen_l'):
+        if name == 'mbrlen_l':
+            a, b, c = 0, a, b
+        if not b:
+            return 0
+        if not c:
+            return -2 if name.startswith('mbr') else system.fail(92)
+        first = read(b, 1)[0]
+        width = 1 if first < 128 else 2 if first <= 223 else 3 if first <= 239 else 4
+        if width > c:
+            return -2 if name.startswith('mbr') else system.fail(92)
+        try:
+            char = bytes(read(b, width)).decode('utf-8')
+        except UnicodeError:
+            return system.fail(92)
+        if a:
+            system.put(a, 'I', ord(char))
+        return width if first else 0
+    if name in ('wctomb', 'wcrtomb_l'):
+        if not a:
+            return int(name == 'wcrtomb_l')
+        try:
+            raw = chr(b & 0xffffffff).encode('utf-8')
+        except ValueError:
+            return system.fail(92)
+        write(a, raw)
+        return len(raw)
+    if name in ('btowc_l', 'wctob_l'):
+        return a if a < 128 else -1
+    if name in ('__tolower', '___tolower_l'):
+        return a + 32 if 65 <= a <= 90 else a
+    if name in ('__toupper', '___toupper_l'):
+        return a - 32 if 97 <= a <= 122 else a
+    if name in ('strcspn', 'strspn'):
+        data = vm.cstring(a)
+        chars = set(vm.cstring(b))
+        return next((i for i, byte in enumerate(data) if (byte in chars) == (name == 'strcspn')), len(data))
+    if name == 'strdup':
+        raw = vm.cstring(a) + b'\0'
+        p = system._malloc(len(raw))
+        write(p, raw)
+        return p
+    if name == 'strnlen':
+        require(b <= 64 << 20, 'oversized strnlen')
+        offset = 0
+        while offset < b:
+            block = read(a + offset, min(4096 - ((a+offset) & 4095), b - offset))
+            end = block.find(0)
+            if end >= 0:
+                return offset + end
+            offset += len(block)
+        return b
+    if name in ('strlcpy', 'strlcat', '__strlcpy_chk', '__strlcat_chk', '__strncpy_chk', '__memmove_chk'):
+        require(c <= 64 << 20 and (not name.endswith('_chk') or c <= d), 'checked memory operation overflow')
+        if name == '__memmove_chk':
+            vm.copy_memory(a, b, c)
+            return a
+        if name == '__strncpy_chk':
+            return system.call('strncpy', a, b, c, d, e, f, g, h)
+        src = vm.cstring(b)
+        length = call(system, 'strnlen', a, c, 0, 0, 0, 0, 0, 0) if 'cat' in name else 0
+        if length < c:
+            write(a + length, src[:c - length - 1] + b'\0')
+        return length + len(src)
+    raise NotImplementedError(name)

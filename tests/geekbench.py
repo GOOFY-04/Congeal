@@ -1,0 +1,231 @@
+"""Integration test of the public launcher with a separately obtained Mac app.
+
+Only this test knows about Geekbench. Results contain no raw console text,
+input paths, arguments, license data, hardware serials or submission URLs.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+INPUTS = {
+    '6.7.1': {
+        'geekbench6': 'f82d24a42623019d4c1b349636278409b271e4384ffbb1293d6072dd90a1895c',
+        'geekbench_aarch64': 'eadf81b27b00db097785f798b25019a0529d86b4521217f3141d59970be1e9be',
+        'geekbench-workload.plar': '9c31be18bc5fd6aad6e8992c1c84562596d49f291140816626719027b563e614',
+        'geekbench.plar': '37147119620bd912d4140478f46faf9ed89b63281866d7c977765949c1edc2b3',
+    },
+    '7.1.0': {
+        'geekbench7': '9b94cac80170812d8d1f2429c1c4879a209eba5e7ef1c207ef3b16f89610204b',
+        'geekbench_aarch64': '3a6ce8c66aaa6047f05147baf5963a947c5938518faaa1bf09fca0a05d1118f6',
+        'geekbench-workload.plxr': '0f7f578005775cb934272c0bf4837f730e680d66891d56764d0ebb2f1adb2bcf',
+        'geekbench.plxr': 'a390a930275370c3c9db690e43f159593b0a204e01714102cab2aa4189f36bd1',
+    },
+}
+PARENT = {
+    '6.7.1': 'b6cdffb58f336a5339ebddfee62ea32416fa181fd4b21690519ef456130a07d4',
+    '7.1.0': 'e260038905e113ae825af32bf47330cc3ce461cdfecc38721826dc2b81e491b9',
+}
+WORKLOADS = {
+    '6.7.1': ['Background Blur', 'Face Detection', 'Horizon Detection', 'Edge Detection',
+              'Gaussian Blur', 'Feature Matching', 'Stereo Matching', 'Particle Physics'],
+    '7.1.0': ['Background Blur', 'Face Tracking', 'Super Resolution', 'Horizon Detection',
+              'Photo Filter', 'Video Filter', 'RAW', 'Feature Matching', 'Path Tracer',
+              'Particle Physics', 'Fluid Simulation'],
+}
+
+
+def check(condition, why):
+    if not condition:
+        raise ValueError(why)
+
+
+def verify_inputs(root, version):
+    check(version in INPUTS, 'unsupported test fixture version')
+    for name, expected in INPUTS[version].items():
+        with (root/'Resources'/name).open('rb') as file:
+            actual = hashlib.file_digest(file, 'sha256').hexdigest()
+        check(actual == expected, 'fixture digest mismatch for ' + name)
+
+
+def summarize(version, report, console, benchmark):
+    """Preserve a stopped execution even if it never reaches Metal enumeration."""
+    try:
+        return _summarize(version, report, console, benchmark)
+    except (KeyError, ValueError):
+        if report.get('status') != 'blocked' or not report.get('stop'):
+            raise
+        return dict(version=version, cleanExit=False, mode='benchmark' if benchmark else 'list',
+                    exitCode=None, exitPropagated=False, score=None, outcome='incomplete')
+
+
+def _summarize(version, report, console, benchmark):
+    check(report['backend'] == 'Vulkan' and report['guestNetwork'] is False,
+          'expected isolated Vulkan guest')
+    check(len(report['processes']) == 2, 'launcher did not start exactly one worker')
+    parent, worker = report['processes']
+    check(worker['parent'] == parent['pid'] and parent['parent'] is None,
+          'unexpected guest process tree')
+    check(parent['arm64Sha256'] == PARENT[version] and
+          worker['arm64Sha256'] == INPUTS[version]['geekbench_aarch64'], 'unexpected ARM64 images')
+    check(parent['enteredMain'] and worker['enteredMain'] and
+          parent['forkRequests'] == parent['execRequests'] == parent['waits'] == 1,
+          'guest launcher did not use fork, exec and wait')
+    check(worker['deviceEnumerations'] > 0 and worker['device'] and
+          worker['device'].encode() in console and b'Metal' in console, 'Metal device was not reported')
+    check(not parent['outputBytes'] and worker['outputBytes'] == len(console),
+          'stdout does not match the worker checkpoints')
+    exited = report.get('status') == 'guest-exited'
+    exit_code = report.get('exitCode')
+    consistent = (exited and type(exit_code) is int and 0 <= exit_code <= 255
+                  and parent.get('exitCode') == worker.get('exitCode') == exit_code
+                  and parent.get('childExitCodes') == [exit_code])
+    clean = consistent and exit_code == 0
+    details = dict(version=version, cleanExit=clean, mode='benchmark' if benchmark else 'list',
+                   device=worker['device'], gpuDispatches=worker['dispatches'], score=None,
+                   exitCode=exit_code, exitPropagated=consistent)
+    if not benchmark:
+        check(clean and not worker['dispatches'] and not worker['computePipelines'],
+              'device enumeration must exit cleanly without workloads')
+        details.update(outcome='device-listed')
+        return details
+
+    checkpoints = {item['bytes']: item for item in worker.get('checkpoints', [])}
+    lines, stages, pos = console.splitlines(keepends=True), [], 0
+    result_stage = False
+    unexpected = 0
+    for raw in lines:
+        pos += len(raw)
+        line = raw.strip().decode('utf-8', errors='replace')
+        if line.startswith('Running '):
+            name = line[len('Running '):].strip()
+            if name not in WORKLOADS[version] or pos not in checkpoints:
+                unexpected += 1
+                continue
+            stages.append(dict(workload=name, begin=checkpoints[pos]['dispatches']))
+        if len(stages) == len(WORKLOADS[version]) and re.match(
+                r'^(Uploading (?:results|the results)|Benchmark (?:complete|finished))\b', line, re.I):
+            result_stage = True
+        # Never treat a subtest, iteration count or estimated throughput as a score.
+        score = re.fullmatch(r'Metal Score\s*:?\s+([1-9]\d{0,8})', line)
+        if score and clean and len(stages) == len(WORKLOADS[version]):
+            details['score'] = int(score.group(1))
+    for i, item in enumerate(stages):
+        stop = stages[i+1]['begin'] if i+1 < len(stages) else worker['dispatches']
+        item['dispatches'] = stop - item['begin']
+        del item['begin']
+    full = (not unexpected and [s['workload'] for s in stages] == WORKLOADS[version]
+            and all(s['dispatches'] > 0 for s in stages)
+            and (result_stage or details['score'] is not None)
+            and worker['computePipelines'] > 0 and worker['submissions'] > 0
+            and not worker['pipelineFailures'] and not worker['versionFallbacks']
+            and worker['acceptedLibraries'] == worker['mslRequests'] > 0)
+    if not full:
+        details['score'] = None
+    offline = bool(worker.get('deniedNetworkCalls')) and result_stage
+    details.update(stages=stages, unverifiedStages=unexpected, reachedResults=result_stage,
+                   offlineRequest=offline, outcome=(
+        'score-reported' if details['score'] is not None else
+        'workloads-complete-offline' if full and offline and consistent else
+        'workloads-complete-no-score' if full else 'incomplete'))
+    return details
+
+
+def capture(args, version, timeout, progress):
+    # Keep raw output private even on a guest failure. The same bytes are
+    # compared against the launcher's byte offsets when the worker exits.
+    start = time.monotonic()
+    console = bytearray()
+    names = {b'Running ' + name.encode() for name in WORKLOADS[version]}
+
+    def listen(pipe, guest):
+        for line in pipe:
+            if guest:
+                console.extend(line)
+                if progress and line.strip() in names:
+                    print(f'{time.monotonic()-start:.1f}s | {line.strip().decode()}', file=sys.stderr, flush=True)
+            elif progress:
+                match = re.match(rb'Congeal \| pid (\d+) \| ([\d.]+)s \| (\d+) threads \| (\d+) events \| '
+                                 rb'(\d+) dispatches \| \d+ draws \| ([\d.]+)s backend', line)
+                if match:
+                    pid, seconds, threads, events, dispatches, backend = (s.decode() for s in match.groups())
+                    print(f'{seconds}s | pid {pid} | {threads} threads | {events} events | '
+                          f'{dispatches} dispatches | {backend}s backend', file=sys.stderr, flush=True)
+
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=ROOT) as process:
+        readers = [threading.Thread(target=listen, args=(pipe, guest))
+                   for pipe, guest in [(process.stdout, True), (process.stderr, False)]]
+        for thread in readers:
+            thread.start()
+        try:
+            code = process.wait(timeout=timeout+120)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            for thread in readers:
+                thread.join()
+    return code, bytes(console)
+
+
+def run(opts):
+    check(1 <= opts.timeout <= 86400 and 0 <= opts.progress <= 3600, 'invalid timeout or progress interval')
+    root = opts.app.resolve(strict=True)/'Contents'
+    version = plistlib.loads((root/'Info.plist').read_bytes())['CFBundleShortVersionString']
+    verify_inputs(root, version)
+    if opts.save:
+        dest = opts.save.resolve()
+        check(dest.suffix == '.json' and not any(p.suffix.lower() == '.app' for p in dest.parents)
+              and not opts.save.is_symlink() and not dest.exists(),
+              'choose a new JSON output file outside application bundles')
+    with tempfile.TemporaryDirectory() as td:
+        report = Path(td)/'execution.json'
+        args = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run',
+                '--cli', '--gpu', opts.gpu, '--checkpoints',
+                *(['--digest-readbacks'] if opts.digest_readbacks else []),
+                '--timeout', str(opts.timeout), '--progress', str(opts.progress),
+                '--report', str(report), str(root.parent), '--']
+        args.extend(['--gpu', 'Metal'] if opts.benchmark else ['--gpu-list'])
+        code, output = capture(args, version, opts.timeout, opts.progress)
+        check(report.is_file(), 'no launcher report')
+        data = json.loads(report.read_text(encoding='utf-8'))
+    verify_inputs(root, version)
+    details = summarize(version, data, output, opts.benchmark)
+    check(data.get('status') != 'guest-exited' or data.get('exitCode') == code,
+          'inconsistent exit codes')
+    print(json.dumps(details, indent=2))
+    if data.get('stop'):
+        stop = data['stop']
+        print('Guest stop', stop['kind'], stop.get('symbol', stop.get('lastSelector', '')))
+    if opts.save:
+        opts.save.parent.mkdir(exist_ok=True, parents=True)
+        with opts.save.open('x', encoding='utf-8') as out:
+            json.dump(dict(check=details, execution=data, sha256=INPUTS[version]), out, indent=2)
+            out.write('\n')
+    if not details['exitPropagated'] or details['outcome'] == 'incomplete':
+        return 1
+    return 0 if details['cleanExit'] or details['outcome'] == 'workloads-complete-offline' else 1
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('app', type=Path)
+    p.add_argument('--gpu', default='')
+    p.add_argument('--benchmark', action='store_true', help='run the Metal workloads, offline')
+    p.add_argument('--digest-readbacks', action='store_true', help='hash managed buffer readbacks')
+    p.add_argument('--timeout', type=int, default=10800)
+    p.add_argument('--progress', type=int, default=0, help='report safe milestones to stderr every N seconds')
+    p.add_argument('--save', type=Path, help='create a new local JSON report')
+    try:
+        raise SystemExit(run(p.parse_args()))
+    except (ValueError, KeyError, OSError, subprocess.TimeoutExpired) as e:
+        print('FAIL', str(e) if type(e) is ValueError else type(e).__name__, file=sys.stderr)
+        raise SystemExit(1)

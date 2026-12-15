@@ -82,6 +82,7 @@ class PipelineABI:
         self.lib = None
         self.pipelines = {}
         self.compute = {}
+        self.compute_count = 0
         self.samplers = {}
         self._owned = {}
 
@@ -116,14 +117,22 @@ class PipelineABI:
         if old:
             self.vm.ref(old, -1)
 
+    def release(self, ptr):
+        for states in (self.pipelines, self.samplers, self.compute):
+            handle = states.pop(ptr, None)
+            if handle:
+                self.vm.metal.destroy(handle)
+        for key in [key for key in self._owned if key[0] == ptr]:
+            self.vm.ref(self._owned.pop(key), -1)
+
     def close(self):
         for states in (self.pipelines, self.samplers, self.compute):
             for handle in states.values():
                 self.vm.metal.destroy(handle)
             states.clear()
-        for ptr in self._owned.values():
+        owned, self._owned = self._owned, {}
+        for ptr in owned.values():
             self.vm.ref(ptr, -1)
-        self._owned.clear()
 
     def _array(self, descriptor, kind, name):
         if name not in descriptor:
@@ -280,6 +289,7 @@ class PipelineABI:
         self._retain(ptr,'device',device)
         self._retain(ptr,'label',desc.get('label',0))
         self.compute[ptr]=h
+        self.compute_count += 1
         if error:vm.abi.put(error,'Q',0)
         vm.trace.append('Metal compute pipeline ready: '+vm.metal_functions[fn])
         return ptr
@@ -335,6 +345,23 @@ class PipelineABI:
         if not obj:
             return NotImplemented
         kind, value, _ = obj
+        if kind in ('MTLFunction', 'MTLFunctionConstantValues', 'MTLFunctionConstant',
+                    'MTLBinding', 'MTLComputePipelineReflection', 'MTLLibrary') or (
+                kind == 'Class' and value == 'MTLFunctionConstantValues'):
+            import reflection
+            reply = reflection.send(vm, p, kind, value, op, args)
+            if reply is not NotImplemented:
+                return reply
+        if kind.startswith('MTL') and kind not in DEFAULTS and op in ('setLabel:', 'label'):
+            if op == 'label':
+                return vm.metal_labels.get(p, 0)
+            if args[0]:
+                vm.handle(args[0], 'NSString')
+            old = vm.metal_labels.pop(p, 0)
+            if args[0]:
+                vm.metal_labels[p] = vm.ref(args[0], 1)
+            vm.ref(old, -1)
+            return 0
         if kind == 'Class' and value in DEFAULTS and op in ('new', 'alloc', 'vertexDescriptor'):
             if op == 'vertexDescriptor' and value != VERTEX:
                 return NotImplemented
@@ -345,8 +372,14 @@ class PipelineABI:
         if kind == 'MTLDevice':
             if op=='newComputePipelineStateWithDescriptor:options:reflection:error:':
                 desc,options,reflection,error=args[:4]
-                require(not options and not reflection,'compute reflection unavailable')
-                return self._compute(p,vm.handle(desc,COMPUTE),error)
+                require(not (options & ~3),'unsupported compute pipeline options')
+                descriptor=vm.handle(desc,COMPUTE)
+                result=self._compute(p,descriptor,error)
+                if reflection:
+                    from reflection import binding_list
+                    info=binding_list(vm,descriptor['computeFunction']) if result and options else 0
+                    vm.abi.put(reflection,'Q',info)
+                return result
             if op=='newComputePipelineStateWithFunction:error:':
                 return self._compute(p,dict(computeFunction=args[0]),args[1])
             if op == 'newRenderPipelineStateWithDescriptor:error:':
@@ -360,6 +393,7 @@ class PipelineABI:
             if op == 'newDepthStencilStateWithDescriptor:':
                 return self._depth(p, args[0])
         if kind=='MTLComputePipelineState' and op in value:return value[op]
+        if kind=='MTLComputePipelineState' and op=='supportIndirectCommandBuffers':return 0
         if kind in ('MTLRenderPipelineState', 'MTLSamplerState', 'MTLDepthStencilState'):
             return value[op] if op in ('label', 'device') else NotImplemented
         if kind in (ATTR + 'Array', LAYOUT + 'Array', COLOR + 'Array'):

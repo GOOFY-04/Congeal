@@ -17,7 +17,7 @@ ASYNC = ('$sSo17OS_dispatch_queueC8DispatchE5async5group3qos5flags7executey'
 
 class Blocks:
     functions = ('_Block_copy','_Block_release','_Block_object_assign','_Block_object_dispose',
-                 'lab_copy_done','lab_metal_next','dispatch_sync',AFTER,ASYNC)
+                 'lab_copy_done','lab_metal_next','lab_deallocator_next','dispatch_sync',AFTER,ASYNC)
 
     def __init__(self, vm):
         self.vm = vm
@@ -25,6 +25,8 @@ class Blocks:
         self.heap_class = vm.alloc(32)
         self.global_class = vm.alloc(32)
         self.metal_stack=[]
+        self.deallocators = []
+        self.releasing = []
         self.byrefs={}
         self.copies = {}
         self.continuations = []
@@ -38,6 +40,7 @@ class Blocks:
         stubs['__NSConcreteStackBlock'] = self.stack_class
         stubs['__NSConcreteGlobalBlock']=self.global_class
         self.next_handler=stubs['_lab_metal_next']
+        self.next_deallocator=stubs['_lab_deallocator_next']
         self.resume = stubs['_lab_copy_done']
 
     def copy_block(self,a):
@@ -56,6 +59,29 @@ class Blocks:
             vm.uc.reg_write(LR,self.resume)
             return dst,vm.branch(get(desc+16),dst,a)
         return dst,0
+
+    def drain_deallocators(self):
+        # Invocations run as guest ARM64. Preserve the return value and PC
+        # of the import which dropped the last resource reference.
+        vm = self.vm
+        pending, self.deallocators = self.deallocators, []
+        work = deque((item, invoke) for item in pending for invoke in (True, False))
+        self.releasing.append((vm.uc.context_save(), work))
+        return self._deallocate()
+
+    def _deallocate(self):
+        context, work = self.releasing[-1]
+        vm = self.vm
+        while work:
+            (block, addr, size), invoke = work.popleft()
+            vm.uc.reg_write(LR, self.next_deallocator)
+            if invoke:
+                return vm.branch(vm.abi.get(block + 16), block, addr, size)
+            if self._release(block) is None:
+                return None
+        self.releasing.pop()
+        vm.uc.context_restore(context)
+        return None
 
     def handlers(self,cmd,blocks):
         # The Vulkan work has completed. Run both queues in registration
@@ -105,6 +131,7 @@ class Blocks:
         vm = self.vm
         get, put = vm.abi.get, vm.abi.put
         if name=='lab_metal_next':return self._advance()
+        if name=='lab_deallocator_next':return self._deallocate()
         if name=='_Block_object_assign':
             if c&255==8:
                 # __block fields contain a forwarding pointer. The first

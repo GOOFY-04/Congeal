@@ -37,7 +37,9 @@ class Guest(Darwin):
         self.extension.vm = self
         self.extension.get = SwiftABI.get.__get__(self)
         # Only the import entries are under test. Ignore data bindings.
-        self.stdout_file = self.extension.stderr = 0
+        self.stdout_file = self.extension.stderr = self.extension.stdin = 0
+        self.objects = {}
+        self.callbacks = SimpleNamespace(deallocators=[])
         self.objc = SimpleNamespace(cls=lambda _: 0)
         self.kit = SimpleNamespace(nsstring=lambda _: 0)
         self.alloc = self.bytes = lambda _: 0

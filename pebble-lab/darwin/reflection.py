@@ -1,0 +1,126 @@
+"""Bridge Metal reflection to the same native descriptor used for dispatch."""
+import ctypes as ct
+
+from image import require
+
+P, U, N = ct.c_void_p, ct.c_uint32, ct.c_size_t
+
+
+class Row(ct.Structure):
+    _fields_ = [('name', ct.c_char*256), ('index', U), ('type', U), ('access', U), ('flags', U)]
+
+
+class Constant(ct.Structure):
+    _fields_ = [('name', ct.c_char_p), ('index', U), ('type', U), ('bytes', ct.c_char_p), ('size', N)]
+
+
+def _api(vm):
+    lib = vm.metal.lib
+    if not hasattr(lib, 'rm_reflect_function'):
+        raise NotImplementedError('rebuild the Vulkan backend for AIR reflection')
+    lib.rm_reflect_function.argtypes = [P, U, ct.POINTER(Row), N]
+    lib.rm_reflect_function.restype = ct.c_int32
+    lib.rm_specialize_function.argtypes = [P, ct.POINTER(Constant), N]
+    lib.rm_specialize_function.restype = P
+    return lib
+
+
+def reflect(vm, fn, query):
+    native = vm.handle(fn, 'MTLFunction')
+    lib = _api(vm)
+    rows = (Row * (0 if query == 0 else 1024))()
+    n = lib.rm_reflect_function(native, query, rows, len(rows))
+    if n < 0:
+        raise NotImplementedError('AIR reflection: ' + vm.metal.last_error().decode(errors='replace')[:512])
+    if not query:
+        return n
+    require(n <= len(rows), 'invalid AIR reflection count')
+    return [dict(name=r.name.decode(), index=r.index, type=r.type, access=r.access,
+                 flags=r.flags) for r in rows[:n]]
+
+
+def binding_list(vm, function):
+    objects = []
+    for item in reflect(vm, function, 2):
+        item.update(isUsed=item['flags'] & 1, isArgument=(item['flags'] >> 1) & 1)
+        objects.append(vm.obj('MTLBinding', item))
+    array = vm.objc.array_taking_ownership(objects)
+    result = vm.obj('MTLComputePipelineReflection', dict(bindings=array, arguments=array), True)
+    vm.objc.owned_arrays[result] = (array,)
+    return result
+
+
+def _size(ty):
+    for scalar, size in ((3,4), (16,2), (29,4), (33,4), (37,2), (41,2), (45,1),
+                         (49,1), (53,1), (81,8), (85,8)):
+        if scalar <= ty < scalar + 4:
+            return size * (1+ty-scalar)
+    raise NotImplementedError('Metal function constant type ' + str(ty))
+
+
+def _specialize(vm, library, args):
+    name, values, error = args[:3]
+    base = vm.message(library, vm.objc.sel('newFunctionWithName:'), name, 0)
+    if not base:
+        return 0
+    try:
+        inputs = vm.handle(values, 'MTLFunctionConstantValues') if values else {}
+        rows = (Constant * len(inputs))()
+        for i, (k, (ty, data)) in enumerate(inputs.items()):
+            rows[i] = Constant(k.encode() if isinstance(k, str) else None, k if isinstance(k, int) else 0,
+                               ty, data, len(data))
+        lib = _api(vm)
+        native = lib.rm_specialize_function(vm.handle(base, 'MTLFunction'), rows, len(rows))
+        if not native:
+            if error:
+                vm.abi.put(error, 'Q', vm.obj('NSError', dict(domain='MTLLibraryErrorDomain', code=3,
+                           reason=vm.metal.last_error().decode(errors='replace')[:512]), True))
+            return 0
+        result = vm.obj('MTLFunction', native)
+        vm.metal_functions[result] = vm.metal_functions[base]
+        if base in vm.function_records:
+            vm.function_records[result] = vm.function_records[base]
+        if error:
+            vm.abi.put(error, 'Q', 0)
+        return result
+    finally:
+        vm.ref(base, -1)
+
+
+def send(vm, receiver, kind, value, op, args):
+    if kind == 'MTLFunction':
+        if op == 'functionConstantsDictionary':
+            items = {}
+            for item in reflect(vm, receiver, 1):
+                item['required'] = item['flags'] & 1
+                items[item['name']] = vm.obj('MTLFunctionConstant', item)
+            result = vm.obj('NSDictionary', items, True)
+            vm.objc.owned_arrays[result] = tuple(items.values())
+            return result
+        if op == 'functionType':
+            return reflect(vm, receiver, 0)
+        if op == 'name':
+            return vm.kit.nsstring(vm.metal_functions[receiver], True)
+    if kind == 'MTLLibrary' and op == 'newFunctionWithName:constantValues:error:':
+        return _specialize(vm, receiver, args)
+    if kind in ('MTLComputePipelineReflection', 'MTLBinding', 'MTLFunctionConstant') and op in value:
+        return vm.kit.nsstring(value[op], True) if op == 'name' else value[op]
+    if kind == 'Class' and value == 'MTLFunctionConstantValues' and op in ('new', 'alloc'):
+        return vm.obj(value, {})
+    if kind == 'MTLFunctionConstantValues':
+        if op == 'init':
+            vm.objects[receiver][1] = {}
+            return receiver
+        if op == 'reset':
+            value.clear()
+            return 0
+        if op in ('setConstantValue:type:withName:', 'setConstantValue:type:atIndex:'):
+            addr, ty, key = args[:3]
+            if op.endswith('withName:'):
+                key = vm.handle(key, 'NSString')
+            else:
+                require(key < 65536, 'Metal constant index')
+            require(addr and len(value) < 1024, 'invalid function constant')
+            value[key] = (ty, bytes(vm.uc.mem_read(addr, _size(ty))))
+            return 0
+    return NotImplemented

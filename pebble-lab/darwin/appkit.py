@@ -89,6 +89,7 @@ class AppKit:
     classes = frozenset("""
         NSApplication NSMenu NSMenuItem NSString NSWindow NSNotification
         NSProcessInfo NSLock NSBundle NSDictionary NSArray NSNumber AVAudioEngine
+        NSSet NSMutableSet
         NSDateFormatter NSRunLoop NSRegularExpression NSTextCheckingResult NSEvent NSCursor
         NSRunningApplication NSScreen NSNotificationCenter NSView CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions NSBitmapImageRep NSImage
@@ -128,7 +129,7 @@ class AppKit:
             value = dict(title='', keyEquivalent='', action=0, submenu=0, separator=False)
         elif kind == 'NSString':
             value = ''
-        elif kind == 'NSArray':
+        elif kind in ('NSArray', 'NSSet', 'NSMutableSet'):
             value = []
         elif kind == 'NSLock':
             value = dict(locked=False)
@@ -244,6 +245,8 @@ class AppKit:
             return self._new(name, auto=True)
         if name == 'NSArray' and op == 'array':
             return self._new(name, auto=True)
+        if name in ('NSSet','NSMutableSet') and op in ('set','setWithCapacity:'):
+            return self._new(name, [], True)
         return NotImplemented
 
     def _app(self, p, v, op, a):
@@ -412,6 +415,15 @@ class AppKit:
         if kind == 'Class':
             if name == 'NSString' and op == 'stringWithUTF8String:':
                 return self.nsstring(self.vm.text(a,4<<20), True)
+            if name == 'NSString' and op in ('stringWithCString:', 'stringWithCString:encoding:'):
+                encoding = 4 if op == 'stringWithCString:' else b
+                codec = {1:'ascii', 4:'utf-8', 5:'latin-1', 30:'mac-roman'}.get(encoding)
+                if codec and a:
+                    try:
+                        return self.nsstring(self.vm.cstring(a).decode(codec), True)
+                    except UnicodeError:
+                        pass
+                return 0
             return self._class(p, name, op)
         if v is None:
             self._initialize(p,kind)
@@ -547,6 +559,30 @@ class AppKit:
             if op in ('object', 'userInfo'):
                 return v[op]
         if kind == 'NSProcessInfo':
+            if op == 'thermalState' and self.vm.extension:
+                return 0  # No thermal notifications in user mode.
+            if op == 'isOperatingSystemAtLeastVersion:' and self.vm.extension:
+                return int((13, 0, 0) >= struct.unpack('<3q', self.vm.uc.mem_read(a, 24)))
+            if op == 'operatingSystemVersionString' and self.vm.extension:
+                return self.nsstring('Version 13.0 (Congeal on Windows x64)', True)
+            if op == 'operatingSystemVersion' and self.vm.extension:
+                from unicorn.arm64_const import UC_ARM64_REG_X8
+                self.vm.abi.put(self.vm.uc.reg_read(UC_ARM64_REG_X8), '3q', 13, 0, 0)
+                return 0
+            if op == 'physicalMemory' and self.vm.extension:
+                return self.vm.heap_limit
+            if op in ('processorCount', 'activeProcessorCount') and self.vm.extension:
+                return 1  # Guest threads run cooperatively.
+            if getattr(self.vm.extension, 'process_files', False):
+                if op == 'arguments':
+                    items = (self.nsstring(arg) for arg in self.vm.argv)
+                    return self.vm.autorelease(self.objc.array_taking_ownership(items))
+                if op == 'environment':
+                    return self._new('NSDictionary', self.vm.extension.env.copy(), True)
+                if op == 'processIdentifier':
+                    return self.vm.extension.pid
+                if op == 'processName':
+                    return self.nsstring(self.vm.extension.executable.rsplit('/', 1)[-1], True)
             if op == 'environment':
                 return self._new('NSDictionary', self.env.copy(), True)
             if op == 'processName':
@@ -566,17 +602,49 @@ class AppKit:
                 return int(self.vm.objects.get(a, [None, None])[:2] == ['NSString', v])
             if op in ('copy', 'copyWithZone:'):
                 return self.vm.ref(p, 1)
-        if kind in ('NSDictionary', 'NSArray') and op == 'count':
+        if kind in ('NSSet', 'NSMutableSet'):
+            if op == 'initWithCapacity:':
+                return p
+            if op == 'allObjects':
+                return self.vm.autorelease(self.objc.array_taking_ownership(
+                    [self.vm.ref(item, 1) for item in v]))
+            if op in ('member:', 'containsObject:', 'addObject:', 'removeObject:', 'removeAllObjects'):
+                def key(obj):
+                    item = self.vm.objects.get(obj)
+                    return tuple(item[:2]) if item and item[0] in ('NSString','NSNumber') else obj
+                found = 0 if op=='removeAllObjects' else next(
+                    (item for item in v if key(item) == key(a)), 0)
+                if op == 'member:':
+                    return found
+                if op == 'containsObject:':
+                    return int(bool(found))
+                require(kind == 'NSMutableSet', 'mutation of immutable set')
+                if op == 'addObject:' and not found:
+                    require(a and len(v)<65536, 'invalid set insert')
+                    v.append(self.vm.ref(a, 1))
+                elif op == 'removeObject:' and found:
+                    v.remove(found)
+                    self.vm.ref(found, -1)
+                elif op == 'removeAllObjects':
+                    while v:
+                        self.vm.ref(v.pop(), -1)
+                self.objc.owned_arrays[p] = v
+                return 0
+        if kind in ('NSDictionary', 'NSArray', 'NSSet', 'NSMutableSet') and op == 'count':
             return len(v)
-        if kind=='NSArray' and op=='countByEnumeratingWithState:objects:count:':
+        if kind in ('NSArray', 'NSDictionary', 'NSSet', 'NSMutableSet') and op=='countByEnumeratingWithState:objects:count:':
             start=self.vm.abi.get(a)
             n=min(c,max(0,len(v)-start))
             if n:
-                self.vm.abi.put(b,str(n)+'Q',*v[start:start+n])
+                items=(v[start:start+n] if kind!='NSDictionary' else
+                       [self.nsstring(k, True) for k in list(v)[start:start+n]])
+                self.vm.abi.put(b,str(n)+'Q',*items)
                 self.vm.abi.put(a,'QQQ',start+n,b,a+24)
             return n
         if kind == 'NSDictionary' and op in ('objectForKey:', 'objectForKeyedSubscript:'):
             key = self.string(a)
+            if key in v and isinstance(v[key], int) and v[key] in self.vm.objects:
+                return v[key]
             return self.nsstring(v[key], True) if key in v else 0
         if kind == 'NSArray' and op in ('objectAtIndex:', 'objectAtIndexedSubscript:'):
             require(0 <= a < len(v), 'invalid NSArray index')

@@ -19,6 +19,7 @@ class SchedulerGuest(Guest):
         super().__init__(fast, timed=timed, symbols=(
             'probe', 'usleep', 'strncmp', '__chkstk_darwin', 'malloc', 'free',
             '_Znwm', '_Znam', '_ZdlPv', '_ZdaPv',
+            'pthread_join', 'pthread_exit', 'pthread_cond_timedwait', 'pthread_cond_timedwait_relative_np',
         ))
         self.uc.mem_map(CODE, 4096, 5)
         self.pools = []
@@ -85,6 +86,40 @@ class SchedulerGuest(Guest):
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_single_thread_progress_does_not_reset_deadline(self):
+        vm = SchedulerGuest()
+        ticks = []
+        def tick():
+            ticks.append(time.monotonic())
+            return .015
+        vm.scheduler.progress = tick
+        with self.assertRaisesRegex((ValueError, RuntimeError), 'timeout'):
+            vm.scheduler.run(CODE + 192, RETURN, 100_000)
+        self.assertGreaterEqual(len(ticks), 2)
+        self.assertLess(ticks[-1] - ticks[0], .25)
+
+    def test_join_and_thread_result(self):
+        for timed in (False, True):
+            vm = SchedulerGuest(timed)
+            vm.worker(64, 6)
+            vm.uc.reg_write_batch([(X0, 2), (X0+1, RIGHT), (LR, RETURN)])
+            vm.scheduler.run(vm.stubs['_pthread_join'], RETURN, 1_000_000)
+            self.assertEqual(vm.uc.reg_read(X0), 0)
+            self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(RIGHT,8))[0], 13)
+            self.assertEqual(vm.scheduler.call('pthread_join', 2, 0, 0, 0), 3)
+            self.assertEqual(vm.scheduler.call('pthread_join', 1, 0, 0, 0), 11)
+
+    def test_timed_wait_relocks_mutex(self):
+        for timed in (False, True):
+            for name in ('pthread_cond_timedwait', 'pthread_cond_timedwait_relative_np'):
+                vm = SchedulerGuest(timed)
+                vm.uc.mem_write(LEFT, struct.pack('<qq', 0, 1_000_000))
+                vm.uc.reg_write_batch([(X0, 77), (X0+1, 88), (X0+2, LEFT), (LR, RETURN)])
+                vm.scheduler.mutex[88] = 1
+                vm.scheduler.run(vm.stubs['_'+name], RETURN, 1_000_000)
+                self.assertEqual(vm.scheduler.mutex[88], 1)
+                self.assertEqual(vm.uc.reg_read(X0), 60)
+
     def test_allocation_imports(self):
         for timed in (False, True):
             vm = SchedulerGuest(timed)

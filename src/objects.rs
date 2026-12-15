@@ -5,7 +5,7 @@ use std::{
     ptr,
     sync::{Arc, Mutex},
 };
-use translator::{library::Function, metal, pipeline as pipe};
+use translator::{metal, pipeline as pipe};
 
 /// Keep indices live for as long as their object can be reached from a GPU submission.
 struct Pool(Mutex<Vec<u32>>);
@@ -45,6 +45,7 @@ impl Drop for Lease {
 pub(crate) struct Context {
     pub dev: rt::Device,
     name: CString,
+    device_type: u32,
     compute_limits: [u32; 5],
     samplers: Arc<Pool>,
     textures: Arc<Pool>,
@@ -81,6 +82,7 @@ impl Context {
                 }
             };
             return Ok(Self {
+                device_type: props.device_type.as_raw() as u32,
                 compute_limits: [
                     props.limits.max_compute_work_group_size[0],
                     props.limits.max_compute_work_group_size[1],
@@ -104,7 +106,7 @@ pub(crate) enum Object {
     Device,
     Queue(rt::CommandQueue),
     Library(rt::Library),
-    Function(Function),
+    Function(Box<rt::FunctionDescriptor>),
     Buffer(rt::Buffer, rt::Block),
     Heap(rt::Block, u64),
     Texture(rt::Texture),
@@ -148,9 +150,7 @@ impl Handle {
         let Object::Function(f) = self.peer(p)? else {
             return Err("function required".into());
         };
-        Ok(rt::StageSource::Function(rt::FunctionDescriptor::new(
-            f.clone(),
-        )))
+        Ok(rt::StageSource::Function((**f).clone()))
     }
 }
 
@@ -163,6 +163,10 @@ pub extern "C" fn rm_device(index: i32) -> *mut Handle {
 #[no_mangle]
 pub unsafe extern "C" fn rm_name(h: H) -> *const c_char {
     ffi(ptr::null(), || Ok(get(h)?.ctx.name.as_ptr()))
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_device_type(h: H) -> u32 {
+    ffi(0, || Ok(get(h)?.ctx.device_type))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rm_device_compute_limit(h: H, which: u32) -> u32 {
@@ -261,10 +265,10 @@ pub unsafe extern "C" fn rm_function(h: H, name: *const c_char) -> *mut Handle {
         }
         Ok(pack(
             &h.ctx,
-            Object::Function(
+            Object::Function(Box::new(rt::FunctionDescriptor::new(
                 lib.function(CStr::from_ptr(name).to_str().map_err(describe)?)
                     .map_err(describe)?,
-            ),
+            ))),
         ))
     })
 }

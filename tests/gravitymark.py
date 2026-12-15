@@ -17,7 +17,8 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'target/gravitymark'
 sys.path.insert(0, str(ROOT / 'pebble-lab/darwin'))
-from runtime import Darwin, PC, BASE, HEAP  # noqa: E402
+from runtime import PC, BASE, HEAP  # noqa: E402
+from runner import open_guest  # noqa: E402
 from image import get, span, require  # noqa: E402
 from libsystem import LibSystem  # noqa: E402
 from PIL import Image  # noqa: E402
@@ -267,17 +268,12 @@ def run(args):
             require(archive.testzip() is None, 'resource CRC failed')
             archives[name] = len(archive.infolist())
     system = LibSystem(CWD, resources, timed_slices=args.timed_slices)
-    vm = Darwin(
-        contents / 'MacOS/GravityMark',
-        diagnostic=True,
+    vm = open_guest(
+        contents / 'MacOS/GravityMark', system,
         libraries=[contents / 'MacOS/libTellusim_arm64.dylib'],
-        extension=system,
-        runtime_compilation=True,
-        heap_limit=3 << 30, allocation_limit=512 << 20,
+        timeout=args.timeout, retry=args.retry_optimization,
         msl_ceiling=0x20003 if args.msl23 else None,
     )
-    vm.event_timeout = args.timeout * 1000000
-    vm.msl_retry = args.retry_optimization
     vm.msl_progress = True
     vm.metal_abi.max_buffer = 2 << 30
     vm.metal_abi.buffer_limit = 5 << 30

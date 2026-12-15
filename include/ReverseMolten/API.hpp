@@ -3,6 +3,17 @@
 #include <cstdint>
 
 struct RMHandle;
+struct RMReflection {
+    char name[256];
+    uint32_t index, type, access, flags;
+};
+struct RMConstant {
+    const char *name;
+    uint32_t index, type;
+    const uint8_t *bytes;
+    size_t size;
+};
+static_assert(sizeof(RMReflection) == 272 && sizeof(RMConstant) == 32);
 using RMRef = const RMHandle *;
 enum class RMOp : uint32_t {
 #define RM_OP(op, val) op = val,
@@ -33,6 +44,8 @@ extern "C" {
 const char *rm_last_error();
 RMHandle *rm_device(int32_t);
 const char *rm_name(RMRef);
+// VkPhysicalDeviceType, e.g. 1 for integrated, 2 for discrete.
+uint32_t rm_device_type(RMRef);
 // Workgroup size X, Y, Z, shared memory bytes, maximum invocations.
 uint32_t rm_device_compute_limit(RMRef, uint32_t);
 void rm_destroy(RMHandle *);
@@ -41,6 +54,11 @@ RMHandle *rm_buffer(RMRef, uint64_t, uint32_t, const void *);
 void *rm_contents(RMRef);
 RMHandle *rm_library(RMRef, const void *, size_t, uint32_t);
 RMHandle *rm_function(RMRef, const char *);
+// Query 0 returns MTLFunctionType. Queries 1 and 2 write function constants
+// and compute bindings, respectively. Return a count, or -1 on failure.
+// Constant flags bit 0 means required. Binding bits 0 and 1 mean used and argument.
+int32_t rm_reflect_function(RMRef, uint32_t query, RMReflection *, size_t capacity);
+RMHandle *rm_specialize_function(RMRef, const RMConstant *, size_t count);
 RMHandle *rm_pipeline(RMRef, RMRef, RMRef, const RMGraphics *);
 // With RMGraphics.pixel == 0, supply a depth format for depth-only rendering.
 // RMRecord.a is the optional color texture, b is the optional depth texture.

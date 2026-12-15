@@ -2,7 +2,7 @@
 
 Congeal is an experimental **Metal-to-Vulkan compatibility layer for Windows x64**. It runs selected Metal workloads on a local Vulkan GPU. A C++17 SDK lets you build a Windows application against a subset of Metal. A separate user-mode runtime can load a macOS ARM64 executable and route its Metal calls to the same GPU backend.
 
-The ARM64 path runs inside a Windows process without a macOS VM or a remote Mac. It currently supports specific test builds and is too slow for real-time gameplay.
+The ARM64 path runs inside a Windows process without a macOS VM or a remote Mac. The [launcher](docs/Launcher.md) accepts ARM64 executables and application bundles. Framework coverage is partial and real-time gameplay remains out of reach.
 
 [Try the SDK](#run-the-studio-example) · [Execution path](#how-it-works) · [Progress](#compatibility-progress) · [Native Metal comparison](docs/Differential.md) · [SDK reference](docs/SDK.md)
 
@@ -52,6 +52,8 @@ The ARM64 and GPU validation runs used Windows x64 and an RTX 4060 Laptop GPU. S
 | Workload | Verified | Current limit |
 | --- | --- | --- |
 | [Studio](examples/Studio.cpp) | A single command buffer uploads a palette, runs compute, renders a full-screen triangle and reads back the result. | Offscreen example using the C++ subset. |
+| [ARM64 launcher](docs/Launcher.md) | A standalone Mach-O and a two-process app bundle passed a Metal compute test. Both runs checked 4,096 values twice, including a four-byte CPU update, readback and callbacks. | Synchronous execution. The guest process model supports immediate fork, exec and wait inside a bundle. |
+| [Geekbench Metal](docs/Launcher.md#geekbench-metal) | The original macOS command-line launchers for 6.7.1 and 7.1.0 both enumerate the RTX 4060 Laptop GPU. Version 6.7.1 reached the results step after all eight workloads and 34,550 compute dispatches. | Guest networking is disabled. No score was submitted or inferred. |
 | [PongMetal](mng4060/README.md) | The Windows source port runs the Swift game logic and Metal shaders with keyboard controls, FXAA and SMAA. | A Win32 host supplies input and presentation. This test skips the ARM64 loader. |
 | [Indirect drawing](tests/indirect.cpp) and [multiple render targets](tests/mrt.cpp) | One million instances at 1920 × 1080 matched the reference pixel by pixel. The two-attachment test checks independent output and write masks. | Focused GPU tests. They do not measure GravityMark performance. |
 | [AIR resource handles](tests/handle_joins.metal) | Texture selection, indexed arrays and control-flow joins pass targeted checks. A 128-vector test matched expected values on Vulkan and on an Apple M3 with native Metal using MSL 2.3 and 3.0. | Some resource patterns remain unsupported. Full argument buffer and Metal 3 coverage is pending. |
@@ -97,6 +99,7 @@ Congeal retains the `ReverseMolten` CMake package, library filenames and `rm_*` 
 
 Use trusted inputs only. The runtime executes guest code in the host process and provides no security isolation.
 
+- **Command-line applications** use [one launcher](docs/Launcher.md) for bundle discovery, GPU selection, guest arguments and reports. After [setup](docs/Launcher.md#setup), run `.\congeal.cmd devices` and `.\congeal.cmd inspect "Example.app"`. For a matching CLI companion, try `.\congeal.cmd run --cli "Example.app" -- --help`.
 - **Pebble** requires the exact tested executable, matching shaders, Windows Swift libraries and Python dependencies. The [build recipe](pebble-lab/ci/pebble.yml) pins the upstream source. A fresh build can produce a different executable hash. Review the [launcher checks](pebble-lab/darwin/launch.py) and [setup notes (中文)](pebble-lab/ARM64.md) before running it.
 - **GravityMark** requires your own copy of the macOS 1.89 application. The [test notes (中文)](GRAVITYMARK.md) explain strict mode, the MSL compatibility option and how to interpret the captured frames.
 

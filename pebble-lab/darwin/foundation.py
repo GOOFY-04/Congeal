@@ -253,8 +253,12 @@ class Foundation:
         self.vm.stdout.extend(data)
         return 0
 
-    @staticmethod
-    def _path(path):
+    def _path(self, path):
+        system = getattr(self.vm, 'extension', None)
+        if getattr(system, 'process_files', False):
+            require(len(path) <= 4096 and not any(ch in path for ch in '\0\\:'),
+                    'invalid guest path')
+            return posixpath.normpath(posixpath.join(system.cwd, path))
         if path in BUNDLE_DIRS or path == PROGRAM:
             return path
         # bundleResourcePath also tries ancestor/packaging/<filename> while
@@ -271,6 +275,21 @@ class Foundation:
         return self._path(self.vm.handle(self._read(address), 'NSURL'))
 
     def _file(self, path):
+        system = getattr(self.vm, 'extension', None)
+        if getattr(system, 'process_files', False):
+            if path in system.files:
+                return system.files[path]
+            source = system.readonly.get(path)
+            if source is None:
+                return None
+            require(source.resolve(strict=True) == source and source.is_file(),
+                    'guest resource changed')
+            size = source.stat().st_size
+            require(size <= 64 << 20, 'oversized Foundation data')
+            with source.open('rb') as stream:
+                data = stream.read(size + 1)
+            require(len(data) == size, 'guest resource size changed')
+            return data
         if path in self.files:
             return self.files[path]
         filename = BUNDLE_FILES.get(path)
@@ -384,6 +403,53 @@ class Foundation:
         if kind=='NSArray':return [self.json_object(child,depth+1) for child in value]
         raise NotImplementedError('JSON object '+kind)
 
+    def _request(self, obj, op, a, b, c):
+        """Model a disconnected Foundation client. No calls to host networking."""
+        vm = self.vm
+        kind, value, _ = obj
+        if kind == 'Class' and value == 'NSURL' and op == 'URLWithString:':
+            raw = vm.handle(a, 'NSString')
+            if not raw or any(ch in raw for ch in '\0\r\n'):
+                return 0
+            return self._new('NSURL', raw, True)
+        if kind == 'NSURL' and op == 'absoluteString':
+            return self._new('NSString', value, True)
+        if kind == 'Class' and value in ('NSURLRequest', 'NSMutableURLRequest') and op == 'requestWithURL:':
+            url = vm.handle(a, 'NSURL')
+            return self._new(value, dict(url=url, method='GET', headers={}, body=None), True)
+        if kind == 'NSMutableURLRequest':
+            if op == 'setHTTPMethod:':
+                value['method'] = vm.handle(a, 'NSString') if a else 'GET'
+                return 0
+            if op in ('addValue:forHTTPHeaderField:', 'setValue:forHTTPHeaderField:'):
+                key = vm.handle(b, 'NSString').lower()
+                if a:
+                    text = vm.handle(a, 'NSString')
+                    if op.startswith('add') and key in value['headers']:
+                        text = value['headers'][key] + ',' + text
+                    value['headers'][key] = text
+                else:
+                    value['headers'].pop(key, None)
+                return 0
+            if op == 'setHTTPBody:':
+                if a in self.mutable_data:
+                    address, n = self.mutable_data[a]
+                    value['body'] = bytes(vm.uc.mem_read(address, n))
+                else:
+                    value['body'] = vm.handle(a, 'NSData') if a else None
+                return 0
+        if (kind == 'Class' and value == 'NSURLConnection'
+                and op == 'sendSynchronousRequest:returningResponse:error:'):
+            require(vm.objects.get(a, [None])[0] in ('NSMutableURLRequest', 'NSURLRequest'),
+                    'expected URL request')
+            if b:
+                self._write(b, 0)
+            if c:
+                error = dict(domain='NSURLErrorDomain', code=-1009, reason='The Internet connection appears to be offline.')
+                self._write(c, self._new('NSError', error, True))
+            return 0
+        return NotImplemented
+
     def message(self, p, op, a=0, b=0, c=0, d=0, *rest):
         vm = self.vm
         if p==vm.cls('NSJSONSerialization') and op=='dataWithJSONObject:options:error:':
@@ -421,21 +487,94 @@ class Foundation:
             return NotImplemented
         if not isinstance(op, str):
             op = vm.text(op)
+        if (obj[1] if obj[0] == 'Class' else obj[0]) in (
+                'NSURL', 'NSMutableURLRequest', 'NSURLRequest', 'NSURLConnection'):
+            result = self._request(obj, op, a, b, c)
+            if result is not NotImplemented:
+                return result
+        if obj[:2] == ['Class', 'NSString'] and op == 'stringWithFormat:' and vm.extension:
+            from unicorn.arm64_const import UC_ARM64_REG_SP as SP
+            data = vm.extension.format(vm.handle(a, 'NSString'), vm.uc.reg_read(SP), objective_c=True)
+            return self._new('NSString', data.decode('utf-8'), True)
+        if obj[0] == 'Class' and obj[1] in ('NSData', 'NSMutableData') and op in (
+                'dataWithBytes:length:', 'dataWithLength:'):
+            size = b if op == 'dataWithBytes:length:' else a
+            require(size <= 64 << 20, 'oversized Foundation data')
+            data = bytes(vm.uc.mem_read(a, size)) if op == 'dataWithBytes:length:' and size else bytes(size)
+            ptr = self._new(obj[1], data, True)
+            if obj[1] == 'NSMutableData':
+                self.mutable_data[ptr] = (vm.bytes(data) if size else 0, size)
+            return ptr
+        if obj[0] == 'NSMutableData' and p in self.mutable_data:
+            address, size = self.mutable_data[p]
+            if op == 'length':
+                return size
+            if op in ('bytes', 'mutableBytes'):
+                return address
         if obj[:2] == ['Class', 'NSFileManager'] and op == 'defaultManager':
             if not self.manager:
                 self.manager = self._new('NSFileManager', {})
             return self.manager
-        if obj[0] == 'NSBundle' and op == 'resourcePath':
-            return self._new('NSString', RESOURCES, True)
+        if obj[:2] == ['Class', 'NSURL'] and op == 'fileURLWithPath:' and vm.extension:
+            return self._new('NSURL', vm.handle(a, 'NSString'), True)
+        if (obj[:2] == ['Class', 'NSData'] and op in ('dataWithContentsOfFile:', 'dataWithContentsOfURL:')
+                and getattr(vm.extension, 'process_files', False)):
+            path = vm.handle(a, 'NSURL' if op.endswith('URL:') else 'NSString')
+            if '://' in path:
+                return 0
+            data = self._file(self._path(path))
+            return self._new('NSData', data, True) if data is not None else 0
+        if obj[0] == 'NSBundle':
+            system = getattr(vm, 'extension', None)
+            bundle = getattr(system, 'bundle', None)
+            if bundle:
+                root = bundle + '/Contents/Resources'
+                paths = {'resourcePath': root, 'bundlePath': bundle,
+                         'executablePath': getattr(system, 'executable', vm.argv[0])}
+                if op in paths:
+                    return self._new('NSString', paths[op], True)
+                if op in ('resourceURL', 'bundleURL', 'executableURL'):
+                    return self._new('NSURL', paths[op[:-3] + 'Path'], True)
+                if op in ('bundleIdentifier', 'objectForInfoDictionaryKey:'):
+                    key = 'CFBundleIdentifier' if op == 'bundleIdentifier' else vm.handle(a, 'NSString')
+                    result = system.bundle_info.get(key)
+                    return self._new('NSString', result, True) if isinstance(result, str) else 0
+                if op in ('pathForResource:ofType:', 'pathForResource:ofType:inDirectory:',
+                          'URLForResource:withExtension:', 'URLForResource:withExtension:subdirectory:'):
+                    label = vm.handle(a, 'NSString') if a else ''
+                    suffix = vm.handle(b, 'NSString') if b else ''
+                    folder = vm.handle(c, 'NSString') if op.endswith(('inDirectory:', 'subdirectory:')) and c else ''
+                    path = root + '/' + (folder + '/' if folder else '') + label + ('.' + suffix if suffix else '')
+                    kind = 'NSURL' if op.startswith('URL') else 'NSString'
+                    return self._new(kind, path, True) if path in system.readonly else 0
+            if op == 'resourcePath' and system is None:
+                return self._new('NSString', RESOURCES, True)
         if obj[0] == 'NSData':
             if op == 'length':
                 return len(obj[1])
             if op == 'bytes':
                 return self._data_ptr(p)
+        if obj[0] == 'NSURL' and op == 'path' and vm.extension:
+            return self._new('NSString', obj[1], True)
         if obj[0] == 'NSURL' and op == 'path':
             return self._new('NSString', self._path(obj[1]), True)
         if obj[0] != 'NSFileManager':
             return NotImplemented
+        if getattr(vm.extension, 'process_files', False):
+            system = vm.extension
+            if op == 'currentDirectoryPath':
+                return self._new('NSString', system.cwd, True)
+            if op in ('fileExistsAtPath:', 'fileExistsAtPath:isDirectory:'):
+                path = self._path(vm.handle(a, 'NSString'))
+                folder = path in system.dirs
+                if op.endswith('isDirectory:') and b:
+                    self._write(b, int(folder), 'B')
+                return int(folder or path in system.files or path in system.readonly)
+            if op == 'contentsAtPath:':
+                data = self._file(self._path(vm.handle(a, 'NSString')))
+                return self._new('NSData', data, True) if data is not None else 0
+            if op != 'URLsForDirectory:inDomains:':
+                return NotImplemented
         if op == 'URLsForDirectory:inDomains:' and (a, b) == (14, 1):
             return self._new('NSArray', [self._new('NSURL', SUPPORT)], True)
         if op == 'contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:':
@@ -522,7 +661,8 @@ class Foundation:
         if name == NS_NOT_FOUND:
             return (1 << 63) - 1
         if name == ARGUMENTS:
-            argv = [PROGRAM, *getattr(vm, 'argv', ())[1:]]
+            argv = (vm.argv if getattr(vm.extension, 'process_files', False)
+                    else [PROGRAM, *getattr(vm, 'argv', ())[1:]])
             buf = abi.array('SS', len(argv), len(argv))
             for i, text in enumerate(argv):
                 vm.uc.mem_write(buf + 32 + 16*i, struct.pack('<QQ', *abi.string(text)))

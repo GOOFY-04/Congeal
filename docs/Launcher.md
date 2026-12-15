@@ -1,0 +1,135 @@
+# Congeal ARM64 launcher
+
+Use `congeal.cmd` from the repository root on Windows x64. It runs trusted macOS ARM64 command-line binaries in a Windows process and sends supported Metal work to a local Vulkan GPU. The runtime needs no running Mac or macOS installation. Treat the input as native code. Congeal provides **no security isolation**.
+
+## Setup
+
+Install a Vulkan driver, 64-bit Python 3.12, MinGW-w64 GCC, Git and the Rust GNU toolchain. Runtime MSL compilation uses [Apple Metal Developer Tools for Windows](https://developer.apple.com/metal/tools/). The validation machine used version 1.2. Set `RM_METAL_BIN` to the compiler directory if installed in a different location.
+
+```powershell
+python.exe -m pip install --target pebble-lab/build/deps unicorn==2.1.4 Pillow
+rustup toolchain install stable-x86_64-pc-windows-gnu
+cargo +stable-x86_64-pc-windows-gnu build --release --locked
+.\congeal.cmd devices
+```
+
+GCC builds a small local timing helper the first time a guest runs. The launcher loads `target/release/reverse_molten.dll`. Precompiled, compatible Metal libraries can run without the MSL compiler. Some tests in this repository use a separate copy of the backend.
+
+C++ guests such as Geekbench also need a guest `libc++.1.dylib`. Build it once in a Linux or WSL shell at the repository root. The tested toolchain used Clang, Clang++ and LLD 21.1.8, Bash, curl, tar, xz, sed and sha256sum. Ensure the unversioned commands are on the Linux PATH. The script downloads and verifies the [Scion build inputs](https://github.com/inigo99/scion/tree/86d31e817577e3e647cac49eb7182cf762bd4fc0) and LLVM 18.1.8 runtime sources. It builds ARM64 code and installs it under the ignored `pebble-lab/build` directory.
+
+```bash
+bash tools/build-guest-libcxx.sh
+```
+
+WSL is only a build environment here. Run the launcher and Vulkan tests in Windows.
+
+## Choose the executable
+
+```powershell
+.\congeal.cmd inspect "Example.app"
+.\congeal.cmd inspect --entry Resources/tool "Example.app"
+.\congeal.cmd run --entry Resources/tool --gpu 4060 --report target/run.json "Example.app" -- --help
+.\congeal.cmd run --gpu 0 --frame target/last.png .\ExampleTool -- arg1 arg2
+```
+
+- `inspect` reads the bundle and Mach-O headers without executing guest code. It lists candidate executables under `Contents`, including ARM64 slices in universal files. Use the paths it prints with `--entry`. A candidate can still depend on unsupported frameworks.
+- `run` accepts a standalone executable, a binary inside a bundle, or an app directory. A directory defaults to `CFBundleExecutable` under `Contents/MacOS`. A wrapper script requires explicit selection. The launcher never runs it through a host shell.
+- `--cli` selects a single same-name ARM64 companion directly under `Resources` or `Helpers`, ignoring case, spaces, dots, underscores and hyphens. An ambiguous or missing match requires `--entry`. The launcher uses no product database.
+- `--gpu` takes a Vulkan adapter index or case-insensitive name substring. The default prefers a discrete GPU. Only the selected adapter is exposed through Metal. The arguments **after** `--` go to the guest. A guest flag with the same spelling has its own meaning.
+- `--library` supplies a direct guest dependency by filename. The launcher also checks supported bundle-relative install names and uses the local guest libc++ when linked. Use `--no-libcxx` to suppress automatic selection. The loader supports a subset of chained, legacy dyld and indirect fixups. Full dyld resolution, transitive framework loading and encrypted executables are unsupported.
+- `--timeout` sets a shared wall-time budget in seconds for initializers, main and children. The default is 900. Active compiler and driver calls can delay a stop. `--buffer-mib` defaults to 2048. Managed buffers can require an additional CPU-visible allocation. Allow space for the guest heap, memory maps, shader compilation and driver allocations.
+- `--texture-handles` limits the number of live textures and views together. The default is 1,024. Renderers with many short-lived views can request up to 16,384. The maximum stays at 1,024 backing textures and 1 GiB of texture storage.
+- `--progress 60` prints elapsed time and cumulative counters to stderr. `--quiet` suppresses guest text. Guest console text can contain sensitive information. `--report` writes a local JSON file without guest arguments, stdout, environment or host paths. `--checkpoints` adds counters and byte offsets for up to 1,024 stdout lines. `--frame` saves the last presented frame, if any. Choose output files outside app bundles. Existing regular output files are replaced.
+- `--msl23` caps the selected source language version. `--retry-optimization` allows alternate compiler optimization levels after a failed pipeline. Both are opt-in. Neither is used by the Geekbench tests.
+- `--digest-readbacks` adds a SHA-256 digest of synchronized managed buffers to the report. The test harness accepts the same option. At each command buffer completion, Congeal hashes the final CPU-visible bytes of each synchronized buffer in first-use order, with an eight-byte little-endian length before each value. It skips duplicate synchronizations of the same buffer in the same command buffer. This adds CPU time and can include application padding or uninitialized values. Compare digests only for deterministic inputs. Leave this off for timing runs.
+
+For repeated runs, optional trusted local caches reduce compiler work. Keep them outside the app bundle and do not share them with untrusted processes.
+
+```powershell
+$env:RM_METALLIB_CACHE = [IO.Path]::GetFullPath('target/shader-cache')
+$env:RM_PIPELINE_CACHE = [IO.Path]::GetFullPath('target/pipeline-cache')
+```
+
+## Geekbench Metal
+
+Obtain your own macOS build from Primate Labs ([Geekbench 6](https://www.geekbench.com/legacy/), [Geekbench 7](https://www.geekbench.com/download/mac/)). Extract the complete bundle with its Resources directory. The example assumes it is in the working directory. Set `$app` to your copy of either version.
+
+```powershell
+$app = '.\Geekbench 6.app'
+.\congeal.cmd inspect --cli $app
+.\congeal.cmd run --cli --gpu 4060 $app -- --gpu-list
+.\congeal.cmd run --cli --gpu 4060 --timeout 36000 --progress 60 --report target/metal.json $app -- --gpu Metal
+```
+
+The selected CLI parent is a universal Mach-O. Its original ARM64 code uses `fork`, `execvp` and `waitpid` to run the bundled worker. Congeal saves the parent's context and guest memory, captures the child arguments at exec, restores the parent and runs the child synchronously during the wait. An exec target must be an indexed Mach-O inside the same bundle. Arbitrary child execution before exec, general process concurrency and host process creation are unsupported. The GUI entry point uses additional macOS frameworks.
+
+```text
+macOS CLI parent → ARM64 worker → Objective-C Metal device and queues
+                                      │
+                      runtime MSL → AIR → SPIR-V
+                                      │
+                       Vulkan pipeline and buffers
+                                      │
+                          selected Windows GPU
+                                      │
+                  synchronize → guest result handling
+```
+
+The [integration harness](../tests/geekbench.py) verifies the original parent, worker and workload archive digests before and after each run. It checks the guest process tree, ARM64 slices and device name. It keeps raw output in memory and correlates workload lines with the launcher's dispatch counters. Only this test knows the workload names and digests. Choose a fresh JSON filename for each test.
+
+```powershell
+python.exe -I -B tests/geekbench.py $app --gpu 4060
+python.exe -I -B tests/geekbench.py $app --gpu 4060 --benchmark --timeout 36000 --progress 60 --save target/verified.json
+python.exe -I -B tests/verify_geekbench.py $app target/verified.json
+```
+
+The last command rechecks the saved counters, dispatch boundaries and digests against local files without executing the guest again. Add `--engine target/guest-engine/vectors/unicorn.dll` to check an optional vector engine build. Keep your original backend and guest library for verification. The check cannot authenticate a report.
+
+Guest networking is disabled. Foundation synchronous requests return a disconnected error. The original CLI can exit nonzero after completing all GPU workloads. The launcher preserves that code. The test harness distinguishes complete offline workload coverage from a clean benchmark exit and from a published score. It does not simulate server replies, unlock features or derive scores from time or dispatch counts. Primate Labs lists offline results as a [Pro feature](https://www.geekbench.com/editions/). License activation and online submission are outside this test.
+
+### Reading a report
+
+- `status` is `guest-exited` for a guest return, including a nonzero return. A compatibility failure produces `blocked` with a reason such as `UnresolvedImport`. A missing import stops execution when used. Unused imports may remain unbound. Launcher errors normally return 125 and guest timeouts return 124. Check the report to distinguish a guest returning the same number.
+- `submissions` counts completed Metal command buffers. `backendBatches` counts successful backend record, commit and wait operations. `dispatches` counts completed compute commands. `backendSeconds` includes host driver calls, submission and waiting. It cannot measure pure GPU time. Parent elapsed time includes the child. Avoid adding both times.
+- `mslRequests`, `acceptedLibraries` and `distinctSources` distinguish requested libraries, accepted libraries and unique source hashes. `mslVersions` records actual compiler language settings. A guest omitting its language version uses the bridge default of 2.3. Zero `versionFallbacks` only means the opt-in ceiling did not lower a requested language version.
+- `managedUploadBytes` and `managedReadbackBytes` count explicit staging copies. A successful dispatch alone cannot establish numerical parity with native Metal. The synthetic test below checks the data directly.
+
+## Independent smoke test
+
+Build the small [Objective-C worker](../tests/guest_compute.m) and [C parent](../tests/guest_launcher.c) using Clang and LLD in Linux or WSL. This test needs neither a commercial app nor the guest C++ library.
+
+```bash
+bash tools/build-guest-compute.sh
+```
+
+Then run these commands on Windows.
+
+```powershell
+.\congeal.cmd run --cli --gpu 4060 "target\guest-compute\Compute Demo.app" -- Test
+python.exe -I -B tests/guest_bundle.py --gpu 4060
+python.exe -B tests/launcher.py
+```
+
+The parent tests legacy dyld fixups and the child uses chained fixups. The child checks specialization, reflection, a no-copy guest address, a four-byte update after encoding, two GPU readbacks of 4,096 values, a completion handler and the buffer deallocator. It also confirms a disconnected Foundation client returns no response. The harness checks bundle resource reads from Foundation, separation of host and guest environments, successful and nonzero child exits and unchanged inputs. An independent Python calculation verifies the digest of both GPU outputs.
+
+## Optional CPU acceleration
+
+The default engine is the separately installed Unicorn 2.1.4 wheel. On x86-64-v3 hosts, an optional local AArch64-only build can reduce guest CPU time. This build requires CMake, Ninja, MinGW-w64 GCC, Git for Windows with its Unix tools, curl, tar and Python. Keep the binaries on a compatible machine.
+
+```powershell
+.\tools\build-guest-engine.ps1 -Vectors
+$env:LIBUNICORN_PATH = (Resolve-Path target/guest-engine/vectors).Path
+python.exe -I -B tests/guest_bundle.py --gpu 4060
+# Return to normal engine selection when done
+Remove-Item Env:LIBUNICORN_PATH
+```
+
+Omit `-Vectors` to build the pinned upstream sources unchanged into `target/guest-engine/bin`. The optional variant uses x86 vector operations for selected 128-bit ARM64 half-precision add and multiply instructions and indexed single-precision fused multiply-add. Exceptional inputs and unsupported rounding modes use the original helpers. The build compares vector registers and FP status against the wheel in separate processes before installation. These tests cover numerical edge cases and register aliasing. They cannot prove equivalence for all programs. Only one guest CPU context executes at a time.
+
+## GPU design and scope
+
+The [NVMTL architecture notes](https://github.com/nullmoth/nvidia-macos-driver/blob/main/docs/HOW-IT-WORKS.md) describe a Metal driver plug-in, an AIR translator and a Vulkan implementation on macOS. Congeal uses its own user-mode bridge and the installed Windows Vulkan driver. No NVMTL code, kernel extensions or driver installation are involved.
+
+The Metal device advertises a limited set of capabilities. Metal Performance Shaders and guest OpenCL are unavailable. Reflection and function constants use the same AIR descriptors as pipeline creation. Managed buffers keep a GPU-local allocation and a CPU-visible staging allocation. The bridge merges overlapping modified ranges at commit, preserves disjoint ranges and places readbacks at the recorded synchronization point. Long compute-only batches can be divided at encoder boundaries. Each encoder, dispatch grid and command order stays intact. A large individual encoder can still exceed a driver's time budget.
+
+The specialized [GravityMark](../GRAVITYMARK.md) and [Pebble](../pebble-lab/ARM64.md) harnesses retain their own validation and presentation logic. This CLI does not drive arbitrary AppKit, MetalKit or SwiftUI event loops. See [third-party notices](../THIRD_PARTY.md) for component terms.

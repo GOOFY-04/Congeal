@@ -1,0 +1,110 @@
+"""Check an offline harness report against the local Mac bundle and runtime.
+
+Verifies internal consistency without rerunning guest code. Saved counters
+cannot authenticate a measurement or validate every numerical result.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'tests'))
+from geekbench import INPUTS, PARENT, WORKLOADS, check, verify_inputs  # noqa: E402
+
+
+def sha256(path):
+    with path.open('rb') as src:
+        return hashlib.file_digest(src, 'sha256').hexdigest()
+
+
+def verify(data, app, backend, library, engine=None):
+    test, runtime = data['check'], data['execution']
+    version = test['version']
+    verify_inputs(app/'Contents', version)
+    check(INPUTS[version] == data['sha256'], 'wrong guest digests')
+    check(runtime['schema'] == 1 and runtime['backend'] == 'Vulkan'
+          and runtime['guestNetwork'] is False, 'wrong mode')
+    check(runtime['backendSha256'] == sha256(backend), 'backend changed')
+    if engine is not None:
+        check(runtime['engineSha256'] == sha256(engine), 'ARM64 engine changed')
+    check(runtime['status'] == 'guest-exited' and 'stop' not in runtime, 'guest stopped')
+    parent, worker = runtime['processes']
+    code = runtime['exitCode']
+    check(type(code) is int and 0 <= code <= 255 and parent['childExitCodes'] == [code]
+          and parent['exitCode'] == worker['exitCode'] == code
+          and test['cleanExit'] is (code == 0) and test.get('exitCode', code) == code
+          and test.get('exitPropagated', True) is True, 'unexpected exit codes')
+    check(worker['parent'] == parent['pid'] and parent['parent'] is None
+          and parent['forkRequests'] == parent['execRequests'] == parent['waits'] == 1
+          and not parent['dispatches'] and not parent['outputBytes'], 'unexpected process tree')
+    check(parent['arm64Sha256'] == PARENT[version]
+          and worker['arm64Sha256'] == INPUTS[version]['geekbench_aarch64'], 'wrong ARM64 images')
+    link = sha256(library)
+    check(all(p['architecture'] == 'arm64' and p['linkedSha256'] == [link]
+              and p['enteredMain'] and 'stop' not in p for p in (parent, worker)),
+          'wrong guest runtime')
+    check(worker['deviceEnumerations'] > 0 and worker['device'] == test['device']
+          and test['device'] and worker['dispatches'] == test['gpuDispatches'], 'missing device')
+    check(test['score'] is None, 'an offline coverage record must not claim a score')
+    checkpoints = worker['checkpoints']
+    check(0 < len(checkpoints) <= 1024 and checkpoints[-1]['bytes'] <= worker['outputBytes'],
+          'invalid output offsets')
+    last = dict(bytes=0, dispatches=0, submissions=0, elapsedSeconds=0)
+    for item in checkpoints:
+        check(last['bytes'] < item['bytes'] and all(
+            last[k] <= item[k] <= worker[k] for k in ('dispatches', 'submissions', 'elapsedSeconds')),
+            'checkpoint counters out of order')
+        last = item
+    if test['mode'] == 'list':
+        check(test['outcome'] == 'device-listed' and not code
+              and not any(worker[k] for k in ('dispatches', 'computePipelines',
+                                              'submissions', 'deniedNetworkCalls')),
+              'invalid enumeration')
+        return
+    check(test['mode'] == 'benchmark' and test['outcome'] == 'workloads-complete-offline'
+          and test['offlineRequest'] and test['reachedResults'] and worker['deniedNetworkCalls'] > 0
+          and not test.get('unverifiedStages', 0), 'incomplete offline run')
+    check(worker['backendBatches'] >= worker['submissions'] > 0 and worker['computePipelines'] > 0
+          and not worker['pipelineFailures'] and not worker['versionFallbacks']
+          and worker['mslRequests'] == worker['acceptedLibraries'] == sum(worker['mslVersions'].values()) > 0
+          and worker['managedReadbackBytes'] > 0 and worker['managedUploadBytes'] > 0,
+          'incomplete compute pipeline or readback')
+    check([s['workload'] for s in test['stages']] == WORKLOADS[version], 'unexpected workload order')
+    boundaries = {item['dispatches'] for item in checkpoints}
+    total = 0
+    for stage in test['stages']:
+        check(total in boundaries and type(stage['dispatches']) is int and stage['dispatches'] > 0,
+              'workload dispatch boundary missing')
+        total += stage['dispatches']
+    check(total == worker['dispatches'] == last['dispatches'], 'dispatch total mismatch')
+    count = worker.get('hashedBuffers', 0)
+    digest = worker.get('managedSha256')
+    check((count == 0 and digest is None) or (0 < count <= worker['synchronizedBuffers']
+          and isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest)),
+          'invalid managed buffer digest')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('app', type=Path)
+    p.add_argument('report', type=Path)
+    p.add_argument('--backend', type=Path, default=ROOT/'target/release/reverse_molten.dll')
+    p.add_argument('--library', type=Path, default=ROOT/'pebble-lab/build/libc++.1.dylib')
+    p.add_argument('--engine', type=Path, help='optionally check the exact engine DLL')
+    args = p.parse_args()
+    try:
+        data = json.loads(args.report.read_text(encoding='utf-8'))
+        verify(data, args.app, args.backend, args.library, args.engine)
+    except (OSError, KeyError, TypeError, ValueError, IndexError, AttributeError) as e:
+        print('FAIL', str(e) if type(e) is ValueError else type(e).__name__, file=sys.stderr)
+        return 1
+    print('PASS', data['check']['version'], data['check']['outcome'],
+          data['check']['gpuDispatches'], 'dispatches')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

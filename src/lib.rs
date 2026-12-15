@@ -2,6 +2,7 @@
 mod compiler;
 mod encode;
 mod objects;
+mod reflection;
 
 use objects::Handle;
 use std::{

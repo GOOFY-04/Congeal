@@ -12,6 +12,8 @@ import time
 from bisect import bisect_left, insort
 from image import require
 from threads import Threads
+import posix_abi
+import corefoundation
 from unicorn.arm64_const import (
     UC_ARM64_REG_SP as SP,
     UC_ARM64_REG_X19 as X19,
@@ -77,22 +79,25 @@ class LibSystem:
     functions = (
         set(
             """
-        __cxa_atexit __cxa_guard_acquire __cxa_guard_release __cxa_guard_abort setjmp longjmp
+        __cxa_atexit atexit __cxa_guard_acquire __cxa_guard_release __cxa_guard_abort setjmp longjmp
         malloc calloc free _Znwm _Znam _ZdlPv _ZdaPv __error getuid getcwd getenv setenv unsetenv
         __memcpy_chk __memset_chk realloc memchr strcpy strncpy strcat strchr strrchr
-        strncmp strstr strtol atof time
+        strncmp strstr strtol strtoll strtoul strtoull strtoll_l strtoull_l time
         objc_storeStrong objc_retainAutorelease objc_retainAutoreleaseReturnValue
         objc_unsafeClaimAutoreleasedReturnValue objc_opt_new objc_alloc_init objc_opt_respondsToSelector
         stat mkdir chdir fopen fclose fread fwrite fseek ftell fseeko ftello
         feof ferror fputs fputc fflush remove rename
-        vsnprintf snprintf sprintf __sprintf_chk fprintf
-        localtime_r gmtime mktime sysctl sysctlbyname popen system strerror
-        open close mmap munmap read fdopen dlopen dlsym dlclose
+        vsnprintf snprintf snprintf_l vsnprintf_l sprintf __sprintf_chk fprintf
+        localtime localtime_r gmtime gmtime_r strftime strftime_l mktime sysctl sysctlbyname popen system strerror strerror_r
+        open close mmap munmap read fdopen dlopen dlsym dlclose dlerror
         IOServiceMatching IOServiceGetMatchingServices IOIteratorNext IOObjectRelease
+        IORegistryEntryFromPath IOMasterPort IOServiceGetMatchingService IORegistryEntryIDMatching
         dispatch_semaphore_create dispatch_semaphore_signal dispatch_semaphore_wait
     """.split()
         )
         | Threads.functions
+        | posix_abi.FUNCTIONS
+        | corefoundation.FUNCTIONS
     )
 
     def __init__(self, cwd='/', resources=None, *, fast_compares=True, timed_slices=False):
@@ -100,21 +105,41 @@ class LibSystem:
         self.fast_compares = fast_compares
         self.timed_slices = timed_slices
         self.cwd = cwd
+        marker = cwd.find('.app/Contents')
+        self.bundle = cwd[:marker+4] if marker >= 0 else None
+        self.bundle_info = {}
+        self.utf8_strings = {}
+        self.owned_dicts = set()
         self.env = {'HOME': '/Users/guest', 'TMPDIR': '/tmp/', 'LANG': 'en_US.UTF-8'}
         self.atexit = []
         self.guards = set()
         self.dirs = {'/', '/Users', '/Users/guest', '/tmp', cwd, posixpath.dirname(cwd)}
+        self.dirs.update('/Users/guest/' + suffix for suffix in (
+            'Library', 'Library/Caches', 'Library/Application Support', 'Documents', 'Downloads'))
         self.files = {}
         self.readonly = {}
         for name, path in (resources or {}).items():
             require(name.startswith('/') and path.is_file(), 'invalid resource')
             self.readonly[name] = path.resolve()
+            parent = posixpath.dirname(name)
+            while parent and parent != '/':
+                self.dirs.add(parent)
+                if parent == posixpath.dirname(parent):
+                    break
+                parent = posixpath.dirname(parent)
         self.streams = {}
         self.paths = []
         self.fds = {}
         self.mapped = {}
+        self.borrowed = {}
+        self.map_free = []
+        self.map_limit = 512 << 20
+        self.map_live = self.map_peak = 0
         self.iterators = set()
         self.handles = {}
+        self.zones = {}
+        self.zone_allocations = {}
+        self.default_zone = 0
         # Only guest malloc/new allocations enter this pool. Framework objects
         # and ABI bookkeeping keep their original arena lifetime.
         self.live = {}
@@ -140,22 +165,29 @@ class LibSystem:
         del self.by_end[p + size]
         self.spans.remove((size, p))
 
-    def _malloc(self, n, zero=False):
+    def _malloc(self, n, zero=False, alignment=16):
         n = max(1, n)
         vm = self.vm
         require(n <= vm.allocation_limit, 'invalid guest allocation size')
         size = (n + 15) & -16
         fit = self.spans.find(size)
+        if fit and fit[1] % alignment:
+            fit = self.spans.find(size + alignment - 16)
         if fit:
             length, p = fit
             self._remove_span(p, length)
+            padding = (-p) % alignment
+            if padding:
+                self._insert_span(p, padding)
+                p += padding
+                length -= padding
             if length > size:
                 self._insert_span(p + size, length - size)
             self.reused_bytes += n
             if zero:
                 vm.copy_memory(p, 0, n, True)
         else:
-            p = vm.alloc(size)
+            p = vm.alloc(size) if alignment == 16 else vm.alloc(size, alignment)
         self.live[p] = size
         vm.sizes[p] = n
         return p
@@ -164,7 +196,9 @@ class LibSystem:
         if not p:
             return 0
         require(p in self.live, 'invalid guest free')
+        require(p not in self.borrowed, 'free while borrowed by Metal')
         size = self.live.pop(p)
+        self.zone_allocations.pop(p, None)
         del self.vm.sizes[p]
         left = self.by_end.get(p)
         if left:
@@ -190,8 +224,11 @@ class LibSystem:
         self.vm = vm
         self.get, self.put = vm.abi.get, vm.abi.put
         self.threads = Threads(vm, vm.alloc(4))
+        self.threads.publish_tsd = True
         self.tm = vm.alloc(56)
         self.stderr = vm.alloc(160)
+        self.stdin = vm.alloc(160)
+        self.streams[self.stdin] = [io.BytesIO(vm.stdin), False, '', False]
 
     @property
     def errno(self):
@@ -203,10 +240,25 @@ class LibSystem:
             from libc_fast import install
             install(vm, stubs)
         self.symbols = dict(stubs)
-        for name, p in [('___stdoutp', vm.stdout_file), ('___stderrp', self.stderr)]:
+        self.optind = stubs['_optind'] = vm.bytes(struct.pack('<I', 1))
+        self.optarg = stubs['_optarg'] = vm.alloc(8)
+        self.optpos = 0
+        locale = self.runes = stubs['__DefaultRuneLocale'] = vm.bytes(posix_abi.rune_locale())
+        stubs['__CurrentRuneLocale'] = vm.bytes(struct.pack('<Q', locale))
+        for name, p in [('___stdoutp', vm.stdout_file), ('___stderrp', self.stderr), ('___stdinp', self.stdin)]:
             stubs[name] = vm.bytes(struct.pack('<Q', p))
         stubs['___CFConstantStringClassReference'] = vm.objc.cls('NSString')
         stubs['_kCFAllocatorDefault'] = vm.alloc(8)
+        stubs['_kIOMasterPortDefault'] = stubs['_kIOMainPortDefault'] = vm.alloc(4)
+        stubs['_mach_task_self_'] = vm.bytes(struct.pack('<I', 0x101))
+        stubs['_bootstrap_port'] = vm.alloc(4)  # MACH_PORT_NULL
+        for value in (True, False):
+            symbol = '_kCFBoolean' + str(value)
+            stubs[symbol] = vm.bytes(struct.pack('<Q', vm.obj('NSNumber', value)))
+        self.cf_callbacks = tuple(vm.alloc(64) for _ in range(2))
+        stubs['_kCFTypeDictionaryKeyCallBacks'], stubs['_kCFTypeDictionaryValueCallBacks'] = self.cf_callbacks
+        self.null_allocator = vm.alloc(16)
+        stubs['_kCFAllocatorNull'] = vm.bytes(struct.pack('<Q', self.null_allocator))
         for name in (
             'NSDeviceRGBColorSpace',
             'NSDefaultRunLoopMode',
@@ -255,7 +307,7 @@ class LibSystem:
             require(self.streams[p][1] and stream.tell() + len(raw) <= 16 << 20, 'guest write limit')
             stream.write(raw)
 
-    def format(self, fmt, ap):
+    def format(self, fmt, ap, *, objective_c=False):
         # Darwin ARM64 passes anonymous arguments in eight-byte stack slots.
         def arg(code='Q'):
             nonlocal ap
@@ -272,7 +324,11 @@ class LibSystem:
             if prec == '.*':
                 prec = '.' + str(arg('i'))
             require(abs(int(width or 0)) <= 65536 and int(prec[1:] or 0) <= 1024, 'format too large')
-            if t == 's':
+            if t == '@':
+                addr = arg()
+                value = self.vm.handle(addr, 'NSString') if addr else '(null)'
+                t = 's'
+            elif t == 's':
                 addr = arg()
                 value = self.vm.text(addr) if addr else '(null)'
             elif t == 'p':
@@ -285,11 +341,18 @@ class LibSystem:
             return ('%' + flags + width + prec + t) % value
 
         pat = r'%%|%([-+ #0]*)(\d+|\*|)(\.(?:\d+|\*)|)(hh|ll|[lzthj]|)([scdiouxXpfeEgGF])'
-        fmt = self.vm.text(fmt)
-        require('%' not in re.sub(pat, '', fmt), 'unsupported printf format ' + fmt)
+        if objective_c:
+            pat = pat.replace('[scdioux', '[@scdioux')
+        else:
+            fmt = self.vm.text(fmt)
+        require('%' not in re.sub(pat, '', fmt), 'unsupported printf format')
         return re.sub(pat, replace, fmt).encode()
 
     def call(self, name, a, b, c, d, e, f, g, h):
+        if name in corefoundation.FUNCTIONS:
+            return corefoundation.call(self, name, a, b, c, d, e, f, g, h)
+        if name in posix_abi.FUNCTIONS:
+            return posix_abi.call(self, name, a, b, c, d, e, f, g, h)
         vm = self.vm
         text, read, write = vm.text, vm.uc.mem_read, vm.uc.mem_write
         if name == 'setjmp':
@@ -300,12 +363,12 @@ class LibSystem:
             for reg, value in zip(PRESERVED, values):
                 vm.uc.reg_write(reg, value)
             return (b & 0xFFFFFFFF) or 1
-        if name == '__cxa_atexit':
+        if name in ('__cxa_atexit','atexit'):
             require(
                 any(s.address <= a < s.address + s.filesz and s.prot & 4 for s in vm.image.segments),
                 'invalid C++ destructor',
             )
-            self.atexit.append((a, b, c))
+            self.atexit.append((a, b, c) if name == '__cxa_atexit' else (a, 0, 0))
             return 0
         if name.startswith('__cxa_guard_'):
             if name.endswith('acquire'):
@@ -339,10 +402,10 @@ class LibSystem:
             if a:
                 self.put(a, 'Q', now)
             return now
-        if name in ('localtime_r', 'gmtime'):
-            t = (time.localtime if name == 'localtime_r' else time.gmtime)(self.get(a, 'q'))
-            p = b if name == 'localtime_r' else self.tm
-            offset = 0 if name == 'gmtime' else -(time.altzone if t.tm_isdst else time.timezone)
+        if name in ('localtime', 'localtime_r', 'gmtime', 'gmtime_r'):
+            t = (time.localtime if name.startswith('localtime') else time.gmtime)(self.get(a, 'q'))
+            p = b if name.endswith('_r') else self.tm
+            offset = 0 if name.startswith('gmtime') else -(time.altzone if t.tm_isdst else time.timezone)
             self.put(
                 p,
                 '9i4xqQ',
@@ -359,6 +422,18 @@ class LibSystem:
                 vm.bytes(('UTC' if not offset else time.tzname[t.tm_isdst]).encode() + bytes(1)),
             )
             return p
+        if name in ('strftime', 'strftime_l'):
+            sec, minute, hour, day, mon, y, wd, yd, dst = struct.unpack('<9i', read(d, 36))
+            parts = (y + 1900, mon + 1, day, hour, minute, sec, (wd+6) % 7, yd+1, dst)
+            fmt = text(c).replace('%e', f'{day:2d}').replace('%T', '%H:%M:%S').replace('%F', '%Y-%m-%d')
+            try:
+                data = time.strftime(fmt, parts).encode()
+            except ValueError:
+                return 0
+            if len(data) >= b:
+                return 0
+            write(a, data+b'\0')
+            return len(data)
         if name == 'mktime':
             s, m, h, day, mon, y, wd, yd, dst = struct.unpack('<9i', read(a, 36))
             return int(time.mktime((y + 1900, mon + 1, day, h, m, s, (wd + 6) % 7, yd + 1, dst)))
@@ -383,14 +458,19 @@ class LibSystem:
             else:
                 raise NotImplementedError('timed semaphore wait')
             return 0
+        if name == 'dlerror':
+            t = self.threads.current
+            err, t.dlerror = getattr(t, 'dlerror', 0), 0
+            return err
         if name == 'dlopen':
             path = text(a) if a else ''
-            for img in vm.image.images:
+            for img in getattr(vm.image, 'images', [vm.image]):
                 if not path or path == img.install_name or path in img.libs:
                     p = vm.alloc(8)
                     self.handles[p] = img
                     return p
             vm.trace.append('unavailable guest library ' + path)
+            self.threads.current.dlerror = vm.bytes(b'guest library not found\0')
             return 0
         if name == 'dlsym':
             key = '_' + text(b)
@@ -404,7 +484,20 @@ class LibSystem:
         # There is no Darwin IORegistry or Apple performance counter provider
         # on Windows. Allow the caller to enumerate the empty result.
         if name == 'IOServiceMatching':
-            return vm.obj('NSDictionary', dict(IOProviderClass=text(a)))
+            match = vm.obj('NSDictionary', dict(IOProviderClass=vm.obj('NSString', text(a))))
+            self.owned_dicts.add(match)
+            return match
+        if name == 'IOMasterPort':
+            self.put(b, 'I', 0)
+            return 0
+        if name == 'IORegistryEntryIDMatching':
+            return vm.obj('NSDictionary', dict(IORegistryEntryID=a))
+        if name == 'IORegistryEntryFromPath':
+            return 0  # No host registry is exposed.
+        if name == 'IOServiceGetMatchingService':
+            vm.handle(b, 'NSDictionary')
+            vm.ref(b, -1)
+            return 0
         if name == 'IOServiceGetMatchingServices':
             vm.handle(b, 'NSDictionary')
             vm.ref(b, -1)
@@ -416,8 +509,18 @@ class LibSystem:
             require(a in self.iterators, 'invalid iterator')
             return 0
         if name == 'IOObjectRelease':
+            if a not in self.iterators:
+                return 0xe00002c2  # kIOReturnBadArgument
             self.iterators.remove(a)
             return 0
+        if name == 'strerror_r':
+            import os
+            msg = {12: 'Cannot allocate memory', 22: 'Invalid argument',
+                   46: 'Protocol family not supported', 78: 'Function not implemented'}.get(a)
+            data = (msg or os.strerror(a)).encode()
+            if c:
+                write(b, data[:c-1]+b'\0')
+            return 34 if len(data) >= c else 0
         if name == 'strerror':
             import os
 
@@ -435,6 +538,7 @@ class LibSystem:
                     (6, 2): 'hw.model',
                     (6, 3): 'hw.ncpu',
                     (6, 7): 'hw.pagesize',
+                    (6, 24): 'hw.memsize',
                     (6, 25): 'hw.activecpu',
                 }.get(mib)
                 b, c, d = c, d, e
@@ -444,8 +548,9 @@ class LibSystem:
                 return self.fail(1)
             # Only one translated CPU context can execute at any instant.
             props = {
-                'hw.model': 'ReverseMolten (Windows x64)',
+                'hw.model': 'Congeal (Windows x64)',
                 'hw.machine': 'arm64',
+                'hw.memsize': vm.heap_limit,
                 'machdep.cpu.brand_string': 'Translated ARM64',
                 'hw.ncpu': 1,
                 'hw.logicalcpu': 1,
@@ -458,7 +563,8 @@ class LibSystem:
             value = props.get(key)
             if value is None:
                 return self.fail(2)
-            raw = value.encode() + b'\0' if isinstance(value, str) else struct.pack('<I', value)
+            raw = value.encode() + b'\0' if isinstance(value, str) else struct.pack(
+                '<Q' if key == 'hw.memsize' else '<I', value)
             size = self.get(c)
             self.put(c, 'Q', len(raw))
             if b and size < len(raw):
@@ -498,16 +604,28 @@ class LibSystem:
             return handle
         if name == 'mmap':
             # Map a guest-private copy. Changes never reach the resource.
-            if a or not 0 < b <= 256 << 20 or c & ~3 or d not in (1, 2, 0x1002):
+            if a or not 0 < b <= min(512 << 20, self.map_limit) or c & ~3 or d not in (1, 2, 0x1002):
                 return self.fail(22)
             length = (b + 16383) & ~16383
-            base = vm.page
-            if base + length > 0x520000000:
+            if self.map_live + length > self.map_limit or len(self.mapped) >= 16384:
                 return self.fail(12)
             if d != 0x1002 and e not in self.fds:
                 return self.fail(9)
+            # Prefer a previously unmapped span. Only the live mappings count
+            # toward the budget, even after many allocation/free cycles.
+            best = min(((n, i) for i, (_, n) in enumerate(self.map_free) if n >= length),
+                       default=None)
+            if best:
+                n, i = best
+                base, _ = self.map_free.pop(i)
+                if n > length:
+                    self.map_free.insert(i, (base + length, n - length))
+            else:
+                base = vm.page
+                if base + length > 0x600000000:  # start of the Metal mapping arena
+                    return self.fail(12)
+                vm.page += length
             vm.uc.mem_map(base, length, c)
-            vm.page += length
             if d != 0x1002:
                 file = self.fds[e]
                 pos = file.tell()
@@ -519,14 +637,42 @@ class LibSystem:
                     write(base + i, data)
                 file.seek(pos)
             self.mapped[base] = length
+            self.map_live += length
+            self.map_peak = max(self.map_peak, self.map_live)
             return base
         if name == 'munmap':
-            if self.mapped.get(a) != (b + 16383) & ~16383:
+            length = (b + 16383) & -16384
+            if a % 16384 or b == 0:
                 return self.fail(22)
-            vm.uc.mem_unmap(a, self.mapped.pop(a))
+            start = a if a in self.mapped else next(
+                (p for p, n in self.mapped.items() if p < a < p+n), None)
+            if start is None or a + length > start + self.mapped[start]:
+                return self.fail(22)
+            if any(a < p+n and p < a+length for p,n in self.borrowed.items()):
+                return self.fail(16)  # EBUSY
+            end = start + self.mapped.pop(start)
+            if start < a:
+                self.mapped[start] = a - start
+            if a + length < end:
+                self.mapped[a + length] = end - (a + length)
+            vm.uc.mem_unmap(a, length)
+            self.map_live -= length
+            i = bisect_left(self.map_free, (a,))
+            if i and sum(self.map_free[i-1]) == a:
+                i -= 1
+                a, n = self.map_free.pop(i)
+                length += n
+            if i < len(self.map_free) and self.map_free[i][0] == a + length:
+                length += self.map_free.pop(i)[1]
+            if a + length == vm.page:
+                vm.page = a
+            else:
+                self.map_free.insert(i, (a, length))
             return 0
-        if name in ('vsnprintf', 'snprintf', 'sprintf', '__sprintf_chk', 'fprintf'):
+        if name in ('vsnprintf', 'snprintf', 'snprintf_l', 'vsnprintf_l', 'sprintf', '__sprintf_chk', 'fprintf'):
             ap = vm.uc.reg_read(SP)
+            if name.endswith('_l'):  # Guest locale is always C.
+                name, c, d = name[:-2], d, e
             if name == 'fprintf':
                 raw = self.format(b, ap)
                 self.put_bytes(a, raw)
@@ -685,7 +831,7 @@ class LibSystem:
                 if x != y or not x:
                     return x - y
             return 0
-        if name == 'strtol':
+        if name in ('strtol', 'strtoll', 'strtoul', 'strtoull', 'strtoll_l', 'strtoull_l'):
             s = text(a)
             i = len(s) - len(s.lstrip())
             sign = -1 if s[i : i + 1] == '-' else 1
@@ -702,11 +848,14 @@ class LibSystem:
             if b:
                 self.put(b, 'Q', a + (i if i > j else 0))
             value = sign * int(s[j:i], c) if i > j else 0
+            if name.startswith('strtou'):
+                if abs(value) >= 1 << 64:
+                    self.put(self.errno, 'I', 34)
+                    return (1 << 64) - 1
+                return value & ((1 << 64) - 1)
             if not -(1 << 63) <= value < 1 << 63:
                 self.put(self.errno, 'I', 34)
             return min(max(value, -(1 << 63)), (1 << 63) - 1)
-        if name == 'atof':
-            return vm.kit._return_doubles(float(text(a)))
         if name == 'objc_storeStrong':
             old = self.get(a)
             self.put(a, 'Q', vm.ref(b, 1))

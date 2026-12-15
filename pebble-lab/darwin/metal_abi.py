@@ -4,6 +4,7 @@ Guest objects store only descriptors and guest IDs. Native handles and data
 pointers used by the C ABI always come from this process.
 """
 import ctypes as ct
+import posixpath
 import struct
 from contextlib import ExitStack
 
@@ -80,6 +81,15 @@ class MetalABI:
         self.max_buffer=128<<20
         self.buffers = {}
         self.buffer_bytes = 0
+        self.buffer_peak = 0
+        self.managed_buffers = 0
+        self.managed_bytes = 0
+        self.managed_peak = 0
+        self.uploaded_bytes = 0
+        self.downloaded_bytes = 0
+        self.synchronized_buffers = 0
+        self.no_copy_buffers = 0
+        self.file_libraries = 0
         self.page_size = vm.uc.query(UC_QUERY_PAGE_SIZE)
         self.mapping_top = 0x600000000
         self.devices = {}
@@ -171,8 +181,8 @@ class MetalABI:
         return ptr
 
     def _buffer(self, device, length, options, source=0, placement=None):
-        """Allocate a single native buffer, with no duplicate guest allocation."""
-        if options not in (0, 1, 2 << 4) or (source and options == 2 << 4):
+        """Use device-local backing and separate staging for managed buffers."""
+        if options not in (0, 1, 0x10, 0x11, 2 << 4) or (source and options == 2 << 4):
             return NotImplemented
         storage = options >> 4
         require(0 < length <= self.max_buffer, 'invalid Metal buffer length')
@@ -184,12 +194,19 @@ class MetalABI:
         vm = self.vm
         native = vm.handle(device, 'MTLDevice')
         self._bind()
+        # The GPU side of a managed buffer lives in local device memory.
+        # In particular, byte-wide read/modify/write in a kernel must not
+        # translate into a stream of PCIe atomics on the CPU-visible copy.
+        native_storage = 2 if storage == 1 else storage
         handle = vm.metal.checked(self.lib.rm_heap_buffer(*placement,length) if placement else
-                                  self.lib.rm_buffer(native, size, storage, None))
+                                  self.lib.rm_buffer(native, size, native_storage, None))
+        staging = None
         try:
+            if storage == 1:
+                staging = vm.metal.checked(self.lib.rm_buffer(native, size, 0, None))
             if source:
                 # Copy in bounded chunks. The source is always a guest VA.
-                dst = vm.metal.checked(self.lib.rm_contents(handle))
+                dst = vm.metal.checked(self.lib.rm_contents(staging or handle))
                 chunk = 256 << 10
                 for off in range(0, length, chunk):
                     n = min(chunk, length-off)
@@ -197,13 +214,133 @@ class MetalABI:
             ptr = vm.obj('MTLBuffer', dict(length=length, storageMode=storage,
                          resourceOptions=options, cpuCacheMode=options & 15, device=device))
             self.devices[ptr] = vm.ref(device, 1)
-            self.buffers[ptr] = dict(handle=handle, size=size, address=0)
+            entry = dict(handle=handle, size=size, address=0)
+            if staging:
+                entry.update(staging=staging, dirty=[(0, length)] if source else [])
+                self.managed_bytes += size
+                self.managed_peak = max(self.managed_peak, self.managed_bytes)
+            self.buffers[ptr] = entry
             self.buffer_bytes += size
+            self.buffer_peak = max(self.buffer_peak, self.buffer_bytes)
+            self.managed_buffers += storage == 1
             vm.trace.append('Metal buffer %d bytes, storage %d' % (length, storage))
             return ptr
         except BaseException:
+            if staging:
+                vm.metal.destroy(staging)
             vm.metal.destroy(handle)
             raise
+
+    @staticmethod
+    def _modify(entry, start, length):
+        """Preserve disjoint writes. A gap can contain newer GPU data."""
+        if 'dirty' not in entry or not length:
+            return
+        ranges = []
+        for lo, hi in sorted([*entry['dirty'], (start, start + length)]):
+            if ranges and lo <= ranges[-1][1]:
+                ranges[-1] = ranges[-1][0], max(hi, ranges[-1][1])
+            else:
+                ranges.append((lo, hi))
+        require(len(ranges) <= 8192, 'too many distinct modified ranges')
+        entry['dirty'] = ranges
+
+    def pending_uploads(self, resources):
+        # Inspect at commit, since the CPU may write after encoding.
+        copies, pending = [], []
+        for ptr in resources:
+            entry = self.buffers.get(ptr)
+            if not entry or not entry.get('dirty'):
+                continue
+            for lo, hi in entry['dirty']:
+                copy = Record(op=5, a=entry['staging'], b=entry['handle'])
+                copy.args[:3] = lo, lo, hi - lo
+                copies.append(copy)
+            pending.append(entry)
+        require(len(copies) <= 65534, 'too many managed copies')
+        return ([Record(op=1), *copies, Record(op=4)] if copies else []), pending
+
+    def _file_library(self, device, op, args):
+        vm, system = self.vm, self.vm.extension
+        if not getattr(system, 'readonly', None):
+            return NotImplemented
+        if op == 'newDefaultLibrary':
+            if not system.bundle:
+                return 0
+            path, error = system.bundle + '/Contents/Resources/default.metallib', 0
+        else:
+            path = vm.handle(args[0], 'NSURL' if 'WithURL' in op else 'NSString')
+            path = posixpath.normpath(posixpath.join(system.cwd, path))
+            error = args[1]
+        file = system.readonly.get(path)
+        if file and 24 <= file.stat().st_size <= 32 << 20:
+            raw = file.read_bytes()
+            if raw.startswith(b'MTLB'):
+                handle = vm.metal.library(vm.handle(device, 'MTLDevice'), raw, len(raw), 0)
+                if handle:
+                    self.file_libraries += 1
+                    if error:
+                        vm.abi.put(error, 'Q', 0)
+                    return vm.obj('MTLLibrary', handle)
+        if error:
+            failure = vm.obj('NSError', dict(domain='MTLLibraryErrorDomain', code=1,
+                             reason='Library unavailable or invalid in the app bundle'), True)
+            vm.abi.put(error, 'Q', failure)
+        return 0
+
+    def _restore_pages(self, entry):
+        vm = self.vm
+        addr, size = entry['address'], entry['size']
+        # Metal releases the backing, but the app still owns its VM range.
+        vm.uc.mem_map(addr, size, UC_PROT_READ | UC_PROT_WRITE)
+        native = vm.metal.checked(self.lib.rm_contents(entry.get('staging') or entry['handle']))
+        for offset in range(0, size, 1 << 20):
+            n = min(size - offset, 1 << 20)
+            vm.uc.mem_write(addr + offset, ct.string_at(native + offset, n))
+
+    def _borrow(self, device, addr, size, options, deallocator):
+        """Keep guest pointer identity while the Vulkan buffer is live.
+
+        One migration into CPU-visible GPU memory on bind, one back on
+        release. No per-dispatch copying or user-supplied native pointer.
+        """
+        vm, system = self.vm, self.vm.extension
+        if options not in (0, 1, 0x10, 0x11) or not hasattr(system, 'borrowed'):
+            return NotImplemented
+        if not addr or not size or (addr | size) & 16383:
+            return 0
+        owned = max(system.live.get(addr, 0), system.mapped.get(addr, 0))
+        if size > owned or addr in system.borrowed:
+            return 0
+        if not any(low <= addr and addr + size <= high + 1 and prot == 3
+                   for low, high, prot in vm.uc.mem_regions()):
+            return 0
+        ptr = self._buffer(device, size, options, source=addr)
+        entry = self.buffers[ptr]
+        require(entry['size'] == size, 'unaligned borrowed buffer')
+        native = vm.metal.checked(self.lib.rm_contents(entry.get('staging') or entry['handle']))
+        entry['address'] = addr
+        vm.uc.mem_unmap(addr, size)
+        try:
+            vm.uc.mem_map_ptr(addr, size, UC_PROT_READ | UC_PROT_WRITE, native)
+        except BaseException:
+            self._restore_pages(entry)
+            entry['address'] = 0
+            vm.ref(ptr, -1)
+            raise
+        system.borrowed[addr] = size
+        entry['borrowed'] = True
+        self.no_copy_buffers += 1
+        if deallocator:
+            block, result = vm.callbacks.copy_block(deallocator)
+            entry['deallocator'] = block
+            if result is None:
+                # The block's guest copy helper must complete before returning
+                # the buffer. lab_copy_done restores the requested result.
+                lr, _ = vm.callbacks.continuations[-1]
+                vm.callbacks.continuations[-1] = (lr, ptr)
+                return None
+        return ptr
 
     def _contents(self, buffer):
         vm = self.vm
@@ -216,7 +353,7 @@ class MetalABI:
             address = self.mapping_top
             end = address + entry['size'] + self.page_size
             require(end < 0x10000000000, 'guest Metal address range exhausted')
-            native = vm.metal.checked(self.lib.rm_contents(entry['handle']))
+            native = vm.metal.checked(self.lib.rm_contents(entry.get('staging') or entry['handle']))
             vm.uc.mem_map_ptr(address, entry['size'], UC_PROT_READ | UC_PROT_WRITE, native)
             entry['address'] = address
             self.mapping_top = end
@@ -228,6 +365,16 @@ class MetalABI:
         entry = self.buffers[ptr]
         if entry['address']:
             self.vm.uc.mem_unmap(entry['address'], entry['size'])
+        if entry.get('borrowed'):
+            del self.vm.extension.borrowed[entry['address']]
+            if not getattr(self.vm, 'closing', False):
+                self._restore_pages(entry)
+                if entry.get('deallocator'):
+                    self.vm.callbacks.deallocators.append(
+                        (entry['deallocator'], entry['address'], entry['size']))
+        if 'staging' in entry:
+            self.vm.metal.destroy(entry['staging'])
+            self.managed_bytes -= entry['size']
         self.vm.metal.destroy(entry['handle'])
         self.buffer_bytes -= entry['size']
         del self.buffers[ptr]
@@ -448,6 +595,19 @@ class MetalABI:
             records.append(Record(op=4))
             state['encoder'] = 0
             return 0
+        if op == 'synchronizeResource:':
+            ptr = args[0]
+            desc = vm.handle(ptr, 'MTLBuffer')
+            require(desc['device'] == state['device'] and desc['storageMode'] == 1,
+                    'synchronizeResource requires a managed buffer on this device')
+            vm.encoder._hold(cmd, ptr)
+            entry = self.buffers[ptr]
+            # Keep the copy at this exact point in the blit stream.
+            copy = Record(op=5, a=entry['handle'], b=entry['staging'])
+            copy.args[2] = desc['length']
+            records.append(copy)
+            state.setdefault('downloads', []).append((ptr, desc['length']))
+            return 0
         if op=='copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:':
             src,so,dst,do,n=args[:5]
             for ptr,off in ((src,so),(dst,do)):
@@ -596,12 +756,23 @@ class MetalABI:
             else:vm.metal.checked(self.lib.rm_buffer_requirements(value,args[0],args[1],out))
             vm.uc.reg_write(UC_ARM64_REG_X1,out[1])
             return out[0]
+        if kind == 'MTLDevice' and op in (
+                'newDefaultLibrary', 'newLibraryWithFile:error:', 'newLibraryWithURL:error:'):
+            return self._file_library(receiver, op, args)
         if kind == 'MTLDevice' and op == 'newBufferWithLength:options:':
             return self._buffer(receiver, args[0], args[1])
+        if kind == 'MTLDevice' and op == 'newBufferWithBytesNoCopy:length:options:deallocator:':
+            return self._borrow(receiver, *args[:4])
         if kind == 'MTLDevice' and op == 'newBufferWithBytes:length:options:':
             require(args[0], 'missing buffer contents')
             return self._buffer(receiver, args[1], args[2], args[0])
         if kind == 'MTLBuffer' and receiver in self.buffers:
+            if op == 'didModifyRange:':
+                offset, length = args[:2]
+                require(value['storageMode'] in (0, 1) and offset + length <= value['length'],
+                        'invalid modified buffer range')
+                self._modify(self.buffers[receiver], offset, length)
+                return 0
             if op == 'contents':
                 return self._contents(receiver)
             if op in value:

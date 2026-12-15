@@ -14,6 +14,7 @@ from unicorn.arm64_const import (
     UC_ARM64_REG_SP as SP,
     UC_ARM64_REG_LR as LR,
     UC_ARM64_REG_PC as PC,
+    UC_ARM64_REG_TPIDRRO_EL0 as TPIDRRO,
 )
 
 
@@ -29,21 +30,37 @@ class Thread:
     pools: list = field(default_factory=list)
     copy_stack: list = field(default_factory=list)
     metal_stack: list = field(default_factory=list)
+    releasing: list = field(default_factory=list)
     wait: tuple = ()
     detached: bool = False
     exited: bool = False
+    result: int = 0
+    joined: bool = False
+    resume_value: int | None = None
     cancelstate: int = 0
     canceltype: int = 0
+    specific: dict = field(default_factory=dict)
+    tsd: int = 0
+    local_blocks: dict = field(default_factory=dict)
+    once_stack: list = field(default_factory=list)
+    comparisons: list = field(default_factory=list)
+    pending_return: int = 0
 
 
 class Threads:
     functions = set(
         """
         pthread_attr_init pthread_attr_destroy pthread_attr_setstacksize
-        pthread_create pthread_detach pthread_exit pthread_self pthread_threadid_np
+        pthread_create pthread_detach pthread_exit pthread_join pthread_self pthread_threadid_np
+        pthread_cond_timedwait pthread_cond_timedwait_relative_np
         pthread_setcancelstate pthread_setcanceltype pthread_cond_init pthread_cond_destroy
-        pthread_cond_signal pthread_cond_wait pthread_mutex_init pthread_mutex_destroy
-        pthread_mutex_lock pthread_mutex_unlock usleep
+        pthread_cond_signal pthread_cond_broadcast pthread_cond_wait pthread_mutex_init pthread_mutex_destroy
+        pthread_mutex_lock pthread_mutex_trylock pthread_mutex_unlock usleep nanosleep
+        pthread_mach_thread_np pthread_equal pthread_key_create pthread_key_delete pthread_getspecific pthread_setspecific
+        pthread_mutexattr_init pthread_mutexattr_destroy pthread_mutexattr_settype
+        pthread_once lab_once_return
+        pthread_rwlock_init pthread_rwlock_destroy pthread_rwlock_rdlock pthread_rwlock_tryrdlock
+        pthread_rwlock_wrlock pthread_rwlock_trywrlock pthread_rwlock_unlock
     """.split()
     )
 
@@ -53,6 +70,14 @@ class Threads:
         self.vm = vm
         self.attrs = {}
         self.mutex = {}
+        self.mutex_types = {}
+        self.mutex_attributes = {}
+        self.mutex_depth = {}
+        self.tls_keys = {}
+        self.publish_tsd = False
+        self.next_key = 1
+        self.rwlocks = {}
+        self.once = {}
         self.conditions = set()
         self.main = Thread(
             1,
@@ -62,6 +87,7 @@ class Threads:
             pools=vm.pools,
             copy_stack=vm.callbacks.continuations,
             metal_stack=vm.callbacks.metal_stack,
+            releasing=getattr(vm.callbacks, 'releasing', []),
         )
         self.current = self.main
         self.threads = {1: self.main}
@@ -70,6 +96,9 @@ class Threads:
         self.slice_end = float('inf')
         self.clock = None
         self.yielded = False
+        self.progress = None
+        self.next_progress = 0
+        self.sleep_seconds = 0.0
 
     def pause(self, *wait):
         self.current.wait = wait
@@ -86,6 +115,9 @@ class Threads:
 
     def unlock(self, p):
         require(self.mutex.get(p) == self.current.ident, 'mutex not owned by caller')
+        if self.mutex_depth.get(p, 0):
+            self.mutex_depth[p] -= 1
+            return
         del self.mutex[p]
         for t in self.threads.values():
             if t.wait == ('lock', p):
@@ -94,9 +126,55 @@ class Threads:
                 self.ready.append(t)
                 break
 
+    def _wake_condition(self, waiter, result):
+        # A timed-out waiter must own the mutex again before returning.
+        mutex = waiter.wait[2]
+        waiter.resume_value = result
+        if mutex in self.mutex:
+            waiter.wait = ('lock', mutex)
+        else:
+            self.mutex[mutex] = waiter.ident
+            waiter.wait = ()
+            self.ready.append(waiter)
+
+    def _join(self, worker, out):
+        if out:
+            self.vm.abi.put(out, 'Q', worker.result)
+        worker.joined = True
+
+    def _reap(self, worker):
+        for waiter in self.threads.values():
+            if waiter.wait[:2] == ('join', worker.ident):
+                self._join(worker, waiter.wait[2])
+                waiter.wait = ()
+                self.ready.append(waiter)
+                break
+
     def call(self, name, a, b, c, d):
         t = self.current
         vm = self.vm
+        if name == 'pthread_once':
+            state = self.once.get(a)
+            if state == 0:
+                return 0
+            if state is not None:
+                require(state != t.ident, 'recursive pthread_once')
+                self.pause('once', a)
+                return 0
+            self.once[a] = t.ident
+            t.once_stack.append((a, vm.uc.reg_read(LR)))
+            vm.uc.reg_write(LR, vm.extension.symbols['_lab_once_return'])
+            return vm.branch(b)
+        if name == 'lab_once_return':
+            require(t.once_stack, 'missing pthread_once continuation')
+            key, lr = t.once_stack.pop()
+            self.once[key] = 0
+            while self.wake(('once', key)):
+                pass
+            vm.uc.reg_write(LR, lr)
+            return 0
+        if name.startswith('pthread_rwlock_'):
+            return self._rwlock(name[15:], a, b)
         if name == 'pthread_attr_init':
             self.attrs[a] = 512 << 10
         elif name == 'pthread_attr_setstacksize':
@@ -120,17 +198,49 @@ class Threads:
             vm.abi.put(a, 'Q', ident)
             self.ready.append(thread)
             self.pause()
-        elif name == 'pthread_detach':
-            if a not in self.threads:
+        elif name in ('pthread_detach', 'pthread_join'):
+            target = self.threads.get(a)
+            if not target or target.joined:
                 return 3
-            if self.threads[a].detached:
+            if target.detached or any(w.wait[:2]==('join', a) for w in self.threads.values()):
                 return 22
-            self.threads[a].detached = True
+            if name == 'pthread_detach':
+                target.detached = True
+            elif t is target:
+                return 11
+            elif target.exited:
+                self._join(target, b)
+            else:
+                self.pause('join', a, b)
         elif name == 'pthread_exit':
+            t.result = a
             t.exited = True
             self.pause()
         elif name == 'pthread_self':
             return t.ident
+        elif name == 'pthread_equal':
+            return int(a == b)
+        elif name == 'pthread_mach_thread_np':
+            return a if a in self.threads else 0
+        elif name == 'pthread_key_create':
+            if len(self.tls_keys) >= 512:
+                return 35
+            key = self.next_key
+            self.next_key += 1
+            self.tls_keys[key] = b
+            vm.abi.put(a, 'Q', key)
+        elif name == 'pthread_key_delete':
+            if a not in self.tls_keys:
+                return 22
+            del self.tls_keys[a]
+            for worker in self.threads.values():
+                worker.specific.pop(a, None)
+        elif name == 'pthread_getspecific':
+            return t.specific.get(a, 0)
+        elif name == 'pthread_setspecific':
+            if a not in self.tls_keys:
+                return 22
+            t.specific[a] = b
         elif name == 'pthread_threadid_np':
             if a and a not in self.threads:
                 return 3
@@ -142,16 +252,35 @@ class Threads:
             if b:
                 vm.abi.put(b, 'I', getattr(t, key))
             setattr(t, key, a)
+        elif name == 'pthread_mutexattr_init':
+            self.mutex_attributes[a] = 0
+        elif name == 'pthread_mutexattr_settype':
+            if a not in self.mutex_attributes or b not in (0, 1, 2):
+                return 22
+            self.mutex_attributes[a] = b
+        elif name == 'pthread_mutexattr_destroy':
+            if self.mutex_attributes.pop(a, None) is None:
+                return 22
         elif name == 'pthread_mutex_init':
-            if b:
+            if b and b not in self.mutex_attributes:
                 return 22
             if a in self.mutex:
                 return 16
+            self.mutex_types[a] = self.mutex_attributes.get(b, 0)
         elif name == 'pthread_mutex_destroy':
             if a in self.mutex:
                 return 16
-        elif name == 'pthread_mutex_lock':
+            self.mutex_types.pop(a, None)
+            self.mutex_depth.pop(a, None)
+        elif name in ('pthread_mutex_lock', 'pthread_mutex_trylock'):
             if a in self.mutex:
+                if self.mutex[a] == t.ident and self.mutex_types.get(a) == 2:
+                    self.mutex_depth[a] = self.mutex_depth.get(a, 0) + 1
+                    return 0
+                if name == 'pthread_mutex_trylock':
+                    return 16
+                if self.mutex[a] == t.ident and self.mutex_types.get(a) == 1:
+                    return 11
                 self.pause('lock', a)
             else:
                 self.mutex[a] = t.ident
@@ -165,24 +294,74 @@ class Threads:
             if any(w.wait[:2] == ('cond', a) for w in self.threads.values()):
                 return 16
             self.conditions.discard(a)
-        elif name == 'pthread_cond_wait':
+        elif name in ('pthread_cond_wait', 'pthread_cond_timedwait', 'pthread_cond_timedwait_relative_np'):
+            expires = None
+            if name != 'pthread_cond_wait':
+                sec, ns = struct.unpack('<qq', vm.uc.mem_read(c, 16))
+                if not 0 <= ns < 1_000_000_000 or (sec < 0 and name.endswith('_np')):
+                    return 22
+                interval = sec + ns / 1e9
+                if not name.endswith('_np'):
+                    interval -= time.time()
+                expires = time.monotonic() + max(interval, 0)
             self.unlock(b)
-            self.pause('cond', a, b)
-        elif name == 'pthread_cond_signal':
+            self.pause('cond', a, b, expires)
+        elif name in ('pthread_cond_signal', 'pthread_cond_broadcast'):
             for waiter in self.threads.values():
                 if waiter.wait[:2] == ('cond', a):
-                    mutex = waiter.wait[2]
-                    if mutex in self.mutex:
-                        waiter.wait = ('lock', mutex)
-                    else:
-                        self.mutex[mutex] = waiter.ident
-                        waiter.wait = ()
-                        self.ready.append(waiter)
-                    break
+                    self._wake_condition(waiter, 0)
+                    if name == 'pthread_cond_signal':
+                        break
+        elif name == 'nanosleep':
+            sec, ns = struct.unpack('<qq', self.vm.uc.mem_read(a, 16))
+            if sec < 0 or not 0 <= ns < 1_000_000_000:
+                self.vm.uc.mem_write(self.current.errno, struct.pack('<I', 22))
+                return -1
+            self.pause('sleep', time.monotonic() + sec + ns / 1e9)
         elif name == 'usleep':
             self.pause('sleep', time.monotonic() + (a & 0xFFFFFFFF) / 1e6)
         else:
             raise NotImplementedError(name)
+        return 0
+
+    def _rwlock(self, op, key, attr):
+        owners = self.rwlocks.setdefault(key, {})
+        ident = self.current.ident
+        # Positive counts are readers. A sole negative count is a writer.
+        if op in ('init', 'destroy'):
+            if owners:
+                return 16
+            if op == 'init' and attr:
+                return 22
+            if op == 'destroy':
+                self.rwlocks.pop(key)
+            return 0
+        if op == 'unlock':
+            if ident not in owners:
+                return 1
+            if owners[ident] > 1:
+                owners[ident] -= 1
+                return 0
+            del owners[ident]
+            if not owners:
+                for thread in self.threads.values():
+                    if thread.wait[:2] == ('rw', key):
+                        mode = thread.wait[2]
+                        if mode == -1 and owners:
+                            break
+                        owners[thread.ident] = mode
+                        thread.wait = ()
+                        self.ready.append(thread)
+                        if mode == -1:
+                            break
+            return 0
+        mode = 1 if op.endswith('rdlock') else -1
+        if owners and (mode == -1 or -1 in owners.values()):
+            if op.startswith('try'):
+                return 16
+            self.pause('rw', key, mode)
+        else:
+            owners[ident] = owners.get(ident, 0) + mode
         return 0
 
     def run(self, pc, stop, timeout):
@@ -195,6 +374,11 @@ class Threads:
         deadline = time.monotonic() + timeout / 1e6
         while True:
             t = self.current
+            if self.publish_tsd:
+                if not t.tsd:
+                    t.tsd = self.vm.alloc(8192)
+                    self.vm.abi.put(t.tsd, 'QQ', t.ident, t.errno)
+                uc.reg_write(TPIDRRO, t.tsd)
             if bounds is not None and t is not published:
                 uc.mem_write(bounds, struct.pack('<QQ', t.stack, t.stack + t.size))
                 published = t
@@ -206,12 +390,17 @@ class Threads:
             # The SVC import path can safely resume a timed-out host call.
             # Keep count disabled for its entire lifetime. Unicorn can reuse
             # translated blocks without counting when toggling it mid-run.
-            quantum = len(self.threads) > 1
+            quantum = len(self.threads) > 1 and any(
+                other is not t and not other.exited for other in self.threads.values())
             if self.vm.timed_slices:
-                self.slice_end = time.monotonic() + .025 if quantum else deadline
+                if self.progress and time.monotonic() >= self.next_progress:
+                    self.next_progress = time.monotonic() + self.progress()
+                end = min(deadline, self.next_progress) if self.progress else deadline
+                self.slice_end = min(time.monotonic() + .025, end) if quantum else end
+                duration = max(1, int((self.slice_end - time.monotonic()) * 1e6))
                 # A timer thread can leave PC at a load whose destination has
                 # already changed. Stop synchronously before a translated block.
-                self.clock.run(uc, pc, stop, min(remaining, 25_000) if quantum else remaining)
+                self.clock.run(uc, pc, stop, min(remaining, duration))
             else:
                 uc.emu_start(pc, stop, timeout=remaining, count=2_000_000 if quantum else 0)
             if self.vm.exit_status is not None:
@@ -220,10 +409,15 @@ class Threads:
             if not self.yielded and pc == stop:
                 if t is self.main:
                     return
+                t.result = uc.reg_read(X0)
                 t.exited = True
             elif not self.yielded and not quantum:
+                if self.progress and self.next_progress <= deadline:
+                    continue
                 raise RuntimeError('guest execution timeout')
-            if not t.exited:
+            if t.exited:
+                self._reap(t)
+            else:
                 t.pc = pc
                 t.context = uc.context_save()
                 t.pools = self.vm.pools
@@ -234,6 +428,11 @@ class Threads:
                 require(now < deadline, 'guest execution timeout')
                 sleeps = []
                 for item in self.threads.values():
+                    if item.wait[:1] == ('cond',) and len(item.wait) == 4 and item.wait[3] is not None:
+                        if now >= item.wait[3]:
+                            self._wake_condition(item, 60)  # Darwin ETIMEDOUT
+                        else:
+                            sleeps.append(item.wait[3])
                     if item.wait[:1] == ('sleep',):
                         if now >= item.wait[1]:
                             item.wait = ()
@@ -244,6 +443,7 @@ class Threads:
                     break
                 require(sleeps, 'no runnable guest thread')
                 time.sleep(max(0, min(min(sleeps), deadline) - now))
+                self.sleep_seconds += time.monotonic() - now
             nxt = self.ready.popleft()
             self.current = nxt
             if nxt is not t:
@@ -251,10 +451,14 @@ class Threads:
             self.vm.pools = nxt.pools
             self.vm.callbacks.continuations = nxt.copy_stack
             self.vm.callbacks.metal_stack = nxt.metal_stack
+            self.vm.callbacks.releasing = nxt.releasing
             if nxt.context is None:
                 uc.reg_write(X0, nxt.arg)
                 uc.reg_write(SP, nxt.stack + nxt.size - 256)
                 uc.reg_write(LR, stop)
             elif nxt is not t:
                 uc.context_restore(nxt.context)
+            if nxt.resume_value is not None:
+                uc.reg_write(X0, nxt.resume_value)
+                nxt.resume_value = None
             pc = nxt.pc

@@ -57,18 +57,24 @@ class ObjCRegistry:
         MTLDepthStencilDescriptor MTLSamplerDescriptor MTLVertexDescriptor
         MTLRenderPassDescriptor MTLTextureDescriptor NSApplication NSMenu NSMenuItem NSWindow
         NSProcessInfo NSNotification NSLock NSBundle NSDictionary NSArray NSNumber
+        NSSet NSMutableSet
         NSAutoreleasePool AVAudioEngine NSFileManager NSURL OS_dispatch_queue NSError NSDate
+        NSURLRequest NSMutableURLRequest NSURLConnection NSMutableData
         NSRunLoop NSDateFormatter NSRegularExpression NSTextCheckingResult
         AVAudioOutputNode AVAudioMixerNode AVAudioFormat AVAudioSourceNode
         NSJSONSerialization NSEvent NSCursor NSNull
         NSRunningApplication NSScreen NSView NSNotificationCenter CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions MTLComputePipelineDescriptor MTLHeapDescriptor NSBitmapImageRep NSImage
-        MTLStageInputOutputDescriptor
+        MTLStageInputOutputDescriptor MTLFunctionConstantValues MTLFunctionConstant
+        MTLComputePipelineReflection MTLBinding
     """.split())
     # Host objects use out-of-line state. A single ISA word in the instance
     # matches the first subclass ivar emitted for Pebble.GameView.
     parents = {
         'NSObject': None,
+        'NSMutableSet': 'NSSet',
+        'NSMutableURLRequest': 'NSURLRequest',
+        'NSMutableData': 'NSData',
         '_TtCs12_SwiftObject': None,
         'NSResponder': 'NSObject',
         'NSView': 'NSResponder',

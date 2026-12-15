@@ -4,7 +4,9 @@ The Windows host supplies an offscreen equivalent of an MTKView drawable.
 The guest selects every pipeline, uniform, source texture, sampler and draw.
 """
 import ctypes as ct
+import math
 import struct
+import time
 from contextlib import ExitStack
 
 from unicorn.arm64_const import UC_ARM64_REG_D0 as D0, UC_ARM64_REG_X20 as SELF, UC_ARM64_REG_SP as SP
@@ -47,6 +49,31 @@ EXTRA_STAGES = {
 }
 
 
+def compute_batches(records, limit=32 << 20):
+    """Bound long compute-only submissions at independent encoder boundaries.
+
+    Keep pipeline/binding state and barriers intact. A single large encoder
+    stays whole. Never rewrite the grid, split a pass, or move an event.
+    """
+    if not records or any(r.op not in (2, 4) and not 11 <= r.op <= 21 for r in records):
+        yield records
+        return
+    start = encoder = used = work = 0
+    for i, r in enumerate(records):
+        if r.op == 2:
+            encoder, work = i, 0
+        elif r.op in (18, 19):
+            work += math.prod(r.args[:3 if r.op == 18 else 6])
+        elif r.op == 20:
+            work += limit
+        elif r.op == 4:
+            if used and used + work > limit:
+                yield records[start:encoder]
+                start, used = encoder, 0
+            used += work
+    yield records[start:]
+
+
 class EncoderABI:
     def __init__(self, vm):
         self.vm = vm
@@ -55,8 +82,13 @@ class EncoderABI:
         self.frame = None
         self.presented = 0
         self.submissions=0
+        self.vulkan_submissions=0
+        self.backend_seconds=0.0
+        self.longest_batch_seconds=0.0
         self.completed_draws=0
         self.completed_dispatches=0
+        self.readback_hash = None
+        self.hashed_buffers = 0
         self.on_complete = None
         self.on_present = None
         self.drawables = {}
@@ -448,20 +480,51 @@ class EncoderABI:
         vm, lib = self.vm, self.vm.metal_abi.lib
         # A command buffer may carry completion handlers and no encoders.
         require(not state['status'] and not state['encoder'], 'invalid render commit')
-        records = (Record * len(state['records']))(*state['records'])
+        records = state['records']
+        uploads, pending = vm.metal_abi.pending_uploads(self.active[cmd])
         device = vm.handle(state['device'], 'MTLDevice')
         with ExitStack() as stack:
             queue = vm.metal.checked(lib.rm_object(device, 1, 64))
             stack.callback(vm.metal.destroy, queue)
-            cb = vm.metal.checked(lib.rm_record(queue, records, len(records)))
-            stack.callback(vm.metal.destroy, cb)
-            vm.metal.checked(lib.rm_commit(cb, _completed, None))
-            vm.metal.checked(lib.rm_wait(cb, False))
-            state['status'] = lib.rm_status(cb)
-            require(state['status'] == 4, 'GPU render command did not complete')
+            for batch in compute_batches(records):
+                commands = uploads + batch if uploads else batch
+                raw = (Record * len(commands))(*commands)
+                started = time.perf_counter()
+                cb = vm.metal.checked(lib.rm_record(queue, raw, len(raw)))
+                try:
+                    vm.metal.checked(lib.rm_commit(cb, _completed, None))
+                    vm.metal.checked(lib.rm_wait(cb, False))
+                    require(lib.rm_status(cb) == 4, 'GPU command did not complete')
+                finally:
+                    vm.metal.destroy(cb)
+                self.vulkan_submissions += 1
+                elapsed = time.perf_counter() - started
+                self.backend_seconds += elapsed
+                self.longest_batch_seconds = max(self.longest_batch_seconds, elapsed)
+                self.completed_dispatches += sum(r.op in (18,19,20) for r in batch)
+                if uploads:
+                    vm.metal_abi.uploaded_bytes += sum(r.args[2] for r in uploads if r.op == 5)
+                    for entry in pending:
+                        entry['dirty'].clear()
+                    uploads = []
+        downloads = state.get('downloads', ())
+        vm.metal_abi.synchronized_buffers += len(downloads)
+        vm.metal_abi.downloaded_bytes += sum(size for _, size in downloads)
+        if self.readback_hash is not None and downloads:
+            # Hash the final visible value of each synchronized staging
+            # allocation once per command buffer, in first-use order. The
+            # active command still owns every allocation at this point.
+            for ptr, size in dict(downloads).items():
+                entry = vm.metal_abi.buffers[ptr]
+                require(size <= entry['size'], 'invalid managed readback size')
+                data = vm.metal.checked(lib.rm_contents(entry['staging']))
+                self.readback_hash.update(struct.pack('<Q', size))
+                for offset in range(0, size, 1 << 20):
+                    self.readback_hash.update(ct.string_at(data+offset, min(size-offset, 1 << 20)))
+                self.hashed_buffers += 1
+        state['status'] = 4
         self.submissions+=1
         self.completed_draws+=len(state['draws'])
-        self.completed_dispatches+=sum(r.op in (18,19,20) for r in records)
         if self.on_complete:
             self.on_complete(state)
         if state['present']:self._present(state['present'],state)

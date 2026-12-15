@@ -1,0 +1,381 @@
+"""One bounded launcher for trusted ARM64 macOS command-line guests."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import posixpath
+import re
+import sys
+import time
+
+from bundle import Program
+from runtime import BASE, PC, Darwin, EventLoopReady, Metal, require, u
+from guest_exec import GuestProcess
+import clocks
+
+ROOT = BASE.parent
+CXX = BASE / 'build/libc++.1.dylib'
+BACKEND = ROOT / 'target/release/reverse_molten.dll'
+
+
+def open_guest(path, system, *, libraries=(), image=None, gpu=None, timeout=300, deadline=None,
+               backend=None, msl_ceiling=None, retry=False, frameworks=None):
+    """Create a process, shared with the version-checked benchmark harness."""
+    vm = Darwin(path, image=image, frameworks=frameworks, diagnostic=True, libraries=libraries,
+                extension=system, runtime_compilation=True, heap_limit=3 << 30,
+                allocation_limit=512 << 20, msl_ceiling=msl_ceiling, gpu=gpu,
+                deadline=deadline, backend=backend)
+    vm.event_timeout = int(timeout * 1e6)
+    vm.msl_retry = retry
+    return vm
+
+
+def describe(image, libraries):
+    return dict(architecture='arm64', container='universal' if image.fat else 'thin',
+                arm64Sha256=hashlib.sha256(image.raw).hexdigest(), fixups=image.style,
+                linkedLibraries=len(libraries), dylibDependencies=len(image.libs),
+                imports=len(set(image.binds.values())), initializers=len(image.initializers),
+                metalImports=sorted({n[1:] for n in image.binds.values()
+                                    if n in ('_MTLCreateSystemDefaultDevice', '_MTLCopyAllDevices')}))
+
+
+def counters(vm):
+    enc, metal, system = vm.encoder, vm.metal_abi, vm.extension
+    versions = {}
+    for item in vm.compilations:
+        version = item['version']
+        versions[version] = versions.get(version, 0) + 1
+    return dict(
+        enteredMain=vm.entered_main, initialized=vm.initialized,
+        unboundImports=len(vm.missing), device=vm.adapter_name,
+        deviceEnumerations=vm.events['MTLCopyAllDevices'],
+        deviceRequests=vm.events['MTLCreateSystemDefaultDevice'],
+        mslRequests=len(vm.compilations), mslVersions=versions, fileLibraries=metal.file_libraries,
+        acceptedLibraries=sum(r['accepted'] for r in vm.compilations),
+        distinctSources=len({r['sha256'] for r in vm.compilations}),
+        implicitStdlib=sum(bool(r.get('implicitStdlib')) for r in vm.compilations),
+        versionFallbacks=sum(bool(r.get('compatibilityMode')) for r in vm.compilations),
+        computePipelines=vm.pipeline.compute_count, pipelineFailures=len(vm.pipeline_failures),
+        submissions=enc.submissions, backendBatches=enc.vulkan_submissions,
+        backendSeconds=round(enc.backend_seconds, 6), longestBatchSeconds=round(enc.longest_batch_seconds, 6),
+        sleepSeconds=round(system.threads.sleep_seconds, 6),
+        guestThreads=len(system.threads.threads), contextSwitches=system.threads.switches,
+        clockCalls=sum(vm.events[n] for n in ('clock_gettime', 'mach_absolute_time', 'mach_continuous_time',
+                                              'gettimeofday', 'CACurrentMediaTime')),
+        queryMPS=vm.events['MPSSupportsMTLDevice'],
+        computeEncoders=vm.events['msg.computeCommandEncoder'],
+        dispatches=enc.completed_dispatches,
+        draws=enc.completed_draws, presents=enc.presented,
+        textureViews=metal.texture_views_created, peakTextureViews=metal.peak_texture_views,
+        managedBuffers=metal.managed_buffers, synchronizedBuffers=metal.synchronized_buffers,
+        managedUploadBytes=metal.uploaded_bytes, managedReadbackBytes=metal.downloaded_bytes,
+        hashedBuffers=enc.hashed_buffers,
+        managedSha256=enc.readback_hash.hexdigest() if enc.hashed_buffers else None,
+        peakStagingBytes=metal.managed_peak, diskCacheHits=sum(bool(r.get('diskCacheHit')) for r in vm.compilations),
+        noCopyBuffers=metal.no_copy_buffers, peakBufferBytes=metal.buffer_peak,
+        peakMappedBytes=system.map_peak, heapBytes=vm.heap_size,
+        forkRequests=vm.events['fork']+vm.events['vfork'],
+        deniedNetworkCalls=sum(vm.events[n] for n in ('socket', 'connect', 'getaddrinfo',
+                               'msg.sendSynchronousRequest:returningResponse:error:')),
+        execRequests=vm.events['execv']+vm.events['execvp'], waits=vm.events['waitpid']+vm.events['wait'],
+        childExitCodes=system.child_codes, outputBytes=len(vm.stdout), errorBytes=len(vm.stderr),
+    )
+
+
+def failure(vm, exc):
+    """Keep reports free of arguments, host paths, environment and arbitrary guest strings."""
+    info = dict(kind=type(exc).__name__)
+    if isinstance(exc, EventLoopReady):
+        info['kind'] = 'AppKitEventLoop'
+    if isinstance(exc, (ValueError, RuntimeError)) and 'execution timeout' in str(exc):
+        info['kind'] = 'GuestTimeout'
+    if isinstance(exc, NotImplementedError):
+        name = re.fullmatch(r'(?:unresolved|import) ([_A-Za-z0-9.$]+)', str(exc))
+        if name:
+            info.update(kind='UnresolvedImport', symbol=name[1][:128])
+    if vm is not None and vm.trace and 'symbol' not in info:
+        symbol = re.fullmatch(r'unresolved ([_A-Za-z0-9.$]+) offset=-?\d+', vm.trace[-1])
+        if symbol:
+            info.update(kind='UnresolvedImport', symbol=symbol[1][:128])
+    if (vm is not None and isinstance(exc, NotImplementedError) and 'symbol' not in info
+            and vm.last_selectors):
+        sel = vm.last_selectors[-1]
+        if re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_:]{0,159}', sel):
+            info['lastSelector'] = sel
+    return info
+
+
+def diagnostic(exc):
+    if isinstance(exc, EventLoopReady):
+        return 'AppKit run loop reached. This CLI does not drive an app-specific event loop.'
+    if isinstance(exc, OSError):
+        return type(exc).__name__ + ' (check the input, guest libraries, backend and compiler)'
+    if isinstance(exc, (ValueError, NotImplementedError, RuntimeError, u.UcError)):
+        msg = str(exc)
+        if not re.search(r'[/\\]|[A-Za-z]:[\\/]|@|[\r\n]', msg):
+            return msg[:300]
+    return type(exc).__name__
+
+
+def record_lines(log, data, size, encoder, start):
+    """Mark completed stdout lines regardless of guest write boundaries."""
+    offset = 0
+    while len(log) < 1024:
+        pos = data.find(b'\n', offset)
+        if pos < 0:
+            break
+        offset = pos + 1
+        log.append(dict(bytes=size-len(data)+offset, dispatches=encoder.completed_dispatches,
+                        submissions=encoder.submissions, elapsedSeconds=round(time.monotonic()-start, 3)))
+
+
+class Output(bytearray):
+    """Show the original guest output locally. None of it goes into the report."""
+    def __init__(self, sink, on_write=None):
+        super().__init__()
+        self.sink = sink
+        self.on_write = on_write
+
+    def extend(self, data):
+        super().extend(data)
+        if self.on_write:
+            self.on_write(data, len(self))
+        if self.sink is not None:
+            self.sink.write(bytes(data))
+            self.sink.flush()
+
+
+class Launcher:
+    def __init__(self, program, options):
+        self.program = program
+        self.options = options
+        self.libcxx = None if options.no_libcxx or not CXX.is_file() else CXX
+        self.started = time.monotonic()
+        self.deadline = self.started + options.timeout
+        from unicorn.unicorn_py3.unicorn import uclib
+        with Path(uclib._name).open('rb') as dll:
+            engine = hashlib.file_digest(dll, 'sha256').hexdigest()
+        self.report = dict(schema=1, backend='Vulkan', guestNetwork=False, processes=[],
+                           engine='Unicorn ' + u.__version__, engineSha256=engine,
+                           timer=time.get_clock_info('perf_counter').implementation,
+                           tickNanoseconds=clocks.resolution_ns)
+        if BACKEND.is_file():
+            with BACKEND.open('rb') as binary:
+                self.report['backendSha256'] = hashlib.file_digest(binary, 'sha256').hexdigest()
+        self.stop = None
+
+    def libraries(self, path, image):
+        return self.program.libraries(path, image, self.options.library, self.libcxx)
+
+    def run(self, path, args, pid=100, parent=None):
+        options, program = self.options, self.program
+        require(len(self.report['processes']) < 12 and pid < 1000000, 'guest process limit')
+        require(time.monotonic() < self.deadline, 'guest execution timeout')
+        record = dict(pid=pid, parent=parent.pid if parent else None)
+        self.report['processes'].append(record)
+        vm = None
+        start = time.monotonic()
+        try:
+            image = program.image(path)
+            libraries = self.libraries(path, image)
+            record.update(describe(image, libraries))
+            if libraries:
+                record['linkedSha256'] = []
+                for library in libraries:
+                    with library.open('rb') as file:
+                        record['linkedSha256'].append(hashlib.file_digest(file, 'sha256').hexdigest())
+            if args and len(self.report['processes']) == 1:
+                used = {p.name for p in libraries}
+                require(all(p.name in used for p in options.library), 'unmatched --library')
+            cwd = parent.cwd if parent else posixpath.dirname(path)
+            system = GuestProcess(cwd, program.files, run_child=self.run if program.bundle else None,
+                                  pid=pid, ppid=parent.pid if parent else 1, timed_slices=True)
+            system.bundle, system.bundle_info = program.bundle, program.info
+            system.executable = path
+            system.map_limit = 3 << 30
+            if parent:
+                system.files = parent.files
+                system.env = parent.env.copy()
+                system.dirs.update(parent.dirs)
+            vm = open_guest(program.files[path], system, libraries=libraries, image=image,
+                            frameworks=True, gpu=options.gpu, backend=BACKEND, timeout=options.timeout,
+                            deadline=self.deadline, msl_ceiling=0x20003 if options.msl23 else None,
+                            retry=options.retry_optimization)
+
+            def checkpoint(data, size):
+                # Trace only byte positions and counters. Local harnesses
+                # can correlate lines without publishing guest stdout.
+                if b'\n' in data:
+                    record_lines(record.setdefault('checkpoints', []), data, size, vm.encoder, start)
+
+            vm.stdout = Output(None if options.quiet else sys.stdout.buffer,
+                               checkpoint if options.checkpoints else None)
+            vm.stderr = Output(None if options.quiet else sys.stderr.buffer)
+            if options.digest_readbacks:
+                vm.encoder.readback_hash = hashlib.sha256()
+            if options.progress:
+                def progress():
+                    enc = vm.encoder
+                    live = sum(not t.exited for t in system.threads.threads.values())
+                    pc = vm.uc.reg_read(PC)
+                    # Only offsets within an executable guest segment can
+                    # be printed. Native addresses never enter diagnostics.
+                    where = next((f'image {i}+0x{pc-im.base:x}' for i, im in
+                                  enumerate(getattr(vm.image, 'images', [vm.image]))
+                                  if any(s.prot & 4 and s.address <= pc < s.address+s.size
+                                         for s in im.segments)), 'guest service')
+                    print(f'Congeal | pid {pid} | {time.monotonic() - start:.1f}s | '
+                          f'{live} threads | {sum(vm.events.values())} events | '
+                          f'{enc.completed_dispatches} dispatches | {enc.completed_draws} draws | '
+                          f'{enc.backend_seconds:.2f}s backend | {system.threads.sleep_seconds:.2f}s sleep | '
+                          f'{system.map_live >> 20} MiB mapped | {vm.metal_abi.buffer_bytes >> 20} MiB buffers | '
+                          f'{where}',
+                          file=sys.stderr, flush=True)
+                    return options.progress
+                system.threads.progress = progress
+            vm.metal_abi.max_buffer = min(2 << 30, options.buffer_mib << 20)
+            vm.metal_abi.buffer_limit = options.buffer_mib << 20
+            vm.metal_abi.texture_limit = 1 << 30
+            vm.metal_abi.texture_handle_limit = options.texture_handles
+            vm.metal_abi.heap_limit = 1 << 30
+            code = vm.main(args) & 255
+            system.check_exit()
+            if vm.encoder.frame:
+                data = vm.encoder.frame
+                record['frameSha256'] = hashlib.sha256(data).hexdigest()
+                if options.frame:
+                    from PIL import Image
+                    dims = (vm.encoder.last['width'], vm.encoder.last['height'])
+                    Image.frombytes('RGBA', dims, data, 'raw', 'BGRA').save(options.frame, format='PNG')
+            record['exitCode'] = code
+            return code
+        except Exception as exc:
+            if self.stop is None:
+                self.stop = failure(vm, exc)
+                record['stop'] = self.stop
+            else:
+                record['stop'] = dict(kind='ChildStopped')
+            raise
+        finally:
+            if vm is not None:
+                record.update(counters(vm))
+                vm.close()
+            record['elapsedSeconds'] = round(time.monotonic()-start, 3)
+
+    def execute(self, args):
+        try:
+            code = self.run(self.program.entry, [self.program.entry, *args])
+            self.report['exitCode'] = code
+            self.report['status'] = 'guest-exited'
+            return code
+        except Exception as exc:
+            self.report['status'] = 'blocked'
+            self.report['stop'] = self.stop or failure(None, exc)
+            text = diagnostic(exc)
+            if self.stop and 'symbol' in self.stop:
+                text = 'unresolved guest import ' + self.stop['symbol']
+            print('Congeal stopped at ' + text, file=sys.stderr)
+            return 124 if self.stop and self.stop['kind'] == 'GuestTimeout' else 125
+        finally:
+            self.report['elapsedSeconds'] = round(time.monotonic()-self.started, 3)
+            for item in self.report['processes']:
+                if item.get('deviceRequests') or item.get('deviceEnumerations'):
+                    print('Congeal | %s | %d submissions | %d dispatches | %d draws | %d presents' % (
+                        item['device'] or 'no adapter', item['submissions'], item['dispatches'],
+                        item['draws'], item['presents']), file=sys.stderr)
+            if self.options.report:
+                self.options.report.write_text(json.dumps(self.report, indent=2)+'\n', encoding='utf-8')
+
+
+def parser():
+    p = argparse.ArgumentParser(prog='congeal',
+        description='Inspect or run trusted macOS ARM64 command-line programs on Windows x64.')
+    commands = p.add_subparsers(required=True, dest='command')
+    commands.add_parser('devices', help='list available Vulkan adapters')
+    for name in ('inspect', 'run'):
+        c = commands.add_parser(name, help='inspect a Mach-O without executing it' if name == 'inspect'
+                                 else 'start a guest, passing app arguments after --')
+        c.add_argument('program', type=Path, help='app bundle or ARM64 executable')
+        entry = c.add_mutually_exclusive_group()
+        entry.add_argument('--entry', help='bundle binary relative to Contents, e.g. MacOS/MyTool')
+        entry.add_argument('--cli', action='store_true',
+                           help='select a unique, same-name ARM64 companion in Resources or Helpers')
+        c.add_argument('--library', action='append', default=[], type=Path,
+                       help='explicit direct dependency, repeatable')
+        c.add_argument('--no-libcxx', action='store_true', help='skip the locally built guest libc++')
+        if name == 'run':
+            c.add_argument('--gpu', default='', help='Vulkan index (0-15) or name substring, default prefers discrete GPU')
+            c.add_argument('--timeout', type=int, default=900, help='shared guest execution budget in seconds')
+            c.add_argument('--progress', type=int, default=0, metavar='SECONDS',
+                           help='print cumulative counters to stderr periodically (0 disables)')
+            c.add_argument('--buffer-mib', type=int, default=2048, help='Metal buffer budget in MiB')
+            c.add_argument('--texture-handles', type=int, default=1024,
+                           help='maximum live textures plus views (default 1024)')
+            c.add_argument('--msl23', action='store_true', help='opt in to an MSL 2.3 language ceiling')
+            c.add_argument('--retry-optimization', action='store_true', help='retry failed pipelines at other optimization levels')
+            c.add_argument('--quiet', action='store_true', help='suppress guest console text')
+            c.add_argument('--checkpoints', action='store_true',
+                           help='include stdout byte offsets and GPU counters in the report (no text)')
+            c.add_argument('--digest-readbacks', action='store_true',
+                           help='hash synchronized managed buffers after each completed command')
+            c.add_argument('--report', type=Path, help='write a local JSON execution report')
+            c.add_argument('--frame', type=Path, help='save the last presented frame to a PNG')
+    return p
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    split = args.index('--') if '--' in args else len(args)
+    p = parser()
+    opts = p.parse_args(args[:split])
+    guest = args[split+1:]
+    if opts.command != 'run' and guest:
+        p.error('only run accepts arguments after --')
+    try:
+        if opts.command == 'devices':
+            devices = list(Metal(BACKEND).adapters())
+            require(devices, 'no compatible Vulkan GPU')
+            for i, name in devices:
+                print(i, name)
+            return 0
+        program = Program.open(opts.program, opts.entry, discover=opts.command == 'inspect' or opts.cli)
+        if opts.cli:
+            require(opts.program.is_dir(), '--cli needs an app bundle')
+            program.select_cli()
+        if opts.command == 'inspect':
+            result = dict(candidates=program.candidates(), regularFiles=len(program.files))
+            cli = program.cli_entry(result['candidates'])
+            if cli:
+                result['cliEntry'] = cli
+            if (not opts.entry and not opts.cli and opts.program.is_dir()
+                    and (not program.entry or program.entry[len(program.bundle+'/Contents/'):]
+                         not in result['candidates'])):
+                result['entryRequiresSelection'] = True
+            else:
+                image = program.image(program.entry)
+                libs = program.libraries(program.entry, image, opts.library,
+                    None if opts.no_libcxx or not CXX.is_file() else CXX)
+                result.update(describe(image, libs))
+            print(json.dumps(result, indent=2))
+            return 0
+        require(1 <= opts.timeout <= 86400, 'timeout must be 1 to 86400 seconds')
+        require(0 <= opts.progress <= 3600, 'progress must be 0 to 3600 seconds')
+        require(1 <= opts.buffer_mib <= 6144, 'buffer budget must be 1 to 6144 MiB')
+        require(1 <= opts.texture_handles <= 16384, 'texture handle limit must be 1 to 16384')
+        require(len(guest) <= 255 and sum(len(x.encode())+1 for x in guest) <= 128 << 10,
+                'too many argument bytes')
+        for output, suffix in ((opts.report, '.json'), (opts.frame, '.png')):
+            if output is None:
+                continue
+            dest = output.resolve()
+            require(dest.suffix.lower() == suffix, 'expected output suffix ' + suffix)
+            require(dest not in program.files.values() and not any(
+                ancestor.suffix.lower() == '.app' for ancestor in dest.parents),
+                'outputs must be separate from guest files and bundles')
+            require(not output.is_symlink() and (not dest.exists() or (
+                dest.is_file() and dest.stat().st_nlink == 1)), 'output file alias')
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        return Launcher(program, opts).execute(guest)
+    except Exception as exc:
+        print('Congeal | ' + diagnostic(exc), file=sys.stderr)
+        return 125

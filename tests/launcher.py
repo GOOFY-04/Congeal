@@ -1,0 +1,462 @@
+"""Local launcher invariants. No commercial applications, drivers or downloads required."""
+from pathlib import Path
+import plistlib
+import struct
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+from guest_compares import Guest, LEFT, RIGHT, LR, PC, RETURN, X0
+from bundle import Program, entry_path
+from dyld_info import fixups
+from encoder_abi import compute_batches
+from guest_exec import GuestProcess
+from metal_abi import MetalABI, Record
+from runner import failure, diagnostic, record_lines
+from swift_abi import SwiftABI
+import math_abi
+import posix_abi
+from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_FPCR as FPCR, UC_ARM64_REG_FPSR as FPSR
+from geekbench import WORKLOADS, PARENT, INPUTS, summarize
+from libc_fast import _install_memory
+
+
+def thin(cpu=0x100000c, kind=2):
+    return struct.pack('<8I', 0xfeedfacf, cpu, 0, kind, 0, 0, 0, 0)
+
+
+def fat(cpu, wide=False):
+    return struct.pack('>II', 0xcafebabf if wide else 0xcafebabe, 1) + (
+        struct.pack('>IIQQII', cpu, 0, 40, 32, 0, 0) if wide
+        else struct.pack('>IIIII', cpu, 0, 40, 32, 0) + bytes(12)
+    ) + thin(cpu)
+
+
+class BundleTests(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.app = Path(t.name) / 'Hello World.app'
+        self.root = self.app / 'Contents'
+        (self.root/'MacOS').mkdir(parents=True)
+        (self.root/'Resources').mkdir()
+        (self.root/'Info.plist').write_bytes(plistlib.dumps(dict(CFBundleExecutable='tool')))
+        self.tool = self.root/'MacOS/tool'
+        self.tool.write_bytes(thin())
+
+    def test_discovery_and_explicit_entry(self):
+        for name, contents in {
+            'worker': fat(0x100000c), 'wide': fat(0x100000c, True),
+            'intel': fat(0x1000007), ' Intel': thin(0x1000007),
+            'lib': thin(kind=6), 'broken': fat(0x100000c)[:-12], 'shell': b'#!bin/sh',
+        }.items():
+            (self.root/'Resources'/name).write_bytes(contents)
+        p = Program.open(self.app)
+        self.assertEqual(p.candidates(), ['MacOS/tool', 'Resources/wide', 'Resources/worker'])
+        self.assertEqual(p.entry, Program.open(self.tool).entry)
+        self.assertTrue(Program.open(self.app, 'Resources/worker').entry.endswith('/worker'))
+        with self.assertRaises(ValueError):
+            Program.open(self.tool, 'MacOS/tool')
+
+    def test_paths(self):
+        for name in ('/tmp', '../sibling', 'MacOS/../tool', 'C:\\tmp', 'a//b', '\\\\network', 'a:stream', '.'):
+            with self.assertRaises(ValueError, msg=name):
+                entry_path(name)
+        with self.assertRaises(ValueError):
+            Program.open(self.app, 'MacOS/missing')
+        (self.root/'Info.plist').write_bytes(plistlib.dumps(dict(CFBundleExecutable='../tool')))
+        with self.assertRaises(ValueError):
+            Program.open(self.app)
+
+    def test_cli_companion(self):
+        with self.assertRaises(ValueError):
+            Program.open(self.app).select_cli()
+        (self.root/'Resources/T_o-ol').write_bytes(fat(0x100000c))
+        (self.root/'Resources/tool_arm64').write_bytes(thin())
+        p = Program.open(self.app)
+        p.select_cli()
+        self.assertTrue(p.entry.endswith('/Resources/T_o-ol'))
+        (self.root/'Helpers').mkdir()
+        (self.root/'Helpers/tool').write_bytes(thin())
+        with self.assertRaises(ValueError):
+            Program.open(self.app).select_cli()
+        self.assertEqual(Program.open(self.app).entry.split('/')[-2:], ['MacOS', 'tool'])
+
+    def test_cli_discovery_without_a_gui_binary(self):
+        self.tool.unlink()
+        (self.root/'Resources/tool').write_bytes(thin())
+        with self.assertRaises(ValueError):
+            Program.open(self.app)
+        p = Program.open(self.app, discover=True)
+        self.assertFalse(p.entry)
+        p.select_cli()
+        self.assertTrue(p.entry.endswith('/Resources/tool'))
+
+    def test_wrapper_and_malformed_executable_name(self):
+        self.tool.write_bytes(b'#!/bin/sh\n')
+        (self.root/'Resources/tool').write_bytes(thin())
+        p = Program.open(self.app)
+        with self.assertRaisesRegex(ValueError, 'not Mach-O'):
+            p.image(p.entry)
+        self.assertEqual(p.cli_entry(p.candidates()), 'Resources/tool')
+        (self.root/'Info.plist').write_bytes(plistlib.dumps(dict(CFBundleExecutable=123)))
+        with self.assertRaises(ValueError):
+            Program.open(self.app)
+        p = Program.open(self.app, 'Resources/tool')
+        self.assertIsNone(p.cli_entry(p.candidates()))
+
+    def test_libraries_are_scoped(self):
+        lib = self.root/'Resources/engine.dylib'
+        lib.write_bytes(thin(kind=6))
+        p = Program.open(self.app)
+        image = SimpleNamespace(libs=['@rpath/engine.dylib', '/tmp/evil.dylib',
+                                     '@executable_path/../Resources/engine.dylib'],
+                                rpaths=['@loader_path/../Resources'])
+        self.assertEqual(p.libraries(p.entry, image), [lib.resolve()])
+        with self.assertRaises(ValueError):
+            p.libraries(p.entry, image, [lib, lib])
+
+    def test_failure_report(self):
+        info = failure(None, RuntimeError(str(self.app)))
+        self.assertEqual(info, {'kind': 'RuntimeError'})
+        self.assertNotIn(str(self.app), diagnostic(RuntimeError(str(self.app))))
+        self.assertEqual(failure(None, ValueError('guest execution timeout'))['kind'], 'GuestTimeout')
+        self.assertEqual(failure(None, NotImplementedError('import foo')),
+                         {'kind': 'UnresolvedImport', 'symbol': 'foo'})
+        self.assertNotIn('symbol', failure(None, NotImplementedError('import /private/work')))
+
+    def test_stdout_offsets(self):
+        enc = SimpleNamespace(submissions=2, completed_dispatches=41)
+        log = []
+        record_lines(log, b'line', 4, enc, 0)
+        record_lines(log, b'1\nline2\nl', 13, enc, 0)
+        enc.completed_dispatches = 43
+        record_lines(log, b'ine3\r\n', 19, enc, 0)
+        self.assertEqual([(item['bytes'], item['dispatches']) for item in log],
+                         [(6, 41), (12, 41), (19, 43)])
+        record_lines(log, b'\n'*2000, 2019, enc, 0)
+        self.assertEqual(len(log), 1024)
+
+
+class DyldTests(unittest.TestCase):
+    @staticmethod
+    def decode(rebases=b'', binds=b'', weak=b'', lazy=b'', prot=3):
+        image = SimpleNamespace(
+            raw=struct.pack('<8Q', *range(8)), rebases={}, binds={}, ordinals={}, addends={},
+            segment_table=[SimpleNamespace(address=4096, offset=0, filesz=64, prot=prot)])
+        fields = []
+        for stream in (rebases, binds, weak, lazy):
+            fields.extend([len(image.raw), len(stream)])
+            image.raw += stream
+        fixups(image, fields)
+        return image
+
+    def test_dyld_rebase_weak_and_lazy(self):
+        image = self.decode(
+            rebases=b'\x11\x20\x08\x80\x03\x08\x00',
+            binds=b'\x12\x40_plain\0\x51\x60\x7d\x70\x00\x90\0',
+            weak=b'\x40_weak\0\x70\x10\x90\0',
+            lazy=b'\x11\x40_lazy\0\x70\x08\x90\0\x3e\x40_lazy2\0\x70\x18\x90\0')
+        self.assertEqual(image.rebases, {4104: 1, 4120: 3, 4136: 5})
+        self.assertEqual(image.binds, {4096: '_plain', 4112: '_weak', 4104: '_lazy', 4120: '_lazy2'})
+        self.assertEqual(image.ordinals, {4096: 2, 4112: -3, 4104: 1, 4120: -2})
+        self.assertEqual(image.addends, {4096: -3, 4112: 0, 4104: 0, 4120: 0})
+
+    def test_dyld_rejects_invalid_streams(self):
+        for payload in (b'\x20\x80', b'\x20\x80'*20, b'\x01', b'\x51', b'\x20\x39\x51',
+                        b'\x00\x51', b'\x21\x00', b'\x20\x00\x60\x81\x80\x40'):
+            with self.assertRaises(ValueError, msg=payload):
+                self.decode(rebases=payload)
+        for payload in (b'\x70\x00\x90', b'\x40no-end', b'\x20'+b'\xff'*10+b'\0',
+                        b'\x40a\0\x70\x00\xc0\x09\x00'):
+            with self.assertRaises(ValueError, msg=payload):
+                self.decode(binds=payload)
+        with self.assertRaises(ValueError):
+            self.decode(rebases=b'\x20\0\x51', prot=5)
+
+
+class ForkTests(unittest.TestCase):
+    def setUp(self):
+        self.vm = vm = Guest(False, timed=True)
+        self.cwd = '/Applications/Test.app/Contents/Resources'
+        self.calls = []
+        def run(*args):
+            self.calls.append(args[:3])
+            return 7
+        self.proc = p = GuestProcess(self.cwd, {self.cwd+'/worker': Path(__file__)},
+                                     run_child=run, pid=100, ppid=1, timed_slices=True)
+        p.vm = vm
+        vm.extension = p
+        p.get, p.put = SwiftABI.get.__get__(vm), SwiftABI.put.__get__(vm)
+        vm.metal, vm.audio = None, None
+        p.threads = SimpleNamespace(threads={1: None})
+        vm.uc.reg_write(LR, RETURN)
+        vm.uc.mem_write(LEFT, b'parent\0')
+        vm.uc.mem_write(RIGHT, struct.pack('<QQ', LEFT, 0))
+
+    def test_restores_parent_memory_and_registers(self):
+        p, vm = self.proc, self.vm
+        self.assertEqual(p._fork(), 0)
+        vm.uc.mem_write(LEFT, b'./worker\0')
+        vm.uc.reg_write(LR, 0)
+        p._exec(LEFT, RIGHT)
+        self.assertEqual(vm.uc.reg_read(PC), RETURN)
+        self.assertEqual(vm.uc.reg_read(X0), 1001)
+        self.assertEqual(vm.text(LEFT), 'parent')
+        self.assertEqual(p._wait(-1, RIGHT, 0), 1001)
+        self.assertEqual(self.calls, [(self.cwd + '/worker', ['./worker'], 1001)])
+        self.assertEqual(bytes(vm.uc.mem_read(RIGHT, 4)), struct.pack('<I', 7 << 8))
+        self.assertEqual(p.child_codes, [7])
+        p.check_exit()
+
+    def test_rejects_unindexed_target(self):
+        self.proc._fork()
+        self.vm.uc.mem_write(LEFT, b'/usr/bin/sh\0')
+        with self.assertRaises(ValueError):
+            self.proc._exec(LEFT, RIGHT)
+        self.assertEqual(self.calls, [])
+        with self.assertRaises(ValueError):
+            self.proc.check_exit()
+
+
+class MemoryTests(unittest.TestCase):
+    def test_memmove_overlap_guard_pages_and_fallback(self):
+        for timed in (True, False):
+            vm = Guest(True, timed=timed, symbols=('memset', 'memmove', 'memcpy', 'bzero'))
+            vm.uc.mem_map(LEFT+4096, 4096, 3)
+            vm.uc.mem_map(RIGHT+4096, 4096, 3)
+            vm.allocation_limit = 1 << 20
+            vm.audio = vm.foundation = None
+            vm.callbacks.functions = ()
+            vm.abi = SimpleNamespace(functions=())
+            vm.extension.threads = SimpleNamespace(slice_end=float('inf'))
+            _install_memory(vm, vm.stubs)
+            def run(name, addr, arg, n):
+                vm.uc.reg_write_batch([(X0, addr), (X0+1, arg), (X0+2, n), (LR, RETURN)])
+                vm.uc.emu_start(vm.stubs['_'+name], RETURN)
+                self.assertEqual(vm.uc.reg_read(PC), RETURN)
+                if name != 'bzero':
+                    self.assertEqual(vm.uc.reg_read(X0), addr)
+            raw = bytes(range(256))*32
+            for n in [0, 1, 7, 15, 16, 17, 31, 32, 65, 255, 4095, 4096, 4097]:
+                for dest, src in [(0, 3), (3, 0), (7, 7)]:
+                    vm.uc.mem_write(LEFT, raw)
+                    run('memmove', LEFT+dest, LEFT+src, n)
+                    self.assertEqual(bytes(vm.uc.mem_read(LEFT,8192)), raw[:dest]+raw[src:src+n]+raw[dest+n:])
+                vm.uc.mem_write(LEFT, raw)
+                vm.uc.mem_write(RIGHT, raw)
+                dst = RIGHT+8192-n
+                run('memset', dst, 0x121, n)
+                self.assertEqual(bytes(vm.uc.mem_read(RIGHT,8192)), raw[:8192-n]+b'!'*n)
+                run('memcpy', dst, LEFT+8192-n, n)
+                self.assertEqual(bytes(vm.uc.mem_read(RIGHT,8192)), raw)
+                run('bzero', dst, n, 0)
+                self.assertEqual(bytes(vm.uc.mem_read(RIGHT,8192)), raw[:8192-n]+bytes(n))
+            self.assertEqual(vm.events['memcpy'], 1)
+            self.assertEqual(vm.events['memmove'], 3)
+
+
+class MathTests(unittest.TestCase):
+    def test_scalar_call_gate(self):
+        from runtime import LIBM
+        from unicorn.arm64_const import UC_ARM64_REG_Q0 as Q0, UC_ARM64_REG_D0 as D0
+        vm = Guest(False, timed=True, symbols=tuple(LIBM))
+        vm.audio = None
+        vm.callbacks = SimpleNamespace(functions=set(), deallocators=[])
+        vm.extension.threads = SimpleNamespace(slice_end=float('inf'))
+        for name in LIBM:
+            is_float = name.endswith('f') and name != 'erf'
+            fmt, reg = ('<f', S0) if is_float else ('<d', D0)
+            for value in (0.5, 1.0, 0.125):
+                a = 1 + value if name.startswith('acosh') else (0.99 if value == 1 and name.startswith('atanh') else value)
+                for i, v in enumerate((a, -0.375)):
+                    vm.uc.reg_write(Q0+i, (1 << 128)-1)
+                    vm.uc.reg_write(reg+i, int.from_bytes(struct.pack(fmt, v), 'little'))
+                initial = vm.uc.reg_read(Q0)
+                before = vm.uc.reg_read(Q0+1)
+                vm.service(name, 0, 0, 0, 0)
+                reference = vm.uc.reg_read(Q0)
+                vm.uc.reg_write(Q0, initial)
+                vm.uc.reg_write(LR, RETURN)
+                vm.uc.emu_start(vm.stubs['_'+name], RETURN, count=12)
+                self.assertEqual(vm.uc.reg_read(Q0), reference, name)
+                self.assertEqual(vm.uc.reg_read(Q0+1), before, name)
+            self.assertEqual(vm.events[name], 3)
+
+    def test_timebase_and_clocks(self):
+        import time
+        vm = Guest(False)
+        def invoke(name, *args):
+            return vm.extension.call(name, *args, *([0]*(8-len(args))))
+        self.assertEqual(invoke('mach_timebase_info', LEFT), 0)
+        self.assertEqual(bytes(vm.uc.mem_read(LEFT, 8)), struct.pack('<II', 1, 1))
+        start = invoke('mach_absolute_time')
+        self.assertEqual(invoke('clock_gettime', 6, LEFT), 0)
+        sec, ns = struct.unpack('<qq', vm.uc.mem_read(LEFT, 16))
+        self.assertLessEqual(start, sec*10**9 + ns)
+        self.assertLessEqual(sec*10**9 + ns, invoke('mach_continuous_time'))
+        self.assertEqual(invoke('clock_getres', 6, LEFT), 0)
+        sec, ns = struct.unpack('<qq', vm.uc.mem_read(LEFT, 16))
+        self.assertEqual(sec, 0)
+        self.assertTrue(0 < ns < 1_000_000)
+        self.assertEqual(invoke('clock_gettime', 0, LEFT), 0)
+        sec, ns = struct.unpack('<qq', vm.uc.mem_read(LEFT, 16))
+        self.assertLess(abs(sec*10**9 + ns - time.time_ns()), 2*10**9)
+
+    def test_float_conversion_cursor(self):
+        from unicorn.arm64_const import UC_ARM64_REG_D0 as D0
+        vm = Guest(False)
+        vm.extension.put = SwiftABI.put.__get__(vm)
+        vm.extension.threads = SimpleNamespace(current=SimpleNamespace(errno=RIGHT+16))
+        for token, n, expected in ((b' -2.5e+1!test', 8, -25.0), (b'0x1.ap+2 rest', 8, 6.5),
+                                    (b'+.E+03', 0, 0.0), (b'1.23e+?', 4, 1.23),
+                                    (b'1e400', 5, float('inf'))):
+            vm.uc.mem_write(LEFT, token+b'\0')
+            self.assertIsNone(posix_abi._floating(vm.extension, 'strtod', LEFT, RIGHT))
+            self.assertEqual(vm.extension.get(RIGHT), LEFT+n)
+            self.assertEqual(struct.unpack('<d', vm.uc.reg_read(D0).to_bytes(8, 'little'))[0], expected)
+        self.assertEqual(vm.extension.get(RIGHT+16, 'I'), 34)
+
+    def test_no_host_network(self):
+        vm = Guest(False)
+        vm.extension.put = SwiftABI.put.__get__(vm)
+        vm.extension.threads = SimpleNamespace(current=SimpleNamespace(errno=RIGHT+16))
+        self.assertEqual(vm.extension.call('socket', 2, 1, 6, 0, 0, 0, 0, 0), -1)
+        self.assertEqual(vm.extension.get(RIGHT+16, 'I'), 47)
+        vm.uc.mem_write(RIGHT, b'X'*8)
+        self.assertEqual(vm.extension.call('getaddrinfo', LEFT, 0, 0, RIGHT, 0, 0, 0, 0), 2)
+        self.assertEqual(vm.extension.get(RIGHT), 0)
+
+    def test_integer_exponents(self):
+        vm = Guest(False)
+        for value, exponent, expected in [(2.0, -1, 0.5), (-3.0, 3, -27.0), (3.0, 0, 1.0),
+                                          (-0.0, -3, -float('inf')), (-1.0, -(1 << 31), 1.0)]:
+            vm.uc.reg_write(S0, int.from_bytes(struct.pack('<f', value), 'little'))
+            math_abi.call(vm, '__powisf2', exponent & 0xffffffff)
+            bits = vm.uc.reg_read(S0).to_bytes(4, 'little')
+            self.assertEqual(struct.unpack('<f', bits)[0], expected)
+
+    def test_fp_state(self):
+        vm = Guest(False)
+        vm.uc.reg_write(FPCR, 0x01000000)
+        vm.uc.reg_write(FPSR, 0x08000003)
+        math_abi.call(vm, 'fegetenv', LEFT)
+        self.assertEqual(struct.unpack('<QQ', vm.uc.mem_read(LEFT, 16)), (0x08000003, 0x01000000))
+        math_abi.call(vm, 'feclearexcept', 0xffffffff)
+        self.assertEqual(vm.uc.reg_read(FPSR), 0x08000000)
+        self.assertEqual(math_abi.call(vm, 'fetestexcept', 0xffffffff), 0)
+        vm.uc.reg_write(FPCR, 0)
+        math_abi.call(vm, 'fesetenv', LEFT)
+        self.assertEqual(math_abi.call(vm, 'fetestexcept', 0xffffffff), 3)
+        self.assertEqual(vm.uc.reg_read(FPCR), 0x01000000)
+
+
+class BenchmarkTests(unittest.TestCase):
+    def setUp(self):
+        self.version = '6.7.1'
+        self.console = b'Metal GPU\n'
+        self.worker = dict(parent=100, enteredMain=True, deviceEnumerations=1, device='GPU',
+                           arm64Sha256=INPUTS[self.version]['geekbench_aarch64'], checkpoints=[],
+                           dispatches=0, submissions=1, computePipelines=1, versionFallbacks=0,
+                           pipelineFailures=0, mslRequests=1, acceptedLibraries=1, exitCode=0)
+        parent = dict(pid=100, parent=None, arm64Sha256=PARENT[self.version], outputBytes=0,
+                      enteredMain=True, forkRequests=1, execRequests=1, waits=1, childExitCodes=[0], exitCode=0)
+        self.data = dict(backend='Vulkan', guestNetwork=False, status='guest-exited', exitCode=0,
+                         processes=[parent, self.worker])
+        for name in WORKLOADS[self.version]:
+            self.console += b'  Running ' + name.encode() + b'\n'
+            self.worker['checkpoints'].append(dict(bytes=len(self.console), dispatches=self.worker['dispatches']))
+            self.worker['dispatches'] += 3
+
+    def summary(self, suffix=b''):
+        output = self.console + suffix
+        self.worker['outputBytes'] = len(output)
+        return summarize(self.version, self.data, output, True)
+
+    def test_no_invented_score(self):
+        self.assertEqual(self.summary()['outcome'], 'incomplete')
+        result = self.summary(b'Uploading results\n')
+        self.assertEqual(result['outcome'], 'workloads-complete-no-score')
+        self.assertIsNone(result['score'])
+        self.assertTrue(all(s['dispatches']==3 for s in result['stages']))
+
+    def test_incomplete_cannot_score(self):
+        self.worker['dispatches'] -= 3
+        self.assertEqual(self.summary(b'Metal Score 123\n')['outcome'], 'incomplete')
+        self.assertIsNone(self.summary(b'Metal Score 123\n')['score'])
+
+    def test_offline_is_distinct_from_a_guest_failure(self):
+        self.worker['deniedNetworkCalls'] = 1
+        self.assertEqual(self.summary(b'Uploading results\n')['outcome'], 'workloads-complete-offline')
+        self.data['status'] = 'blocked'
+        self.assertEqual(self.summary(b'Uploading results\n')['outcome'], 'workloads-complete-no-score')
+        result = self.summary(b'Running confidential-text\nUploading results\n')
+        self.assertEqual(result['outcome'], 'incomplete')
+        self.assertNotIn('confidential', str(result))
+
+    def test_counts_require_a_clean_worker_for_score(self):
+        self.worker['exitCode'] = 1
+        self.assertIsNone(self.summary(b'Metal Score 123\n')['score'])
+
+    def test_early_stop_sanitized_and_incomplete(self):
+        self.data.update(status='blocked', stop=dict(kind='GuestTimeout'), processes=[])
+        result = self.summary(b'private\n')
+        self.assertEqual(result['outcome'], 'incomplete')
+        self.assertIsNone(result['score'])
+        self.assertFalse(result['exitPropagated'])
+        self.assertNotIn('private', str(result))
+        self.data['status'] = 'guest-exited'
+        with self.assertRaises(ValueError):
+            self.summary()
+
+    def test_reordered_workload_lines_fail_closed(self):
+        self.console = self.console.replace(b'Running Face Detection', b'Running Edge Detection', 1)
+        idx = self.console.rfind(b'Running Edge Detection')
+        self.console = self.console[:idx] + self.console[idx:].replace(
+            b'Running Edge Detection', b'Running Face Detection')
+        self.assertEqual(self.summary(b'Uploading results\n')['outcome'], 'incomplete')
+
+    def test_nonzero_exit_is_preserved(self):
+        self.data['exitCode'] = self.data['processes'][0]['exitCode'] = self.worker['exitCode'] = 255
+        self.data['processes'][0]['childExitCodes'] = [255]
+        self.worker['deniedNetworkCalls'] = 1
+        result = self.summary(b'Uploading results\nMetal Score 123\n')
+        self.assertFalse(result['cleanExit'])
+        self.assertTrue(result['exitPropagated'])
+        self.assertEqual(result['exitCode'], 255)
+        self.assertEqual(result['outcome'], 'workloads-complete-offline')
+        self.assertIsNone(result['score'])
+
+
+class BufferTests(unittest.TestCase):
+    def test_upload_exactly_the_modified_ranges(self):
+        e = dict(handle=100, staging=101, dirty=[])
+        api = MetalABI.__new__(MetalABI)
+        api.buffers = {1: e, 2: dict(handle=102)}
+        for start, size in [(20, 3), (2, 4), (19, 2), (6, 3), (15, 0)]:
+            api._modify(e, start, size)
+        self.assertEqual(e['dirty'], [(2, 9), (19, 23)])
+        records, entries = api.pending_uploads({1, 2, 3})
+        self.assertEqual([r.op for r in records], [1, 5, 5, 4])
+        self.assertEqual([(r.a, r.b, *r.args[:3]) for r in records[1:3]],
+                         [(101, 100, 2, 2, 7), (101, 100, 19, 19, 4)])
+        self.assertEqual(entries, [e])
+        self.assertTrue(e['dirty'])  # cleared only after a successful wait
+        self.assertEqual(api.pending_uploads({2}), ([], []))
+
+    def test_split_between_encoders_only(self):
+        def encoder(op):
+            dispatch = Record(op=op)
+            dispatch.args[:6] = 4, 1, 1, 2, 1, 1
+            return [Record(op=2), Record(op=11), dispatch, Record(op=4)]
+        ops = encoder(18) + encoder(18) + encoder(19) + encoder(20)
+        batches = list(compute_batches(ops, 8))
+        self.assertEqual([len(b) for b in batches], [8, 4, 4])
+        self.assertEqual(sum(batches, []), ops)
+        mixed = ops + [Record(op=1), Record(op=4)]
+        self.assertEqual(list(compute_batches(mixed, 8)), [mixed])
+        self.assertEqual(list(compute_batches([])), [[]])
+
+
+if __name__ == '__main__':
+    unittest.main()

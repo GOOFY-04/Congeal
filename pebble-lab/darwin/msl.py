@@ -8,6 +8,7 @@ from functools import lru_cache
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -182,12 +183,24 @@ def compile_library(vm, device, source, options, error, optimization=None):
         require(optimization in OPTIMIZATIONS, 'unknown optimization')
         record['optimization'] = optimization
     key = (record['sha256'], v, fast, optimization)
+    # Metal's online frontend supplies standard declarations to source-only
+    # kernels. The offline Windows frontend needs an explicit pre-include.
+    # Keep both the guest source and its digest intact. Include flags are
+    # part of the on-disk cache key.
+    implicit = (not re.search(rb'^\s*#\s*(include|import)\s*[<"]metal_stdlib[>"]', source, re.M)
+                and re.search(rb'\b(kernel|vertex|fragment|metal)\b', source) is not None)
+    prelude = 'metal_stdlib'
+    if implicit:
+        record['implicitStdlib'] = True
+        if not re.search(rb'\busing\s+namespace\s+metal\s*;', source):
+            prelude = 'online-stdlib-v1.h'
     commands = (
         [
             tool / 'metal.exe',
             tag,
             '-target',
             TARGET,
+            *(['-include', prelude] if implicit else []),
             *(optimization.split() if optimization else []),
             '-ffast-math' if fast else '-fno-fast-math',
             '-c',
@@ -217,6 +230,8 @@ def compile_library(vm, device, source, options, error, optimization=None):
     if compiled:
         with tempfile.TemporaryDirectory(prefix='reverse-molten-') as temp:
             src = Path(temp) / 'shader.metal'
+            if prelude != 'metal_stdlib':
+                (src.parent / prelude).write_bytes(b'#include <metal_stdlib>\nusing namespace metal;\n')
             src.write_bytes(source)
             for cmd in commands:
                 result = subprocess.run(
