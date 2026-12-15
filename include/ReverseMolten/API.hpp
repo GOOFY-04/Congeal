@@ -92,6 +92,9 @@ RMHandle *rm_heap_texture(RMRef heap, uint64_t offset, uint32_t pixel, uint32_t 
                           uint32_t height, uint32_t usage, uint32_t levels, uint32_t layers, uint32_t kind);
 RMHandle *rm_texture_typed(RMRef device, uint32_t pixel, uint32_t width, uint32_t height,
                            uint32_t usage, uint32_t storage, uint32_t levels, uint32_t layers, uint32_t kind);
+uint64_t rm_linear_texture_alignment(RMRef device, uint32_t pixel);
+RMHandle *rm_buffer_texture(RMRef buffer, uint32_t pixel, uint32_t width, uint32_t height,
+                            uint32_t usage, uint64_t offset, uint64_t pitch);
 // Ranges are relative to the immediate parent. Cube slices count individual faces.
 RMHandle *rm_texture_view(RMRef texture, uint32_t pixel, uint32_t kind,
                           uint32_t base_level, uint32_t level_count,

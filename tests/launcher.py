@@ -12,7 +12,7 @@ from bundle import Program, entry_path
 from dyld_info import fixups
 from encoder_abi import EncoderABI, compute_batches
 from guest_exec import GuestProcess
-from metal_abi import MetalABI, Record
+from metal_abi import MetalABI, Record, resource_options, set_options
 from runner import failure, diagnostic, record_lines
 from swift_abi import SwiftABI
 import math_abi
@@ -698,6 +698,47 @@ class IndirectTests(unittest.TestCase):
 
 
 class BufferTests(unittest.TestCase):
+    def test_linear_options_round_trip_and_reject_reserved_bits(self):
+        desc = dict(storageMode=2)
+        for cpu in range(2):
+            for mode in range(3):
+                for hazard in range(3):
+                    options = cpu | mode << 4 | hazard << 8
+                    set_options(desc, options)
+                    self.assertEqual(resource_options(desc), options)
+                    self.assertEqual(desc['storageMode'], mode)
+                    self.assertEqual(desc.get('cpuCacheMode', 0), cpu)
+                    self.assertEqual(desc.get('hazardTrackingMode', 0), hazard)
+        old = desc.copy()
+        for invalid in (2, 0x30, 0x40, 0x80, 0x300, 0x400, 1 << 40, -1):
+            with self.assertRaises(ValueError):
+                set_options(desc, invalid)
+            self.assertEqual(old, desc)
+
+    def test_linear_aliases_submit_one_copy_per_dirty_run(self):
+        e = dict(handle=100, staging=101, dirty=[])
+        api = MetalABI.__new__(MetalABI)
+        api.buffers = {1: e}
+        api.buffer_textures = {2: 1, 3: 1}
+        api._modify_ranges(e, ((i, i+32) for i in (512, 1024, 1536)))
+        api._modify(e, 512, 16)
+        for resources in ((2,), (1, 2, 3), (2, 3)):
+            records, entries = api.pending_uploads(resources)
+            self.assertEqual([r.op for r in records], [1, 5, 5, 5, 4])
+            self.assertEqual([(r.a, r.b, *r.args[:3]) for r in records[1:-1]],
+                             [(101, 100, i, i, 32) for i in (512, 1024, 1536)])
+            self.assertEqual(entries, [e])
+
+    def test_gpu_diagnostics_only_expose_numeric_layout_and_fixed_categories(self):
+        vm = SimpleNamespace(metal_abi=SimpleNamespace(last_linear=dict(
+            usage=2, pitch=1024, bufferMode=1, width=-1, height=1 << 40, storageMode='hidden',
+            name='hidden', address=1024)), trace=[], last_selectors=[],
+            pipeline_failures=[dict(reason='Lowering(Access) hidden')])
+        result = failure(vm, ValueError('hidden'))
+        self.assertEqual(result['lastLinearTexture'], dict(usage=2, pitch=1024, bufferMode=1))
+        self.assertEqual(result['pipelineCategory'], 'Lowering(Access)')
+        self.assertNotIn('hidden', str(result))
+
     def test_launch_parameters_are_separate_from_geometry(self):
         import ctypes as ct
         enc = EncoderABI(None)

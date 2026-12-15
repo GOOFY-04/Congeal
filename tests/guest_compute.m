@@ -2,6 +2,7 @@
 // needed to cross-link this small ARM64 Mach-O. All work runs in the guest.
 typedef unsigned long Size;
 typedef struct { Size x, y, z; } Grid;
+typedef struct { Grid origin, size; } Region;
 typedef struct { Size location, length; } Range;
 typedef void (^Cleanup)(void *, Size);
 extern id MTLCreateSystemDefaultDevice(void);
@@ -93,6 +94,13 @@ __attribute__((objc_root_class))
 @end
 
 __attribute__((objc_root_class))
+@interface MTLTextureDescriptor
++ (id)texture2DDescriptorWithPixelFormat:(Size)pixel width:(Size)w height:(Size)h mipmapped:(signed char)mip;
+- (void)setResourceOptions:(Size)options;
+- (void)setUsage:(Size)usage;
+@end
+
+__attribute__((objc_root_class))
 @interface MetalObjects
 - (id)newLibraryWithSource:(id)source options:(id)opts error:(id *)error;
 - (id)newFunctionWithName:(id)name;
@@ -110,6 +118,19 @@ __attribute__((objc_root_class))
 - (id)newBufferWithBytesNoCopy:(void *)p length:(Size)n options:(Size)opts deallocator:(Cleanup)cleanup;
 - (void *)contents;
 - (Size)storageMode;
+- (Size)resourceOptions;
+- (Size)cpuCacheMode;
+- (Size)minimumLinearTextureAlignmentForPixelFormat:(Size)pixel;
+- (id)newTextureWithDescriptor:(id)desc offset:(Size)offset bytesPerRow:(Size)pitch;
+- (id)buffer;
+- (Size)bufferOffset;
+- (Size)bufferBytesPerRow;
+- (void)replaceRegion:(Region)region mipmapLevel:(Size)level slice:(Size)slice withBytes:(const void *)bytes
+          bytesPerRow:(Size)pitch bytesPerImage:(Size)image;
+- (void)getBytes:(void *)bytes bytesPerRow:(Size)pitch bytesPerImage:(Size)image
+      fromRegion:(Region)region mipmapLevel:(Size)level slice:(Size)slice;
+- (void)setTexture:(id)texture atIndex:(Size)index;
+- (id)newComputePipelineStateWithFunction:(id)fn error:(id *)error;
 - (void)didModifyRange:(Range)range;
 - (id)commandBuffer;
 - (id)computeCommandEncoder;
@@ -139,6 +160,84 @@ __attribute__((objc_root_class))
 
 static id str(const char *s) { return [NSString stringWithUTF8String:s]; }
 static unsigned callbacks, completions;
+
+static int linear_compute(id dev) {
+    // R32Uint with independent guest and buffer strides, both with padding.
+    const Size pitch = 512, offset = 512, length = 5120;
+    Size alignment = [dev minimumLinearTextureAlignmentForPixelFormat:53];
+    if (!alignment || pitch % alignment) return 61;
+    id lib = [dev newLibraryWithSource:str(
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void shift(texture2d<uint, access::read> src [[texture(0)]], "
+        "texture2d<uint, access::write> dst [[texture(1)]], uint2 p [[thread_position_in_grid]]) { "
+        "dst.write(uint4(src.read(p).x * 3u + 7u), p); }\n") options:0 error:0];
+    if (!lib) return 62;
+    id fn = [lib newFunctionWithName:str("shift")];
+    id pso = [dev newComputePipelineStateWithFunction:fn error:0];
+    if (!pso) return 63;
+    id q = [dev newCommandQueue];
+    id a = [dev newBufferWithLength:length options:17];
+    id b = [dev newBufferWithLength:length options:16];
+    id desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:53 width:8 height:8 mipmapped:0];
+    [desc setUsage:1];
+    [desc setResourceOptions:[a resourceOptions]];
+    if ([desc cpuCacheMode] != 1 || [desc storageMode] != 1) return 64;
+    id src = [a newTextureWithDescriptor:desc offset:offset bytesPerRow:pitch];
+    [desc setUsage:2];
+    [desc setResourceOptions:[b resourceOptions]];
+    id dst = [b newTextureWithDescriptor:desc offset:offset bytesPerRow:pitch];
+    if (!src || !dst || [src buffer] != a || [src bufferOffset] != offset || [dst bufferBytesPerRow] != pitch ||
+        [src resourceOptions] != 17 || [dst resourceOptions] != 16 || [dst cpuCacheMode]) return 65;
+    [a release]; // The linear texture must keep the buffer alive.
+    unsigned *mapped = [[src buffer] contents], *out = [b contents];
+    for (Size i = 0; i < length/4; ++i) out[i] = 0xccccccccu;
+    [b didModifyRange:(Range){0, length}];
+    unsigned values[8][10];
+    for (unsigned y = 0; y < 8; ++y) {
+        for (unsigned x = 0; x < 10; ++x) values[y][x] = y*100+x;
+    }
+    Region area = {{0,0,0}, {8,8,1}};
+    [src replaceRegion:area mipmapLevel:0 slice:0 withBytes:values bytesPerRow:40 bytesPerImage:0];
+    for (unsigned i = 0; i < 64; ++i) {
+        if (mapped[(offset + (i/8)*pitch)/4 + i%8] != values[i/8][i%8]) return 66;
+    }
+    id cmd = [q commandBuffer];
+    id enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setTexture:src atIndex:0];
+    [enc setTexture:dst atIndex:1];
+    [enc dispatchThreadgroups:(Grid){1,1,1} threadsPerThreadgroup:(Grid){8,8,1}];
+    [enc endEncoding];
+    [src release]; // Deferred until commit, including the CPU uploads.
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (out[offset/4] != 0xccccccccu) return 67;
+    cmd = [q commandBuffer];
+    id blit = [cmd blitCommandEncoder];
+    [blit synchronizeResource:dst];
+    [blit endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    for (Size i = 0; i < length/4; ++i) {
+        Size x = i%(pitch/4), y = i/(pitch/4);
+        unsigned expected = (x < 8 && y >= 1 && y <= 8) ? values[y-1][x]*3+7 : 0xccccccccu;
+        if (out[i] != expected) return 68;
+    }
+    [dst getBytes:values bytesPerRow:40 bytesPerImage:320 fromRegion:area mipmapLevel:0 slice:0];
+    for (unsigned y = 0; y < 8; ++y) {
+        for (unsigned x = 0; x < 10; ++x) {
+            unsigned v = y*100+x;
+            if (values[y][x] != (x < 8 ? v*3+7 : v)) return 69;
+        }
+    }
+    [dst release];
+    [b release];
+    [q release];
+    [pso release];
+    [fn release];
+    [lib release];
+    return 0;
+}
 
 static int indirect_compute(id dev, id pso) {
     if (![pso supportIndirectCommandBuffers]) return 41;
@@ -281,6 +380,7 @@ int main(int argc, const char **argv) {
         status = offline_client();
         if (status) return status;
         id dev = MTLCreateSystemDefaultDevice();
+        if (argv[1][1] == 'X') return linear_compute(dev);
         id error = 0;
         id lib = [dev newLibraryWithSource:str(
             "using namespace metal;\n"

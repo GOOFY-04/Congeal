@@ -630,6 +630,33 @@ pub unsafe extern "C" fn rm_texture_typed(
     })
 }
 #[no_mangle]
+pub unsafe extern "C" fn rm_linear_texture_alignment(h: H, pixel: u32) -> u64 {
+    ffi(0, || {
+        get(h)?.ctx.dev.minimum_linear_texture_alignment(pixel.try_into().map_err(describe)?)
+            .map_err(describe)
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_buffer_texture(
+    h: H, pixel: u32, width: u32, height: u32, usage: u32, offset: u64, pitch: u64,
+) -> *mut Handle {
+    ffi(ptr::null_mut(), || {
+        let h = get(h)?;
+        let Object::Buffer(buffer, block) = &h.obj else {
+            return Err("a linear 2D texture requires a buffer".into());
+        };
+        // The runtime derives the storage class from the actual buffer and
+        // handles linear images or an ordered copy when the pitch differs.
+        let desc = texture_desc(pixel, width, height, usage, 0, 1, 1, 2)?;
+        let lease = texture_lease(&h.ctx, desc.pixel_format, desc.usage)?;
+        let index = lease.as_ref().map(|l| l.ids[0]);
+        let t = buffer.new_texture(&desc, index, offset, pitch).map_err(describe)?;
+        let result = with_lease(&h.ctx, Object::Texture(t), lease);
+        (*result)._heap = Some(block.clone());
+        Ok(result)
+    })
+}
+#[no_mangle]
 pub unsafe extern "C" fn rm_texture_view(
     h: H, pixel: u32, kind: u32, base_level: u32, level_count: u32, base_slice: u32, slice_count: u32,
 ) -> *mut Handle {

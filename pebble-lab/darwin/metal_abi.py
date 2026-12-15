@@ -23,6 +23,22 @@ PIXEL_BYTES={fmt:size for size,values in (
 BLOCK_BYTES={k:8 if k in (130,131,140,141) else 16 for k in
              (130,131,132,133,134,135,140,141,142,143,150,151,152,153)}
 FORMATS=PIXEL_BYTES | BLOCK_BYTES
+OPTION_FIELDS = {'cpuCacheMode': (0, 15), 'storageMode': (4, 15), 'hazardTrackingMode': (8, 3)}
+
+
+def resource_options(desc):
+    return sum(desc.get(key, 0) << shift for key, (shift, _) in OPTION_FIELDS.items())
+
+
+def set_options(desc, options):
+    # Metal packs CPU cache, storage and hazard tracking into independent
+    # fields. Validate the whole value before changing the descriptor.
+    require(not options & ~0x331 and (options >> 4) & 15 != 3 and options >> 8 != 3,
+            'unsupported texture resource options')
+    for key, (shift, mask) in OPTION_FIELDS.items():
+        value = (options >> shift) & mask
+        if value or key == 'storageMode' or key in desc:
+            desc[key] = value
 
 def layout(fmt,w,h):
     # Region coordinates stay in pixels. Pitches and allocations count
@@ -63,6 +79,12 @@ class MetalABI:
         vm.abi.ref_offsets[staged] = (0,)
         self.textures = {}
         self.texture_sizes = {}
+        self.buffer_textures = {}
+        self.linear_created = 0
+        self.linear_written = 0
+        self.linear_read = 0
+        self.linear_syncs = 0
+        self.last_linear = None
         self.texture_views_created = 0
         self.live_texture_views = 0
         self.peak_texture_views = 0
@@ -107,6 +129,8 @@ class MetalABI:
             ('texture_layers', P, [P, U, U, U, U, U, U, U]),
             ('texture_requirements',B,[P]+[U]*8+[ct.POINTER(Q)]),
             ('texture_typed',P,[P]+[U]*8),
+            ('linear_texture_alignment', Q, [P, U]),
+            ('buffer_texture', P, [P, U, U, U, U, Q, Q]),
             ('texture_view',P,[P]+[U]*6),
             ('buffer_requirements',B,[P,Q,Q,ct.POINTER(Q)]),
             ('private_heap',P,[P,Q]),
@@ -128,11 +152,11 @@ class MetalABI:
         self.lib = lib
 
     def close(self):
-        for ptr in tuple(self.buffers):
-            self.release_buffer(ptr)
         # Release views before their parent textures, including nested views.
         for ptr in reversed(tuple(self.textures)):
             self.release_texture(ptr)
+        for ptr in tuple(self.buffers):
+            self.release_buffer(ptr)
         for ptr in tuple(self.heaps):
             self.release_heap(ptr)
         self.devices.clear()
@@ -236,18 +260,25 @@ class MetalABI:
         """Preserve disjoint writes. A gap can contain newer GPU data."""
         if 'dirty' not in entry or not length:
             return
+        MetalABI._modify_ranges(entry, [(start, start + length)])
+
+    @staticmethod
+    def _modify_ranges(entry, edits):
         ranges = []
-        for lo, hi in sorted([*entry['dirty'], (start, start + length)]):
+        for lo, hi in sorted([*entry['dirty'], *edits]):
             if ranges and lo <= ranges[-1][1]:
                 ranges[-1] = ranges[-1][0], max(hi, ranges[-1][1])
             else:
                 ranges.append((lo, hi))
-        require(len(ranges) <= 8192, 'too many distinct modified ranges')
+        require(len(ranges) <= 32768, 'too many distinct modified ranges')
         entry['dirty'] = ranges
 
     def pending_uploads(self, resources):
         # Inspect at commit, since the CPU may write after encoding.
         copies, pending = [], []
+        linear = getattr(self, 'buffer_textures', {})
+        if linear:
+            resources = dict.fromkeys(linear.get(ptr, ptr) for ptr in resources)
         for ptr in resources:
             entry = self.buffers.get(ptr)
             if not entry or not entry.get('dirty'):
@@ -395,7 +426,7 @@ class MetalABI:
             vm.handle(ptr, 'MTLBuffer')
             vm.ref(ptr, -1)
 
-    def _texture(self, device, descriptor, requirements=None, placement=None):
+    def _texture(self, device, descriptor, requirements=None, placement=None, linear=None):
         vm = self.vm
         desc = vm.handle(descriptor, 'MTLTextureDescriptor').copy()
         native = vm.handle(device, 'MTLDevice')
@@ -403,6 +434,25 @@ class MetalABI:
         w, h = desc['width'], desc['height']
         layers = desc.get('arrayLength', 1)
         kind=desc.get('textureType',2)
+        if linear:
+            buf, offset, pitch = linear
+            src = vm.handle(buf, 'MTLBuffer')
+            self.last_linear = dict(width=w, height=h, pixelFormat=desc['pixelFormat'],
+                                    storageMode=desc['storageMode'], usage=desc['usage'],
+                                    pitch=pitch, bufferMode=src['storageMode'])
+            require(buf in self.buffers and src['device'] == device and
+                    desc['storageMode'] == src['storageMode'], 'incompatible linear texture storage')
+            require(kind == 2 and layers == desc['mipmapLevelCount'] == 1 and
+                    desc.get('depth', 1) == desc.get('sampleCount', 1) == 1 and
+                    desc['pixelFormat'] in PIXEL_BYTES and desc['pixelFormat'] not in (252, 260),
+                    'unsupported linear texture descriptor')
+            bpp = PIXEL_BYTES[desc['pixelFormat']]
+            require(0 <= offset and offset % bpp == pitch % bpp == 0 and
+                    w*bpp <= pitch <= 0xffffffff and offset + pitch*(h-1) + w*bpp <= src['length'],
+                    'invalid linear texture layout')
+            desc.update(buffer=buf, bufferOffset=offset, bufferBytesPerRow=pitch)
+        else:
+            require(desc['storageMode'] != 1, 'standalone managed texture requires staging')
         require(1<=slices(desc)<=2048 and (kind in (3,6) or layers==1),'invalid layer count')
         require(kind not in (5,6) or w==h,'cube faces must be square')
         require(1 <= w <= 8192 and 1 <= h <= 8192 and w*h <= 2**26, 'invalid texture size')
@@ -419,7 +469,10 @@ class MetalABI:
         require(len(self.textures) < self.texture_handle_limit, 'lab texture handle limit')
         require(len(self.textures) - self.live_texture_views < 1024, 'lab texture allocation count limit')
         require(self.texture_bytes + size <= self.texture_limit, 'lab texture byte limit')
-        if placement:
+        if linear:
+            handle = vm.metal.checked(self.lib.rm_buffer_texture(
+                self.buffers[buf]['handle'], desc['pixelFormat'], w, h, desc['usage'], offset, pitch))
+        elif placement:
             require(desc['storageMode']==2,'private heap requires a private texture')
             handle=vm.metal.checked(self.lib.rm_heap_texture(*placement,*args[1:5],args[6],layers,kind))
         else:
@@ -430,6 +483,9 @@ class MetalABI:
             self.textures[ptr] = handle
             self.texture_sizes[ptr] = size
             self.texture_bytes += size
+            if linear:
+                self.buffer_textures[ptr] = vm.ref(buf, 1)
+                self.linear_created += 1
             return ptr
         except BaseException:
             vm.metal.destroy(handle)
@@ -460,6 +516,8 @@ class MetalABI:
             vm.ref(parent, 1)
             self.textures[ptr] = handle
             self.texture_sizes[ptr] = 0  # The backing allocation is charged to the root.
+            if parent in self.buffer_textures:
+                self.buffer_textures[ptr] = self.buffer_textures[parent]
             self.texture_views_created += 1
             self.live_texture_views += 1
             self.peak_texture_views = max(self.peak_texture_views, self.live_texture_views)
@@ -475,16 +533,19 @@ class MetalABI:
             self.texture_bytes -= self.texture_sizes.pop(ptr)
             self._unplace(ptr)
             self.vm.ref(self.devices.pop(ptr), -1)
+            buf = self.buffer_textures.pop(ptr, 0)
             if parent:
                 self.live_texture_views -= 1
                 self.vm.ref(parent, -1)
+            elif buf:
+                self.vm.ref(buf, -1)
 
     def _region(self, texture, region, level, address, pitch, write, layer=0, image_pitch=0):
         # MTLRegion is a six-word aggregate passed indirectly on Darwin ARM64.
         vm = self.vm
         desc = vm.handle(texture, 'MTLTexture')
         require(texture in self.textures, 'unknown Metal texture')
-        require(desc['storageMode'] == 0, 'private texture needs a blit')
+        require(desc['storageMode'] in (0, 1), 'private texture needs a blit')
         require(level < desc['mipmapLevelCount'], 'invalid texture level')
         require(0<=layer<slices(desc),'invalid texture slice')
         x, y, z, w, h, depth = region
@@ -494,9 +555,37 @@ class MetalABI:
         row,nrows,block=layout(desc['pixelFormat'],w,h)
         require(x%block==y%block==0,'unaligned texture region')
         length = (nrows-1)*pitch + row
-        require(row <= pitch <= 2**21 and length <= 2**25, 'invalid texture pitch')
+        linear = self.buffer_textures.get(texture)
+        limit = self.texture_limit if linear else 2**25
+        require(row <= pitch <= 2**21 and length <= limit, 'invalid texture pitch')
         require(not image_pitch or image_pitch >= length, 'invalid bytes per image')
         require(address or not write, 'missing source bytes')
+        if linear:
+            # CPU access goes through the buffer's CPU side. A managed
+            # resource must not refresh its staging copy before a GPU sync.
+            require(address or pitch == row, 'packed host readback required')
+            dest = self._contents(linear)
+            stride = desc['bufferBytesPerRow']
+            offset = desc['bufferOffset'] + y*stride + x*PIXEL_BYTES[desc['pixelFormat']]
+            require(dest and offset+(h-1)*stride+row <= vm.handle(linear, 'MTLBuffer')['length'],
+                    'linear texture outside backing buffer')
+            result = bytearray() if not address else None
+            entry = self.buffers[linear]
+            for i in range(h):
+                buf_addr, user_addr = dest + offset + stride*i, address + pitch*i
+                if write:
+                    vm.uc.mem_write(buf_addr, bytes(vm.uc.mem_read(user_addr, row)))
+                elif address:
+                    vm.uc.mem_write(user_addr, bytes(vm.uc.mem_read(buf_addr, row)))
+                else:
+                    result.extend(vm.uc.mem_read(buf_addr, row))
+            if write:
+                if 'dirty' in entry:
+                    self._modify_ranges(entry, ((offset+i*stride, offset+i*stride+row) for i in range(h)))
+                self.linear_written += row*h
+            else:
+                self.linear_read += row*h
+            return bytes(result) if result is not None else None
         # The title image is about 28 MiB. Bound each transfer to a stripe
         # of at most 2 MiB rather than mirroring the entire image in Python.
         rows = (2 << 20) // pitch
@@ -597,6 +686,9 @@ class MetalABI:
             return 0
         if op == 'synchronizeResource:':
             ptr = args[0]
+            if ptr in self.buffer_textures:
+                ptr = self.buffer_textures[ptr]
+                self.linear_syncs += 1
             desc = vm.handle(ptr, 'MTLBuffer')
             require(desc['device'] == state['device'] and desc['storageMode'] == 1,
                     'synchronizeResource requires a managed buffer on this device')
@@ -761,12 +853,18 @@ class MetalABI:
             return self._file_library(receiver, op, args)
         if kind == 'MTLDevice' and op == 'newBufferWithLength:options:':
             return self._buffer(receiver, args[0], args[1])
+        if kind == 'MTLDevice' and op == 'minimumLinearTextureAlignmentForPixelFormat:':
+            require(args[0] in PIXEL_BYTES, 'invalid linear texture format')
+            self._bind()
+            return vm.metal.checked(self.lib.rm_linear_texture_alignment(value, args[0]))
         if kind == 'MTLDevice' and op == 'newBufferWithBytesNoCopy:length:options:deallocator:':
             return self._borrow(receiver, *args[:4])
         if kind == 'MTLDevice' and op == 'newBufferWithBytes:length:options:':
             require(args[0], 'missing buffer contents')
             return self._buffer(receiver, args[1], args[2], args[0])
         if kind == 'MTLBuffer' and receiver in self.buffers:
+            if op == 'newTextureWithDescriptor:offset:bytesPerRow:':
+                return self._texture(value['device'], args[0], linear=(receiver, args[1], args[2]))
             if op == 'didModifyRange:':
                 offset, length = args[:2]
                 require(value['storageMode'] in (0, 1) and offset + length <= value['length'],
@@ -783,7 +881,7 @@ class MetalABI:
             pixel, w, h, mip = args[:4]
             if pixel not in FORMATS:
                 return NotImplemented
-            require(1 <= w <= 4096 and 1 <= h <= 4096 and w*h <= 2**23, 'invalid texture size')
+            require(1 <= w <= 8192 and 1 <= h <= 8192, 'invalid texture size')
             levels = max(w, h).bit_length() if mip & 1 else 1
             p = vm.objc.alloc_instance(receiver)
             vm.objects[p][1] = dict(pixelFormat=pixel, width=w, height=h,
@@ -795,7 +893,13 @@ class MetalABI:
                 obj[1] = dict(pixelFormat=70, width=1, height=1, mipmapLevelCount=1,
                               textureType=2, arrayLength=1, storageMode=0, usage=1)
                 return receiver
-            setters = {'setUsage:': ('usage', tuple(x for x in range(56) if not x&8)), 'setStorageMode:': ('storageMode', (0, 2)),
+            if op == 'setResourceOptions:':
+                require(value is not None, 'uninitialized texture descriptor')
+                set_options(value, args[0])
+                return 0
+            setters = {'setUsage:': ('usage', tuple(x for x in range(56) if not x&8)), 'setStorageMode:': ('storageMode', (0, 1, 2)),
+                       'setCpuCacheMode:': ('cpuCacheMode', (0, 1)),
+                       'setHazardTrackingMode:': ('hazardTrackingMode', (0, 1, 2)),
                        'setSampleCount:': ('sampleCount', (1,)), 'setDepth:': ('depth',(1,)),
                        'setAllowGPUOptimizedContents:': ('allowGPUOptimizedContents',(1,)),
                        'setTextureType:': ('textureType', (2,3,5,6)),
@@ -810,8 +914,13 @@ class MetalABI:
                 return 0
         if kind == 'MTLDevice' and op == 'newTextureWithDescriptor:':
             return self._texture(receiver, args[0])
-        if kind in ('MTLTextureDescriptor', 'MTLTexture') and isinstance(value, dict) and op in value:
-            return value[op]
+        if kind in ('MTLTextureDescriptor', 'MTLTexture') and isinstance(value, dict):
+            if op == 'resourceOptions':
+                return resource_options(value)
+            if op in OPTION_FIELDS or op in ('buffer', 'bufferOffset', 'bufferBytesPerRow') and kind == 'MTLTexture':
+                return value.get(op, 0)
+            if op in value:
+                return value[op]
         if kind == 'MTLTexture':
             if op == 'newTextureViewWithPixelFormat:textureType:levels:slices:':
                 return self._texture_view(receiver, *args[:6])

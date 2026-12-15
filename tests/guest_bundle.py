@@ -41,6 +41,14 @@ def indirect_digest():
     return digest.hexdigest()
 
 
+def linear_digest():
+    data = bytearray(b'\xcc' * 5120)
+    for y in range(8):
+        for x in range(8):
+            struct.pack_into('<I', data, (y+1)*512+4*x, (100*y+x)*3+7)
+    return hashlib.sha256(struct.pack('<Q', len(data))+data).hexdigest()
+
+
 def run(gpu):
     original = files()
     check(len(original) == 5, 'run tools/build-guest-compute.sh to build the demo')
@@ -48,7 +56,7 @@ def run(gpu):
         for index, (entry, arg, code) in enumerate((
                 (['--cli'], 'TBundle', 0), (['--cli'], 'Bad', 10), ([], 'TBundle', 0),
                 (['--entry', 'Resources/ComputeGuest'], 'Bad', 10), (['--cli'], 'TICB', 0),
-                (['--cli'], 'TLarge', 0))):
+                (['--cli'], 'TLarge', 0), (['--cli'], 'TX', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        '--large-mib', '513',
@@ -87,6 +95,14 @@ def run(gpu):
                       and worker['peakLargeAllocationBytes'] == (512 << 20)+65536
                       and not worker['dispatches'], 'large guest allocation accounting')
                 continue
+            if arg == 'TX':
+                for key, value in dict(linearTextures=2, linearSynchronizations=1, linearWritesBytes=256,
+                                       linearReadsBytes=256, submissions=2, dispatches=1, backendBatches=2,
+                                       synchronizedBuffers=1, managedUploadBytes=5376,
+                                       managedReadbackBytes=5120, hashedBuffers=1, pipelineFailures=0,
+                                       managedSha256=linear_digest()).items():
+                    check(worker[key] == value, 'unexpected linear texture result ' + key)
+                continue
             if arg == 'TICB':
                 for key, value in dict(submissions=2, dispatches=4, cpuEncodedIndirectDispatches=3,
                                        backendBatches=2, synchronizedBuffers=3, managedUploadBytes=32768,
@@ -124,7 +140,7 @@ def run(gpu):
                   worker['managedSha256'] == (reference_digest() if entry else None),
                   'GPU readback differs from independent host result')
     check(files() == original, 'demo bundle changed')
-    print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, direct and indirect digests')
+    print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, direct, indirect and linear texture digests')
 
 
 if __name__ == '__main__':

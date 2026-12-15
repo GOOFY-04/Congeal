@@ -69,6 +69,8 @@ def counters(vm):
         cpuEncodedIndirectDispatches=enc.indirect_dispatches,
         draws=enc.completed_draws, presents=enc.presented,
         textureViews=metal.texture_views_created, peakTextureViews=metal.peak_texture_views,
+        linearTextures=metal.linear_created, linearWritesBytes=metal.linear_written,
+        linearReadsBytes=metal.linear_read, linearSynchronizations=metal.linear_syncs,
         managedBuffers=metal.managed_buffers, synchronizedBuffers=metal.synchronized_buffers,
         managedUploadBytes=metal.uploaded_bytes, managedReadbackBytes=metal.downloaded_bytes,
         hashedBuffers=enc.hashed_buffers,
@@ -89,6 +91,18 @@ def counters(vm):
     )
 
 
+def metal_failure(reason):
+    """Only fixed labels can reach the report, even with guest-controlled input."""
+    for label in ('HandleUse', 'Lowering(Access)', 'UnsupportedIntrinsic', 'TextureOverBuffer',
+                  'BufferTextureLayout', 'TextureFormat', 'TextureUsage', 'TextureSize',
+                  'DescriptorSet', 'DeviceLost', 'DEVICE_LOST', 'OutOfDeviceMemory',
+                  'OUT_OF_DEVICE_MEMORY', 'OUT_OF_HOST_MEMORY', 'IndicesNotGranted',
+                  'TextureIndex', 'ShaderValidation', 'Vulkan', 'Refused', 'Unsupported'):
+        if label in str(reason):
+            return label
+    return None
+
+
 def failure(vm, exc):
     """Keep reports free of arguments, host paths, environment and arbitrary guest strings."""
     info = dict(kind=type(exc).__name__)
@@ -107,6 +121,16 @@ def failure(vm, exc):
         frame = frame.tb_next
     if isinstance(exc, EventLoopReady):
         info['kind'] = 'AppKitEventLoop'
+    metal = getattr(vm, 'metal_abi', None)
+    if vm and getattr(vm, 'pipeline_failures', None):
+        info['pipelineCategory'] = metal_failure(vm.pipeline_failures[-1].get('reason')) or 'other'
+    if info.get('operation') == 'runtime.checked':
+        info['backendCategory'] = metal_failure(exc) or 'other'
+    if metal and getattr(metal, 'last_linear', None):
+        info['lastLinearTexture'] = {k: v for k, v in metal.last_linear.items()
+                                     if k in ('width', 'height', 'pixelFormat', 'usage',
+                                              'bufferMode', 'storageMode', 'pitch')
+                                     and type(v) is int and 0 <= v <= 0xffffffff}
     if isinstance(exc, (ValueError, RuntimeError)) and 'execution timeout' in str(exc):
         info['kind'] = 'GuestTimeout'
     if isinstance(exc, NotImplementedError):
