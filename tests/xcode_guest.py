@@ -14,8 +14,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'pebble-lab/darwin'))
-from image import get, require, span  # noqa: E402
+from image import get, require  # noqa: E402
 from runtime import Darwin  # noqa: E402
+from metal_manifest import check_library  # noqa: E402
 
 DEFAULT_ARTIFACT = ROOT / 'target/macos-metal/49213425335'
 DEFAULT_DIGEST = 'b84603cddaff809b135dda3beb7888b9ea741342aa370a44c5046f6ce1aa77c9'
@@ -26,26 +27,6 @@ SOURCES = ('tests/indirect.metal', 'tests/handles.metal', 'examples/Studio.metal
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
-
-
-def check_library(data, version, filename):
-    # Check the function table and AIR triples emitted by this Xcode build.
-    require(data[:4] == b'MTLB' and get(data, 16, 'Q')[0] == len(data), f'invalid {filename}')
-    position, size = get(data, 24, 'QQ')
-    count = get(data, position, 'I')[0]
-    functions = span(data, position + 4, size)
-    dialect = struct.pack('<HH', *map(int, version.split('.')))
-    offset = 0
-    for _ in range(count):
-        length = get(functions, offset, 'I')[0]
-        record = span(functions, offset, length)
-        require(
-            record[-18:-12] == b'VERS\x08\x00' and record.endswith(dialect + b'ENDT'),
-            f'MSL version mismatch in {filename}',
-        )
-        offset += length
-    require(count and offset == size, f'invalid function table in {filename}')
-    require(data.count((TARGET + '.0').encode()) == count, f'AIR target mismatch in {filename}')
 
 
 def verify(directory, manifest_digest):
@@ -68,7 +49,7 @@ def verify(directory, manifest_digest):
         require(filename == row['file'], 'unexpected library path')
         data = (directory / filename).read_bytes()
         require(digest(data) == row['librarySha256'], f'hash mismatch for {filename}')
-        check_library(data, version, filename)
+        check_library(data, version)
         key = (sources[path], VERSIONS[version][0], fast, None)
         require(key not in cache, f'duplicate variant {filename}')
         cache[key] = data

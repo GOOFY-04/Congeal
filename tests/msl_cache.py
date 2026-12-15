@@ -19,6 +19,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'pebble-lab/darwin'))
 import msl  # noqa: E402
+import metal_manifest  # noqa: E402
 
 
 def fixture(serial):
@@ -77,6 +78,50 @@ class CacheTest(unittest.TestCase):
         record = vm.compilations[-1]
         self.assertTrue(record['accepted'])
         return result, record.get('diskCacheHit')
+
+    def test_manifest_exact_source_and_options_only(self):
+        source = msl.hashlib.sha256(self.source).hexdigest()
+        key = (source, 0x30000, True, None)
+        vm = guest()
+        vm.manifest_cache = {key: fixture(19)}
+        self.assertEqual(self.build(vm, languageVersion=0x30000), (fixture(19), False))
+        self.assertTrue(vm.compilations[-1]['manifestHit'])
+        for changes in (dict(languageVersion=0x20003), dict(fastMathEnabled=False),
+                        dict(source=b'other source'), dict(optimization='-O3')):
+            with self.assertRaisesRegex(ValueError, 'no exact precompiled'):
+                self.build(vm, **dict({'languageVersion': 0x30000}, **changes))
+        self.assertFalse(self.calls)
+        self.assertFalse(self.cache.exists())
+
+    def test_manifest_validation(self):
+        # Tiny container, with just the function/version table and target.
+        directory = self.bin.parent
+        triple = (msl.TARGET+'.0').encode()
+        fn = struct.pack('<I', 22) + b'VERS\x08\0' + struct.pack('<4H', 2, 0, 3, 0) + b'ENDT'
+        data = (b'MTLB'+bytes(12)+struct.pack('<QQQI', 44+22+len(triple), 40, 22, 1)+fn+triple)
+        (directory/'test.metallib').write_bytes(data)
+        file = directory/'manifest.json'
+        source = msl.hashlib.sha256(self.source).hexdigest()
+        row = dict(sha256=source, librarySha256=msl.hashlib.sha256(data).hexdigest(),
+                   version='3.0', fastMath=True, file='test.metallib')
+        def load(rows, digest=None):
+            raw = json.dumps(dict(schema=1, target=msl.TARGET, libraries=rows)).encode()
+            file.write_bytes(raw)
+            return metal_manifest.load(file, digest or msl.hashlib.sha256(raw).hexdigest())
+        self.assertEqual(load([row]), {(source, 0x30000, True, None): data})
+        with self.assertRaisesRegex(ValueError, 'manifest digest'):
+            load([row], 'f'*64)
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            load([row, row])
+        for change in (dict(file='../test.metallib'), dict(file='a:b.metallib'),
+                       dict(version='2.3'), dict(fastMath=1), dict(librarySha256='0'*64),
+                       dict(sha256='invalid')):
+            with self.assertRaises(ValueError):
+                load([{**row, **change}])
+        with self.assertRaises(ValueError):
+            metal_manifest.check_library(data[:-1], '3.0')
+        with self.assertRaises(ValueError):
+            metal_manifest.check_library(data[:-1]+b'1', '3.0')
 
     def test_disabled_and_preloaded(self):
         with patch.dict(os.environ, RM_METALLIB_CACHE=''):

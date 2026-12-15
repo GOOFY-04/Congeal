@@ -52,6 +52,7 @@ def counters(vm):
         deviceRequests=vm.events['MTLCreateSystemDefaultDevice'],
         mslRequests=len(vm.compilations), mslVersions=versions, fileLibraries=metal.file_libraries,
         acceptedLibraries=sum(r['accepted'] for r in vm.compilations),
+        manifestHits=sum(bool(r.get('manifestHit')) for r in vm.compilations),
         distinctSources=len({r['sha256'] for r in vm.compilations}),
         implicitStdlib=sum(bool(r.get('implicitStdlib')) for r in vm.compilations),
         versionFallbacks=sum(bool(r.get('compatibilityMode')) for r in vm.compilations),
@@ -162,6 +163,11 @@ class Launcher:
         if BACKEND.is_file():
             with BACKEND.open('rb') as binary:
                 self.report['backendSha256'] = hashlib.file_digest(binary, 'sha256').hexdigest()
+        self.manifest_cache = None
+        if options.metal_manifest is not None:
+            from metal_manifest import load
+            self.manifest_cache = load(options.metal_manifest, options.manifest_sha256)
+            self.report['metalManifestSha256'] = options.manifest_sha256.lower()
         self.stop = None
 
     def libraries(self, path, image):
@@ -201,6 +207,7 @@ class Launcher:
                             frameworks=True, gpu=options.gpu, backend=BACKEND, timeout=options.timeout,
                             deadline=self.deadline, msl_ceiling=0x20003 if options.msl23 else None,
                             retry=options.retry_optimization)
+            vm.manifest_cache = self.manifest_cache
 
             def checkpoint(data, size):
                 # Trace only byte positions and counters. Local harnesses
@@ -312,6 +319,8 @@ def parser():
             c.add_argument('--texture-handles', type=int, default=1024,
                            help='maximum live textures plus views (default 1024)')
             c.add_argument('--msl23', action='store_true', help='opt in to an MSL 2.3 language ceiling')
+            c.add_argument('--metal-manifest', type=Path, help='resolve MSL only from a trusted Xcode manifest')
+            c.add_argument('--manifest-sha256', help='expected digest of the selected Metal manifest')
             c.add_argument('--retry-optimization', action='store_true', help='retry failed pipelines at other optimization levels')
             c.add_argument('--quiet', action='store_true', help='suppress guest console text')
             c.add_argument('--checkpoints', action='store_true',
@@ -362,6 +371,10 @@ def main(argv=None):
         require(0 <= opts.progress <= 3600, 'progress must be 0 to 3600 seconds')
         require(1 <= opts.buffer_mib <= 6144, 'buffer budget must be 1 to 6144 MiB')
         require(1 <= opts.texture_handles <= 16384, 'texture handle limit must be 1 to 16384')
+        require((opts.metal_manifest is None) == (opts.manifest_sha256 is None),
+                'supply --metal-manifest and --manifest-sha256 together')
+        require(opts.metal_manifest is None or not (opts.msl23 or opts.retry_optimization),
+                'a Metal manifest requires the exact language and optimization settings')
         require(len(guest) <= 255 and sum(len(x.encode())+1 for x in guest) <= 128 << 10,
                 'too many argument bytes')
         for output, suffix in ((opts.report, '.json'), (opts.frame, '.png')):
@@ -369,7 +382,8 @@ def main(argv=None):
                 continue
             dest = output.resolve()
             require(dest.suffix.lower() == suffix, 'expected output suffix ' + suffix)
-            require(dest not in program.files.values() and not any(
+            require(dest not in program.files.values() and
+                    (opts.metal_manifest is None or dest != opts.metal_manifest.resolve()) and not any(
                 ancestor.suffix.lower() == '.app' for ancestor in dest.parents),
                 'outputs must be separate from guest files and bundles')
             require(not output.is_symlink() and (not dest.exists() or (

@@ -1,0 +1,72 @@
+"""Trusted, precompiled macOS Metal libraries for exact guest source requests."""
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import struct
+
+from image import get, require, span
+from msl import TARGET, _MAX_METALLIB, _valid_library
+
+
+def check_library(data, version):
+    """Check the function records and AIR triples produced by the Xcode builder."""
+    require(_valid_library(data), 'invalid Metal library')
+    position, size = get(data, 24, 'QQ')
+    count = get(data, position, 'I')[0]
+    require(0 < count <= 65536, 'invalid Metal function count')
+    functions = span(data, position + 4, size)
+    dialect = struct.pack('<HH', *map(int, version.split('.')))
+    offset = 0
+    for _ in range(count):
+        length = get(functions, offset, 'I')[0]
+        record = span(functions, offset, length)
+        require(length >= 22 and record[-18:-12] == b'VERS\x08\x00'
+                and record.endswith(dialect + b'ENDT'), 'Metal language mismatch')
+        offset += length
+    require(offset == size, 'invalid Metal function table')
+    require(data.count((TARGET + '.0').encode()) == count, 'AIR target mismatch')
+
+
+def load(path, expected):
+    """Only the host selects the manifest and its digest.
+
+    Source filenames in a manifest are informational and are never opened.
+    The guest selects a library by source bytes, version and math mode only.
+    """
+    path = Path(path).resolve(strict=True)
+    require(path.is_file() and 0 < path.stat().st_size <= 2 << 20, 'invalid manifest size')
+    raw = path.read_bytes()
+    require(sha256(raw).hexdigest() == expected.lower(), 'Metal manifest digest mismatch')
+    doc = json.loads(raw)
+    require(isinstance(doc, dict) and doc.get('schema') == 1 and doc.get('target') == TARGET,
+            'unsupported Metal manifest')
+    rows = doc.get('libraries')
+    require(isinstance(rows, list) and 1 <= len(rows) <= 512, 'invalid Metal manifest entries')
+    cache, total = {}, 0
+    for row in rows:
+        require(isinstance(row, dict), 'invalid Metal manifest row')
+        source, library = row.get('sha256'), row.get('librarySha256')
+        require(all(isinstance(s, str) and re.fullmatch('[a-f0-9]{64}', s) for s in (source, library)),
+                'invalid Metal digest')
+        version, fast = row.get('version'), row.get('fastMath')
+        require(type(fast) is bool and isinstance(version, str) and re.fullmatch(r'[1-4]\.[0-9]', version),
+                'invalid Metal compiler options')
+        major, minor = map(int, version.split('.'))
+        key = (source, (major << 16) | minor, fast, None)
+        require(key not in cache, 'duplicate Metal library key')
+        name = row.get('file')
+        require(isinstance(name, str) and re.fullmatch(r'[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,200}\.metallib', name),
+                'expected a Metal library filename')
+        file = path.parent/name
+        require(not file.is_reserved() and file.resolve(strict=True) == file and file.is_file(),
+                'invalid Metal library path')
+        size = file.stat().st_size
+        total += size
+        require(0 < size <= _MAX_METALLIB and total <= 128 << 20, 'oversized Metal libraries')
+        with file.open('rb') as f:
+            data = f.read(size + 1)
+        require(len(data) == size and sha256(data).hexdigest() == library, 'Metal library digest mismatch')
+        check_library(data, version)
+        cache[key] = data
+    return cache

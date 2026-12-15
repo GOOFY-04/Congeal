@@ -183,6 +183,12 @@ def compile_library(vm, device, source, options, error, optimization=None):
         require(optimization in OPTIMIZATIONS, 'unknown optimization')
         record['optimization'] = optimization
     key = (record['sha256'], v, fast, optimization)
+    if getattr(vm, 'manifest_cache', None) is not None:
+        # The selected manifest is authoritative for this run. Never fall
+        # through to the local compiler or a different cached variant.
+        require(key in vm.manifest_cache, 'no exact precompiled Metal library for request')
+        record['manifestHit'] = True
+        vm.msl_cache[key] = vm.manifest_cache[key]
     # Metal's online frontend supplies standard declarations to source-only
     # kernels. The offline Windows frontend needs an explicit pre-include.
     # Keep both the guest source and its digest intact. Include flags are
@@ -190,7 +196,7 @@ def compile_library(vm, device, source, options, error, optimization=None):
     implicit = (not re.search(rb'^\s*#\s*(include|import)\s*[<"]metal_stdlib[>"]', source, re.M)
                 and re.search(rb'\b(kernel|vertex|fragment|metal)\b', source) is not None)
     prelude = 'metal_stdlib'
-    if implicit:
+    if implicit and not record.get('manifestHit'):
         record['implicitStdlib'] = True
         if not re.search(rb'\busing\s+namespace\s+metal\s*;', source):
             prelude = 'online-stdlib-v1.h'

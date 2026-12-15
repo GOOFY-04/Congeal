@@ -50,6 +50,19 @@ $env:RM_METALLIB_CACHE = [IO.Path]::GetFullPath('target/shader-cache')
 $env:RM_PIPELINE_CACHE = [IO.Path]::GetFullPath('target/pipeline-cache')
 ```
 
+## Xcode libraries for runtime MSL requests
+
+For trusted programs whose MSL sources are known at build time, use the [macOS builder](../tools/build_metal.py) or its [Actions workflow](../.github/workflows/metal.yml). It builds the MetalGuest executable and twelve shader variants with a manifest. Copy the output directory to the Windows machine and provide the manifest SHA-256 from the trusted build record. The libraries and guest executable are separate local inputs.
+
+```powershell
+$set = 'target/macos-metal/reference'
+.\congeal.cmd run --gpu 4060 --metal-manifest "$set/manifest.json" --manifest-sha256 $env:TRUSTED_MANIFEST_SHA256 --report target/guest-msl3.json --frame target/guest-msl3.png "$set/MetalGuest" -- 3.0
+```
+
+The launcher verifies the manifest, each library digest, MSL version and AIR target before starting the guest. The runtime selects a library using the SHA-256 of the requested source, exact language version and fast-math flag. A miss stops execution. The Windows compiler and disk cache are never used to fill a missing variant. The launcher rejects `--msl23` and `--retry-optimization` in this mode. These checks rely on a trusted build to associate each source with the right binary.
+
+The tested Xcode 16.4 set produced the same 1920 × 1080 image with MSL 2.3 and 3.0 through this CLI. The [independent guest test](../tests/xcode_guest.py) checks the GPU version word and all pixels. The local Windows 1.2 tools could compile the 2.3 variant from source. This setup provides no general MSL 3.0 source compiler on Windows.
+
 ## Geekbench Metal
 
 Obtain your own macOS build from Primate Labs ([Geekbench 6](https://www.geekbench.com/legacy/), [Geekbench 7](https://www.geekbench.com/download/mac/)). Extract the complete bundle with its Resources directory. The example assumes it is in the working directory. Set `$app` to your copy of either version.
