@@ -98,6 +98,64 @@ def code_pages(raw):
     raise ValueError('missing code signature')
 
 
+class FrameCaptured(Exception):
+    """Stop this diagnostic run only after the drawable has been read back."""
+
+
+class SceneCapture:
+    def __init__(self, vm):
+        self.vm = vm
+        self.started = False
+        self.candidates = []
+        self.stats = dict(submissions=0, draws=0, dispatches=0, indirectDraws=0,
+                          depthPasses=0, mrtDraws=0, maxColors=0, computeBarriers=0)
+        self.loading_hash = None
+
+    def complete(self, state):
+        if b'Starting 1920x1080 Metal Benchmark' not in self.vm.stdout:
+            if self.vm.encoder.presented and self.vm.encoder.presented % 100 == 0:
+                print('Loading', self.vm.encoder.presented, 'presents,',
+                      len(self.vm.compilations), 'library requests', flush=True)
+            return
+        if not self.started:
+            print('Benchmark started after', self.vm.encoder.presented, 'loading presents', flush=True)
+            if self.vm.encoder.frame:
+                self.loading_hash = hashlib.sha256(self.vm.encoder.frame).hexdigest()
+            self.started = True
+        s = self.stats
+        s['submissions'] += 1
+        colors = extra = 0
+        for r in state['records']:
+            if r.op == 47:
+                extra += int(bool(r.a))
+            elif r.op == 3:
+                colors, extra = extra + int(bool(r.a)), 0
+                s['maxColors'] = max(s['maxColors'], colors)
+                s['depthPasses'] += int(bool(r.b))
+            elif r.op in (37, 38, 45, 46):
+                s['draws'] += 1
+                s['indirectDraws'] += int(r.op in (45, 46))
+                s['mrtDraws'] += int(colors > 1)
+            elif r.op in (18, 19, 20):
+                s['dispatches'] += 1
+            elif r.op == 21:
+                s['computeBarriers'] += 1
+
+    def present(self, frame, raw):
+        if not self.started:
+            return
+        stats = dict(self.stats, presented=frame['presented'],
+                     bgraSha256=hashlib.sha256(raw).hexdigest())
+        self.candidates.append(stats)
+        print('Post-start presentation', stats, flush=True)
+        self.stats = dict.fromkeys(self.stats, 0)
+        if (stats['mrtDraws'] and stats['depthPasses'] and stats['dispatches']
+                and stats['bgraSha256'] != self.loading_hash
+                and frame['status'] == frame['blitStatus'] == 4
+                and (frame['width'], frame['height']) == (1920, 1080)):
+            raise FrameCaptured()
+
+
 def run(args):
     contents = args.app.resolve() / 'Contents'
     OUT.mkdir(parents=True, exist_ok=True)
@@ -128,6 +186,10 @@ def run(args):
     vm.metal_abi.buffer_limit = 5 << 30
     vm.metal_abi.texture_limit = 1 << 30
     vm.metal_abi.heap_limit = 1 << 30
+    capture = SceneCapture(vm)
+    vm.encoder.on_complete = capture.complete
+    if args.first_frame:
+        vm.encoder.on_present = capture.present
     try:
         pages = [code_pages(img.raw) for img in vm.image.images]
         result = dict(
@@ -151,6 +213,8 @@ def run(args):
         start = time.monotonic()
         try:
             result['exitCode'] = vm.main(ARGV)
+        except FrameCaptured:
+            result.update(status='frame-captured')
         except Exception as exc:
             result.update(
                 status='blocked',
@@ -213,6 +277,11 @@ def run(args):
             renderManagerFailed="can't create RenderManager" in stderr,
             textures=textures,
             textureBytes=vm.metal_abi.texture_bytes,
+            textureViews=vm.metal_abi.texture_views_created,
+            resourceBarriers=vm.events['msg.memoryBarrierWithResources:count:'],
+            lastLoadingBgraSha256=capture.loading_hash,
+            sceneWork=capture.stats,
+            scenePresentations=capture.candidates,
             privateHeapBytes=vm.metal_abi.heap_bytes,
             bufferBytes=vm.metal_abi.buffer_bytes,
             gpuSubmissions=enc.submissions,
@@ -273,12 +342,16 @@ def run(args):
             else:
                 result['reason'] = 'Application failed to create its RenderManager'
         report.write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
-        print(report)
+        print(report.relative_to(ROOT))
         print('Startup', result['startupVerified'], device, titles)
         print('Deferred light pipeline', result['deferredLight'])
         print('GPU submissions', enc.submissions, 'draws', enc.completed_draws, 'frames', enc.presented)
         print('Benchmark', result['status'], result.get('reason', ''))
         print('No verified score or FPS.')
+        if args.first_frame:
+            return 0 if (ok and result['status'] == 'frame-captured' and not failed
+                         and result['creatingAsteroids'] and result['updatingScene']
+                         and result['deferredLight']['ready']) else 2
         return 0 if args.check_startup and ok else 2
     finally:
         vm.close()
@@ -288,6 +361,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--app', type=Path, default=OUT / 'GravityMark Installer/GravityMark_1.89.app')
     parser.add_argument('--timeout', type=int, default=300)
+    parser.add_argument('--first-frame', action='store_true', help='Capture a post-start scene drawable')
     parser.add_argument(
         '--retry-optimization',
         action='store_true',

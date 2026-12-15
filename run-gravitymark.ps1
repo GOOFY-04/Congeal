@@ -3,6 +3,7 @@ param(
     [switch]$Msl23,
     [switch]$RetryOptimization,
     [switch]$CheckStartup,
+    [switch]$FirstFrame,
     [switch]$SkipBuild,
     [ValidateRange(1,3600)][int]$TimeoutSeconds = 300
 )
@@ -22,6 +23,7 @@ try {
     if ($Msl23) { $flags += '--msl23' }
     if ($RetryOptimization) { $flags += '--retry-optimization' }
     if ($CheckStartup) { $flags += '--check-startup' }
+    if ($FirstFrame) { $flags += '--first-frame' }
     python -u @flags
     $code = $LASTEXITCODE
 } finally {

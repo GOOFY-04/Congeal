@@ -1,6 +1,12 @@
 # GravityMark 1.89 的 macOS Metal 测试
 
-2026-12-14 在 Windows x64 和 NVIDIA GeForce RTX 4060 Laptop GPU 上复测。**第 172 次请求的延迟光照管线创建成功，原版通过百万小行星场景初始化，启动了 1920×1080 Metal 基准**。准备首个基准帧时缺少纹理视图接口，最后读回画面仍显示初始化计时，没有可报告的 FPS 或分数。以下进展使用显式 MSL 2.3 兼容模式。
+测试平台为 Windows x64 和 NVIDIA GeForce RTX 4060 Laptop GPU。原版 macOS ARM64 应用以 1920×1080、一百万小行星和 Metal 渲染器运行。以下进展使用显式 MSL 2.3 兼容模式，暂无完整跑分或 FPS。
+
+## 2026-12-15 的进展
+
+已接通 `newTextureViewWithPixelFormat:textureType:levels:slices:` 和只传像素格式的变体。两个 NSRange 按 Darwin ARM64 的四个 64 位字段传入，先验证边界，再交给 Vulkan 后端。视图共享原图存储，保留直接父对象和堆分配，独立管理资源索引。原版应用已创建 28 个视图，首次重测随后停在计算编码器的 `memoryBarrierWithResources:count:`。现已校验资源数组中的对象、设备和生命周期，并通过后端的计算编码器屏障同步。
+
+[双端测试](docs/Differential.md) 在 Apple M3 上运行原生 Metal，在 RTX 4060 上运行 Vulkan。共享纹理、私有堆、父对象释放后读取、不同 mip 和 slice 的内容均与预期一致。[Objective-C 桥测试](tests/texture_view.py) 另行验证嵌套视图、范围溢出、屏障前后 GPU 数据、跨纹理复制和带行间距的读回。
 
 ## 复现
 
@@ -13,11 +19,13 @@
 ```powershell
 .\run-gravitymark.ps1
 .\run-gravitymark.ps1 -Msl23 -TimeoutSeconds 1200 -SkipBuild
+.\run-gravitymark.ps1 -Msl23 -FirstFrame -TimeoutSeconds 3600
 ```
 
 脚本构建本机 DLL 并复制到 `pebble-lab/build`。已构建且后端没有改动时可用 `-SkipBuild`。默认看门狗为 300 秒，可用 `-TimeoutSeconds` 调整。严格模式与兼容模式各自输出 `target/gravitymark/metal-1080p-1m-<strict|msl23>.json` 和同名日志。有画面时还会写入 PNG。读取 JSON 中的 `frame` 字段确认该次执行有读回。各次运行的帧数随编译耗时而变。
 
 - 默认退出码 2 表示尚未验证基准结果。程序自己的退出码在 `exitCode` 中。
+- `-FirstFrame` 在客体输出正式基准启动标志后统计已完成的 GPU 工作。要求一帧内有多颜色附件绘制、深度附件和计算派发，最终画面和回读均完成，且图像与加载画面不同。返回 0 还要求原版输入、场景、指定 GPU、管线和读回检查全部通过。通过后还要目视检查 PNG 中的场景内容。该选项在捕获时结束诊断运行，不提供 FPS。
 - `-CheckStartup` 只改变测试判定。返回 0 要求原始输入保持一致、构造函数和主入口已执行、标题与日志确认目标设置、管线创建成功、实际提交绘制并读回非单色 1080p 图像，以及程序请求创建场景管理器。它允许后续基准创建失败。完整状态仍由 `status`、`reason`、`pipelineFailures` 及客体日志说明。
 - `-Msl23` 仅限制编译时的语言版本，不编辑应用或着色器文本。`-RetryOptimization` 对后端拒绝的计算管线尝试不同的编译优化选项，维持相同的数学模式。没有使用替代着色器。这些选项不能证明符合 Metal 3 的语义。
 
@@ -66,7 +74,7 @@ Starting 1920x1080 Metal Benchmark
 Resizing 1920x1080 frame
 ```
 
-当前阻塞点是 [Objective-C 纹理桥](pebble-lab/darwin/metal_abi.py) 未实现 `newTextureViewWithPixelFormat:textureType:levels:slices:`。客体传入像素格式 125、纹理类型 2。后端有 [new_texture_view](https://github.com/steelbrain/metal2vulkan/blob/be289d6d80ebe0f837402283ef1805ba4ab09677/crates/metal2vulkan-runtime/src/texture.rs#L6006)，后续需转发级别和切片范围，验证视图与父纹理共享存储、写入可见性和生命周期。四颜色附件管线的像素格式按槽位依次为 115、110、90、70。
+当时的阻塞点是 [Objective-C 纹理桥](pebble-lab/darwin/metal_abi.py) 缺少纹理视图接口。客体传入像素格式 125、纹理类型 2。现已接到后端的 [new_texture_view](https://github.com/steelbrain/metal2vulkan/blob/be289d6d80ebe0f837402283ef1805ba4ab09677/crates/metal2vulkan-runtime/src/texture.rs#L6006)。四颜色附件管线的像素格式按槽位依次为 115、110、90、70。
 
 此前 `DEFERRED_LIGHT_SHADER` 在 `compute_main` 的块 1、指令 32 遇到 [资源句柄处理](https://github.com/steelbrain/metal2vulkan/blob/be289d6d80ebe0f837402283ef1805ba4ab09677/crates/metal2vulkan/src/lower/access/handle.rs) 的 `Access(HandleUse)`。修复前后输入均为 23,274 字节，SHA-256 为 `14899337d328418f0a53f9bee0f22f270c1b324de843c430778cb79260439e89`。这次同一输入在第一次编译后即创建 Vulkan 计算管线。检查报告的 `deferredLight.ready`、`compilations[171].compute` 及 `retryOptimization` 可复核。哈希只用于结果比对，转译器不识别应用和着色器名。
 

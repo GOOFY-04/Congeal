@@ -4,7 +4,7 @@ Congeal is an experimental **Metal-to-Vulkan compatibility layer for Windows x64
 
 The ARM64 path runs inside a Windows process without a macOS VM or a remote Mac. It currently supports specific test builds and is too slow for real-time gameplay.
 
-[Try the SDK](#run-the-studio-example) · [Execution path](#how-it-works) · [Progress](#compatibility-progress) · [SDK reference](docs/SDK.md)
+[Try the SDK](#run-the-studio-example) · [Execution path](#how-it-works) · [Progress](#compatibility-progress) · [Native Metal comparison](docs/Differential.md) · [SDK reference](docs/SDK.md)
 
 ## Demo · Pebble on Windows
 
@@ -56,11 +56,16 @@ The ARM64 and GPU validation runs used Windows x64 and an RTX 4060 Laptop GPU. S
 | [Indirect drawing](tests/indirect.cpp) and [multiple render targets](tests/mrt.cpp) | One million instances at 1920 × 1080 matched the reference pixel by pixel. The two-attachment test checks independent output and write masks. | Focused GPU tests. They do not measure GravityMark performance. |
 | [AIR resource handles](tests/handle_joins.metal) | Texture selection, indexed arrays and control-flow joins pass targeted checks. A 128-vector test matched expected values on Vulkan and on an Apple M3 with native Metal using MSL 2.3 and 3.0. | Some resource patterns remain unsupported. Full argument buffer and Metal 3 coverage is pending. |
 | [Pebble 1.0.6](pebble-lab/ARM64.md) | The unmodified ARM64 executable reaches a world, draws terrain and the HUD, handles scripted input and writes saves. A separate run loaded a saved world. | Build-specific Swift layouts and imports, cooperative scheduling on one guest execution thread, slow frames and incomplete terrain. |
-| [GravityMark 1.89](GRAVITYMARK.md) | At 1920 × 1080 with one million asteroids, the Metal version passed initialization with `-Msl23`. It accepted 290 library requests and created 197 compute and 47 graphics pipelines, including the deferred lighting pipeline that previously hit `HandleUse`. | A missing texture-view method stops the first measured frame. **No benchmark score or FPS is available.** |
+| [Texture views](tests/texture_view.py) | The ARM64 bridge forwards format, type, mip and slice ranges to the backend. Nested views share storage and retain their parents. GPU tests cover shared textures, private heaps, compute barriers and copies. | The bridge currently supports 2D, 2D array, cube and cube array types. Format reinterpretation depends on the backing image and driver. |
+| [GravityMark 1.89](GRAVITYMARK.md) | At 1920 × 1080 with one million asteroids, the Metal version passed initialization with `-Msl23`. It accepted 290 library requests and created 197 compute and 47 graphics pipelines, including the deferred lighting pipeline that previously hit `HandleUse`. | The application created 28 texture views and reached the first scene's compute work. **No benchmark score or FPS is available.** |
 
 GravityMark reported readiness after 511.6 seconds of initialization. The Windows compiler used in this test rejected the requested Metal 3 language mode. The explicit MSL 2.3 cap changes the compiler setting and leaves the application and shader text intact.
 
-**Next milestone.** Implement `newTextureViewWithPixelFormat:textureType:levels:slices:`, verify shared storage and lifetime across parent textures and views, then rerun the first GravityMark benchmark frame. Other priorities include broader AIR coverage, fewer application-specific runtime bindings and faster presentation.
+### Cross-platform validation
+
+The [differential test runner](docs/Differential.md) uses SSH to run native Metal on an Apple Silicon Mac and Vulkan on Windows. It compares GPU readbacks against each other and against independently computed values. On an Apple M3 and an RTX 4060 Laptop GPU all 68 source-based checks passed. Adding a shared Xcode-built MSL 3.0 library brought the total to 74. The million-instance images matched across all 2,073,600 pixels.
+
+We also [built Scion and tested the same application bundles](docs/Scion.md). The report identifies the exact source tags, prebuilt components and application stops. A [review of Machlator's Metal implementation](docs/Machlator.md) covers texture aliasing, resource lifetime, shader handling and game-specific compatibility settings.
 
 ## Run the Studio example
 
