@@ -237,7 +237,7 @@ The launcher checks that the loaded DLL is the one in `LIBUNICORN_PATH` whenever
 
 Omit `-Vectors` to build the pinned upstream sources unchanged into `target/guest-engine/bin`. Add `-ValidateOnly` to keep a new build isolated while another engine is in use. The optional vector variant uses x86 instructions for selected 128-bit ARM64 half-precision adds and multiplies, and 64-bit or 128-bit single-precision adds, subtracts, multiplies and fused multiply-adds or subtracts. It covers full vectors and selected indexed lanes. For two-lane arithmetic an indexed source can still select the top half of a register. Inactive lanes do not raise FP exceptions and the destination's high half is cleared.
 
-Exceptional inputs and unsupported rounding modes use the original arithmetic. The build compares vector registers and FP status against the wheel in separate processes before installation. These tests cover numerical edge cases and register aliasing. They cannot prove equivalence for all programs. Only one guest CPU context executes at a time.
+The same build handles selected scalar FP32 minima and maxima, exact conversions from small integers and a subset of conversions to signed 32-bit integers. Exceptional inputs and unsupported rounding modes use the original arithmetic. The build compares registers and FP status against the wheel in separate processes before installation. These tests cover numerical edge cases and register aliasing. They cannot prove equivalence for all programs. Only one guest CPU context executes at a time.
 
 ## GPU design and scope
 

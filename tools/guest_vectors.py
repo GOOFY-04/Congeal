@@ -26,6 +26,8 @@ def patch(root):
     v = read(helpers, '5e9b7f836e5c660aad2d24a13ec49bc72bac130af5c115eb7be99766b2c8d9d4')
     header = root/'helper.h'
     h = read(header, '2b467d81360e4041c5094d604206bebfd648d9888eb2faa74b33391a818f8c03')
+    scalar = root/'vfp_helper.c'
+    f = read(scalar, 'c390e7792a43b88191c63f6bbd82411f098a2657c54680ef9c9b4d23070500ae')
 
     # Add the fast paths after the original feature, decode and FP access checks.
     t = insert(t, 'disas_simd_three_reg_same_fp16', '    switch (fpopcode)', '''    if (is_q && (fpopcode == 2 || fpopcode == 0x13)) {
@@ -75,6 +77,19 @@ def patch(root):
             raise SystemExit('missing vector helper')
         v = v.replace('(' + name + ',', '(' + name + '_ref,')
     v += '\n' + Path(__file__).with_name('guest-vectors.inc').read_text(encoding='utf-8')
+    # Only replace the selected helpers. The original FP32-to-integer
+    # function for an explicitly specified rounding mode is still needed.
+    for name in ('min', 'max', 'minnum', 'maxnum'):
+        f = f.replace('VFP_BINOP(' + name + ')\n', '')
+    for name, ctype in (('sq', 'int64'), ('uq', 'uint64')):
+        f = f.replace(f'VFP_CONV_FIX_A64({name}, s, 32, 64, {ctype})',
+                      f'VFP_CONV_FLOAT_FIX_ROUND({name}, s, 32, 64, {ctype}, get_float_rounding_mode(fpst), )')
+    f = f.replace('VFP_CONV_FIX(sl, s, 32, 32, int32)',
+                  'VFP_CONV_FIX_FLOAT(sl, s, 32, 32, int32)\n'
+                  'VFP_CONV_FLOAT_FIX_ROUND(sl, s, 32, 32, int32, float_round_to_zero, _round_to_zero)')
+    f = f.replace('#undef VFP_BINOP', '#undef VFP_BINOP\n' +
+                  Path(__file__).with_name('guest-scalar.inc').read_text(encoding='utf-8'))
+    scalar.write_text(f, encoding='utf-8', newline='\n')
     translator.write_text(t, encoding='utf-8', newline='\n')
     helpers.write_text(v, encoding='utf-8', newline='\n')
     header.write_text(h, encoding='utf-8', newline='\n')

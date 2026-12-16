@@ -74,6 +74,31 @@ PAIR_FULL = pairs(FULL_LOOP)
 PAIR_INDEX = pairs(INDEX_LOOP)
 
 
+def scalar_loop():
+    # Start a fresh FPSR, load q0-2. Check scalar comparisons, raw W/X
+    # conversion inputs, fractional bits, both signs and all conversion edges.
+    words = [0xD51B4424, 0xACC10420, 0x3CC10422,
+             0x1E215803, 0x1E214804, 0xAC811043]  # fmin, fmax, stp q3,q4
+    groups = [
+        [0x1E217803], [0x1E216803],                      # fminnm, fmaxnm
+        [0x1E380005, 0x1E2700A3], [0x1E300005, 0x1E2700A3],  # fcvtzs, fcvtms
+        [0x1E200005, 0x1E2700A3], [0x1E18E005, 0x1E2700A3],  # fcvtns, fcvtzs #8
+        [0x1E260045, 0x1E2200A3], [0x1E260045, 0x1E2300A3],  # scvtf, ucvtf from w5
+    ]
+    for group in groups:
+        words.extend([*group, 0x3C810443])
+    words.extend([0x9E660045, 0x9E2200A0, 0x9E2300A1,  # fmov x5,d2, scvtf/ucvtf from x5
+                  0xAC810440, 0xD53B4423, 0xF8008443, 0xF1000400])
+    words.extend([0x54000001 | ((-len(words) & 0x7ffff) << 5), 0xD65F03C0])
+    return struct.pack(f'<{len(words)}I', *words)
+
+
+SCALAR = scalar_loop()
+# fminnm s9,s10,s11 / fmaxnm s9,s9,s11 / fcvtzs w5,s9 / scvtf s9,w5
+SCALAR_PROGRAM = bytes.fromhex('49792b1e 29692b1e 2501381e a900221e')*4 + bytes.fromhex(
+    '000400f1 e1fdff54 c0035fd6')
+
+
 def exercise():
     sys.path.insert(0, str(ROOT/'pebble-lab/build/deps'))
     import unicorn as u
@@ -89,6 +114,7 @@ def exercise():
     uc.mem_write(65536, PROGRAM)
     uc.mem_write(0x16000, FULL_PROGRAM)
     uc.mem_write(0x17000, PAIR_PROGRAM)
+    uc.mem_write(0x1b000, SCALAR_PROGRAM)
     uc.reg_write(a.UC_ARM64_REG_LR, 73728)
     digest = hashlib.sha256()
     rng = random.Random(1771)
@@ -121,12 +147,14 @@ def exercise():
     seconds = sample(0, 16, h, f, 100000)
     full_seconds = sample(0, 16, h, f, 100000, 0x16000)
     pair_seconds = sample(0, 16, h, f, 100000, 0x17000)
+    scalar_seconds = sample(0, 16, h, f, 100000, 0x1b000)
     uc.mem_write(0x11000, HALF_LOOP)
     uc.mem_write(0x13000, SINGLE_LOOP)
     uc.mem_write(0x14000, FULL_LOOP)
     uc.mem_write(0x15000, INDEX_LOOP)
     uc.mem_write(0x18000, PAIR_FULL)
     uc.mem_write(0x19000, PAIR_INDEX)
+    uc.mem_write(0x1a000, SCALAR)
     uc.mem_map(0x20000, 0x80000, 3)
     uc.mem_map(0x100000, 0x200000, 3)
     # Cover all 65,536 bit patterns with boundary and random partners.
@@ -137,7 +165,7 @@ def exercise():
                  0x7f800001, 0x7fc00000, 0x3f800000]
     finite = [0., -0., 1., -1., 2.**-126, -2.**-126, 2.**-100, 2.**-25,
               1.-2.**-24, 1.+2.**-23, 2.**100, 2.**127]
-    for variant in range(8):
+    for variant in range(9):
         data = bytearray()
         for i in range(vectors):
             if variant == 0:
@@ -155,15 +183,26 @@ def exercise():
                 data.extend(struct.pack('<12I', *rng.choices(nonfinite, k=12)))
             elif variant == 6:
                 data.extend(struct.pack('<12f', *(rng.uniform(-8, 8) for _ in range(12))))
-            else:
+            elif variant == 7:
                 # Exact cancellation, signed zero, overflow and tiny products
                 # from normal inputs, including rounding to min-normal.
                 data.extend(struct.pack('<12f', *rng.choices(finite, k=12)))
+            else:
+                # Independent unsigned and signed boundaries, with unmasked
+                # high bits to check the 64-bit forms.
+                integer = rng.choice([0, 1, -1, 2**24-1, 2**24, 2**24+1, -(2**24),
+                                      -2**24-1, 2**31-1, -2**31, -2**63, 2**63-1,
+                                      rng.randint(-2**24, 2**24)])
+                val = rng.choice([0., -0., .001, -.001, -5.75, 8.25, 2.**-126,
+                                  16777215., -16777216., rng.uniform(-1e6, 1e6)])
+                data.extend(struct.pack('<f12xf12xq8x', val, rng.choice([val, -val, 0., -0.]), integer))
         uc.mem_write(0x20000, bytes(data))
         for mode in (0, 1 << (19 if variant < 4 else 24), 1 << 22, 2 << 22, 3 << 22, 1 << 25):
             uc.reg_write(a.UC_ARM64_REG_FPCR, mode)
             loops = [(0x11000, 0)] if variant < 4 else [(0x13000, 0)] + [
                 (address, flags) for address in (0x14000, 0x15000, 0x18000, 0x19000) for flags in (0, 16)]
+            if variant >= 4:
+                loops = ([] if variant == 8 else loops) + [(0x1a000, 0), (0x1a000, 16)]
             for entry, status in loops:
                 uc.reg_write(a.UC_ARM64_REG_FPSR, 0)
                 uc.reg_write(a.UC_ARM64_REG_X0, vectors)
@@ -177,7 +216,8 @@ def exercise():
                 rows += vectors
     with dll.open('rb') as binary:
         engine = hashlib.file_digest(binary, 'sha256').hexdigest()
-    print(json.dumps(dict(samples=899+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+    print(json.dumps(dict(samples=900+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+                          scalarSeconds=round(scalar_seconds, 4),
                           fullSeconds=round(full_seconds, 4), pairSeconds=round(pair_seconds, 4), engine=engine)))
 
 
@@ -195,11 +235,12 @@ def compare(path):
 
     ref, local = run(None), run(path)
     if ref['engine'] == local['engine'] or local['sha256'] != ref['sha256'] or local['samples'] != ref['samples']:
-        raise SystemExit('FAIL expected two distinct builds with matching vector registers and FP state')
-    print(f'PASS {ref["samples"]} vector tests, {ref["sha256"]}')
+        raise SystemExit('FAIL expected two distinct builds with matching registers and FP state')
+    print(f'PASS {ref["samples"]} arithmetic tests, {ref["sha256"]}')
     print(f'ARM64 vector loop seconds, wheel {ref["seconds"]}, local {local["seconds"]}')
     print(f'ARM64 FP32 loop seconds, wheel {ref["fullSeconds"]}, local {local["fullSeconds"]}')
     print(f'ARM64 FP32 pair loop seconds, wheel {ref["pairSeconds"]}, local {local["pairSeconds"]}')
+    print(f'ARM64 scalar loop seconds, wheel {ref["scalarSeconds"]}, local {local["scalarSeconds"]}')
 
 
 if __name__ == '__main__':
