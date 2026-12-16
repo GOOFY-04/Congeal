@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * Optional x86-64-v3 accelerator for selected 128-bit AArch64 AdvSIMD instructions.
+ * Optional x86-64-v3 accelerator for selected AArch64 AdvSIMD instructions.
  *
  * A half product needs at most 22 significant bits. For addition the only
  * operands that can move a half result across a halfway point are close
@@ -87,13 +87,22 @@ static inline __m128i congeal_special32(__m128 a)
 
 enum congeal_op { CONGEAL_ADD, CONGEAL_SUB, CONGEAL_MUL, CONGEAL_FMA };
 
+static inline __m128 congeal_read32(void *src, unsigned size)
+{
+    if (size == 8) {
+        return _mm_castsi128_ps(_mm_loadl_epi64((const __m128i *)src));
+    }
+    return _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)src));
+}
+
 static inline bool congeal_single(void *vd, void *vn, void *vm, void *va,
                                    float_status *fp, uint32_t desc, enum congeal_op op,
                                    bool indexed)
 {
     unsigned flags = simd_data(desc);
     unsigned index = op == CONGEAL_FMA ? flags >> 1 : flags;
-    if (simd_oprsz(desc) != 16 || (indexed && index >= 4)
+    unsigned size = simd_oprsz(desc);
+    if ((size != 8 && size != 16) || (indexed && index >= 4)
         || fp->float_rounding_mode != float_round_nearest_even
         || !(fp->float_exception_flags & float_flag_inexact)) {
         return false;
@@ -102,17 +111,16 @@ static inline bool congeal_single(void *vd, void *vn, void *vm, void *va,
     if ((saved & 0xffc0u) != 0x1f80u) {
         return false;
     }
-    __m128 a, b, c = _mm_setzero_ps();
-    memcpy(&a, vn, 16);
+    __m128 a = congeal_read32(vn, size), b, c = _mm_setzero_ps();
     if (indexed) {
         float scalar;
         memcpy(&scalar, (const char *)vm + index*4, 4);
         b = _mm_set1_ps(scalar);
     } else {
-        memcpy(&b, vm, 16);
+        b = congeal_read32(vm, size);
     }
     if (op == CONGEAL_FMA) {
-        memcpy(&c, va, 16);
+        c = congeal_read32(va, size);
         if (flags & 1) {
             a = _mm_xor_ps(a, _mm_set1_ps(-0.0f));
         }
@@ -145,16 +153,47 @@ static inline bool congeal_single(void *vd, void *vn, void *vm, void *va,
     __asm__ volatile ("" : "+r"(retry) : : "memory");
     _mm_setcsr(saved);
     if (!retry) {
-        memcpy(vd, &result, 16);
-        clear_tail(vd, 16, simd_maxsz(desc));
+        if (size == 8) {
+            _mm_storel_epi64((__m128i *)vd, _mm_castps_si128(result));
+        } else {
+            _mm_storeu_si128((__m128i *)vd, _mm_castps_si128(result));
+        }
+        clear_tail(vd, size, simd_maxsz(desc));
     }
     return !retry;
+}
+
+/* The upstream indexed helper computes an entire SVE segment per step.
+ * A 64-bit pair may still index the high lanes of the source, but its
+ * inactive arithmetic lanes must never cause exceptions. Save the scalar
+ * before writing a potentially aliased destination. */
+static void congeal_pair_ref(void *vd, void *vn, void *vm, void *va, float_status *fp,
+                             uint32_t desc, enum congeal_op op, bool indexed)
+{
+    float32 *d = vd, *n = vn, *m = vm, *a = va;
+    unsigned flags = simd_data(desc);
+    float32 scalar = indexed ? m[op == CONGEAL_FMA ? flags >> 1 : flags] : 0;
+    for (unsigned i = 0; i < 2; i++) {
+        float32 operand = indexed ? scalar : m[i];
+        switch (op) {
+        case CONGEAL_ADD: d[i] = float32_add(n[i], operand, fp); break;
+        case CONGEAL_SUB: d[i] = float32_sub(n[i], operand, fp); break;
+        case CONGEAL_MUL: d[i] = float32_mul(n[i], operand, fp); break;
+        default:
+            d[i] = float32_muladd(n[i] ^ ((flags & 1u) << 31), operand, a[i], 0, fp);
+        }
+    }
+    clear_tail(vd, 8, simd_maxsz(desc));
 }
 
 #define CONGEAL_SINGLE(name, op, idx) \
 void HELPER(name)(void *out, void *left, void *right, void *fp, uint32_t desc) \
 { \
     if (!congeal_single(out, left, right, NULL, fp, desc, op, idx)) { \
+        if (simd_oprsz(desc) == 8) { \
+            congeal_pair_ref(out, left, right, NULL, fp, desc, op, idx); \
+            return; \
+        } \
         HELPER(name##_ref)(out, left, right, fp, desc); \
     } \
 }
@@ -167,6 +206,10 @@ CONGEAL_SINGLE(gvec_fmul_idx_s, CONGEAL_MUL, true)
 void HELPER(gvec_fmla_idx_s)(void *vd, void *vn, void *vm, void *va, void *fp, uint32_t desc)
 {
     if (!congeal_single(vd, vn, vm, va, fp, desc, CONGEAL_FMA, true)) {
+        if (simd_oprsz(desc) == 8) {
+            congeal_pair_ref(vd, vn, vm, va, fp, desc, CONGEAL_FMA, true);
+            return;
+        }
         HELPER(gvec_fmla_idx_s_ref)(vd, vn, vm, va, fp, desc);
     }
 }
@@ -174,6 +217,10 @@ void HELPER(gvec_fmla_idx_s)(void *vd, void *vn, void *vm, void *va, void *fp, u
 void HELPER(congeal_fmla_s)(void *vd, void *vn, void *vm, void *va, void *fp, uint32_t desc)
 {
     if (congeal_single(vd, vn, vm, va, fp, desc, CONGEAL_FMA, false)) {
+        return;
+    }
+    if (simd_oprsz(desc) == 8) {
+        congeal_pair_ref(vd, vn, vm, va, fp, desc, CONGEAL_FMA, false);
         return;
     }
     float32 *d = vd, *n = vn, *m = vm, *a = va;

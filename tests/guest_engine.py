@@ -62,6 +62,18 @@ INDEX_LOOP = arithmetic_loop(
     0x4F819001, 0x4FA15800)
 
 
+def pairs(code):
+    """Set Q=0 only on FP32 AdvSIMD arithmetic. Keep full-width loads and stores."""
+    words = struct.unpack('<%dI' % (len(code)//4), code)
+    return struct.pack('<%dI' % len(words), *(
+        op & ~(1 << 30) if op >> 24 in (0x4e, 0x4f, 0x6e) else op for op in words))
+
+
+PAIR_PROGRAM = pairs(FULL_PROGRAM)
+PAIR_FULL = pairs(FULL_LOOP)
+PAIR_INDEX = pairs(INDEX_LOOP)
+
+
 def exercise():
     sys.path.insert(0, str(ROOT/'pebble-lab/build/deps'))
     import unicorn as u
@@ -76,6 +88,7 @@ def exercise():
     uc.mem_map(65536, 65536, 5)
     uc.mem_write(65536, PROGRAM)
     uc.mem_write(0x16000, FULL_PROGRAM)
+    uc.mem_write(0x17000, PAIR_PROGRAM)
     uc.reg_write(a.UC_ARM64_REG_LR, 73728)
     digest = hashlib.sha256()
     rng = random.Random(1771)
@@ -107,10 +120,13 @@ def exercise():
     f = [struct.pack('<4f', *[0.0002*(j*4+i) for j in range(4)]) for i in (9, 10, 11)]
     seconds = sample(0, 16, h, f, 100000)
     full_seconds = sample(0, 16, h, f, 100000, 0x16000)
+    pair_seconds = sample(0, 16, h, f, 100000, 0x17000)
     uc.mem_write(0x11000, HALF_LOOP)
     uc.mem_write(0x13000, SINGLE_LOOP)
     uc.mem_write(0x14000, FULL_LOOP)
     uc.mem_write(0x15000, INDEX_LOOP)
+    uc.mem_write(0x18000, PAIR_FULL)
+    uc.mem_write(0x19000, PAIR_INDEX)
     uc.mem_map(0x20000, 0x80000, 3)
     uc.mem_map(0x100000, 0x200000, 3)
     # Cover all 65,536 bit patterns with boundary and random partners.
@@ -147,7 +163,7 @@ def exercise():
         for mode in (0, 1 << (19 if variant < 4 else 24), 1 << 22, 2 << 22, 3 << 22, 1 << 25):
             uc.reg_write(a.UC_ARM64_REG_FPCR, mode)
             loops = [(0x11000, 0)] if variant < 4 else [(0x13000, 0)] + [
-                (address, flags) for address in (0x14000, 0x15000) for flags in (0, 16)]
+                (address, flags) for address in (0x14000, 0x15000, 0x18000, 0x19000) for flags in (0, 16)]
             for entry, status in loops:
                 uc.reg_write(a.UC_ARM64_REG_FPSR, 0)
                 uc.reg_write(a.UC_ARM64_REG_X0, vectors)
@@ -161,8 +177,8 @@ def exercise():
                 rows += vectors
     with dll.open('rb') as binary:
         engine = hashlib.file_digest(binary, 'sha256').hexdigest()
-    print(json.dumps(dict(samples=898+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
-                          fullSeconds=round(full_seconds, 4), engine=engine)))
+    print(json.dumps(dict(samples=899+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+                          fullSeconds=round(full_seconds, 4), pairSeconds=round(pair_seconds, 4), engine=engine)))
 
 
 def compare(path):
@@ -183,6 +199,7 @@ def compare(path):
     print(f'PASS {ref["samples"]} vector tests, {ref["sha256"]}')
     print(f'ARM64 vector loop seconds, wheel {ref["seconds"]}, local {local["seconds"]}')
     print(f'ARM64 FP32 loop seconds, wheel {ref["fullSeconds"]}, local {local["fullSeconds"]}')
+    print(f'ARM64 FP32 pair loop seconds, wheel {ref["pairSeconds"]}, local {local["pairSeconds"]}')
 
 
 if __name__ == '__main__':

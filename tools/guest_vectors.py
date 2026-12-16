@@ -27,8 +27,7 @@ def patch(root):
     header = root/'helper.h'
     h = read(header, '2b467d81360e4041c5094d604206bebfd648d9888eb2faa74b33391a818f8c03')
 
-    # After the existing CPU feature, decode and FP access checks, use the
-    # same vector helpers already provided for 128-bit SVE segments.
+    # Add the fast paths after the original feature, decode and FP access checks.
     t = insert(t, 'disas_simd_three_reg_same_fp16', '    switch (fpopcode)', '''    if (is_q && (fpopcode == 2 || fpopcode == 0x13)) {
         gen_gvec_op3_fpst(s, true, rd, rn, rm, true, 0,
                           fpopcode == 2 ? gen_helper_gvec_fadd_h : gen_helper_gvec_fmul_h);
@@ -37,34 +36,34 @@ def patch(root):
     # The non-indexed multiply-add reads the old destination and each
     # corresponding lane of rm. Define an explicit four-register helper.
     h += '\nDEF_HELPER_FLAGS_6(congeal_fmla_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, ptr, i32)\n'
-    t = insert(t, 'disas_simd_3same_float', '        handle_3same_float(s, size, elements,', '''        if (is_q && size == 0) {
+    t = insert(t, 'disas_simd_3same_float', '        handle_3same_float(s, size, elements,', '''        if (size == 0) {
             if (fpopcode == 0x19 || fpopcode == 0x39) {
                 TCGv_ptr st = get_fpstatus_ptr(tcg_ctx, false);
                 int dest = vec_full_reg_offset(s, rd);
                 tcg_gen_gvec_4_ptr(tcg_ctx, dest, vec_full_reg_offset(s, rn),
-                                   vec_full_reg_offset(s, rm), dest, st, 16,
+                                   vec_full_reg_offset(s, rm), dest, st, is_q ? 16 : 8,
                                    vec_full_reg_size(s), fpopcode == 0x39, gen_helper_congeal_fmla_s);
                 tcg_temp_free_ptr(tcg_ctx, st);
                 return;
             }
             if (fpopcode == 0x1a || fpopcode == 0x3a || fpopcode == 0x5b) {
-                gen_gvec_op3_fpst(s, true, rd, rn, rm, false, 0,
+                gen_gvec_op3_fpst(s, is_q, rd, rn, rm, false, 0,
                                   fpopcode == 0x1a ? gen_helper_gvec_fadd_s :
                                   fpopcode == 0x3a ? gen_helper_gvec_fsub_s : gen_helper_gvec_fmul_s);
                 return;
             }
         }''')
-    t = insert(t, 'disas_simd_indexed', '    if (is_fp) {\n        fpst = get_fpstatus_ptr', '''    if (is_q && !is_scalar && is_fp == 1 && size == MO_32 && !u && (opcode == 1 || opcode == 5)) {
+    t = insert(t, 'disas_simd_indexed', '    if (is_fp) {\n        fpst = get_fpstatus_ptr', '''    if (!is_scalar && is_fp == 1 && size == MO_32 && !u && (opcode == 1 || opcode == 5)) {
         TCGv_ptr st = get_fpstatus_ptr(tcg_ctx, false);
         int dest = vec_full_reg_offset(s, rd);
         tcg_gen_gvec_4_ptr(tcg_ctx, dest, vec_full_reg_offset(s, rn),
-                           vec_full_reg_offset(s, rm), dest, st, 16,
+                           vec_full_reg_offset(s, rm), dest, st, is_q ? 16 : 8,
                            vec_full_reg_size(s), (index << 1) | (opcode == 5), gen_helper_gvec_fmla_idx_s);
         tcg_temp_free_ptr(tcg_ctx, st);
         return;
     }
-    if (is_q && !is_scalar && is_fp == 1 && !u && opcode == 9 && (is_fp16 || size == MO_32)) {
-        gen_gvec_op3_fpst(s, true, rd, rn, rm, is_fp16, index,
+    if (!is_scalar && is_fp == 1 && !u && opcode == 9 && ((is_q && is_fp16) || size == MO_32)) {
+        gen_gvec_op3_fpst(s, is_q, rd, rn, rm, is_fp16, index,
                           is_fp16 ? gen_helper_gvec_fmul_idx_h : gen_helper_gvec_fmul_idx_s);
         return;
     }''')
