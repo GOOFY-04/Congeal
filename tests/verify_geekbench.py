@@ -48,17 +48,18 @@ def check_readbacks(worker):
 
 DETAILS = dict(extents='extentSha256', groups='groupSha256', functions='functionSha256',
                constants='constantSha256', limits='limitsSha256')
-DETAIL_FIELDS = {*DETAILS.values(), 'unknownFunctions', 'indirectGridDispatches'}
+LAYOUT = dict(threads='threadsSha256', bindings='bindingSha256')
+DETAIL_FIELDS = {*DETAILS.values(), *LAYOUT.values(), 'unknownFunctions', 'indirectGridDispatches'}
 
 
-def check_launch_keys(row):
+def check_launch_keys(row, layout=False):
     unknown, indirect = row.get('unknownFunctions'), row.get('indirectGridDispatches')
     check(type(unknown) is type(indirect) is int and 0 <= unknown <= row['count']
           and 0 <= indirect <= row['count'] and (indirect < row['count'] or not row['directInvocations']),
           'invalid dispatch categories')
-    for name, key in DETAILS.items():
+    for name, key in (DETAILS | LAYOUT if layout else DETAILS).items():
         value = row.get(key)
-        if unknown and name in ('functions', 'constants', 'limits'):
+        if (unknown and name in ('functions', 'constants', 'limits')) or (indirect and name == 'threads'):
             check(key in row and value is None, 'partial pipeline digest')
         else:
             check(isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value),
@@ -113,6 +114,7 @@ def check_transfers(worker):
               and (not partial or len(rows) == 16384), 'invalid dispatch log')
         previous = count = 0
         detailed = any(DETAIL_FIELDS.intersection(row) for row in rows)
+        layout = any(key in row for row in rows for key in LAYOUT.values())
         for row in rows:
             bindings = row['inlineBindings']
             check(all(type(row[key]) is int and row[key] >= 0
@@ -123,7 +125,7 @@ def check_transfers(worker):
                        or (bindings and re.fullmatch('[0-9a-f]{64}', row['inlineSha256']))),
                   'invalid dispatch record')
             if detailed:
-                check_launch_keys(row)
+                check_launch_keys(row, layout)
             previous = row['submission']
             count += row['count']
         check(count <= worker['dispatches'] if partial else count == worker['dispatches'],
@@ -302,6 +304,9 @@ def transfer_comparison(first, second):
     launches = all('dispatchDigests' in w and not w['dispatchDigestsTruncated'] for w in workers)
     detailed = launches and all(w['dispatchDigests'] and 'extentSha256' in w['dispatchDigests'][0]
                                 for w in workers)
+    fields = DETAILS
+    if detailed and all('bindingSha256' in w['dispatchDigests'][0] for w in workers):
+        fields = DETAILS | LAYOUT
 
     def intervals(worker):
         previous = total = 0
@@ -320,13 +325,13 @@ def transfer_comparison(first, second):
             if launches:
                 rows.update(grids=[], inline=[])
                 if detailed:
-                    rows.update({name: [] for name in DETAILS})
+                    rows.update({name: [] for name in fields})
                 for item in worker['dispatchDigests']:
                     if previous < item['submission'] <= end:
                         position = item['submission']-previous
                         rows['grids'].append((position, item['count'], item['gridSha256']))
                         if detailed:
-                            for name, field in DETAILS.items():
+                            for name, field in fields.items():
                                 rows[name].append((position, item['count'], item[field])
                                                   if item[field] is not None else None)
                         if item['inlineBindings']:

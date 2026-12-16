@@ -913,6 +913,14 @@ class BenchmarkTests(unittest.TestCase):
         detail = dict(grid, extentSha256='1'*64, groupSha256='2'*64, functionSha256='3'*64,
                       constantSha256='4'*64, limitsSha256='5'*64, unknownFunctions=0, indirectGridDispatches=0)
         check_transfers(dict(worker, dispatchDigests=[detail]))
+        layout = dict(detail, bindingSha256='6'*64, threadsSha256='7'*64)
+        check_transfers(dict(worker, dispatchDigests=[layout]))
+        indirect = dict(layout, indirectGridDispatches=1, directInvocations=0, threadsSha256=None)
+        check_transfers(dict(worker, dispatchDigests=[indirect]))
+        for bad in (dict(detail, threadsSha256='7'*64), dict(layout, threadsSha256=None),
+                    dict(layout, bindingSha256=None), dict(indirect, threadsSha256='7'*64)):
+            with self.assertRaises(ValueError):
+                check_transfers(dict(worker, dispatchDigests=[bad]))
         for bad in (dict(extentSha256='invalid'), dict(unknownFunctions=1), dict(unknownFunctions=False),
                     dict(indirectGridDispatches=1), dict(limitsSha256=None), dict(groupSha256=None)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -1135,6 +1143,7 @@ class BufferTests(unittest.TestCase):
         self.assertNotEqual(second['gridSha256'], third['gridSha256'])
         self.assertNotIn('xyz', str(first))
         self.assertEqual(first['unknownFunctions'], 3)
+        self.assertIsNone(first['threadsSha256'])
         self.assertEqual(first['indirectGridDispatches'], 1)
         self.assertIsNone(first['functionSha256'])
         self.assertNotEqual(second['extentSha256'], third['extentSha256'])
@@ -1143,6 +1152,27 @@ class BufferTests(unittest.TestCase):
         enc._digest_launches(records)
         self.assertEqual(third['extentSha256'], enc.dispatch_log[-1]['extentSha256'])
         self.assertNotEqual(third['groupSha256'], enc.dispatch_log[-1]['groupSha256'])
+
+    def test_effective_extent_and_binding_aliases(self):
+        enc = EncoderABI(None)
+        def launch(op, dims, a, b, offset=4):
+            records = [Record(op=2), Record(op=12, slot=0, a=a), Record(op=12, slot=1, a=b),
+                       Record(op=op), Record(op=4)]
+            records[2].args[0] = offset
+            records[3].args[:6] = dims
+            enc._digest_launches(records)
+            return enc.dispatch_log[-1]
+        x = launch(18, (64, 16, 1, 8, 8, 1), 123456789, 987654321)
+        y = launch(19, (4, 8, 1, 16, 2, 1), 101, 102)
+        z = launch(19, (8, 4, 1, 16, 2, 1), 101, 101)
+        self.assertEqual(x['directInvocations'], z['directInvocations'])
+        self.assertEqual(x['threadsSha256'], y['threadsSha256'])
+        self.assertNotEqual(x['extentSha256'], y['extentSha256'])
+        self.assertNotEqual(y['threadsSha256'], z['threadsSha256'])
+        self.assertEqual(x['bindingSha256'], y['bindingSha256'])
+        self.assertNotEqual(y['bindingSha256'], z['bindingSha256'])
+        self.assertNotEqual(x['bindingSha256'], launch(18, (64, 16, 1, 8, 8, 1), 1, 2, 0)['bindingSha256'])
+        self.assertNotIn('123456789', str(x))
 
     def test_pipeline_inputs_separated_by_type_and_private(self):
         from reflection import constant_key

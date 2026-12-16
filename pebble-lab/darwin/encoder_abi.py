@@ -608,12 +608,28 @@ class EncoderABI:
             return
         grids, parameters = hashlib.sha256(), hashlib.sha256()
         extents, groups = hashlib.sha256(), hashlib.sha256()
+        threads, bindings = hashlib.sha256(), hashlib.sha256()
+        # Handles can change between processes. Assign ordinals in first-use
+        # order for this submission, with zero reserved for a cleared slot.
+        aliases = {}
+        def ordinal(handle):
+            return aliases.setdefault(handle, len(aliases)+1) if handle else 0
         functions, constants, limits = hashlib.sha256(), hashlib.sha256(), hashlib.sha256()
         pipelines = self.vm.pipeline.launch_keys if self.vm else {}
         pipeline = None
         count = inline = invocations = unknown = indirect = 0
         for record in records:
             op = record.op
+            if op in (2, 21):
+                bindings.update(bytes((op,)))
+            elif op in (12, 14, 15, 16, 17):
+                handle = ordinal(record.a) if op in (12, 15, 16) else 0
+                size = record.args[0] if op in (12, 14, 17) else 0
+                bindings.update(struct.pack('<BIIQ', op, record.slot, handle, size))
+            elif op == 13:
+                bindings.update(struct.pack('<BII', op, record.slot, record.length))
+            elif op in (18, 19, 20):
+                bindings.update(struct.pack('<BI', 18, ordinal(record.a) if op == 20 else 0))
             if op == 2:
                 pipeline = None
             elif op == 11:
@@ -633,6 +649,10 @@ class EncoderABI:
                     unknown += 1
                 if op != 20:
                     invocations += direct_invocations(op, dimensions)
+                    grid = dimensions[:3] if op == 18 else [dimensions[i]*dimensions[i+3] for i in range(3)]
+                    # Valid backend dimensions are u32. A product fits in u64.
+                    require(max(dimensions) < 1 << 32, 'invalid compute grid')
+                    threads.update(struct.pack('<3Q', *grid))
                 else:
                     indirect += 1
                 count += 1
@@ -644,6 +664,8 @@ class EncoderABI:
         if count:
             self.dispatch_log.append(dict(submission=self.submissions+1, count=count,
                                           directInvocations=invocations, gridSha256=grids.hexdigest(),
+                                          threadsSha256=None if indirect else threads.hexdigest(),
+                                          bindingSha256=bindings.hexdigest(),
                                           extentSha256=extents.hexdigest(), groupSha256=groups.hexdigest(),
                                           indirectGridDispatches=indirect, unknownFunctions=unknown,
                                           functionSha256=None if unknown else functions.hexdigest(),

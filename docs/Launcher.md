@@ -68,6 +68,8 @@ Each compute submission records the full grid digest and separate hashes for the
 | --- | --- |
 | `extents` | Metal dispatch type and grid dimensions in the original units. For GPU-selected grids the offset replaces the dimensions. |
 | `groups` | Three dimensions of the requested threadgroup. |
+| `threads` | Effective three-dimensional thread extent for every direct dispatch. A group-count request is multiplied by its group size on each axis. A submission with an indirect grid is marked unknown. |
+| `bindings` | Compute encoder boundaries, barriers, buffer slots and offsets, inline slots and lengths, texture and sampler slots, dynamic threadgroup memory and dispatch positions. First-use numbers preserve repeated handle use within a submission without recording addresses. |
 | `functions` | Runtime MSL source digest, selected version, fast-math and optimization settings, entry point and the digest of any macro definitions. |
 | `constants` | Function constant names or indices, types and values supplied for specialization. |
 | `limits` | Reported execution width and maximum total threads per group. |
