@@ -36,6 +36,8 @@ class FreeSpans:
         self.ends = []
 
     def find(self, size):
+        if not self.ends:
+            return
         key = (size, 0)
         i = bisect_left(self.ends, key)
         if i < len(self.blocks):
@@ -47,10 +49,15 @@ class FreeSpans:
             self.blocks.append([key])
             self.ends.append(key)
             return
-        i = min(bisect_left(self.ends, key), len(self.blocks) - 1)
-        block = self.blocks[i]
-        insort(block, key)
-        self.ends[i] = block[-1]
+        if key > self.ends[-1]:
+            i = len(self.ends) - 1
+            block = self.blocks[i]
+            block.append(key)
+            self.ends[i] = key
+        else:
+            i = bisect_left(self.ends, key)
+            block = self.blocks[i]
+            insort(block, key)
         if len(block) > self.LIMIT:
             split = len(block) // 2
             left = block[:split]
@@ -195,17 +202,34 @@ class LibSystem:
     def _free(self, p):
         if not p:
             return 0
-        require(p in self.live, 'invalid guest free')
-        require(p not in self.borrowed, 'free while borrowed by Metal')
-        size = self.live.pop(p)
-        self.zone_allocations.pop(p, None)
+        if p in self.borrowed:
+            raise ValueError('free while borrowed by Metal')
+        size = self.live.pop(p, None)
+        if size is None:
+            raise ValueError('invalid guest free')
+        if self.zone_allocations:
+            self.zone_allocations.pop(p, None)
         del self.vm.sizes[p]
         left = self.by_end.get(p)
+        right = self.by_start.get(p + size)
+        # Extending the largest free span cannot move it earlier in
+        # (size, address) order. A long run of adjacent frees therefore
+        # needs no sorted insertion, removal or block split.
+        if (left or right) and not (left and right):
+            length = left or right
+            start = p - left if left else p + size
+            if self.spans.ends[-1] == (length, start):
+                del self.by_start[start], self.by_end[start + length]
+                if left:
+                    p = start
+                size += length
+                self.by_start[p] = self.by_end[p + size] = size
+                self.spans.ends[-1] = self.spans.blocks[-1][-1] = (size, p)
+                return 0
         if left:
             p -= left
             self._remove_span(p, left)
             size += left
-        right = self.by_start.get(p + size)
         if right:
             self._remove_span(p + size, right)
             size += right

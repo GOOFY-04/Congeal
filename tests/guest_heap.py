@@ -46,7 +46,66 @@ def fragmented():
     print('PASS 16,384 fragmented spans, best fit, address ties, splits and merges')
 
 
+def allocation_order():
+    """Compare allocator choices to the full sorted list of free intervals."""
+    class Arena:
+        allocation_limit = 1 << 20
+        top = HEAP
+
+        def __init__(self):
+            self.sizes = {}
+
+        def alloc(self, size, alignment=16):
+            point = (self.top + alignment - 1) & -alignment
+            self.top = point + size
+            return point
+
+    rng = random.Random(821)
+    for order in ('ascending', 'descending', 'random'):
+        system = LibSystem()
+        system.vm = Arena()
+        allocated = [system._malloc(16) for _ in range(2048)]
+        if order == 'random':
+            rng.shuffle(allocated)
+        elif order == 'descending':
+            allocated.reverse()
+        for p in allocated:
+            system._free(p)
+        require(system.free_by_size == [(32768, HEAP)], 'sequential span growth')
+        active = []
+        for _ in range(5000):
+            if active and rng.randrange(100) < 48:
+                index = rng.randrange(len(active))
+                p = active.pop(index)
+                if rng.randrange(8) == 0:
+                    system.borrowed[p] = 1
+                    rejected(lambda: system._free(p), 'borrowed')
+                    require(p in system.live and p in system.vm.sizes, 'borrowed allocation lost')
+                    del system.borrowed[p]
+                system._free(p)
+            else:
+                request = rng.randint(1, 320)
+                n = (request + 15) & -16
+                fits = ((size, p) for p, size in system.by_start.items() if size >= n)
+                expected = min(fits, default=(0, system.vm.top))[1]
+                p = system._malloc(request)
+                require(p == expected, 'best fit or address tie changed')
+                active.append(p)
+            if rng.randrange(64) == 0:
+                require(system.free_by_size == sorted((size, p) for p, size in system.by_start.items()),
+                        'size index differs from address index')
+                require(system.by_end == {p+size: size for p, size in system.by_start.items()},
+                        'end index differs from address index')
+                require(sum(system.by_start.values()) + sum(system.live.values()) == system.vm.top - HEAP,
+                        'arena accounting')
+        for p in active:
+            system._free(p)
+        require(system.free_by_size == [(system.vm.top - HEAP, HEAP)], 'release all remaining spans')
+    print('PASS adjacent frees in both directions and 15,000 mixed allocation operations')
+
+
 def test():
+    allocation_order()
     fragmented()
     # Avoid an app fixture. Use the same allocator, service and mapping as the guest.
     vm = Darwin.__new__(Darwin)
