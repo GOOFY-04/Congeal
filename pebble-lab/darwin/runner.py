@@ -66,6 +66,7 @@ def counters(vm):
         queryMPS=vm.events['MPSSupportsMTLDevice'],
         computeEncoders=vm.events['msg.computeCommandEncoder'],
         dispatches=enc.completed_dispatches,
+        directInvocations=enc.direct_invocations, indirectGridDispatches=enc.indirect_grids,
         cpuEncodedIndirectDispatches=enc.indirect_dispatches,
         draws=enc.completed_draws, presents=enc.presented,
         textureViews=metal.texture_views_created, peakTextureViews=metal.peak_texture_views,
@@ -171,6 +172,8 @@ def record_lines(log, data, size, encoder, start):
         offset = pos + 1
         mark = dict(bytes=size-len(data)+offset, dispatches=encoder.completed_dispatches,
                     submissions=encoder.submissions, elapsedSeconds=round(time.monotonic()-start, 3))
+        if hasattr(encoder, 'direct_invocations'):
+            mark.update(directInvocations=encoder.direct_invocations, indirectGridDispatches=encoder.indirect_grids)
         if getattr(encoder, 'readback_hash', None) is not None:
             # A digest copy has constant size and leaves the running hash
             # intact. No extra reads of guest or GPU memory are needed.

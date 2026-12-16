@@ -20,7 +20,8 @@ import indirect_compute as icb
 import posix_abi
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_FPCR as FPCR, UC_ARM64_REG_FPSR as FPSR
 from geekbench import WORKLOADS, PARENT, INPUTS, summarize
-from verify_geekbench import check_readbacks, check_transfers, compare_readbacks, transfer_comparison
+from verify_geekbench import (check_geometry, check_readbacks, check_transfers, compare_readbacks,
+                              transfer_comparison, workload_geometry)
 from libc_fast import _install_memory, _install_scanners
 
 
@@ -624,6 +625,32 @@ class BenchmarkTests(unittest.TestCase):
         right['execution']['processes'][1]['transferDigestsTruncated'] = True
         self.assertEqual(transfer_comparison(left, right), [])
 
+    def test_stage_geometry_matches_full_log_and_survives_truncation(self):
+        stages = [dict(workload='one', dispatches=1), dict(workload='two', dispatches=3)]
+        marks = [dict(submissions=0, dispatches=0, directInvocations=0, indirectGridDispatches=0),
+                 dict(submissions=2, dispatches=1, directInvocations=128, indirectGridDispatches=0),
+                 dict(submissions=4, dispatches=4, directInvocations=136, indirectGridDispatches=1)]
+        log = [dict(submission=1, count=1, directInvocations=128),
+               dict(submission=3, count=3, directInvocations=8)]
+        worker = dict(**marks[-1], checkpoints=marks, dispatchDigests=log, dispatchDigestsTruncated=False)
+        data = dict(check=dict(stages=stages), execution=dict(processes=[{}, worker]))
+        check_geometry(worker)
+        expected = [dict(stages[0], directInvocations=128, indirectGridDispatches=0),
+                    dict(stages[1], directInvocations=8, indirectGridDispatches=1)]
+        self.assertEqual(workload_geometry(data), expected)
+        for bad in (dict(directInvocations=True), dict(indirectGridDispatches=-1),
+                    dict(directInvocations=64), dict(indirectGridDispatches=3)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check_geometry(dict(worker, checkpoints=[marks[0], dict(marks[1], **bad), marks[2]]))
+        worker.update(dispatchDigests=log[:1], dispatchDigestsTruncated=True)
+        check_geometry(worker)
+        self.assertEqual(workload_geometry(data), expected)
+        for mark in [*marks, worker]:
+            del mark['directInvocations'], mark['indirectGridDispatches']
+        self.assertEqual(workload_geometry(data), [])
+        worker.update(dispatchDigests=log, dispatchDigestsTruncated=False)
+        self.assertEqual(workload_geometry(data), [dict(d, indirectGridDispatches=None) for d in expected])
+
     def test_transfer_diagnostics(self):
         upload = dict(submission=1, dispatches=0, direction='upload', offset=4, size=4, sha256='a'*64)
         readback = dict(submission=1, dispatches=1, direction='readback', offset=0, size=64, sha256='b'*64)
@@ -753,6 +780,10 @@ class BufferTests(unittest.TestCase):
         records[2].args[0] = 5
         enc._digest_launches(records)
         first, second, third = enc.dispatch_log
+        enc._completed_batch(records)
+        self.assertEqual((enc.completed_dispatches, enc.indirect_grids, enc.direct_invocations),
+                         (3, 1, 30+24*8))
+        self.assertEqual(enc.direct_invocations, third['directInvocations'])
         self.assertEqual(first['count'], 3)
         self.assertEqual(first['directInvocations'], 24+24*8)
         self.assertEqual(first['inlineBindings'], 1)

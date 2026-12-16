@@ -205,5 +205,42 @@
         "inline": [40, 40]
       }
     ]
+  },
+  "directInvocations671": {
+    "runs": [0, 1],
+    "workloads": [
+      {
+        "workload": "Background Blur",
+        "requestedThreads": [4596522294, 4554736182]
+      },
+      {
+        "workload": "Face Detection",
+        "requestedThreads": [12434932115, 12081418771]
+      },
+      {
+        "workload": "Horizon Detection",
+        "requestedThreads": [61492967163, 61492305403]
+      },
+      {
+        "workload": "Edge Detection",
+        "requestedThreads": [46693038101, 46736035861]
+      },
+      {
+        "workload": "Gaussian Blur",
+        "requestedThreads": [15246499882, 15246499882]
+      },
+      {
+        "workload": "Feature Matching",
+        "requestedThreads": [11076283887, 11068898575]
+      },
+      {
+        "workload": "Stereo Matching",
+        "requestedThreads": [151563583, 151645503]
+      },
+      {
+        "workload": "Particle Physics",
+        "requestedThreads": [1093140522, 1617428522]
+      }
+    ]
   }
 }

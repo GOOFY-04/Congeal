@@ -95,6 +95,66 @@ def check_transfers(worker):
               'dispatch count differs from log')
 
 
+def check_geometry(worker):
+    """Validate cumulative launch counts, independently of bounded diagnostics."""
+    fields = ('directInvocations', 'indirectGridDispatches')
+    marks = [*worker['checkpoints'], worker]
+    if not any(key in mark for mark in marks for key in fields):
+        return  # Earlier reports can have only the per-submission digests.
+    previous = threads = unknown = 0
+    for mark in marks:
+        invocations, indirect = (mark.get(key) for key in fields)
+        launches = mark['dispatches'] - previous
+        check(type(invocations) is type(indirect) is int and invocations >= threads
+              and 0 <= indirect-unknown <= launches
+              and (invocations == threads or launches > indirect-unknown),
+              'inconsistent dispatch geometry')
+        previous, threads, unknown = mark['dispatches'], invocations, indirect
+    if 'dispatchDigests' in worker:
+        rows = iter(worker['dispatchDigests'])
+        current = next(rows, None)
+        count = total = 0
+        for mark in marks:
+            while current and current['submission'] <= mark['submissions']:
+                total += current['directInvocations']
+                count += current['count']
+                current = next(rows, None)
+            if current or not worker['dispatchDigestsTruncated']:
+                check(count == mark['dispatches'] and total == mark['directInvocations'],
+                      'dispatch checkpoint differs from log')
+            else:
+                check(count <= mark['dispatches'] and total <= mark['directInvocations'],
+                      'dispatch prefix exceeds checkpoint')
+
+
+def workload_geometry(data):
+    """Return per-workload counts from verified checkpoints or a complete older log."""
+    worker = data['execution']['processes'][1]
+    rows = worker.get('dispatchDigests')
+    cumulative = 'directInvocations' in worker
+    if not cumulative and (rows is None or worker['dispatchDigestsTruncated']):
+        return []
+    previous = total = invocations = unknown = 0
+    result = []
+    for stage in data['check']['stages']:
+        total += stage['dispatches']
+        end = next(mark for mark in worker['checkpoints'] if mark['dispatches'] == total)
+        if cumulative:
+            count = end['directInvocations'] - invocations
+            indirect = end['indirectGridDispatches'] - unknown
+            invocations, unknown = end['directInvocations'], end['indirectGridDispatches']
+        else:
+            subset = [row for row in rows if previous < row['submission'] <= end['submissions']]
+            check(sum(row['count'] for row in subset) == stage['dispatches'],
+                  'stage dispatch count differs from log')
+            count = sum(row['directInvocations'] for row in subset)
+            indirect = None  # Older logs omit this distinction.
+        result.append(dict(workload=stage['workload'], dispatches=stage['dispatches'],
+                           directInvocations=count, indirectGridDispatches=indirect))
+        previous = end['submissions']
+    return result
+
+
 def comparable(first, second):
     a, b = first['check'], second['check']
     check(a['mode'] == b['mode'] == 'benchmark' and a['version'] == b['version']
@@ -208,6 +268,7 @@ def verify(data, app, backend, library, engine=None):
             last[k] <= item[k] <= worker[k] for k in ('dispatches', 'submissions', 'elapsedSeconds')),
             'checkpoint counters out of order')
         last = item
+    check_geometry(worker)
     if test['mode'] == 'list':
         check(test['outcome'] == 'device-listed' and not code
               and not any(worker[k] for k in ('dispatches', 'computePipelines',
@@ -242,6 +303,7 @@ def main():
     p.add_argument('--library', type=Path, default=ROOT/'pebble-lab/build/libc++.1.dylib')
     p.add_argument('--engine', type=Path, help='optionally check the exact engine DLL')
     p.add_argument('--compare-readbacks', type=Path, help='also verify a second run and compare GPU readbacks')
+    p.add_argument('--geometry', action='store_true', help='show requested direct thread counts per workload')
     p.add_argument('--second-engine', type=Path, help='optionally check the second engine DLL')
     args = p.parse_args()
     if args.second_engine and not args.compare_readbacks:
@@ -249,6 +311,14 @@ def main():
     try:
         data = json.loads(args.report.read_text(encoding='utf-8'))
         verify(data, args.app, args.backend, args.library, args.engine)
+        if args.geometry:
+            check(data['check']['mode'] == 'benchmark', 'geometry needs a benchmark report')
+            geometry = workload_geometry(data)
+            check(geometry, 'no cumulative geometry or complete dispatch log')
+            for row in geometry:
+                indirect = row['indirectGridDispatches']
+                print(row['workload'], row['dispatches'], 'dispatches,', row['directInvocations'],
+                      'direct threads,', indirect if indirect is not None else 'unknown', 'GPU-selected grids')
         if args.compare_readbacks:
             check(not args.report.samefile(args.compare_readbacks), 'same report supplied twice')
             other = json.loads(args.compare_readbacks.read_text(encoding='utf-8'))

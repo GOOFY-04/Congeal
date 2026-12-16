@@ -51,6 +51,11 @@ EXTRA_STAGES = {
 }
 
 
+def direct_invocations(op, dimensions):
+    """Requested threads for dispatchThreads or dispatchThreadgroups."""
+    return math.prod(dimensions[:3 if op == 18 else 6])
+
+
 def compute_batches(records, limit=32 << 20):
     """Bound long compute-only submissions at independent encoder boundaries.
 
@@ -65,7 +70,7 @@ def compute_batches(records, limit=32 << 20):
         if r.op == 2:
             encoder, work = i, 0
         elif r.op in (18, 19):
-            work += math.prod(r.args[:3 if r.op == 18 else 6])
+            work += direct_invocations(r.op, r.args)
         elif r.op == 20:
             work += limit
         elif r.op == 4:
@@ -90,6 +95,8 @@ class EncoderABI:
         self.completed_draws=0
         self.completed_dispatches=0
         self.indirect_dispatches=0
+        self.direct_invocations = 0
+        self.indirect_grids = 0
         self.readback_hash = None
         self.hashed_buffers = 0
         self.transfer_log = None
@@ -537,7 +544,7 @@ class EncoderABI:
                 dimensions = record.args[:4 if op == 20 else 6]
                 grids.update(struct.pack('<I' + 'Q'*len(dimensions), op, *dimensions))
                 if op != 20:
-                    invocations += math.prod(dimensions[:3 if op == 18 else 6])
+                    invocations += direct_invocations(op, dimensions)
                 count += 1
             elif op == 13:
                 require(record.data and 0 < record.length <= 4096, 'invalid inline compute data')
@@ -548,6 +555,22 @@ class EncoderABI:
             self.dispatch_log.append(dict(submission=self.submissions+1, count=count,
                                           directInvocations=invocations, gridSha256=grids.hexdigest(),
                                           inlineBindings=inline, inlineSha256=parameters.hexdigest() if inline else None))
+
+    def _completed_batch(self, batch):
+        """Account only for work that passed the backend completion check.
+
+        CPU-expanded ICBs have an explicit grid. A GPU-selected grid has
+        no host-visible extent without an extra synchronization.
+        """
+        for record in batch:
+            op = record.op
+            if op in (18, 19):
+                self.direct_invocations += direct_invocations(op, record.args)
+            elif op == 20:
+                self.indirect_grids += 1
+            else:
+                continue
+            self.completed_dispatches += 1
 
     def _submit(self, cmd, state):
         vm, lib = self.vm, self.vm.metal_abi.lib
@@ -580,7 +603,7 @@ class EncoderABI:
                 elapsed = time.perf_counter() - started
                 self.backend_seconds += elapsed
                 self.longest_batch_seconds = max(self.longest_batch_seconds, elapsed)
-                self.completed_dispatches += sum(r.op in (18,19,20) for r in batch)
+                self._completed_batch(batch)
                 if uploads:
                     vm.metal_abi.uploaded_bytes += sum(r.args[2] for r in uploads if r.op == 5)
                     for entry in pending:

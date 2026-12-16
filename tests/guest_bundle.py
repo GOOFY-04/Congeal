@@ -98,6 +98,7 @@ def run(gpu):
             if arg == 'TX':
                 for key, value in dict(linearTextures=2, linearSynchronizations=1, linearWritesBytes=256,
                                        linearReadsBytes=256, submissions=2, dispatches=1, backendBatches=2,
+                                       directInvocations=64, indirectGridDispatches=0,
                                        synchronizedBuffers=1, managedUploadBytes=5376,
                                        managedReadbackBytes=5120, hashedBuffers=1, pipelineFailures=0,
                                        managedSha256=linear_digest()).items():
@@ -105,12 +106,14 @@ def run(gpu):
                 continue
             if arg == 'TICB':
                 for key, value in dict(submissions=2, dispatches=4, cpuEncodedIndirectDispatches=3,
+                                       directInvocations=16384, indirectGridDispatches=0,
                                        backendBatches=2, synchronizedBuffers=3, managedUploadBytes=32768,
                                        managedReadbackBytes=49152, hashedBuffers=3, pipelineFailures=0,
                                        managedSha256=indirect_digest()).items():
                     check(worker[key] == value, 'unexpected indirect result ' + key)
                 continue
             for key, value in dict(submissions=2, dispatches=2, backendBatches=2, noCopyBuffers=1,
+                                   directInvocations=8192, indirectGridDispatches=0,
                                    managedBuffers=1, synchronizedBuffers=2, managedUploadBytes=16388,
                                    managedReadbackBytes=32768, peakStagingBytes=16384, acceptedLibraries=1,
                                    computePipelines=1, pipelineFailures=0, deniedNetworkCalls=1,
@@ -118,6 +121,8 @@ def run(gpu):
                 check(worker[key] == value, 'unexpected counter ' + key)
             check(worker['device'] and worker['outputBytes'] and not worker['errorBytes'], 'unexpected output')
             last = worker['checkpoints'][-1]
+            check(last['directInvocations'] == 8192 and last['indirectGridDispatches'] == 0,
+                  'unexpected launch geometry at the last output boundary')
             if entry:
                 check(last['hashedBuffers'] == 2 and last['managedSha256'] == reference_digest(),
                       'stdout checkpoint differs from independent GPU result')
