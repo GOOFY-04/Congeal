@@ -9,6 +9,7 @@ typedef struct {
     uint64_t stopped_at;
     uint32_t blocks;
     int status;
+    uint64_t full_blocks;
 } SliceClock;
 
 __declspec(dllexport) void arm_slice(SliceClock *clock, uint64_t microseconds) {
@@ -18,6 +19,8 @@ __declspec(dllexport) void arm_slice(SliceClock *clock, uint64_t microseconds) {
     clock->deadline = now.QuadPart + frequency.QuadPart * microseconds / 1000000;
     clock->stopped_at = 0;
     clock->status = 0;
+    if (clock->blocks)
+        clock->full_blocks += 4096 - clock->blocks;
     clock->blocks = 4096;
 }
 
@@ -26,6 +29,7 @@ __declspec(dllexport) void check_slice(void *engine, uint64_t pc, uint32_t size,
     (void)size;
     if (--clock->blocks)
         return;
+    clock->full_blocks += 4096;
     clock->blocks = 4096;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);

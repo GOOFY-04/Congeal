@@ -14,7 +14,7 @@ from image import require
 
 class State(ct.Structure):
     _fields_ = [('stop', ct.c_void_p), ('deadline', ct.c_int64), ('stopped_at', ct.c_uint64),
-                ('blocks', ct.c_uint32), ('status', ct.c_int)]
+                ('blocks', ct.c_uint32), ('status', ct.c_int), ('full_blocks', ct.c_uint64)]
 
 
 def build(source=None):
@@ -53,6 +53,12 @@ class SliceClock:
             raise u.UcError(err)
         # The native callback holds a pointer to state for the entire life of uc.
         uc._congeal_clock = self
+
+    @property
+    def blocks(self):
+        """Cumulative block hook visits. The current block may stop before execution."""
+        state = self.state
+        return state.full_blocks + (4096 - state.blocks if state.blocks else 0)
 
     def run(self, uc, pc, stop, us):
         self.dll.arm_slice(ct.byref(self.state), us)

@@ -713,6 +713,15 @@ class BenchmarkTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 workload_timings(data)
             marks[1][key] = old
+        for i, mark in enumerate(marks):
+            mark['guestBlockVisits'] = i * 100
+        self.worker['guestBlockVisits'] = 900
+        self.assertEqual(workload_timings(data)[4]['guestBlockVisits'], 100)
+        for bad in (True, -1, 199, 1000):
+            marks[3]['guestBlockVisits'] = bad
+            with self.assertRaises(ValueError):
+                workload_timings(data)
+        marks[3]['guestBlockVisits'] = 300
         offsets = data['check'].pop('stageOffsets')
         self.assertEqual(workload_timings(data), [])
         for bad in (offsets[:-1], [False]+offsets[1:], list(reversed(offsets))):

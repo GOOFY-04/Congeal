@@ -202,14 +202,17 @@ def workload_timings(data):
     """Use the exact stdout lines recognized during capture. No guessed boundaries."""
     worker = data['execution']['processes'][1]
     marks = worker['checkpoints']
-    detailed = any(k in m for k in (*TIMERS, *COUNTS) for m in marks)
+    counts = COUNTS
+    if 'guestBlockVisits' in worker or any('guestBlockVisits' in m for m in marks):
+        counts = (*counts, 'guestBlockVisits')
+    detailed = 'guestBlockVisits' in worker or any(k in m for k in (*TIMERS, *counts) for m in marks)
     if detailed:
-        previous = dict.fromkeys(('elapsedSeconds', *TIMERS, *COUNTS), 0)
+        previous = dict.fromkeys(('elapsedSeconds', *TIMERS, *counts), 0)
         for mark in [*marks, worker]:
-            for key in ('elapsedSeconds', *TIMERS, *COUNTS):
+            for key in ('elapsedSeconds', *TIMERS, *counts):
                 value = mark.get(key)
                 valid = ((type(value) in (float, int) and math.isfinite(value))
-                         if key not in COUNTS else type(value) is int)
+                         if key not in counts else type(value) is int)
                 check(valid and value >= previous[key], 'invalid checkpoint timing or resource count')
             # elapsedSeconds rounds to milliseconds, the two components to
             # microseconds. The backend's synchronous wait includes CPU work.
@@ -233,7 +236,7 @@ def workload_timings(data):
         record = dict(workload=stage['workload'], elapsedSeconds=round(b['elapsedSeconds']-a['elapsedSeconds'], 3))
         if detailed:
             record.update({k: round(b[k]-a[k], 6) for k in TIMERS})
-            record.update({k: b[k]-a[k] for k in COUNTS})
+            record.update({k: b[k]-a[k] for k in counts})
         stages.append(record)
     return stages
 

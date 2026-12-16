@@ -79,6 +79,7 @@ def counters(vm):
         backendSeconds=round(enc.backend_seconds, 6), longestBatchSeconds=round(enc.longest_batch_seconds, 6),
         sleepSeconds=round(system.threads.sleep_seconds, 6),
         guestThreads=len(system.threads.threads), contextSwitches=system.threads.switches,
+        guestBlockVisits=system.threads.block_visits,
         clockCalls=sum(vm.events[n] for n in ('clock_gettime', 'mach_absolute_time', 'mach_continuous_time',
                                               'gettimeofday', 'CACurrentMediaTime')),
         nativeImports=bool(vm.native_gate),
@@ -201,6 +202,7 @@ def record_lines(log, data, size, encoder, start, vm=None):
         if vm is not None:
             mark.update(backendSeconds=round(encoder.backend_seconds, 6), backendBatches=encoder.vulkan_submissions,
                         sleepSeconds=round(vm.extension.threads.sleep_seconds, 6),
+                        guestBlockVisits=vm.extension.threads.block_visits,
                         linearTextures=vm.metal_abi.linear_created, computePipelines=vm.pipeline.compute_count)
         if getattr(encoder, 'readback_hash', None) is not None:
             # A digest copy has constant size and leaves the running hash
@@ -329,7 +331,8 @@ class Launcher:
                           f'{enc.backend_seconds:.2f}s backend | {system.threads.sleep_seconds:.2f}s sleep | '
                           f'{system.map_live >> 20} MiB mapped | {vm.metal_abi.buffer_bytes >> 20} MiB buffers | '
                           f'{where} | {enc.direct_invocations} direct threads | '
-                          f'{vm.metal_abi.linear_created} linear textures',
+                          f'{vm.metal_abi.linear_created} linear textures | '
+                          f'{system.threads.block_visits} guest block visits',
                           file=sys.stderr, flush=True)
                     return options.progress
                 system.threads.progress = progress

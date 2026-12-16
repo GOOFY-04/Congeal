@@ -178,13 +178,14 @@ def capture(args, version, timeout, progress):
                     pid, seconds, threads, events, dispatches, backend = (s.decode() for s in match.groups())
                     suffix = re.fullmatch(
                         rb' \| ([\d.]+)s sleep \| (\d+) MiB mapped \| (\d+) MiB buffers \| '
-                        rb'(guest service|image \d+\+0x[0-9a-f]+) \| (\d+) direct threads \| (\d+) linear textures',
+                        rb'(guest service|image \d+\+0x[0-9a-f]+) \| (\d+) direct threads \| (\d+) linear textures'
+                        rb' \| (\d+) guest block visits',
                         line[match.end():].rstrip())
                     more = ''
                     if suffix:
-                        sleep, _, buffers, location, direct, textures = (s.decode() for s in suffix.groups())
+                        sleep, _, buffers, location, direct, textures, visits = (s.decode() for s in suffix.groups())
                         more = (f' | {sleep}s sleep | {buffers} MiB buffers | {location}'
-                                f' | {direct} direct threads | {textures} linear textures')
+                                f' | {direct} direct threads | {textures} linear textures | {visits} guest block visits')
                     print(f'{seconds}s | pid {pid} | {threads} threads | {events} events | '
                           f'{dispatches} dispatches | {backend}s backend{more}', file=sys.stderr, flush=True)
 

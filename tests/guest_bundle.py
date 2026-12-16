@@ -146,6 +146,9 @@ def run(gpu, native=False):
             event_counts = tuple(worker[k] for k in ('metalEvents', 'eventSignals', 'eventWaits'))
             check(event_counts == ((1,2,2) if arg == 'TEvent' else (0,0,0)), 'invalid event counters')
             last = worker['checkpoints'][-1]
+            check(0 < last['guestBlockVisits'] <= worker['guestBlockVisits']
+                  and all(a['guestBlockVisits'] <= b['guestBlockVisits'] for a, b in zip(
+                      worker['checkpoints'], worker['checkpoints'][1:])), 'invalid translated block visit counts')
             check(last['backendBatches'] == worker['backendBatches'] == 2
                   and last['backendSeconds'] == worker['backendSeconds'] > 0
                   and last['computePipelines'] == worker['computePipelines']

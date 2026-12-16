@@ -291,6 +291,7 @@ class SchedulerTests(unittest.TestCase):
         from unicorn.arm64_const import UC_ARM64_REG_PC as PC
         vm = SchedulerGuest()
         clock = SliceClock(vm.uc)
+        self.assertEqual(clock.blocks, 0)
         pc = entry = CODE + 512
         vm.uc.mem_write(LEFT, struct.pack('<Q', RIGHT))
         vm.uc.mem_write(RIGHT, struct.pack('<I', 0x155B))
@@ -298,7 +299,9 @@ class SchedulerTests(unittest.TestCase):
         # ldr x8,[x19] / cbz x8,. / ldr w8,[x8] / add x6,x6,1 / add x7,x7,1 / b entry
         vm.code(512, 0xF9400268, 0xB4000008, 0xB9400108, 0x910004C6, 0x910004E7, 0x17FFFFFB)
         for _ in range(256):
+            previous = clock.blocks
             clock.run(vm.uc, pc, RETURN, 100)
+            self.assertGreaterEqual(clock.blocks - previous, 4096)
             pc = vm.uc.reg_read(PC)
             self.assertIn(pc, (entry, entry + 8))
             self.assertEqual(vm.uc.reg_read(X0 + 8), RIGHT if pc == entry + 8 else 0x155B)
@@ -306,6 +309,16 @@ class SchedulerTests(unittest.TestCase):
             ctx = vm.uc.context_save()
             vm.uc.context_restore(ctx)
         self.assertGreater(vm.uc.reg_read(X0 + 6), 1000)
+
+    def test_short_block_counts_survive_rearming(self):
+        from slice_clock import SliceClock
+        vm = SchedulerGuest()
+        clock = SliceClock(vm.uc)
+        vm.code(512, 0xD65F03C0)  # ret
+        for n in range(1, 17):
+            vm.uc.reg_write(LR, RETURN)
+            clock.run(vm.uc, CODE + 512, RETURN, 1_000_000)
+            self.assertEqual(clock.blocks, n)
 
     def test_deadline(self):
         vm = SchedulerGuest()

@@ -100,6 +100,10 @@ class Threads:
         self.next_progress = 0
         self.sleep_seconds = 0.0
 
+    @property
+    def block_visits(self):
+        return self.clock.blocks if self.clock else 0
+
     def pause(self, *wait):
         self.current.wait = wait
         self.yielded = True
