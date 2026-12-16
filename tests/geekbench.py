@@ -219,6 +219,7 @@ def run(opts):
         report = Path(td)/'execution.json'
         args = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run',
                 '--cli', '--gpu', opts.gpu, '--checkpoints',
+                *(['--engine', str(opts.engine.resolve())] if opts.engine else []),
                 *(['--native-imports'] if opts.native_imports else []),
                 *(['--inherit-linear-storage'] if opts.inherit_linear_storage else []),
                 *(['--digest-readbacks'] if opts.digest_readbacks else []),
@@ -257,6 +258,7 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('app', type=Path)
     p.add_argument('--gpu', default='')
+    p.add_argument('--engine', type=Path, help='trusted directory containing an alternate unicorn.dll')
     p.add_argument('--benchmark', action='store_true', help='run the Metal workloads, offline')
     p.add_argument('--digest-readbacks', action='store_true', help='hash managed buffer readbacks')
     p.add_argument('--digest-transfers', action='store_true', help='hash individual managed transfers')

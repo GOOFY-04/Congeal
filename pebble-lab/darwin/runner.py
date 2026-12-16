@@ -10,10 +10,11 @@ import sys
 import time
 
 from bundle import Program
-from runtime import BASE, PC, Darwin, EventLoopReady, Metal, require, u
-from guest_exec import GuestProcess
-import clocks
+from image import require
+from guest_errors import EventLoopReady
+from metal_device import Metal
 
+BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE.parent
 CXX = BASE / 'build/libc++.1.dylib'
 BACKEND = ROOT / 'target/release/reverse_molten.dll'
@@ -33,9 +34,30 @@ def engine_digest(loaded, directory):
         return hashlib.file_digest(dll, 'sha256').hexdigest()
 
 
+def load_engine(directory=None):
+    """Select a trusted CPU engine before importing the bindings, then verify it."""
+    previous = os.getenv('LIBUNICORN_PATH')
+    selected = previous
+    if directory is not None:
+        require((directory / 'unicorn.dll').is_file(), 'expected an engine directory containing unicorn.dll')
+        selected = str(directory.resolve(strict=True))
+        os.environ['LIBUNICORN_PATH'] = selected
+    try:
+        from runtime import u
+        from unicorn.unicorn_py3.unicorn import uclib
+        return u, engine_digest(uclib._name, selected)
+    finally:
+        if directory is not None:
+            if previous is None:
+                os.environ.pop('LIBUNICORN_PATH', None)
+            else:
+                os.environ['LIBUNICORN_PATH'] = previous
+
+
 def open_guest(path, system, *, libraries=(), image=None, gpu=None, timeout=300, deadline=None,
                backend=None, msl_ceiling=None, retry=False, frameworks=None):
     """Create a process, shared with the version-checked benchmark harness."""
+    from runtime import Darwin
     vm = Darwin(path, image=image, frameworks=frameworks, diagnostic=True, libraries=libraries,
                 extension=system, runtime_compilation=True, heap_limit=3 << 30,
                 allocation_limit=512 << 20, msl_ceiling=msl_ceiling, gpu=gpu,
@@ -55,6 +77,21 @@ def describe(image, libraries):
                 metalImports=sorted({n[1:] for obj in [image, *(lib.image for lib in libraries)]
                                     for n in obj.binds.values()
                                     if n in ('_MTLCreateSystemDefaultDevice', '_MTLCopyAllDevices')}))
+
+
+def dependencies(image, libraries):
+    """Describe static dependencies without printing arbitrary install paths."""
+    refs = {name for obj in [image, *(lib.image for lib in libraries)] for name in obj.libs}
+    linked = {lib.image.install_name for lib in libraries}
+    cxx = '/usr/lib/libc++.1.dylib'
+    frameworks = set()
+    for name in refs:
+        if name.startswith('/System/Library/Frameworks/'):
+            frameworks.update(re.findall(r'/([A-Za-z][A-Za-z0-9_]{0,63})\.framework/', name))
+    return dict(frameworks=sorted(frameworks),
+                libcxx='linked' if cxx in linked else 'unlinked' if cxx in refs else 'unused',
+                swiftLibraries=sum(name.startswith('/usr/lib/swift/') for name in refs),
+                unresolvedRelativeLibraries=sum(name.startswith('@') for name in refs - linked))
 
 
 def counters(vm):
@@ -150,7 +187,7 @@ def failure(vm, exc):
     metal = getattr(vm, 'metal_abi', None)
     if vm and getattr(vm, 'pipeline_failures', None):
         info['pipelineCategory'] = metal_failure(vm.pipeline_failures[-1].get('reason')) or 'other'
-    if info.get('operation') == 'runtime.checked':
+    if info.get('operation') in ('runtime.checked', 'metal_device.checked'):
         info['backendCategory'] = metal_failure(exc) or 'other'
     if metal and getattr(metal, 'last_linear', None):
         info['lastLinearTexture'] = {k: v for k, v in metal.last_linear.items()
@@ -180,7 +217,9 @@ def diagnostic(exc):
         return 'AppKit run loop reached. This CLI does not drive an app-specific event loop.'
     if isinstance(exc, OSError):
         return type(exc).__name__ + ' (check the input, guest libraries, backend and compiler)'
-    if isinstance(exc, (ValueError, NotImplementedError, RuntimeError, u.UcError)):
+    if isinstance(exc, ImportError):
+        return 'missing or unloadable runtime dependency, see docs/Launcher.md'
+    if isinstance(exc, (ValueError, NotImplementedError, RuntimeError)) or type(exc).__name__ == 'UcError':
         msg = str(exc)
         if not re.search(r'[/\\]|[A-Za-z]:[\\/]|@|[\r\n]', msg):
             return msg[:300]
@@ -230,6 +269,8 @@ class Output(bytearray):
 
 class Launcher:
     def __init__(self, program, options, *, observer=None):
+        u, engine = load_engine(options.engine)
+        import clocks
         self.program = program
         self.options = options
         # In-process validation harnesses can observe the normal launch
@@ -238,8 +279,6 @@ class Launcher:
         self.libcxx = None if options.no_libcxx or not CXX.is_file() else CXX
         self.started = time.monotonic()
         self.deadline = self.started + options.timeout
-        from unicorn.unicorn_py3.unicorn import uclib
-        engine = engine_digest(uclib._name, os.getenv('LIBUNICORN_PATH'))
         if options.progress:
             print('Congeal | engine SHA256 ' + engine, file=sys.stderr, flush=True)
         self.report = dict(schema=1, backend='Vulkan', guestNetwork=False, processes=[],
@@ -260,6 +299,8 @@ class Launcher:
         return self.program.libraries(path, image, self.options.library, self.libcxx)
 
     def run(self, path, args, pid=100, parent=None):
+        from runtime import PC
+        from guest_exec import GuestProcess
         options, program = self.options, self.program
         require(len(self.report['processes']) < 12 and pid < 1000000, 'guest process limit')
         require(time.monotonic() < self.deadline, 'guest execution timeout')
@@ -395,11 +436,17 @@ class Launcher:
                 self.options.report.write_text(json.dumps(self.report, indent=2)+'\n', encoding='utf-8')
 
 
+def execution_options(command):
+    command.add_argument('--engine', type=Path, help='trusted directory containing an alternate unicorn.dll')
+    command.add_argument('--gpu', default='', help='Vulkan index (0-15) or name substring, default prefers discrete GPU')
+
+
 def parser():
     p = argparse.ArgumentParser(prog='congeal',
         description='Inspect or run trusted macOS ARM64 command-line programs on Windows x64.')
     commands = p.add_subparsers(required=True, dest='command')
     commands.add_parser('devices', help='list available Vulkan adapters')
+    execution_options(commands.add_parser('doctor', help='check host tools, execute two ARM64 instructions and open a GPU'))
     for name in ('inspect', 'run'):
         c = commands.add_parser(name, help='inspect a Mach-O without executing it' if name == 'inspect'
                                  else 'start a guest, passing app arguments after --')
@@ -412,7 +459,7 @@ def parser():
                        help='explicit guest dependency, repeatable')
         c.add_argument('--no-libcxx', action='store_true', help='skip the locally built guest libc++')
         if name == 'run':
-            c.add_argument('--gpu', default='', help='Vulkan index (0-15) or name substring, default prefers discrete GPU')
+            execution_options(c)
             c.add_argument('--timeout', type=int, default=900, help='shared guest execution budget in seconds')
             c.add_argument('--progress', type=int, default=0, metavar='SECONDS',
                            help='print cumulative counters to stderr periodically (0 disables)')
@@ -452,6 +499,11 @@ def main(argv=None, *, observer=None):
     if opts.command != 'run' and guest:
         p.error('only run accepts arguments after --')
     try:
+        if opts.command == 'doctor':
+            from host_tools import probe
+            result = probe(lambda: load_engine(opts.engine), lambda: Metal(BACKEND), CXX, opts.gpu)
+            print(json.dumps(result, indent=2))
+            return 0 if result['ready'] else 1
         if opts.command == 'devices':
             devices = list(Metal(BACKEND).adapters())
             require(devices, 'no compatible Vulkan GPU')
@@ -476,6 +528,7 @@ def main(argv=None, *, observer=None):
                 libs = program.libraries(program.entry, image, opts.library,
                     None if opts.no_libcxx or not CXX.is_file() else CXX)
                 result.update(describe(image, libs))
+                result['dependencies'] = dependencies(image, libs)
             print(json.dumps(result, indent=2))
             return 0
         require(1 <= opts.timeout <= 86400, 'timeout must be 1 to 86400 seconds')

@@ -11,6 +11,7 @@ python.exe -m pip install --target pebble-lab/build/deps unicorn==2.1.4 Pillow
 rustup toolchain install stable-x86_64-pc-windows-gnu
 cargo +stable-x86_64-pc-windows-gnu build --release --locked
 .\congeal.cmd devices
+.\congeal.cmd doctor --gpu 4060
 ```
 
 GCC builds a small local timing helper the first time a guest runs. The launcher loads `target/release/reverse_molten.dll`. Precompiled, compatible Metal libraries can run without the MSL compiler. Some tests in this repository use a separate copy of the backend.
@@ -23,6 +24,12 @@ bash tools/build-guest-libcxx.sh
 
 WSL is only a build environment here. Run the launcher and Vulkan tests in Windows.
 
+### Check the host
+
+With Python alone, use `inspect` to read executable headers and dependencies. The `devices` command needs the Vulkan backend but works without Unicorn. Run `doctor` to execute two synthetic ARM64 instructions and open the selected Vulkan device. These checks never start a guest application. The JSON report shows the loaded engine digest and the Vulkan index and name. It omits host paths and loader error text.
+
+A zero exit status indicates that the core checks passed. Exit 1 indicates a missing requirement or an unsuccessful probe. The timing helper can be cached or ready to build with GCC. The probe checks for a compiler but does not run it. Check the separate `optional` fields for the guest C++ library, Metal compiler tools, PNG support and native import helper. These checks establish availability only. An application can still require unsupported APIs.
+
 ## Choose the executable
 
 ```powershell
@@ -32,7 +39,7 @@ WSL is only a build environment here. Run the launcher and Vulkan tests in Windo
 .\congeal.cmd run --gpu 0 --frame target/last.png .\ExampleTool -- arg1 arg2
 ```
 
-- `inspect` reads the bundle and Mach-O headers without executing guest code. It lists candidate executables under `Contents`, including ARM64 slices in universal files. Use the paths it prints with `--entry`. A candidate can still depend on unsupported frameworks.
+- `inspect` lists candidate executables under `Contents`, including ARM64 slices in universal files. Use the paths it prints with `--entry`. For a selected executable, `dependencies` summarizes system frameworks, Swift libraries, libc++ linkage and unresolved relative install names across all linked images. This is a static inventory. It cannot determine which APIs the guest will call.
 - `run` accepts a standalone executable, a binary inside a bundle, or an app directory. A directory defaults to `CFBundleExecutable` under `Contents/MacOS`. A wrapper script requires explicit selection. The launcher never runs it through a host shell.
 - `--cli` selects a single same-name ARM64 companion directly under `Resources` or `Helpers`, ignoring case, spaces, dots, underscores and hyphens. An ambiguous or missing match requires `--entry`. The launcher uses no product database.
 - `--gpu` takes a Vulkan adapter index or case-insensitive name substring. The default prefers a discrete GPU. Only the selected adapter is exposed through Metal. The arguments **after** `--` go to the guest. A guest flag with the same spelling has its own meaning.
@@ -261,7 +268,7 @@ python.exe -I -B tests/guest_bundle.py --gpu 4060
 Remove-Item Env:LIBUNICORN_PATH
 ```
 
-The launcher checks that the loaded DLL is the one in `LIBUNICORN_PATH` whenever that variable has a value. A missing or unloadable selection stops launch. Use `--progress 60` to see the engine digest at startup. The integration harness prints its first twelve hexadecimal digits. The full digest is saved in the report.
+To select the engine for one command, use `--engine target/guest-engine/vectors` with `doctor`, `run` or `tests/geekbench.py`. Only select a trusted directory. This loads native code into the host process. The option takes precedence over `LIBUNICORN_PATH`. The launcher checks the DLL that actually loaded against the selected directory. A missing or unloadable selection stops launch. Use `--progress 60` to see the engine digest at startup. The integration harness prints its first twelve hexadecimal digits. The full digest is saved in the report.
 
 Omit `-Vectors` to build the pinned upstream sources unchanged into `target/guest-engine/bin`. Add `-ValidateOnly` to keep a new build isolated while another engine is in use. The optional vector variant uses x86 instructions for selected 128-bit ARM64 half-precision adds and multiplies, and 64-bit or 128-bit single-precision adds, subtracts, multiplies and fused multiply-adds or subtracts. It covers full vectors and selected indexed lanes. For two-lane arithmetic an indexed source can still select the top half of a register. Inactive lanes do not raise FP exceptions and the destination's high half is cleared.
 

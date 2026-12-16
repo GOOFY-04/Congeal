@@ -99,7 +99,7 @@ Congeal retains the `ReverseMolten` CMake package, library filenames and `rm_*` 
 
 Use trusted inputs only. The runtime executes guest code in the host process and provides no security isolation.
 
-- **Command-line applications** use [one launcher](docs/Launcher.md) for bundle discovery, GPU selection, guest arguments and reports. After [setup](docs/Launcher.md#setup), run `.\congeal.cmd devices` and `.\congeal.cmd inspect "Example.app"`. For a matching CLI companion, try `.\congeal.cmd run --cli "Example.app" -- --help`.
+- **Command-line applications** use [one launcher](docs/Launcher.md) for bundle discovery, GPU selection, guest arguments and reports. With Python alone, try `.\congeal.cmd inspect "Example.app"`. After [setup](docs/Launcher.md#setup), run `.\congeal.cmd doctor` to check ARM64 execution and GPU selection. For a matching CLI companion, try `.\congeal.cmd run --cli "Example.app" -- --help`.
 - **Pebble** requires the exact tested executable, matching shaders, Windows Swift libraries and Python dependencies. The [build recipe](pebble-lab/ci/pebble.yml) pins the upstream source. A fresh build can produce a different executable hash. Review the [launcher checks](pebble-lab/darwin/launch.py) and [setup notes (中文)](pebble-lab/ARM64.md) before running it.
 - **GravityMark** requires your own copy of the macOS 1.89 application. The [test notes (中文)](GRAVITYMARK.md) explain strict mode, the MSL compatibility option and how to interpret the captured frames.
 

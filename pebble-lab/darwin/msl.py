@@ -19,6 +19,11 @@ _CACHE_MAGIC = b'RMMLIB\x01\0'
 _MAX_METALLIB = 32 << 20
 
 
+def compiler_directory():
+    default = Path(os.environ.get('ProgramFiles', '')) / 'Metal Developer Tools/macos/bin'
+    return Path(os.environ.get('RM_METAL_BIN', default))
+
+
 def _cache_dir(value):
     path = Path(value)
     require(
@@ -176,7 +181,7 @@ def compile_library(vm, device, source, options, error, optimization=None):
     record['requestedVersion'] = f'{requested >> 16}.{requested & 65535}'
     if v != requested:
         record['compatibilityMode'] = True
-    tool = Path(os.environ.get('RM_METAL_BIN', r'C:\Program Files\Metal Developer Tools\macos\bin'))
+    tool = compiler_directory()
     require(tool.is_absolute(), 'expected absolute Metal tool directory')
     require(major in (1, 2, 3, 4) and minor <= 9, 'invalid MSL version')
     if optimization:
