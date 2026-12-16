@@ -939,6 +939,20 @@ class BufferTests(unittest.TestCase):
         self.assertTrue(e['dirty'])  # cleared only after a successful wait
         self.assertEqual(api.pending_uploads({2}), ([], []))
 
+    def test_transfer_digests_cross_chunk_boundary(self):
+        import ctypes as ct
+        enc = EncoderABI(None)
+        enc.transfer_log = []
+        data = bytes(range(251))*8683
+        src = ct.create_string_buffer(data)
+        address = ct.addressof(src)
+        enc._digest_transfer('upload', address, len(data)-123, 117)
+        control = hashlib.sha256()
+        enc._digest_transfer('readback', address, len(data), cumulative=control)
+        self.assertEqual(enc.transfer_log[0]['sha256'], hashlib.sha256(data[117:-6]).hexdigest())
+        self.assertEqual(enc.transfer_log[1]['sha256'], hashlib.sha256(data).hexdigest())
+        self.assertEqual(control.digest(), hashlib.sha256(struct.pack('<Q', len(data))+data).digest())
+
     def test_split_between_encoders_only(self):
         def encoder(op):
             dispatch = Record(op=op)

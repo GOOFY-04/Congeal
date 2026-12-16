@@ -320,11 +320,29 @@ class Darwin:
         else:
             require(size>=0,'copy length')
         backward=not fill and src<dst<src+size
+        # The Python wrapper creates a ctypes buffer, a bytearray and a
+        # bytes object for each chunk. Keep a single bounded host buffer per
+        # engine instead. Unicorn still checks and translates both guest VAs.
+        scratch=None
+        if size>4096 and u.__version__=='2.1.4' and isinstance(self.uc,u.Uc):
+            from unicorn.unicorn_py3.unicorn import uclib
+            scratch=getattr(self,'_copy_scratch',None)
+            if scratch is None:
+                self._copy_scratch=scratch=ct.create_string_buffer(1<<20)
+            if fill:
+                ct.memset(scratch,src&255,min(size,len(scratch)))
         for pos in range(0,size,1<<20):
             n=min(1<<20,size-pos)
             off=size-pos-n if backward else pos
-            data=bytes([src&255])*n if fill else bytes(self.uc.mem_read(src+off,n))
-            self.uc.mem_write(dst+off,data)
+            if scratch is None:
+                data=bytes([src&255])*n if fill else bytes(self.uc.mem_read(src+off,n))
+                self.uc.mem_write(dst+off,data)
+                continue
+            if not fill:
+                status=uclib.uc_mem_read(self.uc._uch,src+off,scratch,n)
+                if status:raise u.UcError(status,src+off,n)
+            status=uclib.uc_mem_write(self.uc._uch,dst+off,scratch,n)
+            if status:raise u.UcError(status,dst+off,n)
     def bytes(self,data):
         p=self.alloc(len(data))
         self.uc.mem_write(p,data)
@@ -726,7 +744,7 @@ class Darwin:
             x,y=self.text(a),self.text(b)
             return (x>y)-(x<y)
         if name in ('memcpy','memmove','memset'):
-            if 0<c<=1<<20:
+            if 0<c<=4096:
                 self.uc.mem_write(a,bytes([b&255])*c if name=='memset' else bytes(self.uc.mem_read(b,c)))
             elif c:
                 self.copy_memory(a,b,c,name=='memset')

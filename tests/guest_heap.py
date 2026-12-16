@@ -74,6 +74,24 @@ def test():
     require(vm.uc.mem_read(start + shift, length) == data, 'backward memmove')
     vm.service('memmove', start, start + shift, length, 0)
     require(vm.uc.mem_read(start, length) == data, 'forward memmove')
+    scratch = vm._copy_scratch
+    require(len(scratch) == 1 << 20, 'unbounded copy scratch')
+    tail = HEAP + vm.heap_size
+    for size in (4097, 65536, (1<<20)-1, 1<<20, (1<<20)+1):
+        dst = tail - size
+        vm.service('memset', dst, 0x1ef, size, 0)
+        require(vm.uc.mem_read(dst, size) == bytes([0xef])*size, 'wrong fill')
+        vm.service('memcpy', dst, start, size, 0)
+        require(vm.uc.mem_read(dst, size) == data[:size], 'mapped copy length')
+    require(vm._copy_scratch is scratch, 'scratch not reused')
+    for dst, src, expected in [(start, tail, u.UC_ERR_READ_UNMAPPED), (tail, start, u.UC_ERR_WRITE_UNMAPPED)]:
+        try:
+            vm.copy_memory(dst, src, 4097)
+        except u.UcError as exc:
+            require(exc.errno == expected, 'wrong unmapped-copy error')
+        else:
+            raise AssertionError('unmapped copy succeeded')
+    require(vm.uc.mem_read(start, length) == data, 'failed read wrote stale scratch')
     vm.copy_memory(0, 0, 0)
     top = vm.top
     rejected(lambda: vm.alloc(vm.allocation_limit + 1), 'invalid allocation')

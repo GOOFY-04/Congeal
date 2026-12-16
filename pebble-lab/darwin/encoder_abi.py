@@ -520,7 +520,10 @@ class EncoderABI:
         if cumulative is not None:
             cumulative.update(struct.pack('<Q', size))
         for pos in range(0, size, 1 << 20):
-            chunk = ct.string_at(address+offset+pos, min(size-pos, 1 << 20))
+            # rm_contents returned a live host staging allocation retained
+            # by this command. Consume its bytes in place before release.
+            n = min(size-pos, 1 << 20)
+            chunk = (ct.c_ubyte * n).from_address(address+offset+pos)
             if cumulative is not None:
                 cumulative.update(chunk)
             if digest is not None:
