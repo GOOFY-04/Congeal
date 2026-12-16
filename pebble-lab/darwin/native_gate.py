@@ -1,0 +1,117 @@
+"""Register-only acceleration for trusted ARM64 command-line guests on Windows."""
+import ctypes as ct
+from pathlib import Path
+import time
+
+import unicorn as u
+from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_X0 as X0, UC_ARM64_REG_LR as LR
+from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_D0 as D0
+from unicorn.unicorn_py3.unicorn import uclib, uccallback
+
+from image import require
+from math_abi import parameters
+from slice_clock import build
+
+P, Q, U, I = ct.c_void_p, ct.c_uint64, ct.c_uint32, ct.c_int
+SINGLE, BINARY, MATH, UNARY = 1, 2, 4, 8
+
+# Explicit library exports only. Python's hypot uses a different algorithm.
+CRT = frozenset('''acos acosh asin asinh atan atan2 atanh cbrt cos cosh exp exp2
+                    fmod log log10 log2 pow sin sinh tan tanh copysign erf erfc
+                    expm1 log1p sqrt'''.split())
+
+
+class Entry(ct.Structure):
+    _fields_ = [('function', P), ('calls', Q), ('kind', U), ('reg', I)]
+
+
+class Gate(ct.Structure):
+    _fields_ = [('read', P), ('write', P), ('fallback', P), ('unary', P),
+                ('entries', ct.POINTER(Entry)), ('gate', Q), ('result', Q),
+                ('count', U), ('pc', I), ('x0', I), ('enabled', I)]
+
+
+class NativeGate:
+    def __init__(self, vm, base):
+        require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
+                and ct.sizeof(P) == 8 and ct.sizeof(Gate) == 72 and ct.sizeof(Entry) == 24,
+                'native import ABI mismatch')
+        self.vm = vm
+        self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
+        self.crt = ct.CDLL('ucrtbase.dll')
+        self.math_calls = self.unary_calls = 0
+        self.handlers = {}
+        self.slots = []
+        count = len(vm.imports)
+        table = (Entry * count)()
+        for address, symbol in vm.imports.items():
+            index, rest = divmod(address - base, 8)
+            require(not rest and 0 <= index < count, 'non-contiguous import stubs')
+            name = symbol[1:]
+            if name in vm.unary_imports:
+                table[index].kind = UNARY
+                self.handlers[index] = vm.unary_imports[name]
+            elif name in vm.scalar_math.calls:
+                single, binary = parameters(name)
+                stem = name[:-1] if single else name
+                if stem not in CRT:
+                    continue
+                ptr = ct.cast(getattr(self.crt, stem), P)
+                table[index] = Entry(ptr, 0, MATH | int(single) | (BINARY if binary else 0),
+                                     S0 if single else D0)
+            else:
+                continue
+            self.slots.append((name, table[index]))
+
+        # Keep the same exception propagation as Unicorn's hook_add wrapper.
+        # ctypes never passes a guest-provided pointer to either callback.
+        self.fallback = uccallback(vm.uc, ct.CFUNCTYPE(None, P, U))(self._fallback)
+        self.unary = uccallback(vm.uc, ct.CFUNCTYPE(None, P, U, Q))(self._unary)
+        self.state = Gate(ct.cast(uclib.uc_reg_read, P), ct.cast(uclib.uc_reg_write, P),
+                          ct.cast(self.fallback, P), ct.cast(self.unary, P), table, base, 0,
+                          count, PC, X0, 0)
+        hook = ct.c_size_t()
+        err = uclib.uc_hook_add(vm.uc._uch, ct.byref(hook), u.UC_HOOK_INTR,
+                               ct.cast(self.dll.import_trap, P), ct.byref(self.state), 1, 0)
+        if err:
+            raise u.UcError(err)
+        vm.uc._congeal_gate = self
+
+    def refresh(self):
+        # A fork child must exec immediately. ARC can claim a pending value
+        # only on the next import. A window may need host input polling.
+        system = self.vm.extension
+        self.state.enabled = int(getattr(system, 'fork_state', None) is None
+                                 and not system.threads.current.pending_return
+                                 and not self.vm.window)
+
+    def _fallback(self, uc, number):
+        if number == 0xffffffff:
+            raise RuntimeError('failed to write an ARM64 allocation result')
+        self.state.enabled = 0
+        self.vm._trap(uc, number, None)
+        self.refresh()
+
+    def _unary(self, uc, index, value):
+        self.state.enabled = 0
+        try:
+            self.state.result = self.handlers[index](value)
+        except Exception:
+            name = self.vm.imports[self.state.gate + 8*index][1:]
+            self.vm.recent.append((hex(uc.reg_read(LR)), name, hex(value)))
+            raise
+        self.state.enabled = 1
+        if time.monotonic() >= self.vm.extension.threads.slice_end:
+            uc.emu_stop()
+
+    def collect(self):
+        # Called on every exit from the emulator including errors and yields.
+        self.state.enabled = 0
+        for name, entry in self.slots:
+            if entry.calls:
+                self.vm.events[name] += entry.calls
+                if entry.kind == UNARY:
+                    self.unary_calls += entry.calls
+                else:
+                    self.math_calls += entry.calls
+                entry.calls = 0

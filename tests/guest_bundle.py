@@ -49,7 +49,7 @@ def linear_digest():
     return hashlib.sha256(struct.pack('<Q', len(data))+data).hexdigest()
 
 
-def run(gpu):
+def run(gpu, native=False):
     original = files()
     check(len(original) == 5, 'run tools/build-guest-compute.sh to build the demo')
     with tempfile.TemporaryDirectory() as td:
@@ -59,6 +59,7 @@ def run(gpu):
                 (['--cli'], 'TLarge', 0), (['--cli'], 'TX', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
+                       *(['--native-imports'] if native else []),
                        '--large-mib', '513',
                        *(['--digest-transfers'] if arg == 'TBundle' and entry else
                          ['--digest-readbacks'] if entry else []),
@@ -78,6 +79,8 @@ def run(gpu):
             check(all(p['enteredMain'] and p['exitCode'] == code and not p['unboundImports']
                       for p in processes), 'process entry or import resolution failed')
             worker = processes[-1]
+            check(all(p['nativeImports'] is native for p in processes)
+                  and ('nativeImportsSha256' in data) is native, 'unexpected import bridge')
             if entry == ['--cli']:
                 parent, worker = processes
                 check(parent['forkRequests'] == parent['execRequests'] == parent['waits'] == 1
@@ -151,4 +154,6 @@ def run(gpu):
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--gpu', default='')
-    run(p.parse_args().gpu)
+    p.add_argument('--native-imports', action='store_true')
+    opts = p.parse_args()
+    run(opts.gpu, opts.native_imports)

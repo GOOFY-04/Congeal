@@ -400,7 +400,14 @@ class Threads:
                 duration = max(1, int((self.slice_end - time.monotonic()) * 1e6))
                 # A timer thread can leave PC at a load whose destination has
                 # already changed. Stop synchronously before a translated block.
-                self.clock.run(uc, pc, stop, min(remaining, duration))
+                gate = getattr(self.vm, 'native_gate', None)
+                if gate:
+                    gate.refresh()
+                try:
+                    self.clock.run(uc, pc, stop, min(remaining, duration))
+                finally:
+                    if gate:
+                        gate.collect()
             else:
                 uc.emu_start(pc, stop, timeout=remaining, count=2_000_000 if quantum else 0)
             if self.vm.exit_status is not None:

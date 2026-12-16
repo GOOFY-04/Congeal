@@ -1,6 +1,7 @@
 """Real Unicorn preemption tests for the opt-in LibSystem scheduler."""
 
 from collections import defaultdict
+from itertools import product
 import struct
 import time
 from types import SimpleNamespace
@@ -15,9 +16,9 @@ CODE = 0x30000
 
 
 class SchedulerGuest(Guest):
-    def __init__(self, timed=True, fast=True):
-        super().__init__(fast, timed=timed, symbols=(
-            'probe', 'usleep', 'strncmp', '__chkstk_darwin', 'malloc', 'free',
+    def __init__(self, timed=True, fast=True, native=False):
+        super().__init__(fast, timed=timed, native=native, symbols=(
+            'probe', 'usleep', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
             '_Znwm', '_Znam', '_ZdlPv', '_ZdaPv',
             'pthread_join', 'pthread_exit', 'pthread_cond_timedwait', 'pthread_cond_timedwait_relative_np',
         ))
@@ -121,8 +122,8 @@ class SchedulerTests(unittest.TestCase):
                 self.assertEqual(vm.uc.reg_read(X0), 60)
 
     def test_allocation_imports(self):
-        for timed in (False, True):
-            vm = SchedulerGuest(timed)
+        for timed, native in ((False, False), (True, False), (True, True)):
+            vm = SchedulerGuest(timed, native=native)
             vm.allocation_limit = 8192
             vm.sizes = {}
             vm.alloc = lambda n: LEFT
@@ -138,11 +139,29 @@ class SchedulerTests(unittest.TestCase):
                 self.assertEqual(invoke(release, ptr), 0)
                 self.assertFalse(vm.extension.live)
                 self.assertEqual(vm.events[alloc], 1)
+            if native:
+                self.assertEqual(vm.native_gate.unary_calls, 6)
             with self.assertRaisesRegex(ValueError, 'invalid guest free'):
                 invoke('free', LEFT)
             self.assertEqual(vm.recent[-1][1], 'free')
             with self.assertRaisesRegex(ValueError, 'allocation size'):
                 invoke('malloc', 8193)
+
+    def test_native_gate_respects_fork_and_pending_arc(self):
+        vm = SchedulerGuest(native=True)
+        vm.extension.fork_state = object()
+        vm.uc.reg_write(X0, 0)
+        with self.assertRaisesRegex(NotImplementedError, 'exec immediately'):
+            vm.scheduler.run(vm.stubs['_free'], RETURN, 1_000_000)
+        vm.extension.fork_state = None
+        vm.extension.arc_returns = True
+        vm.scheduler.current.pending_return = 1
+        vm.scheduler.run(vm.stubs['_free'], RETURN, 1_000_000)
+        self.assertEqual(vm.scheduler.current.pending_return, 0)
+        self.assertEqual(vm.native_gate.unary_calls, 0)
+        vm.scheduler.run(vm.stubs['_free'], RETURN, 1_000_000)
+        self.assertEqual(vm.native_gate.unary_calls, 1)
+        self.assertEqual(vm.events['free'], 2)
 
     def test_stack_check(self):
         for timed in (False, True):
@@ -221,9 +240,9 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(vm.uc.reg_read(X0), main.stack + 256)
 
     def test_timed_import_resume(self):
-        for action in ('normal', 'tail', 'restore', 'pause'):
-            with self.subTest(action=action):
-                vm = SchedulerGuest()
+        for native, action in product((False, True), ('normal', 'tail', 'restore', 'pause')):
+            with self.subTest(native=native, action=action):
+                vm = SchedulerGuest(native=native)
                 vm.n = 64
                 vm.delay = True
                 setattr(vm, action, True)
@@ -240,6 +259,20 @@ class SchedulerTests(unittest.TestCase):
                 n = vm.n * 3
                 extra = {'restore': 9, 'tail': 7}.get(action, 0)
                 self.assertEqual(vm.uc.reg_read(X19 + 6), n * (n + 1) // 2 + n * (100 + extra))
+
+    def test_native_import_deadline(self):
+        vm = SchedulerGuest(native=True)
+        # Repeated cos(d0) followed by free(NULL). The two calls cannot be
+        # separated by more than a single in-flight import at the deadline.
+        vm.code(576, 0xD63F02C0, 0xD2800000, 0xD63F02A0, 0x17FFFFFD)
+        vm.uc.reg_write_batch([(X19 + 3, vm.stubs['_cos']), (X19 + 2, vm.stubs['_free'])])
+        with self.assertRaisesRegex((ValueError, RuntimeError), 'timeout'):
+            vm.scheduler.run(CODE + 576, RETURN, 100_000)
+        self.assertGreater(vm.native_gate.math_calls, 0)
+        self.assertEqual(vm.native_gate.math_calls, vm.events['cos'])
+        self.assertEqual(vm.native_gate.unary_calls, vm.events['free'])
+        self.assertIn(vm.events['cos'] - vm.events['free'], (0, 1))
+        self.assertFalse(vm.native_gate.state.enabled)
 
     def test_busy_loop(self):
         for timed in (False, True):
@@ -283,8 +316,8 @@ class SchedulerTests(unittest.TestCase):
             vm.scheduler.run(CODE + 192, RETURN, 100_000)
 
     def test_imports_and_syscall(self):
-        for timed in (False, True):
-            vm = SchedulerGuest(timed)
+        for timed, native in ((False, False), (True, False), (True, True)):
+            vm = SchedulerGuest(timed, native=native)
             for n in (6, 257):
                 vm.uc.reg_write_batch([(X0, LEFT), (X0 + 1, RIGHT), (X0 + 2, n)])
                 vm.scheduler.run(vm.stubs['_strncmp'], RETURN, 1_000_000)

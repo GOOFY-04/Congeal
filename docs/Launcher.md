@@ -160,6 +160,19 @@ A second pass checks three CPU-encoded [indirect compute commands](https://devel
 
 ## Optional CPU acceleration
 
+`--native-imports` is an opt-in optimization for the general launcher. It works with either Unicorn build. GCC builds a second local helper on first use. The helper handles a subset of scalar math calls using Windows UCRT and transfers register arguments for allocation calls. Guest allocation, lifetime, size limits and errors still go through the guest heap implementation. Unsupported calls, nonfinite math inputs or results, and calls requiring window polling or Objective-C return handling take the normal path.
+
+The execution report includes the helper DLL digest in `nativeImportsSha256` when enabled. Each process reports `nativeImports`, `nativeMathCalls` and `nativeAllocatorCalls`. These counters track calls that used the helper. The synthetic loops compare the final integer, SIMD, control and status registers with the normal import path. Their timings measure call overhead. They cannot predict a full workload's speed or establish parity with Apple's math library.
+
+```powershell
+python -B tests/guest_gate.py --count 30000 --repeat 3
+python -B tests/guest_scheduler.py
+python -B tests/launcher.py
+python -I -B tests/guest_bundle.py --gpu 4060 --native-imports
+```
+
+Add `--native-imports` to `congeal.cmd run` before the guest path or to the `tests/geekbench.py` harness to try it on a trusted executable.
+
 The general launcher implements short byte scans (`strspn`, `strcspn`) and common decimal integer conversions as ARM64 helper routines. The helpers can read guest memory directly. Longer scans, other bases and potential overflow go through the full guest service. Like the existing short copy and comparison helpers, a successful fast call does not generate a host service event.
 
 The default engine is the separately installed Unicorn 2.1.4 wheel. On x86-64-v3 hosts, an optional local AArch64-only build can reduce guest CPU time. This build requires CMake, Ninja, MinGW-w64 GCC, Git for Windows with its Unix tools, curl, tar and Python. Keep the binaries on a compatible machine.

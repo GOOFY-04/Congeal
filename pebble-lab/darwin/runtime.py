@@ -281,6 +281,11 @@ class Darwin:
         self.uc.mem_write(GATE,stub*len(names))
         return stubs
     def _hook_imports(self):
+        self.native_gate=None
+        if getattr(self.extension,'native_imports',False):
+            from native_gate import NativeGate
+            self.native_gate=NativeGate(self,GATE)
+            return
         if not self.timed_slices:
             self.uc.hook_add(u.UC_HOOK_CODE,self._service,begin=GATE,end=GATE+4*len(self.imports)-1)
         self.uc.hook_add(u.UC_HOOK_INTR,self._trap)

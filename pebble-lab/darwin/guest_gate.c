@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MIT
+// Optional fast path for the launcher's synchronous ARM64 import traps.
+// This code only handles scalar registers. Guest addresses are never
+// dereferenced. The table and every function pointer come from the host.
+#include <float.h>
+#include <math.h>
+#include <stdint.h>
+#include <xmmintrin.h>
+
+typedef struct {
+    void *function;
+    uint64_t calls;
+    uint32_t kind;
+    int reg;
+} Entry;
+
+typedef struct {
+    int (*read)(void *, int, void *);
+    int (*write)(void *, int, const void *);
+    void (*fallback)(void *, uint32_t);
+    void (*unary)(void *, uint32_t, uint64_t);
+    Entry *entries;
+    uint64_t gate, result;
+    uint32_t count;
+    int pc, x0, enabled;
+} Gate;
+
+_Static_assert(sizeof(Gate) == 72 && sizeof(Entry) == 24, "native import ABI mismatch");
+
+enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8 };
+
+static int scalar(void *uc, Gate *gate, Entry *entry)
+{
+    double arg[2] = {0};
+    const int single = entry->kind & SINGLE;
+    const int binary = entry->kind & BINARY;
+    unsigned saved = _mm_getcsr();
+    if ((saved & 0xffc0u) != 0x1f80u)
+        return 0;
+    int ok = 0;
+    for (int i = 0; i <= !!binary; ++i) {
+        if (single) {
+            float lane;
+            if (gate->read(uc, entry->reg + i, &lane))
+                goto done;
+            arg[i] = lane;
+        } else if (gate->read(uc, entry->reg + i, arg + i)) {
+            goto done;
+        }
+        if (!isfinite(arg[i]))
+            goto done;
+    }
+    // The Python bridge also evaluates the operation at double precision.
+    // Preserve its handling of domain errors, infinities and float overflow.
+    double value = binary ? ((double (*)(double, double))entry->function)(arg[0], arg[1])
+                          : ((double (*)(double))entry->function)(arg[0]);
+    if (!isfinite(value))
+        goto done;
+    if (single) {
+        if (fabs(value) > FLT_MAX)
+            goto done;
+        float lane = (float)value;
+        ok = !gate->write(uc, entry->reg, &lane);
+    } else {
+        ok = !gate->write(uc, entry->reg, &value);
+    }
+done:
+    _mm_setcsr(saved);
+    return ok;
+}
+
+__declspec(dllexport) void import_trap(void *uc, uint32_t number, Gate *gate)
+{
+    uint64_t pc, arg;
+    if (number == 2 && gate->enabled && !gate->read(uc, gate->pc, &pc)) {
+        // The exception PC is the RET following the 4-byte SVC.
+        uint64_t offset = pc - gate->gate - 4;
+        uint64_t index = offset >> 3;
+        if (!(offset & 7) && index < gate->count) {
+            Entry *entry = gate->entries + index;
+            if ((entry->kind & MATH) && scalar(uc, gate, entry)) {
+                ++entry->calls;
+                return;
+            }
+            if (entry->kind == UNARY && !gate->read(uc, gate->x0, &arg)) {
+                // The original Python allocator still owns every lifetime,
+                // guest mapping, budget and failure. Never replay a callback.
+                gate->unary(uc, (uint32_t)index, arg);
+                if (gate->enabled && gate->write(uc, gate->x0, &gate->result))
+                    gate->fallback(uc, UINT32_MAX);
+                ++entry->calls;
+                return;
+            }
+        }
+    }
+    gate->fallback(uc, number);
+}

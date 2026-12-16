@@ -17,11 +17,11 @@ class State(ct.Structure):
                 ('blocks', ct.c_uint32), ('status', ct.c_int)]
 
 
-def build():
-    source = Path(__file__).resolve().with_suffix('.c')
+def build(source=None):
+    source = source or Path(__file__).resolve().with_suffix('.c')
     key = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
     directory = source.parents[1] / 'build'
-    path = directory / f'slice-clock-{key}.dll'
+    path = directory / f'{source.stem.replace("_", "-")}-{key}.dll'
     if not path.is_file():
         directory.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=directory) as td:

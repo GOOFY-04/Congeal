@@ -78,6 +78,9 @@ def counters(vm):
         guestThreads=len(system.threads.threads), contextSwitches=system.threads.switches,
         clockCalls=sum(vm.events[n] for n in ('clock_gettime', 'mach_absolute_time', 'mach_continuous_time',
                                               'gettimeofday', 'CACurrentMediaTime')),
+        nativeImports=bool(vm.native_gate),
+        nativeMathCalls=vm.native_gate.math_calls if vm.native_gate else 0,
+        nativeAllocatorCalls=vm.native_gate.unary_calls if vm.native_gate else 0,
         queryMPS=vm.events['MPSSupportsMTLDevice'],
         computeEncoders=vm.events['msg.computeCommandEncoder'],
         dispatches=enc.completed_dispatches,
@@ -265,6 +268,7 @@ class Launcher:
             system = GuestProcess(cwd, program.files, run_child=self.run if program.bundle else None,
                                   pid=pid, ppid=parent.pid if parent else 1, timed_slices=True)
             system.bundle, system.bundle_info = program.bundle, program.info
+            system.native_imports = options.native_imports
             system.executable = path
             system.map_limit = 3 << 30
             system.large_limit = options.large_mib << 20
@@ -277,6 +281,11 @@ class Launcher:
                             deadline=self.deadline, msl_ceiling=0x20003 if options.msl23 else None,
                             retry=options.retry_optimization)
             vm.manifest_cache = self.manifest_cache
+            if vm.native_gate:
+                with Path(vm.native_gate.dll._name).open('rb') as binary:
+                    digest = hashlib.file_digest(binary, 'sha256').hexdigest()
+                require(self.report.setdefault('nativeImportsSha256', digest) == digest,
+                        'import bridge changed during execution')
 
             def checkpoint(data, size):
                 # Trace only byte positions and counters. Local harnesses
@@ -397,6 +406,8 @@ def parser():
             c.add_argument('--manifest-sha256', help='expected digest of the selected Metal manifest')
             c.add_argument('--retry-optimization', action='store_true', help='retry failed pipelines at other optimization levels')
             c.add_argument('--quiet', action='store_true', help='suppress guest console text')
+            c.add_argument('--native-imports', action='store_true',
+                           help='opt in to the native scalar math and allocation register bridge')
             c.add_argument('--checkpoints', action='store_true',
                            help='include stdout byte offsets and GPU counters in the report (no text)')
             c.add_argument('--digest-readbacks', action='store_true',

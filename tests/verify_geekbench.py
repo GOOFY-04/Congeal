@@ -230,6 +230,23 @@ def compare_readbacks(first, second):
     return left['hashedBuffers'], left['managedSha256']
 
 
+def check_imports(runtime):
+    """Accept older traces only when none of the new fields are present."""
+    processes = runtime['processes']
+    digest = runtime.get('nativeImportsSha256')
+    fields = ('nativeImports', 'nativeMathCalls', 'nativeAllocatorCalls')
+    if 'nativeImportsSha256' not in runtime and not any(k in p for p in processes for k in fields):
+        return
+    enabled = 'nativeImportsSha256' in runtime
+    if enabled:
+        check(isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest), 'bad native bridge digest')
+    for process in processes:
+        check(process.get('nativeImports') is enabled, 'inconsistent import bridge')
+        for key in fields[1:]:
+            n = process.get(key)
+            check(type(n) is int and n >= 0 and (enabled or n == 0), 'invalid native call count')
+
+
 def verify(data, app, backend, library, engine=None):
     test, runtime = data['check'], data['execution']
     version = test['version']
@@ -242,6 +259,7 @@ def verify(data, app, backend, library, engine=None):
         check(runtime['engineSha256'] == sha256(engine), 'ARM64 engine changed')
     check(runtime['status'] == 'guest-exited' and 'stop' not in runtime, 'guest stopped')
     parent, worker = runtime['processes']
+    check_imports(runtime)
     code = runtime['exitCode']
     check(type(code) is int and 0 <= code <= 255 and parent['childExitCodes'] == [code]
           and parent['exitCode'] == worker['exitCode'] == code

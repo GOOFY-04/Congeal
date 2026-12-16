@@ -20,7 +20,7 @@ import indirect_compute as icb
 import posix_abi
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_FPCR as FPCR, UC_ARM64_REG_FPSR as FPSR
 from geekbench import WORKLOADS, PARENT, INPUTS, summarize
-from verify_geekbench import (check_geometry, check_readbacks, check_transfers, compare_readbacks,
+from verify_geekbench import (check_geometry, check_imports, check_readbacks, check_transfers, compare_readbacks,
                               transfer_comparison, workload_geometry)
 from libc_fast import _install_memory, _install_scanners
 
@@ -445,6 +445,52 @@ class MathTests(unittest.TestCase):
                 self.assertEqual(vm.uc.reg_read(Q0+1), before, name)
             self.assertEqual(vm.events[name], 3)
 
+    def test_native_math_matches_reference_registers(self):
+        import ctypes
+        import math
+        import random
+        from runtime import LIBM
+        from unicorn.arm64_const import UC_ARM64_REG_Q0 as Q0
+        rng = random.Random(231)
+        vm = Guest(False, timed=True, native=True, symbols=tuple(LIBM))
+        vm.extension.threads = SimpleNamespace(current=SimpleNamespace(pending_return=0),
+                                               slice_end=float('inf'))
+        vm.uc.reg_write(LR, RETURN)
+        vm.uc.reg_write(X0, 0x12345678)
+        vm.uc.reg_write(FPSR, 0x10)
+        vm.native_gate.refresh()
+        attempts = 0
+        edges = [0., -0., 1., -1., 0.25, 1.125, -1.25, 1.e-37, 1.e-44, 1.e34,
+                 1.e-301, 1.e301, -1000., 1000., math.inf, -math.inf, math.nan]
+        for name in LIBM:
+            single, binary = math_abi.parameters(name)
+            width = 4 if single else 8
+            pack = '<f' if single else '<d'
+            values = edges + [rng.uniform(-4., 4.) for _ in range(64)]
+            for i, a in enumerate(values):
+                b = values[(i*5+3) % len(values)] if binary else -0.5
+                for j, v in enumerate((a, b)):
+                    if single:
+                        v = ctypes.c_float(v).value
+                    bits = struct.pack(pack, v) + bytes([0xa5+j]) * (16-width)
+                    vm.uc.reg_write(Q0+j, int.from_bytes(bits, 'little'))
+                before = (vm.uc.reg_read(Q0), vm.uc.reg_read(Q0+1))
+                vm.scalar_math.run(name)
+                reference = vm.uc.reg_read(Q0)
+                vm.uc.reg_write(Q0, before[0])
+                vm.uc.emu_start(vm.stubs['_'+name], RETURN, count=12)
+                self.assertEqual(vm.uc.reg_read(Q0), reference, (name, i))
+                self.assertEqual(vm.uc.reg_read(Q0+1), before[1])
+                self.assertEqual(vm.uc.reg_read(PC), RETURN)
+                self.assertEqual(vm.uc.reg_read(X0), 0x12345678)
+                self.assertEqual(vm.uc.reg_read(FPSR), 0x10)
+                attempts += 1
+        vm.native_gate.collect()
+        self.assertGreater(vm.native_gate.math_calls, attempts//2)
+        self.assertLess(vm.native_gate.math_calls, attempts)
+        self.assertEqual(sum(vm.events[n] for n in LIBM), attempts)
+        self.assertFalse({'hypot', 'hypotf', '__exp10'} & {name for name, _ in vm.native_gate.slots})
+
     def test_timebase_and_clocks(self):
         import time
         vm = Guest(False)
@@ -514,6 +560,21 @@ class MathTests(unittest.TestCase):
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_import_bridge_report(self):
+        check_imports(dict(processes=[{}, {}]))
+        slow = dict(nativeImports=False, nativeMathCalls=0, nativeAllocatorCalls=0)
+        fast = dict(nativeImports=True, nativeMathCalls=6, nativeAllocatorCalls=8)
+        check_imports(dict(processes=[slow, slow]))
+        record = dict(processes=[fast, fast], nativeImportsSha256='a'*64)
+        check_imports(record)
+        for bad in (dict(processes=[slow, {}]), dict(processes=[fast]),
+                    dict(processes=[dict(slow, nativeMathCalls=1)]),
+                    dict(record, nativeImportsSha256=None), dict(record, nativeImportsSha256='abc'),
+                    dict(record, processes=[slow, fast]), dict(record, processes=[dict(fast, nativeMathCalls=True)]),
+                    dict(record, processes=[dict(fast, nativeAllocatorCalls=-2)])):
+            with self.assertRaises(ValueError):
+                check_imports(bad)
+
     def setUp(self):
         self.version = '6.7.1'
         self.console = b'Metal GPU\n'

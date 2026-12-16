@@ -1,0 +1,75 @@
+"""Compare ARM64 import paths on synthetic loops, including final CPU state.
+
+This is a local microbenchmark. Timings include emulation and the scheduler.
+No application, Metal library, or graphics device is needed.
+"""
+import argparse
+import statistics
+import time
+
+from guest_scheduler import CODE, LEFT, RETURN, SchedulerGuest
+from unicorn import arm64_const as arm
+
+
+def check_path(name, count, native):
+    vm = SchedulerGuest(native=native)
+    vm.allocation_limit = 8192
+    vm.sizes = {}
+    vm.alloc = lambda n: LEFT
+    uc = vm.uc
+    registers = ([f'X{i}' for i in range(31)] + [f'Q{i}' for i in range(32)]
+                 + ['SP', 'NZCV', 'FPCR', 'FPSR', 'PC'])
+    reg = {key: getattr(arm, 'UC_ARM64_REG_' + key) for key in registers}
+    for i in range(31):
+        uc.reg_write(reg[f'X{i}'], 0x100000003 * (i+1))
+    for i in range(32):
+        uc.reg_write(reg[f'Q{i}'], int.from_bytes(bytes([i+1])*16, 'little'))
+    uc.reg_write(reg['FPSR'], 0x14)
+    uc.reg_write(reg['FPCR'], 0x400000)  # Guest rounding control belongs to this CPU.
+    uc.reg_write(reg['Q0'], (0xA5A5 << 80) | (0x3F400000 if name == 'cosf' else 0x3FE8000000000000))
+    uc.reg_write_batch([(reg['X21'], vm.stubs['_free']), (reg['X22'], vm.stubs['_'+name]),
+                        (reg['X23'], count), (reg['X24'], RETURN), (reg['X30'], RETURN)])
+    if name == 'malloc':
+        # mov x0,#17 / blr x22 / blr x21 / subs x23,x23,#1 / b.ne loop / ret x24
+        vm.code(640, 0xD2800220, 0xD63F02C0, 0xD63F02A0, 0xF10006F7, 0x54FFFF81, 0xD65F0300)
+        expected = {'malloc': count, 'free': count}
+    else:
+        # blr x22 / subs x23,x23,#1 / b.ne loop / ret x24
+        vm.code(640, 0xD63F02C0, 0xF10006F7, 0x54FFFFC1, 0xD65F0300)
+        expected = {name: count}
+    start = time.perf_counter()
+    vm.scheduler.run(CODE + 640, RETURN, 60_000_000)
+    elapsed = time.perf_counter() - start
+    if any(vm.events[k] != n for k, n in expected.items()) or vm.extension.live:
+        raise AssertionError('missing import, replay or leaked allocation')
+    if native:
+        calls = (vm.native_gate.math_calls, vm.native_gate.unary_calls)
+        if calls != ((0, 2*count) if name == 'malloc' else (count, 0)):
+            raise AssertionError('unexpected fallback')
+    return {key: uc.reg_read(r) for key, r in reg.items()}, elapsed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--count', type=int, default=30_000)
+    parser.add_argument('--repeat', type=int, default=3)
+    args = parser.parse_args()
+    if not 1 <= args.count <= 1_000_000 or not 1 <= args.repeat <= 100:
+        parser.error('expected 1..1000000 iterations and 1..100 repetitions')
+    for name in ('cos', 'cosf', 'malloc'):
+        elapsed = {False: [], True: []}
+        for i in range(args.repeat):
+            state = {}
+            for native in (bool(i % 2), not bool(i % 2)):
+                state[native], value = check_path(name, args.count, native)
+                elapsed[native].append(value)
+            differences = [k for k in state[False] if state[False][k] != state[True][k]]
+            if differences:
+                raise AssertionError((name, differences))
+        a, b = (statistics.median(elapsed[path]) for path in (False, True))
+        print(f'PASS {name} x{args.count} | median of {args.repeat} | '
+              f'Python {a:.4f}s | native {b:.4f}s | {a/b:.2f}x')
+
+
+if __name__ == '__main__':
+    main()
