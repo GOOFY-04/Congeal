@@ -33,6 +33,9 @@ int main(int argc, char **argv) {
         auto fn = [&](const char *s) { return own(lib->newFunction(NS::String::string(s))); };
         auto cs = fn("commands"), vs = fn("tile"), fs = fn("paint");
         auto kernel = own(device->newComputePipelineState(cs.get(), &err), &err);
+        auto required = kernel->requiredThreadsPerThreadgroup();
+        if (kernel->staticThreadgroupMemoryLength() || required.width || required.height || required.depth)
+            throw std::runtime_error("unexpected plain kernel limits");
         auto pd = own(MTL::RenderPipelineDescriptor::alloc()->init());
         pd->setVertexFunction(vs.get());
         pd->setFragmentFunction(fs.get());

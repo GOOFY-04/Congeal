@@ -224,6 +224,10 @@ class ComputePipelineState final : public ResourceObject {
     using ResourceObject::ResourceObject;
     UInteger threadExecutionWidth() const { return rm_compute_limit(native(), 0); }
     UInteger maxTotalThreadsPerThreadgroup() const { return rm_compute_limit(native(), 1); }
+    UInteger staticThreadgroupMemoryLength() const { return rm_compute_limit(native(), 2); }
+    Size requiredThreadsPerThreadgroup() const {
+        return Size(rm_compute_limit(native(), 3), rm_compute_limit(native(), 4), rm_compute_limit(native(), 5));
+    }
 };
 class RenderPipelineState final : public ResourceObject {
   public:

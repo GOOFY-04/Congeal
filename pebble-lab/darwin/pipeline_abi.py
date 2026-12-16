@@ -46,7 +46,7 @@ DEFAULTS = {
     'MTLStageInputOutputDescriptor':dict(indexType=0,indexBufferIndex=0),
     COMPUTE: dict(computeFunction=0,label=0,threadGroupSizeIsMultipleOfThreadExecutionWidth=0,
                   maxTotalThreadsPerThreadgroup=0,supportIndirectCommandBuffers=0,
-                  stageInputDescriptor=0),
+                  requiredThreadsPerThreadgroup=(0,0,0),stageInputDescriptor=0),
     VERTEX: {},
     PIPELINE: dict(vertexFunction=0, fragmentFunction=0, vertexDescriptor=0,
                    rasterSampleCount=1, alphaToCoverageEnabled=0, alphaToOneEnabled=0,
@@ -76,7 +76,8 @@ ARRAYS = {
 REFERENCES = {'stageInputDescriptor':'MTLStageInputOutputDescriptor',
               'computeFunction':'MTLFunction','vertexFunction': 'MTLFunction', 'fragmentFunction': 'MTLFunction',
               'vertexDescriptor': VERTEX, 'label': 'NSString'}
-BOOL_FIELDS = {'blendingEnabled', 'depthWriteEnabled', 'rasterizationEnabled',
+BOOL_FIELDS = {'threadGroupSizeIsMultipleOfThreadExecutionWidth',
+               'blendingEnabled', 'depthWriteEnabled', 'rasterizationEnabled',
                'alphaToCoverageEnabled', 'alphaToOneEnabled', 'supportIndirectCommandBuffers',
                'inheritPipelineState', 'inheritBuffers'}
 
@@ -124,6 +125,9 @@ class PipelineABI:
             lib.rm_pipeline_mrt.restype = P
         lib.rm_compute_limit.argtypes = [P,U]
         lib.rm_compute_limit.restype = U
+        if hasattr(lib, 'rm_pipeline_compute'):
+            lib.rm_pipeline_compute.argtypes = [P,P,U,ct.c_bool,U,U,U]
+            lib.rm_pipeline_compute.restype = P
         lib.rm_sampler_ex.argtypes = [P]+[U]*9+[ct.c_float,ct.c_float,U]
         lib.rm_sampler_ex.restype = P
         self.lib = lib
@@ -293,7 +297,16 @@ class PipelineABI:
                     'nonempty compute stage inputs unsupported')
         lib=self._bind()
         native=vm.handle(device,'MTLDevice')
-        def build(shader):return lib.rm_pipeline_attachments(native,shader,None,None,0,0)
+        maximum = desc.get('maxTotalThreadsPerThreadgroup', 0)
+        multiple = bool(desc.get('threadGroupSizeIsMultipleOfThreadExecutionWidth', 0))
+        required = desc.get('requiredThreadsPerThreadgroup', (0, 0, 0))
+        extended = getattr(lib, 'rm_pipeline_compute', None)
+        def build(shader):
+            if extended is not None:
+                return extended(native, shader, maximum, multiple, *required)
+            if maximum or multiple or any(required):
+                raise NotImplementedError('rebuild the Metal backend for compute pipeline options')
+            return lib.rm_pipeline_attachments(native,shader,None,None,0,0)
         h=build(vm.handle(fn,'MTLFunction'))
         if not h:
             reason=self._error()
@@ -313,6 +326,10 @@ class PipelineABI:
         self._retain(ptr,'device',device)
         self._retain(ptr,'label',desc.get('label',0))
         self.compute[ptr]=h
+        if extended is not None:
+            state = vm.handle(ptr, 'MTLComputePipelineState')
+            state.update(staticThreadgroupMemoryLength=lib.rm_compute_limit(h, 2),
+                         requiredThreadsPerThreadgroup=tuple(lib.rm_compute_limit(h, i) for i in (3, 4, 5)))
         if getattr(vm, 'trace_launches', False):
             self.launch_keys[h] = launch_key(vm, fn, self.constant_keys.get(fn),
                                              vm.handle(ptr, 'MTLComputePipelineState'))
@@ -419,6 +436,11 @@ class PipelineABI:
                 return self._sampler(p, args[0])
             if op == 'newDepthStencilStateWithDescriptor:':
                 return self._depth(p, args[0])
+        if kind in (COMPUTE, 'MTLComputePipelineState') and value and op == 'requiredThreadsPerThreadgroup':
+            from unicorn.arm64_const import UC_ARM64_REG_X8
+            require(op in value, 'rebuild the Metal backend for required threadgroup sizes')
+            vm.abi.put(vm.uc.reg_read(UC_ARM64_REG_X8), '3Q', *value[op])
+            return 0
         if kind=='MTLComputePipelineState' and op in value:return value[op]
         if kind in ('MTLRenderPipelineState', 'MTLSamplerState', 'MTLDepthStencilState'):
             return value[op] if op in ('label', 'device') else NotImplemented
@@ -457,7 +479,10 @@ class PipelineABI:
             if key not in DEFAULTS[kind]:
                 return NotImplemented
             new = args[0]
-            if key in REFERENCES:
+            if kind == COMPUTE and key == 'requiredThreadsPerThreadgroup':
+                new = struct.unpack('<3Q', vm.uc.mem_read(new, 24))
+                require(max(new) <= 0xffffffff, 'Metal threadgroup size overflow')
+            elif key in REFERENCES:
                 if new:
                     vm.handle(new, REFERENCES[key])
                 self._retain(p, key, new)

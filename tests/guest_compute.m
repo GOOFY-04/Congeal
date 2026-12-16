@@ -82,6 +82,13 @@ __attribute__((objc_root_class))
 @interface MTLComputePipelineDescriptor
 + (id)new;
 - (void)setComputeFunction:(id)fn;
+- (void)setMaxTotalThreadsPerThreadgroup:(Size)n;
+- (void)setThreadGroupSizeIsMultipleOfThreadExecutionWidth:(signed char)b;
+- (void)setRequiredThreadsPerThreadgroup:(Grid)size;
+- (Grid)requiredThreadsPerThreadgroup;
+- (Size)maxTotalThreadsPerThreadgroup;
+- (Size)staticThreadgroupMemoryLength;
+- (Size)threadExecutionWidth;
 - (void)setSupportIndirectCommandBuffers:(signed char)enabled;
 @end
 
@@ -154,6 +161,8 @@ __attribute__((objc_root_class))
 - (void)executeCommandsInBuffer:(id)buffer withRange:(Range)range;
 - (void)setBuffer:(id)b offset:(Size)n atIndex:(Size)slot;
 - (void)dispatchThreadgroups:(Grid)groups threadsPerThreadgroup:(Grid)threads;
+- (void)dispatchThreads:(Grid)grid threadsPerThreadgroup:(Grid)threads;
+- (void)setThreadgroupMemoryLength:(Size)length atIndex:(Size)index;
 - (void)synchronizeResource:(id)resource;
 - (void)endEncoding;
 - (void)addCompletedHandler:(void (^)(id))handler;
@@ -176,6 +185,68 @@ static int timed(id cmd, double before) {
     return [cmd kernelStartTime] >= before && [cmd kernelEndTime] >= [cmd kernelStartTime]
         && [cmd kernelEndTime] <= now && [cmd GPUStartTime] > 0
         && [cmd GPUEndTime] >= [cmd GPUStartTime] && [cmd GPUEndTime] <= now;
+}
+
+static int threadgroups(id dev) {
+    // Keep both static and dynamic threadgroup arrays live across a barrier.
+    // The second dispatch has only three active lanes in its final group.
+    id lib = [dev newLibraryWithSource:str(
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void share(device uint *out [[buffer(0)]], threadgroup uint *scratch [[threadgroup(0)]], "
+        "uint i [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]], "
+        "uint n [[threads_per_threadgroup]]) { "
+        "threadgroup uint local[64]; local[lane] = i+11u; scratch[lane] = i+7u; "
+        "threadgroup_barrier(mem_flags::mem_threadgroup); "
+        "out[i] = local[n-1u-lane]+3u*scratch[(lane+1u)%n]+100000u*n; }\n") options:0 error:0];
+    if (!lib) return 80;
+    id fn = [lib newFunctionWithName:str("share")];
+    id desc = [MTLComputePipelineDescriptor new];
+    [desc setComputeFunction:fn];
+    [desc setMaxTotalThreadsPerThreadgroup:64];
+    [desc setThreadGroupSizeIsMultipleOfThreadExecutionWidth:1];
+    [desc setRequiredThreadsPerThreadgroup:(Grid){64,1,1}];
+    Grid r = [desc requiredThreadsPerThreadgroup];
+    if (r.x != 64 || r.y != 1 || r.z != 1 || [desc maxTotalThreadsPerThreadgroup] != 64) return 81;
+    id fixed = [dev newComputePipelineStateWithDescriptor:desc options:0 reflection:0 error:0];
+    [desc setThreadGroupSizeIsMultipleOfThreadExecutionWidth:0];
+    [desc setRequiredThreadsPerThreadgroup:(Grid){0,0,0}];
+    id partial = [dev newComputePipelineStateWithDescriptor:desc options:0 reflection:0 error:0];
+    if (!fixed || !partial) return 82;
+    [desc release];
+    r = [fixed requiredThreadsPerThreadgroup];
+    Grid zero = [partial requiredThreadsPerThreadgroup];
+    if (r.x != 64 || r.y != 1 || r.z != 1 || zero.x || zero.y || zero.z) return 83;
+    if ([fixed maxTotalThreadsPerThreadgroup] != 64 || [partial maxTotalThreadsPerThreadgroup] != 64 ||
+        [fixed threadExecutionWidth] != 32 || [fixed staticThreadgroupMemoryLength] != 256 ||
+        [partial staticThreadgroupMemoryLength] != 256) return 84;
+    id buf = [dev newBufferWithLength:1088 options:16];
+    unsigned *a = [buf contents];
+    for (unsigned i = 0; i < 272; ++i) a[i] = 0xccccccccu;
+    [buf didModifyRange:(Range){0,1088}];
+    id queue = [dev newCommandQueue];
+    id cmd = [queue commandBuffer];
+    id enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:fixed];
+    [enc setBuffer:buf offset:0 atIndex:0];
+    [enc setThreadgroupMemoryLength:256 atIndex:0];
+    [enc dispatchThreadgroups:(Grid){2,1,1} threadsPerThreadgroup:(Grid){64,1,1}];
+    [enc setComputePipelineState:partial];
+    [enc setBuffer:buf offset:512 atIndex:0];
+    [enc setThreadgroupMemoryLength:256 atIndex:0];
+    [enc dispatchThreads:(Grid){131,1,1} threadsPerThreadgroup:(Grid){64,1,1}];
+    [enc endEncoding];
+    id blit = [cmd blitCommandEncoder];
+    [blit synchronizeResource:buf];
+    [blit endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    for (unsigned i = 0; i < 259; ++i) {
+        unsigned j = i < 128 ? i : i-128, base = j & ~63u, n = j < 128 ? 64 : 3, lane = j-base;
+        if (a[i] != base+n-1-lane+11 + 3*(base+(lane+1)%n+7) + 100000*n) return 85;
+    }
+    for (unsigned i = 259; i < 272; ++i) if (a[i] != 0xccccccccu) return 86;
+    [buf release]; [queue release]; [fixed release]; [partial release]; [fn release]; [lib release];
+    return 0;
 }
 
 static int managed_alias(id dev) {
@@ -446,6 +517,7 @@ int main(int argc, const char **argv) {
         if (status) return status;
         id dev = MTLCreateSystemDefaultDevice();
         if (argv[1][1] == 'A') return managed_alias(dev);
+        if (argv[1][1] == 'G') return threadgroups(dev);
         if (argv[1][1] == 'X') return linear_compute(dev);
         id error = 0;
         id lib = [dev newLibraryWithSource:str(

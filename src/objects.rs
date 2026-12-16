@@ -397,7 +397,7 @@ pub unsafe extern "C" fn rm_pipeline_color_mask(
     h: H, first: H, fragment: H, graphics: *const Graphics, depth: u32, stencil: u32,
     samples: u32, flags: u32, mask: u32,
 ) -> *mut Handle {
-    pipeline(h, first, fragment, graphics, depth, stencil, samples, flags, mask, None)
+    pipeline(h, first, fragment, graphics, depth, stencil, samples, flags, mask, None, None)
 }
 
 // colors points to all eight slots, including slot 0. Only the vertex layout
@@ -411,12 +411,28 @@ pub unsafe extern "C" fn rm_pipeline_mrt(
         return ffi(ptr::null_mut(), || Err("missing MRT pipeline descriptor".into()));
     }
     let slots = &*colors.cast::<[ColorAttachment; 8]>();
-    pipeline(h, first, fragment, graphics, depth, stencil, samples, flags, 15, Some(slots))
+    pipeline(h, first, fragment, graphics, depth, stencil, samples, flags, 15, Some(slots), None)
+}
+
+#[derive(Clone, Copy)]
+struct ComputeOptions {
+    maximum: u32,
+    multiple: bool,
+    required: [u32; 3],
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rm_pipeline_compute(
+    h: H, kernel: H, maximum: u32, multiple: bool, x: u32, y: u32, z: u32,
+) -> *mut Handle {
+    let options = ComputeOptions { maximum, multiple, required: [x, y, z] };
+    pipeline(h, kernel, ptr::null(), ptr::null(), 0, 0, 1, 0, 15, None, Some(options))
 }
 
 unsafe fn pipeline(
     h: H, first: H, fragment: H, graphics: *const Graphics, depth: u32, stencil: u32,
     samples: u32, flags: u32, mask: u32, colors: Option<&[ColorAttachment; 8]>,
+    compute: Option<ComputeOptions>,
 ) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         if mask > 15 || (graphics.is_null() && mask != 15) {
@@ -475,10 +491,24 @@ unsafe fn pipeline(
             state.finish_pipeline().map_err(describe)?;
             Object::Render(state)
         } else {
+            let mut desc = rt::ComputePipelineDescriptor::new(stage);
+            if let Some(options) = compute {
+                desc.max_total_threads_per_threadgroup = (options.maximum != 0).then_some(options.maximum);
+                desc.threadgroup_size_is_multiple_of_execution_width = options.multiple;
+                let required = options.required;
+                if required != [0; 3] {
+                    if required.contains(&0) || required.into_iter().try_fold(1u32, u32::checked_mul).is_none() {
+                        return Err("invalid required threadgroup size".into());
+                    }
+                    desc.required_threads_per_threadgroup = Some(required);
+                }
+            }
+            // The bridge expands CPU-encoded indirect commands into direct
+            // dispatches. The native pipeline never consumes an ICB.
             let state = h
                 .ctx
                 .dev
-                .new_compute_pipeline_state(&rt::ComputePipelineDescriptor::new(stage), give)
+                .new_compute_pipeline_state(&desc, give)
                 .map_err(describe)?;
             state.finish_pipeline().map_err(describe)?;
             Object::Compute(state)
@@ -492,10 +522,12 @@ pub unsafe extern "C" fn rm_compute_limit(h: H, kind: u32) -> u32 {
         let Object::Compute(p) = &get(h)?.obj else {
             return Err("compute pipeline required".into());
         };
-        Ok(if kind == 0 {
-            p.thread_execution_width()
-        } else {
-            p.max_total_threads_per_threadgroup()
+        Ok(match kind {
+            0 => p.thread_execution_width(),
+            1 => p.max_total_threads_per_threadgroup(),
+            2 => p.static_threadgroup_memory_length(),
+            3..=5 => p.required_threads_per_threadgroup()[(kind - 3) as usize],
+            _ => return Err("invalid compute property".into()),
         })
     })
 }

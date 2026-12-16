@@ -49,6 +49,16 @@ def linear_digest():
     return hashlib.sha256(struct.pack('<Q', len(data))+data).hexdigest()
 
 
+def threadgroup_digest():
+    values = []
+    for start, size in [(0, 64), (64, 64), (0, 64), (64, 64), (128, 3)]:
+        indices = list(range(start, start + size))
+        values.extend(a+11 + 3*(b+7) + 100000*size
+                      for a, b in zip(reversed(indices), indices[1:]+indices[:1], strict=True))
+    # Include the trailing guard. Any accidental fourth lane must fail.
+    return hashlib.sha256(struct.pack('<Q259I', 1088, *values)+b'\xcc'*52).hexdigest()
+
+
 def alias_digest():
     digest = hashlib.sha256(struct.pack('<Q', 1024*512*4))
     for y in range(512):
@@ -65,7 +75,7 @@ def run(gpu, native=False, backend=None):
                 (['--cli'], 'TBundle', 0), (['--cli'], 'Bad', 10), ([], 'TBundle', 0),
                 (['--entry', 'Resources/ComputeGuest'], 'Bad', 10), (['--cli'], 'TICB', 0),
                 (['--cli'], 'TLarge', 0), (['--cli'], 'TX', 0), (['--cli'], 'TEvent', 0),
-                (['--cli'], 'TAlias', 0))):
+                (['--cli'], 'TAlias', 0), (['--cli'], 'TGroups', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--native-imports'] if native else []),
@@ -115,6 +125,13 @@ def run(gpu, native=False, backend=None):
                 continue
             check(worker['gpuTimedBatches'] == worker['backendBatches'] > 0
                   and worker['gpuNanoseconds'] > 0, 'missing Vulkan command timestamps')
+            if arg == 'TGroups':
+                for key, value in dict(submissions=1, dispatches=2, backendBatches=1, directInvocations=259,
+                                       synchronizedBuffers=1, managedUploadBytes=1088, managedReadbackBytes=1088,
+                                       computePipelines=2, acceptedLibraries=1, pipelineFailures=0,
+                                       hashedBuffers=1, managedSha256=threadgroup_digest()).items():
+                    check(worker[key] == value, 'unexpected threadgroup result ' + key)
+                continue
             if arg == 'TAlias':
                 for key, value in dict(linearTextures=1, inheritLinearStorage=True, linearStorageOverrides=1,
                                        linearSynchronizations=1, submissions=1, dispatches=1, backendBatches=1,
@@ -206,7 +223,7 @@ def run(gpu, native=False, backend=None):
                   'GPU readback differs from independent host result')
     check(files() == original, 'demo bundle changed')
     print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, '
-          'direct, indirect, GPU timestamps, event ordering and linear texture digests')
+          'direct, indirect, partial threadgroups, GPU timestamps, event ordering and linear texture digests')
 
 
 if __name__ == '__main__':

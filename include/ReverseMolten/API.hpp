@@ -83,6 +83,9 @@ RMHandle *rm_pipeline_color_mask(RMRef, RMRef, RMRef, const RMGraphics *, uint32
 RMHandle *rm_pipeline_mrt(RMRef, RMRef, RMRef, const RMGraphics *, uint32_t depthFormat,
                           uint32_t stencilFormat, uint32_t samples, uint32_t flags,
                           const RMColorAttachment colors[8]);
+RMHandle *rm_pipeline_compute(RMRef device, RMRef kernel, uint32_t maximum, bool multiple,
+                              uint32_t x, uint32_t y, uint32_t z);
+// 0 = execution width, 1 = maximum threads, 2 = static bytes, 3..5 = required dimensions.
 uint32_t rm_compute_limit(RMRef, uint32_t);
 RMHandle *rm_texture(RMRef, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 bool rm_buffer_requirements(RMRef, uint64_t length, uint64_t options, uint64_t out[2]);
