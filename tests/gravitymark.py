@@ -173,8 +173,9 @@ class ProgressLog(bytearray):
 
 
 class SceneCapture:
-    def __init__(self, vm, limit=12, benchmark=False):
+    def __init__(self, vm, limit=12, benchmark=False, *, verbose=True):
         self.vm = vm
+        self.verbose = verbose
         self.limit = limit
         self.benchmark = benchmark
         self.started = False
@@ -239,7 +240,10 @@ class SceneCapture:
                          guestHeapBytes=vm.top - HEAP,
                          bufferBytes=vm.metal_abi.buffer_bytes,
                          textureBytes=vm.metal_abi.texture_bytes)
-            print('Benchmark frame', len(self.candidates), json.dumps(stats), flush=True)
+            if self.verbose:
+                print('Benchmark frame', len(self.candidates), json.dumps(stats), flush=True)
+            elif len(self.candidates) == 1 or len(self.candidates) % 50 == 0:
+                print('Benchmark frame', len(self.candidates), 'at', stats['elapsedSeconds'], 's', flush=True)
             return
         print('Post-start presentation', stats, flush=True)
         if (interior and stats['mrtDraws'] and stats['depthPasses'] and stats['dispatches']

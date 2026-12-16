@@ -2,9 +2,12 @@
 
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
-from gravitymark import HEAP, FrameCaptured, ProgressLog, SceneCapture, failed_record
+from gravitymark import BENCHMARK_ARGV, HEAP, FrameCaptured, ProgressLog, SceneCapture, failed_record
+from general_graphics import Evidence, command
 from metal_abi import Record
+from runner import parser
 
 
 def state(*records):
@@ -31,6 +34,45 @@ class SceneEvidence(unittest.TestCase):
 
     def start(self):
         self.vm.stdout.extend(b'Starting 1920x1080 Metal Benchmark\n')
+
+    def test_general_launcher_uses_original_benchmark_arguments(self):
+        for native in (False, True):
+            opts = SimpleNamespace(app=Path('Demo.app'), gpu='4060', native_imports=native,
+                                   timeout=3000, progress=30)
+            cmd = command(opts, Path('run.json'))
+            args = parser().parse_args(cmd[:cmd.index('--')])
+            self.assertEqual(cmd[cmd.index('--') + 1:], BENCHMARK_ARGV[1:])
+            self.assertEqual((args.command, args.program, args.entry),
+                             ('run', opts.app, 'MacOS/GravityMark'))
+            self.assertEqual((args.gpu, args.native_imports, args.msl23), ('4060', native, True))
+            self.assertTrue(args.no_libcxx)
+            self.assertEqual((args.buffer_mib, args.texture_handles), (5120, 16384))
+
+    def test_observer_rejects_loading_frames_and_keeps_first_real_scene(self):
+        obs = Evidence()
+        self.vm.stdout = ProgressLog()
+        self.vm.top = HEAP + 1024
+        self.vm.metal_abi = SimpleNamespace(buffer_bytes=32, texture_bytes=48)
+        obs.capture = SceneCapture(self.vm, benchmark=True, verbose=False)
+        self.vm.encoder.frame = self.varied
+        obs.capture.complete(scene())
+        obs.present(self.frame, self.varied)
+        self.assertIsNone(obs.scene)
+        self.start()
+        obs.capture.complete(scene())
+        obs.present(self.frame, self.varied)
+        self.assertIsNone(obs.scene)
+        varied = self.varied[::-1]
+        obs.capture.complete(scene())
+        obs.present(self.frame, varied)
+        self.assertEqual((obs.scene, obs.data['sceneOrdinal']), (varied, 2))
+        obs.capture.complete(scene())
+        obs.present(self.frame, self.varied[4:] + self.varied[:4])
+        self.assertEqual((obs.scene, obs.data['sceneOrdinal']), (varied, 2))
+        for key, value in [('width', 1280), ('height', 720), ('status', 5), ('blitStatus', 5)]:
+            obs.capture.complete(scene())
+            with self.assertRaisesRegex(ValueError, 'invalid scene frame'):
+                obs.present({**self.frame, key: value}, varied)
 
     def test_initialization(self):
         self.tracker.complete(scene())

@@ -155,6 +155,16 @@ Apple's [buffer-backed texture contract](https://developer.apple.com/documentati
 
 The Objective-C bridge exposes same-device `MTLEvent` objects. It forwards [signals](https://developer.apple.com/documentation/metal/mtlcommandbuffer/encodesignalevent%28_%3Avalue%3A%29) and [waits](https://developer.apple.com/documentation/metal/mtlcommandbuffer/encodewaitforevent%28_%3Avalue%3A%29) between passes to the graphics backend, retaining the event until completion. A wait can use a signal earlier in the same command buffer or one already submitted on another queue. The synchronous launcher rejects waits requiring a future submission. Cross-device shared events and notification handlers remain unsupported.
 
+## Graphics through the same launcher
+
+The [GravityMark observer](../tests/general_graphics.py) runs a complete Metal pass through the same `runner.main` entry as `congeal.py`. It uses the ARM64 slice, bundled Tellusim library and resources from the [original 1.89 app](../GRAVITYMARK.md). Provide an unmodified copy and a new output directory. The test selects the explicit MSL 2.3 ceiling, a 5120 MiB buffer budget and 16384 texture handles. Use a GPU and host with sufficient free memory. Close other GPU tests before this run.
+
+```powershell
+python -I -B tests/general_graphics.py --app '.\GravityMark_1.89.app' --gpu 4060 --native-imports --save target/gravitymark/general
+```
+
+The observer checks the input hashes and embedded ARM64 code pages. It requires a 1920 × 1080 Metal pass with temporal antialiasing, one million asteroids, compute work, indirect draws, depth and multiple color targets. It checks the guest's frame times against presentation timestamps and reads the result from the application's own completion message. `execution.json` is the launcher's report. A successful run also writes `summary.json` and a lossless `scene.png` from the first qualifying scene readback. A loading screen, a title over a black center or an incomplete pass cannot supply a score.
+
 ## Independent smoke test
 
 The event test signals a value above 32 bits, then submits a lower value on another queue and waits for the earlier value. The storage test independently checks the 1024 × 512 RGBA8Uint result with a 4096-byte pitch. This uses the same layout and storage mismatch observed in a 7.1.2 Path Tracer run.

@@ -223,9 +223,12 @@ class Output(bytearray):
 
 
 class Launcher:
-    def __init__(self, program, options):
+    def __init__(self, program, options, *, observer=None):
         self.program = program
         self.options = options
+        # In-process validation harnesses can observe the normal launch
+        # without supplying an alternate loader, resource map or execution loop.
+        self.observer = observer
         self.libcxx = None if options.no_libcxx or not CXX.is_file() else CXX
         self.started = time.monotonic()
         self.deadline = self.started + options.timeout
@@ -334,8 +337,12 @@ class Launcher:
             vm.metal_abi.texture_handle_limit = options.texture_handles
             vm.metal_abi.heap_limit = 1 << 30
             vm.metal_abi.inherit_linear_storage = options.inherit_linear_storage
+            if self.observer is not None:
+                self.observer.started(vm)
             code = vm.main(args) & 255
             system.check_exit()
+            if self.observer is not None:
+                self.observer.finished(vm, code)
             if vm.encoder.frame:
                 data = vm.encoder.frame
                 record['frameSha256'] = hashlib.sha256(data).hexdigest()
@@ -429,7 +436,7 @@ def parser():
     return p
 
 
-def main(argv=None):
+def main(argv=None, *, observer=None):
     args = list(sys.argv[1:] if argv is None else argv)
     split = args.index('--') if '--' in args else len(args)
     p = parser()
@@ -487,7 +494,7 @@ def main(argv=None):
             require(not output.is_symlink() and (not dest.exists() or (
                 dest.is_file() and dest.stat().st_nlink == 1)), 'output file alias')
             dest.parent.mkdir(parents=True, exist_ok=True)
-        return Launcher(program, opts).execute(guest)
+        return Launcher(program, opts, observer=observer).execute(guest)
     except Exception as exc:
         print('Congeal | ' + diagnostic(exc), file=sys.stderr)
         return 125
