@@ -93,6 +93,26 @@ The tested Xcode 16.4 set produced the same 1920 × 1080 image with MSL 2.3 and 
 
 The [local validation summary](Geekbench-Metal.json) includes SHA-256 digests of the macOS archives, ARM64 executables, workload files and runtime components. All three tested versions listed the selected RTX 4060 Laptop GPU and exited with code 0 in device enumeration mode.
 
+**7.1.2 completed all eleven [GPU workloads](https://www.geekbench.com/blog/2026/07/geekbench-7/)** in a local offline run. The original macOS CLI launched its bundled ARM64 worker. The worker completed 14,249 Metal command buffers and 347,183 dispatches, with 6,821 compute pipelines and 1,370 accepted MSL 2.3 library requests across 15 distinct sources. The run recorded 1,640 synchronized readbacks with no pipeline failures or MSL version fallback. The guest reached result handling, attempted a network request and exited with code 255. No score was obtained or submitted.
+
+The first attempt stopped at the start of Path Tracer. A shared texture request used a managed buffer. The completed run enabled [storage inheritance](#linear-texture-storage-and-events) and recorded one adjustment for one buffer-backed texture. The guest wrote 44,040,192 bytes through linear texture region updates. A [separate synthetic test](#independent-smoke-test) verifies the storage and pixel layout against a CPU calculation. Coverage of the commercial workload cannot establish native numerical parity.
+
+| 7.1.2 workload | Dispatches | Hashed buffers | Elapsed seconds | Backend seconds |
+| --- | ---: | ---: | ---: | ---: |
+| Background Blur | 39,020 | 200 | 309.860 | 11.313 |
+| Face Tracking | 54,370 | 220 | 365.328 | 15.556 |
+| Super Resolution | 151,866 | 20 | 818.062 | 47.122 |
+| Horizon Detection | 3,043 | 60 | 73.266 | 4.154 |
+| Photo Filter | 3,441 | 160 | 233.234 | 4.752 |
+| Video Filter | 2,321 | 800 | 229.438 | 2.650 |
+| RAW | 3,586 | 20 | 64.234 | 4.070 |
+| Feature Matching | 11,347 | 100 | 371.766 | 6.081 |
+| Path Tracer | 1,876 | 20 | 173.531 | 2.102 |
+| Particle Physics | 21,444 | 20 | 976.000 | 4.634 |
+| Fluid Simulation | 54,869 | 20 | 1,019.594 | 8.464 |
+
+The full launcher run took 4,648.797 seconds including startup and shutdown. The 110.898 backend seconds cover synchronous record, commit and wait calls. The rest includes guest CPU execution, bridge work, shader preparation, transfers, hashing and 60 seconds of guest sleep. Rows span consecutive workload announcements through the result announcement. These timings include a partially warm cache and concurrent host activity. They are unsuitable for ranking GPUs.
+
 Two runs of **6.7.1** each reached result handling after all [eight compute workloads](https://www.geekbench.com/doc/geekbench6-gpu-compute-workloads.pdf). Each completed 6,306 Metal command buffers and 34,550 dispatches. The bridge accepted 896 runtime library requests across 12 distinct source hashes with no pipeline failures or language version fallback. The guest then tried to upload results. Its worker and parent returned 255 after the offline error. No official score is available.
 
 The two runs used the stock Unicorn wheel and the optional vector engine. All 3,291 managed upload records matched, as did inline compute data in all 3,699 submissions with inline bindings. The dispatch grids matched in 5,528 of 6,066 compute submissions. Of 660 synchronized buffers, 540 matched byte for byte by hash. Differences occurred in Horizon Detection, Feature Matching and Particle Physics. A separate repeat using the same vector engine also produced different hashes. The comparison intentionally fails on these differences. The cause is unresolved. Native numerical parity has not been established. The timings include hashing, warm caches and concurrent host activity.
@@ -130,6 +150,14 @@ The [integration harness](../tests/geekbench.py) verifies the original parent, w
 python.exe -I -B tests/geekbench.py $app --gpu 4060
 python.exe -I -B tests/geekbench.py $app --gpu 4060 --benchmark --timeout 36000 --progress 60 --save target/verified.json
 python.exe -I -B tests/verify_geekbench.py $app target/verified.json
+```
+
+The 7.1.2 coverage run used the optional vector engine and native imports. After [building the optional engine](#optional-cpu-acceleration), point `LIBUNICORN_PATH` at its directory and select a new report filename. These options leave the guest's own `--gpu Metal` command unchanged.
+
+```powershell
+$app = '.\Geekbench 7.app'
+python.exe -I -B tests/geekbench.py $app --gpu 4060 --benchmark --native-imports --inherit-linear-storage --digest-readbacks --timeout 36000 --progress 60 --save target/metal7.json
+python.exe -I -B tests/verify_geekbench.py $app target/metal7.json --timings --geometry
 ```
 
 The last command rechecks the saved counters, dispatch boundaries and digests against local files without executing the guest again. Add `--engine target/guest-engine/vectors/unicorn.dll` to check an optional vector engine build. For a run with `--native-imports`, pass `--native-bridge` with the path to the matching helper under `pebble-lab/build`. A second report can use `--second-engine` and `--second-native-bridge`. Keep the original binaries for verification. The check cannot authenticate a report.

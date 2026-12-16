@@ -1,17 +1,17 @@
 {
-  "schema": 1,
+  "schema": 2,
   "host": "Windows x64",
   "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
   "backend": "Vulkan",
   "guest": "macOS ARM64",
   "guestNetwork": false,
   "score": null,
-  "backendSha256": "444fff52595daf22efc4200afbf5fbc7052463b68ab6fb1500decd22ff41fc20",
   "libcxxSha256": "8efb4eeb3f8dc067cc2b78822d1c2112c57dce875ebb34ea297b3df21c01b3ae",
   "engine": "Unicorn 2.1.4",
   "engineSha256": {
     "vectors": "8e74f79b003d7e5d1739be8d4971a4e5b9185c2939d862399554edbe8662d4e8",
-    "wheel": "010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1"
+    "wheel": "010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1",
+    "wide": "b823b698ad76f8293d921e627c031fdb33b2cb62b1295faace7afa361ca46047"
   },
   "packages": {
     "6.7.1": {
@@ -28,7 +28,12 @@
       "deviceList": {
         "outcome": "device-listed",
         "exitCode": 0,
-        "dispatches": 0
+        "dispatches": 0,
+        "engine": "wide",
+        "runtimeRevision": "0179a19956dc9596723c987ad51e2f7c7ad4a079",
+        "backendSha256": "57ef567b68750cfe2de84f637a1bf9972576dc3cc437aa728e7ee43b70ee54f6",
+        "nativeImportsSha256": "48186070e65c021e025249f5f0bf0ac8fd3362eddb403c5cb87589846e5a0dc1",
+        "initialized": 240
       }
     },
     "7.1.0": {
@@ -45,7 +50,12 @@
       "deviceList": {
         "outcome": "device-listed",
         "exitCode": 0,
-        "dispatches": 0
+        "dispatches": 0,
+        "engine": "wide",
+        "runtimeRevision": "0179a19956dc9596723c987ad51e2f7c7ad4a079",
+        "backendSha256": "57ef567b68750cfe2de84f637a1bf9972576dc3cc437aa728e7ee43b70ee54f6",
+        "nativeImportsSha256": "48186070e65c021e025249f5f0bf0ac8fd3362eddb403c5cb87589846e5a0dc1",
+        "initialized": 570
       }
     },
     "7.1.2": {
@@ -62,7 +72,12 @@
       "deviceList": {
         "outcome": "device-listed",
         "exitCode": 0,
-        "dispatches": 0
+        "dispatches": 0,
+        "engine": "wide",
+        "runtimeRevision": "0179a19956dc9596723c987ad51e2f7c7ad4a079",
+        "backendSha256": "57ef567b68750cfe2de84f637a1bf9972576dc3cc437aa728e7ee43b70ee54f6",
+        "nativeImportsSha256": "48186070e65c021e025249f5f0bf0ac8fd3362eddb403c5cb87589846e5a0dc1",
+        "initialized": 570
       }
     }
   },
@@ -94,7 +109,8 @@
       "managedUploadBytes": 7069917348,
       "managedReadbackBytes": 4535078080,
       "hashedBuffers": 660,
-      "managedSha256": "aabcb32c16666384c460181a6d566c6b4f475daa50d53aa2e469798e61af004e"
+      "managedSha256": "aabcb32c16666384c460181a6d566c6b4f475daa50d53aa2e469798e61af004e",
+      "backendSha256": "444fff52595daf22efc4200afbf5fbc7052463b68ab6fb1500decd22ff41fc20"
     },
     {
       "version": "6.7.1",
@@ -123,7 +139,213 @@
       "managedUploadBytes": 7069917348,
       "managedReadbackBytes": 4535078080,
       "hashedBuffers": 660,
-      "managedSha256": "a04ab6bef9a1a970ff3cdad84ebf32d3ba0d962c01554113ef75068d10ebbfe5"
+      "managedSha256": "a04ab6bef9a1a970ff3cdad84ebf32d3ba0d962c01554113ef75068d10ebbfe5",
+      "backendSha256": "444fff52595daf22efc4200afbf5fbc7052463b68ab6fb1500decd22ff41fc20"
+    },
+    {
+      "version": "7.1.2",
+      "engine": "wide",
+      "runtimeRevision": "8af006177ae444e3086e291c892fb7c2fd7093d2",
+      "outcome": "workloads-complete-offline",
+      "reachedResults": true,
+      "deniedNetworkCalls": 1,
+      "guestExitCode": 255,
+      "score": null,
+      "elapsedSeconds": 4648.797,
+      "backendSha256": "57ef567b68750cfe2de84f637a1bf9972576dc3cc437aa728e7ee43b70ee54f6",
+      "nativeImportsSha256": "48186070e65c021e025249f5f0bf0ac8fd3362eddb403c5cb87589846e5a0dc1",
+      "backendSeconds": 110.897994,
+      "sleepSeconds": 60.0,
+      "submissions": 14249,
+      "backendBatches": 23797,
+      "dispatches": 347183,
+      "directInvocations": 377698407247,
+      "indirectGridDispatches": 0,
+      "cpuEncodedIndirectDispatches": 0,
+      "computePipelines": 6821,
+      "pipelineFailures": 0,
+      "mslVersions": {
+        "2.3": 1370
+      },
+      "acceptedLibraries": 1370,
+      "distinctSources": 15,
+      "diskCacheHits": 12,
+      "versionFallbacks": 0,
+      "managedUploadBytes": 25535213432,
+      "managedReadbackBytes": 19320229320,
+      "hashedBuffers": 1640,
+      "managedSha256": "22afe6ab686ef00826166386751964680cca0a5365b6224bc0f888487a76a654",
+      "nativeMathCalls": 93568443,
+      "nativeAllocatorCalls": 15185757,
+      "metalEvents": 0,
+      "eventSignals": 0,
+      "eventWaits": 0,
+      "linearTextures": 1,
+      "linearSynchronizations": 0,
+      "inheritLinearStorage": true,
+      "linearStorageOverrides": 1,
+      "linearWritesBytes": 44040192,
+      "linearReadsBytes": 0,
+      "peakBufferBytes": 911347712,
+      "peakLargeAllocationBytes": 765001728,
+      "largestLargeRequestBytes": 764965248,
+      "largeAllocationFailures": 0,
+      "workloads": [
+        {
+          "workload": "Background Blur",
+          "dispatches": 39020,
+          "directInvocations": 10470042474,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 309.86,
+          "backendSeconds": 11.312537,
+          "sleepSeconds": 5.0,
+          "backendBatches": 1912,
+          "linearTextures": 0,
+          "computePipelines": 575,
+          "hashedBuffers": 200,
+          "submissions": 1912
+        },
+        {
+          "workload": "Face Tracking",
+          "dispatches": 54370,
+          "directInvocations": 38917498423,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 365.328,
+          "backendSeconds": 15.556356,
+          "sleepSeconds": 5.0,
+          "backendBatches": 3410,
+          "linearTextures": 0,
+          "computePipelines": 1546,
+          "hashedBuffers": 220,
+          "submissions": 2478
+        },
+        {
+          "workload": "Super Resolution",
+          "dispatches": 151866,
+          "directInvocations": 53697771830,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 818.062,
+          "backendSeconds": 47.122137,
+          "sleepSeconds": 5.0,
+          "backendBatches": 4932,
+          "linearTextures": 0,
+          "computePipelines": 323,
+          "hashedBuffers": 20,
+          "submissions": 3952
+        },
+        {
+          "workload": "Horizon Detection",
+          "dispatches": 3043,
+          "directInvocations": 61488763643,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 73.266,
+          "backendSeconds": 4.154159,
+          "sleepSeconds": 5.0,
+          "backendBatches": 2801,
+          "linearTextures": 0,
+          "computePipelines": 132,
+          "hashedBuffers": 60,
+          "submissions": 721
+        },
+        {
+          "workload": "Photo Filter",
+          "dispatches": 3441,
+          "directInvocations": 34186108282,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 233.234,
+          "backendSeconds": 4.751782,
+          "sleepSeconds": 5.0,
+          "backendBatches": 1588,
+          "linearTextures": 0,
+          "computePipelines": 388,
+          "hashedBuffers": 160,
+          "submissions": 624
+        },
+        {
+          "workload": "Video Filter",
+          "dispatches": 2321,
+          "directInvocations": 3117097842,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 229.438,
+          "backendSeconds": 2.649594,
+          "sleepSeconds": 5.0,
+          "backendBatches": 260,
+          "linearTextures": 0,
+          "computePipelines": 883,
+          "hashedBuffers": 800,
+          "submissions": 220
+        },
+        {
+          "workload": "RAW",
+          "dispatches": 3586,
+          "directInvocations": 36985431454,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 64.234,
+          "backendSeconds": 4.0704,
+          "sleepSeconds": 5.0,
+          "backendBatches": 1981,
+          "linearTextures": 0,
+          "computePipelines": 293,
+          "hashedBuffers": 20,
+          "submissions": 981
+        },
+        {
+          "workload": "Feature Matching",
+          "dispatches": 11347,
+          "directInvocations": 43193974471,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 371.766,
+          "backendSeconds": 6.081239,
+          "sleepSeconds": 5.0,
+          "backendBatches": 3177,
+          "linearTextures": 0,
+          "computePipelines": 2198,
+          "hashedBuffers": 100,
+          "submissions": 2269
+        },
+        {
+          "workload": "Path Tracer",
+          "dispatches": 1876,
+          "directInvocations": 2652467118,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 173.531,
+          "backendSeconds": 2.102025,
+          "sleepSeconds": 5.0,
+          "backendBatches": 343,
+          "linearTextures": 1,
+          "computePipelines": 342,
+          "hashedBuffers": 20,
+          "submissions": 323
+        },
+        {
+          "workload": "Particle Physics",
+          "dispatches": 21444,
+          "directInvocations": 22111322154,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 976.0,
+          "backendSeconds": 4.633712,
+          "sleepSeconds": 5.0,
+          "backendBatches": 747,
+          "linearTextures": 0,
+          "computePipelines": 48,
+          "hashedBuffers": 20,
+          "submissions": 103
+        },
+        {
+          "workload": "Fluid Simulation",
+          "dispatches": 54869,
+          "directInvocations": 70877929556,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 1019.594,
+          "backendSeconds": 8.464053,
+          "sleepSeconds": 5.0,
+          "backendBatches": 2646,
+          "linearTextures": 0,
+          "computePipelines": 93,
+          "hashedBuffers": 20,
+          "submissions": 666
+        }
+      ]
     }
   ],
   "comparison671": {
@@ -242,5 +464,27 @@
         "requestedThreads": [1093140522, 1617428522]
       }
     ]
+  },
+  "strictStorage712": {
+    "engine": "vectors",
+    "runtimeRevision": "dee8a1ffecb89c5a90b94791d0e6db13db04f24e",
+    "backendSha256": "57ef567b68750cfe2de84f637a1bf9972576dc3cc437aa728e7ee43b70ee54f6",
+    "outcome": "incomplete",
+    "score": null,
+    "elapsedSeconds": 3254.984,
+    "completedWorkloads": 8,
+    "blockedWorkload": "Path Tracer",
+    "dispatches": 269034,
+    "directInvocations": 280733250199,
+    "linearTexture": {
+      "width": 1024,
+      "height": 512,
+      "pixelFormat": 73,
+      "storageMode": 0,
+      "usage": 3,
+      "pitch": 4096,
+      "bufferMode": 1
+    },
+    "pipelineFailures": 0
   }
 }

@@ -1,0 +1,89 @@
+"""Validate public coverage totals and the documentation table without commercial inputs."""
+import json
+import math
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'tests'))
+from geekbench import INPUTS, PARENT, WORKLOADS, check
+
+
+def digest(value):
+    check(isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value), 'invalid digest')
+
+
+def verify_public(doc, markdown):
+    check(doc['schema'] == 2 and doc['backend'] == 'Vulkan' and doc['guestNetwork'] is False
+          and doc['score'] is None, 'wrong coverage summary mode')
+    digest(doc['libcxxSha256'])
+    for value in doc['engineSha256'].values():
+        digest(value)
+    check(set(doc['packages']) == set(INPUTS), 'missing package')
+    for version, package in doc['packages'].items():
+        digest(package['archiveSha256'])
+        check(package['resourcesSha256'] == INPUTS[version] and package['parentArm64Sha256'] == PARENT[version],
+              'input digests disagree')
+        listing = package['deviceList']
+        check(listing['outcome'] == 'device-listed' and listing['exitCode'] == listing['dispatches'] == 0,
+              'invalid list result')
+    runs = doc['runs']
+    check(runs, 'missing runs')
+    for item in [*runs, doc['strictStorage712'], *(p['deviceList'] for p in doc['packages'].values())]:
+        check(item['engine'] in doc['engineSha256'] and re.fullmatch(r'[a-f0-9]{40}', item['runtimeRevision']),
+              'missing runtime identity')
+        digest(item['backendSha256'])
+        if 'nativeImportsSha256' in item:
+            digest(item['nativeImportsSha256'])
+    for run in runs:
+        check(run['outcome'] == 'workloads-complete-offline' and run['reachedResults'] is True
+              and run['score'] is None and run['deniedNetworkCalls'] > 0 and run['guestExitCode'] == 255,
+              'invalid offline outcome')
+        check(0 < run['submissions'] <= run['backendBatches'] and run['computePipelines'] > 0
+              and run['acceptedLibraries'] == sum(run['mslVersions'].values()) > 0
+              and run['versionFallbacks'] == run['pipelineFailures'] == 0, 'missing GPU coverage')
+        digest(run['managedSha256'])
+        if 'workloads' not in run:
+            continue  # The original two log files predate exact workload timings.
+        workloads = run['workloads']
+        check([w['workload'] for w in workloads] == WORKLOADS[run['version']], 'unexpected workload order')
+        for k in ('dispatches', 'directInvocations', 'indirectGridDispatches', 'hashedBuffers', 'linearTextures',
+                  'backendBatches', 'computePipelines', 'submissions'):
+            check(all(type(w[k]) is int and w[k] >= 0 for w in workloads)
+                  and sum(w[k] for w in workloads) == run[k], 'invalid aggregate ' + k)
+        check(all(w['dispatches'] > 0 and w['hashedBuffers'] > 0 and w['elapsedSeconds'] + .00101 >=
+                  w['backendSeconds'] + w['sleepSeconds'] >= 0 for w in workloads), 'incomplete GPU stage')
+        check(math.isclose(sum(w['backendSeconds'] for w in workloads), run['backendSeconds'], abs_tol=.00001)
+              and sum(w['elapsedSeconds'] for w in workloads) <= run['elapsedSeconds'] + .01,
+              'invalid aggregate timing')
+        overrides = run['linearStorageOverrides']
+        check(0 <= overrides <= run['linearTextures'] and (not overrides or run['inheritLinearStorage']),
+              'invalid texture policy')
+    comparison = doc['comparison671']
+    a, b = (runs[i] for i in comparison['runs'])
+    rows = comparison['workloads']
+    check(a['version'] == b['version'] == '6.7.1' and [r['workload'] for r in rows] == WORKLOADS['6.7.1']
+          and a['dispatches'] == b['dispatches'] == sum(row['dispatches'] for row in rows)
+          and a['hashedBuffers'] == b['hashedBuffers'] == comparison['totals']['readbacks'][1]
+          and (a['managedSha256'] == b['managedSha256']) == comparison['readbackDigestMatches'],
+          'comparison differs from measured totals')
+    for key, totals in comparison['totals'].items():
+        check([sum(row[key][j] for row in rows) for j in range(2)] == totals, 'comparison total ' + key)
+    strict = doc['strictStorage712']
+    check(strict['outcome'] == 'incomplete' and strict['completedWorkloads'] == 8
+          and strict['blockedWorkload'] == 'Path Tracer' and strict['score'] is None, 'invalid strict run')
+    first = next(run for run in runs if run['version'] == '7.1.2')
+    for w in first['workloads']:
+        line = (f"| {w['workload']} | {w['dispatches']:,} | {w['hashedBuffers']:,} | "
+                f"{w['elapsedSeconds']:,.3f} | {w['backendSeconds']:,.3f} |")
+        check(line in markdown.splitlines(), 'documentation workload differs from summary')
+
+
+if __name__ == '__main__':
+    raw = (ROOT/'docs/Geekbench-Metal.json').read_text(encoding='utf-8')
+    check(not re.search(r'[@/\\]|(?:password|username|hostname|stdout|cmdline|privateKey|https?)', raw, re.I),
+          'review the summary for private fields')
+    data = json.loads(raw)
+    verify_public(data, (ROOT/'docs/Launcher.md').read_text(encoding='utf-8'))
+    print('PASS', len(data['packages']), 'packages,', len(data['runs']), 'offline runs and workload table')
