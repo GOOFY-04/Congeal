@@ -132,7 +132,7 @@ python.exe -I -B tests/geekbench.py $app --gpu 4060 --benchmark --timeout 36000 
 python.exe -I -B tests/verify_geekbench.py $app target/verified.json
 ```
 
-The last command rechecks the saved counters, dispatch boundaries and digests against local files without executing the guest again. Add `--engine target/guest-engine/vectors/unicorn.dll` to check an optional vector engine build. Keep your original backend and guest library for verification. The check cannot authenticate a report.
+The last command rechecks the saved counters, dispatch boundaries and digests against local files without executing the guest again. Add `--engine target/guest-engine/vectors/unicorn.dll` to check an optional vector engine build. For a run with `--native-imports`, pass `--native-bridge` with the path to the matching helper under `pebble-lab/build`. A second report can use `--second-engine` and `--second-native-bridge`. Keep the original binaries for verification. The check cannot authenticate a report.
 
 Add `--timings` to the verifier for recent benchmark reports. The measurement runs from each recognized workload line to the next one or to the results line. The harness stores only the matching byte offsets. The elapsed interval includes CPU emulation, compilation, transfers, guest delays and work on the graphics backend. `backendSeconds` includes recording, submission and synchronous waiting on the host. `sleepSeconds` measures host time spent sleeping for the guest scheduler. These timings do not give GPU-only time or an official score. The verifier also shows the number of Vulkan batches, compute pipelines created and linear textures created per interval.
 

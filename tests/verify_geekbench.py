@@ -359,10 +359,12 @@ def compare_readbacks(first, second):
     return left['hashedBuffers'], left['managedSha256']
 
 
-def check_imports(runtime):
+def check_imports(runtime, bridge=None):
     """Accept older traces only when none of the new fields are present."""
     processes = runtime['processes']
     digest = runtime.get('nativeImportsSha256')
+    if bridge is not None:
+        check(digest and sha256(bridge) == digest, 'native import bridge changed or not used')
     fields = ('nativeImports', 'nativeMathCalls', 'nativeAllocatorCalls')
     if 'nativeImportsSha256' not in runtime and not any(k in p for p in processes for k in fields):
         return
@@ -387,7 +389,7 @@ def check_linear_storage(processes):
               and (enabled or count == 0), 'invalid linear storage override')
 
 
-def verify(data, app, backend, library, engine=None):
+def verify(data, app, backend, library, engine=None, bridge=None):
     test, runtime = data['check'], data['execution']
     version = test['version']
     verify_inputs(app/'Contents', version)
@@ -399,7 +401,7 @@ def verify(data, app, backend, library, engine=None):
         check(runtime['engineSha256'] == sha256(engine), 'ARM64 engine changed')
     check(runtime['status'] == 'guest-exited' and 'stop' not in runtime, 'guest stopped')
     parent, worker = runtime['processes']
-    check_imports(runtime)
+    check_imports(runtime, bridge)
     check_linear_storage(runtime['processes'])
     code = runtime['exitCode']
     check(type(code) is int and 0 <= code <= 255 and parent['childExitCodes'] == [code]
@@ -415,6 +417,12 @@ def verify(data, app, backend, library, engine=None):
     check(all(p['architecture'] == 'arm64' and p['linkedSha256'] == [link]
               and p['enteredMain'] and 'stop' not in p for p in (parent, worker)),
           'wrong guest runtime')
+    for proc in (parent, worker):
+        if 'libraryInitializers' in proc or 'transitiveLibraries' in proc:
+            check(proc.get('linkedLibraries') == 1 and proc.get('transitiveLibraries') == 0
+                  and type(proc.get('libraryInitializers')) is int and proc['libraryInitializers'] >= 0
+                  and proc['libraryInitializers'] + proc['initializers'] == proc['initialized'],
+                  'guest library or constructor counts differ')
     check(worker['deviceEnumerations'] > 0 and worker['device'] == test['device']
           and test['device'] and worker['dispatches'] == test['gpuDispatches'], 'missing device')
     check(test['score'] is None, 'an offline coverage record must not claim a score')
@@ -462,16 +470,20 @@ def main():
     p.add_argument('--backend', type=Path, default=ROOT/'target/release/reverse_molten.dll')
     p.add_argument('--library', type=Path, default=ROOT/'pebble-lab/build/libc++.1.dylib')
     p.add_argument('--engine', type=Path, help='optionally check the exact engine DLL')
+    p.add_argument('--native-bridge', type=Path, help='check the exact native import helper DLL')
     p.add_argument('--compare-readbacks', type=Path, help='also verify a second run and compare GPU readbacks')
     p.add_argument('--geometry', action='store_true', help='show requested direct thread counts per workload')
     p.add_argument('--timings', action='store_true', help='show measured intervals between workload messages')
     p.add_argument('--second-engine', type=Path, help='optionally check the second engine DLL')
+    p.add_argument('--second-native-bridge', type=Path, help='check the second native import helper DLL')
     args = p.parse_args()
     if args.second_engine and not args.compare_readbacks:
         p.error('--second-engine requires --compare-readbacks')
+    if args.second_native_bridge and not args.compare_readbacks:
+        p.error('--second-native-bridge requires --compare-readbacks')
     try:
         data = json.loads(args.report.read_text(encoding='utf-8'))
-        verify(data, args.app, args.backend, args.library, args.engine)
+        verify(data, args.app, args.backend, args.library, args.engine, args.native_bridge)
         if args.timings:
             timings = workload_timings(data)
             check(timings, 'no captured workload offsets')
@@ -489,7 +501,7 @@ def main():
         if args.compare_readbacks:
             check(not args.report.samefile(args.compare_readbacks), 'same report supplied twice')
             other = json.loads(args.compare_readbacks.read_text(encoding='utf-8'))
-            verify(other, args.app, args.backend, args.library, args.second_engine)
+            verify(other, args.app, args.backend, args.library, args.second_engine, args.second_native_bridge)
             for stage in record_comparison(data, other):
                 if not stage['aligned']:
                     print(stage['workload'], 'readbacks do not align', flush=True)

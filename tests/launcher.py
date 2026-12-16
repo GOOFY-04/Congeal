@@ -647,6 +647,16 @@ class BenchmarkTests(unittest.TestCase):
         check_imports(dict(processes=[slow, slow]))
         record = dict(processes=[fast, fast], nativeImportsSha256='a'*64)
         check_imports(record)
+        with tempfile.TemporaryDirectory() as tmp:
+            dll = Path(tmp)/'bridge.dll'
+            dll.write_bytes(b'test file')
+            measured = dict(record, nativeImportsSha256=hashlib.sha256(dll.read_bytes()).hexdigest())
+            check_imports(measured, dll)
+            dll.write_bytes(b'changed file')
+            with self.assertRaisesRegex(ValueError, 'bridge changed'):
+                check_imports(measured, dll)
+            with self.assertRaisesRegex(ValueError, 'not used'):
+                check_imports(dict(processes=[slow, slow]), dll)
         for bad in (dict(processes=[slow, {}]), dict(processes=[fast]),
                     dict(processes=[dict(slow, nativeMathCalls=1)]),
                     dict(record, nativeImportsSha256=None), dict(record, nativeImportsSha256='abc'),
