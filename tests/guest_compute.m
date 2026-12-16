@@ -161,6 +161,7 @@ __attribute__((objc_root_class))
 - (void)getBytes:(void *)bytes bytesPerRow:(Size)pitch bytesPerImage:(Size)image
       fromRegion:(Region)region mipmapLevel:(Size)level slice:(Size)slice;
 - (void)setTexture:(id)texture atIndex:(Size)index;
+- (void)setTextures:(const id *)textures withRange:(Range)range;
 - (id)newComputePipelineStateWithFunction:(id)fn error:(id *)error;
 - (void)didModifyRange:(Range)range;
 - (id)commandBuffer;
@@ -177,8 +178,10 @@ __attribute__((objc_root_class))
 - (void)concurrentDispatchThreads:(Grid)grid threadsPerThreadgroup:(Grid)threads;
 - (void)setBarrier;
 - (void)useResource:(id)resource usage:(Size)usage;
+- (void)useResources:(const id *)resources count:(Size)n usage:(Size)usage;
 - (void)executeCommandsInBuffer:(id)buffer withRange:(Range)range;
 - (void)setBuffer:(id)b offset:(Size)n atIndex:(Size)slot;
+- (void)setBuffers:(const id *)buffers offsets:(const Size *)offsets withRange:(Range)range;
 - (void)dispatchThreadgroups:(Grid)groups threadsPerThreadgroup:(Grid)threads;
 - (void)dispatchThreads:(Grid)grid threadsPerThreadgroup:(Grid)threads;
 - (void)setThreadgroupMemoryLength:(Size)length atIndex:(Size)index;
@@ -284,8 +287,17 @@ static int reduction_order(id dev) {
         id cmd = [queue commandBuffer];
         id enc = [cmd computeCommandEncoder];
         [enc setComputePipelineState:pso];
-        [enc setBuffer:input offset:0 atIndex:0];
-        [enc setBuffer:output offset:0 atIndex:1];
+        if (width == 32) {
+            [enc setBuffer:input offset:0 atIndex:0];
+            [enc setBuffer:output offset:0 atIndex:1];
+        } else {
+            id inputs[] = {input, output};
+            Size offsets[] = {0, 0};
+            [enc useResources:inputs count:2 usage:3];
+            [enc setBuffers:inputs offsets:offsets withRange:(Range){0,2}];
+            inputs[0] = 0;
+            offsets[1] = 256;
+        }
         [enc dispatchThreads:(Grid){1024,1,1} threadsPerThreadgroup:(Grid){width,1,1}];
         [enc endEncoding];
         id blit = [cmd blitCommandEncoder];
@@ -349,7 +361,7 @@ static int threadgroups(id dev) {
     [enc setThreadgroupMemoryLength:256 atIndex:0];
     [enc dispatchThreadgroups:(Grid){2,1,1} threadsPerThreadgroup:(Grid){64,1,1}];
     [enc setComputePipelineState:partial];
-    [enc setBuffer:buf offset:512 atIndex:0];
+    [enc setBuffers:&buf offsets:(Size[]){512} withRange:(Range){0,1}];
     [enc setThreadgroupMemoryLength:256 atIndex:0];
     [enc dispatchThreads:(Grid){131,1,1} threadsPerThreadgroup:(Grid){64,1,1}];
     [enc endEncoding];
@@ -458,8 +470,9 @@ static int linear_compute(id dev) {
     id cmd = [q commandBuffer];
     id enc = [cmd computeCommandEncoder];
     [enc setComputePipelineState:pso];
-    [enc setTexture:src atIndex:0];
-    [enc setTexture:dst atIndex:1];
+    id images[] = {src, dst};
+    [enc useResources:images count:2 usage:3];
+    [enc setTextures:images withRange:(Range){0,2}];
     [enc dispatchThreadgroups:(Grid){1,1,1} threadsPerThreadgroup:(Grid){8,8,1}];
     [enc endEncoding];
     [src release]; // Deferred until commit, including the CPU uploads.

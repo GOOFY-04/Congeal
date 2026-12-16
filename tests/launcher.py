@@ -1054,6 +1054,65 @@ class IndirectTests(unittest.TestCase):
         self.assertEqual(([r.op for r in after], count), ([21, 21], 0))
 
 
+class BindingRangeTests(unittest.TestCase):
+    def setUp(self):
+        self.state = dict(device=1, encoder=20, records=[], uniforms={}, data=[], computeBindings={},
+                          buffers={}, textures={}, samplers={})
+        self.refs = []
+        self.data = {32: struct.pack('<3Q', 4, 0, 5), 64: struct.pack('<3Q', 16, 99, 32)}
+        self.resources = {4: dict(device=1, length=64), 5: dict(device=1, length=64)}
+        vm = SimpleNamespace(objects={20: ('MTLComputeCommandEncoder', 10, 1)},
+                             uc=SimpleNamespace(mem_read=lambda p, n: self.data[p][:n]),
+                             ref=lambda p, n: self.refs.append((p, n)) or p,
+                             handle=lambda p, kind: self.state if p == 10 else self.resources[p],
+                             pipeline=SimpleNamespace(native=lambda p: p+300),
+                             metal_abi=SimpleNamespace(buffers={4: dict(handle=104), 5: dict(handle=105)},
+                                                       textures={4: 204, 5: 205}))
+        vm.objects.update({k: ('MTLBuffer', v, 1) for k, v in self.resources.items()})
+        self.enc = EncoderABI(vm)
+        self.enc.active[10] = set()
+
+    def test_ranged_resources_preserve_indices_and_unbind(self):
+        for stage, opcodes in [('', (12, 15, 16)), ('Vertex', (23, 26, 27)), ('Fragment', (28, 31, 32))]:
+            if stage:
+                self.enc.vm.objects[20] = ('MTLRenderCommandEncoder', 10, 1)
+            for (suffix, args, base), opcode in zip((
+                    ('Buffers:offsets:withRange:', (32, 64, 7, 3), 100),
+                    ('Textures:withRange:', (32, 7, 3), 200),
+                    ('SamplerStates:withRange:', (32, 7, 3), 300)), opcodes):
+                self.assertEqual(self.enc.send(20, 'set'+stage+suffix, args), 0)
+                encoded = self.state['records'][-3:]
+                self.assertEqual([(r.op, r.slot, r.a) for r in encoded],
+                                 [(opcode, 7, base+4), (opcode, 8, None), (opcode, 9, base+5)])
+                if base == 100:
+                    self.assertEqual([r.args[0] for r in encoded], [16, 0, 32])
+        self.assertEqual(self.refs, [(4, 1), (5, 1)])
+        self.assertIs(self.enc.send(20, 'setTextures:withRange:', (32, 0, 2)), NotImplemented)
+        self.enc.send(20, 'setVertexBytes:length:atIndex:', (64, 8, 7))
+        with self.assertRaisesRegex(ValueError, 'offset'):
+            self.enc.send(20, 'setVertexBufferOffset:atIndex:', (0, 7))
+        self.enc.send(20, 'setVertexBuffers:offsets:withRange:', (32, 64, 7, 1))
+        self.assertFalse(self.state['uniforms'])
+        self.enc.send(20, 'setVertexBufferOffset:atIndex:', (12, 7))
+
+    def test_invalid_range_fails_before_binding(self):
+        buffers = 'setBuffers:offsets:withRange:'
+        self.assertEqual(self.enc.send(20, buffers, (0, 0, 31, 0)), 0)
+        for selector, args in [(buffers, (32, 64, 29, 3)), (buffers, (32, 0, 0, 1)),
+                               (buffers, (2**64-1, 64, 0, 1)),
+                               ('setTextures:withRange:', (32, 127, 2)),
+                               ('setSamplerStates:withRange:', (32, 14, 3)),
+                               ('useResources:count:usage:', (32, 4097, 1))]:
+            with self.subTest(selector=selector), self.assertRaises(ValueError):
+                self.enc.send(20, selector, args)
+        for desc in [dict(device=2, length=64), dict(device=1, length=32)]:
+            self.resources[5] = desc
+            with self.assertRaisesRegex(ValueError, 'device or offset'):
+                self.enc.send(20, buffers, (32, 64, 0, 3))
+        self.assertFalse(self.state['records'])
+        self.assertFalse(self.refs)
+
+
 class EventTests(unittest.TestCase):
     def setUp(self):
         self.objects = {10: dict(device=1, completed=7), 11: dict(device=2, completed=3)}

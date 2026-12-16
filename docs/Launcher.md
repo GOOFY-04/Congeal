@@ -83,6 +83,10 @@ Use `--compare-readbacks` with two such reports to see which differing readbacks
 
 A [controlled reduction test](../tests/guest_compute.m) uses the same 1,024 inputs, grid extent and compute pipeline with two threadgroup widths. It disables fast math and checks an integer result alongside a group sum. Pairing 2²⁴ with 1 before adding −2²⁴ loses the one in binary32. Cancelling the two large terms first preserves it. The [host reference](../tests/guest_bundle.py) rounds each addition to binary32 and checks the complete managed output. Only the group and full grid hashes change in the launch comparison. This illustrates a potential source of variation. It cannot attribute differences in a third-party workload.
 
+### Binding multiple resources
+
+The Objective-C bridge accepts [buffer arrays](https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/setbuffers%28_%3Aoffsets%3Arange%3A%29), texture arrays and sampler arrays in compute, vertex and [fragment](https://developer.apple.com/documentation/metal/mtlrendercommandencoder/setfragmentbuffers%28_%3Aoffsets%3Arange%3A%29) stages. Each range uses the same recording path as individual bindings. A nil element clears its slot. The bridge reads the array when the guest encodes the command and holds live resources through submission. The compute encoder also accepts `useResources:count:usage:` for buffers and textures.
+
 ## Guest dynamic libraries
 
 The launcher resolves up to 16 ARM64 libraries before entering the application. It expands `@executable_path` relative to the main binary and `@loader_path` relative to the importing image. `@rpath` searches that image's run paths followed by inherited run paths. Each directory is interpreted inside the indexed guest bundle. No guest install name is used as a host file path. Explicit external libraries can depend on other explicitly supplied libraries.

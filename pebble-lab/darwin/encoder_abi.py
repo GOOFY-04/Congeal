@@ -44,6 +44,15 @@ BINDINGS = {
 BYTES = {'setVertexBytes:length:atIndex:': 24, 'setFragmentBytes:length:atIndex:': 29}
 BUFFERS = {'setVertexBuffer:offset:atIndex:': 23, 'setFragmentBuffer:offset:atIndex:': 28}
 OFFSETS = {'setVertexBufferOffset:atIndex:': 25, 'setFragmentBufferOffset:atIndex:': 30}
+BINDING_RANGES = {
+    f'set{stage}{plural}': (f'set{stage}{individual}', kind, limit, stage == '')
+    for stage in ('', 'Vertex', 'Fragment')
+    for plural, individual, kind, limit in (
+        ('Buffers:offsets:withRange:', 'Buffer:offset:atIndex:', 'MTLBuffer', 31),
+        ('Textures:withRange:', 'Texture:atIndex:', 'MTLTexture', 128),
+        ('SamplerStates:withRange:', 'SamplerState:atIndex:', 'MTLSamplerState', 16),
+    )
+}
 EXTRA_STAGES = {
     f'set{stage}{binding}': (stage, kind)
     for stage in ('Object', 'Mesh')
@@ -299,6 +308,35 @@ class EncoderABI:
         state['encoder'] = vm.obj(ENC, cmd, True)
         return state['encoder']
 
+    def _array(self, address, count):
+        require(address and address <= (1 << 64) - 8*count, 'invalid binding array')
+        return struct.unpack(f'<{count}Q', self.vm.uc.mem_read(address, 8*count))
+
+    def _range(self, cmd, state, op, args, compute):
+        # On Darwin ARM64 an NSRange occupies two successive integer registers.
+        single, kind, limit, kernel = BINDING_RANGES[op]
+        if kernel != compute:
+            return NotImplemented
+        buffer = kind == 'MTLBuffer'
+        start, count = args[2:4] if buffer else args[1:3]
+        require(start <= limit and count <= limit-start and len(state['records'])+count <= 65536,
+                'invalid binding range')
+        if not count:
+            return 0
+        pointers = self._array(args[0], count)
+        offsets = self._array(args[1], count) if buffer else (0,)*count
+        # Validate and copy the entire guest array before retaining anything.
+        for ptr, offset in zip(pointers, offsets):
+            if ptr:
+                desc = self.vm.handle(ptr, kind)
+                require(desc['device'] == state['device'] and (not buffer or offset < desc['length']),
+                        'invalid ranged resource device or offset')
+        encode = self._compute if compute else self._encode
+        for slot, (ptr, offset) in enumerate(zip(pointers, offsets), start):
+            values = (ptr, offset if ptr else 0, slot) if buffer else (ptr, slot)
+            encode(cmd, state, single, values)
+        return 0
+
     def _compute(self,cmd,state,op,args):
         vm=self.vm
         records=state['records']
@@ -314,12 +352,18 @@ class EncoderABI:
         elif op=='setComputePipelineState:':
             state['pipeline']=resource(args[0],'MTLComputePipelineState')
             record=Record(op=11,a=vm.pipeline.compute[args[0]])
-        elif op=='useResource:usage:':
-            ptr,usage=args[:2]
-            kind=vm.objects.get(ptr, (None,))[0]
-            require(kind in ('MTLTexture', 'MTLBuffer') and usage and not usage & ~7,
-                    'unsupported compute resource usage')
-            resource(ptr,kind)
+        elif op in ('useResource:usage:', 'useResources:count:usage:'):
+            if op == 'useResource:usage:':
+                resources, usage = args[:1], args[1]
+            else:
+                address, count, usage = args[:3]
+                require(count <= 4096, 'oversized compute resource list')
+                resources = self._array(address, count) if count else ()
+            require(usage and not usage & ~7, 'unsupported compute resource usage')
+            for ptr in resources:
+                kind = vm.objects.get(ptr, (None,))[0]
+                require(kind in ('MTLTexture', 'MTLBuffer'), 'invalid compute resource type')
+                resource(ptr, kind)
             return 0
         elif op=='executeCommandsInBuffer:withRange:':
             indirect_compute.encode(self,cmd,state,*args[:3])
@@ -448,6 +492,7 @@ class EncoderABI:
             state['data'].append(buf)
             records.append(Record(op=BYTES[op], slot=slot, data=ct.addressof(buf), length=n))
             state['uniforms'][BYTES[op], slot] = raw
+            state['buffers'].pop((BYTES[op]-1, slot), None)
         elif op in BUFFERS:
             ptr, offset, slot = args[:3]
             require(slot < 31, 'invalid buffer slot')
@@ -459,6 +504,7 @@ class EncoderABI:
                 self._hold(cmd, ptr)
                 native = vm.metal_abi.buffers[ptr]['handle']
             state['buffers'][BUFFERS[op], slot] = ptr
+            state['uniforms'].pop((BUFFERS[op]+1, slot), None)
             record = Record(op=BUFFERS[op], slot=slot, a=native)
             record.args[0] = offset
             records.append(record)
@@ -919,6 +965,8 @@ class EncoderABI:
                 'retain', 'release', 'autorelease', 'class', 'retainCount'):
             state = self.vm.handle(value, CMD)
             require(state['encoder'] == p, 'render encoder no longer active')
+            if op in BINDING_RANGES:
+                return self._range(value, state, op, args, kind == COMPUTE)
             if kind==COMPUTE:return self._compute(value,state,op,args)
             return self._encode(value, state, op, args)
         return NotImplemented
