@@ -124,6 +124,12 @@ def run(gpu, native=False):
                 check(worker[key] == value, 'unexpected counter ' + key)
             check(worker['device'] and worker['outputBytes'] and not worker['errorBytes'], 'unexpected output')
             last = worker['checkpoints'][-1]
+            check(last['backendBatches'] == worker['backendBatches'] == 2
+                  and last['backendSeconds'] == worker['backendSeconds'] > 0
+                  and last['computePipelines'] == worker['computePipelines']
+                  and last['sleepSeconds'] <= worker['sleepSeconds']
+                  and last['linearTextures'] == worker['linearTextures'] == 0,
+                  'unexpected backend timing or resource counts')
             check(last['directInvocations'] == 8192 and last['indirectGridDispatches'] == 0,
                   'unexpected launch geometry at the last output boundary')
             if entry:

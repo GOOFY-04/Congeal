@@ -124,6 +124,8 @@ python.exe -I -B tests/verify_geekbench.py $app target/verified.json
 
 The last command rechecks the saved counters, dispatch boundaries and digests against local files without executing the guest again. Add `--engine target/guest-engine/vectors/unicorn.dll` to check an optional vector engine build. Keep your original backend and guest library for verification. The check cannot authenticate a report.
 
+Add `--timings` to the verifier for recent benchmark reports. The measurement runs from each recognized workload line to the next one or to the results line. The harness stores only the matching byte offsets. The elapsed interval includes CPU emulation, compilation, transfers, guest delays and work on the graphics backend. `backendSeconds` includes recording, submission and synchronous waiting on the host. `sleepSeconds` measures host time spent sleeping for the guest scheduler. These timings do not give GPU-only time or an official score. The verifier also shows the number of Vulkan batches, compute pipelines created and linear textures created per interval.
+
 Add `--geometry` to the verifier to see the requested thread count for each workload. It uses cumulative counts at output boundaries, including after a detailed transfer log reaches its limit. Older reports need a complete dispatch log for this view.
 
 For a reproducibility check, add `--digest-readbacks` to two benchmark runs of the same app. Use different output files. The verifier checks both reports before comparing the synchronized buffer count, total bytes and SHA-256 digest.

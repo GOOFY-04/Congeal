@@ -21,7 +21,7 @@ import posix_abi
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_FPCR as FPCR, UC_ARM64_REG_FPSR as FPSR
 from geekbench import WORKLOADS, PARENT, INPUTS, summarize
 from verify_geekbench import (check_geometry, check_imports, check_readbacks, check_transfers, compare_readbacks,
-                              transfer_comparison, workload_geometry)
+                              transfer_comparison, workload_geometry, workload_timings)
 from libc_fast import _install_memory, _install_scanners
 
 
@@ -602,6 +602,33 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(result['outcome'], 'workloads-complete-no-score')
         self.assertIsNone(result['score'])
         self.assertTrue(all(s['dispatches']==3 for s in result['stages']))
+
+    def test_exact_timing_boundaries(self):
+        end = b'Uploading results\n'
+        marks = self.worker['checkpoints']
+        marks.append(dict(bytes=len(self.console)+len(end), dispatches=24))
+        for i, mark in enumerate(marks):
+            mark.update(elapsedSeconds=i*2.5, backendSeconds=i*.5, sleepSeconds=i*.25, backendBatches=i*3,
+                        computePipelines=i, linearTextures=0)
+        self.worker.update({k: v for k, v in marks[-1].items() if k != 'bytes'})
+        data = dict(check=self.summary(end), execution=self.data)
+        rows = workload_timings(data)
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(rows[1], dict(workload='Face Detection', elapsedSeconds=2.5, backendSeconds=.5,
+                                       sleepSeconds=.25, backendBatches=3, computePipelines=1, linearTextures=0))
+        for key, value in [('elapsedSeconds', float('inf')), ('backendSeconds', 5.6), ('sleepSeconds', -1),
+                           ('backendBatches', True), ('linearTextures', 1), ('dispatches', 2)]:
+            old = marks[1][key]
+            marks[1][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                workload_timings(data)
+            marks[1][key] = old
+        offsets = data['check'].pop('stageOffsets')
+        self.assertEqual(workload_timings(data), [])
+        for bad in (offsets[:-1], [False]+offsets[1:], list(reversed(offsets))):
+            data['check']['stageOffsets'] = bad
+            with self.assertRaises(ValueError):
+                workload_timings(data)
 
     def test_incomplete_cannot_score(self):
         self.worker['dispatches'] -= 3

@@ -6,6 +6,7 @@ cannot authenticate a measurement or validate every numerical result.
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -181,6 +182,50 @@ def workload_geometry(data):
     return result
 
 
+TIMERS = ('backendSeconds', 'sleepSeconds')
+COUNTS = ('backendBatches', 'linearTextures', 'computePipelines')
+
+
+def workload_timings(data):
+    """Use the exact stdout lines recognized during capture. No guessed boundaries."""
+    worker = data['execution']['processes'][1]
+    marks = worker['checkpoints']
+    detailed = any(k in m for k in (*TIMERS, *COUNTS) for m in marks)
+    if detailed:
+        previous = dict.fromkeys(('elapsedSeconds', *TIMERS, *COUNTS), 0)
+        for mark in [*marks, worker]:
+            for key in ('elapsedSeconds', *TIMERS, *COUNTS):
+                value = mark.get(key)
+                valid = ((type(value) in (float, int) and math.isfinite(value))
+                         if key not in COUNTS else type(value) is int)
+                check(valid and value >= previous[key], 'invalid checkpoint timing or resource count')
+            # elapsedSeconds rounds to milliseconds, the two components to
+            # microseconds. The backend's synchronous wait includes CPU work.
+            check(sum(mark[k]-previous[k] for k in TIMERS)
+                  <= mark['elapsedSeconds']-previous['elapsedSeconds'] + .00101,
+                  'backend and sleep exceed checkpoint interval')
+            previous = mark
+    test = data['check']
+    if 'stageOffsets' not in test:
+        return []
+    offsets = test['stageOffsets']
+    lookup = {m['bytes']: m for m in marks}
+    check(isinstance(offsets, list) and len(offsets) == len(test['stages']) + 1
+          and all(type(n) is int and n in lookup for n in offsets)
+          and all(x < y for x, y in zip(offsets, offsets[1:])), 'invalid workload offsets')
+    stages = []
+    check(lookup[offsets[0]]['dispatches'] == 0, 'dispatch before first workload')
+    for stage, x, y in zip(test['stages'], offsets[:-1], offsets[1:], strict=True):
+        a, b = lookup[x], lookup[y]
+        check(b['dispatches'] - a['dispatches'] == stage['dispatches'], 'workload offsets differ from grid totals')
+        record = dict(workload=stage['workload'], elapsedSeconds=round(b['elapsedSeconds']-a['elapsedSeconds'], 3))
+        if detailed:
+            record.update({k: round(b[k]-a[k], 6) for k in TIMERS})
+            record.update({k: b[k]-a[k] for k in COUNTS})
+        stages.append(record)
+    return stages
+
+
 def comparable(first, second):
     a, b = first['check'], second['check']
     check(a['mode'] == b['mode'] == 'benchmark' and a['version'] == b['version']
@@ -323,6 +368,7 @@ def verify(data, app, backend, library, engine=None):
             'checkpoint counters out of order')
         last = item
     check_geometry(worker)
+    workload_timings(data)
     if test['mode'] == 'list':
         check(test['outcome'] == 'device-listed' and not code
               and not any(worker[k] for k in ('dispatches', 'computePipelines',
@@ -358,6 +404,7 @@ def main():
     p.add_argument('--engine', type=Path, help='optionally check the exact engine DLL')
     p.add_argument('--compare-readbacks', type=Path, help='also verify a second run and compare GPU readbacks')
     p.add_argument('--geometry', action='store_true', help='show requested direct thread counts per workload')
+    p.add_argument('--timings', action='store_true', help='show measured intervals between workload messages')
     p.add_argument('--second-engine', type=Path, help='optionally check the second engine DLL')
     args = p.parse_args()
     if args.second_engine and not args.compare_readbacks:
@@ -365,6 +412,12 @@ def main():
     try:
         data = json.loads(args.report.read_text(encoding='utf-8'))
         verify(data, args.app, args.backend, args.library, args.engine)
+        if args.timings:
+            timings = workload_timings(data)
+            check(timings, 'no captured workload offsets')
+            for row in timings:
+                name = row.pop('workload')
+                print(name, *(f'{k}={v}' for k, v in row.items()))
         if args.geometry:
             check(data['check']['mode'] == 'benchmark', 'geometry needs a benchmark report')
             geometry = workload_geometry(data)

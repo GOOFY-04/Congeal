@@ -110,6 +110,7 @@ def _summarize(version, report, console, benchmark):
     checkpoints = {item['bytes']: item for item in worker.get('checkpoints', [])}
     lines, stages, pos = console.splitlines(keepends=True), [], 0
     result_stage = False
+    boundaries = []
     unexpected = 0
     for raw in lines:
         pos += len(raw)
@@ -120,8 +121,11 @@ def _summarize(version, report, console, benchmark):
                 unexpected += 1
                 continue
             stages.append(dict(workload=name, begin=checkpoints[pos]['dispatches']))
+            boundaries.append(pos)
         if len(stages) == len(WORKLOADS[version]) and re.match(
                 r'^(Uploading (?:results|the results)|Benchmark (?:complete|finished))\b', line, re.I):
+            if not result_stage and pos in checkpoints:
+                boundaries.append(pos)
             result_stage = True
         # Never treat a subtest, iteration count or estimated throughput as a score.
         score = re.fullmatch(r'Metal Score\s*:?\s+([1-9]\d{0,8})', line)
@@ -139,6 +143,8 @@ def _summarize(version, report, console, benchmark):
             and worker['acceptedLibraries'] == worker['mslRequests'] > 0)
     if not full:
         details['score'] = None
+    if full and len(boundaries) == len(stages)+1:
+        details['stageOffsets'] = boundaries
     offline = bool(worker.get('deniedNetworkCalls')) and result_stage
     details.update(stages=stages, unverifiedStages=unexpected, reachedResults=result_stage,
                    offlineRequest=offline, outcome=(

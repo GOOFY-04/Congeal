@@ -180,7 +180,7 @@ def diagnostic(exc):
     return type(exc).__name__
 
 
-def record_lines(log, data, size, encoder, start):
+def record_lines(log, data, size, encoder, start, vm=None):
     """Mark completed stdout lines regardless of guest write boundaries."""
     offset = 0
     while len(log) < 1024:
@@ -192,6 +192,10 @@ def record_lines(log, data, size, encoder, start):
                     submissions=encoder.submissions, elapsedSeconds=round(time.monotonic()-start, 3))
         if hasattr(encoder, 'direct_invocations'):
             mark.update(directInvocations=encoder.direct_invocations, indirectGridDispatches=encoder.indirect_grids)
+        if vm is not None:
+            mark.update(backendSeconds=round(encoder.backend_seconds, 6), backendBatches=encoder.vulkan_submissions,
+                        sleepSeconds=round(vm.extension.threads.sleep_seconds, 6),
+                        linearTextures=vm.metal_abi.linear_created, computePipelines=vm.pipeline.compute_count)
         if getattr(encoder, 'readback_hash', None) is not None:
             # A digest copy has constant size and leaves the running hash
             # intact. No extra reads of guest or GPU memory are needed.
@@ -291,7 +295,7 @@ class Launcher:
                 # Trace only byte positions and counters. Local harnesses
                 # can correlate lines without publishing guest stdout.
                 if b'\n' in data:
-                    record_lines(record.setdefault('checkpoints', []), data, size, vm.encoder, start)
+                    record_lines(record.setdefault('checkpoints', []), data, size, vm.encoder, start, vm)
 
             vm.stdout = Output(None if options.quiet else sys.stdout.buffer,
                                checkpoint if options.checkpoints else None)
