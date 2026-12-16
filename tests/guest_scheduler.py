@@ -320,6 +320,41 @@ class SchedulerTests(unittest.TestCase):
             clock.run(vm.uc, CODE + 512, RETURN, 1_000_000)
             self.assertEqual(clock.blocks, n)
 
+    def test_clock_stops_before_exact_block_and_resumes(self):
+        from slice_clock import SliceClock
+        from unicorn.unicorn_py3.unicorn import uclib
+        from unicorn.arm64_const import UC_ARM64_REG_PC as PC
+        for requested in (False, True):
+            vm = SchedulerGuest()
+            entry = CODE + 512
+            vm.code(512, 0xF1000400, 0x54FFFFE1, 0xD65F03C0)  # subs, b.ne entry, ret
+            clock = SliceClock(vm.uc, inline=requested)
+            self.assertEqual(clock.inline, requested and hasattr(uclib, 'congeal_slice_v1'))
+            vm.uc.reg_write(X0, 5000)
+            clock.run(vm.uc, entry, RETURN, 0)
+            self.assertEqual((clock.blocks, vm.uc.reg_read(X0), vm.uc.reg_read(PC)), (4096, 905, entry))
+            clock.run(vm.uc, entry, RETURN, 1_000_000)
+            self.assertEqual((clock.blocks, vm.uc.reg_read(X0), vm.uc.reg_read(PC)), (5002, 0, RETURN))
+
+    def test_clock_preserves_other_block_hooks(self):
+        from slice_clock import SliceClock
+        import unicorn as u
+        for first in (False, True):
+            vm = SchedulerGuest()
+            visits = []
+            entry = CODE + 512
+            vm.code(512, 0xF1000400, 0x54FFFFE1, 0xD65F03C0)
+            if first:
+                clock = SliceClock(vm.uc)
+            vm.uc.hook_add(u.UC_HOOK_BLOCK, lambda uc, pc, size, data: visits.append((pc, size)))
+            if not first:
+                clock = SliceClock(vm.uc)
+                self.assertFalse(clock.inline)
+            vm.uc.reg_write(X0, 4097)
+            clock.run(vm.uc, entry, RETURN, 1_000_000)
+            self.assertEqual(clock.blocks, 4098)
+            self.assertEqual(visits, [(entry, 8)]*4097 + [(entry + 8, 4)])
+
     def test_deadline(self):
         vm = SchedulerGuest()
         vm.worker(208, 0)

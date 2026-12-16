@@ -444,6 +444,9 @@ def verify(data, app, backend, library, engine=None, bridge=None):
     parent, worker = runtime['processes']
     check_imports(runtime, bridge)
     check_linear_storage(runtime['processes'])
+    if any('inlineSliceClock' in p for p in (parent, worker)):
+        check(all(type(p.get('inlineSliceClock')) is bool and p.get('guestBlockVisits', 0) > 0
+                  for p in (parent, worker)), 'invalid slice clock report')
     code = runtime['exitCode']
     check(type(code) is int and 0 <= code <= 255 and parent['childExitCodes'] == [code]
           and parent['exitCode'] == worker['exitCode'] == code

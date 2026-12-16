@@ -36,7 +36,7 @@ def build(source=None):
 
 
 class SliceClock:
-    def __init__(self, uc):
+    def __init__(self, uc, *, inline=True):
         require(u.__version__ == '2.1.4' and ct.sizeof(ct.c_void_p) == 8,
                 'timed slices require Unicorn 2.1.4 on Windows x64')
         from unicorn.unicorn_py3.unicorn import uclib
@@ -52,6 +52,12 @@ class SliceClock:
             raise u.UcError(err)
         # The native callback holds a pointer to state for the entire life of uc.
         uc._congeal_clock = self
+        self.inline = False
+        register = getattr(uclib, 'congeal_slice_v1', None)
+        if inline and register:
+            register.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_void_p]
+            register.restype = ct.c_int
+            self.inline = bool(register(uc._uch, self.handle, ct.byref(self.state, State.blocks.offset)))
 
     @property
     def blocks(self):

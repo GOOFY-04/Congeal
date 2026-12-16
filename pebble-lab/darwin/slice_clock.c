@@ -27,7 +27,9 @@ __declspec(dllexport) void arm_slice(SliceClock *clock, uint64_t microseconds) {
 // UC_HOOK_BLOCK runs before any instruction in a translated block.
 __declspec(dllexport) void check_slice(void *engine, uint64_t pc, uint32_t size, SliceClock *clock) {
     (void)size;
-    if (--clock->blocks)
+    // A cooperating engine already decremented this counter in the
+    // translated block. The ordinary wheel calls us on every visit.
+    if (clock->blocks && --clock->blocks)
         return;
     clock->full_blocks += 4096;
     clock->blocks = 4096;

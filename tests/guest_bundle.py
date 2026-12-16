@@ -138,6 +138,8 @@ def run(gpu, native=False, backend=None):
             worker = processes[-1]
             check(all(p['nativeImports'] is native for p in processes)
                   and ('nativeImportsSha256' in data) is native, 'unexpected import bridge')
+            check(all(type(p.get('inlineSliceClock')) is bool and p['guestBlockVisits'] > 0
+                      for p in processes), 'invalid slice clock report')
             if entry == ['--cli']:
                 parent, worker = processes
                 check(parent['forkRequests'] == parent['execRequests'] == parent['waits'] == 1

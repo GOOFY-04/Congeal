@@ -119,6 +119,7 @@ def counters(vm):
         sleepSeconds=round(system.threads.sleep_seconds, 6),
         guestThreads=len(system.threads.threads), contextSwitches=system.threads.switches,
         guestBlockVisits=system.threads.block_visits,
+        inlineSliceClock=bool(system.threads.clock and system.threads.clock.inline),
         clockCalls=sum(vm.events[n] for n in ('clock_gettime', 'mach_absolute_time', 'mach_continuous_time',
                                               'gettimeofday', 'CACurrentMediaTime')),
         nativeImports=bool(vm.native_gate),

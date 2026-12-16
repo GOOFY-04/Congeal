@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import random
+import statistics
 import struct
 import subprocess
 import sys
@@ -120,8 +121,30 @@ FLOAT_MATH = bytes.fromhex('49092b1e 49250b1f 29392b1e 29292b1e')*4 + bytes.from
     '000400f1 e1fdff54 c0035fd6')
 
 
+def timed_branch(u, a, inline):
+    from slice_clock import SliceClock
+    uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+    uc.ctl_set_cpu_model(a.UC_CPU_ARM64_MAX)
+    uc.mem_map(65536, 65536, 5)
+    uc.mem_write(65536, bytes.fromhex('000400f1 e1ffff54 c0035fd6'))
+    uc.reg_write(a.UC_ARM64_REG_LR, 73728)
+    clock = SliceClock(uc, inline=inline)
+    samples = []
+    for count in (4097, 12000000, 12000000, 12000000):
+        uc.reg_write(a.UC_ARM64_REG_X0, count)
+        previous = clock.blocks
+        start = time.perf_counter()
+        clock.run(uc, 65536, 73728, 10_000_000)
+        samples.append(time.perf_counter() - start)
+        if (clock.blocks - previous != count + 1 or uc.reg_read(a.UC_ARM64_REG_X0)
+                or uc.reg_read(a.UC_ARM64_REG_PC) != 73728):
+            raise RuntimeError('timed loop produced unexpected state')
+    return clock.inline, round(statistics.median(samples[1:]), 5)
+
+
 def exercise():
     sys.path.insert(0, str(ROOT/'pebble-lab/build/deps'))
+    sys.path.insert(0, str(ROOT/'pebble-lab/darwin'))
     import unicorn as u
     from unicorn import arm64_const as a
     from unicorn.unicorn_py3.unicorn import uclib
@@ -243,7 +266,12 @@ def exercise():
                 rows += vectors
     with dll.open('rb') as binary:
         engine = hashlib.file_digest(binary, 'sha256').hexdigest()
+    inline, branch = timed_branch(u, a, True)
+    if inline != hasattr(uclib, 'congeal_slice_v1'):
+        raise RuntimeError('clock registration failed')
+    fallback = timed_branch(u, a, False)[1] if inline else branch
     print(json.dumps(dict(samples=902+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+                          inlineClock=inline, branchSeconds=branch, callbackSeconds=fallback,
                           compareSeconds=round(compare_seconds, 4), arithmeticSeconds=round(arithmetic_seconds, 4),
                           scalarSeconds=round(scalar_seconds, 4),
                           fullSeconds=round(full_seconds, 4), pairSeconds=round(pair_seconds, 4), engine=engine)))
@@ -271,6 +299,8 @@ def compare(path):
     print(f'ARM64 scalar loop seconds, wheel {ref["scalarSeconds"]}, local {local["scalarSeconds"]}')
     print(f'ARM64 FCMP loop seconds, wheel {ref["compareSeconds"]}, local {local["compareSeconds"]}')
     print(f'ARM64 FP math seconds, wheel {ref["arithmeticSeconds"]}, local {local["arithmeticSeconds"]}')
+    print(f'ARM64 branch loop seconds, wheel {ref["branchSeconds"]}, local callback {local["callbackSeconds"]}, '
+          f'local selected {local["branchSeconds"]}, inline={local["inlineClock"]}')
 
 
 if __name__ == '__main__':

@@ -20,6 +20,81 @@ def insert(text, function, token, snippet):
     return text[:pos] + snippet + '\n' + text[pos:]
 
 
+def slice_clock(root):
+    """Lower the launcher's private block countdown inside translated code."""
+    header = root/'include/uc_priv.h'
+    api = root/'uc.c'
+    loop = root/'qemu/accel/tcg/translator.c'
+    h = read(header, '622e9eda4160f8f1c9d1b02730f11d8bcf352d3df0fc8b5732e353b31f43ab78')
+    c = read(api, 'af8d8281594036b2d3e7d65940999b444761e4410d3b5801c998667f59331364')
+    t = read(loop, '04dcdbb2877f29c97d05395f6d4896e3c996dbb12101634126d5421fb4458e4d')
+    h = h.replace('struct hook {\n', 'struct hook {\n    uint32_t *congeal_blocks;\n')
+    # This registration is private to the host. Hook allocation uses calloc.
+    # A cached ordinary hook will continue to run the full callback correctly.
+    c += '''
+UNICORN_EXPORT
+int congeal_slice_v1(uc_engine *uc, uc_hook hh, uint32_t *blocks)
+{
+    struct list_item *item = uc->hook[UC_HOOK_BLOCK_IDX].head;
+    if (uc->arch != UC_ARCH_ARM64 || uc->nested_level || !item || item->next ||
+        !blocks || (uc_hook)item->data != hh) {
+        return 0;
+    }
+    struct hook *hk = item->data;
+    if (hk->type != UC_HOOK_BLOCK || hk->to_delete || hk->begin <= hk->end ||
+        hk->congeal_blocks) {
+        return 0;
+    }
+    hk->congeal_blocks = blocks;
+    return 1;
+}
+'''
+    # Keep PC synchronization before the counter and the exit test after
+    # the callback. An expired slice can therefore stop this very block.
+    # The size placeholder patched by translator_loop must remain the
+    # first operation after prev_op on both paths.
+    t = t.replace('    bool block_hook = false;', '''    bool block_hook = false;
+    TCGLabel *congeal_skip = NULL;''')
+    t = t.replace('        prev_op = tcg_last_op(tcg_ctx);', '''        struct list_item *item = uc->hook[UC_HOOK_BLOCK_IDX].head;
+        struct hook *hk = item && !item->next ? item->data : NULL;
+        if (hk && hk->congeal_blocks && !hk->to_delete) {
+            TCGv_ptr counter = tcg_const_ptr(tcg_ctx, hk->congeal_blocks);
+            TCGv_i32 value = tcg_temp_new_i32(tcg_ctx);
+            congeal_skip = gen_new_label(tcg_ctx);
+            tcg_gen_ld_i32(tcg_ctx, value, counter, 0);
+            tcg_gen_subi_i32(tcg_ctx, value, value, 1);
+            tcg_gen_st_i32(tcg_ctx, value, counter, 0);
+            tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_NE, value, 0, congeal_skip);
+            tcg_temp_free_i32(tcg_ctx, value);
+            tcg_temp_free_ptr(tcg_ctx, counter);
+        }
+        prev_op = tcg_last_op(tcg_ctx);''')
+    anchor = '\n    gen_tb_start(tcg_ctx, db->tb);\n'
+    if t.count(anchor) != 1 or t.count('congeal_skip') != 3:
+        raise SystemExit('unexpected block translation layout')
+    # This AArch64-only build has no delayed branch slots. Use the same
+    # signed test as cpu_loop_exit_requested, keeping the original helper
+    # for every requested exit (including explicit emu_stop from imports).
+    t = t.replace(anchor, '''
+    if (congeal_skip) {
+        TCGLabel *ready = gen_new_label(tcg_ctx);
+        gen_set_label(tcg_ctx, congeal_skip);
+        TCGv_i32 flags = tcg_temp_new_i32(tcg_ctx);
+        tcg_gen_ld_i32(tcg_ctx, flags, tcg_ctx->cpu_env,
+                       (ptrdiff_t)offsetof(ArchCPU, neg.icount_decr.u32)
+                       - (ptrdiff_t)offsetof(ArchCPU, env));
+        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_GE, flags, 0, ready);
+        tcg_temp_free_i32(tcg_ctx, flags);
+        gen_tb_start(tcg_ctx, db->tb);
+        gen_set_label(tcg_ctx, ready);
+    } else {
+        gen_tb_start(tcg_ctx, db->tb);
+    }
+''')
+    for path, content in ((header, h), (api, c), (loop, t)):
+        path.write_text(content, encoding='utf-8', newline='\n')
+
+
 def patch(root):
     translator, helpers = root/'translate-a64.c', root/'vec_helper.c'
     t = read(translator, '17d80312d69481116ba0137364037f7167e17f58104f6a7ed42799f63a4fb7b5')
@@ -135,4 +210,5 @@ def patch(root):
 
 
 if __name__ == '__main__':
+    slice_clock(Path(sys.argv[1]))
     patch(Path(sys.argv[1])/'qemu/target/arm')
