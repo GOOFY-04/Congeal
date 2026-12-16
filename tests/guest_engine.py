@@ -99,6 +99,27 @@ SCALAR_PROGRAM = bytes.fromhex('49792b1e 29692b1e 2501381e a900221e')*4 + bytes.
     '000400f1 e1fdff54 c0035fd6')
 
 
+def fp_loop():
+    # FCMP/FCMPE (register and zero forms), followed by all four binary
+    # and fused scalar arithmetic operations. Save every NZCV and Q result.
+    words = [0xD51B4424, 0xACC10420, 0x3CC10422]  # msr fpsr,x4 / ldp q0,q1 / ldr q2
+    for compare in (0x1E212000, 0x1E212010, 0x1E202008, 0x1E202018):
+        words.extend([compare, 0xD53B4203, 0x9E670063, 0x3C810443])
+    for operation in (0x1E212803, 0x1E213803, 0x1E210803, 0x1E211803,
+                      0x1F010803, 0x1F018803, 0x1F210803, 0x1F218803):
+        words.extend([operation, 0x3C810443])
+    words.extend([0xD53B4423, 0xF8008443, 0xF1000400])
+    words.extend([0x54000001 | ((-len(words) & 0x7ffff) << 5), 0xD65F03C0])
+    return struct.pack(f'<{len(words)}I', *words)
+
+
+# Repeated positive, negative and zero comparisons, and dependent arithmetic.
+COMPARISONS = bytes.fromhex('40212b1e 50212b1e 4821201e 5821201e')*4 + bytes.fromhex(
+    '000400f1 e1fdff54 c0035fd6')
+FLOAT_MATH = bytes.fromhex('49092b1e 49250b1f 29392b1e 29292b1e')*4 + bytes.fromhex(
+    '000400f1 e1fdff54 c0035fd6')
+
+
 def exercise():
     sys.path.insert(0, str(ROOT/'pebble-lab/build/deps'))
     import unicorn as u
@@ -115,6 +136,9 @@ def exercise():
     uc.mem_write(0x16000, FULL_PROGRAM)
     uc.mem_write(0x17000, PAIR_PROGRAM)
     uc.mem_write(0x1b000, SCALAR_PROGRAM)
+    uc.mem_write(0x1c000, fp_loop())
+    uc.mem_write(0x1d000, COMPARISONS)
+    uc.mem_write(0x1e000, FLOAT_MATH)
     uc.reg_write(a.UC_ARM64_REG_LR, 73728)
     digest = hashlib.sha256()
     rng = random.Random(1771)
@@ -148,6 +172,8 @@ def exercise():
     full_seconds = sample(0, 16, h, f, 100000, 0x16000)
     pair_seconds = sample(0, 16, h, f, 100000, 0x17000)
     scalar_seconds = sample(0, 16, h, f, 100000, 0x1b000)
+    compare_seconds = sample(0, 16, h, f, 1000000, 0x1d000)
+    arithmetic_seconds = sample(0, 16, h, f, 1000000, 0x1e000)
     uc.mem_write(0x11000, HALF_LOOP)
     uc.mem_write(0x13000, SINGLE_LOOP)
     uc.mem_write(0x14000, FULL_LOOP)
@@ -202,7 +228,8 @@ def exercise():
             loops = [(0x11000, 0)] if variant < 4 else [(0x13000, 0)] + [
                 (address, flags) for address in (0x14000, 0x15000, 0x18000, 0x19000) for flags in (0, 16)]
             if variant >= 4:
-                loops = ([] if variant == 8 else loops) + [(0x1a000, 0), (0x1a000, 16)]
+                loops = ([] if variant == 8 else loops) + [
+                    (addr, flags) for addr in (0x1a000, 0x1c000) for flags in (0, 16)]
             for entry, status in loops:
                 uc.reg_write(a.UC_ARM64_REG_FPSR, 0)
                 uc.reg_write(a.UC_ARM64_REG_X0, vectors)
@@ -216,7 +243,8 @@ def exercise():
                 rows += vectors
     with dll.open('rb') as binary:
         engine = hashlib.file_digest(binary, 'sha256').hexdigest()
-    print(json.dumps(dict(samples=900+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+    print(json.dumps(dict(samples=902+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+                          compareSeconds=round(compare_seconds, 4), arithmeticSeconds=round(arithmetic_seconds, 4),
                           scalarSeconds=round(scalar_seconds, 4),
                           fullSeconds=round(full_seconds, 4), pairSeconds=round(pair_seconds, 4), engine=engine)))
 
@@ -241,6 +269,8 @@ def compare(path):
     print(f'ARM64 FP32 loop seconds, wheel {ref["fullSeconds"]}, local {local["fullSeconds"]}')
     print(f'ARM64 FP32 pair loop seconds, wheel {ref["pairSeconds"]}, local {local["pairSeconds"]}')
     print(f'ARM64 scalar loop seconds, wheel {ref["scalarSeconds"]}, local {local["scalarSeconds"]}')
+    print(f'ARM64 FCMP loop seconds, wheel {ref["compareSeconds"]}, local {local["compareSeconds"]}')
+    print(f'ARM64 FP math seconds, wheel {ref["arithmeticSeconds"]}, local {local["arithmeticSeconds"]}')
 
 
 if __name__ == '__main__':

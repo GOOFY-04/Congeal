@@ -28,6 +28,10 @@ def patch(root):
     h = read(header, '2b467d81360e4041c5094d604206bebfd648d9888eb2faa74b33391a818f8c03')
     scalar = root/'vfp_helper.c'
     f = read(scalar, 'c390e7792a43b88191c63f6bbd82411f098a2657c54680ef9c9b4d23070500ae')
+    compare = root/'helper-a64.c'
+    c = read(compare, '735a5ae9825c7f3a4afe6c5af06398c3c51a7438a80795d9cb7bb9e3f7322d39')
+    a64 = root/'helper-a64.h'
+    a = read(a64, '69a30c88ab02eb583f95ef9dd849e64f9b6629083890dda3e453eb79843c3837')
 
     # Add the fast paths after the original feature, decode and FP access checks.
     t = insert(t, 'disas_simd_three_reg_same_fp16', '    switch (fpopcode)', '''    if (is_q && (fpopcode == 2 || fpopcode == 0x13)) {
@@ -89,6 +93,41 @@ def patch(root):
                   'VFP_CONV_FLOAT_FIX_ROUND(sl, s, 32, 32, int32, float_round_to_zero, _round_to_zero)')
     f = f.replace('#undef VFP_BINOP', '#undef VFP_BINOP\n' +
                   Path(__file__).with_name('guest-scalar.inc').read_text(encoding='utf-8'))
+
+    # These helpers access only their operands and the explicitly passed
+    # float_status pointer. FPSR side effects are still required. No TCG
+    # globals (e.g. integer registers) need to be spilled for such calls.
+    def explicit_status(text, name, argc=3):
+        before = f'DEF_HELPER_{argc}({name}, '
+        if text.count(before) != 1 or not text.split(before)[1].splitlines()[0].endswith(', ptr)'):
+            raise SystemExit('missing FP status operand')
+        return text.replace(before, f'DEF_HELPER_FLAGS_{argc}({name}, TCG_CALL_NO_RWG, ')
+
+    for op in ('add', 'sub', 'mul', 'div', 'min', 'max', 'minnum', 'maxnum'):
+        h = explicit_status(h, f'vfp_{op}s')
+    for op in ('sqtos', 'uqtos', 'tosls'):
+        h = explicit_status(h, f'vfp_{op}')
+    h = explicit_status(h, 'vfp_muladds', 4)
+    for name in ('vfp_cmps_a64', 'vfp_cmpes_a64'):
+        a = explicit_status(a, name)
+        signature = 'uint64_t HELPER(' + name + ')(float32 x, float32 y, void *fp_status)\n{'
+        if c.count(signature) != 1:
+            raise SystemExit('missing ARM64 comparison')
+        c = c.replace(signature, signature + '''
+    /* Normal values or zeros only. Both forms of FCMP compare the two
+     * signs of zero equal. Leave NaNs, infinities and flushing to SoftFloat. */
+    uint32_t ax = x & 0x7fffffffu, ay = y & 0x7fffffffu;
+    if ((!ax || (ax >= 0x800000 && ax < 0x7f800000)) &&
+        (!ay || (ay >= 0x800000 && ay < 0x7f800000))) {
+        if (x == y || !(ax | ay)) {
+            return PSTATE_Z | PSTATE_C;
+        }
+        uint32_t lx = x >> 31 ? ~x : x ^ 0x80000000u;
+        uint32_t ly = y >> 31 ? ~y : y ^ 0x80000000u;
+        return lx < ly ? PSTATE_N : PSTATE_C;
+    }''')
+    compare.write_text(c, encoding='utf-8', newline='\n')
+    a64.write_text(a, encoding='utf-8', newline='\n')
     scalar.write_text(f, encoding='utf-8', newline='\n')
     translator.write_text(t, encoding='utf-8', newline='\n')
     helpers.write_text(v, encoding='utf-8', newline='\n')
