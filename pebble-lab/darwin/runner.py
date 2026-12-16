@@ -49,8 +49,11 @@ def describe(image, libraries):
     return dict(architecture='arm64', container='universal' if image.fat else 'thin',
                 arm64Sha256=hashlib.sha256(image.raw).hexdigest(), fixups=image.style,
                 linkedLibraries=len(libraries), dylibDependencies=len(image.libs),
+                transitiveLibraries=sum(item.image.install_name not in image.libs for item in libraries),
+                libraryInitializers=sum(len(item.image.initializers) for item in libraries),
                 imports=len(set(image.binds.values())), initializers=len(image.initializers),
-                metalImports=sorted({n[1:] for n in image.binds.values()
+                metalImports=sorted({n[1:] for obj in [image, *(lib.image for lib in libraries)]
+                                    for n in obj.binds.values()
                                     if n in ('_MTLCreateSystemDefaultDevice', '_MTLCopyAllDevices')}))
 
 
@@ -266,12 +269,9 @@ class Launcher:
             libraries = self.libraries(path, image)
             record.update(describe(image, libraries))
             if libraries:
-                record['linkedSha256'] = []
-                for library in libraries:
-                    with library.open('rb') as file:
-                        record['linkedSha256'].append(hashlib.file_digest(file, 'sha256').hexdigest())
+                record['linkedSha256'] = [library.sha256 for library in libraries]
             if args and len(self.report['processes']) == 1:
-                used = {p.name for p in libraries}
+                used = {lib.path.name for lib in libraries}
                 require(all(p.name in used for p in options.library), 'unmatched --library')
             cwd = parent.cwd if parent else posixpath.dirname(path)
             system = GuestProcess(cwd, program.files, run_child=self.run if program.bundle else None,
@@ -404,7 +404,7 @@ def parser():
         entry.add_argument('--cli', action='store_true',
                            help='select a unique, same-name ARM64 companion in Resources or Helpers')
         c.add_argument('--library', action='append', default=[], type=Path,
-                       help='explicit direct dependency, repeatable')
+                       help='explicit guest dependency, repeatable')
         c.add_argument('--no-libcxx', action='store_true', help='skip the locally built guest libc++')
         if name == 'run':
             c.add_argument('--gpu', default='', help='Vulkan index (0-15) or name substring, default prefers discrete GPU')

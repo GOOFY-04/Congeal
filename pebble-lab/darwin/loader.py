@@ -4,8 +4,54 @@ Never search host library paths or pass a Mach-O to a Windows DLL loader.
 Each image maintains its own bytes, fixups and two-level import ordinals.
 """
 
+from dataclasses import dataclass
+import hashlib
 from pathlib import Path
 from image import Image, executable, require
+
+
+@dataclass
+class GuestLibrary:
+    """Parse and hash the same file bytes once, before applying the guest slide."""
+    path: Path
+    image: Image
+    sha256: str
+
+    @classmethod
+    def read(cls, path):
+        path = Path(path)
+        require(path.is_file(), 'expected explicit library file')
+        raw = executable(path).read_bytes()
+        image = Image(raw, dylib=True)
+        name = image.install_name
+        require(name and (name == '/usr/lib/' + path.name or
+                         (name.startswith(('@rpath/', '@loader_path/', '@executable_path/'))
+                          and name.rsplit('/', 1)[-1] == path.name)),
+                'unmatched guest library')
+        return cls(path, image, hashlib.sha256(raw).hexdigest())
+
+
+def initialization_order(main, providers):
+    """Dependency-first constructors, preserving load order for independent siblings."""
+    seen, active, ordered = set(), set(), []
+
+    def visit(image):
+        key = id(image)
+        require(key not in active, 'cyclic guest library dependency')
+        if key in seen:
+            return
+        active.add(key)
+        for ref in image.libs:
+            provider = providers.get(ref)
+            if provider is not None:
+                visit(provider)
+        active.remove(key)
+        seen.add(key)
+        ordered.append(image)
+
+    visit(main)
+    require(len(seen) == len(providers) + 1, 'unreferenced guest library')
+    return ordered
 
 
 class LinkedImage:
@@ -26,27 +72,18 @@ class LinkedImage:
         )
         require(len(libraries) <= 16, 'too many guest libraries')
         providers = {}
-        for path in libraries:
-            path = Path(path)
-            require(path.is_file(), 'expected explicit library file')
-            lib = Image(executable(path).read_bytes(), dylib=True)
+        for source in libraries:
+            item = source if isinstance(source, GuestLibrary) else GuestLibrary.read(source)
+            lib = item.image
             name = lib.install_name
-            require(
-                name in main.libs
-                and name not in providers
-                and (name in ('@rpath/' + path.name, '@executable_path/' + path.name,
-                              '@loader_path/' + path.name, '/usr/lib/' + path.name)
-                     or (name.startswith(('@rpath/', '@loader_path/', '@executable_path/'))
-                         and name.rsplit('/', 1)[-1] == path.name)),
-                'unmatched guest library',
-            )
+            require(name not in providers, 'duplicate guest library')
             lib.slide(start - lib.base)
             start = (max(s.address + s.size for s in lib.segments) + 0x7FFF) & ~0x3FFF
             require(start < 0x200000000, 'guest library range exhausted')
             self.images.append(lib)
-            self.initializers.extend(lib.initializers)
             providers[name] = lib
-        self.initializers.extend(main.initializers)
+        for img in initialization_order(main, providers):
+            self.initializers.extend(img.initializers)
         # Weak definitions are coalesced in load order, including a library's
         # own weak exports. Normal two-level imports never use this fallback.
         weak = {}
@@ -78,9 +115,8 @@ class LinkedImage:
                 if provider is None:
                     self.binds[addr] = name
                     continue
-                # Only direct dependencies. Let the caller diagnose absent
-                # imports instead of binding same-name symbols in other images.
-                require(shared or img is main or img is provider, 'transitive local dylib unsupported')
+                # The ordinal belongs to the importing image. A symbol of
+                # the same name in a sibling must never override its provider.
                 target = provider.exports.get(name)
                 if target is None and provider.install_name == '/usr/lib/libc++.1.dylib':
                     # Old and new SDK versions use different libc++ exports.

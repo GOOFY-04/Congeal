@@ -36,7 +36,7 @@ WSL is only a build environment here. Run the launcher and Vulkan tests in Windo
 - `run` accepts a standalone executable, a binary inside a bundle, or an app directory. A directory defaults to `CFBundleExecutable` under `Contents/MacOS`. A wrapper script requires explicit selection. The launcher never runs it through a host shell.
 - `--cli` selects a single same-name ARM64 companion directly under `Resources` or `Helpers`, ignoring case, spaces, dots, underscores and hyphens. An ambiguous or missing match requires `--entry`. The launcher uses no product database.
 - `--gpu` takes a Vulkan adapter index or case-insensitive name substring. The default prefers a discrete GPU. Only the selected adapter is exposed through Metal. The arguments **after** `--` go to the guest. A guest flag with the same spelling has its own meaning.
-- `--library` supplies a direct guest dependency by filename. The launcher also checks supported bundle-relative install names and uses the local guest libc++ when linked. Use `--no-libcxx` to suppress automatic selection. The loader supports a subset of chained, legacy dyld and indirect fixups. Full dyld resolution, transitive framework loading and encrypted executables are unsupported.
+- `--library` supplies a guest dependency by filename. Repeat it for more files. The launcher follows direct and transitive dependencies inside a bundle and selects the local guest libc++ for its system install name. Use `--no-libcxx` to disable automatic selection. The loader supports a subset of chained, legacy dyld and indirect fixups. Full dyld resolution, encrypted executables and loading new code at runtime are unsupported.
 - `--timeout` sets a shared wall-time budget in seconds for initializers, main and children. The default is 900. Active compiler and driver calls can delay a stop. `--buffer-mib` defaults to 2048. Managed buffers can require an additional CPU-visible allocation. Allow space for the guest heap, memory maps, shader compilation and driver allocations.
 - `--large-mib` sets a separate live allocation budget for guest malloc requests larger than 512 MiB. The default is 3072 MiB per guest process. Zero disables this pool. These requests get non-executable mappings rounded to 64 KiB and released on free. A rejected request returns a null pointer and Darwin `ENOMEM`. A failing throwing C++ allocation stops the guest because the bridge cannot unwind a C++ allocation exception. This budget does not reserve memory in advance.
 - `--texture-handles` limits the number of live textures and views together. The default is 1,024. Renderers with many short-lived views can request up to 16,384. The maximum stays at 1,024 backing textures and 1 GiB of texture storage.
@@ -65,6 +65,12 @@ Each compute submission records the full grid digest and separate hashes for the
 | `inline` | Ordered inline byte bindings including their slot and length. |
 
 The function, constant and limit digests are unavailable for submissions containing a dispatch without a tracked runtime MSL request. Unknowns never count as matches. Matching requests do not prove identical generated machine code. These comparisons exclude texture data, shared buffers and the contents of GPU-selected grids.
+
+## Guest dynamic libraries
+
+The launcher resolves up to 16 ARM64 libraries before entering the application. It expands `@executable_path` relative to the main binary and `@loader_path` relative to the importing image. `@rpath` searches that image's run paths followed by inherited run paths. Each directory is interpreted inside the indexed guest bundle. No guest install name is used as a host file path. Explicit external libraries can depend on other explicitly supplied libraries.
+
+Bindings use the library ordinal in each importing image. An install name must match its provider. The loader rejects conflicting providers and cycles. Constructors run once per image, dependencies first. `dlopen` and `dlsym` can refer to loaded images. They do not scan the host for additional code. Discovery reports `linkedLibraries`, `transitiveLibraries`, `libraryInitializers` and Metal imports across the loaded images. Execution reports include full-file SHA-256 digests in discovery order.
 
 ## Xcode libraries for runtime MSL requests
 
@@ -173,6 +179,7 @@ Build the small [Objective-C worker](../tests/guest_compute.m) and [C parent](..
 
 ```bash
 bash tools/build-guest-compute.sh
+bash tools/build-guest-libraries.sh
 ```
 
 Then run these commands on Windows.
@@ -180,10 +187,13 @@ Then run these commands on Windows.
 ```powershell
 .\congeal.cmd run --cli --gpu 4060 "target\guest-compute\Compute Demo.app" -- Test
 python.exe -I -B tests/guest_bundle.py --gpu 4060
+python.exe -I -B tests/guest_libraries.py --gpu 4060
 python.exe -B tests/launcher.py
 ```
 
 The parent tests legacy dyld fixups and the child uses chained fixups. The child checks specialization, reflection, a no-copy guest address, a four-byte update after encoding, two GPU readbacks of 4,096 values, a completion handler and the buffer deallocator. It also confirms a disconnected Foundation client returns no response. The harness checks bundle resource reads from Foundation, separation of host and guest environments, successful and nonzero child exits and unchanged inputs. An independent Python calculation verifies the digest of both GPU outputs.
+
+The [library demo](../tests/guest_libraries.c) loads two direct libraries, a helper and a shared dependency. It checks five constructors, two libraries exporting the same name, a shared dependency initialized once and lookup by handle. Only the shared dependency imports Metal. The [Windows test](../tests/guest_libraries.py) checks the output against a CPU calculation, including untouched row padding.
 
 The large memory test requests 512 MiB plus 16 KiB in a 513 MiB budget. It checks writes at both ends, a failed reallocation with preserved contents and a second allocation after free. It requires sufficient available Windows commit memory.
 

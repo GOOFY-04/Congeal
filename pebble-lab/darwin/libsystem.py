@@ -466,11 +466,16 @@ class LibSystem:
             return err
         if name == 'dlopen':
             path = text(a) if a else ''
-            for img in getattr(vm.image, 'images', [vm.image]):
-                if not path or path == img.install_name or path in img.libs:
-                    p = vm.alloc(8)
-                    self.handles[p] = img
-                    return p
+            images = getattr(vm.image, 'images', [vm.image])
+            # An importer lists the requested library too. Prefer the real
+            # provider over the system-import fallback, even for grandchildren.
+            img = next((i for i in images if i.install_name == path), None) if path else images[0]
+            if img is None:
+                img = next((i for i in images if path in i.libs), None)
+            if img is not None:
+                p = vm.alloc(8)
+                self.handles[p] = img
+                return p
             vm.trace.append('unavailable guest library ' + path)
             self.threads.current.dlerror = vm.bytes(b'guest library not found\0')
             return 0
@@ -479,7 +484,8 @@ class LibSystem:
             if a in self.handles:
                 return self.handles[a].exports.get(key, self.symbols.get(key, 0))
             if a == (1 << 64) - 2:
-                return self.symbols.get(key, 0)
+                return next((img.exports[key] for img in getattr(vm.image, 'images', [vm.image])
+                             if key in img.exports), self.symbols.get(key, 0))
             return 0
         if name == 'dlclose':
             return 0 if self.handles.pop(a, None) else -1

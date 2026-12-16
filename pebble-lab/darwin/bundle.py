@@ -7,6 +7,7 @@ import posixpath
 import stat
 
 from image import FAT_MAGIC, MACH_MAGIC, Image, arm_executable, executable, require
+from loader import GuestLibrary, initialization_order
 
 MAGIC = {MACH_MAGIC, *FAT_MAGIC}
 
@@ -146,33 +147,52 @@ class Program:
         return Image(executable(path).read_bytes())
 
     def libraries(self, name, image, explicit=(), libcxx=None):
-        """Resolve only validated direct imports and opt-in guest libraries."""
+        """Follow install names in the bundle and explicit guest files only."""
         base = posixpath.dirname(name)
         by_name = {}
         for path in explicit:
             path = Path(path).resolve(strict=True)
             require(path.name not in by_name and path.is_file(), 'invalid or duplicate guest library')
             by_name[path.name] = path
-        if libcxx is not None:
-            by_name.setdefault('libc++.1.dylib', Path(libcxx))
 
-        def expand(s):
+        def expand(s, loader):
             key, _, tail = s.partition('/')
-            if key in ('@executable_path', '@loader_path'):
-                return posixpath.normpath(posixpath.join(base, tail))
+            root = base if key == '@executable_path' else loader if key == '@loader_path' else None
+            if root and not tail.startswith('/'):
+                return posixpath.normpath(posixpath.join(root, tail))
             return None
 
-        resolved = []
-        for ref in image.libs:
-            leaf = PurePosixPath(ref).name
-            path = by_name.get(leaf)
-            if path is None:
-                if ref.startswith('@rpath/'):
-                    paths = [posixpath.normpath(posixpath.join(d, ref[7:]))
-                             for item in image.rpaths if (d := expand(item))]
-                else:
-                    paths = [expand(ref)]
-                path = next((self.files[p] for p in paths if p in self.files), None)
-            if path is not None and path not in resolved:
-                resolved.append(path)
-        return resolved
+        indexed = {p: key for key, p in self.files.items()}
+        resolved = {}
+        pending = [(image, base, ())]
+        # Breadth-first discovery keeps direct imports ahead of their children.
+        # Expand each run path in its declaring image's guest directory.
+        for parent, loader, inherited in pending:
+            own = [d for item in parent.rpaths if (d := expand(item, loader))]
+            roots = tuple(dict.fromkeys([*own, *inherited]))
+            require(len(roots) <= 1024, 'too many guest run paths')
+            for ref in parent.libs:
+                path = by_name.get(PurePosixPath(ref).name)
+                if path is None and libcxx is not None and ref == '/usr/lib/libc++.1.dylib':
+                    path = Path(libcxx)
+                if path is None:
+                    if ref.startswith('@rpath/') and not ref[7:].startswith('/'):
+                        paths = (posixpath.normpath(posixpath.join(d, ref[7:])) for d in roots)
+                    else:
+                        paths = [expand(ref, loader)]
+                    path = next((self.files[p] for p in paths if p in self.files), None)
+                if path is None:
+                    continue
+                if ref in resolved:
+                    require(path == resolved[ref].path, 'ambiguous guest library')
+                    continue
+                require(len(resolved) < 16, 'too many guest libraries')
+                if path in indexed:
+                    require(_regular(path) and path.resolve(strict=True) == path, 'bundle library changed')
+                item = GuestLibrary.read(path)
+                require(item.image.install_name == ref, 'unmatched guest library')
+                resolved[ref] = item
+                directory = posixpath.dirname(indexed[path]) if path in indexed else None
+                pending.append((item.image, directory, roots))
+        initialization_order(image, {ref: lib.image for ref, lib in resolved.items()})
+        return list(resolved.values())

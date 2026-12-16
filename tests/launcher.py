@@ -9,6 +9,7 @@ import unittest
 
 from guest_compares import Guest, LEFT, RIGHT, LR, PC, RETURN, X0
 from bundle import Program, entry_path
+from loader import initialization_order
 from dyld_info import fixups
 from encoder_abi import EncoderABI, compute_batches
 from guest_exec import GuestProcess
@@ -27,6 +28,20 @@ from libc_fast import _install_memory, _install_scanners
 
 def thin(cpu=0x100000c, kind=2):
     return struct.pack('<8I', 0xfeedfacf, cpu, 0, kind, 0, 0, 0, 0)
+
+
+def dylib(install, deps=(), paths=()):
+    """Small Mach-O directory for discovery tests. Integration tests use Clang."""
+    def cmd(code, name, n=24):
+        string = name.encode() + b'\0'
+        size = (n + len(string) + 7) & ~7
+        return (struct.pack('<3I', code, size, n).ljust(n, b'\0') + string).ljust(size, b'\0')
+
+    commands = [struct.pack('<II16sQQQQIIII', 0x19, 72, b'__TEXT', 0, 16384, 0, 32, 5, 5, 0, 0),
+                cmd(13, install), *(cmd(12, dep) for dep in deps),
+                *(cmd(0x8000001c, path, 12) for path in paths)]
+    data = b''.join(commands)
+    return struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, 6, len(commands), len(data), 0, 0) + data
 
 
 def fat(cpu, wide=False):
@@ -111,14 +126,62 @@ class BundleTests(unittest.TestCase):
 
     def test_libraries_are_scoped(self):
         lib = self.root/'Resources/engine.dylib'
-        lib.write_bytes(thin(kind=6))
+        lib.write_bytes(dylib('@rpath/engine.dylib'))
         p = Program.open(self.app)
         image = SimpleNamespace(libs=['@rpath/engine.dylib', '/tmp/evil.dylib',
-                                     '@executable_path/../Resources/engine.dylib'],
+                                     '@rpath/engine.dylib'],
                                 rpaths=['@loader_path/../Resources'])
-        self.assertEqual(p.libraries(p.entry, image), [lib.resolve()])
+        match, = p.libraries(p.entry, image)
+        self.assertEqual(match.path, lib.resolve())
+        self.assertEqual(match.sha256, hashlib.sha256(lib.read_bytes()).hexdigest())
         with self.assertRaises(ValueError):
             p.libraries(p.entry, image, [lib, lib])
+        lib.write_bytes(dylib('@loader_path/engine.dylib'))
+        with self.assertRaisesRegex(ValueError, 'unmatched'):
+            p.libraries(p.entry, image)
+
+    def test_transitive_directory_and_order(self):
+        plugins = self.root/'Resources/Plug'
+        plugins.mkdir()
+        left = '@rpath/Plug/left.dylib'
+        right = '@executable_path/../Resources/right.dylib'
+        shared = '@rpath/shared.dylib'
+        core = '@loader_path/core.dylib'
+        image = SimpleNamespace(libs=[left, right], rpaths=['@executable_path/../Resources'])
+        (plugins/'left.dylib').write_bytes(dylib(left, [core, shared], ['@loader_path']))
+        (plugins/'core.dylib').write_bytes(dylib(core, [shared, '/tmp/absent.dylib']))
+        (self.root/'Resources/right.dylib').write_bytes(dylib(right, [shared]))
+        base = self.root/'Resources/shared.dylib'
+        base.write_bytes(dylib(shared))
+        p = Program.open(self.app)
+        libs = p.libraries(p.entry, image)
+        self.assertEqual([lib.image.install_name for lib in libs], [left, right, core, shared])
+        ordered = initialization_order(image, {lib.image.install_name: lib.image for lib in libs})
+        self.assertEqual([lib.install_name for lib in ordered[:-1]], [shared, core, left, right])
+        self.assertIs(ordered[-1], image)
+        base.write_bytes(dylib(shared, [left]))
+        with self.assertRaisesRegex(ValueError, 'cyclic'):
+            p.libraries(p.entry, image)
+        base.write_bytes(dylib(shared))
+        (plugins/'shared.dylib').write_bytes(dylib(shared))
+        p = Program.open(self.app)
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            p.libraries(p.entry, image)
+
+    def test_transitive_limits_and_host_scope(self):
+        refs = ['@loader_path/lib%d.dylib' % i for i in range(17)]
+        for i, ref in enumerate(refs):
+            (self.root/'MacOS'/f'lib{i}.dylib').write_bytes(dylib(ref, refs[i+1:i+2]))
+        p = Program.open(self.app)
+        with self.assertRaisesRegex(ValueError, 'too many'):
+            p.libraries(p.entry, SimpleNamespace(libs=refs[:1], rpaths=[]))
+        self.assertEqual(len(p.libraries(p.entry, SimpleNamespace(libs=refs[1:2], rpaths=[]))), 16)
+        outside = self.app.parent/'lib.dylib'
+        external = '@loader_path/../../../lib.dylib'
+        outside.write_bytes(dylib(external))
+        image = SimpleNamespace(libs=[external], rpaths=[])
+        self.assertEqual(p.libraries(p.entry, image), [])
+        self.assertEqual(p.libraries(p.entry, image, [outside])[0].path, outside.resolve())
 
     def test_engine_selection_rejects_silent_fallback(self):
         with tempfile.TemporaryDirectory() as td:
