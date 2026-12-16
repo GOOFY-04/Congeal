@@ -859,6 +859,41 @@ class BenchmarkTests(unittest.TestCase):
         right['execution']['processes'][1]['transferDigestsTruncated'] = True
         self.assertEqual(transfer_comparison(left, right), [])
 
+    def test_stage_comparison_uses_each_runs_own_stdout_boundaries(self):
+        def run(extra):
+            # The first workload copies a result after its last dispatch. A
+            # diagnostic line precedes that copy. The following stage has a
+            # variable grid count and the third always performs the same work.
+            stages = [dict(workload=name, dispatches=n)
+                      for name, n in zip(('a', 'b', 'c'), (1, 2+extra, 1))]
+            marks = [dict(bytes=i, submissions=n, dispatches=d) for i, (n, d) in enumerate(
+                [(1, 0), (2, 1), (3, 1), (4+extra, 3+extra), (5+extra, 4+extra)], 1)]
+            entries = [dict(submission=n, direction='readback', offset=0, size=16,
+                            sha256=str(i)*64, recordSha256={})
+                       for i, n in enumerate((1, 3, 4+extra, 5+extra), 1)]
+            worker = dict(checkpoints=marks, digestRecords=True, transferDigestsTruncated=False,
+                          transferDigests=entries)
+            return dict(sha256=INPUTS[self.version], execution=dict(processes=[{}, worker]),
+                        check=dict(mode='benchmark', version=self.version,
+                                   stages=stages, stageOffsets=[1, 3, 4, 5]))
+
+        left, right = run(0), run(1)
+        rows = transfer_comparison(left, right)
+        self.assertEqual(rows[0]['readbacks'], dict(matches=1, first=1, second=1))
+        self.assertEqual(rows[1], dict(workload='b', differentDispatches=[2, 3]))
+        self.assertEqual(rows[2]['readbacks'], dict(matches=1, first=1, second=1))
+        self.assertEqual([r['aligned'] for r in record_comparison(left, right)], [True, False, True])
+        with self.assertRaisesRegex(ValueError, 'dispatch counts'):
+            compare_readbacks(left, right)
+        right['check']['stages'].reverse()
+        for fn in (transfer_comparison, record_comparison, compare_readbacks):
+            with self.assertRaisesRegex(ValueError, 'workload order'):
+                fn(left, right)
+        right = run(0)
+        right['check']['stageOffsets'][-1] = 99
+        with self.assertRaisesRegex(ValueError, 'offsets'):
+            transfer_comparison(left, right)
+
     def test_stage_geometry_matches_full_log_and_survives_truncation(self):
         stages = [dict(workload='one', dispatches=1), dict(workload='two', dispatches=3)]
         marks = [dict(submissions=0, dispatches=0, directInvocations=0, indirectGridDispatches=0),

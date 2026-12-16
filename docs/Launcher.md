@@ -189,6 +189,8 @@ For a reproducibility check, add `--digest-readbacks` to two benchmark runs of t
 python.exe -I -B tests/verify_geekbench.py $app target/first.json --compare-readbacks target/second.json
 ```
 
+For builds with different Vulkan DLLs, pass `--backend` for the first and `--second-backend` for the second. Both files are checked against their recorded hashes. The comparison follows each worker's own output offsets. If the dispatch count changes in a workload, diagnostics skip that pair and resume at the next workload. The strict comparison still fails on any dispatch count change. Older reports without offsets use the first checkpoint at each dispatch total.
+
 Use `--engine` and `--second-engine` to check each DLL when comparing engines. With `--checkpoints` and `--digest-readbacks` together, the launcher records the cumulative hash at each stdout line. The harness selects checkpoints automatically. A mismatch can be narrowed to the first differing workload boundary when both reports have those hashes. Identical digests establish agreement for the bytes read back in those runs. They do not validate bytes that stayed on the GPU or establish equivalence with native Metal.
 
 With two complete `--digest-transfers` reports the comparison also prints independent counts for each stage. Uploads within one submission are sorted by size, offset and digest. Readbacks keep their original order. Grid counts compare submissions, including the order of their dispatches. Inline counts cover only submissions with inline compute bindings. A differing readback digest always produces a nonzero comparison exit, even when both coverage checks pass.

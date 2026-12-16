@@ -168,6 +168,39 @@ def check_geometry(worker):
                       'dispatch prefix exceeds checkpoint')
 
 
+def offset_marks(data):
+    """Resolve the exact worker messages, even when adjacent writes have equal dispatch totals."""
+    test = data['check']
+    if 'stageOffsets' not in test:
+        return []
+    offsets = test['stageOffsets']
+    lookup = {m['bytes']: m for m in data['execution']['processes'][1]['checkpoints']}
+    check(isinstance(offsets, list) and len(offsets) == len(test['stages']) + 1
+          and all(type(n) is int and n in lookup for n in offsets)
+          and all(x < y for x, y in zip(offsets, offsets[1:])), 'invalid workload offsets')
+    marks = [lookup[n] for n in offsets]
+    check(marks[0]['dispatches'] == 0, 'dispatch before first workload')
+    for stage, a, b in zip(test['stages'], marks[:-1], marks[1:], strict=True):
+        check(b['dispatches'] - a['dispatches'] == stage['dispatches'], 'workload offsets differ from grid totals')
+    return marks
+
+
+def stage_windows(data):
+    marks = offset_marks(data)
+    if not marks:
+        # Historical captures located each boundary by its first matching dispatch total.
+        by_count = {}
+        for mark in data['execution']['processes'][1]['checkpoints']:
+            by_count.setdefault(mark['dispatches'], mark)
+        marks = [dict(submissions=0, directInvocations=0, indirectGridDispatches=0)]
+        total = 0
+        for stage in data['check']['stages']:
+            total += stage['dispatches']
+            check(total in by_count, 'workload dispatch boundary missing')
+            marks.append(by_count[total])
+    return zip(marks[:-1], marks[1:], strict=True)
+
+
 def workload_geometry(data):
     """Return per-workload counts from verified checkpoints or a complete older log."""
     worker = data['execution']['processes'][1]
@@ -175,24 +208,19 @@ def workload_geometry(data):
     cumulative = 'directInvocations' in worker
     if not cumulative and (rows is None or worker['dispatchDigestsTruncated']):
         return []
-    previous = total = invocations = unknown = 0
     result = []
-    for stage in data['check']['stages']:
-        total += stage['dispatches']
-        end = next(mark for mark in worker['checkpoints'] if mark['dispatches'] == total)
+    for stage, (begin, end) in zip(data['check']['stages'], stage_windows(data), strict=True):
         if cumulative:
-            count = end['directInvocations'] - invocations
-            indirect = end['indirectGridDispatches'] - unknown
-            invocations, unknown = end['directInvocations'], end['indirectGridDispatches']
+            count = end['directInvocations'] - begin['directInvocations']
+            indirect = end['indirectGridDispatches'] - begin['indirectGridDispatches']
         else:
-            subset = [row for row in rows if previous < row['submission'] <= end['submissions']]
+            subset = [row for row in rows if begin['submissions'] < row['submission'] <= end['submissions']]
             check(sum(row['count'] for row in subset) == stage['dispatches'],
                   'stage dispatch count differs from log')
             count = sum(row['directInvocations'] for row in subset)
             indirect = None  # Older logs omit this distinction.
         result.append(dict(workload=stage['workload'], dispatches=stage['dispatches'],
                            directInvocations=count, indirectGridDispatches=indirect))
-        previous = end['submissions']
     return result
 
 
@@ -231,19 +259,11 @@ def workload_timings(data):
                   <= mark['elapsedSeconds']-previous['elapsedSeconds'] + .00101,
                   'backend and sleep exceed checkpoint interval')
             previous = mark
-    test = data['check']
-    if 'stageOffsets' not in test:
+    boundaries = offset_marks(data)
+    if not boundaries:
         return []
-    offsets = test['stageOffsets']
-    lookup = {m['bytes']: m for m in marks}
-    check(isinstance(offsets, list) and len(offsets) == len(test['stages']) + 1
-          and all(type(n) is int and n in lookup for n in offsets)
-          and all(x < y for x, y in zip(offsets, offsets[1:])), 'invalid workload offsets')
     stages = []
-    check(lookup[offsets[0]]['dispatches'] == 0, 'dispatch before first workload')
-    for stage, x, y in zip(test['stages'], offsets[:-1], offsets[1:], strict=True):
-        a, b = lookup[x], lookup[y]
-        check(b['dispatches'] - a['dispatches'] == stage['dispatches'], 'workload offsets differ from grid totals')
+    for stage, a, b in zip(data['check']['stages'], boundaries[:-1], boundaries[1:], strict=True):
         record = dict(workload=stage['workload'], elapsedSeconds=round(b['elapsedSeconds']-a['elapsedSeconds'], 3))
         if detailed:
             record.update({k: round(b[k]-a[k], 6) for k in TIMERS})
@@ -252,32 +272,33 @@ def workload_timings(data):
     return stages
 
 
-def comparable(first, second):
+def comparable(first, second, *, require_counts=True):
     a, b = first['check'], second['check']
     check(a['mode'] == b['mode'] == 'benchmark' and a['version'] == b['version']
-          and first['sha256'] == second['sha256'] and a['stages'] == b['stages'],
-          'different benchmark inputs or dispatch counts')
+          and first['sha256'] == second['sha256']
+          and [s['workload'] for s in a['stages']] == [s['workload'] for s in b['stages']],
+          'different benchmark inputs or workload order')
+    check(not require_counts or a['stages'] == b['stages'], 'different dispatch counts')
     return first['execution']['processes'][1], second['execution']['processes'][1]
 
 
 def record_comparison(first, second):
     """Count exact permutations by workload and size. Never infer numerical equivalence."""
-    workers = comparable(first, second)
+    workers = comparable(first, second, require_counts=False)
     if any(not w.get('digestRecords') or w['transferDigestsTruncated'] for w in workers):
         return []
 
-    def intervals(worker):
-        previous = total = 0
-        for stage in first['check']['stages']:
-            total += stage['dispatches']
-            end = next(m['submissions'] for m in worker['checkpoints'] if m['dispatches'] == total)
+    def intervals(data, worker):
+        for start, stop in stage_windows(data):
+            previous, end = start['submissions'], stop['submissions']
             yield [(row['submission'] - previous, row) for row in worker['transferDigests']
                    if previous < row['submission'] <= end and row['direction'] == 'readback']
-            previous = end
 
     result = []
-    for stage, a, b in zip(first['check']['stages'], *map(intervals, workers), strict=True):
-        if len(a) != len(b) or any(x != y or l['size'] != r['size'] for (x, l), (y, r) in zip(a, b)):
+    for stage, other, a, b in zip(first['check']['stages'], second['check']['stages'],
+                                  *map(intervals, (first, second), workers), strict=True):
+        if (stage['dispatches'] != other['dispatches'] or len(a) != len(b)
+                or any(x != y or l['size'] != r['size'] for (x, l), (y, r) in zip(a, b))):
             result.append(dict(workload=stage['workload'], aligned=False))
             continue
         counts = {}
@@ -298,7 +319,7 @@ def record_comparison(first, second):
 
 def transfer_comparison(first, second):
     """Compare each stage independently. Never print the underlying transfers."""
-    workers = comparable(first, second)
+    workers = comparable(first, second, require_counts=False)
     if any('transferDigests' not in w or w['transferDigestsTruncated'] for w in workers):
         return []
     launches = all('dispatchDigests' in w and not w['dispatchDigestsTruncated'] for w in workers)
@@ -308,11 +329,9 @@ def transfer_comparison(first, second):
     if detailed and all('bindingSha256' in w['dispatchDigests'][0] for w in workers):
         fields = DETAILS | LAYOUT
 
-    def intervals(worker):
-        previous = total = 0
-        for stage in first['check']['stages']:
-            total += stage['dispatches']
-            end = next(m['submissions'] for m in worker['checkpoints'] if m['dispatches'] == total)
+    def intervals(data, worker):
+        for start, stop in stage_windows(data):
+            previous, end = start['submissions'], stop['submissions']
             # The bridge may iterate independent modified buffers in any
             # order. Compare their multiset within a submission. Readbacks
             # keep the order requested by the guest.
@@ -337,11 +356,15 @@ def transfer_comparison(first, second):
                         if item['inlineBindings']:
                             rows['inline'].append((position, item['inlineBindings'], item['inlineSha256']))
             yield rows
-            previous = end
 
     report = []
-    for stage, x, y in zip(first['check']['stages'], *map(intervals, workers), strict=True):
+    for stage, other_stage, x, y in zip(first['check']['stages'], second['check']['stages'],
+                                        *map(intervals, (first, second), workers), strict=True):
         summary = dict(workload=stage['workload'])
+        if stage['dispatches'] != other_stage['dispatches']:
+            summary['differentDispatches'] = [stage['dispatches'], other_stage['dispatches']]
+            report.append(summary)
+            continue
         for key, values in x.items():
             other = y[key]
             summary[key] = dict(matches=sum(a is not None and a == b for a, b in zip(values, other)),
@@ -363,10 +386,11 @@ def compare_readbacks(first, second):
         # Common stdout boundaries can locate the first affected workload.
         # Digests are cumulative. A mismatching prefix says nothing about
         # individual buffers beyond that boundary.
-        def boundaries(worker):
+        def boundaries(data, worker):
+            marks = offset_marks(data) or worker['checkpoints']
             return {m['dispatches']: (m['hashedBuffers'], m['managedSha256'])
-                    for m in worker['checkpoints'] if 'managedSha256' in m}
-        x, y = boundaries(left), boundaries(right)
+                    for m in marks if 'managedSha256' in m}
+        x, y = boundaries(first, left), boundaries(second, right)
         end = 0
         for stage in first['check']['stages']:
             end += stage['dispatches']
@@ -492,10 +516,13 @@ def main():
     p.add_argument('--geometry', action='store_true', help='show requested direct thread counts per workload')
     p.add_argument('--timings', action='store_true', help='show measured intervals between workload messages')
     p.add_argument('--second-engine', type=Path, help='optionally check the second engine DLL')
+    p.add_argument('--second-backend', type=Path, help='check the second run against a separate backend DLL')
     p.add_argument('--second-native-bridge', type=Path, help='check the second native import helper DLL')
     args = p.parse_args()
     if args.second_engine and not args.compare_readbacks:
         p.error('--second-engine requires --compare-readbacks')
+    if args.second_backend and not args.compare_readbacks:
+        p.error('--second-backend requires --compare-readbacks')
     if args.second_native_bridge and not args.compare_readbacks:
         p.error('--second-native-bridge requires --compare-readbacks')
     try:
@@ -518,7 +545,8 @@ def main():
         if args.compare_readbacks:
             check(not args.report.samefile(args.compare_readbacks), 'same report supplied twice')
             other = json.loads(args.compare_readbacks.read_text(encoding='utf-8'))
-            verify(other, args.app, args.backend, args.library, args.second_engine, args.second_native_bridge)
+            verify(other, args.app, args.second_backend or args.backend, args.library,
+                   args.second_engine, args.second_native_bridge)
             for stage in record_comparison(data, other):
                 if not stage['aligned']:
                     print(stage['workload'], 'readbacks do not align', flush=True)
@@ -527,6 +555,10 @@ def main():
                           row['permutations'] or 'not measured', flush=True)
             for stage in transfer_comparison(data, other):
                 name = stage.pop('workload')
+                if 'differentDispatches' in stage:
+                    x, y = stage['differentDispatches']
+                    print(name, f'skipped, {x} vs {y} dispatches', flush=True)
+                    continue
                 print(name, *(f'{k} {v["matches"]}/{v["first"]}'
                               + (f' ({v["unavailable"]} unknown)' if v.get('unavailable') else '')
                               if v["first"] == v["second"] else
