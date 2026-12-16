@@ -187,7 +187,7 @@ Remove-Item Env:LIBUNICORN_PATH
 
 The launcher checks that the loaded DLL is the one in `LIBUNICORN_PATH` whenever that variable has a value. A missing or unloadable selection stops launch. Use `--progress 60` to see the engine digest at startup. The integration harness prints its first twelve hexadecimal digits. The full digest is saved in the report.
 
-Omit `-Vectors` to build the pinned upstream sources unchanged into `target/guest-engine/bin`. The optional variant uses x86 vector operations for selected 128-bit ARM64 half-precision add and multiply instructions and indexed single-precision fused multiply-add. Exceptional inputs and unsupported rounding modes use the original helpers. The build compares vector registers and FP status against the wheel in separate processes before installation. These tests cover numerical edge cases and register aliasing. They cannot prove equivalence for all programs. Only one guest CPU context executes at a time.
+Omit `-Vectors` to build the pinned upstream sources unchanged into `target/guest-engine/bin`. Add `-ValidateOnly` to keep a new build isolated while another engine is in use. The optional vector variant uses x86 instructions for selected 128-bit ARM64 half-precision adds and multiplies, and single-precision adds, subtracts, multiplies and fused multiply-adds or subtracts. It covers full vectors and selected indexed lanes. Exceptional inputs and unsupported rounding modes use the original arithmetic. The build compares vector registers and FP status against the wheel in separate processes before installation. These tests cover numerical edge cases and register aliasing. They cannot prove equivalence for all programs. Only one guest CPU context executes at a time.
 
 ## GPU design and scope
 

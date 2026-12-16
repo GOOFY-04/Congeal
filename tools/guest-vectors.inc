@@ -75,9 +75,8 @@ CONGEAL_HALF(gvec_fmul_h, true, false)
 CONGEAL_HALF(gvec_fmul_idx_h, true, true)
 #undef CONGEAL_HALF
 
-/* Inexact is already sticky, other status changes use the reference path.
- * Deal only with finite zero/normal inputs and a normal result. A single
- * FMA instruction rounds once, including when a source aliases vd. */
+/* Inexact must already be sticky. Only handle zero or normal operands.
+ * Use a single FMA rounding and read all sources before writing vd. */
 static inline __m128i congeal_special32(__m128 a)
 {
     __m128i bits = _mm_and_si128(_mm_castps_si128(a), _mm_set1_epi32(0x7fffffff));
@@ -86,33 +85,61 @@ static inline __m128i congeal_special32(__m128 a)
     return _mm_or_si128(tiny, _mm_cmpgt_epi32(bits, _mm_set1_epi32(0x7f7fffff)));
 }
 
-void HELPER(gvec_fmla_idx_s)(void *vd, void *vn, void *vm, void *va, void *status, uint32_t desc)
+enum congeal_op { CONGEAL_ADD, CONGEAL_SUB, CONGEAL_MUL, CONGEAL_FMA };
+
+static inline bool congeal_single(void *vd, void *vn, void *vm, void *va,
+                                   float_status *fp, uint32_t desc, enum congeal_op op,
+                                   bool indexed)
 {
-    float_status *fp = status;
-    unsigned index = simd_data(desc);
-    if (simd_oprsz(desc) != 16 || index >= 8 || (index & 1)
+    unsigned flags = simd_data(desc);
+    unsigned index = op == CONGEAL_FMA ? flags >> 1 : flags;
+    if (simd_oprsz(desc) != 16 || (indexed && index >= 4)
         || fp->float_rounding_mode != float_round_nearest_even
         || !(fp->float_exception_flags & float_flag_inexact)) {
-        goto reference;
+        return false;
     }
     unsigned saved = _mm_getcsr();
     if ((saved & 0xffc0u) != 0x1f80u) {
-        goto reference;
+        return false;
     }
-    __m128 a, b, c;
-    float scalar;
+    __m128 a, b, c = _mm_setzero_ps();
     memcpy(&a, vn, 16);
-    memcpy(&scalar, (const char *)vm + (index >> 1)*4, 4);
-    b = _mm_set1_ps(scalar);
-    memcpy(&c, va, 16);
+    if (indexed) {
+        float scalar;
+        memcpy(&scalar, (const char *)vm + index*4, 4);
+        b = _mm_set1_ps(scalar);
+    } else {
+        memcpy(&b, vm, 16);
+    }
+    if (op == CONGEAL_FMA) {
+        memcpy(&c, va, 16);
+        if (flags & 1) {
+            a = _mm_xor_ps(a, _mm_set1_ps(-0.0f));
+        }
+    }
     __m128i bad = _mm_or_si128(congeal_special32(a), congeal_special32(b));
     if (_mm_movemask_epi8(_mm_or_si128(bad, congeal_special32(c)))) {
-        goto reference;
+        return false;
     }
-    __m128 result = _mm_fmadd_ps(a, b, c);
+    __m128 result;
+    switch (op) {
+    case CONGEAL_ADD: result = _mm_add_ps(a, b); break;
+    case CONGEAL_SUB: result = _mm_sub_ps(a, b); break;
+    case CONGEAL_MUL: result = _mm_mul_ps(a, b); break;
+    default:          result = _mm_fmadd_ps(a, b, c); break;
+    }
     __m128i bits = _mm_and_si128(_mm_castps_si128(result), _mm_set1_epi32(0x7fffffff));
     __m128i tiny = _mm_cmpgt_epi32(_mm_set1_epi32(0x800001), bits);
     __m128i large = _mm_cmpgt_epi32(bits, _mm_set1_epi32(0x7f7fffff));
+    /* A zero sum or difference is exact. A product can underflow to zero
+     * even when all inputs were normal. Accept only trivial zero products. */
+    __m128i exact = _mm_cmpeq_epi32(bits, _mm_setzero_si128());
+    if (op == CONGEAL_MUL || op == CONGEAL_FMA) {
+        __m128 zeros = _mm_or_ps(_mm_cmpeq_ps(a, _mm_setzero_ps()),
+                                 _mm_cmpeq_ps(b, _mm_setzero_ps()));
+        exact = _mm_and_si128(exact, _mm_castps_si128(zeros));
+    }
+    tiny = _mm_andnot_si128(exact, tiny);
     /* Consume the result before restoring host FP state. */
     int retry = _mm_movemask_epi8(_mm_or_si128(tiny, large));
     __asm__ volatile ("" : "+r"(retry) : : "memory");
@@ -120,8 +147,39 @@ void HELPER(gvec_fmla_idx_s)(void *vd, void *vn, void *vm, void *va, void *statu
     if (!retry) {
         memcpy(vd, &result, 16);
         clear_tail(vd, 16, simd_maxsz(desc));
+    }
+    return !retry;
+}
+
+#define CONGEAL_SINGLE(name, op, idx) \
+void HELPER(name)(void *out, void *left, void *right, void *fp, uint32_t desc) \
+{ \
+    if (!congeal_single(out, left, right, NULL, fp, desc, op, idx)) { \
+        HELPER(name##_ref)(out, left, right, fp, desc); \
+    } \
+}
+CONGEAL_SINGLE(gvec_fadd_s, CONGEAL_ADD, false)
+CONGEAL_SINGLE(gvec_fsub_s, CONGEAL_SUB, false)
+CONGEAL_SINGLE(gvec_fmul_s, CONGEAL_MUL, false)
+CONGEAL_SINGLE(gvec_fmul_idx_s, CONGEAL_MUL, true)
+#undef CONGEAL_SINGLE
+
+void HELPER(gvec_fmla_idx_s)(void *vd, void *vn, void *vm, void *va, void *fp, uint32_t desc)
+{
+    if (!congeal_single(vd, vn, vm, va, fp, desc, CONGEAL_FMA, true)) {
+        HELPER(gvec_fmla_idx_s_ref)(vd, vn, vm, va, fp, desc);
+    }
+}
+
+void HELPER(congeal_fmla_s)(void *vd, void *vn, void *vm, void *va, void *fp, uint32_t desc)
+{
+    if (congeal_single(vd, vn, vm, va, fp, desc, CONGEAL_FMA, false)) {
         return;
     }
-reference:
-    HELPER(gvec_fmla_idx_s_ref)(vd, vn, vm, va, status, desc);
+    float32 *d = vd, *n = vn, *m = vm, *a = va;
+    uint32_t sign = (simd_data(desc) & 1u) << 31;
+    for (unsigned i = 0; i < 4; ++i) {
+        d[i] = float32_muladd(n[i] ^ sign, m[i], a[i], 0, fp);
+    }
+    clear_tail(vd, 16, simd_maxsz(desc));
 }

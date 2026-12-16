@@ -1,7 +1,7 @@
 # Optional build for x86-64-v3 hosts. Use the same Unicorn sources as the Python bindings.
 # Output stays separate from both the wheel and the Windows SDK.
 [CmdletBinding()]
-param([ValidateRange(1,32)][int]$Jobs = 4, [switch]$Vectors)
+param([ValidateRange(1,32)][int]$Jobs = 4, [switch]$Vectors, [switch]$ValidateOnly)
 $ErrorActionPreference = 'Stop'
 $oldPath = $env:PATH
 $oldPkgConfig = $env:PKG_CONFIG
@@ -63,6 +63,10 @@ try {
     Copy-Item -LiteralPath "$stage/obj/libunicorn.dll" -Destination "$stage/bin/unicorn.dll"
     python.exe -I -B tests/guest_engine.py "$stage/bin"
     if ($LASTEXITCODE) { throw 'Local engine did not match the wheel' }
+    if ($ValidateOnly) {
+        Write-Output "Validated isolated build in $stage/bin"
+        return
+    }
     New-Item -ItemType Directory -Path $destination -Force | Out-Null
     Copy-Item -Path "$stage/bin/*.dll" -Destination $destination -Force
     Write-Output 'Optional ARM64 engine validated. To opt in for this PowerShell session run'

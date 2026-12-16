@@ -15,6 +15,10 @@ ROOT = Path(__file__).resolve().parents[1]
 VECTOR = bytes.fromhex('2490004f 8514424e 261c426e 4911ab4f')
 # subs x0,x0,#1 / b.ne loop / ret
 PROGRAM = VECTOR*4 + bytes.fromhex('000400f1 e1fdff54 c0035fd6')
+# fadd v9.4s,v9.4s,v10.4s / fsub v9.4s,v9.4s,v10.4s /
+# fmla v9.4s,v10.4s,v11.4s / fmls v9.4s,v10.4s,v11.4s
+ARITHMETIC = bytes.fromhex('29d52a4e 29d5aa4e 49cd2b4e 49cdab4e')
+FULL_PROGRAM = ARITHMETIC*4 + bytes.fromhex('000400f1 e1fdff54 c0035fd6')
 # Read three 128-bit registers, store FADD, FMUL, FMUL by each indexed
 # lane, then two overlapping destination forms and the cumulative FPSR.
 HALF_LOOP = bytes.fromhex(
@@ -33,6 +37,31 @@ SINGLE_LOOP = bytes.fromhex(
 )
 
 
+def arithmetic_loop(first, second, operations, alias1, alias0):
+    # Reset sticky flags from x4 for each row. Preserve the layout of
+    # SINGLE_LOOP, including its two aliased outputs and final FPSR.
+    if len(operations) != 8:
+        raise ValueError('expected eight results')
+    words = [0xD51B4424, 0xACC10420, 0x3CC10422, first, second, 0xAC811043]
+    for op in operations:
+        words.extend([op, 0x3C810443])  # str q3,[x2],#16
+    words.extend([alias1, alias0, 0xAC810440, 0xD53B4423, 0xF8008443, 0xF1000400])
+    words.extend([0x54000001 | ((-len(words) & 0x7ffff) << 5), 0xD65F03C0])
+    return struct.pack(f'<{len(words)}I', *words)
+
+
+# Add and subtract, multiply, FMLA and FMLS from two full registers. Also
+# cover indexed multiplication, indexed subtract and destination aliases.
+FULL_LOOP = arithmetic_loop(
+    0x4E21D403, 0x4EA1D404,
+    [0x4E22CC03, 0x4EA1CC03, 0x6E21DC03, 0x4E21D403, 0x4EA1D403, 0x4E21CC03, 0x4EA2CC23, 0x4E22D403],
+    0x4E21CC01, 0x4EA1CC00)
+INDEX_LOOP = arithmetic_loop(
+    0x4EA1D403, 0x6E21DC04,
+    [0x4F819003, 0x4FA19003, 0x4F819803, 0x4FA19803, 0x4F815003, 0x4FA15003, 0x4F815803, 0x4FA15803],
+    0x4F819001, 0x4FA15800)
+
+
 def exercise():
     sys.path.insert(0, str(ROOT/'pebble-lab/build/deps'))
     import unicorn as u
@@ -46,18 +75,19 @@ def exercise():
     uc.ctl_set_cpu_model(a.UC_CPU_ARM64_MAX)
     uc.mem_map(65536, 65536, 5)
     uc.mem_write(65536, PROGRAM)
+    uc.mem_write(0x16000, FULL_PROGRAM)
     uc.reg_write(a.UC_ARM64_REG_LR, 73728)
     digest = hashlib.sha256()
     rng = random.Random(1771)
 
-    def sample(mode, status, half, single, n=1):
+    def sample(mode, status, half, single, n=1, entry=65536):
         uc.reg_write(a.UC_ARM64_REG_FPCR, mode)
         uc.reg_write(a.UC_ARM64_REG_FPSR, status)
         for i, value in enumerate(half + single):
             uc.reg_write(a.UC_ARM64_REG_Q0 + (i if i < 3 else i+6), int.from_bytes(value, 'little'))
         uc.reg_write(a.UC_ARM64_REG_X0, n)
         start = time.perf_counter()
-        uc.emu_start(65536, 73728)
+        uc.emu_start(entry, 73728)
         elapsed = time.perf_counter() - start
         if uc.reg_read(a.UC_ARM64_REG_X0) or uc.reg_read(a.UC_ARM64_REG_PC) != 73728:
             raise RuntimeError('loop did not complete')
@@ -76,8 +106,11 @@ def exercise():
     h = [struct.pack('<8e', *[0.084*(i+1) for i in range(8)])]*3
     f = [struct.pack('<4f', *[0.0002*(j*4+i) for j in range(4)]) for i in (9, 10, 11)]
     seconds = sample(0, 16, h, f, 100000)
+    full_seconds = sample(0, 16, h, f, 100000, 0x16000)
     uc.mem_write(0x11000, HALF_LOOP)
     uc.mem_write(0x13000, SINGLE_LOOP)
+    uc.mem_write(0x14000, FULL_LOOP)
+    uc.mem_write(0x15000, INDEX_LOOP)
     uc.mem_map(0x20000, 0x80000, 3)
     uc.mem_map(0x100000, 0x200000, 3)
     # Cover all 65,536 bit patterns with boundary and random partners.
@@ -86,7 +119,9 @@ def exercise():
     rows = 0
     nonfinite = [0, 0x80000000, 1, 0x7fffff, 0x800000, 0x7f7fffff, 0xff800000, 0x7f800000,
                  0x7f800001, 0x7fc00000, 0x3f800000]
-    for variant in range(7):
+    finite = [0., -0., 1., -1., 2.**-126, -2.**-126, 2.**-100, 2.**-25,
+              1.-2.**-24, 1.+2.**-23, 2.**100, 2.**127]
+    for variant in range(8):
         data = bytearray()
         for i in range(vectors):
             if variant == 0:
@@ -102,23 +137,32 @@ def exercise():
                 data.extend(rng.randbytes(48))
             elif variant == 5:
                 data.extend(struct.pack('<12I', *rng.choices(nonfinite, k=12)))
-            else:
+            elif variant == 6:
                 data.extend(struct.pack('<12f', *(rng.uniform(-8, 8) for _ in range(12))))
+            else:
+                # Exact cancellation, signed zero, overflow and tiny products
+                # from normal inputs, including rounding to min-normal.
+                data.extend(struct.pack('<12f', *rng.choices(finite, k=12)))
         uc.mem_write(0x20000, bytes(data))
         for mode in (0, 1 << (19 if variant < 4 else 24), 1 << 22, 2 << 22, 3 << 22, 1 << 25):
             uc.reg_write(a.UC_ARM64_REG_FPCR, mode)
-            uc.reg_write(a.UC_ARM64_REG_FPSR, 0)
-            uc.reg_write(a.UC_ARM64_REG_X0, vectors)
-            uc.reg_write(a.UC_ARM64_REG_X1, 0x20000)
-            uc.reg_write(a.UC_ARM64_REG_X2, 0x100000)
-            uc.emu_start(0x11000 if variant < 4 else 0x13000, 73728)
-            if uc.reg_read(a.UC_ARM64_REG_X2) != 0x100000 + 200*vectors:
-                raise RuntimeError('indexed loop did not complete')
-            digest.update(uc.mem_read(0x100000, 200*vectors))
-            rows += vectors
+            loops = [(0x11000, 0)] if variant < 4 else [(0x13000, 0)] + [
+                (address, flags) for address in (0x14000, 0x15000) for flags in (0, 16)]
+            for entry, status in loops:
+                uc.reg_write(a.UC_ARM64_REG_FPSR, 0)
+                uc.reg_write(a.UC_ARM64_REG_X0, vectors)
+                uc.reg_write(a.UC_ARM64_REG_X1, 0x20000)
+                uc.reg_write(a.UC_ARM64_REG_X2, 0x100000)
+                uc.reg_write(a.UC_ARM64_REG_X4, status)
+                uc.emu_start(entry, 73728)
+                if uc.reg_read(a.UC_ARM64_REG_X2) != 0x100000 + 200*vectors:
+                    raise RuntimeError('arithmetic loop did not complete')
+                digest.update(uc.mem_read(0x100000, 200*vectors))
+                rows += vectors
     with dll.open('rb') as binary:
         engine = hashlib.file_digest(binary, 'sha256').hexdigest()
-    print(json.dumps(dict(samples=897+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4), engine=engine)))
+    print(json.dumps(dict(samples=898+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+                          fullSeconds=round(full_seconds, 4), engine=engine)))
 
 
 def compare(path):
@@ -138,6 +182,7 @@ def compare(path):
         raise SystemExit('FAIL expected two distinct builds with matching vector registers and FP state')
     print(f'PASS {ref["samples"]} vector tests, {ref["sha256"]}')
     print(f'ARM64 vector loop seconds, wheel {ref["seconds"]}, local {local["seconds"]}')
+    print(f'ARM64 FP32 loop seconds, wheel {ref["fullSeconds"]}, local {local["fullSeconds"]}')
 
 
 if __name__ == '__main__':
