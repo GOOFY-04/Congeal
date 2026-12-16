@@ -79,6 +79,12 @@ __attribute__((objc_root_class))
 @end
 
 __attribute__((objc_root_class))
+@interface MTLCompileOptions
++ (id)new;
+- (void)setFastMathEnabled:(signed char)on;
+@end
+
+__attribute__((objc_root_class))
 @interface MTLComputePipelineDescriptor
 + (id)new;
 - (void)setComputeFunction:(id)fn;
@@ -185,6 +191,62 @@ static int timed(id cmd, double before) {
     return [cmd kernelStartTime] >= before && [cmd kernelEndTime] >= [cmd kernelStartTime]
         && [cmd kernelEndTime] <= now && [cmd GPUStartTime] > 0
         && [cmd GPUEndTime] >= [cmd GPUStartTime] && [cmd GPUEndTime] <= now;
+}
+
+static int reduction_order(id dev) {
+    // Identical inputs, shader and extent. Only the group width changes.
+    // With 64 lanes the first combine rounds 2^24 + 1 down to 2^24.
+    // With 32 lanes the two large values cancel before reaching the one.
+    id opts = [MTLCompileOptions new];
+    [opts setFastMathEnabled:0];
+    id lib = [dev newLibraryWithSource:str(
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void reduceTree(device const float *src [[buffer(0)]], device uint2 *dst [[buffer(1)]], "
+        "uint i [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]], "
+        "uint n [[threads_per_threadgroup]]) { "
+        "threadgroup float tree[64]; tree[lane] = src[i]; "
+        "for (uint stride = n/2; stride > 0; stride /= 2) { "
+        "threadgroup_barrier(mem_flags::mem_threadgroup); "
+        "if (lane < stride) tree[lane] += tree[lane+stride]; } "
+        "threadgroup_barrier(mem_flags::mem_threadgroup); "
+        "dst[i] = uint2(as_type<uint>(src[i]) ^ i, as_type<uint>(tree[0])); }\n") options:opts error:0];
+    [opts release];
+    if (!lib) return 87;
+    id fn = [lib newFunctionWithName:str("reduceTree")];
+    id pso = [dev newComputePipelineStateWithFunction:fn error:0];
+    if (!pso || [pso staticThreadgroupMemoryLength] != 256) return 88;
+    id queue = [dev newCommandQueue];
+    id input = [dev newBufferWithLength:4096 options:16];
+    unsigned *bits = [input contents];
+    for (unsigned i = 0; i < 1024; ++i) {
+        unsigned k = i % 64;
+        bits[i] = k == 0 ? 0x4b800000 : k == 16 ? 0xcb800000 : k == 32 ? 0x3f800000 : 0;
+    }
+    [input didModifyRange:(Range){0,4096}];
+    for (unsigned width = 32; width <= 64; width *= 2) {
+        id output = [dev newBufferWithLength:8192 options:16];
+        id cmd = [queue commandBuffer];
+        id enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:input offset:0 atIndex:0];
+        [enc setBuffer:output offset:0 atIndex:1];
+        [enc dispatchThreads:(Grid){1024,1,1} threadsPerThreadgroup:(Grid){width,1,1}];
+        [enc endEncoding];
+        id blit = [cmd blitCommandEncoder];
+        [blit synchronizeResource:output];
+        [blit endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        const unsigned *data = [output contents];
+        for (unsigned i = 0; i < 1024; ++i) {
+            if (data[2*i] != (bits[i] ^ i)) return 89;
+            unsigned expected = (width == 32 && i%64 >= 32) ? 0x3f800000 : 0;
+            if (data[2*i+1] != expected) return 90;
+        }
+        [output release];
+    }
+    [input release]; [queue release]; [pso release]; [fn release]; [lib release];
+    return 0;
 }
 
 static int threadgroups(id dev) {
@@ -518,6 +580,7 @@ int main(int argc, const char **argv) {
         id dev = MTLCreateSystemDefaultDevice();
         if (argv[1][1] == 'A') return managed_alias(dev);
         if (argv[1][1] == 'G') return threadgroups(dev);
+        if (argv[1][1] == 'R') return reduction_order(dev);
         if (argv[1][1] == 'X') return linear_compute(dev);
         id error = 0;
         id lib = [dev newLibraryWithSource:str(

@@ -79,6 +79,8 @@ The function, constant and limit digests are unavailable for submissions contain
 
 Use `--compare-readbacks` with two such reports to see which differing readbacks match after sorting. It compares only aligned submissions and sizes. A matching digest at one width is evidence for a permutation at that width. It does not identify the guest's record layout or show that reordering is correct. A byte mismatch still fails the strict comparison.
 
+A [controlled reduction test](../tests/guest_compute.m) uses the same 1,024 inputs, grid extent and compute pipeline with two threadgroup widths. It disables fast math and checks an integer result alongside a group sum. Pairing 2²⁴ with 1 before adding −2²⁴ loses the one in binary32. Cancelling the two large terms first preserves it. The [host reference](../tests/guest_bundle.py) rounds each addition to binary32 and checks the complete managed output. Only the group and full grid hashes change in the launch comparison. This illustrates a potential source of variation. It cannot attribute differences in a third-party workload.
+
 ## Guest dynamic libraries
 
 The launcher resolves up to 16 ARM64 libraries before entering the application. It expands `@executable_path` relative to the main binary and `@loader_path` relative to the importing image. `@rpath` searches that image's run paths followed by inherited run paths. Each directory is interpreted inside the indexed guest bundle. No guest install name is used as a host file path. Explicit external libraries can depend on other explicitly supplied libraries.

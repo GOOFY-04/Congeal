@@ -49,6 +49,30 @@ def linear_digest():
     return hashlib.sha256(struct.pack('<Q', len(data))+data).hexdigest()
 
 
+def reduction_digest():
+    """Compute a separate FP32 reference, rounding after every tree level."""
+    digest = hashlib.sha256()
+    bits = struct.Struct('<I')
+    fp = struct.Struct('<f')
+    src = ([2.**24] + [0.]*15 + [-2.**24] + [0.]*15 + [1.] + [0.]*31)*16
+    totals = []
+    for width in (32, 64):
+        digest.update(struct.pack('<Q', 8192))
+        total = 0
+        for base in range(0, len(src), width):
+            tree = src[base:base+width]
+            while len(tree) > 1:
+                half = len(tree)//2
+                tree = [fp.unpack(fp.pack(a+b))[0] for a, b in zip(tree[:half], tree[half:], strict=True)]
+            total += tree[0]
+            for i in range(base, base+width):
+                digest.update(bits.pack(bits.unpack(fp.pack(src[i]))[0] ^ i))
+                digest.update(fp.pack(tree[0]))
+        totals.append(total)
+    check(totals == [16., 0.], 'control failed to separate reduction orders')
+    return digest.hexdigest()
+
+
 def threadgroup_digest():
     values = []
     for start, size in [(0, 64), (64, 64), (0, 64), (64, 64), (128, 3)]:
@@ -75,7 +99,7 @@ def run(gpu, native=False, backend=None):
                 (['--cli'], 'TBundle', 0), (['--cli'], 'Bad', 10), ([], 'TBundle', 0),
                 (['--entry', 'Resources/ComputeGuest'], 'Bad', 10), (['--cli'], 'TICB', 0),
                 (['--cli'], 'TLarge', 0), (['--cli'], 'TX', 0), (['--cli'], 'TEvent', 0),
-                (['--cli'], 'TAlias', 0), (['--cli'], 'TGroups', 0))):
+                (['--cli'], 'TAlias', 0), (['--cli'], 'TGroups', 0), (['--cli'], 'TReduce', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--native-imports'] if native else []),
@@ -83,7 +107,7 @@ def run(gpu, native=False, backend=None):
                        *(['--inherit-linear-storage'] if arg == 'TAlias' else []),
                        '--large-mib', '513',
                        *(['--digest-records'] if arg == 'TEvent' and entry else
-                         ['--digest-transfers'] if arg == 'TBundle' and entry else
+                         ['--digest-transfers'] if arg in ('TBundle', 'TReduce') and entry else
                          ['--digest-readbacks'] if entry else []),
                        '--report', str(report), '--gpu', gpu, '--timeout', '90', *entry, str(APP), '--', arg]
             env = dict(os.environ, CONGEAL_PRIVATE_TEST='marker')
@@ -125,6 +149,19 @@ def run(gpu, native=False, backend=None):
                 continue
             check(worker['gpuTimedBatches'] == worker['backendBatches'] > 0
                   and worker['gpuNanoseconds'] > 0, 'missing Vulkan command timestamps')
+            if arg == 'TReduce':
+                for key, value in dict(submissions=2, dispatches=2, backendBatches=2, directInvocations=2048,
+                                       synchronizedBuffers=2, managedUploadBytes=4096, managedReadbackBytes=16384,
+                                       computePipelines=1, pipelineFailures=0, hashedBuffers=2,
+                                       managedSha256=reduction_digest()).items():
+                    check(worker[key] == value, 'unexpected reduction result ' + key)
+                left, right = worker['dispatchDigests']
+                check({k for k in left if left[k] != right[k]} == {'submission', 'gridSha256', 'groupSha256'}
+                      and left['functionSha256'] and not left['unknownFunctions'], 'unexpected reduction launch')
+                source, a, b = worker['transferDigests']
+                check(source['direction'] == 'upload' and a['direction'] == b['direction'] == 'readback'
+                      and a['sha256'] != b['sha256'], 'expected different reductions')
+                continue
             if arg == 'TGroups':
                 for key, value in dict(submissions=1, dispatches=2, backendBatches=1, directInvocations=259,
                                        synchronizedBuffers=1, managedUploadBytes=1088, managedReadbackBytes=1088,
@@ -223,7 +260,7 @@ def run(gpu, native=False, backend=None):
                   'GPU readback differs from independent host result')
     check(files() == original, 'demo bundle changed')
     print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, '
-          'direct, indirect, partial threadgroups, GPU timestamps, event ordering and linear texture digests')
+          'direct, indirect, partial threadgroups, reduction orders, GPU timestamps, events and linear textures')
 
 
 if __name__ == '__main__':
