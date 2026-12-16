@@ -22,7 +22,8 @@ import posix_abi
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_FPCR as FPCR, UC_ARM64_REG_FPSR as FPSR
 from geekbench import WORKLOADS, PARENT, INPUTS, summarize
 from verify_geekbench import (check_geometry, check_imports, check_readbacks, check_transfers, compare_readbacks,
-                              transfer_comparison, workload_geometry, workload_timings)
+                              record_comparison, transfer_comparison, workload_geometry, workload_timings)
+from readback import record_digests, record_widths
 from libc_fast import _install_memory, _install_scanners
 
 
@@ -853,6 +854,16 @@ class BenchmarkTests(unittest.TestCase):
                       submissions=1, dispatches=1, hashedBuffers=1, synchronizedBuffers=1,
                       managedUploadBytes=4, managedReadbackBytes=64)
         check_transfers(worker)
+        hashes = record_digests(bytes(64))
+        detailed = dict(worker, digestRecords=True, transferDigests=[upload, dict(readback, recordSha256=hashes)])
+        check_transfers(detailed)
+        for bad in (dict(digestRecords=True), dict(digestRecords=1),
+                    dict(transferDigests=detailed['transferDigests']),
+                    dict(digestRecords=True, transferDigests=[upload, dict(readback, recordSha256={})]),
+                    dict(digestRecords=True, transferDigests=[dict(upload, recordSha256={}),
+                         dict(readback, recordSha256=hashes)])):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check_transfers(dict(worker, **bad))
         check_transfers(dict(worker, synchronizedBuffers=2, managedReadbackBytes=128))
         grid = dict(submission=1, count=1, directInvocations=64, inlineBindings=0,
                     gridSha256='3'*64, inlineSha256=None)
@@ -873,6 +884,42 @@ class BenchmarkTests(unittest.TestCase):
                     dict(transferDigests=[upload, dict(readback, offset=1)])):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 check_transfers(dict(worker, **bad))
+
+
+    def test_permutations_are_diagnostics_only(self):
+        def run(data):
+            records = []
+            for i in range(1, 9):
+                raw = data if i == 2 else bytes(16)
+                records.append(dict(submission=i, direction='readback', dispatches=i*3, offset=0, size=16,
+                                    sha256=hashlib.sha256(raw).hexdigest(), recordSha256=record_digests(raw)))
+            worker = dict(digestRecords=True, transferDigests=records, transferDigestsTruncated=False,
+                          checkpoints=[dict(submissions=i, dispatches=i*3) for i in range(1, 9)],
+                          submissions=8, dispatches=24, synchronizedBuffers=8, hashedBuffers=8,
+                          managedSha256=hashlib.sha256(data).hexdigest(), managedUploadBytes=0, managedReadbackBytes=128)
+            check_transfers(worker)
+            return dict(check=self.summary(b'Uploading results\n'), sha256=INPUTS[self.version],
+                        execution=dict(processes=[{}, worker]))
+
+        left = run(b'aaaabbbbaaaacccc')
+        right = run(b'aaaaccccaaaabbbb')
+        narrow = run(b'aaaaccccbbbbaaaa')
+        different = run(b'aaaaccccbbbbcccc')
+        for item, expected in [(right, {'4': 1, '8': 1}), (narrow, {'4': 1, '8': 0}),
+                               (different, {'4': 0, '8': 0})]:
+            stages = record_comparison(left, item)
+            self.assertEqual(stages[1]['bySize'][16], dict(mismatches=1, permutations=expected))
+            self.assertEqual(sum(bool(row['bySize']) for row in stages), 1)
+            with self.assertRaisesRegex(ValueError, 'digest'):
+                compare_readbacks(left, item)
+        self.assertEqual(record_widths(4), [])
+        self.assertEqual(record_widths((4 << 20) + 64), [])
+        self.assertIn(4, record_widths(4 << 20))
+        worker = right['execution']['processes'][1]
+        worker['transferDigests'][1]['size'] = 8
+        self.assertFalse(record_comparison(left, right)[1]['aligned'])
+        worker['transferDigestsTruncated'] = True
+        self.assertFalse(record_comparison(left, right))
 
 
 class IndirectTests(unittest.TestCase):

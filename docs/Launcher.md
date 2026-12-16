@@ -66,6 +66,10 @@ Each compute submission records the full grid digest and separate hashes for the
 
 The function, constant and limit digests are unavailable for submissions containing a dispatch without a tracked runtime MSL request. Unknowns never count as matches. Matching requests do not prove identical generated machine code. These comparisons exclude texture data, shared buffers and the contents of GPU-selected grids.
 
+`--digest-records` includes the transfer log and adds a diagnostic for output records that may arrive in different orders. For each synchronized readback of at most 4 MiB it tries widths of 4, 8, 12, 16, 20, 24, 28, 32, 48 and 64 bytes. Only complete layouts with at least two records are eligible. It sorts raw records lexicographically and hashes the result including duplicates. Sorting can substantially increase CPU time. It runs on a copy after synchronization and leaves guest data untouched.
+
+Use `--compare-readbacks` with two such reports to see which differing readbacks match after sorting. It compares only aligned submissions and sizes. A matching digest at one width is evidence for a permutation at that width. It does not identify the guest's record layout or show that reordering is correct. A byte mismatch still fails the strict comparison.
+
 ## Guest dynamic libraries
 
 The launcher resolves up to 16 ARM64 libraries before entering the application. It expands `@executable_path` relative to the main binary and `@loader_path` relative to the importing image. `@rpath` searches that image's run paths followed by inherited run paths. Each directory is interpreted inside the indexed guest bundle. No guest install name is used as a host file path. Explicit external libraries can depend on other explicitly supplied libraries.

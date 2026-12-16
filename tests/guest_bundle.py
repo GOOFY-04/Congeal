@@ -71,7 +71,8 @@ def run(gpu, native=False):
                        *(['--native-imports'] if native else []),
                        *(['--inherit-linear-storage'] if arg == 'TAlias' else []),
                        '--large-mib', '513',
-                       *(['--digest-transfers'] if arg in ('TBundle', 'TEvent') and entry else
+                       *(['--digest-records'] if arg == 'TEvent' and entry else
+                         ['--digest-transfers'] if arg == 'TBundle' and entry else
                          ['--digest-readbacks'] if entry else []),
                        '--report', str(report), '--gpu', gpu, '--timeout', '90', *entry, str(APP), '--', arg]
             env = dict(os.environ, CONGEAL_PRIVATE_TEST='marker')
@@ -163,6 +164,16 @@ def run(gpu, native=False):
                       'unexpected managed transfers')
                 check(transfers[2]['sha256'] == hashlib.sha256(struct.pack('<I', 5)).hexdigest(),
                       'hash does not cover the actual modified subrange')
+                check(worker['digestRecords'] is (arg == 'TEvent'), 'unexpected record diagnostic option')
+                if arg == 'TEvent':
+                    seq = list(range(4096))
+                    for index, edit in enumerate((7, 5)):
+                        seq[index] = edit
+                        seq = [3*x+17 for x in seq]
+                        expected = hashlib.sha256(b''.join(sorted(struct.pack('<I', n) for n in seq)))
+                        check('recordSha256' not in transfers[2*index]
+                              and transfers[2*index+1]['recordSha256']['4'] == expected.hexdigest(),
+                              'sorted readback differs from CPU reference')
                 launches = worker['dispatchDigests']
                 check(not worker['dispatchDigestsTruncated'] and len(launches) == 2
                       and all(t['directInvocations'] == 4096 and t['count'] == 1

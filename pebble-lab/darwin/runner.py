@@ -98,7 +98,8 @@ def counters(vm):
         managedBuffers=metal.managed_buffers, synchronizedBuffers=metal.synchronized_buffers,
         managedUploadBytes=metal.uploaded_bytes, managedReadbackBytes=metal.downloaded_bytes,
         hashedBuffers=enc.hashed_buffers,
-        **(dict(transferDigests=enc.transfer_log, transferDigestsTruncated=enc.transfer_log_truncated,
+        **(dict(digestRecords=enc.digest_records,
+                transferDigests=enc.transfer_log, transferDigestsTruncated=enc.transfer_log_truncated,
                 dispatchDigests=enc.dispatch_log, dispatchDigestsTruncated=enc.dispatch_log_truncated)
            if enc.transfer_log is not None else {}),
         managedSha256=enc.readback_hash.hexdigest() if enc.hashed_buffers else None,
@@ -305,10 +306,11 @@ class Launcher:
             vm.stdout = Output(None if options.quiet else sys.stdout.buffer,
                                checkpoint if options.checkpoints else None)
             vm.stderr = Output(None if options.quiet else sys.stderr.buffer)
-            if options.digest_readbacks or options.digest_transfers:
+            if options.digest_readbacks or options.digest_transfers or options.digest_records:
                 vm.encoder.readback_hash = hashlib.sha256()
-            if options.digest_transfers:
+            if options.digest_transfers or options.digest_records:
                 vm.encoder.transfer_log = []
+                vm.encoder.digest_records = options.digest_records
                 vm.trace_launches = True
             if options.progress:
                 def progress():
@@ -431,6 +433,8 @@ def parser():
                            help='hash synchronized managed buffers after each completed command')
             c.add_argument('--digest-transfers', action='store_true',
                            help='also hash individual managed uploads and readbacks for local comparison')
+            c.add_argument('--digest-records', action='store_true',
+                           help='include transfer digests and hashes of sorted records for buffers up to 4 MiB')
             c.add_argument('--report', type=Path, help='write a local JSON execution report')
             c.add_argument('--frame', type=Path, help='save the last presented frame to a PNG')
     return p

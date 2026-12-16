@@ -13,7 +13,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tests'))
+sys.path.insert(0, str(ROOT/'pebble-lab/darwin'))
 from geekbench import INPUTS, PARENT, WORKLOADS, check, verify_inputs  # noqa: E402
+from readback import record_widths  # noqa: E402
 
 
 def sha256(path):
@@ -64,6 +66,9 @@ def check_launch_keys(row):
 
 
 def check_transfers(worker):
+    sorted_records = worker.get('digestRecords', False)
+    check(type(sorted_records) is bool and (not sorted_records or 'transferDigests' in worker),
+          'invalid record diagnostic mode')
     if 'transferDigests' not in worker:
         return
     records = worker['transferDigests']
@@ -79,6 +84,13 @@ def check_transfers(worker):
               and dispatches <= current <= worker['dispatches'] and offset >= 0 and size > 0
               and kind in ('upload', 'readback') and re.fullmatch('[0-9a-f]{64}', transfer['sha256']),
               'invalid transfer record')
+        if sorted_records and kind == 'readback':
+            hashes = transfer.get('recordSha256')
+            check(isinstance(hashes, dict) and set(hashes) == {str(n) for n in record_widths(size)}
+                  and all(isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
+                          for value in hashes.values()), 'invalid sorted record hashes')
+        else:
+            check('recordSha256' not in transfer, 'unexpected sorted record hashes')
         if kind == 'upload':
             upload_bytes += size
         else:
@@ -232,6 +244,42 @@ def comparable(first, second):
           and first['sha256'] == second['sha256'] and a['stages'] == b['stages'],
           'different benchmark inputs or dispatch counts')
     return first['execution']['processes'][1], second['execution']['processes'][1]
+
+
+def record_comparison(first, second):
+    """Count exact permutations by workload and size. Never infer numerical equivalence."""
+    workers = comparable(first, second)
+    if any(not w.get('digestRecords') or w['transferDigestsTruncated'] for w in workers):
+        return []
+
+    def intervals(worker):
+        previous = total = 0
+        for stage in first['check']['stages']:
+            total += stage['dispatches']
+            end = next(m['submissions'] for m in worker['checkpoints'] if m['dispatches'] == total)
+            yield [(row['submission'] - previous, row) for row in worker['transferDigests']
+                   if previous < row['submission'] <= end and row['direction'] == 'readback']
+            previous = end
+
+    result = []
+    for stage, a, b in zip(first['check']['stages'], *map(intervals, workers), strict=True):
+        if len(a) != len(b) or any(x != y or l['size'] != r['size'] for (x, l), (y, r) in zip(a, b)):
+            result.append(dict(workload=stage['workload'], aligned=False))
+            continue
+        counts = {}
+        for (_, left), (_, right) in zip(a, b):
+            size = left['size']
+            if left['sha256'] == right['sha256']:
+                check(left['recordSha256'] == right['recordSha256'], 'inconsistent sorted hashes for identical bytes')
+                continue
+            if size not in counts:
+                counts[size] = dict(mismatches=0, permutations={str(n): 0 for n in record_widths(size)})
+            row = counts[size]
+            row['mismatches'] += 1
+            for key in row['permutations']:
+                row['permutations'][key] += int(left['recordSha256'][key] == right['recordSha256'][key])
+        result.append(dict(workload=stage['workload'], aligned=True, bySize=counts))
+    return result
 
 
 def transfer_comparison(first, second):
@@ -442,6 +490,12 @@ def main():
             check(not args.report.samefile(args.compare_readbacks), 'same report supplied twice')
             other = json.loads(args.compare_readbacks.read_text(encoding='utf-8'))
             verify(other, args.app, args.backend, args.library, args.second_engine)
+            for stage in record_comparison(data, other):
+                if not stage['aligned']:
+                    print(stage['workload'], 'readbacks do not align', flush=True)
+                for size, row in stage.get('bySize', {}).items():
+                    print(stage['workload'], size, 'bytes,', row['mismatches'], 'differ, sorted matches by width',
+                          row['permutations'] or 'not measured', flush=True)
             for stage in transfer_comparison(data, other):
                 name = stage.pop('workload')
                 print(name, *(f'{k} {v["matches"]}/{v["first"]}'

@@ -222,6 +222,7 @@ def run(opts):
                 *(['--inherit-linear-storage'] if opts.inherit_linear_storage else []),
                 *(['--digest-readbacks'] if opts.digest_readbacks else []),
                 *(['--digest-transfers'] if opts.digest_transfers else []),
+                *(['--digest-records'] if opts.digest_records else []),
                 '--timeout', str(opts.timeout), '--progress', str(opts.progress),
                 '--report', str(report), str(root.parent), '--']
         args.extend(['--gpu', 'Metal'] if opts.benchmark else ['--gpu-list'])
@@ -258,6 +259,7 @@ if __name__ == '__main__':
     p.add_argument('--benchmark', action='store_true', help='run the Metal workloads, offline')
     p.add_argument('--digest-readbacks', action='store_true', help='hash managed buffer readbacks')
     p.add_argument('--digest-transfers', action='store_true', help='hash individual managed transfers')
+    p.add_argument('--digest-records', action='store_true', help='also hash sorted records in small readbacks')
     p.add_argument('--native-imports', action='store_true', help='use the optional native import bridge')
     p.add_argument('--inherit-linear-storage', action='store_true',
                    help='allow a shared linear texture request to inherit managed buffer storage')

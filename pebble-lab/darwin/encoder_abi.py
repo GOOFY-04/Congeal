@@ -14,6 +14,7 @@ from unicorn.arm64_const import UC_ARM64_REG_D0 as D0, UC_ARM64_REG_X20 as SELF,
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0
 from image import require
 from metal_abi import Record, _completed, slices
+from readback import record_digests, record_widths
 import indirect_compute
 
 RENDERER = '_$s6Pebble13WorldRendererC'
@@ -103,6 +104,7 @@ class EncoderABI:
         self.readback_hash = None
         self.hashed_buffers = 0
         self.transfer_log = None
+        self.digest_records = False
         self.transfer_log_truncated = False
         self.dispatch_log = []
         self.dispatch_log_truncated = False
@@ -579,8 +581,12 @@ class EncoderABI:
             if digest is not None:
                 digest.update(chunk)
         if digest is not None:
-            log.append(dict(submission=self.submissions+1, dispatches=self.completed_dispatches,
-                            direction=direction, offset=offset, size=size, sha256=digest.hexdigest()))
+            item = dict(submission=self.submissions+1, dispatches=self.completed_dispatches,
+                        direction=direction, offset=offset, size=size, sha256=digest.hexdigest())
+            if self.digest_records and direction == 'readback':
+                item['recordSha256'] = (record_digests(ct.string_at(address+offset, size))
+                                        if record_widths(size) else {})
+            log.append(item)
 
     def _digest_launches(self, records):
         """Describe launch geometry without serializing native addresses or inline data."""
