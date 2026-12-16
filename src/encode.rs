@@ -440,6 +440,22 @@ pub unsafe extern "C" fn rm_status(h: H) -> u32 {
     })
 }
 #[no_mangle]
+pub unsafe extern "C" fn rm_command_times(h: H, out: *mut [u64; 4]) -> bool {
+    ffi(false, || {
+        let Object::Command(c) = &get(h)?.obj else {
+            return Err("command buffer required".into());
+        };
+        // These are nanoseconds on the runtime's host clock. Read the end
+        // before the start so a concurrent completion cannot yield (0, end).
+        let gpu_end = c.gpu_end_time();
+        let gpu_start = if gpu_end == 0 { 0 } else { c.gpu_start_time() };
+        let kernel_end = c.kernel_end_time();
+        let kernel_start = if kernel_end == 0 { 0 } else { c.kernel_start_time() };
+        *out.as_mut().ok_or("missing command times")? = [kernel_start, kernel_end, gpu_start, gpu_end];
+        Ok(true)
+    })
+}
+#[no_mangle]
 pub unsafe extern "C" fn rm_wait(h: H, scheduled: bool) -> bool {
     ffi(false, || {
         let Object::Command(c) = &get(h)?.obj else {

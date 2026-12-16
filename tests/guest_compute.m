@@ -13,6 +13,7 @@ extern void *realloc(void *, Size);
 extern int *__error(void);
 extern void free(void *);
 extern int puts(const char *);
+extern double CACurrentMediaTime(void);
 
 __attribute__((objc_root_class))
 @interface NSString
@@ -157,13 +158,25 @@ __attribute__((objc_root_class))
 - (void)endEncoding;
 - (void)addCompletedHandler:(void (^)(id))handler;
 - (Size)status;
+- (double)kernelStartTime;
+- (double)kernelEndTime;
+- (double)GPUStartTime;
+- (double)GPUEndTime;
 - (void)commit;
+- (void)waitUntilScheduled;
 - (void)waitUntilCompleted;
 - (void)release;
 @end
 
 static id str(const char *s) { return [NSString stringWithUTF8String:s]; }
 static unsigned callbacks, completions;
+
+static int timed(id cmd, double before) {
+    double now = CACurrentMediaTime();
+    return [cmd kernelStartTime] >= before && [cmd kernelEndTime] >= [cmd kernelStartTime]
+        && [cmd kernelEndTime] <= now && [cmd GPUStartTime] > 0
+        && [cmd GPUEndTime] >= [cmd GPUStartTime] && [cmd GPUEndTime] <= now;
+}
 
 static int managed_alias(id dev) {
     // RGBA8Uint with a shared request over a managed allocation. This case
@@ -474,6 +487,9 @@ int main(int argc, const char **argv) {
         const Size target = (1UL << 33) + 9;
         if (argv[1][1] == 'E' && (!event || [event device] != dev)) return 27;
         id cmd = [queue commandBuffer];
+        double before = CACurrentMediaTime();
+        if ([cmd kernelStartTime] != 0 || [cmd kernelEndTime] != 0 ||
+            [cmd GPUStartTime] != 0 || [cmd GPUEndTime] != 0) return 28;
         id enc = [cmd computeCommandEncoder];
         [enc setComputePipelineState:pso];
         [enc setBuffer:buffer offset:0 atIndex:0];
@@ -487,7 +503,9 @@ int main(int argc, const char **argv) {
         [blit synchronizeResource:buffer];
         [blit endEncoding];
         [cmd commit];
+        [cmd waitUntilScheduled];
         [cmd waitUntilCompleted];
+        if (!timed(cmd, before)) return 29;
         if (a[0] != 38 || callbacks != 0) return 22;
         for (unsigned i = 1; i < 4096; ++i) if (a[i] != 3*i+17) return 24;
 
@@ -512,7 +530,7 @@ int main(int argc, const char **argv) {
         [blit synchronizeResource:buffer];
         [blit endEncoding];
         [cmd addCompletedHandler:^(id done) {
-            if ([done status] == 4 && a[0] == 131 && a[1] == 32) ++completions;
+            if ([done status] == 4 && timed(done, before) && a[0] == 131 && a[1] == 32) ++completions;
         }];
         a[1] = 5;
         [buffer didModifyRange:(Range){4,4}];

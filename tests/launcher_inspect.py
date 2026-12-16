@@ -82,8 +82,10 @@ class Checks(unittest.TestCase):
             dev.destroy.assert_called_once_with(42)
 
     def test_missing_engine_and_backend(self):
-        with patch('runner.Metal', side_effect=OSError(str(self.root))):
-            status = self.invoke('doctor', '--engine', self.root, expected=1)
+        with patch('runner.Metal', side_effect=OSError(str(self.root))) as load:
+            dll = self.root / 'test-backend.dll'
+            status = self.invoke('doctor', '--engine', self.root, '--backend', dll, expected=1)
+            load.assert_called_once_with(dll.resolve())
             self.assertEqual(status['vulkan']['error'], 'load-backend')
             self.assertEqual(status['cpu']['error'], 'engine-selection')
             self.assertIn('unicorn.dll', self.invoke('run', '--engine', self.root, '--cli', self.app, expected=125))

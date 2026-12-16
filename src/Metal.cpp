@@ -398,6 +398,16 @@ CommandBufferStatus CommandBuffer::status() const {
         return CommandBufferStatusNotEnqueued;
     return CommandBufferStatus(rm_status(p->cmd.get()));
 }
+static double commandTime(RMRef cmd, unsigned field) {
+    uint64_t times[4]{};
+    if (cmd && !rm_command_times(cmd, times))
+        throw std::runtime_error(rm_last_error());
+    return double(times[field]) * 1e-9;
+}
+double CommandBuffer::kernelStartTime() const { return commandTime(p->cmd.get(), 0); }
+double CommandBuffer::kernelEndTime() const { return commandTime(p->cmd.get(), 1); }
+double CommandBuffer::GPUStartTime() const { return commandTime(p->cmd.get(), 2); }
+double CommandBuffer::GPUEndTime() const { return commandTime(p->cmd.get(), 3); }
 NS::Error *CommandBuffer::error() const {
     if (p->refusal)
         return p->refusal.get();

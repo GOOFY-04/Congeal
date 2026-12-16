@@ -38,9 +38,13 @@ class SceneEvidence(unittest.TestCase):
     def test_general_launcher_uses_original_benchmark_arguments(self):
         for native in (False, True):
             opts = SimpleNamespace(app=Path('Demo.app'), gpu='4060', native_imports=native,
-                                   timeout=3000, progress=30)
+                                   backend=Path('runtime.dll') if native else None, timeout=3000, progress=30)
             cmd = command(opts, Path('run.json'))
             args = parser().parse_args(cmd[:cmd.index('--')])
+            if opts.backend:
+                self.assertEqual(args.backend, opts.backend.resolve())
+            else:
+                self.assertNotIn('--backend', cmd)
             self.assertEqual(cmd[cmd.index('--') + 1:], BENCHMARK_ARGV[1:])
             self.assertEqual((args.command, args.program, args.entry),
                              ('run', opts.app, 'MacOS/GravityMark'))

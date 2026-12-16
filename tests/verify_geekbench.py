@@ -205,6 +205,10 @@ def workload_timings(data):
     counts = COUNTS
     if 'guestBlockVisits' in worker or any('guestBlockVisits' in m for m in marks):
         counts = (*counts, 'guestBlockVisits')
+    gpu_fields = ('gpuTimedBatches', 'gpuNanoseconds')
+    gpu = any(key in record for record in [worker, *marks] for key in gpu_fields)
+    if gpu:
+        counts = (*counts, *gpu_fields)
     detailed = 'guestBlockVisits' in worker or any(k in m for k in (*TIMERS, *counts) for m in marks)
     if detailed:
         previous = dict.fromkeys(('elapsedSeconds', *TIMERS, *counts), 0)
@@ -214,6 +218,11 @@ def workload_timings(data):
                 valid = ((type(value) in (float, int) and math.isfinite(value))
                          if key not in counts else type(value) is int)
                 check(valid and value >= previous[key], 'invalid checkpoint timing or resource count')
+            if gpu:
+                timed = mark['gpuTimedBatches'] - previous['gpuTimedBatches']
+                nanos = mark['gpuNanoseconds'] - previous['gpuNanoseconds']
+                check(timed <= mark['backendBatches'] - previous['backendBatches']
+                      and (timed or not nanos), 'inconsistent GPU timestamp coverage')
             # elapsedSeconds rounds to milliseconds, the two components to
             # microseconds. The backend's synchronous wait includes CPU work.
             check(sum(mark[k]-previous[k] for k in TIMERS)

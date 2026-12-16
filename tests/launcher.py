@@ -11,7 +11,7 @@ from guest_compares import Guest, LEFT, RIGHT, LR, PC, RETURN, X0
 from bundle import Program, entry_path
 from loader import initialization_order
 from dyld_info import fixups
-from encoder_abi import EncoderABI, compute_batches
+from encoder_abi import EncoderABI, command_interval, compute_batches
 from guest_exec import GuestProcess
 from metal_abi import MetalABI, Record, linear_storage, resource_options, set_options
 from runner import engine_digest, failure, diagnostic, record_lines
@@ -693,6 +693,13 @@ class BenchmarkTests(unittest.TestCase):
         self.assertIsNone(result['score'])
         self.assertTrue(all(s['dispatches']==3 for s in result['stages']))
 
+    def test_command_time_intervals(self):
+        self.assertEqual(command_interval([]), (0, 0, 0, 0))
+        self.assertEqual(command_interval([(1, 3, 5, 8), (7, 9, 12, 15)]), (1, 9, 5, 15))
+        self.assertEqual(command_interval([(1, 3, 0, 0), (7, 9, 12, 15)]), (1, 9, 0, 0))
+        self.assertEqual(command_interval([(1, 1, 2, 2)]), (1, 1, 2, 2))
+        self.assertEqual(command_interval([(0, 1, 2, 1)]), (0, 0, 0, 0))
+
     def test_exact_timing_boundaries(self):
         end = b'Uploading results\n'
         marks = self.worker['checkpoints']
@@ -722,6 +729,18 @@ class BenchmarkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 workload_timings(data)
         marks[3]['guestBlockVisits'] = 300
+        for i, mark in enumerate(marks):
+            mark.update(gpuTimedBatches=2*i, gpuNanoseconds=47000*i)
+        self.worker.update(gpuTimedBatches=marks[-1]['gpuTimedBatches'], gpuNanoseconds=marks[-1]['gpuNanoseconds'])
+        row = workload_timings(data)[1]
+        self.assertEqual((row['gpuTimedBatches'], row['gpuNanoseconds']), (2, 47000))
+        for key, bad in [('gpuTimedBatches', 4), ('gpuTimedBatches', 8), ('gpuNanoseconds', 1),
+                         ('gpuNanoseconds', 141000.), ('gpuNanoseconds', None)]:
+            before = marks[3][key]
+            marks[3][key] = bad
+            with self.assertRaises(ValueError):
+                workload_timings(data)
+            marks[3][key] = before
         offsets = data['check'].pop('stageOffsets')
         self.assertEqual(workload_timings(data), [])
         for bad in (offsets[:-1], [False]+offsets[1:], list(reversed(offsets))):

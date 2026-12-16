@@ -18,6 +18,10 @@ class CommandBuffer final : public NS::Object {
     void waitUntilCompleted();
     void waitUntilScheduled();
     CommandBufferStatus status() const;
+    double kernelStartTime() const;
+    double kernelEndTime() const;
+    double GPUStartTime() const;
+    double GPUEndTime() const;
     NS::Error *error() const;
     size_t recordedCommandCount() const;
 

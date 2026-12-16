@@ -114,5 +114,7 @@ RMHandle *rm_sampler_ex(RMRef, uint32_t min, uint32_t mag, uint32_t mip, uint32_
 RMHandle *rm_record(RMRef, const RMRecord *, size_t);
 bool rm_commit(RMRef, void (*)(void *), void *);
 uint32_t rm_status(RMRef);
+// Nanoseconds on the host clock. Kernel start/end, then GPU start/end.
+bool rm_command_times(RMRef, uint64_t out[4]);
 bool rm_wait(RMRef, bool);
 }

@@ -29,6 +29,7 @@ INDEXED_INDIRECT = 'drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffse
 ENC = 'MTLRenderCommandEncoder'
 COMPUTE = 'MTLComputeCommandEncoder'
 CMD = 'MTLCommandBuffer'
+COMMAND_TIMES = ('kernelStartTime', 'kernelEndTime', 'GPUStartTime', 'GPUEndTime')
 EVENT = 'MTLEvent'
 DRAWABLE = 'CAMetalDrawable'
 VIEWS = ('MTKView', '_TtC6Pebble8GameView', 'Pebble.GameView')
@@ -83,6 +84,17 @@ def compute_batches(records, limit=32 << 20):
     yield records[start:]
 
 
+def command_interval(samples):
+    """Merge split command buffers in host nanoseconds. Never invent a partial span."""
+    if not samples:
+        return (0, 0, 0, 0)
+    def span(i):
+        if any(not (0 < row[i] <= row[i+1]) for row in samples):
+            return (0, 0)
+        return min(row[i] for row in samples), max(row[i+1] for row in samples)
+    return (*span(0), *span(2))
+
+
 class EncoderABI:
     def __init__(self, vm):
         self.vm = vm
@@ -95,6 +107,7 @@ class EncoderABI:
         self.submissions=0
         self.vulkan_submissions=0
         self.backend_seconds=0.0
+        self.gpu_nanoseconds = self.gpu_timed_batches = 0
         self.longest_batch_seconds=0.0
         self.completed_draws=0
         self.completed_dispatches=0
@@ -668,6 +681,7 @@ class EncoderABI:
                     data = vm.metal.checked(lib.rm_contents(transfer.a))
                     self._digest_transfer('upload', data, transfer.args[2], transfer.args[0])
         device = vm.handle(state['device'], 'MTLDevice')
+        samples = []
         with ExitStack() as stack:
             queue = vm.metal.checked(lib.rm_object(device, 1, 64))
             stack.callback(vm.metal.destroy, queue)
@@ -680,6 +694,13 @@ class EncoderABI:
                     vm.metal.checked(lib.rm_commit(cb, _completed, None))
                     vm.metal.checked(lib.rm_wait(cb, False))
                     require(lib.rm_status(cb) == 4, 'GPU command did not complete')
+                    if vm.metal_abi.command_times is not None:
+                        times = (ct.c_uint64 * 4)()
+                        vm.metal.checked(vm.metal_abi.command_times(cb, times))
+                        samples.append(tuple(times))
+                        if 0 < times[2] <= times[3]:
+                            self.gpu_nanoseconds += times[3] - times[2]
+                            self.gpu_timed_batches += 1
                 finally:
                     vm.metal.destroy(cb)
                 self.vulkan_submissions += 1
@@ -713,6 +734,7 @@ class EncoderABI:
                 data = vm.metal.checked(lib.rm_contents(entry['staging']))
                 self._digest_transfer('readback', data, size, cumulative=self.readback_hash)
                 self.hashed_buffers += 1
+        state['times'] = command_interval(samples)
         state['status'] = 4
         self.submissions+=1
         self.indirect_dispatches+=indirect_count
@@ -863,7 +885,10 @@ class EncoderABI:
                 return 0
             if op == 'commit':
                 return self._submit(p, value)
-            if op == 'waitUntilCompleted':
+            if op in COMMAND_TIMES:
+                times = value.get('times', (0, 0, 0, 0))
+                return self.vm.kit._return_doubles(times[COMMAND_TIMES.index(op)] * 1e-9)
+            if op in ('waitUntilScheduled', 'waitUntilCompleted'):
                 require(value['status'] == 4, 'GPU command incomplete')
                 return 0
             if op == 'status':

@@ -88,6 +88,7 @@ def command(opts, report):
             '--msl23', '--buffer-mib', '5120', '--texture-handles', '16384', '--quiet',
             '--timeout', str(opts.timeout), '--progress', str(opts.progress),
             *(['--native-imports'] if opts.native_imports else []),
+            *(['--backend', str(opts.backend.resolve())] if opts.backend else []),
             '--report', str(report), str(opts.app), '--', *BENCHMARK_ARGV[1:]]
 
 
@@ -105,6 +106,9 @@ def run(opts):
         check(report.is_file(), 'launcher did not produce an execution report')
         execution = json.loads(report.read_bytes())
     (dest/'execution.json').write_text(json.dumps(execution, indent=2)+'\n', encoding='utf-8')
+    if opts.backend:
+        check(execution['backendSha256'] == hashlib.sha256(opts.backend.read_bytes()).hexdigest(),
+              'unexpected Vulkan backend digest')
     check(status == 0 and execution['status'] == 'guest-exited' and execution['exitCode'] == 0
           and execution['backend'] == 'Vulkan' and execution['guestNetwork'] is False,
           'launcher did not complete normally')
@@ -137,6 +141,7 @@ if __name__ == '__main__':
     parser.add_argument('--app', type=Path, default=OUT/'GravityMark Installer/GravityMark_1.89.app')
     parser.add_argument('--save', type=Path, required=True)
     parser.add_argument('--gpu', default='4060')
+    parser.add_argument('--backend', type=Path, help='trusted Congeal Vulkan DLL')
     parser.add_argument('--native-imports', action='store_true')
     parser.add_argument('--timeout', type=int, default=3600)
     parser.add_argument('--progress', type=int, default=60)

@@ -57,7 +57,7 @@ def alias_digest():
     return digest.hexdigest()
 
 
-def run(gpu, native=False):
+def run(gpu, native=False, backend=None):
     original = files()
     check(len(original) == 5, 'run tools/build-guest-compute.sh to build the demo')
     with tempfile.TemporaryDirectory() as td:
@@ -69,6 +69,7 @@ def run(gpu, native=False):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--native-imports'] if native else []),
+                       *(['--backend', str(backend.resolve())] if backend else []),
                        *(['--inherit-linear-storage'] if arg == 'TAlias' else []),
                        '--large-mib', '513',
                        *(['--digest-records'] if arg == 'TEvent' and entry else
@@ -80,6 +81,9 @@ def run(gpu, native=False):
             check(not result.stdout and report.is_file(), 'quiet mode or report failed')
             content = report.read_text(encoding='utf-8')
             data = json.loads(content)
+            if backend:
+                check(data['backendSha256'] == hashlib.sha256(backend.read_bytes()).hexdigest(),
+                      'unexpected Vulkan backend digest')
             check(data['backend'] == 'Vulkan' and data['guestNetwork'] is False, 'unexpected backend or network')
             check(data['status'] == 'guest-exited' and data['exitCode'] == result.returncode == code,
                   'unexpected launcher exit')
@@ -109,6 +113,8 @@ def run(gpu, native=False):
                       and worker['peakLargeAllocationBytes'] == (512 << 20)+65536
                       and not worker['dispatches'], 'large guest allocation accounting')
                 continue
+            check(worker['gpuTimedBatches'] == worker['backendBatches'] > 0
+                  and worker['gpuNanoseconds'] > 0, 'missing Vulkan command timestamps')
             if arg == 'TAlias':
                 for key, value in dict(linearTextures=1, inheritLinearStorage=True, linearStorageOverrides=1,
                                        linearSynchronizations=1, submissions=1, dispatches=1, backendBatches=1,
@@ -150,6 +156,8 @@ def run(gpu, native=False):
                   and all(a['guestBlockVisits'] <= b['guestBlockVisits'] for a, b in zip(
                       worker['checkpoints'], worker['checkpoints'][1:])), 'invalid translated block visit counts')
             check(last['backendBatches'] == worker['backendBatches'] == 2
+                  and last['gpuTimedBatches'] == worker['gpuTimedBatches']
+                  and last['gpuNanoseconds'] == worker['gpuNanoseconds']
                   and last['backendSeconds'] == worker['backendSeconds'] > 0
                   and last['computePipelines'] == worker['computePipelines']
                   and last['sleepSeconds'] <= worker['sleepSeconds']
@@ -198,12 +206,13 @@ def run(gpu, native=False):
                   'GPU readback differs from independent host result')
     check(files() == original, 'demo bundle changed')
     print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, '
-          'direct, indirect, event ordering and linear texture digests')
+          'direct, indirect, GPU timestamps, event ordering and linear texture digests')
 
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--gpu', default='')
+    p.add_argument('--backend', type=Path)
     p.add_argument('--native-imports', action='store_true')
     opts = p.parse_args()
-    run(opts.gpu, opts.native_imports)
+    run(opts.gpu, opts.native_imports, opts.backend)

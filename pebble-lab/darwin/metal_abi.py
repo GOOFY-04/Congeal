@@ -125,6 +125,7 @@ class MetalABI:
         self.mapping_top = 0x600000000
         self.devices = {}
         self.lib = None
+        self.command_times = None
         self.uploads = []
         self.blit_status = None
 
@@ -156,6 +157,10 @@ class MetalABI:
             fn = getattr(lib, 'rm_' + name)
             fn.restype = result
             fn.argtypes = args
+        # Keep older lab builds usable without fabricating host timestamps.
+        self.command_times = getattr(lib, 'rm_command_times', None)
+        if self.command_times is not None:
+            self.command_times.restype, self.command_times.argtypes = B, [P, ct.POINTER(Q)]
         self.lib = lib
 
     def _linear_api(self):

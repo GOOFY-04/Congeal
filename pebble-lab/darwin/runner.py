@@ -113,6 +113,7 @@ def counters(vm):
         versionFallbacks=sum(bool(r.get('compatibilityMode')) for r in vm.compilations),
         computePipelines=vm.pipeline.compute_count, pipelineFailures=len(vm.pipeline_failures),
         submissions=enc.submissions, backendBatches=enc.vulkan_submissions,
+        gpuNanoseconds=enc.gpu_nanoseconds, gpuTimedBatches=enc.gpu_timed_batches,
         backendSeconds=round(enc.backend_seconds, 6), longestBatchSeconds=round(enc.longest_batch_seconds, 6),
         sleepSeconds=round(system.threads.sleep_seconds, 6),
         guestThreads=len(system.threads.threads), contextSwitches=system.threads.switches,
@@ -239,6 +240,8 @@ def record_lines(log, data, size, encoder, start, vm=None):
         if hasattr(encoder, 'direct_invocations'):
             mark.update(directInvocations=encoder.direct_invocations, indirectGridDispatches=encoder.indirect_grids)
         if vm is not None:
+            if hasattr(encoder, 'gpu_nanoseconds'):
+                mark.update(gpuNanoseconds=encoder.gpu_nanoseconds, gpuTimedBatches=encoder.gpu_timed_batches)
             mark.update(backendSeconds=round(encoder.backend_seconds, 6), backendBatches=encoder.vulkan_submissions,
                         sleepSeconds=round(vm.extension.threads.sleep_seconds, 6),
                         guestBlockVisits=vm.extension.threads.block_visits,
@@ -285,8 +288,8 @@ class Launcher:
                            engine='Unicorn ' + u.__version__, engineSha256=engine,
                            timer=time.get_clock_info('perf_counter').implementation,
                            tickNanoseconds=clocks.resolution_ns)
-        if BACKEND.is_file():
-            with BACKEND.open('rb') as binary:
+        if options.backend.is_file():
+            with options.backend.open('rb') as binary:
                 self.report['backendSha256'] = hashlib.file_digest(binary, 'sha256').hexdigest()
         self.manifest_cache = None
         if options.metal_manifest is not None:
@@ -330,7 +333,7 @@ class Launcher:
                 system.env = parent.env.copy()
                 system.dirs.update(parent.dirs)
             vm = open_guest(program.files[path], system, libraries=libraries, image=image,
-                            frameworks=True, gpu=options.gpu, backend=BACKEND, timeout=options.timeout,
+                            frameworks=True, gpu=options.gpu, backend=options.backend, timeout=options.timeout,
                             deadline=self.deadline, msl_ceiling=0x20003 if options.msl23 else None,
                             retry=options.retry_optimization)
             vm.manifest_cache = self.manifest_cache
@@ -373,7 +376,8 @@ class Launcher:
                           f'{system.map_live >> 20} MiB mapped | {vm.metal_abi.buffer_bytes >> 20} MiB buffers | '
                           f'{where} | {enc.direct_invocations} direct threads | '
                           f'{vm.metal_abi.linear_created} linear textures | '
-                          f'{system.threads.block_visits} guest block visits',
+                          f'{system.threads.block_visits} guest block visits | '
+                          f'{enc.gpu_nanoseconds / 1e9:.4f}s GPU ({enc.gpu_timed_batches}/{enc.vulkan_submissions})',
                           file=sys.stderr, flush=True)
                     return options.progress
                 system.threads.progress = progress
@@ -437,15 +441,20 @@ class Launcher:
 
 
 def execution_options(command):
+    backend_option(command)
     command.add_argument('--engine', type=Path, help='trusted directory containing an alternate unicorn.dll')
     command.add_argument('--gpu', default='', help='Vulkan index (0-15) or name substring, default prefers discrete GPU')
+
+
+def backend_option(command):
+    command.add_argument('--backend', type=Path, default=BACKEND, help='path to a trusted Congeal Vulkan DLL')
 
 
 def parser():
     p = argparse.ArgumentParser(prog='congeal',
         description='Inspect or run trusted macOS ARM64 command-line programs on Windows x64.')
     commands = p.add_subparsers(required=True, dest='command')
-    commands.add_parser('devices', help='list available Vulkan adapters')
+    backend_option(commands.add_parser('devices', help='list available Vulkan adapters'))
     execution_options(commands.add_parser('doctor', help='check host tools, execute two ARM64 instructions and open a GPU'))
     for name in ('inspect', 'run'):
         c = commands.add_parser(name, help='inspect a Mach-O without executing it' if name == 'inspect'
@@ -499,13 +508,16 @@ def main(argv=None, *, observer=None):
     if opts.command != 'run' and guest:
         p.error('only run accepts arguments after --')
     try:
+        if opts.command != 'inspect':
+            opts.backend = opts.backend.resolve()
+            require(opts.backend.suffix.lower() == '.dll', 'expected a Vulkan backend DLL')
         if opts.command == 'doctor':
             from host_tools import probe
-            result = probe(lambda: load_engine(opts.engine), lambda: Metal(BACKEND), CXX, opts.gpu)
+            result = probe(lambda: load_engine(opts.engine), lambda: Metal(opts.backend), CXX, opts.gpu)
             print(json.dumps(result, indent=2))
             return 0 if result['ready'] else 1
         if opts.command == 'devices':
-            devices = list(Metal(BACKEND).adapters())
+            devices = list(Metal(opts.backend).adapters())
             require(devices, 'no compatible Vulkan GPU')
             for i, name in devices:
                 print(i, name)

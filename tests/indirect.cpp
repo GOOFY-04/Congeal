@@ -1,7 +1,9 @@
 // Exercise real indirect argument buffers independently of any guest app.
 #include <Metal/Metal.hpp>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -68,8 +70,21 @@ int main(int argc, char **argv) {
         auto read = cmd->blitCommandEncoder();
         read->copyFromTexture(target.get(), 0, 0, {0, 0, 0}, {w, h, 1}, result.get(), 0, w * 4, 0);
         read->endEncoding();
+        if (cmd->kernelStartTime() || cmd->kernelEndTime() || cmd->GPUStartTime() || cmd->GPUEndTime())
+            throw std::runtime_error("timestamps before commit");
+        auto timed = [](MTL::CommandBuffer *b) {
+            return b->kernelStartTime() > 0 && b->kernelEndTime() >= b->kernelStartTime()
+                && b->GPUStartTime() > 0 && b->GPUEndTime() >= b->GPUStartTime();
+        };
+        auto completion = std::make_shared<std::atomic<bool>>(false);
+        cmd->addCompletedHandler([completion, timed](MTL::CommandBuffer *b) { *completion = timed(b); });
         cmd->commit();
+        cmd->waitUntilScheduled();
+        if (!(cmd->kernelStartTime() > 0 && cmd->kernelEndTime() >= cmd->kernelStartTime()))
+            throw std::runtime_error("missing scheduling times");
         cmd->waitUntilCompleted();
+        if (!timed(cmd) || !completion->load())
+            throw std::runtime_error("missing completion timestamps");
 
         const auto *pixels = static_cast<const uint32_t *>(result->contents());
         uint32_t white = 0, errors = 0;
