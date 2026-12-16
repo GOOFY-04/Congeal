@@ -7,6 +7,7 @@ detect damage, not malicious replacement. No cache directory is used by default.
 from functools import lru_cache
 import hashlib
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -154,13 +155,42 @@ OPTIMIZATIONS = (
 )
 
 
+def macro_definitions(vm, dictionary):
+    """Convert a guest macro table into a bounded, deterministic argument list."""
+    if not dictionary:
+        return ()
+    entries = vm.handle(dictionary, 'NSDictionary')
+    require(len(entries) <= 128, 'too many Metal preprocessor macros')
+    result = []
+    for key, value in entries.items():
+        require(isinstance(key, str) and re.fullmatch('[A-Za-z_][A-Za-z_0-9]{0,126}', key),
+                'invalid Metal preprocessor macro name')
+        if isinstance(value, int):
+            item = vm.objects.get(value)
+            require(item and item[0] in ('NSNumber', 'NSString'), 'invalid Metal preprocessor macro object')
+            value = item[1]
+        if isinstance(value, (int, bool)):
+            value = str(int(value))
+        if isinstance(value, float) and math.isfinite(value):
+            value = repr(value)
+        require(isinstance(value, str) and len(value) <= 512 and all(' ' <= ch <= '~' for ch in value)
+                and not value.endswith('\\'), 'invalid Metal preprocessor macro value')
+        # One argument starting with -D per identifier. No shell, response
+        # file or guest-selected compiler option.
+        result.append(f'-D{key}={value}')
+    require(sum(len(arg) for arg in result) <= 8192, 'Metal preprocessor definitions too long')
+    return tuple(sorted(result))
+
+
 def compile_library(vm, device, source, options, error, optimization=None):
     requested = options.get('languageVersion', 0) or 0x20003
     # Opt-in compatibility experiment. No edits to the original source.
     v = min(requested, vm.msl_ceiling) if vm.msl_ceiling else requested
     major, minor = v >> 16, v & 65535
     fast = bool(options.get('fastMathEnabled', 1))
-    require(not options.get('preprocessorMacros'), 'compile options macros unsupported')
+    definitions = options.get('macroDefinitions')
+    if definitions is None:
+        definitions = macro_definitions(vm, options.get('preprocessorMacros'))
     require(0 < len(source) <= 4 << 20, 'bad MSL input size')
     tag = ('-std=macos-metal' if major < 3 else '-std=metal') + f'{major}.{minor}'
     record = dict(
@@ -188,6 +218,10 @@ def compile_library(vm, device, source, options, error, optimization=None):
         require(optimization in OPTIMIZATIONS, 'unknown optimization')
         record['optimization'] = optimization
     key = (record['sha256'], v, fast, optimization)
+    if definitions:
+        record['macroCount'] = len(definitions)
+        record['macroSha256'] = hashlib.sha256(b'\0'.join(s.encode() for s in definitions)).hexdigest()
+        key += (record['macroSha256'],)
     if getattr(vm, 'manifest_cache', None) is not None:
         # The selected manifest is authoritative for this run. Never fall
         # through to the local compiler or a different cached variant.
@@ -211,6 +245,7 @@ def compile_library(vm, device, source, options, error, optimization=None):
             tag,
             '-target',
             TARGET,
+            *definitions,
             *(['-include', prelude] if implicit else []),
             *(optimization.split() if optimization else []),
             '-ffast-math' if fast else '-fno-fast-math',
@@ -276,7 +311,11 @@ def compile_library(vm, device, source, options, error, optimization=None):
     if vm.msl_progress or getattr(vm, 'trace_launches', False):
         vm.library_records[ptr] = record
     if vm.msl_retry and not optimization:
-        vm.library_sources[ptr] = (source, options.copy(), record['sha256'])
+        # A delayed retry can run after both the options and its dictionary
+        # have been released. Preserve the exact compiler inputs by value.
+        retry = dict(options, macroDefinitions=definitions)
+        retry.pop('preprocessorMacros', None)
+        vm.library_sources[ptr] = (source, retry, record['sha256'])
     return ptr
 
 

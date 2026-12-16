@@ -136,6 +136,49 @@ class CacheTest(unittest.TestCase):
         self.assertEqual(self.build(preloaded), (fixture(42), False))
         self.assertFalse(self.cache.exists())
 
+    def test_macro_identity_and_retry(self):
+        vm = guest()
+        table = dict(Z=10, PRIVATE_IDENTIFIER=20, DELTA=30)
+        vm.objects = {10: ['NSNumber', -7], 20: ['NSString', '(1 + 3)'], 30: ['NSNumber', 2.5]}
+        vm.handle = lambda ptr, kind: table
+        vm.msl_retry = True
+        vm.library_sources = {}
+        self.assertEqual(self.build(vm, preprocessorMacros=1), (fixture(1), False))
+        self.assertEqual(self.calls[0][4:7], ['-DDELTA=2.5', '-DPRIVATE_IDENTIFIER=(1 + 3)', '-DZ=-7'])
+        first = vm.compilations[-1]
+        self.assertEqual(first['macroCount'], 3)
+        self.assertNotIn('PRIVATE_IDENTIFIER', str(first))
+        table = dict(reversed(list(table.items())))
+        self.assertEqual(self.build(vm, preprocessorMacros=1), (fixture(1), False))
+        vm.msl_cache.clear()
+        self.assertEqual(self.build(vm, preprocessorMacros=1), (fixture(1), True))
+        vm.objects[10][1] = 99
+        self.assertEqual(self.build(vm, preprocessorMacros=1), (fixture(2), False))
+        self.assertNotEqual(first['macroSha256'], vm.compilations[-1]['macroSha256'])
+        self.assertEqual(self.build(vm), (fixture(3), False))
+        vm.objects.clear()
+        _, retry, _ = vm.library_sources[fixture(1)]
+        self.assertNotIn('preprocessorMacros', retry)
+        self.assertEqual(self.build(vm, optimization='-O3', **retry), (fixture(4), False))
+        self.assertIn('-DZ=-7', self.calls[-2])
+        self.assertFalse(any(b'PRIVATE_IDENTIFIER' in f.read_bytes() for f in self.cache.glob('*')))
+
+    def test_macro_bounds_and_manifest(self):
+        vm = guest()
+        vm.objects = {1: ['NSArray', []], 2: ['NSNumber', float('nan')]}
+        vm.handle = lambda ptr, kind: table
+        for table in ({'A': 99}, {'A': 1}, {'A': 2}, {'A': 'a\nb'}, {'A': 'a\0'}, {'A': 'x\\'},
+                      {'-bad': 'x'}, {'1': 'x'}, {'@a': 'x'}, {'A': 'a'*513},
+                      {f'key{i}': 'v' for i in range(129)}, {f'name{i}': 'a'*512 for i in range(16)}):
+            with self.assertRaises(ValueError):
+                self.build(vm, preprocessorMacros=1)
+        table = dict(CHOICE='1')
+        vm.manifest_cache = {(msl.hashlib.sha256(self.source).hexdigest(), 0x20003, True, None): fixture(9)}
+        with self.assertRaisesRegex(ValueError, 'no exact precompiled'):
+            self.build(vm, preprocessorMacros=1)
+        self.assertFalse(self.calls)
+        self.assertFalse(self.cache.exists())
+
     def test_absolute_local_directory(self):
         for invalid in ('relative/path', r'\\server\share\cache'):
             with patch.dict(os.environ, RM_METALLIB_CACHE=invalid):

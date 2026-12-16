@@ -326,7 +326,12 @@ class Darwin:
             if ob[0] in ('NSData','NSMutableData') and self.foundation:
                 self.foundation.mutable_data.pop(p,None)
                 self.foundation.data_ptrs.pop(p,None)
-            if ob[0]=='NSDictionary' and p in getattr(self.extension,'owned_dicts',()):
+            if ob[0]=='MTLCompileOptions' and ob[1]:
+                self.ref(ob[1].get('preprocessorMacros',0),-1)
+            if ob[0]=='NSDictionary' and p in getattr(self.kit,'owned_dictionaries',()):
+                self.kit.owned_dictionaries.remove(p)
+                for item in ob[1].values():self.ref(item,-1)
+            elif ob[0]=='NSDictionary' and p in getattr(self.extension,'owned_dicts',()):
                 self.extension.owned_dicts.remove(p)
                 for item in ob[1].values():self.ref(item,-1)
             if ob[0]=='MTLTexture' and self.metal_abi:self.metal_abi.release_texture(p)

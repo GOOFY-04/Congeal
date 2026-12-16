@@ -79,9 +79,22 @@ __attribute__((objc_root_class))
 @end
 
 __attribute__((objc_root_class))
+@interface NSNumber
++ (id)numberWithInt:(int)value;
++ (id)numberWithDouble:(double)value;
+@end
+
+__attribute__((objc_root_class))
+@interface NSDictionary
++ (id)dictionaryWithObjects:(const id *)objects forKeys:(const id *)keys count:(Size)count;
+@end
+
+__attribute__((objc_root_class))
 @interface MTLCompileOptions
 + (id)new;
 - (void)setFastMathEnabled:(signed char)on;
+- (void)setPreprocessorMacros:(id)macros;
+- (id)preprocessorMacros;
 @end
 
 __attribute__((objc_root_class))
@@ -191,6 +204,49 @@ static int timed(id cmd, double before) {
     return [cmd kernelStartTime] >= before && [cmd kernelEndTime] >= [cmd kernelStartTime]
         && [cmd kernelEndTime] <= now && [cmd GPUStartTime] > 0
         && [cmd GPUEndTime] >= [cmd GPUStartTime] && [cmd GPUEndTime] <= now;
+}
+
+static int macros(id dev) {
+    id source = str("#include <metal_stdlib>\nusing namespace metal;\n"
+                    "kernel void generated(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) "
+                    "{ out[i] = uint(int(i) * SCALE + BIAS + int(GAIN * 2.0f)); }\n");
+    id opts = [MTLCompileOptions new];
+    id queue = [dev newCommandQueue];
+    if ([opts preprocessorMacros]) return 91;
+    for (unsigned index = 0; index < 3; ++index) {
+        // Reuse the source after the old dictionary has left its pool.
+        int bias = index == 1 ? -3 : 4;
+        @autoreleasepool {
+            id keys[] = {str("BIAS"), str("SCALE"), str("GAIN")};
+            id values[] = {[NSNumber numberWithInt:bias], str("(2 + 1)"), [NSNumber numberWithDouble:2.5]};
+            [opts setPreprocessorMacros:[NSDictionary dictionaryWithObjects:values forKeys:keys count:3]];
+        }
+        if (!([opts preprocessorMacros] && [[opts preprocessorMacros] count] == 3)) return 92;
+        id lib = [dev newLibraryWithSource:source options:opts error:0];
+        if (!lib) return 93;
+        id fn = [lib newFunctionWithName:str("generated")];
+        id pso = [dev newComputePipelineStateWithFunction:fn error:0];
+        if (!pso) return 94;
+        id out = [dev newBufferWithLength:1024 options:16];
+        id cmd = [queue commandBuffer];
+        id enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:out offset:0 atIndex:0];
+        [enc dispatchThreads:(Grid){256,1,1} threadsPerThreadgroup:(Grid){32,1,1}];
+        [enc endEncoding];
+        id blit = [cmd blitCommandEncoder];
+        [blit synchronizeResource:out];
+        [blit endEncoding];
+        [cmd commit]; [cmd waitUntilCompleted];
+        const unsigned *data = [out contents];
+        for (unsigned i = 0; i < 256; ++i)
+            if (data[i] != i * 3 + bias + 5) return 95;
+        [out release]; [pso release]; [fn release]; [lib release];
+    }
+    [opts setPreprocessorMacros:0];
+    if ([opts preprocessorMacros]) return 96;
+    [opts release]; [queue release];
+    return 0;
 }
 
 static int reduction_order(id dev) {
@@ -581,6 +637,7 @@ int main(int argc, const char **argv) {
         if (argv[1][1] == 'A') return managed_alias(dev);
         if (argv[1][1] == 'G') return threadgroups(dev);
         if (argv[1][1] == 'R') return reduction_order(dev);
+        if (argv[1][1] == 'M') return macros(dev);
         if (argv[1][1] == 'X') return linear_compute(dev);
         id error = 0;
         id lib = [dev newLibraryWithSource:str(

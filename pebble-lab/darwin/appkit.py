@@ -105,6 +105,7 @@ class AppKit:
         self.env = {}
         self.stubs = {'_NSApp': vm.bytes(bytes(8))}
         self._owners = {}
+        self.owned_dictionaries = set()
         self.focus_stack=[]
         self.window_titles=[]
         if '_NSRunLoopCommonModes' in vm.image.binds.values():
@@ -177,6 +178,37 @@ class AppKit:
             value[key] = ptr
             if old:
                 self.vm.ref(old, -1)
+
+    def _dictionary(self, entries, auto):
+        """Own object values and snapshot string keys for an immutable dictionary."""
+        for ptr in entries.values():
+            require(ptr in self.vm.objects, 'invalid dictionary value')
+        result = self._new('NSDictionary', dict(entries), auto)
+        for ptr in entries.values():
+            self.vm.ref(ptr, 1)
+        self.owned_dictionaries.add(result)
+        return result
+
+    def _number(self, op, value):
+        if op in ('numberWithFloat:', 'numberWithDouble:'):
+            if op == 'numberWithDouble:':
+                number = self._doubles(1)[0]
+            else:
+                from unicorn.arm64_const import UC_ARM64_REG_S0
+                number = struct.unpack('<f', struct.pack('<I', self.vm.uc.reg_read(UC_ARM64_REG_S0)))[0]
+        elif op == 'numberWithBool:':
+            number = bool(value & 0xff)
+        else:
+            key = op[len('numberWith'):-1]
+            unsigned = key.startswith('Unsigned')
+            size = {'Char': 8, 'Short': 16, 'Int': 32, 'Integer': 64, 'Long': 64, 'LongLong': 64}.get(
+                key.removeprefix('Unsigned'))
+            if not size:
+                return NotImplemented
+            number = value & ((1 << size) - 1)
+            if not unsigned and number >> (size-1):
+                number -= 1 << size
+        return self._new('NSNumber', number, True)
 
     def _attach(self, menu, item):
         m = self.vm.handle(menu, 'NSMenu')
@@ -413,6 +445,18 @@ class AppKit:
         if name not in self.classes:
             return NotImplemented
         if kind == 'Class':
+            if name == 'NSNumber' and op.startswith('numberWith') and op.endswith(':'):
+                return self._number(op, a)
+            if name == 'NSDictionary' and op == 'dictionaryWithObject:forKey:':
+                return self._dictionary({self.string(b): a}, True)
+            if name == 'NSDictionary' and op == 'dictionaryWithObjects:forKeys:count:':
+                require(0 <= c <= 4096 and (not c or a and b), 'invalid dictionary count')
+                entries = {}
+                for i in range(c):
+                    key = self.string(self.vm.abi.get(b+i*8))
+                    require(key not in entries, 'duplicate dictionary key')
+                    entries[key] = self.vm.abi.get(a+i*8)
+                return self._dictionary(entries, True)
             if name == 'NSString' and op == 'stringWithUTF8String:':
                 return self.nsstring(self.vm.text(a,4<<20), True)
             if name == 'NSString' and op in ('stringWithCString:', 'stringWithCString:encoding:'):
@@ -484,7 +528,16 @@ class AppKit:
             self.current_cursor=p
             return 0
         if kind=='MTLCompileOptions':
-            if op in ('setFastMathEnabled:','setLanguageVersion:','setPreprocessorMacros:'):
+            if op == 'setPreprocessorMacros:':
+                # Copy the dictionary. The caller can free or mutate its own
+                # table before the compiler or an optimization retry runs.
+                macros = self._dictionary(self.vm.handle(a, 'NSDictionary'), False) if a else 0
+                old = v.get('preprocessorMacros', 0)
+                v['preprocessorMacros'] = macros
+                if old:
+                    self.vm.ref(old, -1)
+                return 0
+            if op in ('setFastMathEnabled:','setLanguageVersion:'):
                 v[op[3].lower()+op[4:-1]]=a
                 return 0
             if op in ('fastMathEnabled','languageVersion','preprocessorMacros'):

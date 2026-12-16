@@ -89,6 +89,8 @@ def launch_key(vm, fn, constant, limits):
     if record:
         request = [record['sha256'], record['version'], record['fastMath'],
                    record.get('optimization'), vm.metal_functions[fn]]
+        if 'macroSha256' in record:
+            request.append(record['macroSha256'])
         function = hashlib.sha256(json.dumps(request, separators=(',', ':')).encode()).digest()
     return (function, constant or hashlib.sha256(b'').digest(),
             struct.pack('<II', limits['threadExecutionWidth'], limits['maxTotalThreadsPerThreadgroup']))

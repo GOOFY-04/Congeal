@@ -68,7 +68,7 @@ Each compute submission records the full grid digest and separate hashes for the
 | --- | --- |
 | `extents` | Metal dispatch type and grid dimensions in the original units. For GPU-selected grids the offset replaces the dimensions. |
 | `groups` | Three dimensions of the requested threadgroup. |
-| `functions` | Runtime MSL source digest, selected version, fast-math and optimization settings, and entry point. |
+| `functions` | Runtime MSL source digest, selected version, fast-math and optimization settings, entry point and the digest of any macro definitions. |
 | `constants` | Function constant names or indices, types and values supplied for specialization. |
 | `limits` | Reported execution width and maximum total threads per group. |
 | `inline` | Ordered inline byte bindings including their slot and length. |
@@ -87,6 +87,10 @@ The launcher resolves up to 16 ARM64 libraries before entering the application. 
 
 Bindings use the library ordinal in each importing image. An install name must match its provider. The loader rejects conflicting providers and cycles. Constructors run once per image, dependencies first. `dlopen` and `dlsym` can refer to loaded images. They do not scan the host for additional code. Discovery reports `linkedLibraries`, `transitiveLibraries`, `libraryInitializers` and Metal imports across the loaded images. Execution reports include full-file SHA-256 digests in discovery order.
 
+## Runtime MSL options
+
+The Windows compiler path accepts [preprocessorMacros](https://developer.apple.com/documentation/metal/mtlcompileoptions/preprocessormacros) with identifier keys and string or finite number values. A request can include up to 128 definitions, 8,192 argument characters in total and 512 printable ASCII characters per replacement. A trailing backslash is unsupported. The bridge copies the dictionary when assigned, supplies each definition as one compiler argument and keeps the original source bytes. Definitions are sorted for reproducible memory and disk cache keys. The report counts requests with definitions in `macroRequests`. The application test changes a numeric macro, restores it, and checks both the GPU output and the request hashes.
+
 ## Xcode libraries for runtime MSL requests
 
 For trusted programs whose MSL sources are known at build time, use the [macOS builder](../tools/build_metal.py) or its [Actions workflow](../.github/workflows/metal.yml). It builds the MetalGuest executable and twelve shader variants with a manifest. Copy the output directory to the Windows machine and provide the manifest SHA-256 from the trusted build record. The libraries and guest executable are separate local inputs.
@@ -96,7 +100,7 @@ $set = 'target/macos-metal/reference'
 .\congeal.cmd run --gpu 4060 --metal-manifest "$set/manifest.json" --manifest-sha256 $env:TRUSTED_MANIFEST_SHA256 --report target/guest-msl3.json --frame target/guest-msl3.png "$set/MetalGuest" -- 3.0
 ```
 
-The launcher verifies the manifest, each library digest, MSL version and AIR target before starting the guest. The runtime selects a library using the SHA-256 of the requested source, exact language version and fast-math flag. A miss stops execution. The Windows compiler and disk cache are never used to fill a missing variant. The launcher rejects `--msl23` and `--retry-optimization` in this mode. These checks rely on a trusted build to associate each source with the right binary.
+The launcher verifies the manifest, each library digest, MSL version and AIR target before starting the guest. The runtime selects a library using the SHA-256 of the requested source, exact language version and fast-math flag. A miss stops execution. The current manifest schema has no field for macro definitions, so requests with nonempty macros cannot use this mode. The Windows compiler and disk cache are never used to fill a missing variant. The launcher rejects `--msl23` and `--retry-optimization` in this mode. These checks rely on a trusted build to associate each source with the right binary.
 
 The tested Xcode 16.4 set produced the same 1920 × 1080 image with MSL 2.3 and 3.0 through this CLI. The [independent guest test](../tests/xcode_guest.py) checks the GPU version word and all pixels. The local Windows 1.2 tools could compile the 2.3 variant from source. This setup provides no general MSL 3.0 source compiler on Windows.
 

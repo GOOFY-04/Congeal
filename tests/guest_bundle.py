@@ -49,6 +49,13 @@ def linear_digest():
     return hashlib.sha256(struct.pack('<Q', len(data))+data).hexdigest()
 
 
+def macro_digest():
+    digest = hashlib.sha256()
+    for bias in (4, -3, 4):
+        digest.update(struct.pack('<Q256I', 1024, *(3*i+bias+5 for i in range(256))))
+    return digest.hexdigest()
+
+
 def reduction_digest():
     """Compute a separate FP32 reference, rounding after every tree level."""
     digest = hashlib.sha256()
@@ -99,7 +106,8 @@ def run(gpu, native=False, backend=None):
                 (['--cli'], 'TBundle', 0), (['--cli'], 'Bad', 10), ([], 'TBundle', 0),
                 (['--entry', 'Resources/ComputeGuest'], 'Bad', 10), (['--cli'], 'TICB', 0),
                 (['--cli'], 'TLarge', 0), (['--cli'], 'TX', 0), (['--cli'], 'TEvent', 0),
-                (['--cli'], 'TAlias', 0), (['--cli'], 'TGroups', 0), (['--cli'], 'TReduce', 0))):
+                (['--cli'], 'TAlias', 0), (['--cli'], 'TGroups', 0), (['--cli'], 'TReduce', 0),
+                (['--cli'], 'TMacro', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--native-imports'] if native else []),
@@ -107,7 +115,7 @@ def run(gpu, native=False, backend=None):
                        *(['--inherit-linear-storage'] if arg == 'TAlias' else []),
                        '--large-mib', '513',
                        *(['--digest-records'] if arg == 'TEvent' and entry else
-                         ['--digest-transfers'] if arg in ('TBundle', 'TReduce') and entry else
+                         ['--digest-transfers'] if arg in ('TBundle', 'TReduce', 'TMacro') and entry else
                          ['--digest-readbacks'] if entry else []),
                        '--report', str(report), '--gpu', gpu, '--timeout', '90', *entry, str(APP), '--', arg]
             env = dict(os.environ, CONGEAL_PRIVATE_TEST='marker')
@@ -149,6 +157,15 @@ def run(gpu, native=False, backend=None):
                 continue
             check(worker['gpuTimedBatches'] == worker['backendBatches'] > 0
                   and worker['gpuNanoseconds'] > 0, 'missing Vulkan command timestamps')
+            if arg == 'TMacro':
+                for key, value in dict(submissions=3, dispatches=3, directInvocations=768, acceptedLibraries=3,
+                                       distinctSources=1, macroRequests=3, computePipelines=3, pipelineFailures=0,
+                                       managedReadbackBytes=3072, hashedBuffers=3, managedSha256=macro_digest()).items():
+                    check(worker[key] == value, 'unexpected macro result ' + key)
+                for items, key in [('dispatchDigests', 'functionSha256'), ('transferDigests', 'sha256')]:
+                    a, b, c = [entry[key] for entry in worker[items]]
+                    check(a and b and a == c and a != b, 'macro variants were not distinguished')
+                continue
             if arg == 'TReduce':
                 for key, value in dict(submissions=2, dispatches=2, backendBatches=2, directInvocations=2048,
                                        synchronizedBuffers=2, managedUploadBytes=4096, managedReadbackBytes=16384,
@@ -260,7 +277,7 @@ def run(gpu, native=False, backend=None):
                   'GPU readback differs from independent host result')
     check(files() == original, 'demo bundle changed')
     print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, '
-          'direct, indirect, partial threadgroups, reduction orders, GPU timestamps, events and linear textures')
+          'direct, indirect, macro variants, partial groups, reduction orders, GPU timestamps, events and textures')
 
 
 if __name__ == '__main__':
