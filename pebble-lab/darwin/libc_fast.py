@@ -121,19 +121,30 @@ def _install_scanners(vm, stubs):
 
     # At most 18 decimal digits fit both signed and unsigned long. Slow
     # path handles leading whitespace, other bases, prefixes and overflow.
-    for index, name in enumerate(('_strtol', '_strtoll', '_strtoul', '_strtoull'), 2):
-        emit(index, name, [
-            0x34000062, 0x7100285F, 0x540003E1,  # base zero or ten
+    names = ('_strtol', '_strtoll', '_strtoul', '_strtoull', '_strtoll_l', '_strtoull_l',
+             '_atoi', '_atol', '_atoll')
+    for index, name in enumerate(names, 2):
+        decimal = name.startswith('_ato')
+        # atoi and its long variants take only x0. Do not consult the unused
+        # base or store through an arbitrary x1. Both tails have five words,
+        # so all branches to the original service retain the same distance.
+        prefix = [] if decimal else [0x34000062, 0x7100285F, 0x540003E1]  # base zero or ten
+        sign = [0x7100017F, 0xDA8A0540]  # cmp w11,#0 / cneg x0,x10,ne
+        if decimal:
+            # Mirror the service's sign extension of the int32 result.
+            tail = [0xD503201F, *sign, 0x93407C00 if name == '_atoi' else 0xD503201F]
+        else:
+            tail = [0xB4000041, 0xF9000029, *sign]  # optional end pointer
+        emit(index, name, prefix + [
             0xAA0003E9, 0xD280000A, 0x5280000B, 0xD280014E,  # cursor, value, sign, radix
             0x3940012C, 0x7100B59F, 0x1A9F17EB,  # load, cmp '-', cset w11,eq
             0x54000060, 0x7100AD9F, 0x54000041, 0x38401D2C,  # consume optional sign
             0x5100C18C, 0x7100259F, 0x54000228,  # require at least one digit
-            0x3500004C, 0x340001E2,              # base zero with leading zero needs slow path
+            0x3500004C, 0xD503201F if decimal else 0x340001E2,  # base zero with leading zero
             0x9B0E314A, 0x38401D2C, 0x5100C18C,  # multiply-add, advance, subtract '0'
             0x7100259F, 0x540000A8,              # exit on non-digit
             0xCB00012D, 0xF10049BF, 0x540000E2, 0x17FFFFF8,  # limit and loop
-            0xB4000041, 0xF9000029,              # store end pointer only for success
-            0x7100017F, 0xDA8A0540, 0xD65F03C0,  # negate if needed and return
+            *tail, 0xD65F03C0,                   # ret
         ])
 
 

@@ -335,7 +335,8 @@ class MemoryTests(unittest.TestCase):
 
 class ScanTests(unittest.TestCase):
     def setUp(self):
-        names = ('strcspn', 'strspn', 'strtol', 'strtoll', 'strtoul', 'strtoull')
+        names = ('strcspn', 'strspn', 'strtol', 'strtoll', 'strtoul', 'strtoull', 'strtoll_l',
+                 'strtoull_l', 'atoi', 'atol', 'atoll')
         self.fast, self.ref = [Guest(False, timed=True, symbols=names) for _ in range(2)]
         for vm in (self.fast, self.ref):
             vm.extension.threads = SimpleNamespace(current=SimpleNamespace(errno=RIGHT+32), slice_end=float('inf'))
@@ -377,7 +378,7 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(self.check('strcspn', b'y'*260, b'xyz'), 0)
 
     def test_decimal_and_base_overflow_fallback(self):
-        for name in ('strtol', 'strtoll', 'strtoul', 'strtoull'):
+        for name in ('strtol', 'strtoll', 'strtoul', 'strtoull', 'strtoll_l', 'strtoull_l'):
             for token in (b'0', b'-0', b'12/', b'-1467', b'+2', b'-3!', b'0x123', b' -2', b'009',
                           b'--1', b'999999999999999999', b'18446744073709551615', b'-9223372036854775809'):
                 for base in (0, 10, 16):
@@ -385,6 +386,21 @@ class ScanTests(unittest.TestCase):
                         self.check(name, token, base=base, end=end)
             self.assertGreater(self.fast.events[name], 0)
             self.assertLess(self.fast.events[name], self.ref.events[name])
+
+    def test_atoi_family_ignores_end_and_base_registers(self):
+        import random
+        rng = random.Random(377)
+        for name in ('atoi', 'atol', 'atoll'):
+            for s in [b'0', b'-0', b'00009', b'+2147483647?', b'2147483648', b'-2147483649',
+                      b'-3114/13', b'123456789012345678!']:
+                self.check(name, s, base=0)
+            self.assertEqual(self.fast.events[name], 0)
+            for _ in range(100):
+                self.check(name, str(rng.randint(-10**17, 10**17)).encode()+b'/', base=0xdeadbeef)
+            self.assertEqual(self.fast.events[name], 0)
+            for s in [b'', b'-', b'\t 8', b'9223372036854775807', b'-9223372036854775809', b'  -7']:
+                self.check(name, s, base=8)
+            self.assertGreater(self.fast.events[name], 0)
 
 
 class MathTests(unittest.TestCase):
