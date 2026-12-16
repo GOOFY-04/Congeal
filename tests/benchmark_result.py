@@ -2,7 +2,7 @@
 
 import unittest
 
-from gravitymark_result import frame_times, result_from_log, verified_metrics
+from gravitymark_result import frame_times, result_from_log, result_lines, verified_metrics
 
 
 OUTPUT = """M:  2:08.111: Starting 1920x1080 Metal Benchmark
@@ -47,6 +47,16 @@ class BenchmarkResults(unittest.TestCase):
 
     def test_ignores_progress_before_start(self):
         self.assertEqual(result_from_log('Score: 111\nFPS: 1.1\n' + OUTPUT), result_from_log(OUTPUT))
+
+    def test_diagnostic_messages_omit_guest_text(self):
+        original = 'Score: 111\n' + OUTPUT.replace('Close when finished', 'Private details: no')
+        clean = result_lines(original + 'Host name\n')
+        self.assertEqual(result_from_log(clean), result_from_log(OUTPUT))
+        self.assertEqual(result_lines(clean), clean)
+        self.assertEqual(len(clean.splitlines()), 12)
+        self.assertNotRegex(clean, r'Private|Host name|111|M: ')
+        with self.assertRaises(ValueError):
+            result_lines(original.replace('Score: 2', 'Score: 22\nScore: 3'))
 
     def test_incomplete_or_ambiguous_log(self):
         for log in (OUTPUT * 2, OUTPUT.split('Benchmark Finished')[0],

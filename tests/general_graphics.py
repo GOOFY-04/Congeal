@@ -15,8 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tests'))
 from gravitymark import (BENCHMARK_ARGV, EXPECTED, OUT, TIMES, ProgressLog, SceneCapture,
                          code_pages, deferred_light_status, hashes)
-from gravitymark_result import check, verified_metrics
-from runner import main as launch
+from gravitymark_result import check, result_lines, verified_metrics
+from runner import BACKEND, main as launch
+from bundle import Program
 
 
 class Evidence:
@@ -26,6 +27,13 @@ class Evidence:
         self.times = None
         self.capture = None
         self.scene = None
+
+    @staticmethod
+    def counters(enc):
+        return dict(submissions=enc.submissions, backendBatches=enc.vulkan_submissions,
+                    gpuTimedBatches=enc.gpu_timed_batches, gpuNanoseconds=enc.gpu_nanoseconds,
+                    backendSeconds=round(enc.backend_seconds, 6), draws=enc.completed_draws,
+                    dispatches=enc.completed_dispatches)
 
     def started(self, vm):
         check(not self.data, 'unexpected child process')
@@ -40,6 +48,10 @@ class Evidence:
             if checkpoint:
                 checkpoint(data, size)
             self.log.extend(data)
+            for stage, key in (('Starting 1920x1080 Metal Benchmark', 'startCounters'),
+                               ('Benchmark Finished', 'finishCounters')):
+                if stage in self.log.times and key not in self.data:
+                    self.data[key] = self.counters(vm.encoder)
 
         vm.stdout.on_write = observe
         vm.stdout.start = self.log.start
@@ -92,6 +104,74 @@ def command(opts, report):
             '--report', str(report), str(opts.app), '--', *BENCHMARK_ARGV[1:]]
 
 
+def verify_saved(opts):
+    """Recheck file identities, frame timing, workload shape and the captured scene."""
+    dest = opts.save
+    summary = json.loads((dest/'summary.json').read_bytes())
+    execution = json.loads((dest/'execution.json').read_bytes())
+    check(summary['status'] == 'benchmark-finished' and execution['status'] == 'guest-exited'
+          and execution['exitCode'] == 0 and execution['backend'] == 'Vulkan'
+          and execution['guestNetwork'] is False, 'unexpected launcher status')
+    check(summary['executionSha256'] == hashlib.sha256((dest/'execution.json').read_bytes()).hexdigest(),
+          'changed execution report')
+    check(hashes(opts.app/'Contents') == summary['inputSha256'] == EXPECTED, 'unexpected input files')
+    program = Program.open(opts.app, 'MacOS/GravityMark')
+    image = program.image(program.entry)
+    libraries = program.libraries(program.entry, image, (), None)
+    check([code_pages(obj.raw) for obj in [image, *(lib.image for lib in libraries)]]
+          == summary['verifiedArm64CodePages'] == [130, 3140], 'unexpected ARM64 pages')
+    worker, = execution['processes']
+    check(worker['arm64Sha256'] == hashlib.sha256(image.raw).hexdigest()
+          and worker['linkedSha256'] == [EXPECTED['MacOS/libTellusim_arm64.dylib']]
+          and worker['presents'] == summary['presented'] and worker['exitCode'] == 0
+          and worker['nativeImports'] is opts.native_imports and worker['enteredMain']
+          and worker['acceptedLibraries'] == worker['mslRequests'] > 0
+          and worker['versionFallbacks'] == worker['mslVersions'].get('2.3', 0) > 0
+          and worker['pipelineFailures'] == 0 and worker['computePipelines'] and worker['textureViews'],
+          'wrong Metal bridge or ARM64 program')
+    for key, path in (('backendSha256', opts.backend or BACKEND),
+                      ('engineSha256', opts.engine_dll), ('nativeImportsSha256', opts.native_bridge)):
+        if path is not None:
+            check(execution.get(key) == hashlib.sha256(path.read_bytes()).hexdigest(), 'changed ' + key)
+    description = (dest/'messages.txt').read_bytes().decode('ascii')
+    times = (dest/'times.txt').read_bytes()
+    check(result_lines(description) == description and hashlib.sha256(times).hexdigest() == summary['timesSha256'],
+          'changed timing or result messages')
+    metrics = verified_metrics(summary, description, times)
+    check(all(summary[k] == v for k, v in metrics.items()), 'changed benchmark result')
+    start, finish = summary['startCounters'], summary['finishCounters']
+    keys = ('submissions', 'backendBatches', 'gpuTimedBatches', 'gpuNanoseconds', 'backendSeconds',
+            'draws', 'dispatches')
+    check(all(0 <= start[k] <= finish[k] <= worker[k] for k in keys), 'invalid benchmark counters')
+    prev = dict.fromkeys(keys, 0)
+    for mark in (start, finish, worker):
+        timed = mark['gpuTimedBatches'] - prev['gpuTimedBatches']
+        check(timed <= mark['backendBatches'] - prev['backendBatches']
+              and (timed or mark['gpuNanoseconds'] == prev['gpuNanoseconds']),
+              'inconsistent benchmark timestamps')
+        prev = mark
+    for key in ('draws', 'dispatches', 'submissions'):
+        check(finish[key] > start[key], 'missing measured Metal work')
+    scenes = summary['scenePresentations']
+    check(1 <= summary['sceneOrdinal'] <= len(scenes), 'invalid scene number')
+    chosen = scenes[summary['sceneOrdinal']-1]
+    check(chosen['maxColors'] >= 4 and chosen['variedInterior'] and chosen['computeBarriers']
+          and chosen['mrtDraws'] and chosen['dispatches'] and chosen['depthPasses'] and chosen['indirectDraws']
+          and chosen['bgraSha256'] != summary['lastLoadingBgraSha256'], 'missing qualifying scene')
+    from PIL import Image
+    with Image.open(dest/'scene.png') as saved:
+        check(saved.mode == 'RGBA' and saved.size == (1920, 1080)
+              and hashlib.sha256(saved.tobytes('raw', 'BGRA')).hexdigest() == chosen['bgraSha256'],
+              'saved scene changed')
+        middle = saved.crop((240, 135, 1680, 945)).convert('RGB')
+        colors = len(middle.getcolors(4096) or ()) or 4097
+        lit = sum(middle.convert('L').histogram()[4:])
+        check(colors == chosen['interiorColors'] and lit == chosen['interiorLitPixels']
+              and colors >= 64 and lit >= 11664, 'wrong interior statistics')
+    print('PASS', worker['device'], 'Metal', metrics['score'], 'points,', metrics['fps'], 'FPS,',
+          metrics['benchmarkSeconds'], 'seconds,', len(scenes), 'scene frames')
+
+
 def run(opts):
     contents = opts.app/'Contents'
     check(hashes(contents) == EXPECTED, 'unexpected application files')
@@ -130,10 +210,14 @@ def run(opts):
     Image.frombytes('RGBA', (1920, 1080), observer.scene, 'raw', 'BGRA').save(dest/'scene.png')
     with Image.open(dest/'scene.png') as saved:
         check(saved.tobytes('raw', 'BGRA') == observer.scene, 'saved scene changed')
-    data.update(status='benchmark-finished', inputSha256=EXPECTED, **metrics)
+    (dest/'times.txt').write_bytes(observer.times)
+    messages = result_lines(observer.log.decode(errors='replace'))
+    (dest/'messages.txt').write_bytes(messages.encode('ascii'))
+    data.update(status='benchmark-finished', inputSha256=EXPECTED,
+                executionSha256=hashlib.sha256((dest/'execution.json').read_bytes()).hexdigest(),
+                timesSha256=hashlib.sha256(observer.times).hexdigest(), **metrics)
     (dest/'summary.json').write_text(json.dumps(data, indent=2)+'\n', encoding='utf-8')
-    print('PASS', worker['device'], 'Metal', metrics['score'], 'points,', metrics['fps'], 'FPS,',
-          metrics['benchmarkSeconds'], 'seconds,', len(data['scenePresentations']), 'scene frames')
+    verify_saved(opts)
 
 
 if __name__ == '__main__':
@@ -142,11 +226,15 @@ if __name__ == '__main__':
     parser.add_argument('--save', type=Path, required=True)
     parser.add_argument('--gpu', default='4060')
     parser.add_argument('--backend', type=Path, help='trusted Congeal Vulkan DLL')
+    parser.add_argument('--verify-only', action='store_true', help='check a saved run without starting a guest')
+    parser.add_argument('--engine-dll', type=Path, help='verify the CPU engine digest after execution')
+    parser.add_argument('--native-bridge', type=Path, help='verify the import helper digest after execution')
     parser.add_argument('--native-imports', action='store_true')
     parser.add_argument('--timeout', type=int, default=3600)
     parser.add_argument('--progress', type=int, default=60)
     try:
-        run(parser.parse_args())
+        opts = parser.parse_args()
+        (verify_saved if opts.verify_only else run)(opts)
     except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
         print('FAIL', str(exc) if type(exc) is ValueError else type(exc).__name__, file=sys.stderr)
         raise SystemExit(1)

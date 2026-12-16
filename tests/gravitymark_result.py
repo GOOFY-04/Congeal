@@ -10,6 +10,25 @@ def check(condition, reason):
         raise ValueError(reason)
 
 
+def result_lines(stdout):
+    """Retain only accepted benchmark messages and exact guest metric strings."""
+    metrics = result_from_log(stdout)
+    pattern = re.compile(
+        r'Starting 1920x1080 Metal Benchmark|Count: 1|Benchmark Finished|GravityMark 1\.89 Done|'
+        r'API: Metal|Platform: macOS|Resolution: 1920x1080|Antialiasing: Temporal|Asteroids: 1,000,000|'
+        r'Score: \d+|Time: \d+\.\d+ s|FPS: \d+\.\d+', re.ASCII)
+    clean = []
+    for line in stdout[stdout.index('Starting 1920x1080 Metal Benchmark'):].splitlines():
+        body = re.sub(r'^M:\s*[\d:.]+(?: (?:us|ms|s))?:\s*', '', line.strip())
+        if pattern.fullmatch(body):
+            clean.append(body)
+            if body == 'GravityMark 1.89 Done':
+                break
+    result = '\n'.join(clean) + '\n'
+    check(result_from_log(result) == metrics, 'incomplete benchmark messages')
+    return result
+
+
 def result_from_log(stdout):
     """Return only values printed by the application during one complete pass."""
     start = 'Starting 1920x1080 Metal Benchmark'
