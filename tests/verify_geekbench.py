@@ -9,6 +9,7 @@ import json
 import math
 from pathlib import Path
 import re
+import struct
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,6 +67,47 @@ def check_launch_keys(row, layout=False):
                   'invalid launch digest')
 
 
+def verify_grid_runs(entry):
+    """Reconstruct launch counts and all geometry hashes without importing the guest engine."""
+    runs = entry['gridRuns']
+    check(isinstance(runs, list) and 1 <= len(runs) <= 65536, 'invalid grid runs')
+    count = indirect = threads = 0
+    hashes = {key: hashlib.sha256() for key in ('gridSha256', 'extentSha256', 'groupSha256', 'threadsSha256')}
+    previous = None
+    for row in runs:
+        check(isinstance(row, list) and len(row) in (6, 8)
+              and all(type(n) is int and n >= 0 for n in row), 'invalid grid run fields')
+        n, op, *dims = row
+        check(0 < n <= 65536-count and op in (18, 19, 20)
+              and len(dims) == (4 if op == 20 else 6) and row[1:] != previous
+              and max(dims) < (1 << 64) and max(dims[1:] if op == 20 else dims) < (1 << 32),
+              'invalid grid sequence')
+        previous = row[1:]
+        count += n
+        hashes['gridSha256'].update(struct.pack('<I'+'Q'*len(dims), op, *dims)*n)
+        hashes['extentSha256'].update(struct.pack('<IQ' if op == 20 else '<I3Q', op, *dims[:-3])*n)
+        hashes['groupSha256'].update(struct.pack('<3Q', *dims[-3:])*n)
+        if op == 20:
+            indirect += n
+        else:
+            extent = effective_grid(op, dims)
+            threads += math.prod(extent)*n
+            hashes['threadsSha256'].update(struct.pack('<3Q', *extent)*n)
+    check(count == entry['count'] and indirect == entry['indirectGridDispatches']
+          and threads == entry['directInvocations'], 'grid run counts disagree')
+    for field, digest in hashes.items():
+        expected = None if indirect and field == 'threadsSha256' else digest.hexdigest()
+        check(expected == entry[field], 'grid run hash disagrees')
+
+
+def effective_grid(op, dims):
+    if op == 18:
+        return dims[:3]
+    if op == 19:
+        return [a*b for a, b in zip(dims[:3], dims[3:])]
+    return None
+
+
 def check_transfers(worker):
     sorted_records = worker.get('digestRecords', False)
     check(type(sorted_records) is bool and (not sorted_records or 'transferDigests' in worker),
@@ -115,6 +157,9 @@ def check_transfers(worker):
         previous = count = 0
         detailed = any(DETAIL_FIELDS.intersection(row) for row in rows)
         layout = any(key in row for row in rows for key in LAYOUT.values())
+        grid_runs = any('gridRuns' in row for row in rows)
+        num_runs = 0
+        omitted = False
         for row in rows:
             bindings = row['inlineBindings']
             check(all(type(row[key]) is int and row[key] >= 0
@@ -126,6 +171,16 @@ def check_transfers(worker):
                   'invalid dispatch record')
             if detailed:
                 check_launch_keys(row, layout)
+            if grid_runs:
+                check(layout and 'gridRuns' in row, 'missing grid run data')
+                if row['gridRuns'] is None:
+                    check(num_runs + row['count'] > 65536 or omitted, 'premature grid truncation')
+                    omitted = True
+                else:
+                    check(not omitted and isinstance(row['gridRuns'], list)
+                          and num_runs+len(row['gridRuns']) <= 65536, 'invalid grid run budget')
+                    verify_grid_runs(row)
+                    num_runs += len(row['gridRuns'])
             previous = row['submission']
             count += row['count']
         check(count <= worker['dispatches'] if partial else count == worker['dispatches'],
@@ -317,6 +372,37 @@ def record_comparison(first, second):
     return result
 
 
+def compare_grid_runs(a, b):
+    """Partition paired direct requests by group shape and actual extent."""
+    if len(a) != len(b) or not a:
+        return None
+    result = dict(equal=0, groupOnly=0, extentOnly=0, both=0, indirect=0)
+    for (offset, x), (other, y) in zip(a, b):
+        if (offset != other or x['count'] != y['count']
+                or not x.get('gridRuns') or not y.get('gridRuns')):
+            return None
+        left, right = iter(x['gridRuns']), iter(y['gridRuns'])
+        i = j = 0
+        remaining = x['count']
+        while remaining:
+            if not i:
+                i, op1, *dims1 = next(left)
+            if not j:
+                j, op2, *dims2 = next(right)
+            count = min(i, j)
+            if 20 in (op1, op2):
+                key = 'indirect'
+            else:
+                groups = dims1[-3:] != dims2[-3:]
+                extents = effective_grid(op1, dims1) != effective_grid(op2, dims2)
+                key = ('equal', 'groupOnly', 'extentOnly', 'both')[groups + 2*extents]
+            result[key] += count
+            remaining -= count
+            i -= count
+            j -= count
+    return result
+
+
 def transfer_comparison(first, second):
     """Compare each stage independently. Never print the underlying transfers."""
     workers = comparable(first, second, require_counts=False)
@@ -342,12 +428,13 @@ def transfer_comparison(first, second):
                     rows[key].append((item['submission']-previous, item['size'], item['offset'], item['sha256']))
             rows['uploads'].sort()
             if launches:
-                rows.update(grids=[], inline=[])
+                rows.update(grids=[], inline=[], runs=[])
                 if detailed:
                     rows.update({name: [] for name in fields})
                 for item in worker['dispatchDigests']:
                     if previous < item['submission'] <= end:
                         position = item['submission']-previous
+                        rows['runs'].append((position, item))
                         rows['grids'].append((position, item['count'], item['gridSha256']))
                         if detailed:
                             for name, field in fields.items():
@@ -365,6 +452,10 @@ def transfer_comparison(first, second):
             summary['differentDispatches'] = [stage['dispatches'], other_stage['dispatches']]
             report.append(summary)
             continue
+        if launches:
+            runs = compare_grid_runs(x.pop('runs'), y.pop('runs'))
+            if runs is not None:
+                summary['gridChanges'] = runs
         for key, values in x.items():
             other = y[key]
             summary[key] = dict(matches=sum(a is not None and a == b for a, b in zip(values, other)),
@@ -562,6 +653,9 @@ def main():
                     x, y = stage['differentDispatches']
                     print(name, f'skipped, {x} vs {y} dispatches', flush=True)
                     continue
+                changes = stage.pop('gridChanges', None)
+                if changes:
+                    print(name, 'individual grids', *(f'{k}={v}' for k, v in changes.items()), flush=True)
                 print(name, *(f'{k} {v["matches"]}/{v["first"]}'
                               + (f' ({v["unavailable"]} unknown)' if v.get('unavailable') else '')
                               if v["first"] == v["second"] else

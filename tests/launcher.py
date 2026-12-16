@@ -22,7 +22,8 @@ import posix_abi
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_FPCR as FPCR, UC_ARM64_REG_FPSR as FPSR
 from geekbench import WORKLOADS, PARENT, INPUTS, summarize
 from verify_geekbench import (check_geometry, check_imports, check_readbacks, check_transfers, compare_readbacks,
-                              record_comparison, transfer_comparison, workload_geometry, workload_timings)
+                              compare_grid_runs, record_comparison, transfer_comparison, verify_grid_runs,
+                              workload_geometry, workload_timings)
 from readback import record_digests, record_widths
 from libc_fast import _install_memory, _install_scanners
 
@@ -1246,6 +1247,43 @@ class BufferTests(unittest.TestCase):
         enc._digest_launches(records)
         self.assertEqual(third['extentSha256'], enc.dispatch_log[-1]['extentSha256'])
         self.assertNotEqual(third['groupSha256'], enc.dispatch_log[-1]['groupSha256'])
+
+    def test_bounded_grid_runs_and_comparison(self):
+        enc = EncoderABI(None)
+        enc.grid_runs = True
+        def dispatch(op, size, width):
+            r = Record(op=op)
+            if op == 20:
+                r.args[:4] = size, width, 1, 1
+            else:
+                r.args[:6] = size, 1, 1, width, 1, 1
+            return r
+
+        x = dispatch(18, 1024, 32)
+        y = dispatch(19, 16, 64)
+        indirect = dispatch(20, 8, 32)
+        enc._digest_launches([x]*4 + [indirect])
+        enc._digest_launches([x, y, dispatch(19, 16, 32), dispatch(18, 80, 16), indirect])
+        a, b = enc.dispatch_log
+        self.assertEqual(a['gridRuns'], [[4, 18, 1024, 1, 1, 32, 1, 1], [1, 20, 8, 32, 1, 1]])
+        for row in a, b:
+            verify_grid_runs(row)
+        self.assertEqual(compare_grid_runs([(1, a)], [(1, b)]),
+                         dict(equal=1, groupOnly=1, extentOnly=1, both=1, indirect=1))
+        self.assertIsNone(compare_grid_runs([(1, a)], [(2, b)]))
+        self.assertIsNone(compare_grid_runs([(1, a)], [(1, dict(b, gridRuns=None))]))
+        for change in (dict(count=4), dict(gridSha256='0'*64), dict(threadsSha256='0'*64),
+                       dict(directInvocations=1000), dict(gridRuns=[[0, 20, 0, 1, 2, 3]]),
+                       dict(gridRuns=[[1, 19, 2**32, 1, 1, 32, 1, 1]])):
+            with self.assertRaises(ValueError):
+                verify_grid_runs(dict(a, **change))
+        enc.grid_rows = 65535
+        enc._digest_launches([x, x])
+        self.assertEqual(enc.grid_rows, 65536)
+        self.assertEqual(enc.dispatch_log[-1]['gridRuns'][0][0], 2)
+        enc._digest_launches([x])
+        self.assertIsNone(enc.dispatch_log[-1]['gridRuns'])
+        self.assertEqual(enc.dispatch_log[-1]['count'], 1)
 
     def test_effective_extent_and_binding_aliases(self):
         enc = EncoderABI(None)

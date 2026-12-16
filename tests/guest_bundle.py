@@ -114,6 +114,7 @@ def run(gpu, native=False, backend=None):
                        *(['--backend', str(backend.resolve())] if backend else []),
                        *(['--inherit-linear-storage'] if arg == 'TAlias' else []),
                        '--large-mib', '513',
+                       *(['--grid-runs'] if arg == 'TReduce' else []),
                        *(['--digest-records'] if arg == 'TEvent' and entry else
                          ['--digest-transfers'] if arg in ('TBundle', 'TReduce', 'TMacro') and entry else
                          ['--digest-readbacks'] if entry else []),
@@ -175,8 +176,10 @@ def run(gpu, native=False, backend=None):
                                        managedSha256=reduction_digest()).items():
                     check(worker[key] == value, 'unexpected reduction result ' + key)
                 left, right = worker['dispatchDigests']
-                check({k for k in left if left[k] != right[k]} == {'submission', 'gridSha256', 'groupSha256'}
+                check({k for k in left if left[k] != right[k]} == {'submission', 'gridSha256', 'groupSha256', 'gridRuns'}
                       and left['functionSha256'] and not left['unknownFunctions'], 'unexpected reduction launch')
+                check([left['gridRuns'], right['gridRuns']] ==
+                      [[[1, 18, 1024, 1, 1, width, 1, 1]] for width in (32, 64)], 'wrong reduction grids')
                 source, a, b = worker['transferDigests']
                 check(source['direction'] == 'upload' and a['direction'] == b['direction'] == 'readback'
                       and a['sha256'] != b['sha256'], 'expected different reductions')

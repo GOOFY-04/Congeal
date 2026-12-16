@@ -354,11 +354,12 @@ class Launcher:
             vm.stdout = Output(None if options.quiet else sys.stdout.buffer,
                                checkpoint if options.checkpoints else None)
             vm.stderr = Output(None if options.quiet else sys.stderr.buffer)
-            if options.digest_readbacks or options.digest_transfers or options.digest_records:
+            if options.digest_readbacks or options.digest_transfers or options.digest_records or options.grid_runs:
                 vm.encoder.readback_hash = hashlib.sha256()
-            if options.digest_transfers or options.digest_records:
+            if options.digest_transfers or options.digest_records or options.grid_runs:
                 vm.encoder.transfer_log = []
                 vm.encoder.digest_records = options.digest_records
+                vm.encoder.grid_runs = options.grid_runs
                 vm.trace_launches = True
             if options.progress:
                 def progress():
@@ -496,6 +497,8 @@ def parser():
                            help='also hash individual managed uploads and readbacks for local comparison')
             c.add_argument('--digest-records', action='store_true',
                            help='include transfer digests and hashes of sorted records for buffers up to 4 MiB')
+            c.add_argument('--grid-runs', action='store_true',
+                           help='include transfer digests and bounded run-length encoded compute grid dimensions')
             c.add_argument('--report', type=Path, help='write a local JSON execution report')
             c.add_argument('--frame', type=Path, help='save the last presented frame to a PNG')
     return p

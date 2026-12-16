@@ -130,6 +130,8 @@ class EncoderABI:
         self.transfer_log_truncated = False
         self.dispatch_log = []
         self.dispatch_log_truncated = False
+        self.grid_runs = False
+        self.grid_rows = 0
         self.on_complete = None
         self.on_present = None
         self.drawables = {}
@@ -664,6 +666,7 @@ class EncoderABI:
         pipelines = self.vm.pipeline.launch_keys if self.vm else {}
         pipeline = None
         count = inline = invocations = unknown = indirect = 0
+        runs = [] if self.grid_runs else None
         for record in records:
             op = record.op
             if op in (2, 21):
@@ -684,6 +687,18 @@ class EncoderABI:
                 # For indirect grids only the byte offset and group dimensions
                 # are known without forcing another synchronization.
                 dimensions = record.args[:4 if op == 20 else 6]
+                if runs is not None:
+                    # One descriptor per consecutive sequence of identical
+                    # grids. Omit a submission completely if the budget runs
+                    # out. Never publish a partial dispatch sequence.
+                    desc = [op, *dimensions]
+                    if runs and runs[-1][1:] == desc:
+                        runs[-1][0] += 1
+                    elif self.grid_rows + len(runs) < 65536:
+                        runs.append([1, *desc])
+                    else:
+                        runs = None
+                        self.grid_rows = 65536
                 grids.update(struct.pack('<I' + 'Q'*len(dimensions), op, *dimensions))
                 extents.update(struct.pack('<IQ' if op == 20 else '<I3Q', op, *dimensions[:-3]))
                 groups.update(struct.pack('<3Q', *dimensions[-3:]))
@@ -718,6 +733,9 @@ class EncoderABI:
                                           constantSha256=None if unknown else constants.hexdigest(),
                                           limitsSha256=None if unknown else limits.hexdigest(),
                                           inlineBindings=inline, inlineSha256=parameters.hexdigest() if inline else None))
+            if self.grid_runs:
+                self.dispatch_log[-1]['gridRuns'] = runs
+                self.grid_rows += len(runs or ())
 
     def _completed_batch(self, batch):
         """Account only for work that passed the backend completion check.
