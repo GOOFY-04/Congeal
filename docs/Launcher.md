@@ -149,7 +149,15 @@ Guest networking is disabled. Foundation synchronous requests return a disconnec
 - `managedUploadBytes` and `managedReadbackBytes` count explicit staging copies. A successful dispatch alone cannot establish numerical parity with native Metal. The synthetic test below checks the data directly.
 - `heapBytes` and `peakMappedBytes` describe the normal arena and mappings. For the separate large allocation pool, check `largestLargeRequestBytes`, `peakLargeAllocationBytes`, `largeAllocations` and `largeAllocationFailures`. A blocked guest can include a bridge operation and source line under `stop`. The report omits the exception message and traceback.
 
+### Linear texture storage and events
+
+Apple's [buffer-backed texture contract](https://developer.apple.com/documentation/metal/mtlbuffer/maketexture%28descriptor%3Aoffset%3Abytesperrow%3A%29) requires matching storage modes. The launcher normally rejects a mismatch. `--inherit-linear-storage` permits one exception. A shared texture request over a managed buffer inherits that buffer's managed storage. The caller's descriptor stays unchanged. CPU reads see synchronized staging data. The launcher never changes private storage or bridges different devices this way. The report records the option under `inheritLinearStorage` and the number of successful adjustments under `linearStorageOverrides`. The Geekbench harness accepts the same option.
+
+The Objective-C bridge exposes same-device `MTLEvent` objects. It forwards [signals](https://developer.apple.com/documentation/metal/mtlcommandbuffer/encodesignalevent%28_%3Avalue%3A%29) and [waits](https://developer.apple.com/documentation/metal/mtlcommandbuffer/encodewaitforevent%28_%3Avalue%3A%29) between passes to the graphics backend, retaining the event until completion. A wait can use a signal earlier in the same command buffer or one already submitted on another queue. The synchronous launcher rejects waits requiring a future submission. Cross-device shared events and notification handlers remain unsupported.
+
 ## Independent smoke test
+
+The event test signals a value above 32 bits, then submits a lower value on another queue and waits for the earlier value. The storage test independently checks the 1024 × 512 RGBA8Uint result with a 4096-byte pitch. This uses the same layout and storage mismatch observed in a 7.1.2 Path Tracer run.
 
 Build the small [Objective-C worker](../tests/guest_compute.m) and [C parent](../tests/guest_launcher.c) using Clang and LLD in Linux or WSL. This test needs neither a commercial app nor the guest C++ library.
 

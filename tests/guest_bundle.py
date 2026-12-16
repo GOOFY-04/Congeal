@@ -49,6 +49,14 @@ def linear_digest():
     return hashlib.sha256(struct.pack('<Q', len(data))+data).hexdigest()
 
 
+def alias_digest():
+    digest = hashlib.sha256(struct.pack('<Q', 1024*512*4))
+    for y in range(512):
+        row = b''.join(bytes((x, y&255, (x^y)&255, 255)) for x in range(256))
+        digest.update(row*4)
+    return digest.hexdigest()
+
+
 def run(gpu, native=False):
     original = files()
     check(len(original) == 5, 'run tools/build-guest-compute.sh to build the demo')
@@ -56,12 +64,14 @@ def run(gpu, native=False):
         for index, (entry, arg, code) in enumerate((
                 (['--cli'], 'TBundle', 0), (['--cli'], 'Bad', 10), ([], 'TBundle', 0),
                 (['--entry', 'Resources/ComputeGuest'], 'Bad', 10), (['--cli'], 'TICB', 0),
-                (['--cli'], 'TLarge', 0), (['--cli'], 'TX', 0))):
+                (['--cli'], 'TLarge', 0), (['--cli'], 'TX', 0), (['--cli'], 'TEvent', 0),
+                (['--cli'], 'TAlias', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--native-imports'] if native else []),
+                       *(['--inherit-linear-storage'] if arg == 'TAlias' else []),
                        '--large-mib', '513',
-                       *(['--digest-transfers'] if arg == 'TBundle' and entry else
+                       *(['--digest-transfers'] if arg in ('TBundle', 'TEvent') and entry else
                          ['--digest-readbacks'] if entry else []),
                        '--report', str(report), '--gpu', gpu, '--timeout', '90', *entry, str(APP), '--', arg]
             env = dict(os.environ, CONGEAL_PRIVATE_TEST='marker')
@@ -98,8 +108,17 @@ def run(gpu, native=False):
                       and worker['peakLargeAllocationBytes'] == (512 << 20)+65536
                       and not worker['dispatches'], 'large guest allocation accounting')
                 continue
+            if arg == 'TAlias':
+                for key, value in dict(linearTextures=1, inheritLinearStorage=True, linearStorageOverrides=1,
+                                       linearSynchronizations=1, submissions=1, dispatches=1, backendBatches=1,
+                                       directInvocations=1024*512, synchronizedBuffers=1, managedUploadBytes=0,
+                                       managedReadbackBytes=1024*512*4, hashedBuffers=1, pipelineFailures=0,
+                                       managedSha256=alias_digest()).items():
+                    check(worker[key] == value, 'unexpected inherited storage result ' + key)
+                continue
             if arg == 'TX':
                 for key, value in dict(linearTextures=2, linearSynchronizations=1, linearWritesBytes=256,
+                                       inheritLinearStorage=False, linearStorageOverrides=0,
                                        linearReadsBytes=256, submissions=2, dispatches=1, backendBatches=2,
                                        directInvocations=64, indirectGridDispatches=0,
                                        synchronizedBuffers=1, managedUploadBytes=5376,
@@ -123,6 +142,8 @@ def run(gpu, native=False):
                                    versionFallbacks=0, implicitStdlib=1).items():
                 check(worker[key] == value, 'unexpected counter ' + key)
             check(worker['device'] and worker['outputBytes'] and not worker['errorBytes'], 'unexpected output')
+            event_counts = tuple(worker[k] for k in ('metalEvents', 'eventSignals', 'eventWaits'))
+            check(event_counts == ((1,2,2) if arg == 'TEvent' else (0,0,0)), 'invalid event counters')
             last = worker['checkpoints'][-1]
             check(last['backendBatches'] == worker['backendBatches'] == 2
                   and last['backendSeconds'] == worker['backendSeconds'] > 0
@@ -162,7 +183,8 @@ def run(gpu, native=False):
                   worker['managedSha256'] == (reference_digest() if entry else None),
                   'GPU readback differs from independent host result')
     check(files() == original, 'demo bundle changed')
-    print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, direct, indirect and linear texture digests')
+    print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, '
+          'direct, indirect, event ordering and linear texture digests')
 
 
 if __name__ == '__main__':

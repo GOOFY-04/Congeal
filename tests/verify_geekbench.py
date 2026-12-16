@@ -328,6 +328,17 @@ def check_imports(runtime):
             check(type(n) is int and n >= 0 and (enabled or n == 0), 'invalid native call count')
 
 
+def check_linear_storage(processes):
+    if not any('inheritLinearStorage' in p or 'linearStorageOverrides' in p for p in processes):
+        return
+    enabled = processes[0].get('inheritLinearStorage')
+    for process in processes:
+        count = process.get('linearStorageOverrides')
+        check(type(enabled) is bool and process.get('inheritLinearStorage') is enabled
+              and type(count) is int and 0 <= count <= process['linearTextures']
+              and (enabled or count == 0), 'invalid linear storage override')
+
+
 def verify(data, app, backend, library, engine=None):
     test, runtime = data['check'], data['execution']
     version = test['version']
@@ -341,6 +352,7 @@ def verify(data, app, backend, library, engine=None):
     check(runtime['status'] == 'guest-exited' and 'stop' not in runtime, 'guest stopped')
     parent, worker = runtime['processes']
     check_imports(runtime)
+    check_linear_storage(runtime['processes'])
     code = runtime['exitCode']
     check(type(code) is int and 0 <= code <= 255 and parent['childExitCodes'] == [code]
           and parent['exitCode'] == worker['exitCode'] == code

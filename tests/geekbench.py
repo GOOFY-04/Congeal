@@ -219,6 +219,7 @@ def run(opts):
         args = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run',
                 '--cli', '--gpu', opts.gpu, '--checkpoints',
                 *(['--native-imports'] if opts.native_imports else []),
+                *(['--inherit-linear-storage'] if opts.inherit_linear_storage else []),
                 *(['--digest-readbacks'] if opts.digest_readbacks else []),
                 *(['--digest-transfers'] if opts.digest_transfers else []),
                 '--timeout', str(opts.timeout), '--progress', str(opts.progress),
@@ -231,6 +232,8 @@ def run(opts):
     details = summarize(version, data, output, opts.benchmark)
     check(all(p.get('nativeImports') is opts.native_imports for p in data['processes']
               if p.get('enteredMain')), 'inconsistent import bridge')
+    check(all(p.get('inheritLinearStorage') is opts.inherit_linear_storage for p in data['processes']
+              if p.get('enteredMain')), 'inconsistent linear texture policy')
     check(data.get('status') != 'guest-exited' or data.get('exitCode') == code,
           'inconsistent exit codes')
     print(json.dumps(details, indent=2))
@@ -256,6 +259,8 @@ if __name__ == '__main__':
     p.add_argument('--digest-readbacks', action='store_true', help='hash managed buffer readbacks')
     p.add_argument('--digest-transfers', action='store_true', help='hash individual managed transfers')
     p.add_argument('--native-imports', action='store_true', help='use the optional native import bridge')
+    p.add_argument('--inherit-linear-storage', action='store_true',
+                   help='allow a shared linear texture request to inherit managed buffer storage')
     p.add_argument('--timeout', type=int, default=10800)
     p.add_argument('--progress', type=int, default=0, help='report safe milestones to stderr every N seconds')
     p.add_argument('--save', type=Path, help='create a new local JSON report')

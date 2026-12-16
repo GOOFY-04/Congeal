@@ -12,7 +12,7 @@ from bundle import Program, entry_path
 from dyld_info import fixups
 from encoder_abi import EncoderABI, compute_batches
 from guest_exec import GuestProcess
-from metal_abi import MetalABI, Record, resource_options, set_options
+from metal_abi import MetalABI, Record, linear_storage, resource_options, set_options
 from runner import engine_digest, failure, diagnostic, record_lines
 from swift_abi import SwiftABI
 import math_abi
@@ -863,6 +863,51 @@ class IndirectTests(unittest.TestCase):
         self.assertEqual(([r.op for r in after], count), ([21, 21], 0))
 
 
+class EventTests(unittest.TestCase):
+    def setUp(self):
+        self.objects = {10: dict(device=1, completed=7), 11: dict(device=2, completed=3)}
+        self.refs = []
+        vm = SimpleNamespace(handle=lambda p, kind: self.objects[p],
+                             ref=lambda p, d: self.refs.append((p, d)) or p)
+        self.enc = EncoderABI(vm)
+        self.enc.events = {10: 91, 11: 92}
+        self.enc.active[20] = set()
+        self.state = dict(device=1, records=[], status=0, encoder=0)
+
+    def encode(self, target, signal=False, ptr=10):
+        return self.enc._encode_event(20, self.state, ptr, target, signal)
+
+    def test_signal_before_wait_retain_and_cancel(self):
+        self.encode(7)
+        self.encode(1<<48, True)
+        self.encode(1, True)
+        self.encode(1<<48)
+        records = self.state['records']
+        self.assertEqual([r.op for r in records], [41, 42, 42, 41])
+        self.assertEqual([r.args[0] for r in records], [7, 1<<48, 1, 1<<48])
+        self.assertEqual(self.enc._event_values(self.state), {10: 1<<48})
+        self.assertEqual(self.objects[10]['completed'], 7)
+        self.assertEqual(self.refs, [(10, 1)])
+        self.enc._cancel(20)
+        self.assertEqual(self.refs, [(10, 1), (10, -1)])
+
+    def test_reject_unreachable_wait_and_wrong_device(self):
+        with self.assertRaisesRegex(ValueError, 'device'):
+            self.encode(1, ptr=11)
+        for name in ('encoder', 'status'):
+            self.state[name] = 1
+            with self.assertRaisesRegex(ValueError, 'between passes'):
+                self.encode(8, True)
+            self.state[name] = 0
+        self.assertFalse(self.refs)
+        self.encode(8)
+        self.encode(8, True)
+        with self.assertRaisesRegex(NotImplementedError, 'future event'):
+            self.enc._event_values(self.state)
+        self.objects[10]['completed'] = 9  # An earlier commit delivered the signal.
+        self.assertEqual(self.enc._event_values(self.state), {10: 9})
+
+
 class BufferTests(unittest.TestCase):
     def test_linear_options_round_trip_and_reject_reserved_bits(self):
         desc = dict(storageMode=2)
@@ -880,6 +925,16 @@ class BufferTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 set_options(desc, invalid)
             self.assertEqual(old, desc)
+
+    def test_linear_storage_inheritance_is_explicit_and_one_way(self):
+        for req in range(3):
+            for backing in range(3):
+                for inherit in (False, True):
+                    if req == backing or (req, backing, inherit) == (0, 1, True):
+                        self.assertEqual(linear_storage(req, backing, inherit), backing)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'linear texture storage'):
+                            linear_storage(req, backing, inherit)
 
     def test_linear_aliases_submit_one_copy_per_dirty_run(self):
         e = dict(handle=100, staging=101, dirty=[])

@@ -28,6 +28,7 @@ INDEXED_INDIRECT = 'drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffse
 ENC = 'MTLRenderCommandEncoder'
 COMPUTE = 'MTLComputeCommandEncoder'
 CMD = 'MTLCommandBuffer'
+EVENT = 'MTLEvent'
 DRAWABLE = 'CAMetalDrawable'
 VIEWS = ('MTKView', '_TtC6Pebble8GameView', 'Pebble.GameView')
 
@@ -86,6 +87,8 @@ class EncoderABI:
         self.vm = vm
         self.last = {}
         self.active = {}
+        self.events = {}
+        self.event_signals = self.event_waits = self.event_count = 0
         self.frame = None
         self.presented = 0
         self.submissions=0
@@ -112,6 +115,53 @@ class EncoderABI:
             self._cancel(cmd)
         for view in list(self.drawables):
             self._discard(view)
+        for ptr in list(self.events):
+            self.release_event(ptr)
+
+    def _new_event(self, device, native):
+        vm = self.vm
+        vm.metal_abi._bind()
+        handle = vm.metal.checked(vm.metal_abi.lib.rm_object(native, 3, 0))
+        try:
+            ptr = vm.obj(EVENT, dict(device=device, completed=0))
+            vm.ref(device, 1)
+            self.events[ptr] = handle
+            self.event_count += 1
+            return ptr
+        except BaseException:
+            vm.metal.destroy(handle)
+            raise
+
+    def release_event(self, ptr):
+        handle = self.events.pop(ptr, None)
+        if handle:
+            self.vm.metal.destroy(handle)
+            self.vm.ref(self.vm.handle(ptr, EVENT)['device'], -1)
+
+    def _encode_event(self, cmd, state, event, target, signal):
+        require(not state['status'] and not state['encoder'], 'events must be encoded between passes')
+        obj = self.vm.handle(event, EVENT)
+        require(event in self.events and obj['device'] == state['device'], 'wrong Metal event device')
+        require(0 <= target < (1 << 64), 'invalid Metal event value')
+        self._hold(cmd, event)
+        record = Record(op=42 if signal else 41, a=self.events[event])
+        record.args[0] = target
+        state['records'].append(record)
+        state.setdefault('events', []).append((event, target, signal))
+        return 0
+
+    def _event_values(self, state):
+        # The launcher waits synchronously at commit. A signal in an
+        # uncommitted command cannot arrive while this guest is blocked.
+        # Validate in submission order, before sending anything to Vulkan.
+        values = {}
+        for ptr, target, signal in state.get('events', ()):
+            current = values.get(ptr, self.vm.handle(ptr, EVENT)['completed'])
+            if signal:
+                values[ptr] = max(current, target)
+            elif current < target:
+                raise NotImplementedError('Metal wait requires a future event signal')
+        return values
 
     def _discard(self, view):
         current = self.drawables.pop(view)
@@ -602,6 +652,7 @@ class EncoderABI:
         vm, lib = self.vm, self.vm.metal_abi.lib
         # A command buffer may carry completion handlers and no encoders.
         require(not state['status'] and not state['encoder'], 'invalid render commit')
+        event_values = self._event_values(state)
         records, indirect_count = indirect_compute.expand(self, cmd, state)
         uploads, pending = vm.metal_abi.pending_uploads(self.active[cmd])
         if self.transfer_log is not None:
@@ -635,6 +686,14 @@ class EncoderABI:
                     for entry in pending:
                         entry['dirty'].clear()
                     uploads = []
+        # Only publish values after every batch has completed successfully.
+        for ptr, value in event_values.items():
+            vm.handle(ptr, EVENT)['completed'] = value
+        for _, _, signal in state.get('events', ()):
+            if signal:
+                self.event_signals += 1
+            else:
+                self.event_waits += 1
         downloads = state.get('downloads', ())
         vm.metal_abi.synchronized_buffers += len(downloads)
         vm.metal_abi.downloaded_bytes += sum(size for _, size in downloads)
@@ -689,6 +748,10 @@ class EncoderABI:
         if not obj:
             return NotImplemented
         kind, value, _ = obj
+        if kind == 'MTLDevice' and op == 'newEvent':
+            return self._new_event(p, value)
+        if kind == EVENT and op == 'device':
+            return value['device']
         if kind in (indirect_compute.COMMAND, indirect_compute.ICB, 'MTLDevice'):
             reply = indirect_compute.message(self.vm, p, kind, value, op, args)
             if reply is not NotImplemented:
@@ -763,6 +826,8 @@ class EncoderABI:
             if op in ('texture', 'loadAction', 'storeAction'):
                 return value[op]
         if kind == CMD and 'records' in value:
+            if op in ('encodeSignalEvent:value:', 'encodeWaitForEvent:value:'):
+                return self._encode_event(p, value, *args[:2], op == 'encodeSignalEvent:value:')
             if op in ('computeCommandEncoder','computeCommandEncoderWithDispatchType:'):
                 require(not value['status'] and not value['encoder'],'active command encoder')
                 require(op=='computeCommandEncoder' or args[0]==0,'parallel compute unsupported')

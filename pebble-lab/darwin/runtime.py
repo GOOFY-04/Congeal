@@ -394,6 +394,7 @@ class Darwin:
             if ob[0]=='MTLTexture' and self.metal_abi:self.metal_abi.release_texture(p)
             if ob[0]=='MTLBuffer' and self.metal_abi:self.metal_abi.release_buffer(p)
             if ob[0]=='MTLHeap' and self.metal_abi:self.metal_abi.release_heap(p)
+            if ob[0]=='MTLEvent' and self.encoder:self.encoder.release_event(p)
             if self.pipeline and ob[0].startswith('MTL'):
                 self.pipeline.release(p)
             if ob[0]=='MTLLibrary':self.library_sources.pop(p,None)

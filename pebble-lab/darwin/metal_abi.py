@@ -30,6 +30,13 @@ def resource_options(desc):
     return sum(desc.get(key, 0) << shift for key, (shift, _) in OPTION_FIELDS.items())
 
 
+def linear_storage(requested, backing, inherit):
+    """Keep strict storage matching unless a shared request can use a managed alias."""
+    if requested == backing or (inherit and requested == 0 and backing == 1):
+        return backing
+    raise ValueError('incompatible linear texture storage')
+
+
 def set_options(desc, options):
     # Metal packs CPU cache, storage and hazard tracking into independent
     # fields. Validate the whole value before changing the descriptor.
@@ -81,6 +88,8 @@ class MetalABI:
         self.texture_sizes = {}
         self.buffer_textures = {}
         self.linear_created = 0
+        self.inherit_linear_storage = False
+        self.linear_storage_overrides = 0
         self.linear_written = 0
         self.linear_read = 0
         self.linear_syncs = 0
@@ -451,8 +460,11 @@ class MetalABI:
             self.last_linear = dict(width=w, height=h, pixelFormat=desc['pixelFormat'],
                                     storageMode=desc['storageMode'], usage=desc['usage'],
                                     pitch=pitch, bufferMode=src['storageMode'])
-            require(buf in self.buffers and src['device'] == device and
-                    desc['storageMode'] == src['storageMode'], 'incompatible linear texture storage')
+            require(buf in self.buffers and src['device'] == device, 'incompatible linear texture device')
+            # Adapt only this private descriptor copy. The original descriptor
+            # remains reusable, and the view keeps the buffer's sync semantics.
+            requested = desc['storageMode']
+            desc['storageMode'] = linear_storage(requested, src['storageMode'], self.inherit_linear_storage)
             require(kind == 2 and layers == desc['mipmapLevelCount'] == 1 and
                     desc.get('depth', 1) == desc.get('sampleCount', 1) == 1 and
                     desc['pixelFormat'] in PIXEL_BYTES and desc['pixelFormat'] not in (252, 260),
@@ -497,6 +509,7 @@ class MetalABI:
             if linear:
                 self.buffer_textures[ptr] = vm.ref(buf, 1)
                 self.linear_created += 1
+                self.linear_storage_overrides += int(desc['storageMode'] != requested)
             return ptr
         except BaseException:
             vm.metal.destroy(handle)

@@ -115,6 +115,10 @@ __attribute__((objc_root_class))
 - (id)newComputePipelineStateWithDescriptor:(id)desc options:(Size)flags
                                  reflection:(id *)reflection error:(id *)error;
 - (id)newCommandQueue;
+- (id)newEvent;
+- (id)device;
+- (void)encodeSignalEvent:(id)event value:(Size)value;
+- (void)encodeWaitForEvent:(id)event value:(Size)value;
 - (id)newBufferWithBytesNoCopy:(void *)p length:(Size)n options:(Size)opts deallocator:(Cleanup)cleanup;
 - (void *)contents;
 - (Size)storageMode;
@@ -160,6 +164,54 @@ __attribute__((objc_root_class))
 
 static id str(const char *s) { return [NSString stringWithUTF8String:s]; }
 static unsigned callbacks, completions;
+
+static int managed_alias(id dev) {
+    // RGBA8Uint with a shared request over a managed allocation. This case
+    // requires explicit storage inheritance in the host launcher.
+    const Size w = 1024, h = 512, pitch = w*4, length = h*pitch;
+    id buf = [dev newBufferWithLength:length options:16];
+    id desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:73 width:w height:h mipmapped:0];
+    [desc setUsage:3];
+    [desc setResourceOptions:0];
+    id view = [buf newTextureWithDescriptor:desc offset:0 bytesPerRow:pitch];
+    if (!view || [view buffer] != buf || [view storageMode] != 1 || [view resourceOptions] != 16 ||
+        [desc resourceOptions] || [view bufferOffset] || [view bufferBytesPerRow] != pitch) return 71;
+    id lib = [dev newLibraryWithSource:str(
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void stamp(texture2d<uint, access::write> image [[texture(0)]], "
+        "uint2 p [[thread_position_in_grid]]) { "
+        "image.write(uint4(p.x&255u, p.y&255u, (p.x^p.y)&255u, 255u), p); }\n") options:0 error:0];
+    if (!lib) return 72;
+    id fn = [lib newFunctionWithName:str("stamp")];
+    id pso = [dev newComputePipelineStateWithFunction:fn error:0];
+    if (!pso) return 73;
+    id queue = [dev newCommandQueue];
+    id cmd = [queue commandBuffer];
+    id enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setTexture:view atIndex:0];
+    [enc dispatchThreadgroups:(Grid){w/8,h/8,1} threadsPerThreadgroup:(Grid){8,8,1}];
+    [enc endEncoding];
+    id blit = [cmd blitCommandEncoder];
+    [blit synchronizeResource:view];
+    [blit endEncoding];
+    [view release];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    const unsigned *data = [buf contents];
+    for (unsigned y = 0; y < h; ++y) {
+        for (unsigned x = 0; x < w; ++x) {
+            unsigned expected = (x&255u) | ((y&255u)<<8) | (((x^y)&255u)<<16) | 0xff000000u;
+            if (data[y*w+x] != expected) return 74;
+        }
+    }
+    [buf release];
+    [queue release];
+    [pso release];
+    [fn release];
+    [lib release];
+    return 0;
+}
 
 static int linear_compute(id dev) {
     // R32Uint with independent guest and buffer strides, both with padding.
@@ -380,6 +432,7 @@ int main(int argc, const char **argv) {
         status = offline_client();
         if (status) return status;
         id dev = MTLCreateSystemDefaultDevice();
+        if (argv[1][1] == 'A') return managed_alias(dev);
         if (argv[1][1] == 'X') return linear_compute(dev);
         id error = 0;
         id lib = [dev newLibraryWithSource:str(
@@ -417,12 +470,19 @@ int main(int argc, const char **argv) {
         a[0] = 7;
         [buffer didModifyRange:(Range){0, 16384}];
         id queue = [dev newCommandQueue];
+        id event = argv[1][1] == 'E' ? [dev newEvent] : 0;
+        const Size target = (1UL << 33) + 9;
+        if (argv[1][1] == 'E' && (!event || [event device] != dev)) return 27;
         id cmd = [queue commandBuffer];
         id enc = [cmd computeCommandEncoder];
         [enc setComputePipelineState:pso];
         [enc setBuffer:buffer offset:0 atIndex:0];
         [enc dispatchThreadgroups:(Grid){64,1,1} threadsPerThreadgroup:(Grid){64,1,1}];
         [enc endEncoding];
+        if (event) {
+            [cmd encodeSignalEvent:event value:target];
+            [cmd encodeWaitForEvent:event value:target];
+        }
         id blit = [cmd blitCommandEncoder];
         [blit synchronizeResource:buffer];
         [blit endEncoding];
@@ -433,7 +493,16 @@ int main(int argc, const char **argv) {
 
         // Modify one CPU range after encoding. The second submit should
         // upload only these four bytes before the dispatch.
+        if (event) {
+            [queue release];
+            queue = [dev newCommandQueue];
+        }
         cmd = [queue commandBuffer];
+        if (event) {
+            [cmd encodeSignalEvent:event value:target-1];
+            [cmd encodeWaitForEvent:event value:target];
+            [event release]; // The pending command retains the event.
+        }
         enc = [cmd computeCommandEncoder];
         [enc setComputePipelineState:pso];
         [enc setBuffer:buffer offset:0 atIndex:0];

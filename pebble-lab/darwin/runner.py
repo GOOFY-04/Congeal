@@ -86,9 +86,11 @@ def counters(vm):
         dispatches=enc.completed_dispatches,
         directInvocations=enc.direct_invocations, indirectGridDispatches=enc.indirect_grids,
         cpuEncodedIndirectDispatches=enc.indirect_dispatches,
+        metalEvents=enc.event_count, eventSignals=enc.event_signals, eventWaits=enc.event_waits,
         draws=enc.completed_draws, presents=enc.presented,
         textureViews=metal.texture_views_created, peakTextureViews=metal.peak_texture_views,
         linearTextures=metal.linear_created, linearWritesBytes=metal.linear_written,
+        inheritLinearStorage=metal.inherit_linear_storage, linearStorageOverrides=metal.linear_storage_overrides,
         linearReadsBytes=metal.linear_read, linearSynchronizations=metal.linear_syncs,
         managedBuffers=metal.managed_buffers, synchronizedBuffers=metal.synchronized_buffers,
         managedUploadBytes=metal.uploaded_bytes, managedReadbackBytes=metal.downloaded_bytes,
@@ -331,6 +333,7 @@ class Launcher:
             vm.metal_abi.texture_limit = 1 << 30
             vm.metal_abi.texture_handle_limit = options.texture_handles
             vm.metal_abi.heap_limit = 1 << 30
+            vm.metal_abi.inherit_linear_storage = options.inherit_linear_storage
             code = vm.main(args) & 255
             system.check_exit()
             if vm.encoder.frame:
@@ -413,6 +416,8 @@ def parser():
             c.add_argument('--quiet', action='store_true', help='suppress guest console text')
             c.add_argument('--native-imports', action='store_true',
                            help='opt in to the native scalar math and allocation register bridge')
+            c.add_argument('--inherit-linear-storage', action='store_true',
+                           help='allow a shared linear texture request to inherit managed buffer storage')
             c.add_argument('--checkpoints', action='store_true',
                            help='include stdout byte offsets and GPU counters in the report (no text)')
             c.add_argument('--digest-readbacks', action='store_true',
