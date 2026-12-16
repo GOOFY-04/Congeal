@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import posixpath
 import re
@@ -16,6 +17,20 @@ import clocks
 ROOT = BASE.parent
 CXX = BASE / 'build/libc++.1.dylib'
 BACKEND = ROOT / 'target/release/reverse_molten.dll'
+
+
+def engine_digest(loaded, directory):
+    """Unicorn otherwise falls back silently when an explicitly selected DLL fails."""
+    loaded = Path(loaded)
+    if directory:
+        try:
+            expected = Path(directory) / 'unicorn.dll'
+            matches = expected.is_file() and expected.samefile(loaded)
+        except (ValueError, OSError):
+            matches = False
+        require(matches, 'requested LIBUNICORN_PATH engine was not loaded')
+    with loaded.open('rb') as dll:
+        return hashlib.file_digest(dll, 'sha256').hexdigest()
 
 
 def open_guest(path, system, *, libraries=(), image=None, gpu=None, timeout=300, deadline=None,
@@ -206,8 +221,9 @@ class Launcher:
         self.started = time.monotonic()
         self.deadline = self.started + options.timeout
         from unicorn.unicorn_py3.unicorn import uclib
-        with Path(uclib._name).open('rb') as dll:
-            engine = hashlib.file_digest(dll, 'sha256').hexdigest()
+        engine = engine_digest(uclib._name, os.getenv('LIBUNICORN_PATH'))
+        if options.progress:
+            print('Congeal | engine SHA256 ' + engine, file=sys.stderr, flush=True)
         self.report = dict(schema=1, backend='Vulkan', guestNetwork=False, processes=[],
                            engine='Unicorn ' + u.__version__, engineSha256=engine,
                            timer=time.get_clock_info('perf_counter').implementation,
@@ -291,7 +307,8 @@ class Launcher:
                           f'{enc.completed_dispatches} dispatches | {enc.completed_draws} draws | '
                           f'{enc.backend_seconds:.2f}s backend | {system.threads.sleep_seconds:.2f}s sleep | '
                           f'{system.map_live >> 20} MiB mapped | {vm.metal_abi.buffer_bytes >> 20} MiB buffers | '
-                          f'{where}',
+                          f'{where} | {enc.direct_invocations} direct threads | '
+                          f'{vm.metal_abi.linear_created} linear textures',
                           file=sys.stderr, flush=True)
                     return options.progress
                 system.threads.progress = progress

@@ -47,8 +47,8 @@ WSL is only a build environment here. Run the launcher and Vulkan tests in Windo
 For repeated runs, optional trusted local caches reduce compiler work. Keep them outside the app bundle and do not share them with untrusted processes.
 
 ```powershell
-$env:RM_METALLIB_CACHE = [IO.Path]::GetFullPath('target/shader-cache')
-$env:RM_PIPELINE_CACHE = [IO.Path]::GetFullPath('target/pipeline-cache')
+$env:RM_METALLIB_CACHE = Join-Path $PWD 'target/shader-cache'
+$env:RM_PIPELINE_CACHE = Join-Path $PWD 'target/pipeline-cache'
 ```
 
 For local diagnostics, `--digest-transfers` includes `--digest-readbacks` and adds a hash, size, offset and command counters for each of the first 16,384 managed transfers per process. Uploads reflect modified staging ranges at commit. Readbacks reflect final synchronized values at completion. A separate list records up to 16,384 compute submissions with hashes of grid parameters and inline bindings, plus a count of directly requested invocations. For GPU-selected grids only the indirect offset and group size enter the hash. The report marks each truncated list. Shared buffers, textures and shader specialization constants are outside these hashes. This option adds significant CPU work and can expose hashes of small inputs. Keep these reports private.
@@ -171,6 +171,8 @@ python.exe -I -B tests/guest_bundle.py --gpu 4060
 # Return to normal engine selection when done
 Remove-Item Env:LIBUNICORN_PATH
 ```
+
+The launcher checks that the loaded DLL is the one in `LIBUNICORN_PATH` whenever that variable has a value. A missing or unloadable selection stops launch. Use `--progress 60` to see the engine digest at startup. The integration harness prints its first twelve hexadecimal digits. The full digest is saved in the report.
 
 Omit `-Vectors` to build the pinned upstream sources unchanged into `target/guest-engine/bin`. The optional variant uses x86 vector operations for selected 128-bit ARM64 half-precision add and multiply instructions and indexed single-precision fused multiply-add. Exceptional inputs and unsupported rounding modes use the original helpers. The build compares vector registers and FP status against the wheel in separate processes before installation. These tests cover numerical edge cases and register aliasing. They cannot prove equivalence for all programs. Only one guest CPU context executes at a time.
 

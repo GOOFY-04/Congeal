@@ -162,12 +162,25 @@ def capture(args, version, timeout, progress):
                 if progress and line.strip() in names:
                     print(f'{time.monotonic()-start:.1f}s | {line.strip().decode()}', file=sys.stderr, flush=True)
             elif progress:
+                engine = re.fullmatch(rb'Congeal \| engine SHA256 ([a-f0-9]{64})', line.strip())
+                if engine:
+                    print('Engine SHA256', engine[1][:12].decode(), file=sys.stderr, flush=True)
+                    continue
                 match = re.match(rb'Congeal \| pid (\d+) \| ([\d.]+)s \| (\d+) threads \| (\d+) events \| '
                                  rb'(\d+) dispatches \| \d+ draws \| ([\d.]+)s backend', line)
                 if match:
                     pid, seconds, threads, events, dispatches, backend = (s.decode() for s in match.groups())
+                    suffix = re.fullmatch(
+                        rb' \| ([\d.]+)s sleep \| (\d+) MiB mapped \| (\d+) MiB buffers \| '
+                        rb'(guest service|image \d+\+0x[0-9a-f]+) \| (\d+) direct threads \| (\d+) linear textures',
+                        line[match.end():].rstrip())
+                    more = ''
+                    if suffix:
+                        sleep, _, buffers, location, direct, textures = (s.decode() for s in suffix.groups())
+                        more = (f' | {sleep}s sleep | {buffers} MiB buffers | {location}'
+                                f' | {direct} direct threads | {textures} linear textures')
                     print(f'{seconds}s | pid {pid} | {threads} threads | {events} events | '
-                          f'{dispatches} dispatches | {backend}s backend', file=sys.stderr, flush=True)
+                          f'{dispatches} dispatches | {backend}s backend{more}', file=sys.stderr, flush=True)
 
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=ROOT) as process:
         readers = [threading.Thread(target=listen, args=(pipe, guest))

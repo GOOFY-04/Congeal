@@ -13,7 +13,7 @@ from dyld_info import fixups
 from encoder_abi import EncoderABI, compute_batches
 from guest_exec import GuestProcess
 from metal_abi import MetalABI, Record, resource_options, set_options
-from runner import failure, diagnostic, record_lines
+from runner import engine_digest, failure, diagnostic, record_lines
 from swift_abi import SwiftABI
 import math_abi
 import indirect_compute as icb
@@ -119,6 +119,23 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(p.libraries(p.entry, image), [lib.resolve()])
         with self.assertRaises(ValueError):
             p.libraries(p.entry, image, [lib, lib])
+
+    def test_engine_selection_rejects_silent_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dll = root/'unicorn.dll'
+            dll.write_bytes(b'engine')
+            expected = hashlib.sha256(b'engine').hexdigest()
+            self.assertEqual(engine_digest(dll, None), expected)
+            self.assertEqual(engine_digest(dll, str(root)), expected)
+            other = root/'other'
+            other.mkdir()
+            for missing in (True, False):
+                if not missing:
+                    (other/'unicorn.dll').write_bytes(b'engine')
+                with self.assertRaisesRegex(ValueError, 'LIBUNICORN_PATH') as error:
+                    engine_digest(dll, str(other))
+                self.assertNotIn(str(root), str(error.exception))
 
     def test_failure_report(self):
         info = failure(None, RuntimeError(str(self.app)))
