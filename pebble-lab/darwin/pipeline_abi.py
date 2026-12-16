@@ -4,6 +4,8 @@ The device, shader and state handles stay in the host process. Immutable depth
 state is encoded at render-pass begin by RMRecord, not an RMHandle of its own.
 """
 import ctypes as ct
+import hashlib
+import json
 import struct
 
 from image import require
@@ -79,12 +81,26 @@ BOOL_FIELDS = {'blendingEnabled', 'depthWriteEnabled', 'rasterizationEnabled',
                'inheritPipelineState', 'inheritBuffers'}
 
 
+def launch_key(vm, fn, constant, limits):
+    """Compare requested MSL inputs without retaining source, function names or pointers."""
+    record = vm.function_records.get(fn)
+    function = None
+    if record:
+        request = [record['sha256'], record['version'], record['fastMath'],
+                   record.get('optimization'), vm.metal_functions[fn]]
+        function = hashlib.sha256(json.dumps(request, separators=(',', ':')).encode()).digest()
+    return (function, constant or hashlib.sha256(b'').digest(),
+            struct.pack('<II', limits['threadExecutionWidth'], limits['maxTotalThreadsPerThreadgroup']))
+
+
 class PipelineABI:
     def __init__(self, vm):
         self.vm = vm
         self.lib = None
         self.pipelines = {}
         self.compute = {}
+        self.constant_keys = {}
+        self.launch_keys = {}
         self.compute_count = 0
         self.samplers = {}
         self._owned = {}
@@ -121,6 +137,9 @@ class PipelineABI:
             self.vm.ref(old, -1)
 
     def release(self, ptr):
+        self.constant_keys.pop(ptr, None)
+        if ptr in self.compute:
+            self.launch_keys.pop(self.compute[ptr], None)
         for states in (self.pipelines, self.samplers, self.compute):
             handle = states.pop(ptr, None)
             if handle:
@@ -129,6 +148,8 @@ class PipelineABI:
             self.vm.ref(self._owned.pop(key), -1)
 
     def close(self):
+        self.constant_keys.clear()
+        self.launch_keys.clear()
         for states in (self.pipelines, self.samplers, self.compute):
             for handle in states.values():
                 self.vm.metal.destroy(handle)
@@ -292,6 +313,9 @@ class PipelineABI:
         self._retain(ptr,'device',device)
         self._retain(ptr,'label',desc.get('label',0))
         self.compute[ptr]=h
+        if getattr(vm, 'trace_launches', False):
+            self.launch_keys[h] = launch_key(vm, fn, self.constant_keys.get(fn),
+                                             vm.handle(ptr, 'MTLComputePipelineState'))
         self.compute_count += 1
         if error:vm.abi.put(error,'Q',0)
         vm.trace.append('Metal compute pipeline ready: '+vm.metal_functions[fn])

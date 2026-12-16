@@ -300,6 +300,7 @@ class Launcher:
                 vm.encoder.readback_hash = hashlib.sha256()
             if options.digest_transfers:
                 vm.encoder.transfer_log = []
+                vm.trace_launches = True
             if options.progress:
                 def progress():
                     enc = vm.encoder

@@ -141,6 +141,14 @@ def run(gpu, native=False):
                       and all(t['directInvocations'] == 4096 and t['count'] == 1
                               and t['inlineSha256'] is None for t in launches)
                       and launches[0]['gridSha256'] == launches[1]['gridSha256'], 'invalid dispatch trace')
+                check(all(t['unknownFunctions'] == t['indirectGridDispatches'] == 0 for t in launches)
+                      and all(launches[0][k] and launches[0][k] == launches[1][k] for k in (
+                          'extentSha256', 'groupSha256', 'functionSha256', 'constantSha256', 'limitsSha256')),
+                      'invalid compute pipeline trace')
+                # Each dispatch uses the same specialized function.
+                constant = hashlib.sha256(struct.pack('<III', 2, 33, 4)+b'nk'+struct.pack('<I', 17)).digest()
+                check(launches[0]['constantSha256'] == hashlib.sha256(constant).hexdigest(),
+                      'missing function constant digest')
             else:
                 check('managedSha256' not in last and 'hashedBuffers' not in last and
                       'transferDigests' not in worker, 'unexpected digest')

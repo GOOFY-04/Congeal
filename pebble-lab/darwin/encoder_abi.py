@@ -535,16 +535,34 @@ class EncoderABI:
             self.dispatch_log_truncated = True
             return
         grids, parameters = hashlib.sha256(), hashlib.sha256()
-        count = inline = invocations = 0
+        extents, groups = hashlib.sha256(), hashlib.sha256()
+        functions, constants, limits = hashlib.sha256(), hashlib.sha256(), hashlib.sha256()
+        pipelines = self.vm.pipeline.launch_keys if self.vm else {}
+        pipeline = None
+        count = inline = invocations = unknown = indirect = 0
         for record in records:
             op = record.op
-            if op in (18, 19, 20):
+            if op == 2:
+                pipeline = None
+            elif op == 11:
+                pipeline = pipelines.get(record.a)
+            elif op in (18, 19, 20):
                 # For indirect grids only the byte offset and group dimensions
                 # are known without forcing another synchronization.
                 dimensions = record.args[:4 if op == 20 else 6]
                 grids.update(struct.pack('<I' + 'Q'*len(dimensions), op, *dimensions))
+                extents.update(struct.pack('<IQ' if op == 20 else '<I3Q', op, *dimensions[:-3]))
+                groups.update(struct.pack('<3Q', *dimensions[-3:]))
+                if pipeline and pipeline[0]:
+                    functions.update(pipeline[0])
+                    constants.update(pipeline[1])
+                    limits.update(pipeline[2])
+                else:
+                    unknown += 1
                 if op != 20:
                     invocations += direct_invocations(op, dimensions)
+                else:
+                    indirect += 1
                 count += 1
             elif op == 13:
                 require(record.data and 0 < record.length <= 4096, 'invalid inline compute data')
@@ -554,6 +572,11 @@ class EncoderABI:
         if count:
             self.dispatch_log.append(dict(submission=self.submissions+1, count=count,
                                           directInvocations=invocations, gridSha256=grids.hexdigest(),
+                                          extentSha256=extents.hexdigest(), groupSha256=groups.hexdigest(),
+                                          indirectGridDispatches=indirect, unknownFunctions=unknown,
+                                          functionSha256=None if unknown else functions.hexdigest(),
+                                          constantSha256=None if unknown else constants.hexdigest(),
+                                          limitsSha256=None if unknown else limits.hexdigest(),
                                           inlineBindings=inline, inlineSha256=parameters.hexdigest() if inline else None))
 
     def _completed_batch(self, batch):

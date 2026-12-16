@@ -268,7 +268,7 @@ def compile_library(vm, device, source, options, error, optimization=None):
     if error:
         vm.abi.put(error, 'Q', 0)
     ptr = vm.obj('MTLLibrary', handle)
-    if vm.msl_progress:
+    if vm.msl_progress or getattr(vm, 'trace_launches', False):
         vm.library_records[ptr] = record
     if vm.msl_retry and not optimization:
         vm.library_sources[ptr] = (source, options.copy(), record['sha256'])

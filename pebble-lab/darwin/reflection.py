@@ -1,5 +1,7 @@
 """Bridge Metal reflection to the same native descriptor used for dispatch."""
 import ctypes as ct
+import hashlib
+import struct
 
 from image import require
 
@@ -58,6 +60,18 @@ def _size(ty):
     raise NotImplementedError('Metal function constant type ' + str(ty))
 
 
+def constant_key(values):
+    """Stable hash of the typed function constant inputs, independent of insertion order."""
+    digest = hashlib.sha256()
+    for key in sorted(values, key=lambda k: (isinstance(k, str), k)):
+        ty, data = values[key]
+        tag = b'n' + key.encode() if isinstance(key, str) else b'i' + struct.pack('<I', key)
+        digest.update(struct.pack('<III', len(tag), ty, len(data)))
+        digest.update(tag)
+        digest.update(data)
+    return digest.digest()
+
+
 def _specialize(vm, library, args):
     name, values, error = args[:3]
     base = vm.message(library, vm.objc.sel('newFunctionWithName:'), name, 0)
@@ -78,6 +92,8 @@ def _specialize(vm, library, args):
             return 0
         result = vm.obj('MTLFunction', native)
         vm.metal_functions[result] = vm.metal_functions[base]
+        if inputs and getattr(vm, 'trace_launches', False):
+            vm.pipeline.constant_keys[result] = constant_key(inputs)
         if base in vm.function_records:
             vm.function_records[result] = vm.function_records[base]
         if error:

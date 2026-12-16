@@ -700,6 +700,17 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual([r['readbacks']['matches'] for r in rows], [1, 0, 1, 1, 1, 1, 1, 1])
         self.assertTrue(all(r['grids']['matches'] == r['uploads']['matches'] == 1 for r in rows))
         self.assertNotIn('3'*64, str(rows))
+        for run in (left, right):
+            for item in run['execution']['processes'][1]['dispatchDigests']:
+                item.update(extentSha256='1'*64, groupSha256='2'*64, functionSha256=None,
+                            constantSha256=None, limitsSha256=None, unknownFunctions=1,
+                            indirectGridDispatches=0)
+        right['execution']['processes'][1]['dispatchDigests'][0]['groupSha256'] = '4'*64
+        rows = transfer_comparison(left, right)
+        self.assertEqual(rows[0]['groups']['matches'], 0)
+        self.assertEqual(rows[0]['extents']['matches'], 1)
+        self.assertEqual(rows[0]['functions']['unavailable'], 1)
+        self.assertEqual(rows[0]['functions']['matches'], 0)
         right['execution']['processes'][1]['transferDigestsTruncated'] = True
         self.assertEqual(transfer_comparison(left, right), [])
 
@@ -744,6 +755,13 @@ class BenchmarkTests(unittest.TestCase):
         for bad in (dict(count=2), dict(inlineBindings=1), dict(submission=-1), dict(gridSha256='oops')):
             with self.subTest(bad=bad), self.assertRaises((TypeError, ValueError)):
                 check_transfers(dict(worker, dispatchDigests=[dict(grid, **bad)]))
+        detail = dict(grid, extentSha256='1'*64, groupSha256='2'*64, functionSha256='3'*64,
+                      constantSha256='4'*64, limitsSha256='5'*64, unknownFunctions=0, indirectGridDispatches=0)
+        check_transfers(dict(worker, dispatchDigests=[detail]))
+        for bad in (dict(extentSha256='invalid'), dict(unknownFunctions=1), dict(unknownFunctions=False),
+                    dict(indirectGridDispatches=1), dict(limitsSha256=None), dict(groupSha256=None)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check_transfers(dict(worker, dispatchDigests=[dict(detail, **bad)]))
         for bad in (dict(transferDigestsTruncated=True), dict(managedUploadBytes=5), dict(dispatches=0),
                     dict(transferDigests=[readback, upload]), dict(transferDigests=[upload]),
                     dict(transferDigests=[upload, dict(readback, offset=1)])):
@@ -870,6 +888,41 @@ class BufferTests(unittest.TestCase):
         self.assertEqual(second['inlineSha256'], third['inlineSha256'])
         self.assertNotEqual(second['gridSha256'], third['gridSha256'])
         self.assertNotIn('xyz', str(first))
+        self.assertEqual(first['unknownFunctions'], 3)
+        self.assertEqual(first['indirectGridDispatches'], 1)
+        self.assertIsNone(first['functionSha256'])
+        self.assertNotEqual(second['extentSha256'], third['extentSha256'])
+        self.assertEqual(second['groupSha256'], third['groupSha256'])
+        records[3].args[4] = 8
+        enc._digest_launches(records)
+        self.assertEqual(third['extentSha256'], enc.dispatch_log[-1]['extentSha256'])
+        self.assertNotEqual(third['groupSha256'], enc.dispatch_log[-1]['groupSha256'])
+
+    def test_pipeline_inputs_separated_by_type_and_private(self):
+        from reflection import constant_key
+        from pipeline_abi import launch_key
+        constants = {'privateName': (29, b'abcd'), 1: (53, b'\x01')}
+        key = constant_key(constants)
+        self.assertEqual(key, constant_key(dict(reversed(list(constants.items())))))
+        self.assertNotEqual(key, constant_key({'privateName': (33, b'abcd'), 1: (53, b'\x01')}))
+        self.assertNotEqual(key, constant_key({'privateName': (29, b'abcd'), '1': (53, b'\x01')}))
+        vm = SimpleNamespace(function_records={2: dict(sha256='e'*64, version='2.3', fastMath=False)},
+                             metal_functions={2:'privateFunction'}, pipeline=SimpleNamespace(launch_keys={}))
+        enc = EncoderABI(vm)
+        records = [Record(op=2), Record(op=11, a=987654321), Record(op=18), Record(op=4)]
+        records[2].args[:6] = (16, 1, 1, 16, 1, 1)
+        for value, width in [(key, 32), (None, 32), (None, 64)]:
+            vm.pipeline.launch_keys[987654321] = launch_key(
+                vm, 2, value, dict(threadExecutionWidth=width, maxTotalThreadsPerThreadgroup=1024))
+            enc._digest_launches(records)
+        first, second, third = enc.dispatch_log
+        self.assertEqual(first['unknownFunctions'], 0)
+        self.assertEqual(first['functionSha256'], third['functionSha256'])
+        self.assertNotEqual(first['constantSha256'], second['constantSha256'])
+        self.assertEqual(first['limitsSha256'], second['limitsSha256'])
+        self.assertNotEqual(second['limitsSha256'], third['limitsSha256'])
+        self.assertNotIn('private', str(enc.dispatch_log))
+        self.assertNotIn('987654321', str(enc.dispatch_log))
 
     def test_upload_exactly_the_modified_ranges(self):
         e = dict(handle=100, staging=101, dirty=[])

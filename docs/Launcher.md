@@ -51,7 +51,20 @@ $env:RM_METALLIB_CACHE = Join-Path $PWD 'target/shader-cache'
 $env:RM_PIPELINE_CACHE = Join-Path $PWD 'target/pipeline-cache'
 ```
 
-For local diagnostics, `--digest-transfers` includes `--digest-readbacks` and adds a hash, size, offset and command counters for each of the first 16,384 managed transfers per process. Uploads reflect modified staging ranges at commit. Readbacks reflect final synchronized values at completion. A separate list records up to 16,384 compute submissions with hashes of grid parameters and inline bindings, plus a count of directly requested invocations. For GPU-selected grids only the indirect offset and group size enter the hash. The report marks each truncated list. Shared buffers, textures and shader specialization constants are outside these hashes. This option adds significant CPU work and can expose hashes of small inputs. Keep these reports private.
+For local diagnostics, `--digest-transfers` includes `--digest-readbacks` and adds a hash, size, offset and command counters for each of the first 16,384 managed transfers per process. Uploads reflect modified staging ranges at commit. Readbacks reflect final synchronized values at completion. A separate list records up to 16,384 compute submissions. The report marks each truncated list. These options add CPU work and can expose hashes of small inputs. Keep the detailed reports private.
+
+Each compute submission records the full grid digest and separate hashes for the following inputs in dispatch order.
+
+| Comparison | Digest input |
+| --- | --- |
+| `extents` | Metal dispatch type and grid dimensions in the original units. For GPU-selected grids the offset replaces the dimensions. |
+| `groups` | Three dimensions of the requested threadgroup. |
+| `functions` | Runtime MSL source digest, selected version, fast-math and optimization settings, and entry point. |
+| `constants` | Function constant names or indices, types and values supplied for specialization. |
+| `limits` | Reported execution width and maximum total threads per group. |
+| `inline` | Ordered inline byte bindings including their slot and length. |
+
+The function, constant and limit digests are unavailable for submissions containing a dispatch without a tracked runtime MSL request. Unknowns never count as matches. Matching requests do not prove identical generated machine code. These comparisons exclude texture data, shared buffers and the contents of GPU-selected grids.
 
 ## Xcode libraries for runtime MSL requests
 

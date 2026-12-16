@@ -43,6 +43,25 @@ def check_readbacks(worker):
         previous, value = current, current_value
 
 
+DETAILS = dict(extents='extentSha256', groups='groupSha256', functions='functionSha256',
+               constants='constantSha256', limits='limitsSha256')
+DETAIL_FIELDS = {*DETAILS.values(), 'unknownFunctions', 'indirectGridDispatches'}
+
+
+def check_launch_keys(row):
+    unknown, indirect = row.get('unknownFunctions'), row.get('indirectGridDispatches')
+    check(type(unknown) is type(indirect) is int and 0 <= unknown <= row['count']
+          and 0 <= indirect <= row['count'] and (indirect < row['count'] or not row['directInvocations']),
+          'invalid dispatch categories')
+    for name, key in DETAILS.items():
+        value = row.get(key)
+        if unknown and name in ('functions', 'constants', 'limits'):
+            check(key in row and value is None, 'partial pipeline digest')
+        else:
+            check(isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value),
+                  'invalid launch digest')
+
+
 def check_transfers(worker):
     if 'transferDigests' not in worker:
         return
@@ -80,6 +99,7 @@ def check_transfers(worker):
         check(isinstance(rows, list) and len(rows) <= 16384 and type(partial) is bool
               and (not partial or len(rows) == 16384), 'invalid dispatch log')
         previous = count = 0
+        detailed = any(DETAIL_FIELDS.intersection(row) for row in rows)
         for row in rows:
             bindings = row['inlineBindings']
             check(all(type(row[key]) is int and row[key] >= 0
@@ -89,6 +109,8 @@ def check_transfers(worker):
                   and ((not bindings and row['inlineSha256'] is None)
                        or (bindings and re.fullmatch('[0-9a-f]{64}', row['inlineSha256']))),
                   'invalid dispatch record')
+            if detailed:
+                check_launch_keys(row)
             previous = row['submission']
             count += row['count']
         check(count <= worker['dispatches'] if partial else count == worker['dispatches'],
@@ -113,17 +135,21 @@ def check_geometry(worker):
     if 'dispatchDigests' in worker:
         rows = iter(worker['dispatchDigests'])
         current = next(rows, None)
-        count = total = 0
+        count = total = indirect = 0
+        detailed = current is not None and 'indirectGridDispatches' in current
         for mark in marks:
             while current and current['submission'] <= mark['submissions']:
                 total += current['directInvocations']
                 count += current['count']
+                indirect += current.get('indirectGridDispatches', 0)
                 current = next(rows, None)
             if current or not worker['dispatchDigestsTruncated']:
-                check(count == mark['dispatches'] and total == mark['directInvocations'],
+                check(count == mark['dispatches'] and total == mark['directInvocations']
+                      and (not detailed or indirect == mark['indirectGridDispatches']),
                       'dispatch checkpoint differs from log')
             else:
-                check(count <= mark['dispatches'] and total <= mark['directInvocations'],
+                check(count <= mark['dispatches'] and total <= mark['directInvocations']
+                      and (not detailed or indirect <= mark['indirectGridDispatches']),
                       'dispatch prefix exceeds checkpoint')
 
 
@@ -169,6 +195,8 @@ def transfer_comparison(first, second):
     if any('transferDigests' not in w or w['transferDigestsTruncated'] for w in workers):
         return []
     launches = all('dispatchDigests' in w and not w['dispatchDigestsTruncated'] for w in workers)
+    detailed = launches and all(w['dispatchDigests'] and 'extentSha256' in w['dispatchDigests'][0]
+                                for w in workers)
 
     def intervals(worker):
         previous = total = 0
@@ -186,10 +214,16 @@ def transfer_comparison(first, second):
             rows['uploads'].sort()
             if launches:
                 rows.update(grids=[], inline=[])
+                if detailed:
+                    rows.update({name: [] for name in DETAILS})
                 for item in worker['dispatchDigests']:
                     if previous < item['submission'] <= end:
                         position = item['submission']-previous
                         rows['grids'].append((position, item['count'], item['gridSha256']))
+                        if detailed:
+                            for name, field in DETAILS.items():
+                                rows[name].append((position, item['count'], item[field])
+                                                  if item[field] is not None else None)
                         if item['inlineBindings']:
                             rows['inline'].append((position, item['inlineBindings'], item['inlineSha256']))
             yield rows
@@ -200,8 +234,10 @@ def transfer_comparison(first, second):
         summary = dict(workload=stage['workload'])
         for key, values in x.items():
             other = y[key]
-            summary[key] = dict(matches=sum(a == b for a, b in zip(values, other)),
+            summary[key] = dict(matches=sum(a is not None and a == b for a, b in zip(values, other)),
                                 first=len(values), second=len(other))
+            if None in values or None in other:
+                summary[key]['unavailable'] = sum(a is None or b is None for a, b in zip(values, other))
         report.append(summary)
     return report
 
@@ -343,7 +379,9 @@ def main():
             verify(other, args.app, args.backend, args.library, args.second_engine)
             for stage in transfer_comparison(data, other):
                 name = stage.pop('workload')
-                print(name, *(f'{k} {v["matches"]}/{v["first"]}' if v["first"] == v["second"] else
+                print(name, *(f'{k} {v["matches"]}/{v["first"]}'
+                              + (f' ({v["unavailable"]} unknown)' if v.get('unavailable') else '')
+                              if v["first"] == v["second"] else
                               f'{k} lengths {v["first"]} vs {v["second"]}' for k, v in stage.items()),
                       flush=True)
             count, digest = compare_readbacks(data, other)
