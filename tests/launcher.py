@@ -1020,6 +1020,22 @@ class BenchmarkTests(unittest.TestCase):
         self.worker.update(gpuTimedBatches=marks[-1]['gpuTimedBatches'], gpuNanoseconds=marks[-1]['gpuNanoseconds'])
         row = workload_timings(data)[1]
         self.assertEqual((row['gpuTimedBatches'], row['gpuNanoseconds']), (2, 47000))
+        for i, mark in enumerate(marks):
+            mark.update(hostThreadNanoseconds=10000*i, allocatorImports=i*4,
+                        reusedAllocationBytes=i*10, nativeMathCalls=i, nativeObjCCalls=i*2,
+                        nativeAllocatorCalls=i*3)
+        for k in ('hostThreadNanoseconds', 'allocatorImports', 'reusedAllocationBytes',
+                  'nativeMathCalls', 'nativeObjCCalls', 'nativeAllocatorCalls'):
+            self.worker[k] = marks[-1][k]
+        row = workload_timings(data)[1]
+        self.assertEqual((row['hostThreadNanoseconds'], row['allocatorImports'], row['nativeAllocatorCalls']),
+                         (10000, 4, 3))
+        for key, bad in [('hostThreadNanoseconds', 0), ('allocatorImports', 10), ('nativeMathCalls', True)]:
+            before = marks[3][key]
+            marks[3][key] = bad
+            with self.assertRaises(ValueError):
+                workload_timings(data)
+            marks[3][key] = before
         for key, bad in [('gpuTimedBatches', 4), ('gpuTimedBatches', 8), ('gpuNanoseconds', 1),
                          ('gpuNanoseconds', 141000.), ('gpuNanoseconds', None)]:
             before = marks[3][key]

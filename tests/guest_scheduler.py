@@ -94,6 +94,34 @@ class SchedulerGuest(Guest):
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_profile_counts_inflight_native_calls_once(self):
+        from runner import host_counters
+        from native_gate import UNARY
+        vm = SchedulerGuest(native=True)
+        vm.extension.thread_start_ns = time.thread_time_ns()
+        gate = vm.native_gate
+        for name, entry in gate.slots:
+            if name == 'cos':
+                entry.calls = 5
+            if name == 'malloc':
+                self.assertEqual(entry.kind, UNARY)
+                entry.calls = 3
+        vm.events['free'] = 2
+        gate.state.enabled = 1
+        def read():
+            info = host_counters(vm)
+            self.assertGreaterEqual(info.pop('hostThreadNanoseconds'), 0)
+            return info
+        snapshot = read()
+        self.assertEqual(snapshot, dict(allocatorImports=5, nativeAllocatorCalls=3,
+                                       nativeMathCalls=5, nativeObjCCalls=0, reusedAllocationBytes=0))
+        self.assertEqual(read(), snapshot)
+        self.assertTrue(gate.state.enabled)
+        self.assertEqual(vm.events['malloc'], 0)
+        gate.collect()
+        self.assertEqual(read(), snapshot)
+        self.assertEqual(vm.events['malloc'], 3)
+
     def dispatch_queues(self):
         vm = SchedulerGuest()
         vm.image = SimpleNamespace(binds={})

@@ -138,6 +138,18 @@ class NativeGate:
         if time.monotonic() >= vm.extension.threads.slice_end:
             uc.emu_stop()
 
+    def pending_calls(self):
+        # A stdout import can emit a checkpoint before the current slice
+        # returns. Read native increments in place, without flushing events
+        # or changing the state of the import bridge.
+        math = unary = 0
+        for _, entry in self.slots:
+            if entry.kind == UNARY:
+                unary += entry.calls
+            else:
+                math += entry.calls
+        return math, unary
+
     def collect(self):
         # Called on every exit from the emulator including errors and yields.
         self.state.enabled = 0

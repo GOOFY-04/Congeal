@@ -283,6 +283,8 @@ def workload_geometry(data):
 
 TIMERS = ('backendSeconds', 'sleepSeconds')
 COUNTS = ('backendBatches', 'linearTextures', 'computePipelines')
+HOST_COUNTS = ('hostThreadNanoseconds', 'allocatorImports', 'reusedAllocationBytes',
+               'nativeMathCalls', 'nativeAllocatorCalls', 'nativeObjCCalls')
 
 
 def workload_timings(data):
@@ -296,6 +298,9 @@ def workload_timings(data):
     gpu = any(key in record for record in [worker, *marks] for key in gpu_fields)
     if gpu:
         counts = (*counts, *gpu_fields)
+    host = any(k in mark for mark in marks for k in HOST_COUNTS)
+    if host:
+        counts = (*counts, *HOST_COUNTS)
     detailed = 'guestBlockVisits' in worker or any(k in m for k in (*TIMERS, *counts) for m in marks)
     if detailed:
         previous = dict.fromkeys(('elapsedSeconds', *TIMERS, *counts), 0)
@@ -310,6 +315,10 @@ def workload_timings(data):
                 nanos = mark['gpuNanoseconds'] - previous['gpuNanoseconds']
                 check(timed <= mark['backendBatches'] - previous['backendBatches']
                       and (timed or not nanos), 'inconsistent GPU timestamp coverage')
+            if host:
+                check(mark['nativeAllocatorCalls'] - previous['nativeAllocatorCalls']
+                      <= mark['allocatorImports'] - previous['allocatorImports'],
+                      'native allocator count exceeds allocation imports')
             # elapsedSeconds rounds to milliseconds, the two components to
             # microseconds. The backend's synchronous wait includes CPU work.
             check(sum(mark[k]-previous[k] for k in TIMERS)
@@ -577,6 +586,11 @@ def check_imports(runtime, bridge=None):
         check(isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest), 'bad native bridge digest')
     for process in processes:
         check(process.get('nativeImports') is enabled, 'inconsistent import bridge')
+        if 'hostThreadNanoseconds' in process:
+            check(all(type(process.get(k)) is int and process[k] >= 0 for k in HOST_COUNTS)
+                  and process['allocatorImports'] >= process['nativeAllocatorCalls']
+                  and ('blockProfile' not in process or all(all(k in mark for k in HOST_COUNTS)
+                       for mark in process.get('checkpoints', []))), 'inconsistent profiled host counters')
         for key in fields[1:]:
             n = process.get(key)
             check(type(n) is int and n >= 0 and (enabled or n == 0), 'invalid native call count')

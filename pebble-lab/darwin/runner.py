@@ -94,6 +94,17 @@ def dependencies(image, libraries):
                 unresolvedRelativeLibraries=sum(name.startswith('@') for name in refs - linked))
 
 
+def host_counters(vm):
+    system, gate = vm.extension, vm.native_gate
+    math, allocations = gate.pending_calls() if gate else (0, 0)
+    return dict(hostThreadNanoseconds=time.thread_time_ns()-system.thread_start_ns,
+                allocatorImports=sum(vm.events[name] for name in system.unary_imports)+allocations,
+                reusedAllocationBytes=system.reused_bytes,
+                nativeMathCalls=gate.math_calls+math if gate else 0,
+                nativeAllocatorCalls=gate.unary_calls+allocations if gate else 0,
+                nativeObjCCalls=gate.objc_calls if gate else 0)
+
+
 def counters(vm):
     enc, metal, system = vm.encoder, vm.metal_abi, vm.extension
     versions = {}
@@ -135,9 +146,7 @@ def counters(vm):
         clockCalls=sum(vm.events[n] for n in ('clock_gettime', 'mach_absolute_time', 'mach_continuous_time',
                                               'gettimeofday', 'CACurrentMediaTime')),
         nativeImports=bool(vm.native_gate),
-        nativeMathCalls=vm.native_gate.math_calls if vm.native_gate else 0,
-        nativeAllocatorCalls=vm.native_gate.unary_calls if vm.native_gate else 0,
-        nativeObjCCalls=vm.native_gate.objc_calls if vm.native_gate else 0,
+        **host_counters(vm),
         queryMPS=vm.events['MPSSupportsMTLDevice'],
         computeEncoders=vm.events['msg.computeCommandEncoder'],
         dispatches=enc.completed_dispatches,
@@ -258,6 +267,7 @@ def record_lines(log, data, size, encoder, start, vm=None):
             profile = getattr(vm.extension.threads, 'block_profile', None)
             if profile is not None:
                 mark['blockProfile'] = profile.snapshot()
+                mark.update(host_counters(vm))
             if hasattr(encoder, 'gpu_nanoseconds'):
                 mark.update(gpuNanoseconds=encoder.gpu_nanoseconds, gpuTimedBatches=encoder.gpu_timed_batches)
             mark.update(backendSeconds=round(encoder.backend_seconds, 6), backendBatches=encoder.vulkan_submissions,
@@ -342,6 +352,7 @@ class Launcher:
             system = GuestProcess(cwd, program.files, run_child=self.run if program.bundle else None,
                                   pid=pid, ppid=parent.pid if parent else 1, timed_slices=True)
             system.bundle, system.bundle_info = program.bundle, program.info
+            system.thread_start_ns = time.thread_time_ns()
             system.native_imports = options.native_imports
             system.executable = path
             system.map_limit = 3 << 30
