@@ -7,6 +7,7 @@ subprocess, PATH search, shell or user environment is involved.
 """
 import ctypes as ct
 import posixpath
+import dispatch_data
 
 from runtime import LR, u
 from image import require
@@ -17,7 +18,7 @@ class GuestProcess(LibSystem):
     fast_memory = True
     track_edges = False
     process_files = True
-    functions = LibSystem.functions | {'fork', 'vfork', 'execv', 'execvp', 'wait', 'waitpid'}
+    functions = LibSystem.functions | dispatch_data.FUNCTIONS | {'fork', 'vfork', 'execv', 'execvp', 'wait', 'waitpid'}
 
     def __init__(self, cwd, files, *, run_child, pid, ppid, **kwargs):
         super().__init__(cwd, files, **kwargs)
@@ -36,6 +37,11 @@ class GuestProcess(LibSystem):
         self.large = {}
         self.large_top = 0x10000000000  # above Metal mappings and below Swift markers
         self.unary_imports['_Znwm'] = self.unary_imports['_Znam'] = self._new
+
+    def bind(self, stubs):
+        self.dispatch_data = dispatch_data.DispatchData(self)
+        self.dispatch_data.bind(stubs)
+        super().bind(stubs)
 
     def _new(self, n):
         result = self._malloc(n)
@@ -144,6 +150,8 @@ class GuestProcess(LibSystem):
         return child_pid
 
     def call(self, name, *args):
+        if name in dispatch_data.FUNCTIONS:
+            return self.dispatch_data.call(name, *args)
         if name in ('fork', 'vfork'):
             return self._fork()
         if name in ('execv', 'execvp'):

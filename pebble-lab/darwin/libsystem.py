@@ -411,6 +411,7 @@ class LibSystem:
             return self._malloc(a * b, zero=True)
         if name == 'realloc':
             require(not a or a in self.live, 'invalid guest realloc')
+            require(a not in self.borrowed, 'realloc while borrowed')
             p = self._malloc(b)
             if not p:
                 return 0

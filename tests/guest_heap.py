@@ -1,6 +1,7 @@
 """Bounded large guest allocations and overlapping transfers on a real Unicorn map."""
 from bisect import bisect_left, insort
 from pathlib import Path
+from types import SimpleNamespace
 import random
 import sys
 
@@ -9,6 +10,7 @@ sys.path.insert(0, str(ROOT / 'pebble-lab/darwin'))
 from runtime import Darwin, HEAP, u  # noqa: E402
 from image import require  # noqa: E402
 from libsystem import FreeSpans, LibSystem  # noqa: E402
+from dispatch_data import DispatchData, LIMIT  # noqa: E402
 
 
 def rejected(fn, message):
@@ -104,6 +106,64 @@ def allocation_order():
     print('PASS adjacent frees in both directions and 15,000 mixed allocation operations')
 
 
+def dispatch_regions(vm, syslib):
+    vm.extension = syslib
+    vm.classes, vm.objects, vm.swift, vm.metal_labels = {}, {}, {}, {}
+    vm.pipeline = vm.objc = None
+    vm.abi = SimpleNamespace(immortal=set(), ref=lambda p, delta: p)
+    vm.image = SimpleNamespace(binds={1: '__dispatch_data_destructor_free', 2: '__dispatch_data_empty'})
+    def put(p, fmt, value):
+        import struct
+        vm.uc.mem_write(p, struct.pack('<'+fmt, value))
+    syslib.put = put
+    data = syslib.dispatch_data = DispatchData(syslib)
+    stubs = {}
+    data.bind(stubs)
+    def call(name, a, b=0, c=0, d=0):
+        return data.call('dispatch_data_'+name, a, b, c, d)
+    def take(address, size):
+        return call('create', address, size, 0, data.free_token)
+    p = syslib._malloc(16)
+    vm.uc.mem_write(p, bytes(range(16)))
+    rejected(lambda: take(p+1, 1), 'allocation transfer')
+    rejected(lambda: take(p, 17), 'allocation transfer')
+    rejected(lambda: call('create', p, LIMIT+1), 'size limit')
+    rejected(lambda: call('create', 0, 4), 'missing')
+    try:
+        call('create', p, 16, 0, data.free_token+1)
+    except NotImplementedError:
+        pass
+    else:
+        raise AssertionError('unsupported destructor accepted')
+    require(p in syslib.live and not syslib.borrowed and not data.live, 'failed creation consumed input')
+    owner = take(p, 16)
+    rejected(lambda: take(p, 16), 'allocation transfer')
+    rejected(lambda: syslib._free(p), 'borrowed')
+    rejected(lambda: syslib.call('realloc', p, 27, 0, 0, 0, 0, 0, 0), 'borrowed')
+    require(list(syslib.live) == [p], 'failed realloc leaked a buffer')
+    require(call('create_subrange', owner, 16, 1) == stubs['__dispatch_data_empty'], 'range after end')
+    region = owner
+    for _ in range(8):
+        q = call('create_subrange', region, 1, 15)
+        vm.ref(region, -1)
+        region = q
+    q = call('create_subrange', region, 1, (1 << 64)-1)
+    vm.ref(region, -1)
+    require(data.region(q).root == owner and data.bytes(q) == bytes(range(9, 16)), 'invalid nested slice')
+    addr = vm.alloc(8)
+    mapped = call('create_map', q, addr)
+    vm.ref(q, -1)
+    require(int.from_bytes(vm.uc.mem_read(addr, 8), 'little') == p+9 and data.live == 16, 'unstable map')
+    empty = call('create', 0, 0)
+    other = call('create_concat', mapped, empty)
+    vm.ref(mapped, -1)
+    vm.ref(other, -1)
+    require(not syslib.borrowed and not syslib.live and data.live == 0, 'leaked Dispatch data')
+    q = syslib._malloc(16)
+    require(take(q, 0) == empty and not syslib.live, 'empty ownership transfer')
+    print('PASS Dispatch data ownership, ranges, maps, rejected transfers and release')
+
+
 def test():
     allocation_order()
     fragmented()
@@ -188,6 +248,7 @@ def test():
     rejected(lambda: call('free', base), 'invalid guest free')
     require(syslib.free_by_size == [(96, left)] and not syslib.live, 'pool leak')
     print('PASS best fit, split, merge, calloc, realloc, double free and arena separation')
+    dispatch_regions(vm, syslib)
 
 
 if __name__ == '__main__':

@@ -122,6 +122,7 @@ class MetalABI:
         self.synchronized_buffers = 0
         self.no_copy_buffers = 0
         self.file_libraries = 0
+        self.data_libraries = 0
         self.page_size = vm.uc.query(UC_QUERY_PAGE_SIZE)
         self.mapping_top = 0x600000000
         self.devices = {}
@@ -334,6 +335,7 @@ class MetalABI:
             elif path:
                 path = posixpath.normpath(posixpath.join(system.cwd, path))
         file = system.readonly.get(path)
+        raw = None
         if file:
             require(file.resolve(strict=True) == file and file.is_file(), 'guest library changed')
             size = file.stat().st_size
@@ -342,19 +344,27 @@ class MetalABI:
                 with file.open('rb') as src:
                     raw = src.read(size + 1)
                 require(len(raw) == size, 'guest library size changed')
-            if raw.startswith(b'MTLB'):
-                handle = vm.metal.library(vm.handle(device, 'MTLDevice'), raw, len(raw), 0)
-                if handle:
+        return self._binary_library(device, raw, error, from_file=True)
+
+    def _binary_library(self, device, raw, error, *, from_file):
+        vm = self.vm
+        if raw and 24 <= len(raw) <= 32 << 20 and raw.startswith(b'MTLB'):
+            handle = vm.metal.library(vm.handle(device, 'MTLDevice'), raw, len(raw), 0)
+            if handle:
+                if from_file:
                     self.file_libraries += 1
-                    if error:
-                        vm.abi.put(error, 'Q', 0)
-                    ptr = vm.obj('MTLLibrary', handle)
-                    if getattr(vm, 'trace_launches', False):
-                        vm.library_records[ptr] = dict(sha256=hashlib.sha256(raw).hexdigest(), binary=True)
-                    return ptr
+                else:
+                    self.data_libraries += 1
+                if error:
+                    vm.abi.put(error, 'Q', 0)
+                ptr = vm.obj('MTLLibrary', handle)
+                if getattr(vm, 'trace_launches', False):
+                    vm.library_records[ptr] = dict(sha256=hashlib.sha256(raw).hexdigest(), binary=True)
+                return ptr
         if error:
-            failure = vm.obj('NSError', dict(domain='MTLLibraryErrorDomain', code=1 if file else 6,
-                             reason='Library unavailable or invalid in the app bundle'), True)
+            missing = from_file and raw is None
+            failure = vm.obj('NSError', dict(domain='MTLLibraryErrorDomain', code=6 if missing else 1,
+                             reason='Library file unavailable' if missing else 'Invalid library data'), True)
             vm.abi.put(error, 'Q', failure)
         return 0
 
@@ -896,6 +906,12 @@ class MetalABI:
                 'newDefaultLibrary', 'newDefaultLibraryWithBundle:error:',
                 'newLibraryWithFile:error:', 'newLibraryWithURL:error:'):
             return self._file_library(receiver, op, args)
+        if kind == 'MTLDevice' and op == 'newLibraryWithData:error:':
+            data = getattr(vm.extension, 'dispatch_data', None)
+            if data is None:
+                return NotImplemented
+            raw = data.bytes(args[0]) if args[0] else None
+            return self._binary_library(receiver, raw, args[1], from_file=False)
         if kind == 'MTLDevice' and op == 'newBufferWithLength:options:':
             return self._buffer(receiver, args[0], args[1])
         if kind == 'MTLDevice' and op == 'minimumLinearTextureAlignmentForPixelFormat:':

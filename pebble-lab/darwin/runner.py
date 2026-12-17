@@ -106,6 +106,8 @@ def counters(vm):
         deviceEnumerations=vm.events['MTLCopyAllDevices'],
         deviceRequests=vm.events['MTLCreateSystemDefaultDevice'],
         mslRequests=len(vm.compilations), mslVersions=versions, fileLibraries=metal.file_libraries,
+        dataLibraries=metal.data_libraries,
+        dispatchDataBytes=system.dispatch_data.live, peakDispatchDataBytes=system.dispatch_data.peak,
         macroRequests=sum(bool(r.get('macroCount')) for r in vm.compilations),
         acceptedLibraries=sum(r['accepted'] for r in vm.compilations),
         manifestHits=sum(bool(r.get('manifestHit')) for r in vm.compilations),

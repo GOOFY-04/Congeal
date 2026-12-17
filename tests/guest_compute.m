@@ -14,6 +14,17 @@ extern int *__error(void);
 extern void free(void *);
 extern int puts(const char *);
 extern double CACurrentMediaTime(void);
+typedef void (^DataDestructor)(void);
+extern DataDestructor const _dispatch_data_destructor_free;
+extern char _dispatch_data_empty;
+extern id dispatch_get_global_queue(long, Size);
+extern id dispatch_data_create(const void *, Size, id, DataDestructor);
+extern id dispatch_data_create_subrange(id, Size, Size);
+extern id dispatch_data_create_concat(id, id);
+extern id dispatch_data_create_map(id, const void **, Size *);
+extern Size dispatch_data_get_size(id);
+extern void dispatch_retain(id);
+extern void dispatch_release(id);
 
 __attribute__((objc_root_class))
 @interface NSString
@@ -138,6 +149,7 @@ __attribute__((objc_root_class))
 - (id)newDefaultLibraryWithBundle:(id)bundle error:(id *)error;
 - (id)newLibraryWithFile:(id)path error:(id *)error;
 - (id)newLibraryWithURL:(id)url error:(id *)error;
+- (id)newLibraryWithData:(id)data error:(id *)error;
 - (id)functionNames;
 - (id)newLibraryWithSource:(id)source options:(id)opts error:(id *)error;
 - (id)newFunctionWithName:(id)name;
@@ -630,6 +642,43 @@ static int offline_client(void) {
     return 0;
 }
 
+static id memory_library(id dev, id file, int transfer, id *error) {
+    id source = [NSData dataWithContentsOfURL:file];
+    Size n = [source length];
+    if (n < 32) return 0;
+    unsigned char *bytes = malloc(n);
+    __builtin_memcpy(bytes, [source bytes], n);
+    id queue = dispatch_get_global_queue(0, 0);
+    if (!queue) return 0;
+    DataDestructor cleanup = transfer ? _dispatch_data_destructor_free : 0;
+    id blob = dispatch_data_create(bytes, n, queue, cleanup);
+    if (!transfer) {
+        bytes[0] = 0;
+        free(bytes);
+    }
+    if (dispatch_data_get_size(blob) != n) return 0;
+    Size split = n / 2;
+    id first = dispatch_data_create_subrange(blob, 0, split);
+    id second = dispatch_data_create_subrange(blob, split, n);
+    dispatch_release(blob);
+    const void *ptr = 0;
+    Size length = 0;
+    id mapped = dispatch_data_create_map(first, &ptr, &length);
+    dispatch_release(first);
+    if (length != split || !ptr || *(const char *)ptr != 'M' || (transfer && ptr != bytes)) return 0;
+    id whole = dispatch_data_create_concat(mapped, second);
+    dispatch_retain(whole);
+    dispatch_release(whole);
+    dispatch_release(second);
+    if (transfer && malloc_size(bytes) != n) return 0;
+    dispatch_release(mapped);
+    if (transfer && malloc_size(bytes) != 0) return 0;
+    if (dispatch_data_get_size(whole) != n) return 0;
+    id library = [dev newLibraryWithData:whole error:error];
+    dispatch_release(whole);
+    return library;
+}
+
 static int file_libraries(id dev) {
     id main = [NSBundle mainBundle], error = 0;
     if (!main || [NSBundle bundleWithURL:[main bundleURL]] != main) return 101;
@@ -648,15 +697,22 @@ static int file_libraries(id dev) {
     if (!empty || [empty pathForResource:str("default") ofType:str("metallib")]
             || [dev newDefaultLibraryWithBundle:empty error:&error] || [error code] != 6) return 115;
     if ([dev newDefaultLibraryWithBundle:0 error:&error] || [error code] != 6) return 116;
+    id emptyData = (id)&_dispatch_data_empty;
+    if (dispatch_data_get_size(emptyData) != 0 ||
+            [dev newLibraryWithData:emptyData error:&error] || [error code] != 1) return 117;
+    id shortData = dispatch_data_create("MTLB", 4, 0, 0);
+    if ([dev newLibraryWithData:shortData error:&error] || [error code] != 1) return 118;
+    dispatch_release(shortData);
     id queue = [dev newCommandQueue];
-    for (unsigned i = 0; i < 5; ++i) {
+    for (unsigned i = 0; i < 7; ++i) {
         @autoreleasepool {
             error = 0;
             id lib = i == 0 ? [dev newDefaultLibrary] :
                      i == 1 ? [dev newDefaultLibraryWithBundle:main error:&error] :
                      i == 2 ? [dev newLibraryWithFile:path error:&error] :
                      i == 3 ? [dev newDefaultLibraryWithBundle:nested error:&error] :
-                              [dev newLibraryWithURL:file error:&error];
+                     i == 4 ? [dev newLibraryWithURL:file error:&error] :
+                              memory_library(dev, file, i == 6, &error);
             if (!lib || error || [lib device] != dev) return 106;
             id names = [lib functionNames];
             if ([names count] != 3 || [lib newFunctionWithName:str("unavailable")]

@@ -41,7 +41,7 @@ def run(opts):
                 *(['--engine', str(opts.engine.resolve())] if opts.engine else []),
                 *(['--backend', str(opts.backend.resolve())] if opts.backend else [])]
         expected = hashlib.sha256()
-        for version in (230, 230, 230, 300, 300):
+        for version in (230, 230, 230, 300, 300, 300, 300):
             words = [version, *([0xabababab]*3), 3, 500000, 0, 0, 3, 500000, 1, 0xffffffff, 500000,
                      *([0xabababab]*3)]
             expected.update(struct.pack('<Q16I', 64, *words))
@@ -66,17 +66,18 @@ def run(opts):
             check(len(data['processes']) == 1+bool(flags) and data['guestNetwork'] is False,
                   'wrong launch mode')
             worker = data['processes'][-1]
-            for field, value in dict(mslRequests=0, fileLibraries=5, pipelineFailures=0,
-                                     computePipelines=5, directInvocations=5, dispatches=5,
-                                     hashedBuffers=5, managedUploadBytes=320, managedReadbackBytes=320,
+            for field, value in dict(mslRequests=0, fileLibraries=5, dataLibraries=2, pipelineFailures=0,
+                                     dispatchDataBytes=0, peakDispatchDataBytes=2*len(libraries[1]),
+                                     computePipelines=7, directInvocations=7, dispatches=7,
+                                     hashedBuffers=7, managedUploadBytes=448, managedReadbackBytes=448,
                                      managedSha256=expected.hexdigest()).items():
                 check(worker[field] == value, f'wrong {field}')
             launches = worker['dispatchDigests']
             keys = [row['functionSha256'] for row in launches]
-            check(len(keys) == 5 and all(keys) and len(set(keys[:3])) == len(set(keys[3:])) == 1
+            check(len(keys) == 7 and all(keys) and len(set(keys[:3])) == len(set(keys[3:])) == 1
                   and keys[0] != keys[3], 'wrong library identity')
             check(fingerprint(app) == original, 'changed bundle')
-            print('PASS', label, worker['device'], '5 precompiled libraries, 0 MSL requests, 320 bytes verified')
+            print('PASS', label, worker['device'], '5 file opens, 2 memory loads, 0 MSL requests, 448 bytes verified')
 
 
 if __name__ == '__main__':

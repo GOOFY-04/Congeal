@@ -58,7 +58,7 @@ class ObjCRegistry:
         MTLRenderPassDescriptor MTLTextureDescriptor NSApplication NSMenu NSMenuItem NSWindow
         NSProcessInfo NSNotification NSLock NSBundle NSDictionary NSArray NSNumber
         NSSet NSMutableSet
-        NSAutoreleasePool AVAudioEngine NSFileManager NSURL OS_dispatch_queue NSError NSDate
+        NSAutoreleasePool AVAudioEngine NSFileManager NSURL OS_dispatch_queue OS_dispatch_data NSError NSDate
         NSURLRequest NSMutableURLRequest NSURLConnection NSMutableData
         NSRunLoop NSDateFormatter NSRegularExpression NSTextCheckingResult
         AVAudioOutputNode AVAudioMixerNode AVAudioFormat AVAudioSourceNode

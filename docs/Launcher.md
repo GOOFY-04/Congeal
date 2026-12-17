@@ -124,7 +124,9 @@ The following regression uses the trusted Xcode fixture set above to populate a 
 python -I -B tests/guest_metallib.py --manifest "$set/manifest.json" --manifest-sha256 $env:TRUSTED_MANIFEST_SHA256 --gpu 4060
 ```
 
-Both direct and child launches check the 2.3 and 3.0 version words, indirect command arguments and untouched padding. Each launch must read back exactly 320 expected bytes across five library opens with zero MSL requests.
+Both direct and child launches check the 2.3 and 3.0 version words, indirect command arguments and untouched padding. Each launch must read back exactly 448 expected bytes across five file opens and two in-memory loads with zero MSL requests. The report separates `fileLibraries` and `dataLibraries`.
+
+For [in-memory libraries](https://developer.apple.com/documentation/metal/mtldevice/makelibrary%28data%3A%29), the bridge implements [Dispatch data creation](https://developer.apple.com/documentation/dispatch/dispatch_data_create), mapping, size, subranges, concatenation and reference counting. The default destructor copies the bytes. The free destructor transfers ownership of a live guest malloc allocation. A mapped view or subrange keeps the original storage alive, and concatenation of two nonempty regions makes a new contiguous copy. Mapped bytes are read-only by contract. The bridge rejects a custom block destructor or unmap destructor. The current limits are 32 MiB per region and 128 MiB of live backing data per process. `dispatchDataBytes` and `peakDispatchDataBytes` track this storage independently of Metal buffers.
 
 ## Geekbench Metal
 
