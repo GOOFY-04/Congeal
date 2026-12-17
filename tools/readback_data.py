@@ -1,0 +1,116 @@
+"""Compare private managed readbacks. All output is aggregate and contains no buffer contents."""
+from collections import Counter
+import hashlib
+import math
+from pathlib import Path
+import re
+import struct
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'pebble-lab/darwin'))
+from image import require  # noqa: E402
+from readback import CAPTURE_BYTES, CAPTURE_FILES, LIMIT  # noqa: E402
+from msl import local_directory  # noqa: E402
+
+
+def capture_buffers(execution, directory):
+    """Check every logged readback and bind every saved file to its report."""
+    path = local_directory(str(Path(directory).absolute()), 'readback data').resolve(strict=True)
+    require(path.is_dir(), 'expected capture directory')
+    expected = execution['readbackCapture']
+    processes = execution['processes']
+    require(0 < len(processes) <= 12, 'unexpected process count')
+    buffers = {}
+    total = duplicates = oversized = 0
+    # When any readbacks were skipped for budget reasons the parent and child
+    # logs alone cannot fully reconstruct their global order. Fail closed.
+    for proc in processes:
+        transfers = proc['transferDigests']
+        require(proc['transferDigestsTruncated'] is False and len(transfers) <= 16384,
+                'incomplete transfer trace')
+        count = 0
+        for row in transfers:
+            if row['direction'] != 'readback':
+                continue
+            count += 1
+            size, digest = row['size'], row['sha256']
+            require(type(size) is int and size > 0 and type(digest) is str and
+                    re.fullmatch('[0-9a-f]{64}', digest), 'invalid readback entry')
+            if size > LIMIT:
+                oversized += 1
+                continue
+            if digest in buffers:
+                require(len(buffers[digest]) == size, 'inconsistent buffer lengths')
+                duplicates += 1
+                continue
+            total += size
+            require(len(buffers) < CAPTURE_FILES and total <= CAPTURE_BYTES, 'capture budget exceeded')
+            file = path/(digest+'.readback')
+            require(not file.is_symlink() and file.is_file() and file.resolve().parent == path
+                    and file.stat().st_nlink == 1 and file.stat().st_size == size,
+                    'missing or aliased readback')
+            with file.open('rb') as f:
+                data = f.read(size+1)
+            require(len(data) == size and hashlib.sha256(data).hexdigest() == digest, 'corrupt readback')
+            buffers[digest] = data
+        require(count == proc['hashedBuffers'], 'missing readback records')
+    actual = dict(files=len(buffers), bytes=total, duplicates=duplicates, oversized=oversized,
+                  skipped=0, maxBufferBytes=LIMIT, maxFiles=CAPTURE_FILES, maxBytes=CAPTURE_BYTES)
+    require(expected == actual and all(type(n) is int for n in expected.values()), 'capture summary mismatch')
+    for file in path.iterdir():
+        require(file.name == '.gitignore' or (file.suffix == '.readback' and file.stem in buffers),
+                'unexpected capture file')
+    return buffers
+
+
+def records(data, width):
+    """Count nonzero equal-width records in this buffer, preserving duplicates."""
+    require(4 <= width <= 64 and width <= len(data) <= LIMIT and not len(data) % width,
+            'incomplete record')
+    empty = bytes(width)
+    end = len(data.rstrip(b'\0'))
+    return Counter(row for i in range(0, end, width) if (row := data[i:i+width]) != empty)
+
+
+def overlap(left, right):
+    """A permutation requires multiplicities on both sides to agree."""
+    common = sum((left & right).values())
+    return dict(left=sum(left.values()), right=sum(right.values()), common=common)
+
+
+def numeric_delta(a, b):
+    """Hypothetical little-endian binary32 interpretation, with no tolerance-based pass."""
+    require(0 < len(a) == len(b) <= LIMIT and len(a) % 4 == 0, 'incomplete float array')
+    bit_changes = nonfinite = zeros = 0
+    distances = [0]*6
+    absolute = relative = 0.0
+
+    def ordered(bits):
+        # A monotone integer coordinate. Both signed zeros map to zero.
+        return -(bits & 0x7fffffff) if bits >> 31 else bits
+
+    for (x, xf), (y, yf) in zip(_words(a), _words(b), strict=True):
+        bit_changes += x != y
+        if not math.isfinite(xf) or not math.isfinite(yf):
+            nonfinite += 1
+            continue
+        zeros += x != y and xf == yf
+        difference = abs(xf-yf)
+        absolute = max(absolute, difference)
+        scale = max(abs(xf), abs(yf))
+        if scale:
+            relative = max(relative, difference/scale)
+        gap = abs(ordered(x)-ordered(y))
+        distances[0 if gap == 0 else 1 if gap == 1 else 2 if gap <= 4 else
+                  3 if gap <= 16 else 4 if gap <= 256 else 5] += 1
+    valid = nonfinite < len(a)//4
+    return dict(words=len(a)//4, wordsWithDifferentBits=bit_changes, nonfinitePairs=nonfinite,
+                signedZeroChanges=zeros, maxAbsolute=absolute if valid else None,
+                maxRelative=relative if valid else None,
+                ulp=dict(zip(('zero', 'one', 'twoToFour', 'fiveTo16', '17To256', 'larger'),
+                             distances, strict=True)))
+
+
+def _words(data):
+    for (bits,), (number,) in zip(struct.iter_unpack('<I', data), struct.iter_unpack('<f', data), strict=True):
+        yield bits, number

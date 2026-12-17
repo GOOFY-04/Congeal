@@ -874,6 +874,12 @@ def measured_run(data):
     for key in ('nativeImportsSha256', 'cpuPlacement'):
         if key in runtime:
             row[key] = runtime[key]
+    if 'readbackCapture' in runtime:
+        # Never pass through arbitrary fields from private diagnostics.
+        capture = runtime['readbackCapture']
+        keys = ('files', 'bytes', 'duplicates', 'oversized', 'skipped', 'maxBufferBytes', 'maxFiles', 'maxBytes')
+        check(all(type(capture[key]) is int and capture[key] >= 0 for key in keys), 'invalid capture counters')
+        row['readbackCapture'] = {key: capture[key] for key in keys}
     row.update((key, worker[key]) for key in PUBLIC_COUNTERS if key in worker)
     stages = []
     check(offset_marks(data) and worker.get('hashedBuffers'), 'need timed workloads and hashed readbacks')

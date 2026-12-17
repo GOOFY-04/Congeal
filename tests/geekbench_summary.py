@@ -40,7 +40,7 @@ def verify_host_work(run):
               'sampled more CPUs than recorded')
 
 
-def verify_comparison(comparison, runs, *, timed, cache=False, cross_revision=False):
+def verify_comparison(comparison, runs, *, timed, cache=False, cross_revision=False, captured=False):
     a, b = (runs[i] for i in comparison['runs'])
     rows = comparison['workloads']
     check(a['version'] == b['version'] and [r['workload'] for r in rows] == WORKLOADS[a['version']]
@@ -60,7 +60,12 @@ def verify_comparison(comparison, runs, *, timed, cache=False, cross_revision=Fa
         check(a['version'] == '6.7.1' and a['backendSha256'] == b['backendSha256']
               and a['runtimeRevision'] == b['runtimeRevision']
               and a['nativeImportsSha256'] == b['nativeImportsSha256']
-              and all(x['digestRecords'] == (not cache) for x in (a, b)), 'incompatible timed runs')
+              and all(x['digestRecords'] == (not cache and not captured) for x in (a, b)), 'incompatible timed runs')
+    if captured:
+        check(a['engine'] == b['engine'] and a['computeCacheSize'] == b['computeCacheSize'] == 128
+              and a['inheritLinearStorage'] == b['inheritLinearStorage']
+              and all(x['gridDispatchesRecorded'] == x['dispatches'] for x in (a, b)),
+              'incompatible private captures')
     if cache:
         check(a['engine'] == b['engine'] and a['computeCacheSize'] == 0 and b['computeCacheSize'] == 128
               and b['computeCacheHits'] > 0 and a['computePipelines'] == b['computePipelines']
@@ -109,6 +114,47 @@ def verify_comparison(comparison, runs, *, timed, cache=False, cross_revision=Fa
             check(0 < int(size) and set(widths) == {str(i) for i in record_widths(int(size))}
                   and z['mismatches'] > 0 and all(type(n) is int and 0 <= n <= z['mismatches']
                                                   for n in widths.values()), 'invalid permutation counts')
+
+
+def verify_layouts(doc, markdown):
+    pair = doc['comparison671Captured']
+    verify_comparison(pair, doc['runs'], timed=True, captured=True)
+    runs = [doc['runs'][i] for i in pair['runs']]
+    for run in runs:
+        capture = run['readbackCapture']
+        check(set(capture) == {'files', 'bytes', 'duplicates', 'oversized', 'skipped',
+                               'maxBufferBytes', 'maxFiles', 'maxBytes'}
+              and all(type(value) is int and value >= 0 for value in capture.values())
+              and 0 < capture['bytes'] <= capture['maxBytes'] == 128 << 20
+              and 0 < capture['files'] <= capture['maxFiles'] == 4096
+              and capture['maxBufferBytes'] == 4 << 20 and not capture['skipped']
+              and capture['files'] + capture['duplicates'] + capture['oversized'] == run['hashedBuffers'],
+              'inconsistent readback capture totals')
+    d = doc['layouts671']
+    n = d['repetitions']
+    check(pair['totals']['readbacks'] == [d['rawMatches'], d['rawReadbacks']] and n == 20
+          and f"{d['rawMatches']} of {d['rawReadbacks']} raw readbacks" in markdown,
+          'layout and raw totals differ')
+    masks = d['candidateLayouts']
+    check(set(masks) == {'horizonNonzero12', 'leftFeatures24', 'rightFeatures24', 'resolvedPairs'},
+          'incorrect set of candidate layouts')
+    for k, row in masks.items():
+        low, high = row['commonRange']
+        (a, b), (c, e) = row['countRanges']
+        check(row['stable'] == [True, True] and a == b and c == e and 0 <= low == high <= min(a, c)
+              and row['same'] == (n if a == c == high else 0), 'invalid multiset comparison')
+        if k == 'horizonNonzero12':
+            check(high < a == c and f'{low:,} of {a:,} nonzero records' in markdown,
+                  'incorrect horizon layout summary')
+        else:
+            check(row['same'] == n and high > 0, 'inconsistent feature records')
+    fp = d['hypotheticalFP32']
+    check(fp['words'] == 8192 and fp['wordsWithDifferentBits'] == fp['nonfinitePairs'] ==
+          fp['signedZeroChanges'] == fp['maxAbsolute'] == fp['maxRelative'] == 0
+          and sum(fp['ulp'].values()) == fp['ulp']['zero'] == fp['words'],
+          'unexpected particle comparison')
+    check(set(d) == {'rawReadbacks', 'rawMatches', 'repetitions', 'candidateLayouts', 'hypotheticalFP32'},
+          'unexpected layout details')
 
 
 def verify_public(doc, markdown):
@@ -188,6 +234,7 @@ def verify_public(doc, markdown):
         overrides = run['linearStorageOverrides']
         check(0 <= overrides <= run['linearTextures'] and (not overrides or run['inheritLinearStorage']),
               'invalid texture policy')
+    verify_layouts(doc, markdown)
     verify_comparison(doc['comparison671'], runs, timed=False)
     verify_comparison(doc['comparison671Timed'], runs, timed=True)
     for name in ('comparison712Timed', 'comparison671Profile', 'comparison671Norm', 'comparison712Norm'):

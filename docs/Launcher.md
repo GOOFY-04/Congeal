@@ -365,6 +365,27 @@ Revision `67b1b52` repeated the 128-entry test with the newer ARM64 engine and i
 
 All 34,550 dispatches ran. Compared with `35e82a4`, all 3,291 uploads and 6,066 function sequences matched. Only 5,538 grid sequences and 540 of 660 readbacks matched. Horizon Detection matched 20 of 60, Feature Matching 380 of 440 and Particle Physics 0 of 20. Of the 120 differences, 100 followed changes in recorded inputs and 20 followed no new upload or dispatch. Those 20 may reflect earlier work. The strict readback comparison fails. See `comparison671Norm` in the [coverage data](Geekbench-Metal.json).
 
+### Reading the 6.7.1 outputs
+
+Two runs at `d3abc75` used the same CPU engine, native import bridge, Vulkan backend, 128-entry cache and local readback capture. The original ARM64 program completed all eight workloads in 401.672 and 398.953 seconds and reached the offline results boundary. Both runs checked all 34,550 dispatches. All 3,291 uploads and 6,066 function sequences matched. Of the dispatches, 26,278 used identical geometry, 5,408 changed group size alone and 2,864 changed both extent and group size. **560 of 660 raw readbacks matched.** The strict comparison failed. These are diagnostic runs subject to capture overhead.
+
+The [layout probe](../tests/geekbench_readbacks.py) tests hypotheses about private buffers. It checks the reports and saved file hashes first. It uses the transfer order recorded for each submission and keeps duplicate records. The [summary](Geekbench-Metal.json) contains counts only.
+
+| Workload | Raw matches | Observation |
+| --- | ---: | --- |
+| Horizon Detection | 20/60 | The 4-byte and 3,457,440-byte buffers differed across runs. Within each run all 20 larger buffers had the same multiset of 12-byte records. Across runs 15,186 of 15,240 nonzero records matched. Reordering cannot explain the other 54. |
+| Feature Matching | 380/440 | Each of the two 96,000-byte tables contained 3,999 active 24-byte records. Treating each active 12-byte match as two zero-based table indices and four opaque bytes reconciled all 637 matches in all 20 pairs. The probe checks the counters, index bounds, unused tail bytes, both feature tables and the resolved pairs. |
+| Particle Physics | 20/20 | The 32,768-byte output was identical in both runs. Other runs produced different outputs. |
+| Remaining five workloads | 140/140 | All raw readbacks matched. |
+
+These checks cannot establish whether the application treats ordering as significant or whether GPU results match native Metal. They never modify guest memory, alter a dispatch or relax the byte comparison. No official score was available.
+
+To repeat this comparison, run the original 6.7.1 command twice, adding `--grid-runs --capture-readbacks target/first-private --save target/first.json` and using fresh names for the second run. Keep both directories local. Use the same backend, engine and native helper for both. The probe prints aggregate statistics only.
+
+```powershell
+python -I -B tests/geekbench_readbacks.py $app target/first.json target/first-private target/second.json target/second-private --engine $engineDll --native-bridge $bridgeDll
+```
+
 ### Worker CPU time on 7.1.2
 
 Revision `a1eed67` completed 347,183 dispatches in **6,678.891 seconds** with the native import bridge, performance-core preference, the 128-entry pipeline cache and one linear storage override. The worker thread used 6,321.8125 seconds of CPU time. Its 23,517 timed GPU batches totaled 111.959 seconds within 147.549 seconds of synchronous backend time. The trace covers all dispatches. It recorded 3,238 cache hits across 6,821 compute pipeline requests.
