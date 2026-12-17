@@ -190,7 +190,7 @@ def verify_public(doc, markdown):
               'invalid texture policy')
     verify_comparison(doc['comparison671'], runs, timed=False)
     verify_comparison(doc['comparison671Timed'], runs, timed=True)
-    for name in ('comparison712Timed', 'comparison671Profile', 'comparison671Norm'):
+    for name in ('comparison712Timed', 'comparison671Profile', 'comparison671Norm', 'comparison712Norm'):
         verify_comparison(doc[name], runs, timed=True, cross_revision=True)
     norm = doc['comparison671Norm']
     left, right = (runs[i] for i in norm['runs'])
@@ -200,6 +200,18 @@ def verify_public(doc, markdown):
           and f"{totals['readbacks'][0]} of {totals['readbacks'][1]} readbacks matched" in markdown
           and f"{right['elapsedSeconds']:.3f} seconds" in markdown,
           'incorrect 6.7.1 repeat comparison')
+    repeat = doc['comparison712Norm']
+    left, right = (runs[i] for i in repeat['runs'])
+    matched, total = repeat['totals']['readbacks']
+    check(left['version'] == '7.1.2' and left['computeCacheSize'] == right['computeCacheSize'] == 128
+          and right['gpuTimedBatches'] == right['backendBatches'] > 0
+          and right['gridDispatchesRecorded'] == left['gridDispatchesRecorded'] == right['dispatches']
+          and right['profile']['dropped'] == 0 and right['linearStorageOverrides'] == 1
+          and right['linearStorageOverrideSources'] == dict(default=0, storageMode=0, resourceOptions=1)
+          and f"{matched:,} of {total:,} readbacks matched byte for byte" in markdown
+          and f"{right['elapsedSeconds']:,.3f} seconds" in markdown
+          and f"{right['gpuNanoseconds']/1e9:,.3f} GPU seconds" in markdown,
+          'incorrect 7.1.2 repeat comparison')
     pair = doc['comparison671Cache']
     verify_comparison(pair, runs, timed=True, cache=True)
     for index in pair['runs']:

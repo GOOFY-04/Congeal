@@ -375,6 +375,14 @@ All 524,288 retained samples observed the highest performance class. The old fix
 
 **The strict comparison with `dc20bcb` fails.** RAW used 3,586 dispatches instead of 3,626. A separate comparison by workload and output order checks byte sizes and offsets before counting identical data. It found 1,580 of 1,640 readbacks identical, including all 20 RAW buffers. Horizon Detection matched 20 of 60 and Particle Physics matched 0 of 20. This check cannot establish that the inputs or command streams were the same. Both runs ended at the disabled network step without a Geekbench score.
 
+### Repeating 7.1.2 with full dispatch geometry
+
+Run 14 in the [coverage summary](Geekbench-Metal.json) used revision `e3adc4d`, the optional vector engine, native imports and a 128-entry compute cache. The original CLI completed all 11 workloads in 4,554.047 seconds. It stopped at the disabled upload and exited 255 without a score. The emulation thread used 4,277.938 CPU seconds. No profiling samples were dropped. All 23,477 Vulkan batches produced timestamps totaling 90.410 GPU seconds within 122.897 seconds of backend calls.
+
+The two latest runs both used 347,183 dispatches. The [comparison](Geekbench-Metal.json) against `a1eed67` found 121,138 identical grids, 149,671 changes in group size alone and 76,374 changes in both extent and group size. All 13,969 recorded function sequences matched. Only 6,224 of 6,703 upload records matched. The strict digest comparison failed. Across both runs 1,580 of 1,640 readbacks matched byte for byte. Horizon Detection accounted for 40 differences and Particle Physics for 20. Changed inputs and launch shapes limit what these comparisons say about numerical accuracy or performance.
+
+This run recorded the source of the one linear storage adjustment. The guest explicitly set `resourceOptions` before requesting a shared texture over a managed buffer. Keep `--inherit-linear-storage` enabled to reproduce this test. Strict storage matching remains the default.
+
 ### Run the original command-line app
 
 Obtain your own macOS build from Primate Labs ([Geekbench 6](https://www.geekbench.com/legacy/), [Geekbench 7](https://www.geekbench.com/download/mac/)). Extract the complete bundle with its Resources directory. The example assumes it is in the working directory. Set `$app` to your copy of either version.
