@@ -107,6 +107,14 @@ def patch(root):
     c = read(compare, '735a5ae9825c7f3a4afe6c5af06398c3c51a7438a80795d9cb7bb9e3f7322d39')
     a64 = root/'helper-a64.h'
     a = read(a64, '69a30c88ab02eb583f95ef9dd849e64f9b6629083890dda3e453eb79843c3837')
+    context = root/'translate.h'
+    ctx = read(context, 'c5ebcd1fb7c4749047ee9f327c9badf1190beddf8c1bcaa87c3c6801dd55ec18')
+    ctx = ctx.replace('    TCGOp *insn_start;', '''    TCGOp *insn_start;
+    TCGOp *congeal_data, *congeal_end;''')
+    t = insert(t, 'aarch64_tr_init_disas_context', '    dc->aarch64 = 1;', '''
+    dc->congeal_data = dc->congeal_end = NULL;''')
+    if ctx.count('congeal_end') != 1:
+        raise SystemExit('unexpected translation context layout')
 
     # Add the fast paths after the original feature, decode and FP access checks.
     t = insert(t, 'disas_simd_three_reg_same_fp16', '    switch (fpopcode)', '''    if (is_q && (fpopcode == 2 || fpopcode == 0x13)) {
@@ -118,6 +126,7 @@ def patch(root):
     # corresponding lane of rm. Define an explicit four-register helper.
     h += '\nDEF_HELPER_FLAGS_6(congeal_fmla_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, ptr, i32)\n'
     h += 'DEF_HELPER_FLAGS_5(congeal_order_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)\n'
+    h += 'DEF_HELPER_FLAGS_2(congeal_index_s, TCG_CALL_NO_RWG, void, env, i64)\n'
     t = insert(t, 'disas_simd_3same_float', '        handle_3same_float(s, size, elements,', '''        if (size == 0) {
             switch (fpopcode) {
             case 0x1c: case 0x5c: case 0x7c: /* FCMEQ, FCMGE, FCMGT */
@@ -144,6 +153,31 @@ def patch(root):
             }
         }''')
     t = insert(t, 'disas_simd_indexed', '    if (is_fp) {\n        fpst = get_fpstatus_ptr', '''    if (!is_scalar && is_fp == 1 && size == MO_32 && !u && (opcode == 1 || opcode == 5)) {
+        /* Two independent 4S indexed operations share a helper. Both have
+         * already passed decode and FP access checks. Preserve both
+         * insn_start records and let the translator decide block boundaries.
+         * Do not read ahead, span another operation or skip a code hook. */
+        if (is_q && !s->base.singlestep_enabled && !s->ss_active &&
+            !HOOK_EXISTS(s->uc, UC_HOOK_CODE) && !HOOK_EXISTS(s->uc, UC_HOOK_TCG_OPCODE) &&
+            tcg_last_op(tcg_ctx) == s->insn_start) {
+            uint64_t slot = rd | (rn << 5) | (rm << 10) | (index << 15) | ((opcode == 5) << 17);
+            if (s->congeal_data && QTAILQ_PREV(s->insn_start, link) == s->congeal_end) {
+                uint32_t prior = s->congeal_data->args[1] & 31;
+                if (prior != rd && prior != rn && prior != rm) {
+                    s->congeal_data->args[1] |= (slot << 18) | (UINT64_C(1) << 36);
+                    s->congeal_data = NULL;
+                    return;
+                }
+            }
+            uint64_t code = slot | ((uint64_t)vec_full_reg_size(s) << 37);
+            TCGv_i64 info = tcg_const_i64(tcg_ctx, code);
+            TCGOp *constant = tcg_last_op(tcg_ctx);
+            gen_helper_congeal_index_s(tcg_ctx, tcg_ctx->cpu_env, info);
+            tcg_temp_free_i64(tcg_ctx, info);
+            s->congeal_data = constant->opc == INDEX_op_movi_i64 ? constant : NULL;
+            s->congeal_end = tcg_last_op(tcg_ctx);
+            return;
+        }
         TCGv_ptr st = get_fpstatus_ptr(tcg_ctx, false);
         int dest = vec_full_reg_offset(s, rd);
         tcg_gen_gvec_4_ptr(tcg_ctx, dest, vec_full_reg_offset(s, rn),
@@ -165,6 +199,7 @@ def patch(root):
             raise SystemExit('missing vector helper')
         v = v.replace('(' + name + ',', '(' + name + '_ref,')
     v += '\n' + Path(__file__).with_name('guest-vectors.inc').read_text(encoding='utf-8')
+    v += '\n' + Path(__file__).with_name('guest-index.inc').read_text(encoding='utf-8')
     # Only replace the selected helpers. The original FP32-to-integer
     # function for an explicitly specified rounding mode is still needed.
     for name in ('min', 'max', 'minnum', 'maxnum'):
@@ -211,6 +246,7 @@ def patch(root):
         return lx < ly ? PSTATE_N : PSTATE_C;
     }''')
     compare.write_text(c, encoding='utf-8', newline='\n')
+    context.write_text(ctx, encoding='utf-8', newline='\n')
     a64.write_text(a, encoding='utf-8', newline='\n')
     scalar.write_text(f, encoding='utf-8', newline='\n')
     translator.write_text(t, encoding='utf-8', newline='\n')
