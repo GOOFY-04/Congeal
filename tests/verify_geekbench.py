@@ -850,9 +850,11 @@ def measured_run(data):
     if 'blockProfile' in worker:
         profile = worker['blockProfile']
         row['profile'] = {k: profile[k] for k in ('samples', 'dropped', 'unmapped', 'intervalMilliseconds',
-                                                 'cpuSamples') if k in profile}
+                                                 'cpuSamples', 'checkpointCapacity') if k in profile}
         for stage, prof in zip(stages, workload_profiles(data), strict=True):
             stage['profileSamples'] = prof['samples']
+            if profile['dropped'] or 'checkpointCapacity' in profile:
+                stage['profileDropped'] = prof['dropped']
             stage['topBlockSamples'] = prof['hotspots'][0][1] if prof['hotspots'] else 0
             if 'cpuSamples' in prof:
                 stage['cpuSamples'] = prof['cpuSamples']

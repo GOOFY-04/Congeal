@@ -902,6 +902,17 @@ class BenchmarkTests(unittest.TestCase):
                  for i in range(1, 4)]
         proc = dict(guestBlockVisits=4*4096, checkpoints=marks, blockProfile=profile(4))
         check_profile(proc, images)
+        # A full interval can drop a sample and recover on the next line.
+        limit = 524288
+        checkpoint = dict(guestBlockVisits=(limit+1)*4096, blockProfile=dict(profile(limit), dropped=1))
+        recovered = dict(guestBlockVisits=(limit+2)*4096, checkpoints=[checkpoint],
+                         blockProfile=dict(profile(limit+1), dropped=1, checkpointCapacity=limit))
+        check_profile(recovered, images)
+        for invalid in [dict(profile(limit+1), dropped=1), dict(profile(limit+1), dropped=1, checkpointCapacity=0),
+                        dict(profile(limit+1), dropped=2, checkpointCapacity=limit),
+                        dict(profile(2*limit+1), dropped=1, checkpointCapacity=limit)]:
+            with self.assertRaises(ValueError):
+                check_profile(dict(recovered, blockProfile=invalid, guestBlockVisits=3*limit*4096), images)
         data = dict(check=dict(stageOffsets=[1, 3], stages=[dict(workload='check', dispatches=2)]),
                     execution=dict(processes=[{}, proc]))
         self.assertEqual(workload_profiles(data), [dict(workload='check', samples=2, unmapped=0, dropped=0,

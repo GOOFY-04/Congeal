@@ -24,12 +24,16 @@ def check_profile(proc, images):
     previous = dict(samples=0, dropped=0, unmapped=0)
     cpu = dict(highest=0, other=0, unknown=0)
     keys = {'samples', 'unmapped', 'dropped', 'intervalMilliseconds', 'hotspots'}
+    reusable = 'checkpointCapacity' in proc['blockProfile']
+    if reusable:
+        check(type(proc['blockProfile']['checkpointCapacity']) is int
+              and proc['blockProfile']['checkpointCapacity'] == 524288, 'bad checkpoint sample capacity')
     if 'cpuSamples' in proc['blockProfile']:
         keys.add('cpuSamples')
     for mark in [*proc.get('checkpoints', []), proc]:
         profile = mark['blockProfile']
         final = mark is proc
-        check(set(profile) == keys
+        check(set(profile) == (keys | {'checkpointCapacity'} if reusable and final else keys)
               and profile['intervalMilliseconds'] == 10
               and all(type(profile[k]) is int and profile[k] >= 0 for k in previous)
               and isinstance(profile['hotspots'], list) and len(profile['hotspots']) <= (32 if final else 16),
@@ -59,6 +63,11 @@ def check_profile(proc, images):
         check(hits + profile['unmapped'] <= profile['samples']
               and (len(seen) == (32 if final else 16) or hits + profile['unmapped'] == profile['samples']),
               'inconsistent hotspot counts')
+        if reusable:
+            size = profile['samples'] - (previous['samples'] if final else 0)
+            lost = profile['dropped'] - (previous['dropped'] if final else 0)
+            check(0 <= size <= 524288 and lost >= 0 and (not lost or size == 524288),
+                  'invalid profile checkpoint occupancy')
         if final:
             check(all(previous[k] <= profile[k] for k in previous)
                   and previous['samples']-previous['unmapped'] <= profile['samples']-profile['unmapped'],
@@ -67,5 +76,7 @@ def check_profile(proc, images):
         else:
             for k in previous:
                 previous[k] += profile[k]
-        check(previous['samples'] <= 524288 and (not previous['dropped'] or previous['samples'] == 524288)
-              and previous['samples']+previous['dropped'] <= mark['guestBlockVisits']//4096, 'bad sample total')
+        if not reusable:
+            check(previous['samples'] <= 524288 and (not previous['dropped'] or previous['samples'] == 524288),
+                  'bad legacy sample total')
+        check(previous['samples']+previous['dropped'] <= mark['guestBlockVisits']//4096, 'bad sample total')

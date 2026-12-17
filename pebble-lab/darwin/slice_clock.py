@@ -33,29 +33,34 @@ class BlockProfile:
             self.processors = (ct.c_uint32 * capacity)()
             self.state.processors = self.processors
             self.class_totals = Counter()
-        self.previous = self.dropped = 0
+        self.dropped = 0
         self.total = Counter()
 
     def snapshot(self, *, final=False):
         """Checkpoint rows are deltas. The final process row covers all checkpoints."""
         end = self.state.count
         entries = Counter()
-        for pc in self.storage[self.previous:end]:
+        for pc in self.storage[:end]:
             key = next(((i, pc-base) for lo, hi, i, base in self.ranges
                         if lo <= pc < hi and pc >= base and not (pc-base) % 4), None)
             entries[key] += 1
         self.total.update(entries)
         cpu = {}
         if self.classes is not None:
-            counts = Counter(self.classes.get(key) for key in self.processors[self.previous:end])
+            counts = Counter(self.classes.get(key) for key in self.processors[:end])
             self.class_totals.update(counts)
             if final:
                 counts = self.class_totals
             cpu['cpuSamples'] = dict(highest=counts[1], other=counts[0], unknown=counts[None])
         dropped = self.state.dropped - self.dropped
-        self.previous, self.dropped = end, self.state.dropped
+        self.dropped = self.state.dropped
+        # The guest is stopped in the synchronous output service. All its
+        # clocks share this buffer. Preserve the next timestamp and the
+        # cumulative drop count, then reuse the slots for the next interval.
+        self.state.count = 0
         if final:
             entries, dropped = self.total.copy(), self.dropped
+            cpu['checkpointCapacity'] = self.state.capacity
         unmapped = entries.pop(None, 0)
         return dict(intervalMilliseconds=10, samples=entries.total()+unmapped, unmapped=unmapped, **cpu,
                     dropped=dropped, hotspots=[dict(image=i, offset=off, samples=n)

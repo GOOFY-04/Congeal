@@ -387,14 +387,22 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual((first['samples'], first['unmapped'], first['hotspots']),
                          (6, 3, [dict(image=0, offset=8, samples=2), dict(image=1, offset=0, samples=1)]))
         self.assertEqual(p.snapshot()['samples'], 0)
-        p.storage[6:] = [CODE, CODE+252]
-        p.state.count, p.state.dropped = 8, 9
+        self.assertEqual(p.state.count, 0)
+        p.storage[:2] = [CODE, CODE+252]
+        p.processors[:2] = [260, 3]
+        p.state.count = 2
         second = p.snapshot()
         self.assertEqual(second['cpuSamples'], dict(highest=1, other=1, unknown=0))
-        self.assertEqual((second['samples'], second['dropped']), (2, 9))
+        self.assertEqual((second['samples'], second['dropped']), (2, 0))
+        p.storage[:] = [CODE]*8
+        p.processors[:] = [260]*8
+        p.state.count, p.state.dropped = 8, 9
+        self.assertEqual(p.snapshot()['dropped'], 9)
+        self.assertEqual(p.snapshot()['dropped'], 0)
         total = p.snapshot(final=True)
-        self.assertEqual(total['cpuSamples'], dict(highest=4, other=2, unknown=2))
-        self.assertEqual((total['samples'], total['dropped'], total['unmapped']), (8, 9, 3))
+        self.assertEqual(total['cpuSamples'], dict(highest=4, other=10, unknown=2))
+        self.assertEqual((total['samples'], total['dropped'], total['unmapped']), (16, 9, 3))
+        self.assertEqual(total['checkpointCapacity'], 8)
         self.assertEqual(total, p.snapshot(final=True))
 
     def test_native_profile_survives_timer_resumes_and_saturation(self):
@@ -420,8 +428,18 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(vm.uc.reg_read(X0), 0)
             self.assertLess(profile.processors[0], 1 << 24)
             self.assertEqual(profile.snapshot(final=True), dict(intervalMilliseconds=10, samples=1, dropped=1,
+                             checkpointCapacity=1,
                              cpuSamples=dict(highest=0, other=0, unknown=1),
                              unmapped=0, hotspots=[dict(image=0, offset=512, samples=1)]))
+            # Even after overflow and a final snapshot the installed native
+            # timer should be able to fill the same slot with a fresh sample.
+            vm.uc.reg_write(X0, 9000)
+            profile.state.next = 0
+            clock.run(vm.uc, entry, RETURN, 0)
+            current = profile.snapshot()
+            self.assertEqual((current['samples'], current['dropped']), (1, 0))
+            total = profile.snapshot(final=True)
+            self.assertEqual((total['samples'], total['dropped']), (2, 1))
 
     def test_single_thread_progress_does_not_reset_deadline(self):
         vm = SchedulerGuest()

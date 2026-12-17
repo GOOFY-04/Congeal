@@ -152,8 +152,18 @@ def verify_public(doc, markdown):
                   'inconsistent grid run coverage')
         if 'profile' in run:
             prof = run['profile']
-            check(prof['intervalMilliseconds'] == 10 and prof['dropped'] == 0
-                  and 0 <= prof['unmapped'] <= prof['samples'] <= 524288
+            if 'checkpointCapacity' in prof:
+                check(prof['checkpointCapacity'] == 524288 and (not prof['dropped'] or prof['samples'] >= 524288),
+                      'invalid checkpoint profile limit')
+            else:
+                check(prof['samples'] <= 524288 and (not prof['dropped'] or prof['samples'] == 524288),
+                      'invalid process profile limit')
+            check(prof['intervalMilliseconds'] == 10 and type(prof['dropped']) is int and prof['dropped'] >= 0
+                  and 0 <= prof['unmapped'] <= prof['samples']
+                  and prof['samples'] + prof['dropped'] <= run['guestBlockVisits']//4096
+                  and all(type(w.get('profileDropped', 0)) is int and w.get('profileDropped', 0) >= 0
+                          for w in workloads)
+                  and sum(w.get('profileDropped', 0) for w in workloads) <= prof['dropped']
                   and sum(w['profileSamples'] for w in workloads) <= prof['samples']
                   and all(0 <= w['topBlockSamples'] <= w['profileSamples'] for w in workloads),
                   'invalid guest sampling totals')
