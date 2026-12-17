@@ -901,17 +901,12 @@ class LibSystem:
         if name == 'objc_opt_respondsToSelector':
             if not a:
                 return 0
-            sel = text(b)
-            if vm.objc.resolve(a, sel):
-                return 1
-            kind, value, _ = vm.objects[a]
-            if kind == 'Class' and value == 'NSCursor':
-                return int(
-                    sel in getattr(vm.kit, 'cursors', {}) or sel in ('hide', 'unhide', 'arrowCursor')
-                )
-            if sel in ('class', 'retain', 'release', 'autorelease'):
-                return 1
-            raise NotImplementedError('respondsToSelector ' + kind + ' ' + sel)
+            # The optimized import omits _cmd. Restore the normal method
+            # signature before redirecting to an overridden guest IMP.
+            imp = vm.objc.resolve(a, 'respondsToSelector:')
+            if imp:
+                return vm.branch(imp, a, vm.objc.sel('respondsToSelector:'), b)
+            return vm.objc.responds(a, b)
         if name in ('objc_opt_new', 'objc_alloc_init'):
             p = vm.service('objc_alloc', a, 0, 0, 0, 0, 0, 0, 0)
             return vm.dispatch(False, p, vm.objc.sel('init'), 0, 0, 0, 0, 0, 0)

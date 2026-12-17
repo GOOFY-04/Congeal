@@ -6,6 +6,8 @@ typedef struct { Grid origin, size; } Region;
 typedef struct { Size location, length; } Range;
 typedef void (^Cleanup)(void *, Size);
 extern id MTLCreateSystemDefaultDevice(void);
+extern SEL sel_registerName(const char *);
+extern signed char objc_opt_respondsToSelector(id, SEL);
 extern int posix_memalign(void **, Size, Size);
 extern void *malloc(Size);
 extern Size malloc_size(const void *);
@@ -145,6 +147,8 @@ __attribute__((objc_root_class))
 
 __attribute__((objc_root_class))
 @interface MetalObjects
+- (signed char)respondsToSelector:(SEL)selector;
+- (signed char)supportsRaytracing;
 - (id)newDefaultLibrary;
 - (id)newDefaultLibraryWithBundle:(id)bundle error:(id *)error;
 - (id)newLibraryWithFile:(id)path error:(id *)error;
@@ -680,6 +684,13 @@ static id memory_library(id dev, id file, int transfer, id *error) {
 }
 
 static int file_libraries(id dev) {
+    SEL fromData = sel_registerName("newLibraryWithData:error:");
+    SEL dynamic = sel_registerName("newDynamicLibrary:error:");
+    if (![dev respondsToSelector:fromData] || !objc_opt_respondsToSelector(dev, fromData) ||
+            [dev respondsToSelector:dynamic] || objc_opt_respondsToSelector(dev, dynamic) ||
+            objc_opt_respondsToSelector(0, fromData) || [dev respondsToSelector:0] ||
+            ![dev respondsToSelector:@selector(supportsRaytracing)] || [dev supportsRaytracing])
+        return 119;
     id main = [NSBundle mainBundle], error = 0;
     if (!main || [NSBundle bundleWithURL:[main bundleURL]] != main) return 101;
     id missing = [dev newLibraryWithFile:str("no-such.metallib") error:&error];
@@ -714,6 +725,9 @@ static int file_libraries(id dev) {
                      i == 4 ? [dev newLibraryWithURL:file error:&error] :
                               memory_library(dev, file, i == 6, &error);
             if (!lib || error || [lib device] != dev) return 106;
+            if (![lib respondsToSelector:@selector(functionNames)] ||
+                    !objc_opt_respondsToSelector(lib, @selector(newFunctionWithName:)) ||
+                    [lib respondsToSelector:fromData]) return 120;
             id names = [lib functionNames];
             if ([names count] != 3 || [lib newFunctionWithName:str("unavailable")]
                     || [lib newFunctionWithName:0]) return 107;
@@ -741,6 +755,12 @@ static int file_libraries(id dev) {
             [out didModifyRange:(Range){0,64}];
             id cmd = [queue commandBuffer];
             id enc = [cmd computeCommandEncoder];
+            if (![pipeline respondsToSelector:@selector(threadExecutionWidth)] ||
+                    ![out respondsToSelector:@selector(contents)] ||
+                    ![cmd respondsToSelector:@selector(blitCommandEncoder)] ||
+                    ![enc respondsToSelector:@selector(dispatchThreadgroups:threadsPerThreadgroup:)] ||
+                    [enc respondsToSelector:sel_registerName("setRenderPipelineState:")])
+                return 121;
             [enc setComputePipelineState:pipeline];
             [enc setBuffer:out offset:0 atIndex:0];
             [enc dispatchThreadgroups:(Grid){1,1,1} threadsPerThreadgroup:(Grid){1,1,1}];

@@ -8,7 +8,7 @@ sys.path.insert(0,str(BASE/'build/deps'))
 import unicorn as u
 from unicorn.arm64_const import UC_ARM64_REG_X0 as X0, UC_ARM64_REG_X16 as X16, UC_ARM64_REG_LR as LR, UC_ARM64_REG_SP as SP, UC_ARM64_REG_PC as PC, UC_ARM64_REG_NZCV as NZCV
 from image import Image, executable, require
-from metal_device import Metal
+from metal_device import Metal, ZERO_QUERIES
 from guest_errors import EventLoopReady
 import simd_abi
 import math_abi
@@ -381,20 +381,9 @@ class Darwin:
             # Guest-local identity, stable across Metal device queries. Do
             # not export a host registry key, device UUID or serial number.
             if op=='registryID':return 0x100000000+self.metal.index+1
-            if op in ('isHeadless','isLowPower','isRemovable','hasUnifiedMemory','maxTransferRate'):return 0
+            if op in ZERO_QUERIES:return 0
             # Expose only the subset implemented by this Metal front end.
             if op=='supportsTextureSampleCount:':return int(a==1)
-            if op in ('supportsShaderBarycentricCoordinates','areBarycentricCoordsSupported',
-                      'supports32BitFloatFiltering','supports32BitMSAA','supportsQueryTextureLOD',
-                      'supportsRaytracing','supportsRaytracingFromRender','supportsFunctionPointers',
-                      'supportsDynamicLibraries','supportsRenderDynamicLibraries',
-                      'supportsPlacementSparse','supportsPullModelInterpolation','supportsBCTextureCompression',
-                      'supportsRasterOrderGroups','supportsCounterSampling:','supportsFamily:',
-                      'supportsFeatureSet:','areProgrammableSamplePositionsSupported',
-                      'argumentBuffersSupport','readWriteTextureSupport','barycentricCoordsSupported',
-                      'isDepth24Stencil8PixelFormatSupported','isProgrammableSamplePositionsSupported',
-                      'isBCTextureCompressionSupported','isRasterOrderGroupsSupported'):
-                return 0
             if op=='maxBufferLength':return self.metal_abi.max_buffer
             if op=='recommendedMaxWorkingSetSize':return self.metal_abi.buffer_limit+self.metal_abi.texture_limit
             if op=='currentAllocatedSize':return self.metal_abi.buffer_bytes+self.metal_abi.texture_bytes
@@ -528,6 +517,9 @@ class Darwin:
             self.events['imp.'+op]+=1
             return self.branch(imp)
         self.recent.append('msg '+op+' '+hex(p))
+        if op=='respondsToSelector:':
+            self.events['msg.'+op]+=1
+            return self.objc.responds(p,args[0])
         kind=self.objects.get(p,(None,))[0]
         if kind=='NSAutoreleasePool':
             if op=='init':

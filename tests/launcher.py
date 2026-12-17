@@ -103,6 +103,48 @@ class SelectorTests(unittest.TestCase):
         vm.uc.mem_write(RIGHT + 32, struct.pack('<Q', base))
         self.assertEqual(registry.resolve(RIGHT + 32, LEFT), 4)
 
+    def test_optimized_selector_query_restores_guest_signature(self):
+        vm = self.vm
+        op = 'respondsToSelector:'
+        sel = vm.objc.sel(op)
+        cls = vm.objc.cls('NSView')
+        vm.objc.records[cls].methods[op] = Method(op, sel, 'B@::', LEFT + 16, False)
+        vm.objc.register()
+        vm.objects[RIGHT] = ['NSView', {}, 1]
+        result = vm.extension.call('objc_opt_respondsToSelector', RIGHT, LEFT, 0, 0, 0, 0, 0, 0)
+        self.assertIsNone(result)
+        self.assertEqual(tuple(vm.uc.reg_read_batch([PC, X0, X0 + 1, X0 + 2])),
+                         (LEFT + 16, RIGHT, sel, LEFT))
+
+    def test_selector_availability_depends_on_receiver_backend_and_options(self):
+        vm = self.vm
+        vm.metal = SimpleNamespace(lib=SimpleNamespace())
+        vm.runtime_compilation = False
+        vm.objc.register()
+        vm.objects[RIGHT] = ['MTLLibrary', 8, 1]
+        responds = lambda op: vm.objc.responds(RIGHT, op)
+        self.assertEqual(vm.objc.responds(0, LEFT), 0)
+        self.assertEqual(responds(0), 0)
+        self.assertEqual(responds('functionNames'), 0)
+        self.assertEqual(responds('newFunctionWithName:'), 1)
+        vm.metal.lib.rm_library_names = lambda *_: self.fail('probe called the GPU')
+        self.assertEqual(responds('functionNames'), 1)
+        vm.objects[RIGHT][0] = 'MTLDevice'
+        self.assertEqual(responds('functionNames'), 0)
+        self.assertEqual(responds('supportsRaytracing'), 1)
+        self.assertEqual(responds('newDynamicLibrary:error:'), 0)
+        self.assertEqual(responds('newLibraryWithSource:options:error:'), 0)
+        vm.runtime_compilation = True
+        self.assertEqual(responds('newLibraryWithSource:options:error:'), 1)
+        vm.objects[RIGHT][0] = 'MTLRenderCommandEncoder'
+        self.assertEqual(responds('setVertexBuffers:offsets:withRange:'), 1)
+        self.assertEqual(responds('setBuffers:offsets:withRange:'), 0)
+        self.assertEqual(responds('drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:'), 0)
+        vm.objects[RIGHT][0] = 'MTLComputePipelineDescriptor'
+        self.assertEqual(responds('setComputeFunction:'), 1)
+        self.assertEqual(responds('setFragmentFunction:'), 0)
+        self.assertEqual(responds('setRequiredThreadsPerThreadgroup:'), 1)
+
 
 class BundleTests(unittest.TestCase):
     def setUp(self):

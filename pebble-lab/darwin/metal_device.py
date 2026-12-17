@@ -8,6 +8,21 @@ Q=ct.c_uint64
 U=ct.c_uint32
 S=ct.c_char_p
 
+# The queries are available even when the answer is zero.
+ZERO_QUERIES = frozenset("""
+    isHeadless isLowPower isRemovable hasUnifiedMemory maxTransferRate
+    supportsShaderBarycentricCoordinates areBarycentricCoordsSupported
+    supports32BitFloatFiltering supports32BitMSAA supportsQueryTextureLOD
+    supportsRaytracing supportsRaytracingFromRender supportsFunctionPointers
+    supportsDynamicLibraries supportsRenderDynamicLibraries
+    supportsPlacementSparse supportsPullModelInterpolation supportsBCTextureCompression
+    supportsRasterOrderGroups supportsCounterSampling: supportsFamily:
+    supportsFeatureSet: areProgrammableSamplePositionsSupported
+    argumentBuffersSupport readWriteTextureSupport barycentricCoordsSupported
+    isDepth24Stencil8PixelFormatSupported isProgrammableSamplePositionsSupported
+    isBCTextureCompressionSupported isRasterOrderGroupsSupported
+""".split())
+
 class Metal:
     def __init__(self,path=None):
         lib=ct.CDLL(str(path if path else BASE/'build/reverse_molten.dll'))

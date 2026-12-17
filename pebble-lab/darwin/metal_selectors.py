@@ -1,0 +1,124 @@
+"""Side-effect-free Objective-C capability checks for bridged Metal objects.
+
+Advertise implemented methods, independently of the supported argument ranges
+and the values of hardware capability queries. Never try a send as a probe.
+"""
+from encoder_abi import (BINDINGS, BINDING_RANGES, BUFFERS, BYTES, CMD, COMMAND_TIMES,
+                         COMPUTE, ENC, INDEXED, INDEXED_INDIRECT, INDIRECT, OFFSETS)
+from metal_abi import BLIT, COPY_IMAGE, DOWNLOAD, UPLOAD
+from metal_device import ZERO_QUERIES
+from pipeline_abi import ARRAYS, BOOL_FIELDS, DEFAULTS, PIPELINE
+
+
+FILE_LOADERS = frozenset("""
+    newDefaultLibrary newDefaultLibraryWithBundle:error: newLibraryWithFile:error:
+    newLibraryWithURL:error:
+""".split())
+
+METHODS = {
+    'MTLDevice': ZERO_QUERIES.union("""
+        name registryID supportsTextureSampleCount: maxBufferLength recommendedMaxWorkingSetSize
+        currentAllocatedSize newCommandQueue newEvent newHeapWithDescriptor:
+        newBufferWithLength:options: newBufferWithBytes:length:options:
+        newBufferWithBytesNoCopy:length:options:deallocator: newTextureWithDescriptor:
+        heapTextureSizeAndAlignWithDescriptor: heapBufferSizeAndAlignWithLength:options:
+        minimumLinearTextureAlignmentForPixelFormat:
+        newIndirectCommandBufferWithDescriptor:maxCommandCount:options:
+        newComputePipelineStateWithFunction:error:
+        newComputePipelineStateWithDescriptor:options:reflection:error:
+        newRenderPipelineStateWithDescriptor:error:
+        newRenderPipelineStateWithDescriptor:options:reflection:error:
+        newSamplerStateWithDescriptor: newDepthStencilStateWithDescriptor:
+    """.split()),
+    'MTLLibrary': {'newFunctionWithName:'},
+    'MTLFunction': {'name'},
+    'MTLEvent': {'device'},
+    'MTLCommandQueue': {'commandBuffer'},
+    CMD: set(COMMAND_TIMES).union("""
+        encodeSignalEvent:value: encodeWaitForEvent:value: computeCommandEncoder
+        computeCommandEncoderWithDispatchType: blitCommandEncoder renderCommandEncoderWithDescriptor:
+        addScheduledHandler: addCompletedHandler: presentDrawable: commit
+        waitUntilScheduled waitUntilCompleted status
+    """.split()),
+    COMPUTE: set("""
+        endEncoding setComputePipelineState: useResource:usage: useResources:count:usage:
+        executeCommandsInBuffer:withRange: setBuffer:offset:atIndex: setBufferOffset:atIndex:
+        setBytes:length:atIndex: setTexture:atIndex: setSamplerState:atIndex:
+        setThreadgroupMemoryLength:atIndex: dispatchThreads:threadsPerThreadgroup:
+        dispatchThreadgroups:threadsPerThreadgroup:
+        dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:
+        memoryBarrierWithResources:count: memoryBarrierWithScope:
+    """.split()),
+    ENC: set("""
+        endEncoding setRenderPipelineState: setDepthStencilState: setDepthBias:slopeScale:clamp:
+        setTriangleFillMode: setDepthClipMode: setStencilReferenceValue: setViewport:
+        setViewports:count: setScissorRect: setScissorRects:count: setCullMode:
+        setFrontFacingWinding: drawPrimitives:vertexStart:vertexCount:
+        drawPrimitives:vertexStart:vertexCount:instanceCount:
+        drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:
+    """.split()).union(BINDINGS, BUFFERS, BYTES, OFFSETS, {
+        INDIRECT, INDEXED_INDIRECT, INDEXED, INDEXED + 'instanceCount:',
+        INDEXED + 'instanceCount:baseVertex:baseInstance:'}),
+    BLIT: {UPLOAD, COPY_IMAGE, DOWNLOAD, 'endEncoding', 'synchronizeResource:',
+           'copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:',
+           'fillBuffer:range:value:', 'generateMipmapsForTexture:'},
+    'MTLBuffer': set("""
+        device length storageMode resourceOptions cpuCacheMode contents didModifyRange:
+        newTextureWithDescriptor:offset:bytesPerRow:
+    """.split()),
+    'MTLTexture': set("""
+        resourceOptions cpuCacheMode storageMode hazardTrackingMode buffer bufferOffset
+        bufferBytesPerRow parentTexture parentRelativeLevel parentRelativeSlice arrayLength
+        textureType newTextureViewWithPixelFormat: newTextureViewWithPixelFormat:textureType:levels:slices:
+        replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:
+        getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:
+        replaceRegion:mipmapLevel:withBytes:bytesPerRow: getBytes:bytesPerRow:fromRegion:mipmapLevel:
+    """.split()),
+    'MTLRenderPipelineState': {'device'},
+    'MTLDepthStencilState': {'device'},
+    'MTLSamplerState': {'device'},
+}
+for selector, (_, _, _, compute) in BINDING_RANGES.items():
+    METHODS[COMPUTE if compute else ENC].add(selector)
+
+for descriptor, fields in DEFAULTS.items():
+    properties = METHODS.setdefault(descriptor, {'init'})
+    for field in fields:
+        suffix = field[0].upper() + field[1:]
+        properties.update((field, 'set' + suffix + ':'))
+        if field in BOOL_FIELDS:
+            properties.add('is' + suffix)
+    if 'rgbBlendOperation' in fields:
+        properties.add('setRGBBlendOperation:')
+for descriptor, field in ARRAYS:
+    METHODS[descriptor].add(field)
+METHODS[PIPELINE].update(('sampleCount', 'setSampleCount:'))
+
+
+def supports(vm, kind, value, name):
+    if name in ('label', 'setLabel:') and kind not in DEFAULTS:
+        return True
+    if name in METHODS.get(kind, ()):
+        return True
+    if kind == 'MTLDevice':
+        if name in FILE_LOADERS:
+            return bool(getattr(vm.extension, 'process_files', False) or getattr(vm.extension, 'readonly', None))
+        if name == 'newLibraryWithData:error:':
+            return getattr(vm.extension, 'dispatch_data', None) is not None
+        if name == 'newLibraryWithSource:options:error:':
+            return vm.runtime_compilation
+        if name in ('maxThreadsPerThreadgroup', 'maxThreadgroupMemoryLength'):
+            return hasattr(vm.metal.lib, 'rm_device_compute_limit')
+    if kind in ('MTLLibrary', 'MTLFunction') and name == 'device':
+        return bool(vm.extension)
+    if kind == 'MTLLibrary' and name == 'functionNames':
+        return hasattr(vm.metal.lib, 'rm_library_names')
+    if ((kind == 'MTLFunction' and name in ('functionType', 'functionConstantsDictionary'))
+            or (kind == 'MTLLibrary' and name == 'newFunctionWithName:constantValues:error:')):
+        return all(hasattr(vm.metal.lib, fn) for fn in ('rm_reflect_function', 'rm_specialize_function'))
+    if kind == 'MTLComputePipelineState':
+        return name in value
+    if kind == 'MTLTexture' and name in ('device', 'pixelFormat', 'width', 'height', 'depth',
+                                         'mipmapLevelCount', 'sampleCount', 'usage'):
+        return name in value
+    return False

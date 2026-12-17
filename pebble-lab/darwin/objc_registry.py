@@ -315,6 +315,27 @@ class ObjCRegistry:
         start = self.superclass(current_class) if current_class else self.class_of(receiver)
         return self.lookup(start, selector)
 
+    def responds(self, receiver, selector):
+        """Query an implemented method without executing it or mutating state."""
+        if not receiver or not selector:
+            return 0
+        name = self.selector_name(selector)
+        if self.resolve(receiver, name):
+            return 1
+        kind, value, _ = self.vm.objects.get(receiver, (None, None, None))
+        if name in ('class', 'retain', 'release', 'autorelease', 'retainCount', 'respondsToSelector:'):
+            return int(kind is not None)
+        if kind == 'Class' and value == 'NSCursor':
+            return int(name in getattr(self.vm.kit, 'cursors', {})
+                       or name in ('hide', 'unhide', 'arrowCursor'))
+        if kind and kind.startswith('MTL'):
+            from metal_selectors import supports
+            return int(supports(self.vm, kind, value, name))
+        record = self.records.get(self.class_of(receiver))
+        if record and not record.is_host:
+            return 0
+        raise NotImplementedError(f'respondsToSelector {kind} {name}')
+
     def ivar(self, cls, name):
         for record in self.hierarchy(cls):
             if name in record.ivars:

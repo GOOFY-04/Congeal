@@ -128,6 +128,12 @@ Both direct and child launches check the 2.3 and 3.0 version words, indirect com
 
 For [in-memory libraries](https://developer.apple.com/documentation/metal/mtldevice/makelibrary%28data%3A%29), the bridge implements [Dispatch data creation](https://developer.apple.com/documentation/dispatch/dispatch_data_create), mapping, size, subranges, concatenation and reference counting. The default destructor copies the bytes. The free destructor transfers ownership of a live guest malloc allocation. A mapped view or subrange keeps the original storage alive, and concatenation of two nonempty regions makes a new contiguous copy. Mapped bytes are read-only by contract. The bridge rejects a custom block destructor or unmap destructor. The current limits are 32 MiB per region and 128 MiB of live backing data per process. `dispatchDataBytes` and `peakDispatchDataBytes` track this storage independently of Metal buffers.
 
+### Feature discovery
+
+The launcher handles [Objective-C selector queries](https://developer.apple.com/documentation/objectivec/nsobjectprotocol/responds%28to%3A%29) through both message sends and the optimized runtime import. Guest methods take precedence. For bridged Metal receivers it checks a [conservative set of selectors](../pebble-lab/darwin/metal_selectors.py) without encoding a command or compiling a shader. For example, the library enumeration probe checks the loaded backend for the matching export. The runtime source compiler probe checks the launch option.
+
+A positive result means the bridge implements the method for some inputs. Applications must still check the result of the call. In particular, a device can answer a ray tracing query while returning false. Unsupported argument combinations and incomplete framework coverage remain possible.
+
 ## Geekbench Metal
 
 The [local validation summary](Geekbench-Metal.json) includes SHA-256 digests of the macOS archives, ARM64 executables, workload files and runtime components. All three tested versions listed the selected RTX 4060 Laptop GPU and exited with code 0 in device enumeration mode.
