@@ -79,10 +79,11 @@ def _size(ty):
     raise NotImplementedError('Metal function constant type ' + str(ty))
 
 
-def constant_key(values):
-    """Stable hash of the typed function constant inputs, independent of insertion order."""
+def constant_key(values, *, ordered=False):
+    """Trace keys use canonical order. Pipeline cache keys preserve call order."""
     digest = hashlib.sha256()
-    for key in sorted(values, key=lambda k: (isinstance(k, str), k)):
+    keys = values if ordered else sorted(values, key=lambda k: (isinstance(k, str), k))
+    for key in keys:
         ty, data = values[key]
         tag = b'n' + key.encode() if isinstance(key, str) else b'i' + struct.pack('<I', key)
         digest.update(struct.pack('<III', len(tag), ty, len(data)))
@@ -114,6 +115,7 @@ def _specialize(vm, library, args):
             return 0
         result = vm.obj('MTLFunction', native)
         vm.metal_functions[result] = vm.metal_functions[base]
+        vm.pipeline.remember_function(result, library, vm.metal_functions[result], inputs)
         if inputs and getattr(vm, 'trace_launches', False):
             vm.pipeline.constant_keys[result] = constant_key(inputs)
         if base in vm.function_records:

@@ -115,6 +115,8 @@ def counters(vm):
         implicitStdlib=sum(bool(r.get('implicitStdlib')) for r in vm.compilations),
         versionFallbacks=sum(bool(r.get('compatibilityMode')) for r in vm.compilations),
         computePipelines=vm.pipeline.compute_count, pipelineFailures=len(vm.pipeline_failures),
+        computeCacheSize=vm.pipeline.cache_capacity, computeCacheHits=vm.pipeline.cache_hits,
+        computeCacheEvictions=vm.pipeline.cache_evictions, idleComputePipelines=len(vm.pipeline.idle_compute),
         submissions=enc.submissions, backendBatches=enc.vulkan_submissions,
         activeCommandBuffers=len(enc.active), liveBlockCopies=len(vm.callbacks.copies),
         debugGroups=enc.debug_groups, debugSignposts=enc.debug_signposts, peakDebugDepth=enc.debug_peak,
@@ -349,6 +351,7 @@ class Launcher:
                             deadline=self.deadline, msl_ceiling=0x20003 if options.msl23 else None,
                             retry=options.retry_optimization)
             vm.manifest_cache = self.manifest_cache
+            vm.pipeline.cache_capacity = options.compute_cache_size
             if options.profile_blocks:
                 from slice_clock import BlockProfile
                 system.threads.block_profile = BlockProfile(vm.image)
@@ -506,6 +509,8 @@ def parser():
                            help='include stdout byte offsets and GPU counters in the report (no text)')
             c.add_argument('--profile-blocks', action='store_true',
                            help='sample executable ARM64 image offsets at existing timer checks')
+            c.add_argument('--compute-cache-size', type=int, default=0,
+                           help='keep up to this many idle compute pipeline handles per process (0 to 256)')
             c.add_argument('--digest-readbacks', action='store_true',
                            help='hash synchronized managed buffers after each completed command')
             c.add_argument('--digest-transfers', action='store_true',
@@ -566,6 +571,7 @@ def main(argv=None, *, observer=None):
         require(1 <= opts.timeout <= 86400, 'timeout must be 1 to 86400 seconds')
         require(0 <= opts.progress <= 3600, 'progress must be 0 to 3600 seconds')
         require(1 <= opts.buffer_mib <= 6144, 'buffer budget must be 1 to 6144 MiB')
+        require(0 <= opts.compute_cache_size <= 256, 'compute cache size must be 0 to 256')
         require(0 <= opts.large_mib <= 6144, 'large allocation budget must be 0 to 6144 MiB')
         require(1 <= opts.texture_handles <= 16384, 'texture handle limit must be 1 to 16384')
         require((opts.metal_manifest is None) == (opts.manifest_sha256 is None),

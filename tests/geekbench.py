@@ -208,6 +208,7 @@ def capture(args, version, timeout, progress):
 
 def run(opts):
     check(1 <= opts.timeout <= 86400 and 0 <= opts.progress <= 3600, 'invalid timeout or progress interval')
+    check(0 <= opts.compute_cache_size <= 256, 'invalid compute cache size')
     root = opts.app.resolve(strict=True)/'Contents'
     version = plistlib.loads((root/'Info.plist').read_bytes())['CFBundleShortVersionString']
     verify_inputs(root, version)
@@ -220,6 +221,7 @@ def run(opts):
         report = Path(td)/'execution.json'
         args = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run',
                 '--cli', '--gpu', opts.gpu, '--checkpoints',
+                '--compute-cache-size', str(opts.compute_cache_size),
                 *(['--engine', str(opts.engine.resolve())] if opts.engine else []),
                 *(['--backend', str(opts.backend.resolve())] if opts.backend else []),
                 *(['--native-imports'] if opts.native_imports else []),
@@ -239,6 +241,8 @@ def run(opts):
     details = summarize(version, data, output, opts.benchmark)
     check(all(p.get('nativeImports') is opts.native_imports for p in data['processes']
               if p.get('enteredMain')), 'inconsistent import bridge')
+    check(all(p.get('computeCacheSize') == opts.compute_cache_size for p in data['processes']
+              if p.get('enteredMain')), 'inconsistent compute cache capacity')
     check(all(p.get('inheritLinearStorage') is opts.inherit_linear_storage for p in data['processes']
               if p.get('enteredMain')), 'inconsistent linear texture policy')
     check(data.get('status') != 'guest-exited' or data.get('exitCode') == code,
@@ -271,6 +275,7 @@ if __name__ == '__main__':
     p.add_argument('--grid-runs', action='store_true', help='also record bounded compute grid dimensions')
     p.add_argument('--native-imports', action='store_true', help='use the optional native import bridge')
     p.add_argument('--profile-blocks', action='store_true', help='sample guest ARM64 block offsets')
+    p.add_argument('--compute-cache-size', type=int, default=0, help='idle pipeline capacity per guest (0 to 256)')
     p.add_argument('--inherit-linear-storage', action='store_true',
                    help='allow a shared linear texture request to inherit managed buffer storage')
     p.add_argument('--timeout', type=int, default=10800)

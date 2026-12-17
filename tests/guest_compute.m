@@ -287,6 +287,51 @@ static int macros(id dev) {
     return 0;
 }
 
+static int reuse_pipelines(id dev, id lib) {
+    // The function and input table are destroyed before encoding. Reuse A,
+    // replace B with C at capacity two, then re-create B after its eviction.
+    const unsigned values[] = {17, 91, 17, 6, 91};
+    id queue = [dev newCommandQueue];
+    for (unsigned pass = 0; pass < 5; ++pass) {
+        @autoreleasepool {
+            id constants = [MTLFunctionConstantValues new];
+            unsigned k = values[pass];
+            [constants setConstantValue:&k type:33 withName:str("k")];
+            id fn = [lib newFunctionWithName:str("adjust") constantValues:constants error:0];
+            k = 0;
+            [constants setConstantValue:&k type:33 withName:str("k")];
+            [constants release];
+            if (!fn) return 129;
+            id state = [dev newComputePipelineStateWithFunction:fn error:0];
+            [fn release];
+            if (!state || [state label]) return 130;
+            [state setLabel:str("one guest object")];
+            id out = [dev newBufferWithLength:256 options:16];
+            unsigned *data = [out contents];
+            for (unsigned i = 0; i < 64; ++i) data[i] = i;
+            [out didModifyRange:(Range){0,256}];
+            id cmd = [queue commandBuffer];
+            id enc = [cmd computeCommandEncoder];
+            [enc setComputePipelineState:state];
+            [state release];
+            [enc setBuffer:out offset:0 atIndex:0];
+            [enc dispatchThreads:(Grid){64,1,1} threadsPerThreadgroup:(Grid){32,1,1}];
+            [enc endEncoding];
+            id blit = [cmd blitCommandEncoder];
+            [blit synchronizeResource:out];
+            [blit endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            for (unsigned i = 0; i < 64; ++i)
+                if (data[i] != 3*i + values[pass]) return 131;
+            [out release];
+        }
+    }
+    [queue release];
+    [lib release];
+    return 0;
+}
+
 static int reduction_order(id dev) {
     // Identical inputs, shader and extent. Only the group width changes.
     // With 64 lanes the first combine rounds 2^24 + 1 down to 2^24.
@@ -872,6 +917,7 @@ int main(int argc, const char **argv) {
             "kernel void adjust(device uint *a [[buffer(0)]], uint i [[thread_position_in_grid]]) { "
             "a[i] = a[i]*3u + k; }\n") options:0 error:&error];
         if (!lib || error) return 11;
+        if (argv[1][1] == 'C') return reuse_pipelines(dev, lib);
         id fn = [lib newFunctionWithName:str("adjust")];
         if ([fn functionType] != 3 || [[fn functionConstantsDictionary] count] != 1) return 12;
         id values = [MTLFunctionConstantValues new];

@@ -3,6 +3,7 @@
 The device, shader and state handles stay in the host process. Immutable depth
 state is encoded at render-pass begin by RMRecord, not an RMHandle of its own.
 """
+from collections import OrderedDict
 import ctypes as ct
 import hashlib
 import json
@@ -108,6 +109,12 @@ class PipelineABI:
         self.constant_keys = {}
         self.launch_keys = {}
         self.compute_count = 0
+        self.cache_capacity = 0
+        self.cache_hits = self.cache_evictions = 0
+        self.library_keys = {}
+        self.function_keys = {}
+        self.compute_keys = {}
+        self.idle_compute = OrderedDict()
         self.samplers = {}
         self._owned = {}
 
@@ -148,11 +155,45 @@ class PipelineABI:
         if old:
             self.vm.ref(old, -1)
 
+    def remember_library(self, ptr, data):
+        if self.cache_capacity:
+            self.library_keys[ptr] = hashlib.sha256(data).digest()
+
+    def remember_function(self, ptr, library, name, specialization=None):
+        binary = self.library_keys.get(library)
+        if binary is not None:
+            # Distinguish an ordinary function from an explicitly specialized
+            # one with an empty constants table. Preserve the native call order.
+            from reflection import constant_key
+            values = None if specialization is None else constant_key(specialization, ordered=True)
+            self.function_keys[ptr] = (binary, name, values)
+
+    def _idle(self, key, handle):
+        if key is None or not self.cache_capacity or getattr(self.vm, 'closing', False):
+            self.vm.metal.destroy(handle)
+            return
+        old = self.idle_compute.pop(key, None)
+        if old is None and len(self.idle_compute) >= self.cache_capacity:
+            _, old = self.idle_compute.popitem(last=False)
+        if old is not None:
+            self.vm.metal.destroy(old)
+            self.cache_evictions += 1
+        self.idle_compute[key] = handle
+
+    def _purge_idle(self):
+        for handle in self.idle_compute.values():
+            self.vm.metal.destroy(handle)
+        self.idle_compute.clear()
+
     def release(self, ptr):
         self.constant_keys.pop(ptr, None)
-        if ptr in self.compute:
-            self.launch_keys.pop(self.compute[ptr], None)
-        for states in (self.pipelines, self.samplers, self.compute):
+        self.library_keys.pop(ptr, None)
+        self.function_keys.pop(ptr, None)
+        handle = self.compute.pop(ptr, None)
+        if handle:
+            self.launch_keys.pop(handle, None)
+            self._idle(self.compute_keys.pop(ptr, None), handle)
+        for states in (self.pipelines, self.samplers):
             handle = states.pop(ptr, None)
             if handle:
                 self.vm.metal.destroy(handle)
@@ -162,6 +203,10 @@ class PipelineABI:
     def close(self):
         self.constant_keys.clear()
         self.launch_keys.clear()
+        self.library_keys.clear()
+        self.function_keys.clear()
+        self.compute_keys.clear()
+        self._purge_idle()
         for states in (self.pipelines, self.samplers, self.compute):
             for handle in states.values():
                 self.vm.metal.destroy(handle)
@@ -316,8 +361,25 @@ class PipelineABI:
             if maximum or multiple or any(required):
                 raise NotImplementedError('rebuild the Metal backend for compute pipeline options')
             return lib.rm_pipeline_attachments(native,shader,None,None,0,0)
-        h=build(vm.handle(fn,'MTLFunction'))
+        shader = vm.handle(fn, 'MTLFunction')
+        identity = self.function_keys.get(fn)
+        key = None
+        if identity is not None and not desc.get('stageInputDescriptor'):
+            key = (device, identity, maximum, multiple, tuple(required),
+                   bool(desc.get('supportIndirectCommandBuffers')))
+        h = self.idle_compute.pop(key, None)
+        if h:
+            self.cache_hits += 1
+        else:
+            h = build(shader)
+            if not h and self.idle_compute:
+                # Cached states can own native sampler indices. Release them
+                # before treating a new allocation failure as a shader failure.
+                self.cache_evictions += len(self.idle_compute)
+                self._purge_idle()
+                h = build(shader)
         if not h:
+            key = None
             reason=self._error()
             from msl import retry_compute
             h=retry_compute(vm,native,fn,build,reason)
@@ -335,6 +397,8 @@ class PipelineABI:
         self._retain(ptr,'device',device)
         self._retain(ptr,'label',desc.get('label',0))
         self.compute[ptr]=h
+        if key is not None:
+            self.compute_keys[ptr] = key
         if extended is not None:
             state = vm.handle(ptr, 'MTLComputePipelineState')
             state.update(staticThreadgroupMemoryLength=lib.rm_compute_limit(h, 2),

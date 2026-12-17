@@ -15,6 +15,8 @@ from encoder_abi import EncoderABI, command_interval, compute_batches
 from guest_exec import GuestProcess
 from metal_abi import MetalABI, Record, linear_storage, resource_options, set_options
 from objc_registry import Method, ObjCRegistry
+from pipeline_abi import PipelineABI
+from verify_geekbench import check_compute_cache
 from runner import engine_digest, failure, diagnostic, record_lines
 from swift_abi import SwiftABI
 import math_abi
@@ -144,6 +146,90 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(responds('setComputeFunction:'), 1)
         self.assertEqual(responds('setFragmentFunction:'), 0)
         self.assertEqual(responds('setRequiredThreadsPerThreadgroup:'), 1)
+
+
+class ComputeCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.destroyed, self.built = [], []
+        self.objects = {1: 11, 2: 12, 3: 13, 4: 14}
+
+        def create(kind, state):
+            ident = len(self.objects) + 1
+            self.objects[ident] = state
+            return ident
+
+        def build(*args):
+            self.built.append(args)
+            return 100 + len(self.built)
+
+        vm = SimpleNamespace(metal=SimpleNamespace(destroy=self.destroyed.append), trace=[],
+                             obj=create, ref=lambda p, n: p, function_records={},
+                             metal_functions={2: 'fn', 3: 'fn'}, handle=lambda p, kind: self.objects[p])
+        self.p = PipelineABI(vm)
+        self.p.lib = SimpleNamespace(rm_pipeline_compute=build, rm_compute_limit=lambda h, i: 32)
+        self.p.cache_capacity = 2
+        self.p.remember_library(1500, b'first')
+        self.p.remember_function(2, 1500, 'fn')
+
+    def create(self, fn=2, device=1, **desc):
+        return self.p._compute(device, dict(computeFunction=fn, **desc), 0)
+
+    def test_idle_only_and_single_destroy(self):
+        first, other = self.create(), self.create()
+        self.assertNotEqual(self.p.compute[first], self.p.compute[other])
+        self.p.release(first)
+        third = self.create()
+        self.assertNotEqual(first, third)
+        self.assertEqual(self.p.compute[third], 101)
+        self.assertEqual(self.p.cache_hits, 1)
+        self.p.release(other)
+        self.p.release(third)
+        self.assertEqual(self.destroyed, [102])
+        self.p.close()
+        self.p.close()
+        self.assertEqual(self.destroyed, [102, 101])
+
+    def test_distinct_device_options_libraries_and_specializations(self):
+        for opts in ({}, dict(device=4), dict(maxTotalThreadsPerThreadgroup=64),
+                     dict(requiredThreadsPerThreadgroup=(32, 1, 1)),
+                     dict(threadGroupSizeIsMultipleOfThreadExecutionWidth=1),
+                     dict(supportIndirectCommandBuffers=1)):
+            self.p.release(self.create(**opts))
+        self.p.release(self.create(fn=3))
+        for binary, name, values in ((b'other', 'fn', None), (b'other', 'second', None),
+                                     (b'other', 'second', {}), (b'other', 'second', {1: (53, b'\1')}),
+                                     (b'other', 'second', {'1': (53, b'\1')})):
+            self.p.remember_library(1600, binary)
+            self.p.remember_function(3, 1600, name, values)
+            self.p.release(self.create(fn=3))
+        values.clear()
+        self.p.remember_function(2, 1600, 'second', {'1': (53, b'\1')})
+        last = self.create()
+        self.assertEqual((len(self.built), self.p.cache_hits, self.p.cache_evictions), (12, 1, 9))
+        self.assertEqual(self.p.compute[last], 112)
+        self.p.close()
+        self.assertCountEqual(self.destroyed, range(101, 113))
+
+    def test_retry_failed_allocation_after_purging_unused_handles(self):
+        self.p.release(self.create())
+        builds = []
+        self.p.lib.rm_pipeline_compute = lambda *args: builds.append(args) or (102 if self.destroyed else 0)
+        live = self.create(device=4)
+        self.assertEqual((len(builds), self.destroyed, self.p.compute[live]), (2, [101], 102))
+        self.p.close()
+        self.assertEqual(self.destroyed, [101, 102])
+
+    def test_cache_accounting_accepts_legacy_and_rejects_inconsistent_claims(self):
+        sample = dict(computeCacheSize=2, computeCacheHits=5, computeCacheEvictions=0,
+                      idleComputePipelines=2, computePipelines=7)
+        check_compute_cache([{}])
+        check_compute_cache([sample])
+        for change in ({'computeCacheSize': 1}, {'computePipelines': 6},
+                       {'computeCacheHits': True}, {'computeCacheEvictions': 1}):
+            with self.assertRaises(ValueError):
+                check_compute_cache([dict(sample, **change)])
+        with self.assertRaises(ValueError):
+            check_compute_cache([sample, {}])
 
 
 class BundleTests(unittest.TestCase):
@@ -1454,6 +1540,8 @@ class BufferTests(unittest.TestCase):
         constants = {'privateName': (29, b'abcd'), 1: (53, b'\x01')}
         key = constant_key(constants)
         self.assertEqual(key, constant_key(dict(reversed(list(constants.items())))))
+        self.assertNotEqual(constant_key(constants, ordered=True),
+                            constant_key(dict(reversed(list(constants.items()))), ordered=True))
         self.assertNotEqual(key, constant_key({'privateName': (33, b'abcd'), 1: (53, b'\x01')}))
         self.assertNotEqual(key, constant_key({'privateName': (29, b'abcd'), '1': (53, b'\x01')}))
         vm = SimpleNamespace(function_records={2: dict(sha256='e'*64, version='2.3', fastMath=False)},

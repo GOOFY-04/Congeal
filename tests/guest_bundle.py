@@ -107,17 +107,18 @@ def run(gpu, native=False, backend=None):
                 (['--entry', 'Resources/ComputeGuest'], 'Bad', 10), (['--cli'], 'TICB', 0),
                 (['--cli'], 'TLarge', 0), (['--cli'], 'TX', 0), (['--cli'], 'TEvent', 0),
                 (['--cli'], 'TAlias', 0), (['--cli'], 'TGroups', 0), (['--cli'], 'TReduce', 0),
-                (['--cli'], 'TMacro', 0))):
+                (['--cli'], 'TMacro', 0), (['--cli'], 'TCache', 0), ([], 'TCache', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--profile-blocks'] if arg == 'TBundle' else []),
+                       *(['--compute-cache-size', '2'] if arg in ('TMacro', 'TGroups', 'TCache') and entry else []),
                        *(['--native-imports'] if native else []),
                        *(['--backend', str(backend.resolve())] if backend else []),
                        *(['--inherit-linear-storage'] if arg == 'TAlias' else []),
                        '--large-mib', '513',
                        *(['--grid-runs'] if arg == 'TReduce' else []),
                        *(['--digest-records'] if arg == 'TEvent' and entry else
-                         ['--digest-transfers'] if arg in ('TBundle', 'TReduce', 'TMacro') and entry else
+                         ['--digest-transfers'] if arg == 'TCache' or (arg in ('TBundle', 'TReduce', 'TMacro') and entry) else
                          ['--digest-readbacks'] if entry else []),
                        '--report', str(report), '--gpu', gpu, '--timeout', '90', *entry, str(APP), '--', arg]
             env = dict(os.environ, CONGEAL_PRIVATE_TEST='marker')
@@ -170,8 +171,23 @@ def run(gpu, native=False, backend=None):
                 continue
             check(worker['gpuTimedBatches'] == worker['backendBatches'] > 0
                   and worker['gpuNanoseconds'] > 0, 'missing Vulkan command timestamps')
+            if arg == 'TCache':
+                expected = hashlib.sha256()
+                for k in (17, 91, 17, 6, 91):
+                    expected.update(struct.pack('<Q64I', 256, *(3*i+k for i in range(64))))
+                for key, value in dict(submissions=5, dispatches=5, directInvocations=320, computePipelines=5,
+                                       computeCacheHits=int(bool(entry)), computeCacheEvictions=2 if entry else 0,
+                                       idleComputePipelines=2 if entry else 0, hashedBuffers=5,
+                                       managedSha256=expected.hexdigest(), pipelineFailures=0).items():
+                    check(worker[key] == value, 'unexpected specialization cache result ' + key)
+                launches = worker['dispatchDigests']
+                a, b, c, d, e = [row['constantSha256'] for row in launches]
+                check(a == c and b == e and len({a, b, d}) == 3 and
+                      len({row['functionSha256'] for row in launches}) == 1, 'incorrect cached function identity')
+                continue
             if arg == 'TMacro':
                 for key, value in dict(submissions=3, dispatches=3, directInvocations=768, acceptedLibraries=3,
+                                       computeCacheHits=1, computeCacheEvictions=0, idleComputePipelines=2,
                                        distinctSources=1, macroRequests=3, computePipelines=3, pipelineFailures=0,
                                        managedReadbackBytes=3072, hashedBuffers=3, managedSha256=macro_digest()).items():
                     check(worker[key] == value, 'unexpected macro result ' + key)
@@ -196,6 +212,7 @@ def run(gpu, native=False, backend=None):
                 continue
             if arg == 'TGroups':
                 for key, value in dict(submissions=1, dispatches=2, backendBatches=1, directInvocations=259,
+                                       computeCacheSize=2, computeCacheHits=0, computeCacheEvictions=0,
                                        synchronizedBuffers=1, managedUploadBytes=1088, managedReadbackBytes=1088,
                                        computePipelines=2, acceptedLibraries=1, pipelineFailures=0,
                                        hashedBuffers=1, managedSha256=threadgroup_digest()).items():
@@ -292,7 +309,8 @@ def run(gpu, native=False, backend=None):
                   'GPU readback differs from independent host result')
     check(files() == original, 'demo bundle changed')
     print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, '
-          'direct, indirect, macro variants, partial groups, reduction orders, GPU timestamps, events and textures')
+          'direct, indirect, macro variants, cache reuse and eviction, partial groups, reduction orders, '
+          'GPU timestamps, events and textures')
 
 
 if __name__ == '__main__':

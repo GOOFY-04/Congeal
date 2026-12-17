@@ -358,6 +358,7 @@ class MetalABI:
                 if error:
                     vm.abi.put(error, 'Q', 0)
                 ptr = vm.obj('MTLLibrary', handle)
+                vm.pipeline.remember_library(ptr, raw)
                 if getattr(vm, 'trace_launches', False):
                     vm.library_records[ptr] = dict(sha256=hashlib.sha256(raw).hexdigest(), binary=True)
                 return ptr

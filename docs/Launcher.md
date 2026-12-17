@@ -89,6 +89,14 @@ A [controlled reduction test](../tests/guest_compute.m) uses the same 1,024 inpu
 
 The Objective-C bridge accepts [buffer arrays](https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/setbuffers%28_%3Aoffsets%3Arange%3A%29), texture arrays and sampler arrays in compute, vertex and [fragment](https://developer.apple.com/documentation/metal/mtlrendercommandencoder/setfragmentbuffers%28_%3Aoffsets%3Arange%3A%29) stages. Each range uses the same recording path as individual bindings. A nil element clears its slot. The bridge reads the array when the guest encodes the command and holds live resources through submission. The compute encoder also accepts `useResources:count:usage:` for buffers and textures.
 
+### Reusing compute pipelines
+
+Pass `--compute-cache-size 128` to the launcher or the Geekbench harness to keep up to 128 idle native compute pipelines per guest process. The default is zero. The limit is 256. A live pipeline is never shared with another guest object. The key includes the device, the SHA-256 digest of the actual library bytes, the function name, typed specialization inputs, group constraints and indirect command support. A new guest pipeline always gets its own label and lifetime.
+
+The cache skips functions without a known binary, stage input descriptors and fallback compiler retries. Idle states are evicted on capacity pressure and released at process teardown. A failed build with idle entries first drops them and retries once. The report includes `computeCacheSize`, `computeCacheHits`, `computeCacheEvictions` and `idleComputePipelines`. `computePipelines` counts successful guest requests, including hits. This in-memory cache is independent of the compiler and Vulkan disk caches.
+
+The [ARM64 test](../tests/guest_compute.m) varies a function constant through 17, 91, 17, 6 and 91. At capacity two, five requests produce one hit and two evictions. The test releases the function and changes the constants table before dispatch, then checks all 320 GPU results against a CPU calculation with the cache both enabled and disabled.
+
 ## Guest dynamic libraries
 
 The launcher resolves up to 16 ARM64 libraries before entering the application. It expands `@executable_path` relative to the main binary and `@loader_path` relative to the importing image. `@rpath` searches that image's run paths followed by inherited run paths. Each directory is interpreted inside the indexed guest bundle. No guest install name is used as a host file path. Explicit external libraries can depend on other explicitly supplied libraries.

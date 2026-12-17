@@ -81,6 +81,11 @@ class Checks(unittest.TestCase):
             self.assertEqual(status['cpu']['error'], 'engine-selection')
             dev.destroy.assert_called_once_with(42)
 
+    def test_compute_cache_budget(self):
+        for limit in (-1, 257):
+            result = self.invoke('run', '--compute-cache-size', limit, '--cli', self.app, expected=125)
+            self.assertIn('compute cache size', result)
+
     def test_missing_engine_and_backend(self):
         with patch('runner.Metal', side_effect=OSError(str(self.root))) as load:
             dll = self.root / 'test-backend.dll'

@@ -308,6 +308,8 @@ def compile_library(vm, device, source, options, error, optimization=None):
     if error:
         vm.abi.put(error, 'Q', 0)
     ptr = vm.obj('MTLLibrary', handle)
+    if getattr(vm, 'pipeline', None):
+        vm.pipeline.remember_library(ptr, data)
     if vm.msl_progress or getattr(vm, 'trace_launches', False):
         vm.library_records[ptr] = record
     if vm.msl_retry and not optimization:

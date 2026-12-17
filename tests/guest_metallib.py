@@ -56,7 +56,9 @@ def run(opts):
             original = fingerprint(app)
             report = root/(label+'.json')
             imports = ['--native-imports'] if flags else []
-            process = subprocess.run([*args, *flags, *imports, '--report', str(report), str(app), '--', 'TFiles'],
+            capacity = 2 if flags else 0
+            process = subprocess.run([*args, *flags, *imports, '--compute-cache-size', str(capacity),
+                                      '--report', str(report), str(app), '--', 'TFiles'],
                                      cwd=ROOT, env=env, capture_output=True, timeout=150)
             check(report.is_file(), 'no guest report')
             data = json.loads(report.read_bytes())
@@ -71,6 +73,8 @@ def run(opts):
             for field, value in dict(mslRequests=0, fileLibraries=5, dataLibraries=2, pipelineFailures=0,
                                      activeCommandBuffers=0, liveBlockCopies=0,
                                      debugGroups=28, debugSignposts=14, peakDebugDepth=2,
+                                     computeCacheSize=capacity, computeCacheHits=5 if flags else 0,
+                                     idleComputePipelines=capacity, computeCacheEvictions=0,
                                      dispatchDataBytes=0, peakDispatchDataBytes=2*len(libraries[1]),
                                      computePipelines=7, directInvocations=7, dispatches=7,
                                      hashedBuffers=7, managedUploadBytes=448, managedReadbackBytes=448,

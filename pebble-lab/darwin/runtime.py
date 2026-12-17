@@ -439,6 +439,7 @@ class Darwin:
             self.trace.append('MTLFunction='+sym)
             obj=self.obj('MTLFunction',fn)
             self.metal_functions[obj]=sym
+            if self.pipeline:self.pipeline.remember_function(obj,p,sym)
             if p in self.library_sources:self.function_sources[obj]=self.library_sources[p]
             if p in self.library_records:self.function_records[obj]=self.library_records[p]
             return obj

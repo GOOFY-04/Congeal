@@ -512,6 +512,21 @@ def check_imports(runtime, bridge=None):
             check(type(n) is int and n >= 0 and (enabled or n == 0), 'invalid native call count')
 
 
+def check_compute_cache(processes):
+    fields = ('computeCacheSize', 'computeCacheHits', 'computeCacheEvictions', 'idleComputePipelines')
+    if not any(field in p for p in processes for field in fields):
+        return
+    capacity = processes[0].get(fields[0])
+    for p in processes:
+        check(all(type(p.get(field)) is int and p[field] >= 0 for field in (*fields, 'computePipelines')),
+              'invalid compute cache counters')
+        limit, hits, evictions, idle = (p[field] for field in fields)
+        check(limit == capacity and limit <= 256 and idle <= limit
+              and (limit or not (hits or evictions or idle))
+              and hits + evictions + idle <= p['computePipelines']
+              and (not hits or hits < p['computePipelines']), 'inconsistent compute cache counters')
+
+
 def check_linear_storage(processes):
     if not any('inheritLinearStorage' in p or 'linearStorageOverrides' in p for p in processes):
         return
@@ -598,6 +613,7 @@ def verify(data, app, backend, library, engine=None, bridge=None):
     check(runtime['status'] == 'guest-exited' and 'stop' not in runtime, 'guest stopped')
     parent, worker = runtime['processes']
     check_imports(runtime, bridge)
+    check_compute_cache(runtime['processes'])
     check_linear_storage(runtime['processes'])
     if any('inlineSliceClock' in p for p in (parent, worker)):
         check(all(type(p.get('inlineSliceClock')) is bool and p.get('guestBlockVisits', 0) > 0
