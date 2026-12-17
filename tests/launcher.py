@@ -1917,7 +1917,7 @@ class CommandQueueTests(unittest.TestCase):
     def setUp(self):
         self.refs = []
         self.objects = {1: ['MTLDevice', 315, 1], 2: ['MTLBuffer', {}, 1]}
-        def make(kind, value):
+        def make(kind, value, auto=False):
             ptr = max(self.objects) + 1
             self.objects[ptr] = [kind, value, 1]
             return ptr
@@ -1928,6 +1928,64 @@ class CommandQueueTests(unittest.TestCase):
                                   ref=lambda p, d: self.refs.append((p,d)) or p, extension=None,
                                   objc=SimpleNamespace(owned_arrays={}), metal_abi=SimpleNamespace(lib=None))
         self.enc = EncoderABI(self.vm)
+
+    def test_compute_dispatch_type_lifetime_and_barriers(self):
+        from metal_selectors import METHODS
+        from pipeline_abi import DEFAULTS
+        kind = 'MTLComputePassDescriptor'
+        self.assertIn('dispatchType', METHODS['MTLComputeCommandEncoder'])
+        self.assertIn('setDispatchType:', METHODS[kind])
+        direct = 'computeCommandEncoderWithDispatchType:'
+        via_descriptor = 'computeCommandEncoderWithDescriptor:'
+        self.assertTrue({direct, via_descriptor} <= METHODS['MTLCommandBuffer'])
+        p = PipelineABI(self.vm)
+        descriptor = self.vm.obj(kind, DEFAULTS[kind].copy())
+        self.assertEqual(p.send(descriptor, 'dispatchType', ()), 0)
+        queue = self.enc.queues.create(1, 1)
+        cmd = self.enc.send(queue, 'commandBuffer', ())
+        send = self.enc.send
+        records = self.vm.objects[cmd][1]['records']
+        for invalid in (-1, 2, (1 << 32) + 1):
+            with self.assertRaisesRegex(ValueError, 'dispatch type'):
+                p.send(descriptor, 'setDispatchType:', (invalid,))
+            with self.assertRaisesRegex(ValueError, 'dispatch type'):
+                send(cmd, direct, (invalid,))
+        with self.assertRaisesRegex(ValueError, 'uninitialized'):
+            send(cmd, via_descriptor, (self.vm.obj(kind, None),))
+        self.assertEqual(p.send(descriptor, 'dispatchType', ()), 0)
+        self.assertFalse(records)
+        p.send(descriptor, 'setDispatchType:', (1,))
+        enc = send(cmd, via_descriptor, (descriptor,))
+        with self.assertRaisesRegex(ValueError, 'active'):
+            send(cmd, direct, (1,))
+        p.send(descriptor, 'setDispatchType:', (0,))
+        self.assertEqual(send(enc, 'dispatchType', ()), 1)
+        for invalid in (0, 4, 7, 1 << 32 | 1):
+            with self.assertRaisesRegex(ValueError, 'scope'):
+                send(enc, 'memoryBarrierWithScope:', (invalid,))
+        self.objects[2][1]['device'] = 1
+        tex = self.vm.obj('MTLTexture', dict(device=9))
+        self.vm.uc = SimpleNamespace(mem_read=lambda a, n: struct.pack('<2Q', 2, tex))
+        barrier = 'memoryBarrierWithResources:count:'
+        with self.assertRaisesRegex(ValueError, 'barrier resource'):
+            send(enc, barrier, (64, 2))
+        self.assertNotIn((2, 1), self.refs)
+        self.assertEqual([r.op for r in records], [56])
+        self.objects[tex][1]['device'] = 1
+        send(enc, barrier, (64, 2))
+        send(enc, 'memoryBarrierWithScope:', (3,))
+        send(enc, 'endEncoding', ())
+        for op, args, mode in ((via_descriptor, (descriptor,), 0), (direct, (1,), 1),
+                               ('computeCommandEncoder', (), 0)):
+            other = send(cmd, op, args)
+            self.assertEqual(send(other, 'dispatchType', ()), mode)
+            self.assertEqual(send(enc, 'dispatchType', ()), 1)
+            send(other, 'endEncoding', ())
+        self.assertEqual([r.op for r in records], [56, 21, 21, 4, 2, 4, 56, 4, 2, 4])
+        self.enc._completed_batch(records)
+        self.assertEqual(self.enc.completed_concurrent_encoders, 2)
+        self.assertEqual(self.enc.completed_compute_barriers, 2)
+        self.enc._cancel(cmd)
 
     def test_depth_stencil_copies_faces_and_rejects_invalid_ops(self):
         from pipeline_abi import DEFAULTS, DEPTH, FACE
@@ -2323,8 +2381,8 @@ class BufferTests(unittest.TestCase):
 
     def test_effective_extent_and_binding_aliases(self):
         enc = EncoderABI(None)
-        def launch(op, dims, a, b, offset=4):
-            records = [Record(op=2), Record(op=12, slot=0, a=a), Record(op=12, slot=1, a=b),
+        def launch(op, dims, a, b, offset=4, begin=2):
+            records = [Record(op=begin), Record(op=12, slot=0, a=a), Record(op=12, slot=1, a=b),
                        Record(op=op), Record(op=4)]
             records[2].args[0] = offset
             records[3].args[:6] = dims
@@ -2340,6 +2398,8 @@ class BufferTests(unittest.TestCase):
         self.assertEqual(x['bindingSha256'], y['bindingSha256'])
         self.assertNotEqual(y['bindingSha256'], z['bindingSha256'])
         self.assertNotEqual(x['bindingSha256'], launch(18, (64, 16, 1, 8, 8, 1), 1, 2, 0)['bindingSha256'])
+        concurrent = launch(18, (64, 16, 1, 8, 8, 1), 1, 2, begin=56)
+        self.assertNotEqual(x['bindingSha256'], concurrent['bindingSha256'])
         self.assertNotIn('123456789', str(x))
 
     def test_pipeline_inputs_separated_by_type_and_private(self):
@@ -2439,6 +2499,10 @@ class BufferTests(unittest.TestCase):
         batches = list(compute_batches(ops, 8))
         self.assertEqual([len(b) for b in batches], [8, 4, 4])
         self.assertEqual(sum(batches, []), ops)
+        concurrent = [Record(op=56), *encoder(19)[1:-1], Record(op=21), *encoder(20)[1:]]
+        combined = encoder(18) + concurrent + encoder(19)
+        batches = list(compute_batches(combined, 8))
+        self.assertEqual(batches, [combined[:4], concurrent, combined[-4:]])
         mixed = ops + [Record(op=1), Record(op=4)]
         self.assertEqual(list(compute_batches(mixed, 8)), [mixed])
         self.assertEqual(list(compute_batches([])), [[]])

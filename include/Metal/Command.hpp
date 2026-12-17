@@ -5,10 +5,26 @@ class ComputeCommandEncoder;
 class BlitCommandEncoder;
 class RenderCommandEncoder;
 class CommandEncoder;
+class ComputePassDescriptor final : public detail::Descriptor<ComputePassDescriptor> {
+    DispatchType type_ = DispatchTypeSerial;
+
+  public:
+    static ComputePassDescriptor *computePassDescriptor() {
+        return NS::autorelease(new ComputePassDescriptor);
+    }
+    DispatchType dispatchType() const { return type_; }
+    void setDispatchType(DispatchType type) {
+        if (type != DispatchTypeSerial && type != DispatchTypeConcurrent)
+            throw std::invalid_argument("invalid compute dispatch type");
+        type_ = type;
+    }
+};
 class CommandBuffer final : public NS::Object {
   public:
     using Handler = std::function<void(CommandBuffer *)>;
     ComputeCommandEncoder *computeCommandEncoder();
+    ComputeCommandEncoder *computeCommandEncoder(DispatchType);
+    ComputeCommandEncoder *computeCommandEncoder(const ComputePassDescriptor *);
     BlitCommandEncoder *blitCommandEncoder();
     RenderCommandEncoder *renderCommandEncoder(RenderPassDescriptor *);
     void encodeWait(Event *, uint64_t);
@@ -54,10 +70,13 @@ class CommandEncoder : public NS::Object {
 };
 class ComputeCommandEncoder final : public CommandEncoder {
     friend class CommandBuffer;
-    using CommandEncoder::CommandEncoder;
+    const DispatchType type_;
+    ComputeCommandEncoder(CommandBuffer *owner, uint64_t token, DispatchType type)
+        : CommandEncoder(owner, token), type_(type) {}
     void dispatch(RMOp op, Size grid, Size local);
 
   public:
+    DispatchType dispatchType() const { return type_; }
     void setComputePipelineState(ComputePipelineState *p) { emit(RMOp::UseCompute, p); }
     void setBuffer(Buffer *b, UInteger off, UInteger index) {
         emit(RMOp::ComputeBuffer, b, nullptr, index).args[0] = off;
@@ -79,6 +98,20 @@ class ComputeCommandEncoder final : public CommandEncoder {
     void dispatchThreadgroups(Size groups, Size local) { dispatch(RMOp::Groups, groups, local); }
     void dispatchThreadgroups(Buffer *indirect, UInteger offset, Size local);
     void memoryBarrier() { emit(RMOp::MemoryBarrier); }
+    void memoryBarrier(BarrierScope scope) {
+        if (!scope || (scope & ~(BarrierScopeBuffers | BarrierScopeTextures)))
+            throw std::invalid_argument("invalid compute barrier scope");
+        memoryBarrier();
+    }
+    void memoryBarrier(const Resource *const *resources, UInteger count) {
+        if (!resources || !count || count > 4096)
+            throw std::invalid_argument("invalid compute barrier list");
+        for (UInteger i = 0; i < count; ++i)
+            if (!dynamic_cast<const Buffer *>(resources[i]) && !dynamic_cast<const Texture *>(resources[i]))
+                throw std::invalid_argument("invalid compute barrier resource");
+        // The backend currently synchronizes the entire encoder, including these resources.
+        memoryBarrier();
+    }
     void waitForFence(Fence *f) { emit(RMOp::WaitFence, f); }
     void updateFence(Fence *f) { emit(RMOp::SignalFence, f); }
 };

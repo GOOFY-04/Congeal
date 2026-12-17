@@ -152,7 +152,11 @@ def counters(vm):
         nativeImports=bool(vm.native_gate),
         **host_counters(vm),
         queryMPS=vm.events['MPSSupportsMTLDevice'],
-        computeEncoders=vm.events['msg.computeCommandEncoder'],
+        computeEncoders=sum(vm.events['msg.' + name] for name in (
+            'computeCommandEncoder', 'computeCommandEncoderWithDispatchType:',
+            'computeCommandEncoderWithDescriptor:')),
+        completedConcurrentEncoders=enc.completed_concurrent_encoders,
+        completedComputeBarriers=enc.completed_compute_barriers,
         dispatches=enc.completed_dispatches,
         directInvocations=enc.direct_invocations, indirectGridDispatches=enc.indirect_grids,
         cpuEncodedIndirectDispatches=enc.indirect_dispatches,

@@ -45,7 +45,13 @@ COLOR = 'MTLRenderPipelineColorAttachmentDescriptor'
 ATTR = 'MTLVertexAttributeDescriptor'
 LAYOUT = 'MTLVertexBufferLayoutDescriptor'
 
+FACTORIES = {
+    'vertexDescriptor': VERTEX,
+    'functionDescriptor': 'MTLFunctionDescriptor',
+    'computePassDescriptor': 'MTLComputePassDescriptor',
+}
 DEFAULTS = {
+    'MTLComputePassDescriptor': dict(dispatchType=0),
     'MTLCommandBufferDescriptor': dict(retainedReferences=1, errorOptions=0),
     'MTLFunctionDescriptor': dict(name=0, specializedName=0, constantValues=0, options=0),
     'MTLIndirectCommandBufferDescriptor': dict(commandTypes=0, inheritBuffers=0,
@@ -507,14 +513,12 @@ class PipelineABI:
                 vm.metal_labels[p] = vm.ref(args[0], 1)
             vm.ref(old, -1)
             return 0
-        if kind == 'Class' and value in DEFAULTS and op in ('new', 'alloc', 'vertexDescriptor', 'functionDescriptor'):
-            if ((op == 'vertexDescriptor' and value != VERTEX)
-                    or (op == 'functionDescriptor' and value != 'MTLFunctionDescriptor')):
-                return NotImplemented
+        if (kind == 'Class' and value in DEFAULTS and
+                (op in ('new', 'alloc') or FACTORIES.get(op) == value)):
             ptr = vm.objc.alloc_instance(p)
             if op != 'alloc':
                 vm.objects[ptr][1] = DEFAULTS[value].copy()
-            return vm.autorelease(ptr) if op in ('vertexDescriptor', 'functionDescriptor') else ptr
+            return vm.autorelease(ptr) if op in FACTORIES else ptr
         if kind == 'MTLDevice':
             if op in ('newComputePipelineStateWithDescriptor:options:reflection:error:',
                       'newComputePipelineStateWithFunction:options:reflection:error:'):
@@ -583,7 +587,9 @@ class PipelineABI:
             if key not in DEFAULTS[kind]:
                 return NotImplemented
             new = args[0]
-            if kind == COMPUTE and key == 'requiredThreadsPerThreadgroup':
+            if kind == 'MTLComputePassDescriptor' and key == 'dispatchType':
+                require(new in (0, 1), 'invalid compute dispatch type')
+            elif kind == COMPUTE and key == 'requiredThreadsPerThreadgroup':
                 new = struct.unpack('<3Q', vm.uc.mem_read(new, 24))
                 require(max(new) <= 0xffffffff, 'Metal threadgroup size overflow')
             elif kind == DEPTH and key in FACE_KEYS:

@@ -259,6 +259,16 @@ __attribute__((objc_root_class))
 @end
 
 __attribute__((objc_root_class))
+@interface MTLComputePassDescriptor
++ (id)alloc;
++ (id)computePassDescriptor;
++ (signed char)respondsToSelector:(SEL)selector;
+- (id)init;
+- (void)setDispatchType:(Size)mode;
+- (Size)dispatchType;
+@end
+
+__attribute__((objc_root_class))
 @interface MTLCommandBufferDescriptor
 + (id)new;
 - (void)setRetainedReferences:(signed char)retain;
@@ -387,6 +397,11 @@ __attribute__((objc_root_class))
 - (void)popDebugGroup;
 - (void)insertDebugSignpost:(id)name;
 - (id)computeCommandEncoder;
+- (id)computeCommandEncoderWithDescriptor:(id)pass;
+- (id)computeCommandEncoderWithDispatchType:(Size)mode;
+- (void)memoryBarrierWithScope:(Size)scope;
+- (void)memoryBarrierWithResources:(const id *)resources count:(Size)count;
+- (void)setBytes:(const void *)bytes length:(Size)length atIndex:(Size)index;
 - (id)blitCommandEncoder;
 - (void)setComputePipelineState:(id)p;
 - (signed char)supportIndirectCommandBuffers;
@@ -445,6 +460,63 @@ static int timed(id cmd, double before) {
     return [cmd kernelStartTime] >= before && [cmd kernelEndTime] >= [cmd kernelStartTime]
         && [cmd kernelEndTime] <= now && [cmd GPUStartTime] > 0
         && [cmd GPUEndTime] >= [cmd GPUStartTime] && [cmd GPUEndTime] <= now;
+}
+
+#include "concurrent_shared.h"
+
+static int concurrent_compute(id dev) {
+    if (![MTLComputePassDescriptor respondsToSelector:@selector(computePassDescriptor)]) return 161;
+    id pass = [MTLComputePassDescriptor computePassDescriptor];
+    id other = [[MTLComputePassDescriptor alloc] init];
+    if (!pass || !other || [pass dispatchType] || [other dispatchType] ||
+        ![pass respondsToSelector:@selector(setDispatchType:)]) return 162;
+    [other release];
+    id lib = [dev newLibraryWithSource:str(concurrentSource) options:0 error:0];
+    id generate = [lib newFunctionWithName:str("generate_values")];
+    id join = [lib newFunctionWithName:str("join_values")];
+    id genPSO = [dev newComputePipelineStateWithFunction:generate error:0];
+    id joinPSO = [dev newComputePipelineStateWithFunction:join error:0];
+    if (!genPSO || !joinPSO) return 163;
+    id buffers[] = {[dev newBufferWithLength:1024 options:32], [dev newBufferWithLength:1024 options:32]};
+    id out = [dev newBufferWithLength:3072 options:16];
+    id queue = [dev newCommandQueue];
+    id cmd = [queue commandBuffer];
+    if (![cmd respondsToSelector:@selector(computeCommandEncoderWithDispatchType:)] ||
+        ![cmd respondsToSelector:@selector(computeCommandEncoderWithDescriptor:)]) return 164;
+    [pass setDispatchType:1];
+    for (unsigned k = 0; k < 3; ++k) {
+        id enc = k == 0 ? [cmd computeCommandEncoder] :
+                 k == 1 ? [cmd computeCommandEncoderWithDispatchType:1] :
+                          [cmd computeCommandEncoderWithDescriptor:pass];
+        if (k == 2) [pass setDispatchType:0];
+        if (![enc respondsToSelector:@selector(dispatchType)] || [enc dispatchType] != (k > 0)) return 165;
+        [enc setComputePipelineState:genPSO];
+        for (unsigned j = 0; j < 2; ++j) {
+            unsigned seed = 2 * k + 1 + j;
+            [enc setBuffer:buffers[j] offset:0 atIndex:0];
+            [enc setBytes:&seed length:sizeof(seed) atIndex:1];
+            [enc dispatchThreads:(Grid){256,1,1} threadsPerThreadgroup:(Grid){32,1,1}];
+        }
+        if (k == 1) [enc memoryBarrierWithScope:1];
+        if (k == 2) [enc memoryBarrierWithResources:buffers count:2];
+        [enc setComputePipelineState:joinPSO];
+        [enc setBuffer:buffers[0] offset:0 atIndex:0];
+        [enc setBuffer:buffers[1] offset:0 atIndex:1];
+        [enc setBuffer:out offset:1024*k atIndex:2];
+        [enc dispatchThreadgroups:(Grid){8,1,1} threadsPerThreadgroup:(Grid){32,1,1}];
+        [enc endEncoding];
+        if ([enc dispatchType] != (k > 0)) return 166;
+    }
+    id blit = [cmd blitCommandEncoder];
+    [blit synchronizeResource:out];
+    [blit endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if ([cmd status] != 4) return 167;
+    int code = concurrentCheck([out contents]);
+    [buffers[0] release]; [buffers[1] release]; [out release]; [queue release];
+    [genPSO release]; [joinPSO release]; [generate release]; [join release]; [lib release];
+    return code;
 }
 
 static int macros(id dev) {
@@ -1907,6 +1979,7 @@ int main(int argc, const char **argv) {
         if (argv[1][1] == 'R') return reduction_order(dev);
         if (argv[1][1] == 'M') return macros(dev);
         if (argv[1][1] == 'X') return linear_compute(dev);
+        if (argv[1][1] == 'W') return concurrent_compute(dev);
         id error = 0;
         id lib = [dev newLibraryWithSource:str(
             "using namespace metal;\n"

@@ -331,7 +331,18 @@ BlitCommandEncoder *CommandBuffer::blitCommandEncoder() {
     return NS::autorelease(new BlitCommandEncoder(this, begin(RMOp::Blit)));
 }
 ComputeCommandEncoder *CommandBuffer::computeCommandEncoder() {
-    return NS::autorelease(new ComputeCommandEncoder(this, begin(RMOp::Compute)));
+    return computeCommandEncoder(DispatchTypeSerial);
+}
+ComputeCommandEncoder *CommandBuffer::computeCommandEncoder(DispatchType type) {
+    if (type != DispatchTypeSerial && type != DispatchTypeConcurrent)
+        throw std::invalid_argument("invalid compute dispatch type");
+    auto op = type == DispatchTypeSerial ? RMOp::Compute : RMOp::ComputeConcurrent;
+    return NS::autorelease(new ComputeCommandEncoder(this, begin(op), type));
+}
+ComputeCommandEncoder *CommandBuffer::computeCommandEncoder(const ComputePassDescriptor *pass) {
+    if (!pass)
+        throw std::invalid_argument("missing compute pass descriptor");
+    return computeCommandEncoder(pass->dispatchType());
 }
 RenderCommandEncoder *CommandBuffer::renderCommandEncoder(RenderPassDescriptor *d) {
     if (!d)

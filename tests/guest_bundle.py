@@ -93,6 +93,14 @@ def threadgroup_digest():
     return hashlib.sha256(struct.pack('<Q259I', 1088, *values)+b'\xcc'*52).hexdigest()
 
 
+def concurrent_digest():
+    values = []
+    for k in range(3):
+        x, y = 2*k + 1, 2*k + 2
+        values.extend((i+x)*(x+3) + 7*(255-i+y)*(y+3) for i in range(256))
+    return hashlib.sha256(struct.pack('<Q768I', 3072, *values)).hexdigest()
+
+
 def alias_digest():
     digest = hashlib.sha256(struct.pack('<Q', 1024*512*4))
     for y in range(512):
@@ -119,6 +127,7 @@ def run(gpu, native=False, backend=None):
                 (['--cli'], 'TView', 0), ([], 'TView', 0),
                 (['--cli'], 'TZPlanes', 0), ([], 'TZPlanes', 0),
                 (['--cli'], 'TKMips', 0), ([], 'TKMips', 0),
+                (['--cli'], 'TWConcurrent', 0), ([], 'TWConcurrent', 0),
                 (['--cli'], 'TURaster', 0), ([], 'TURaster', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
@@ -133,7 +142,7 @@ def run(gpu, native=False, backend=None):
                          if arg == 'TReduce' else []),
                        *(['--digest-records'] if arg == 'TEvent' and entry else
                         ['--digest-transfers'] if arg == 'TCache' or (arg in ('TBundle', 'TReduce', 'TMacro', 'TSync', 'THost', 'TNarrow') and entry) else
-                         ['--digest-readbacks'] if entry or arg == 'TQueue' else []),
+                         ['--digest-readbacks'] if entry or arg in ('TQueue', 'TWConcurrent') else []),
                        '--report', str(report), '--gpu', gpu, '--timeout', '90', *entry, str(APP), '--', arg]
             env = dict(os.environ, CONGEAL_PRIVATE_TEST='marker')
             result = subprocess.run(command, capture_output=True, timeout=150, cwd=ROOT, env=env)
@@ -193,6 +202,15 @@ def run(gpu, native=False, backend=None):
                 continue
             check(worker['gpuTimedBatches'] == worker['backendBatches'] > 0
                   and worker['gpuNanoseconds'] > 0, 'missing Vulkan command timestamps')
+            if arg == 'TWConcurrent':
+                for key, value in dict(submissions=1, dispatches=9, backendBatches=1,
+                                       computeEncoders=3, completedConcurrentEncoders=2,
+                                       completedComputeBarriers=2, directInvocations=2304,
+                                       synchronizedBuffers=1, managedReadbackBytes=3072,
+                                       computePipelines=2, acceptedLibraries=1, pipelineFailures=0,
+                                       hashedBuffers=1, managedSha256=concurrent_digest()).items():
+                    check(worker[key] == value, 'unexpected concurrent result ' + key)
+                continue
             if arg == 'TURaster':
                 for key, value in dict(draws=14, submissions=1, backendBatches=1, dispatches=0,
                                        liveTextures=0, pipelineFailures=0, presents=0).items():
@@ -402,7 +420,8 @@ def run(gpu, native=False, backend=None):
                   'GPU readback differs from independent host result')
     check(files() == original, 'demo bundle changed')
     print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, '
-          'direct, indirect, macro variants, function descriptors, deferred compilation callbacks, '
+          'direct, indirect, concurrent passes, compute barriers, macro variants, function descriptors, '
+          'deferred compilation callbacks, '
           'Dispatch queues, groups, barriers, apply, Swift once, cache reuse and eviction, partial groups, reduction orders, '
           'GPU timestamps, fences, shared events, limited command queues, unretained buffers, '
           'managed texture subresources, whole and ranged texture blits, depth/stencil and raster states, '

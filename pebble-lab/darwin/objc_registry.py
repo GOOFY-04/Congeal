@@ -67,7 +67,7 @@ class ObjCRegistry:
         MTLCompileOptions MTLComputePipelineDescriptor MTLHeapDescriptor NSBitmapImageRep NSImage
         MTLStageInputOutputDescriptor MTLFunctionConstantValues MTLFunctionConstant MTLFunctionDescriptor
         MTLComputePipelineReflection MTLBinding MTLIndirectCommandBufferDescriptor MTLSharedEventListener
-        MTLCommandBufferDescriptor
+        MTLCommandBufferDescriptor MTLComputePassDescriptor
     """.split())
     # Host objects use out-of-line state. A single ISA word in the instance
     # matches the first subclass ivar emitted for Pebble.GameView.
@@ -351,6 +351,8 @@ class ObjCRegistry:
                        or name in ('hide', 'unhide', 'arrowCursor'))
         if kind == 'Class' and value == 'MTLFunctionDescriptor':
             return int(name in ('functionDescriptor', 'new', 'alloc'))
+        if kind == 'Class' and value == 'MTLComputePassDescriptor':
+            return int(name in ('alloc', 'new', 'computePassDescriptor'))
         if kind == 'Class' and value == 'MTLCommandBufferDescriptor':
             return int(name in ('alloc', 'new'))
         if kind == 'Class' and value == 'MTLRenderPassDescriptor':

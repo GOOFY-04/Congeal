@@ -340,6 +340,8 @@ class Darwin:
             if ob[0]=='MTLHeap' and self.metal_abi:self.metal_abi.release_heap(p)
             if ob[0] in ('MTLEvent','MTLSharedEvent') and self.encoder:self.encoder.release_event(p)
             if ob[0]=='MTLFence' and self.encoder:self.encoder.release_fence(p)
+            if ob[0] == 'MTLComputeCommandEncoder' and self.encoder:
+                self.encoder.concurrent_encoders.discard(p)
             if ob[0]=='MTLCommandBuffer' and self.encoder:self.encoder.release_command(p,ob[1])
             if ob[0]=='MTLCommandQueue' and self.encoder:self.encoder.queues.release(p)
             if ob[0]=='OS_dispatch_data' and ob[1]:self.extension.dispatch_data.destroy(ob[1])

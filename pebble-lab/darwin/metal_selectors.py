@@ -49,12 +49,13 @@ METHODS = {
     CMD: set(COMMAND_TIMES).union("""
         device commandQueue retainedReferences errorOptions
         encodeSignalEvent:value: encodeWaitForEvent:value: computeCommandEncoder
-        computeCommandEncoderWithDispatchType: blitCommandEncoder renderCommandEncoderWithDescriptor:
+        computeCommandEncoderWithDispatchType: computeCommandEncoderWithDescriptor:
+        blitCommandEncoder renderCommandEncoderWithDescriptor:
         addScheduledHandler: addCompletedHandler: presentDrawable: commit
         waitUntilScheduled waitUntilCompleted status
     """.split()),
     COMPUTE: set("""
-        device endEncoding setComputePipelineState: useResource:usage: useResources:count:usage:
+        device dispatchType endEncoding setComputePipelineState: useResource:usage: useResources:count:usage:
         executeCommandsInBuffer:withRange: setBuffer:offset:atIndex: setBufferOffset:atIndex:
         setBytes:length:atIndex: setTexture:atIndex: setSamplerState:atIndex:
         setThreadgroupMemoryLength:atIndex: dispatchThreads:threadsPerThreadgroup:

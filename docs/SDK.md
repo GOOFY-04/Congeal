@@ -82,6 +82,27 @@ g++.exe -std=c++17 -O2 -Iinclude tests/raster.cpp dist/lib/libReverseMoltenCpp.a
 ./dist/bin/raster.exe 4060
 ```
 
+## Concurrent compute
+
+`computeCommandEncoder()` defaults to serial dispatch. A caller can select `MTL::DispatchTypeConcurrent` directly or set it on a `MTL::ComputePassDescriptor` before creating the encoder. The encoder keeps a snapshot. Use a barrier before a dispatch that consumes earlier writes. A scope can select buffers, textures or both. This implementation also accepts resource lists and synchronizes the whole compute encoder for either form.
+
+```cpp
+auto pass = MTL::ComputePassDescriptor::computePassDescriptor();
+pass->setDispatchType(MTL::DispatchTypeConcurrent);
+auto encoder = commandBuffer->computeCommandEncoder(pass);
+// Encode independent producers here.
+encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+// Encode a dependent consumer here.
+encoder->endEncoding();
+```
+
+The [compute test](https://github.com/GOOFY-04/Congeal/blob/main/tests/concurrent.cpp) verifies both barrier forms and the serial control. It checks data dependencies without measuring simultaneous GPU execution.
+
+```powershell
+g++.exe -std=c++17 -O2 -Iinclude tests/concurrent.cpp dist/lib/libReverseMoltenCpp.a dist/lib/libreverse_molten.dll.a -static -o dist/bin/concurrent.exe
+./dist/bin/concurrent.exe 4060
+```
+
 ## CMake
 
 Set `ReverseMolten_DIR` to the SDK directory containing `ReverseMoltenConfig.cmake`. With an existing application target named `myApp`, link the front end and copy the runtime beside the executable.

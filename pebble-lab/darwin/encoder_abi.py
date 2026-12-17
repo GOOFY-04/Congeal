@@ -80,12 +80,12 @@ def compute_batches(records, limit=32 << 20):
     Keep pipeline/binding state and barriers intact. A single large encoder
     stays whole. Never rewrite the grid, split a pass, or move an event.
     """
-    if not records or any(r.op not in (2, 4) and not 11 <= r.op <= 21 for r in records):
+    if not records or any(r.op not in (2, 4, 56) and not 11 <= r.op <= 21 for r in records):
         yield records
         return
     start = encoder = used = work = 0
     for i, r in enumerate(records):
-        if r.op == 2:
+        if r.op in (2, 56):
             encoder, work = i, 0
         elif r.op in (18, 19):
             work += direct_invocations(r.op, r.args)
@@ -134,6 +134,8 @@ class EncoderABI:
         self.longest_batch_seconds=0.0
         self.completed_draws=0
         self.completed_dispatches=0
+        self.concurrent_encoders = set()
+        self.completed_concurrent_encoders = self.completed_compute_barriers = 0
         self.indirect_dispatches=0
         self.direct_invocations = 0
         self.indirect_grids = 0
@@ -548,13 +550,18 @@ class EncoderABI:
         elif op == 'memoryBarrierWithResources:count:':
             address, count = args[:2]
             require(0 < count <= 4096 and address, 'invalid compute barrier list')
-            for (ptr,) in struct.iter_unpack('<Q', vm.uc.mem_read(address, count * 8)):
+            resources = self._array(address, count)
+            for ptr in resources:
                 kind = vm.objects.get(ptr, (None,))[0]
-                require(kind in ('MTLTexture', 'MTLBuffer'), 'invalid compute barrier resource')
-                resource(ptr, kind)
+                require(kind in ('MTLTexture', 'MTLBuffer') and
+                        vm.handle(ptr, kind)['device'] == state['device'], 'invalid compute barrier resource')
+            for ptr in resources:
+                self._hold(cmd, ptr)
             # The backend's encoder-wide compute barrier covers this resource subset.
             record = Record(op=21)
-        elif op=='memoryBarrierWithScope:':record=Record(op=21)
+        elif op == 'memoryBarrierWithScope:':
+            require(0 < args[0] <= 3, 'invalid compute barrier scope')
+            record = Record(op=21)
         else:return NotImplemented
         records.append(record)
         return 0
@@ -817,7 +824,7 @@ class EncoderABI:
         runs = [] if self.grid_runs else None
         for record in records:
             op = record.op
-            if op in (2, 21):
+            if op in (2, 21, 56):
                 bindings.update(bytes((op,)))
             elif op in (12, 14, 15, 16, 17):
                 handle = ordinal(record.a) if op in (12, 15, 16) else 0
@@ -827,7 +834,7 @@ class EncoderABI:
                 bindings.update(struct.pack('<BII', op, record.slot, record.length))
             elif op in (18, 19, 20):
                 bindings.update(struct.pack('<BI', 18, ordinal(record.a) if op == 20 else 0))
-            if op == 2:
+            if op in (2, 56):
                 pipeline = None
             elif op == 11:
                 pipeline = pipelines.get(record.a)
@@ -898,7 +905,11 @@ class EncoderABI:
             elif op == 20:
                 self.indirect_grids += 1
             else:
-                if op == 39:
+                if op == 56:
+                    self.completed_concurrent_encoders += 1
+                elif op == 21:
+                    self.completed_compute_barriers += 1
+                elif op == 39:
                     self.fence_waits += 1
                 elif op == 40:
                     self.fence_updates += 1
@@ -1127,15 +1138,24 @@ class EncoderABI:
                 return 0
             if op in ('encodeSignalEvent:value:', 'encodeWaitForEvent:value:'):
                 return self._encode_event(p, value, *args[:2], op == 'encodeSignalEvent:value:')
-            if op in ('computeCommandEncoder','computeCommandEncoderWithDispatchType:'):
-                require(not value['status'] and not value['encoder'],'active command encoder')
-                require(op=='computeCommandEncoder' or args[0]==0,'parallel compute unsupported')
-                value['records'].append(Record(op=2))
+            if op in ('computeCommandEncoder', 'computeCommandEncoderWithDispatchType:',
+                      'computeCommandEncoderWithDescriptor:'):
+                require(not value['status'] and not value['encoder'], 'active command encoder')
+                if op == 'computeCommandEncoderWithDescriptor:':
+                    desc = self.vm.handle(args[0], 'MTLComputePassDescriptor')
+                    require(desc is not None, 'uninitialized compute pass descriptor')
+                    mode = desc['dispatchType']
+                else:
+                    mode = 0 if op == 'computeCommandEncoder' else args[0]
+                require(mode in (0, 1), 'invalid compute dispatch type')
+                value['records'].append(Record(op=56 if mode else 2))
                 value['pipeline']=0
                 value['buffers'].clear()
                 value['computeBindings']={}
                 value['indirectUnsupportedBindings']=False
                 value['encoder']=self.make_encoder(COMPUTE,p)
+                if mode:
+                    self.concurrent_encoders.add(value['encoder'])
                 return value['encoder']
             if op in ('addScheduledHandler:','addCompletedHandler:'):
                 require(not value['status'] and args[0],'invalid command handler')
@@ -1169,6 +1189,8 @@ class EncoderABI:
             state = self.vm.handle(value, CMD)
             if op == 'device':
                 return state['device']
+            if kind == COMPUTE and op == 'dispatchType':
+                return int(p in self.concurrent_encoders)
             require(state['encoder'] == p, 'render encoder no longer active')
             if op in (PASS_FENCES if kind == COMPUTE else RENDER_FENCES):
                 return self.encode_fence(value, state, op, args)

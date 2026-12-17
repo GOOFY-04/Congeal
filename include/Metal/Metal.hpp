@@ -88,6 +88,7 @@ enum PixelFormat : uint32_t {
     PixelFormatDepth32Float = 252,
     PixelFormatDepth32Float_Stencil8 = 260
 };
+enum DispatchType : UInteger { DispatchTypeSerial = 0, DispatchTypeConcurrent = 1 };
 using BarrierScope = UInteger;
 constexpr BarrierScope BarrierScopeBuffers = 1, BarrierScopeTextures = 2, BarrierScopeRenderTargets = 4;
 using RenderStages = UInteger;
@@ -214,6 +215,7 @@ class ResourceObject : public NS::Object {
     }
     RMRef native() const { return raw_; }
 };
+using Resource = ResourceObject;
 class Function final : public ResourceObject {
   public:
     using ResourceObject::ResourceObject;

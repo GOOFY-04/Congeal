@@ -672,6 +672,14 @@ python -I -B tests/general_graphics.py --app '.\GravityMark_1.89.app' --native-i
 
 The event test signals a value above 32 bits, then submits a lower value on another queue and waits for the earlier value. The storage test independently checks the 1024 × 512 RGBA8Uint result with a 4096-byte pitch. This uses the same layout and storage mismatch observed in a 7.1.2 Path Tracer run.
 
+### Concurrent compute passes
+
+The ARM64 Objective-C and C++ entry points accept a dispatch type directly or through a `MTLComputePassDescriptor`. A new descriptor defaults to serial. The encoder keeps its own dispatch type when the caller changes the descriptor. The [concurrent option](https://developer.apple.com/documentation/metal/mtldispatchtype/concurrent) lets the Vulkan runtime omit the automatic dependencies between dispatches within a compute pass. Actual overlap depends on GPU scheduling. The runtime preserves dependencies between passes.
+
+Use an explicit [memory barrier](https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/memorybarrier%28scope%3A%29) before a dependent dispatch. The bridge accepts buffer and texture scopes and lists of buffers or textures. Both forms currently synchronize the whole compute pass up to that point. Sample counter attachments are unavailable. The launcher reports `computeEncoders` for all three creation methods. It counts `completedConcurrentEncoders` and `completedComputeBarriers` only in completed backend batches.
+
+The ARM64 `TWConcurrent` fixture and [C++ test](../tests/concurrent.cpp) share [two kernels and a CPU reference](../tests/concurrent_shared.h). Each runs three passes with separate output ranges. Two independent writes feed a third dispatch after automatic serial ordering, a buffer scope barrier or a resource list barrier. The tests check all 768 integer results. No GPU throughput claim follows from this correctness test.
+
 ### Encoder fences
 
 The device supports [synchronizing passes with a fence](https://developer.apple.com/documentation/metal/synchronizing-passes-with-a-fence). Compute and blit encoders accept `updateFence:` and `waitForFence:`. Render encoders accept `updateFence:afterStages:` and `waitForFence:beforeStages:` for vertex, fragment or both stages. The pinned runtime uses a single Vulkan queue and orders whole passes with existing barriers. A Metal fence here tracks submitted work on that device. It does not allocate a separate Vulkan fence or wait for an unsubmitted producer.

@@ -124,12 +124,14 @@ fn record(
             *active = Active::B(cb.blit_command_encoder().map_err(describe)?);
             return Ok(());
         }
-        Compute => {
+        Compute | ComputeConcurrent => {
             active.idle()?;
-            *active = Active::C(
-                cb.compute_command_encoder(rt::DispatchType::Serial)
-                    .map_err(describe)?,
-            );
+            let mode = if matches!(op, ComputeConcurrent) {
+                rt::DispatchType::Concurrent
+            } else {
+                rt::DispatchType::Serial
+            };
+            *active = Active::C(cb.compute_command_encoder(mode).map_err(describe)?);
             return Ok(());
         }
         Render => {
