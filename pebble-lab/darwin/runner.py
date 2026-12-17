@@ -448,7 +448,7 @@ class Launcher:
                 if not options.mtk_frames or parent:
                     raise
                 from mtk_frames import FrameLoop
-                record['viewCapture'] = FrameLoop(vm).run(options.mtk_frames)
+                record['viewCapture'] = FrameLoop(vm).run(options.mtk_frames, options.mtk_window)
                 limited = True
                 code = 0
             require(parent or not options.mtk_frames or limited, 'guest exited before reaching the AppKit loop')
@@ -487,8 +487,11 @@ class Launcher:
                     self.report['cpuPlacement'] = policy
                 code = self.run(self.program.entry, [self.program.entry, *args])
             if self.options.mtk_frames:
-                self.report['status'] = 'frame-limit'
-                print('Congeal | frame limit reached |', self.options.mtk_frames, 'MTKView frames', file=sys.stderr)
+                capture = self.report['processes'][0]['viewCapture']
+                closed = capture.get('closedBy')
+                self.report['status'] = 'window-closed' if closed else 'frame-limit'
+                message = 'window closed by ' + closed if closed else 'frame limit reached'
+                print('Congeal |', message, '|', capture['frames'], 'MTKView frames', file=sys.stderr)
             else:
                 self.report['exitCode'] = code
                 self.report['status'] = 'guest-exited'
@@ -562,7 +565,9 @@ def parser():
                            help='maximum live textures plus views (default 1024)')
             c.add_argument('--msl23', action='store_true', help='opt in to an MSL 2.3 language ceiling')
             c.add_argument('--mtk-frames', type=int, default=0, metavar='COUNT',
-                           help='capture a bounded offscreen MTKView delegate loop after NSApplication.run')
+                           help='capture a bounded MTKView delegate loop after NSApplication.run')
+            c.add_argument('--mtk-window', action='store_true',
+                           help='display --mtk-frames in an interactive Win32 preview')
             c.add_argument('--capture-msl', type=Path, metavar='NEW_DIR',
                            help='save private source bytes and macro definitions for offline compilation')
             c.add_argument('--metal-manifest', type=Path, help='resolve MSL only from a trusted offline manifest')
@@ -642,6 +647,7 @@ def main(argv=None, *, observer=None):
             return 0
         require(1 <= opts.timeout <= 86400, 'timeout must be 1 to 86400 seconds')
         require(0 <= opts.mtk_frames <= 10000, 'Metal view frame count must be 0 to 10000')
+        require(not opts.mtk_window or opts.mtk_frames, '--mtk-window requires a positive --mtk-frames count')
         require(0 <= opts.progress <= 3600, 'progress must be 0 to 3600 seconds')
         require(1 <= opts.buffer_mib <= 6144, 'buffer budget must be 1 to 6144 MiB')
         require(0 <= opts.compute_cache_size <= 256, 'compute cache size must be 0 to 256')

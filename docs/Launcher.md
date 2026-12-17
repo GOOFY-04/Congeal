@@ -501,7 +501,23 @@ python -I -B tests/guest_pebble.py Pebble.app --gpu 4060 --frame target/menu.png
 
 The [optional verifier](../tests/guest_pebble.py) checks the build hash, report, image regions and GPU readback digest. Pass `--reference` with a previous capture to compare button pixels.
 
-The loop drives a bounded subset of delegate and main-queue callbacks. It has no input source, display synchronization, SwiftUI lifecycle or multiple-window support. A paused view, missing presentation or ambiguous window selection stops the run. The elapsed time includes application initialization. Reaching the limit does not invoke the guest's termination delegate.
+The loop drives a bounded subset of delegate and main-queue callbacks. A paused view, missing presentation or ambiguous window selection stops the run. Elapsed time includes application initialization. Reaching a limit or closing the host preview ends capture without invoking the guest's termination delegate. Do not rely on this mode to save application state.
+
+#### Interactive window
+
+Add `--mtk-window` to display the GPU readbacks in a Win32 window. A positive frame budget and the process timeout still apply. The window opens after startup and the first complete frame. Both the default engine with an empty Metal cache and the optional vector engine with native imports reached the Pebble menu locally. Startup took over a minute on both paths.
+
+```powershell
+.\congeal.cmd run --no-libcxx --gpu 4060 --timeout 900 --mtk-frames 5000 --mtk-window --report target/window.json Pebble.app
+python -I -B tests/guest_window.py --gpu 4060
+python -I -B tests/guest_window.py --gpu 4060 --app Pebble.app
+```
+
+The host queues mouse, wheel and a subset of keyboard events for delivery between frames. The guest receives NSEvent messages in window points. The preview scales and letterboxes the last readback on resize. Frame pacing uses the preferred view rate as an upper bound. There is no display synchronization, general responder chain, IME, SwiftUI lifecycle or multiple-window support.
+
+The [window test](../tests/guest_window.py) posts messages only to its own hidden window. The Objective-C example checks the event order, coordinates and event properties in ARM64 code. With the Pebble build the test opens Options and presses Escape to return to the menu. It produced three frames, nine draws and six delivered events on the RTX 4060 Laptop GPU. Pass `--reference` with a prior Options PNG to check matching control regions.
+
+Closing the preview or requesting termination in the guest ends capture successfully with `status = window-closed` and `viewCapture.closedBy` set to `host` or `guest`. The report records event counts and `previewFrames`, the number of readbacks handed to the preview. This can be smaller than the number of GPU presentations if the guest closes the window during a draw. Input text and key codes are omitted from these counters.
 
 ### Drawable formats
 

@@ -558,6 +558,11 @@ class AppKit:
             v.setdefault('observers',[]).append((a,b,c,rest[0]))
             return 0
         if kind == 'NSEvent':
+            if op == 'window':
+                window = v.get('window', 0)
+                return window if window in self.vm.objects else 0
+            if op == 'type' and 'type' in v:
+                return v['type']
             if op == 'locationInWindow' and 'locationInWindow' in v:
                 return self._return_doubles(*v['locationInWindow'])
             if op in ('keyCode', 'modifierFlags', 'buttonNumber', 'clickCount', 'isARepeat'):
@@ -566,8 +571,8 @@ class AppKit:
                 text = v.get(op, '\x1b' if v.get('keyCode') == 53 else None)
                 return self.nsstring(text, True) if text is not None else 0
             if op == 'hasPreciseScrollingDeltas':return int(v.get(op,False))
-            if op in ('deltaX', 'deltaY','scrollingDeltaY') and op in v:
-                return self._return_doubles(v[op])
+            if op in ('deltaX', 'deltaY', 'scrollingDeltaX', 'scrollingDeltaY'):
+                return self._return_doubles(v.get(op, 0.))
         if kind == 'NSRegularExpression':
             return self._regex(p, v, op, a, b, c, rest)
         if kind == 'NSTextCheckingResult':

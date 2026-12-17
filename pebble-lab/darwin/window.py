@@ -114,7 +114,7 @@ class Window:
         self._menu_owner = self._proc = self._error = None
         self.commands = {}
         self._owner = threading.get_ident()
-        self._class = 'ReverseMolten.Pebble.%x' % id(self)
+        self._class = 'Congeal.MTKView.%x' % id(self)
         self._instance = None
         self._preview = self._shown = False
         self._alpha = None
@@ -165,14 +165,14 @@ class Window:
         self._instance = instance
         try:
             if self.vm.kit.snapshot().get('mainMenu'):
-                owner = self.vm.kit.native_menu()
+                owner = self.vm.kit.native_menu(state.get('title') or 'Congeal')
                 self.menu, self.commands = owner.__enter__()
                 self._menu_owner = owner
                 for ident, action in self.commands.items():
                     if action not in ('terminate:', 'miniaturize:'):
                         if user.EnableMenuItem(self.menu, ident, 1) == 0xffffffff:
                             raise ct.WinError(ct.get_last_error())
-            title = (state.get('title') or 'Pebble') + ' — ARM64 diagnostic preview'
+            title = (state.get('title') or 'Congeal') + ' — ARM64 diagnostic preview'
             self.hwnd = checked(user.CreateWindowExW(
                 WS_EX_LAYERED, self._class, title, WS_OVERLAPPEDWINDOW,
                 *self._position, None, None, instance, None))
@@ -186,7 +186,7 @@ class Window:
     def _sync(self):
         if not self.hwnd:
             return
-        alpha = self.vm.handle(self.guest, 'NSWindow')['alphaValue']
+        alpha = self.vm.objects[self.guest][1]['alphaValue']
         value = 255 if self._preview else round(alpha * 255)
         if value != self._alpha:
             checked(user.SetLayeredWindowAttributes(self.hwnd, 0, value, 2))
@@ -212,6 +212,17 @@ class Window:
                 self._create(state)
             self._sync()
         return 0
+
+    def attach(self, guest):
+        """Attach to a launched NSWindow without changing its virtual screen position."""
+        self._thread()
+        require(not self.guest and not self.closed and
+                self.vm.objc.inherits(self.vm.objects[guest][0], 'NSWindow'), 'invalid preview window')
+        self.guest = guest
+        state = self.vm.objects[guest][1].copy()
+        self._center(state)
+        self._create(state)
+        self.input_enabled = True
 
     def present(self, raw, width, height):
         self._thread()

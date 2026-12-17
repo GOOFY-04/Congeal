@@ -159,6 +159,30 @@ class MetalViewLoopTests(unittest.TestCase):
         self.assertEqual(loop.callbacks, 1)
         self.assertFalse(queue.pending)
 
+    def test_window_input_scales_pixels_to_points_and_targets_first_responder(self):
+        from mtk_frames import FrameLoop
+        state = dict(frame=(100, 50, 320, 180), firstResponder=3)
+        vm = SimpleNamespace(objects={1: ('NSWindow', state, 1), 2: (), 3: ()},
+                             objc=SimpleNamespace(resolve=lambda receiver, op: True),
+                             service=lambda *args: 0, obj=lambda name, state, auto: state)
+        loop = FrameLoop(vm)
+        loop.window, loop.view, loop.size = 1, 2, (640, 360)
+        calls = []
+        loop._send = lambda op, event, receiver: calls.append((receiver, op, event))
+        loop._input('mouseMoved:', 40, 60)
+        loop._input('rightMouseDown:', 44, 58)
+        loop._input('flagsChanged:', 1 << 17, 0)
+        loop._input('keyDown:', 0, dict(characters='A'))
+        self.assertEqual([x[0] for x in calls], [2, 2, 3, 3])
+        self.assertEqual(calls[0][-1]['locationInWindow'], (20, 150))
+        self.assertEqual(state['mouse'], (22, 151))
+        self.assertEqual((calls[1][-1]['deltaX'], calls[1][-1]['deltaY']), (2, -1))
+        self.assertEqual(calls[1][-1]['buttonNumber'], 1)
+        self.assertEqual(calls[3][-1]['modifierFlags'], 1 << 17)
+        self.assertEqual(calls[3][-1]['locationInWindow'], state['mouse'])
+        self.assertEqual(calls[3][-1]['characters'], 'A')
+        self.assertEqual(loop.delivered, 4)
+
 
 class SelectorTests(unittest.TestCase):
     def setUp(self):

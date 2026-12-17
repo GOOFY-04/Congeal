@@ -2,6 +2,7 @@
 typedef unsigned long UInt;
 typedef struct { double x, y, width, height; } Rect;
 typedef struct { double width, height; } Size;
+typedef struct { double x, y; } Point;
 typedef struct { double r, g, b, a; } Color;
 extern id MTLCreateSystemDefaultDevice(void);
 
@@ -20,7 +21,18 @@ __attribute__((objc_root_class))
 - (id)initWithContentRect:(Rect)frame styleMask:(UInt)mask backing:(UInt)backing defer:(signed char)defer;
 - (void)setContentView:(id)view;
 - (void)makeKeyAndOrderFront:(id)sender;
+- (void)close;
 @end
+@interface NSEvent : NSObject
+- (Point)locationInWindow;
+- (UInt)type;
+- (id)window;
+- (UInt)keyCode;
+- (double)scrollingDeltaY;
+- (UInt)buttonNumber;
+@end
+static id window, queue, view;
+static UInt events;
 @interface MTKView : NSObject
 - (id)initWithFrame:(Rect)frame device:(id)device;
 - (void)setDelegate:(id)delegate;
@@ -35,6 +47,26 @@ __attribute__((objc_root_class))
 @implementation ExampleView
 - (id)initWithFrame:(Rect)frame device:(id)device {
     return [super initWithFrame:frame device:device];
+}
+- (void)mouseMoved:(NSEvent *)event {
+    if (events++ != 0 || [event window] != window || [event type] != 5) __builtin_trap();
+}
+- (void)mouseDown:(NSEvent *)event {
+    Point point = [event locationInWindow];
+    if (events++ != 1 || [event type] != 1 || [event buttonNumber] ||
+        point.x != 24 || point.y != 16) __builtin_trap();
+}
+- (void)mouseUp:(NSEvent *)event {
+    if (events++ != 2 || [event type] != 2) __builtin_trap();
+}
+- (void)scrollWheel:(NSEvent *)event {
+    if (events++ != 3 || [event type] != 22 || [event scrollingDeltaY] != 1) __builtin_trap();
+}
+- (void)keyDown:(NSEvent *)event {
+    if (events++ != 4 || [event type] != 10 || [event keyCode] != 53) __builtin_trap();
+}
+- (void)keyUp:(NSEvent *)event {
+    if (events++ != 5 || [event type] != 11 || [event keyCode] != 53) __builtin_trap();
 }
 @end
 @interface NSObject (Commands)
@@ -51,7 +83,6 @@ __attribute__((objc_root_class))
 - (UInt)status;
 @end
 
-static id window, queue, view;
 static UInt frames, changes;
 static char mode;
 static volatile UInt *canary;
@@ -93,6 +124,9 @@ static volatile UInt *canary;
     if (!frames++) {
         [view setDrawableSize:(Size){64, 32}];
         [view setColorPixelFormat:81];
+    } else if (mode == 'i') {
+        if (events != 6) __builtin_trap();
+        [window close];
     }
 }
 @end
