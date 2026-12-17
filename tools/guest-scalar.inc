@@ -82,6 +82,24 @@ static inline float32 congeal_small_integer(int32_t value)
     return bits;
 }
 
+/* SCVTF and UCVTF with a scalar or vector source in the SIMD register
+ * file. Larger magnitudes must honor FPCR and signal inexact in FPSR. */
+float32 HELPER(vfp_sitos)(uint32_t value, void *fp)
+{
+    if (value + 0x1000000u <= 0x2000000u) {
+        return congeal_small_integer((int32_t)value);
+    }
+    return int32_to_float32((int32_t)value, fp);
+}
+
+float32 HELPER(vfp_uitos)(uint32_t value, void *fp)
+{
+    if (value <= 0x1000000u) {
+        return congeal_small_integer((int32_t)value);
+    }
+    return uint32_to_float32(value, fp);
+}
+
 float32 HELPER(vfp_sqtos)(uint64_t value, uint32_t shift, void *fp)
 {
     if (!shift && value + 0x1000000u <= 0x2000000u) {

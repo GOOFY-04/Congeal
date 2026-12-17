@@ -88,6 +88,16 @@ ROUND_PROGRAM = struct.pack('<4I', 0x1E264149, 0x1E244169, 0x1E25C149, 0x1E25416
     '000400f1 e1fdff54 c0035fd6')
 
 
+# SCVTF/UCVTF from SIMD registers, including scalar, 2S and 4S forms,
+# fixed-point inputs and overwriting the source register.
+INT_SIMD_LOOP = arithmetic_loop(
+    0x5E21D803, 0x7E21D804,
+    [0x4E21D803, 0x6E21D803, 0x0E21D823, 0x2E21D823, 0x5F20E403, 0x7F20E403, 0x4F20E443, 0x6F20E443],
+    0x6E21D821, 0x5E21D800)
+INT_SIMD_PROGRAM = struct.pack('<4I', 0x5E21D949, 0x7E21D969, 0x4E21D949, 0x6E21D969)*4 + bytes.fromhex(
+    '000400f1 e1fdff54 c0035fd6')
+
+
 def indexed(dst, src, scalar, lane, subtract=False):
     """FMLA/FMLS Vd.4S,Vn.4S,Vm.S[lane]."""
     return (0x4F801000 | dst | (src << 5) | (scalar << 16) | ((lane & 1) << 21) |
@@ -431,6 +441,8 @@ def check_host(directory, helper):
                 tuple(indexed(reg, 1, 2, reg-3, reg % 2 == 0) for reg in range(3, 7)),
                 (vector_add(3, 1, 2), square(4, 3)), norm2(3, 4, 1, 2), norm2(3, 4, 1, 2)[:3],
                 (indexed(3, 1, 2, 0), indexed(4, 1, 2, 1, True))]
+    int_simd = len(programs)
+    programs.append((0x5E21D823, 0x7E21D844, 0x4E21D825, 0x6E21D846))
     # Prime the separate half-precision exception state with an inexact
     # multiplication before testing both a normal and a tiny product.
     first_half = len(programs)
@@ -446,7 +458,9 @@ def check_host(directory, helper):
             for flags in range(64):
                 for index, data in enumerate((values, values[::-1], [0.]*4, [-0.]*4), 1):
                     raw = struct.pack('<4f', *data)
-                    if i >= first_half:
+                    if i == int_simd:
+                        raw = struct.pack('<4i', -2**24 if index == 1 else 1, 2**24, 0, int(values[0]))
+                    elif i >= first_half:
                         raw = struct.pack('<8e', *([0.1123, 0.1234, -0.254, 0.125]*2 if index == 1 else
                                                   [1., values[0], 2., 2.**-20]*2))
                     uc.reg_write(a.UC_ARM64_REG_Q0 + index, int.from_bytes(raw, 'little'))
@@ -546,6 +560,11 @@ def exercise():
     half_pair_seconds = sample(0, 16, h, f, 400000, 0x12100)
     uc.mem_write(0x12200, half_pairs(0))
     uc.mem_write(0x12300, half_pairs(4))
+    uc.mem_write(0x12600, INT_SIMD_LOOP)
+    uc.mem_write(0x12700, INT_SIMD_PROGRAM)
+    small = [bytes(16), struct.pack('<4i', -12, 1, 16384, -2**24),
+             struct.pack('<4I', 320, 17, 0, 2**24)]
+    simd_conversion = sample(0, 0, h, small, 400000, 0x12700)
     uc.mem_write(0x11080, ORDER_LOOP)
     uc.mem_write(0x11180, pairs(ORDER_LOOP))
     uc.mem_write(0x11000, HALF_LOOP)
@@ -565,7 +584,7 @@ def exercise():
                  0x7f800001, 0x7fc00000, 0x3f800000]
     finite = [0., -0., 1., -1., 2.**-126, -2.**-126, 2.**-100, 2.**-25,
               1.-2.**-24, 1.+2.**-23, 2.**100, 2.**127]
-    for variant in range(11):
+    for variant in range(12):
         data = bytearray()
         for i in range(vectors):
             if variant == 0:
@@ -587,6 +606,16 @@ def exercise():
                 # Exact cancellation, signed zero, overflow and tiny products
                 # from normal inputs, including rounding to min-normal.
                 data.extend(struct.pack('<12f', *rng.choices(finite, k=12)))
+            elif variant == 11:
+                # Exact small integers, rounding boundaries on both sides
+                # of 2**24, and the full signed and unsigned domains.
+                bounds = [0, 1, -1, 2**24, -2**24, 2**31, 2**32-1]
+                if len(data) < 48*vectors//3:
+                    values = [rng.randrange(2**24+1) for _ in range(12)]
+                else:
+                    values = [(rng.choice(bounds) + rng.randint(-4, 4)) & 0xffffffff
+                              if rng.randrange(2) else rng.getrandbits(32) for _ in range(12)]
+                data.extend(struct.pack('<12I', *values))
             elif variant == 10:
                 # Integer limits and their neighbors, tiny positive and
                 # negative fractions, and all normal exponent bands.
@@ -626,6 +655,8 @@ def exercise():
                 loops = []
             if variant >= 4:
                 loops.extend((0x11800, flags) for flags in (0, 16))
+            if variant == 11:
+                loops = [(0x12600, flags) for flags in (0, 16)]
             if 4 <= variant <= 8:
                 loops.extend((addr, flags) for addr in (0x11b00, 0x11c00, 0x11e00) for flags in (0, 16))
             for entry, status in loops:
@@ -651,6 +682,7 @@ def exercise():
                           zeroSeconds=round(zero_seconds, 4),
                           distanceSeconds=round(distance_seconds, 4),
                           conversionSeconds=round(conversion_seconds, 4),
+                          simdConversionSeconds=round(simd_conversion, 4),
                           roundSeconds=round(round_seconds, 4),
                           dualSeconds=round(dual_seconds, 4),
                           orderSeconds=round(order_seconds, 4),
@@ -688,6 +720,7 @@ def compare(path):
     print(f'ARM64 indexed FMLA with zeros, wheel {ref["zeroSeconds"]}, local {local["zeroSeconds"]}')
     print(f'ARM64 scalar FRINT, wheel {ref["roundSeconds"]}, local {local["roundSeconds"]}')
     print(f'ARM64 scalar FCVT, wheel {ref["conversionSeconds"]}, local {local["conversionSeconds"]}')
+    print(f'ARM64 SIMD SCVTF/UCVTF, wheel {ref["simdConversionSeconds"]}, local {local["simdConversionSeconds"]}')
     print(f'ARM64 squared vectors, wheel {ref["distanceSeconds"]}, local {local["distanceSeconds"]}')
     print(f'ARM64 squared lengths, wheel {ref["normSeconds"]}, local {local["normSeconds"]}')
     print(f'ARM64 branch loop seconds, wheel {ref["branchSeconds"]}, local callback {local["callbackSeconds"]}, '
