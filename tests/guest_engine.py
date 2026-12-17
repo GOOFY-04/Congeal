@@ -117,6 +117,65 @@ DUAL = struct.pack('<4I', *(indexed(dst, 10, 11, lane) for lane, dst in enumerat
 DUAL_PROGRAM = DUAL*4 + bytes.fromhex('000400f1 e1fdff54 c0035fd6')
 
 
+def half_mul(dst, a, b, lane=None):
+    if lane is None:
+        return 0x6E401C00 | (b << 16) | (a << 5) | dst
+    assert 0 <= b < 16 and 0 <= lane < 8
+    return 0x4F009000 | (lane >> 2) << 11 | (lane & 3) << 20 | b << 16 | a << 5 | dst
+
+
+def half_add(dst, a, b):
+    return 0x4E401400 | (b << 16) | (a << 5) | dst
+
+
+def half_pairs(upper):
+    # Use a 200-byte result row with both destinations, destructive writes,
+    # different input orders, all indexed lanes and a non-consuming add.
+    words = [0xACC10420, 0x3CC10422, 0x4EA21C5F, 0xD51B4424]
+    for i in range(4):
+        words.extend((half_mul(3, 0, 1, upper+i), half_add(4, 31, 3) if i & 1 else half_add(4, 3, 2),
+                      0xAC811043))
+    if upper:
+        words.extend((half_mul(3, 1, 2), half_add(4, 3, 3), 0xAC811043,
+                      half_mul(1, 31, 1, 7), half_add(1, 1, 0), 0xAC810440))
+    else:
+        words.extend((half_mul(3, 1, 31), half_add(4, 3, 0), 0xAC811043,
+                      half_mul(0, 0, 2), half_add(1, 0, 1), 0xAC810440))
+    words.extend((0xD53B4423, 0xF8008443, 0xF1000400))
+    words.extend((0x54000001 | ((-len(words) & 0x7ffff) << 5), 0xD65F03C0))
+    return struct.pack(f'<{len(words)}I', *words)
+
+
+def half_edges(uc, a, digest):
+    # Every subnormal halfway point including ties to zero and min-normal.
+    # An odd multiple of 2^-24 times 0.5 lands exactly at the midpoint.
+    mul = half_mul(3, 0, 1)
+    add = half_add(4, 3, 2)
+    pc = 0x12400
+    uc.mem_write(pc, struct.pack('<II', mul, add))
+    uc.reg_write(a.UC_ARM64_REG_FPCR, 0)
+    uc.reg_write(a.UC_ARM64_REG_Q1, int.from_bytes(struct.pack('<8e', *([0.5]*8)), 'little'))
+    uc.reg_write(a.UC_ARM64_REG_Q2, int.from_bytes(struct.pack('<8e', *([-0.]*8)), 'little'))
+    for sign in (1, -1):
+        for first in range(0, 1024, 8):
+            values = [sign * (2*i+1) * 2.**-24 for i in range(first, first+8)]
+            expected = struct.pack('<8e', *(v*0.5 for v in values))
+            uc.reg_write(a.UC_ARM64_REG_Q0, int.from_bytes(struct.pack('<8e', *values), 'little'))
+            uc.reg_write(a.UC_ARM64_REG_FPSR, 24)
+            uc.emu_start(pc, pc+8)
+            for index in (3, 4):
+                result = uc.reg_read(a.UC_ARM64_REG_Q0+index).to_bytes(16, 'little')
+                if result != expected or uc.reg_read(a.UC_ARM64_REG_FPSR) != 24:
+                    raise RuntimeError('incorrect half subnormal tie or flags')
+                digest.update(result)
+
+
+HALF_PAIR = struct.pack('<4I', half_mul(4, 10, 10, 7), half_add(5, 4, 11),
+                        half_mul(6, 10, 10), half_add(9, 11, 6))
+HALF_PROGRAM = struct.pack('<4I', half_mul(4, 0, 1, 6), half_add(5, 4, 2),
+                           half_mul(6, 0, 1), half_add(9, 2, 6))*4 + bytes.fromhex('000400f1 e1fdff54 c0035fd6')
+
+
 def vector_add(d, n, m, subtract=False):
     return 0x4E20D400 | (int(subtract) << 23) | (m << 16) | (n << 5) | d
 
@@ -216,7 +275,8 @@ def instruction_boundaries(u, a, digest, program):
         uc.mem_map(0x10000, 0x3000, 5)
         base = 0x10ffc if mode == 'page' else 0x10000
         uc.mem_write(base, program)
-        one = int.from_bytes(struct.pack('<4f', 1., 1., 1., 1.), 'little')
+        one = int.from_bytes(struct.pack('<8e', *([1.]*8)) if program == HALF_PAIR else
+                             struct.pack('<4f', 1., 1., 1., 1.), 'little')
         uc.reg_write(a.UC_ARM64_REG_Q10, one)
         uc.reg_write(a.UC_ARM64_REG_Q11, one if program == DUAL else 0)
         uc.reg_write(a.UC_ARM64_REG_FPSR, 16)
@@ -350,6 +410,11 @@ def check_host(directory, helper):
     programs = [(0xd503201f,), (vector_add(3, 1, 2),), (square(4, 1),),
                 (vector_add(3, 1, 2), square(4, 3)), norm2(3, 4, 1, 2), norm2(3, 4, 1, 2)[:3],
                 (indexed(3, 1, 2, 0), indexed(4, 1, 2, 1, True))]
+    # Prime the separate half-precision exception state with an inexact
+    # multiplication before testing both a normal and a tiny product.
+    first_half = len(programs)
+    for lane in (None, 1, 3):
+        programs.append((half_mul(5, 1, 1), half_mul(3, 1, 2, lane), half_add(4, 3, 1)))
     count = 0
     for i, ops in enumerate(programs):
         pc = 0x10000 + i*256
@@ -359,7 +424,11 @@ def check_host(directory, helper):
         for values in ((1.123456, 0.0023, -2.34, 0.), (-0., 0., 1.1, -1.), (1., 2.**-40, 1., 2.)):
             for flags in range(64):
                 for index, data in enumerate((values, values[::-1], [0.]*4, [-0.]*4), 1):
-                    uc.reg_write(a.UC_ARM64_REG_Q0 + index, int.from_bytes(struct.pack('<4f', *data), 'little'))
+                    raw = struct.pack('<4f', *data)
+                    if i >= first_half:
+                        raw = struct.pack('<8e', *([0.1123, 0.1234, -0.254, 0.125]*2 if index == 1 else
+                                                  [1., values[0], 2., 2.**-20]*2))
+                    uc.reg_write(a.UC_ARM64_REG_Q0 + index, int.from_bytes(raw, 'little'))
                 uc.reg_write(a.UC_ARM64_REG_FPSR, 16)
                 result = check(uclib.uc_emu_start, uc._uch, pc, end, flags)
                 if result != (0x1f80 | flags) or uc.reg_read(a.UC_ARM64_REG_PC) != end:
@@ -391,9 +460,10 @@ def exercise():
     uc.mem_write(0x1f000, ORDER_PROGRAM)
     uc.reg_write(a.UC_ARM64_REG_LR, 73728)
     digest = hashlib.sha256()
-    for program in (DUAL, DISTANCE):
+    for program in (DUAL, DISTANCE, HALF_PAIR):
         instruction_boundaries(u, a, digest, program)
     norm_boundaries(u, a, digest)
+    half_edges(uc, a, digest)
     rng = random.Random(1771)
 
     def sample(mode, status, half, single, n=1, entry=65536):
@@ -450,6 +520,10 @@ def exercise():
     uc.mem_write(0x11e00, norm_loop())
     uc.mem_write(0x11f00, NORM_PROGRAM)
     norm_seconds = sample(0, 16, h, f, 1000000, 0x11f00)
+    uc.mem_write(0x12100, HALF_PROGRAM)
+    half_pair_seconds = sample(0, 16, h, f, 400000, 0x12100)
+    uc.mem_write(0x12200, half_pairs(0))
+    uc.mem_write(0x12300, half_pairs(4))
     uc.mem_write(0x11080, ORDER_LOOP)
     uc.mem_write(0x11180, pairs(ORDER_LOOP))
     uc.mem_write(0x11000, HALF_LOOP)
@@ -516,7 +590,8 @@ def exercise():
         uc.mem_write(0x20000, bytes(data))
         for mode in (0, 1 << (19 if variant < 4 else 24), 1 << 22, 2 << 22, 3 << 22, 1 << 25):
             uc.reg_write(a.UC_ARM64_REG_FPCR, mode)
-            loops = [(0x11000, 0)] if variant < 4 else [(0x13000, 0)] + [
+            loops = [(0x11000, 0)] + [(addr, flags) for addr in (0x12200, 0x12300)
+                                      for flags in (0, 16, 24)] if variant < 4 else [(0x13000, 0)] + [
                 (address, flags) for address in (0x14000, 0x15000, 0x18000, 0x19000) for flags in (0, 16)]
             if variant >= 4:
                 loops = ([] if variant == 8 else loops) + [
@@ -547,7 +622,8 @@ def exercise():
     if inline != hasattr(uclib, 'congeal_slice_v1'):
         raise RuntimeError('clock registration failed')
     fallback = timed_branch(u, a, False)[1] if inline else branch
-    print(json.dumps(dict(samples=909+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+    print(json.dumps(dict(samples=910+256+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+                          halfPairSeconds=round(half_pair_seconds, 4),
                           normSeconds=round(norm_seconds, 4),
                           zeroSeconds=round(zero_seconds, 4),
                           distanceSeconds=round(distance_seconds, 4),
@@ -568,7 +644,7 @@ def compare(path):
         if directory:
             env['LIBUNICORN_PATH'] = str(directory.resolve(strict=True))
         out = subprocess.run([sys.executable, '-I', '-B', __file__, '--exercise'], capture_output=True,
-                             cwd=ROOT, env=env, timeout=120)
+                             cwd=ROOT, env=env, timeout=360)
         if out.returncode:
             raise SystemExit('FAIL engine could not execute the vector test')
         return json.loads(out.stdout)
@@ -578,6 +654,7 @@ def compare(path):
         raise SystemExit('FAIL expected two distinct builds with matching registers and FP state')
     print(f'PASS {ref["samples"]} arithmetic tests, {ref["sha256"]}')
     print(f'ARM64 vector loop seconds, wheel {ref["seconds"]}, local {local["seconds"]}')
+    print(f'ARM64 FP16 multiply then add, wheel {ref["halfPairSeconds"]}, local {local["halfPairSeconds"]}')
     print(f'ARM64 FP32 loop seconds, wheel {ref["fullSeconds"]}, local {local["fullSeconds"]}')
     print(f'ARM64 FP32 pair loop seconds, wheel {ref["pairSeconds"]}, local {local["pairSeconds"]}')
     print(f'ARM64 scalar loop seconds, wheel {ref["scalarSeconds"]}, local {local["scalarSeconds"]}')

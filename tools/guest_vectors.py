@@ -112,20 +112,48 @@ def patch(root):
     ctx = ctx.replace('    TCGOp *insn_start;', '''    TCGOp *insn_start;
     TCGOp *congeal_data, *congeal_end, *congeal_sum_call;
     TCGOp *congeal_reduce_data, *congeal_reduce_tail;
+    TCGOp *congeal_half_call;
+    uint32_t congeal_half_code;
     uint32_t congeal_sum_code;''')
     t = insert(t, 'aarch64_tr_init_disas_context', '    dc->aarch64 = 1;', '''
     dc->congeal_data = dc->congeal_end = NULL;
     dc->congeal_sum_call = NULL;
+    dc->congeal_half_call = NULL;
     dc->congeal_reduce_data = dc->congeal_reduce_tail = NULL;''')
     if ctx.count('congeal_end') != 1:
         raise SystemExit('unexpected translation context layout')
 
     # Add the fast paths after the original feature, decode and FP access checks.
     t = insert(t, 'disas_simd_three_reg_same_fp16', '    switch (fpopcode)', '''    if (is_q && (fpopcode == 2 || fpopcode == 0x13)) {
+        /* Record only the actual helper tail. A load, status read or code
+         * hook between the operations must keep the two operations separate. */
+        bool pair = !s->base.singlestep_enabled && !s->ss_active &&
+                    !HOOK_EXISTS(s->uc, UC_HOOK_CODE) && !HOOK_EXISTS(s->uc, UC_HOOK_TCG_OPCODE) &&
+                    tcg_last_op(tcg_ctx) == s->insn_start;
+        if (pair && fpopcode == 2 && rn != rm && s->congeal_half_call &&
+            QTAILQ_PREV(s->insn_start, link) == s->congeal_half_call) {
+            uint64_t prior = s->congeal_half_code;
+            if ((prior & 31) == rn || (prior & 31) == rm) {
+                tcg_op_remove(tcg_ctx, s->congeal_half_call);
+                s->congeal_half_call = NULL;
+                uint64_t code = prior | (rd << 19) | (rn << 24) | ((uint64_t)rm << 29)
+                                | ((uint64_t)vec_full_reg_size(s) << 34);
+                TCGv_i64 info = tcg_const_i64(tcg_ctx, code);
+                gen_helper_congeal_half_pair(tcg_ctx, tcg_ctx->cpu_env, info);
+                tcg_temp_free_i64(tcg_ctx, info);
+                return;
+            }
+        }
         gen_gvec_op3_fpst(s, true, rd, rn, rm, true, 0,
                           fpopcode == 2 ? gen_helper_gvec_fadd_h : gen_helper_gvec_fmul_h);
+        if (pair && fpopcode == 0x13) {
+            TCGOp *call = tcg_last_op(tcg_ctx);
+            s->congeal_half_call = call->opc == INDEX_op_call ? call : NULL;
+            s->congeal_half_code = rd | (rn << 5) | (rm << 10);
+        }
         return;
     }''')
+    h += '\nDEF_HELPER_FLAGS_2(congeal_half_pair, TCG_CALL_NO_RWG, void, env, i64)\n'
     # The non-indexed multiply-add reads the old destination and each
     # corresponding lane of rm. Define an explicit four-register helper.
     h += '\nDEF_HELPER_FLAGS_6(congeal_fmla_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, ptr, i32)\n'
@@ -259,8 +287,16 @@ def patch(root):
         return;
     }
     if (!is_scalar && is_fp == 1 && !u && opcode == 9 && ((is_q && is_fp16) || size == MO_32)) {
+        bool pair = is_q && is_fp16 && !s->base.singlestep_enabled && !s->ss_active &&
+                    !HOOK_EXISTS(s->uc, UC_HOOK_CODE) && !HOOK_EXISTS(s->uc, UC_HOOK_TCG_OPCODE) &&
+                    tcg_last_op(tcg_ctx) == s->insn_start;
         gen_gvec_op3_fpst(s, is_q, rd, rn, rm, is_fp16, index,
                           is_fp16 ? gen_helper_gvec_fmul_idx_h : gen_helper_gvec_fmul_idx_s);
+        if (pair) {
+            TCGOp *call = tcg_last_op(tcg_ctx);
+            s->congeal_half_call = call->opc == INDEX_op_call ? call : NULL;
+            s->congeal_half_code = rd | (rn << 5) | (rm << 10) | (index << 15) | (1 << 18);
+        }
         return;
     }''')
 
@@ -305,6 +341,7 @@ def patch(root):
         v = v.replace('(' + name + ',', '(' + name + '_ref,')
     v += '\n' + Path(__file__).with_name('guest-vectors.inc').read_text(encoding='utf-8')
     v += '\n' + Path(__file__).with_name('guest-index.inc').read_text(encoding='utf-8')
+    v += '\n' + Path(__file__).with_name('guest-half.inc').read_text(encoding='utf-8')
     v += '\n' + Path(__file__).with_name('guest-sum.inc').read_text(encoding='utf-8')
     # Only replace the selected helpers. The original FP32-to-integer
     # function for an explicitly specified rounding mode is still needed.
