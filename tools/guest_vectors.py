@@ -267,14 +267,16 @@ def patch(root):
     ctx = read(context, 'c5ebcd1fb7c4749047ee9f327c9badf1190beddf8c1bcaa87c3c6801dd55ec18')
     ctx = ctx.replace('    TCGOp *insn_start;', '''    TCGOp *insn_start;
     TCGOp *congeal_data, *congeal_end, *congeal_sum_call;
-    TCGOp *congeal_pair, *congeal_pair_end;
+    TCGOp *congeal_pair, *congeal_pair_end, *congeal_pair_call;
+    TCGOp *congeal_quad, *congeal_quad_end, *congeal_quad_call;
     TCGOp *congeal_reduce_data, *congeal_reduce_tail;
     TCGOp *congeal_half_call;
     uint32_t congeal_half_code;
     uint32_t congeal_sum_code;''')
     t = insert(t, 'aarch64_tr_init_disas_context', '    dc->aarch64 = 1;', '''
     dc->congeal_data = dc->congeal_end = NULL;
-    dc->congeal_pair = dc->congeal_pair_end = NULL;
+    dc->congeal_pair = dc->congeal_pair_end = dc->congeal_pair_call = NULL;
+    dc->congeal_quad = dc->congeal_quad_end = dc->congeal_quad_call = NULL;
     dc->congeal_sum_call = NULL;
     dc->congeal_half_call = NULL;
     dc->congeal_reduce_data = dc->congeal_reduce_tail = NULL;''')
@@ -317,6 +319,7 @@ def patch(root):
     h += '\nDEF_HELPER_FLAGS_6(congeal_fmla_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, ptr, i32)\n'
     h += 'DEF_HELPER_FLAGS_5(congeal_order_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)\n'
     h += 'DEF_HELPER_FLAGS_2(congeal_index_s, TCG_CALL_NO_RWG, void, env, i64)\n'
+    h += 'DEF_HELPER_FLAGS_3(congeal_rows_s, TCG_CALL_NO_RWG, void, env, i64, i64)\n'
     h += 'DEF_HELPER_FLAGS_2(congeal_sum_s, TCG_CALL_NO_RWG, void, env, i64)\n'
     h += 'DEF_HELPER_FLAGS_2(congeal_length_s, TCG_CALL_NO_RWG, void, env, i64)\n'
     h += 'DEF_HELPER_FLAGS_3(congeal_frint_s, TCG_CALL_NO_RWG, f32, f32, ptr, i32)\n'
@@ -413,7 +416,48 @@ def patch(root):
     marker = 'static void disas_simd_indexed('
     if t.count(marker) != 1:
         raise SystemExit('unexpected indexed vector decoder')
-    t = t.replace(marker, '''/* A quartet retains four independent destinations and uses one common
+    t = t.replace(marker, '''/* Two consecutive quartets can share all four signed indexed values.
+ * Check adjacency in the translated stream, not just the source PCs.
+ * Reject both read-after-write and write-after-write across the two rows. */
+static bool congeal_join_rows(DisasContext *s, TCGContext *tcg_ctx, uint64_t row)
+{
+    TCGOp *first_start = QTAILQ_PREV(s->congeal_pair, link);
+    if (!s->congeal_quad || !first_start || first_start->opc != INDEX_op_insn_start ||
+        QTAILQ_PREV(first_start, link) != s->congeal_quad_end) {
+        return false;
+    }
+    uint64_t prev = s->congeal_quad->args[1];
+    uint32_t written = 0;
+    if ((prev >> 57) != (row >> 57)) {
+        return false;
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t a = prev >> (13 * i), b = row >> (13 * i);
+        if ((a ^ b) & 0x1fe0) {
+            return false;
+        }
+        written |= 1u << (a & 31);
+    }
+    if (written & (1u << ((row >> 52) & 31))) {
+        return false;
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t slot = row >> (13 * i);
+        if (written & ((1u << (slot & 31)) | (1u << ((slot >> 5) & 31)))) {
+            return false;
+        }
+    }
+    tcg_op_remove(tcg_ctx, s->congeal_quad_call);
+    tcg_op_remove(tcg_ctx, s->congeal_pair_call);
+    TCGv_i64 left = tcg_const_i64(tcg_ctx, prev);
+    TCGv_i64 right = tcg_const_i64(tcg_ctx, row);
+    gen_helper_congeal_rows_s(tcg_ctx, tcg_ctx->cpu_env, left, right);
+    tcg_temp_free_i64(tcg_ctx, right);
+    tcg_temp_free_i64(tcg_ctx, left);
+    return true;
+}
+
+/* A quartet retains four independent destinations and uses one common
  * vector. Each field holds rd, rm, lane and the FMLS sign. The first
  * call and its constant stay in the block. Only remove the second call
  * after all four instructions have passed their normal access checks. */
@@ -437,8 +481,15 @@ static bool congeal_join_index(DisasContext *s, TCGContext *tcg_ctx)
         written |= 1u << dest;
         packed |= (uint64_t)(dest | ((item >> 10) << 5)) << (13 * i);
     }
-    s->congeal_pair->args[1] = packed;
     tcg_op_remove(tcg_ctx, s->congeal_end);
+    if (congeal_join_rows(s, tcg_ctx, packed)) {
+        s->congeal_quad = NULL;
+    } else {
+        s->congeal_pair->args[1] = packed;
+        s->congeal_quad = s->congeal_pair;
+        s->congeal_quad_call = s->congeal_pair_call;
+        s->congeal_quad_end = s->insn_start;
+    }
     return true;
 }
 
@@ -460,6 +511,7 @@ static bool congeal_join_index(DisasContext *s, TCGContext *tcg_ctx)
                         s->congeal_pair = NULL;
                     } else {
                         s->congeal_pair = s->congeal_data;
+                        s->congeal_pair_call = s->congeal_end;
                         s->congeal_pair_end = s->insn_start;
                     }
                     s->congeal_data = NULL;

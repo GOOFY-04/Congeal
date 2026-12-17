@@ -147,6 +147,91 @@ def quartet_loop():
     return struct.pack(f'<{len(words)}I', *words)
 
 
+def row_ops(first=0, second=1, scalar=2, variant=''):
+    # Reuse four signed indexed inputs across two distinct source vectors.
+    left = [indexed(4+j, first, scalar, j, bool(j & 1)) for j in range(4)]
+    right = [indexed(8+j, second, scalar, j, bool(j & 1)) for j in range(4)]
+    if variant == 'read':
+        right = [indexed(8+j, 5, scalar, j, bool(j & 1)) for j in range(4)]
+    elif variant == 'overwrite':
+        right[2] = indexed(5, second, scalar, 2)
+    elif variant == 'lane':
+        right[2] = indexed(10, second, scalar, 1)
+    elif variant == 'sign':
+        right[2] = indexed(10, second, scalar, 2, True)
+    elif variant == 'scalar':
+        left[-1] = indexed(7, first, 7, 3, True)
+        right[-1] = indexed(11, second, 7, 3, True)
+    elif variant == 'gap':
+        left.append(0x4ea21c41)  # mov v1.16b,v2.16b
+    return left + right
+
+
+def row_loop():
+    words = [0xD51B4424, 0xACC10420, 0x3CC10422]
+    for reg in range(4, 12):
+        src = reg % 3
+        words.append(0x4EA01C00 | src << 16 | src << 5 | reg)
+    words.extend(row_ops())
+    for reg in range(4, 12, 2):
+        words.append(0xAC810040 | (reg+1) << 10 | reg)
+    # A second row reading a preceding destination must execute in order.
+    words.extend(row_ops(variant='read'))
+    words.extend((0xAC812448, 0xAC812c4a, 0xD53B4423, 0xF8008443, 0xF1000400))
+    words.extend((0x54000001 | ((-len(words) & 0x7ffff) << 5), 0xD65F03C0))
+    return struct.pack(f'<{len(words)}I', *words)
+
+
+def row_boundaries(u, a, digest):
+    # Tests every observable cut between the two rows and within each.
+    for split in range(1, 8):
+        for mode in ('stop', 'count', 'page', 'hook'):
+            uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+            uc.ctl_set_cpu_model(a.UC_CPU_ARM64_MAX)
+            uc.mem_map(0x10000, 0x3000, 5)
+            base = 0x11000 - split*4 if mode == 'page' else 0x10000
+            uc.mem_write(base, struct.pack('<8I', *row_ops()))
+            uc.reg_write(a.UC_ARM64_REG_FPSR, 16)
+            for j in range(3):
+                value = struct.pack('<4f', *([j+1]*4))
+                uc.reg_write(a.UC_ARM64_REG_Q0+j, int.from_bytes(value, 'little'))
+
+            def snapshot(step):
+                for i in range(8):
+                    x = (3 + 3*(i//4)) * (-1 if i & 1 else 1) if i < step else 0
+                    expected = int.from_bytes(struct.pack('<4f', *([x]*4)), 'little')
+                    if uc.reg_read(a.UC_ARM64_REG_Q4+i) != expected:
+                        raise RuntimeError('incorrect result at an indexed FMA boundary')
+                digest.update(bytes([step]))
+
+            if mode == 'hook':
+                uc.hook_add(u.UC_HOOK_CODE, lambda _, pc, size, data: snapshot((pc-base)//4))
+            if mode in ('stop', 'count'):
+                uc.emu_start(base, base+(split*4 if mode == 'stop' else 32), count=split if mode == 'count' else 0)
+                snapshot(split)
+                uc.emu_start(base+split*4, base+32, count=8-split if mode == 'count' else 0)
+            else:
+                uc.emu_start(base, base+32)
+            snapshot(8)
+
+    uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+    uc.ctl_set_cpu_model(a.UC_CPU_ARM64_MAX)
+    uc.mem_map(0x10000, 0x3000, 5)
+    for n, variant in enumerate(('', 'read', 'scalar', 'overwrite', 'sign', 'lane', 'gap')):
+        pc = 0x10000 + n*256
+        ops = row_ops(variant=variant)
+        uc.mem_write(pc, struct.pack(f'<{len(ops)}I', *ops))
+        for mag in (0., 2.**-61, 2.**-60, 1.0, 2.**60, 2.**61):
+            uc.reg_write(a.UC_ARM64_REG_FPSR, 16)
+            for i in range(12):
+                values = struct.pack('<4f', i+1., i-6., mag, -mag)
+                uc.reg_write(a.UC_ARM64_REG_Q0+i, int.from_bytes(values, 'little'))
+            uc.emu_start(pc, pc+4*len(ops))
+            for i in range(12):
+                digest.update(uc.reg_read(a.UC_ARM64_REG_Q0+i).to_bytes(16, 'little'))
+            digest.update(struct.pack('<I', uc.reg_read(a.UC_ARM64_REG_FPSR)))
+
+
 def half_mul(dst, a, b, lane=None):
     if lane is None:
         return 0x6E401C00 | (b << 16) | (a << 5) | dst
@@ -460,6 +545,7 @@ def check_host(directory, helper):
                 tuple(indexed(reg, 1, 2, reg-3, reg % 2 == 0) for reg in range(3, 7)),
                 (vector_add(3, 1, 2), square(4, 3)), norm2(3, 4, 1, 2), norm2(3, 4, 1, 2)[:3],
                 (indexed(3, 1, 2, 0), indexed(4, 1, 2, 1, True))]
+    programs.append(row_ops(1, 2, 1))
     # Convert signed and unsigned W/X inputs with nonzero sticky host flags.
     programs.append((0x9280FFE5, 0x1EE200A3, 0x9EE200A3, 0xD2810005, 0x1EE300A3, 0x9EE300A3))
     int_simd = len(programs)
@@ -519,6 +605,7 @@ def exercise():
     for program in (DUAL, DISTANCE, HALF_PAIR):
         instruction_boundaries(u, a, digest, program)
     norm_boundaries(u, a, digest)
+    row_boundaries(u, a, digest)
     half_edges(uc, a, digest)
     rng = random.Random(1771)
 
@@ -556,6 +643,12 @@ def exercise():
     order_seconds = sample(0, 0, h, f, 1000000, 0x1f000)
     uc.mem_write(0x11280, adjacent_loop())
     uc.mem_write(0x12500, quartet_loop())
+    uc.mem_write(0x12a00, row_loop())
+    timed_rows = row_ops(1, 2, 0)
+    uc.mem_write(0x12b00, struct.pack('<16I', *(timed_rows*2)) + bytes.fromhex('000400f1 e1fdff54 c0035fd6'))
+    for reg in range(4, 12):
+        uc.reg_write(a.UC_ARM64_REG_Q0+reg, 0)
+    row_seconds = sample(0, 16, f, [bytes(16)]*3, 200000, 0x12b00)
     uc.mem_write(0x11380, DUAL_PROGRAM)
     dual_seconds = sample(0, 16, h, f, 1000000, 0x11380)
     for register in (4, 5, 6):
@@ -693,7 +786,7 @@ def exercise():
             if variant == 12:
                 loops = [(0x12800, flags) for flags in (0, 16)]
             if 4 <= variant <= 8:
-                loops.extend((addr, flags) for addr in (0x11b00, 0x11c00, 0x11e00) for flags in (0, 16))
+                loops.extend((addr, flags) for addr in (0x11b00, 0x11c00, 0x11e00, 0x12a00) for flags in (0, 16))
             for entry, status in loops:
                 uc.reg_write(a.UC_ARM64_REG_FPSR, 0)
                 uc.reg_write(a.UC_ARM64_REG_X0, vectors)
@@ -720,7 +813,7 @@ def exercise():
                           simdConversionSeconds=round(simd_conversion, 4),
                           halfConversionSeconds=round(half_conversion, 4),
                           roundSeconds=round(round_seconds, 4),
-                          dualSeconds=round(dual_seconds, 4),
+                          dualSeconds=round(dual_seconds, 4), rowSeconds=round(row_seconds, 4),
                           orderSeconds=round(order_seconds, 4),
                           inlineClock=inline, branchSeconds=branch, callbackSeconds=fallback,
                           compareSeconds=round(compare_seconds, 4), arithmeticSeconds=round(arithmetic_seconds, 4),
@@ -753,6 +846,7 @@ def compare(path):
     print(f'ARM64 FP math seconds, wheel {ref["arithmeticSeconds"]}, local {local["arithmeticSeconds"]}')
     print(f'ARM64 vector comparisons and extrema, wheel {ref["orderSeconds"]}, local {local["orderSeconds"]}')
     print(f'ARM64 adjacent indexed FMLA, wheel {ref["dualSeconds"]}, local {local["dualSeconds"]}')
+    print(f'ARM64 paired rows, wheel {ref["rowSeconds"]}, local {local["rowSeconds"]}')
     print(f'ARM64 indexed FMLA with zeros, wheel {ref["zeroSeconds"]}, local {local["zeroSeconds"]}')
     print(f'ARM64 scalar FRINT, wheel {ref["roundSeconds"]}, local {local["roundSeconds"]}')
     print(f'ARM64 scalar FCVT, wheel {ref["conversionSeconds"]}, local {local["conversionSeconds"]}')

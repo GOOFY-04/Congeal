@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * One, two or four adjacent indexed FMLA/FMLS instructions, four FP32
+ * One, two, four or eight adjacent indexed FMLA/FMLS instructions, four FP32
  * lanes each. No instruction may read or overwrite an earlier destination.
  * Stage all inputs before storing results. Fall back in guest order.
  */
@@ -110,6 +110,56 @@ static __attribute__((noinline)) void congeal_index_four(CPUARMState *env, uint6
     congeal_index_one(env, y, maxsz);
     congeal_index_one(env, z, maxsz);
     congeal_index_one(env, w, maxsz);
+}
+
+/* For every nonzero operand require 2^-60 <= abs(x) <= 2^60. A product
+ * lies in [2^-120, 2^120]. To cancel against a nonzero addend the product
+ * must reach 2^-61. It has at most 48 significant bits, so the smallest
+ * possible nonzero difference in that case is at least 2^-108. Thus every
+ * outcome is finite, normal or an exact zero. Only inexact may be raised.
+ * This conservative window lets us check inputs once for both rows. */
+static inline __m256i congeal_range8(__m256 v)
+{
+    __m256i bits = _mm256_and_si256(_mm256_castps_si256(v), _mm256_set1_epi32(0x7fffffff));
+    __m256i low = _mm256_cmpgt_epi32(_mm256_set1_epi32(0x21800000), bits);
+    low = _mm256_andnot_si256(_mm256_cmpeq_epi32(bits, _mm256_setzero_si256()), low);
+    return _mm256_or_si256(low, _mm256_cmpgt_epi32(bits, _mm256_set1_epi32(0x5d800000)));
+}
+
+void HELPER(congeal_rows_s)(CPUARMState *env, uint64_t first, uint64_t second)
+{
+    float_status *fp = &env->vfp.fp_status;
+    if (fp->float_rounding_mode == float_round_nearest_even &&
+        (fp->float_exception_flags & float_flag_inexact)) {
+        unsigned saved = _mm_getcsr();
+        if ((saved & 0xffc0u) == 0x1f80u) {
+            __m256 a = congeal_regs(env, first >> 52, second >> 52);
+            __m256i bad = congeal_range8(a);
+            __m256 b[4], c[4], r[4];
+            for (unsigned i = 0; i < 4; ++i) {
+                unsigned shift = i * 13;
+                uint32_t x = first >> shift, y = second >> shift;
+                b[i] = _mm256_broadcastss_ps(congeal_lane(env, congeal_index_expand(x, 0)));
+                c[i] = congeal_regs(env, x, y);
+                bad = _mm256_or_si256(bad, congeal_range8(b[i]));
+                bad = _mm256_or_si256(bad, congeal_range8(c[i]));
+            }
+            if (!_mm256_movemask_epi8(bad)) {
+                for (unsigned i = 0; i < 4; ++i) {
+                    r[i] = _mm256_fmadd_ps(a, b[i], c[i]);
+                }
+                __asm__ volatile ("" : "+x"(r[0]), "+x"(r[1]), "+x"(r[2]), "+x"(r[3]) : : "memory");
+                congeal_restore32(saved, 0);
+                unsigned maxsz = ((first >> 57) & 31) << 4;
+                for (unsigned i = 0; i < 4; ++i) {
+                    congeal_put_regs(env, first >> (13*i), second >> (13*i), r[i], maxsz);
+                }
+                return;
+            }
+        }
+    }
+    congeal_index_four(env, first);
+    congeal_index_four(env, second);
 }
 
 void HELPER(congeal_index_s)(CPUARMState *env, uint64_t code)
