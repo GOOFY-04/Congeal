@@ -48,6 +48,15 @@ class Checks(unittest.TestCase):
         self.assertNotIn(self.root.name, out.getvalue() + err.getvalue())
         return json.loads(out.getvalue()) if out.getvalue() else err.getvalue()
 
+    def test_capture_destination(self):
+        new = self.root/'new'
+        for path, args in ((self.app/'capture', []), (self.root, []), (new, ['--report', new/'log.json']),
+                           (new, ['--frame', new/'frame.png'])):
+            error = self.invoke('run', '--capture-msl', path, *args, '--cli', self.app, expected=125)
+            self.assertRegex(error, 'new directory|outside the capture')
+        self.assertFalse(new.exists())
+        self.assertFalse((self.app/'capture').exists())
+
     def test_cli_inspection_uses_only_static_dependencies(self):
         with patch.dict(sys.modules, {k: None for k in ('runtime', 'unicorn', 'guest_exec', 'clocks')}):
             with patch('ctypes.CDLL', side_effect=AssertionError('unexpected DLL load')):

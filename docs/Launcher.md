@@ -128,9 +128,39 @@ $set = 'target/macos-metal/reference'
 .\congeal.cmd run --gpu 4060 --metal-manifest "$set/manifest.json" --manifest-sha256 $env:TRUSTED_MANIFEST_SHA256 --report target/guest-msl3.json --frame target/guest-msl3.png "$set/MetalGuest" -- 3.0
 ```
 
-The launcher verifies the manifest, each library digest, MSL version and AIR target before starting the guest. The runtime selects a library using the SHA-256 of the requested source, exact language version and fast-math flag. A miss stops execution. The current manifest schema has no field for macro definitions, so requests with nonempty macros cannot use this mode. The Windows compiler and disk cache are never used to fill a missing variant. The launcher rejects `--msl23` and `--retry-optimization` in this mode. These checks rely on a trusted build to associate each source with the right binary.
+The launcher verifies the manifest, each library digest, MSL version and AIR target before starting the guest. It selects a library using the SHA-256 of the requested source, exact language version and fast-math flag. Schema 2 also supports `macroSha256`, the SHA-256 of the sorted UTF-8 definition arguments joined by one NUL byte. Schema 1 and entries without that field match only requests with no macros. Reports count `manifestHits` and `manifestMisses`. A miss stops execution without consulting the Windows compiler or disk cache. The launcher rejects `--msl23` and `--retry-optimization` in this mode. These checks rely on a trusted build to associate each source with the right binary.
 
 The tested Xcode 16.4 set produced the same 1920 × 1080 image with MSL 2.3 and 3.0 through this CLI. The [independent guest test](../tests/xcode_guest.py) checks the GPU version word and all pixels. The local Windows 1.2 tools could compile the 2.3 variant from source. This setup provides no general MSL 3.0 source compiler on Windows.
+
+### Capturing and compiling runtime requests
+
+Enable `--capture-msl NEW_DIR` only for trusted code that you have permission to save and compile. **The capture directory contains the exact guest shader sources and macro values. Keep it private.** Capture is off by default. Use new local directories outside app bundles and keep reports and frames outside the capture. The tools add ignore rules and do not transfer any files. The ordinary report contains only counts, byte size and the SHA-256 of `requests.json` in `metalCapture`.
+
+Build the [demo bundle](#independent-smoke-test) and run the following on Windows. This example captures three requests in the CLI child, compiles the two distinct variants, and launches the same worker directly with the resulting manifest.
+
+```powershell
+$app = 'target/guest-compute/Compute Demo.app'
+.\congeal.cmd run --gpu 4060 --cli --capture-msl target/requests --report target/requests-run.json $app -- TMacro
+$capture = (Get-Content -Raw target/requests-run.json | ConvertFrom-Json).metalCapture
+$build = python -I -B tools/compile_requests.py target/requests/requests.json --sha256 $capture.sha256 --out target/compiled
+if ($LASTEXITCODE) { throw 'Offline compilation failed' }
+$digest = ($build | ConvertFrom-Json).sha256
+.\congeal.cmd run --gpu 4060 --metal-manifest target/compiled/manifest.json --manifest-sha256 $digest --report target/replay.json $app -- TMacro
+```
+
+Capture records the original language request before compilation, even on a frontend error or with the optional 2.3 ceiling. Only requests reached by the process tree are available. A request set must contain 1–512 variants. The limits are 4 MiB per source and 128 MiB of unique source data. The [offline builder](../tools/compile_requests.py) verifies the index and all sources before running a compiler. It shares the launcher's target, language, fast-math, preprocessor and implicit standard library settings. Failed compilation leaves no manifest.
+
+For an unavailable language version, the same script can run in a trusted checkout with Xcode and Python 3 on macOS. Transfer the private directory separately, supply the index digest from the original run and bring the compiled directory back with a trusted copy of the printed manifest digest. To reuse previously verified binaries, add `--reuse PATH/manifest.json --reuse-sha256 DIGEST`. Only exact variants are reused. No guest executable rebuild is required.
+
+```sh
+python3 -I -B tools/compile_requests.py private/requests.json --sha256 "$CAPTURE_SHA256" --out compiled
+```
+
+The [integration test](../tests/guest_requests.py) uses the Xcode set above and the demo bundle. It checks five GPU buffer readbacks, including implicit standard library declarations. With Windows tools 1.2, MetalGuest exited 11 when compiling MSL 3.0. Reusing the matching Xcode library and disabling the local compiler reproduced the full reference frame. A 2.3 request against that 3.0-only set failed before dispatch.
+
+```powershell
+python -I -B tests/guest_requests.py --manifest "$set/manifest.json" --manifest-sha256 $env:TRUSTED_MANIFEST_SHA256 --gpu 4060
+```
 
 ### Libraries shipped with an application
 

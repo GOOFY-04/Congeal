@@ -25,11 +25,11 @@ def compiler_directory():
     return Path(os.environ.get('RM_METAL_BIN', default))
 
 
-def _cache_dir(value):
+def local_directory(value, name='RM_METALLIB_CACHE'):
     path = Path(value)
     require(
         path.is_absolute() and not path.drive.startswith('\\\\') and not value.startswith('//'),
-        'RM_METALLIB_CACHE requires an absolute local directory',
+        name + ' requires an absolute local directory',
     )
     if os.name == 'nt':
         import ctypes
@@ -39,13 +39,17 @@ def _cache_dir(value):
             require(
                 not candidate.drive.startswith('\\\\')
                 and ctypes.windll.kernel32.GetDriveTypeW(candidate.anchor) in (2, 3, 6),
-                'RM_METALLIB_CACHE requires a local drive',
+                name + ' requires a local drive',
             )
 
         local(path)
         path = path.resolve()
         local(path)
     return path
+
+
+def _cache_dir(value):
+    return local_directory(value)
 
 
 @lru_cache(maxsize=8)
@@ -182,6 +186,33 @@ def macro_definitions(vm, dictionary):
     return tuple(sorted(result))
 
 
+def macro_digest(definitions):
+    return hashlib.sha256(b'\0'.join(s.encode() for s in definitions)).hexdigest()
+
+
+def preinclude(source):
+    if (re.search(rb'^\s*#\s*(include|import)\s*[<"]metal_stdlib[>"]', source, re.M)
+            or not re.search(rb'\b(kernel|vertex|fragment|metal)\b', source)):
+        return None
+    if re.search(rb'\busing\s+namespace\s+metal\s*;', source):
+        return 'metal_stdlib'
+    return 'online-stdlib-v1.h'
+
+
+def compile_flags(source, version, fast, definitions, optimization=None):
+    header = preinclude(source)
+    standard = ('-std=macos-metal' if int(version.split('.')[0]) < 3 else '-std=metal') + version
+    return [standard, '-target', TARGET, *definitions, *(['-include', header] if header else []),
+            *(optimization.split() if optimization else []), '-ffast-math' if fast else '-fno-fast-math',
+            '-c', 'shader.metal', '-o', 'shader.air']
+
+
+def write_source(directory, source):
+    if preinclude(source) == 'online-stdlib-v1.h':
+        (directory/'online-stdlib-v1.h').write_bytes(b'#include <metal_stdlib>\nusing namespace metal;\n')
+    (directory/'shader.metal').write_bytes(source)
+
+
 def compile_library(vm, device, source, options, error, optimization=None):
     requested = options.get('languageVersion', 0) or 0x20003
     # Opt-in compatibility experiment. No edits to the original source.
@@ -192,7 +223,6 @@ def compile_library(vm, device, source, options, error, optimization=None):
     if definitions is None:
         definitions = macro_definitions(vm, options.get('preprocessorMacros'))
     require(0 < len(source) <= 4 << 20, 'bad MSL input size')
-    tag = ('-std=macos-metal' if major < 3 else '-std=metal') + f'{major}.{minor}'
     record = dict(
         version=f'{major}.{minor}',
         bytes=len(source),
@@ -211,8 +241,6 @@ def compile_library(vm, device, source, options, error, optimization=None):
     record['requestedVersion'] = f'{requested >> 16}.{requested & 65535}'
     if v != requested:
         record['compatibilityMode'] = True
-    tool = compiler_directory()
-    require(tool.is_absolute(), 'expected absolute Metal tool directory')
     require(major in (1, 2, 3, 4) and minor <= 9, 'invalid MSL version')
     if optimization:
         require(optimization in OPTIMIZATIONS, 'unknown optimization')
@@ -220,42 +248,34 @@ def compile_library(vm, device, source, options, error, optimization=None):
     key = (record['sha256'], v, fast, optimization)
     if definitions:
         record['macroCount'] = len(definitions)
-        record['macroSha256'] = hashlib.sha256(b'\0'.join(s.encode() for s in definitions)).hexdigest()
+        record['macroSha256'] = macro_digest(definitions)
         key += (record['macroSha256'],)
+    capture = getattr(vm, 'msl_capture', None)
+    if capture is not None and not optimization:
+        capture.add(source, record['requestedVersion'], fast, definitions)
     if getattr(vm, 'manifest_cache', None) is not None:
         # The selected manifest is authoritative for this run. Never fall
         # through to the local compiler or a different cached variant.
-        require(key in vm.manifest_cache, 'no exact precompiled Metal library for request')
+        if key not in vm.manifest_cache:
+            record['manifestMiss'] = True
+            raise ValueError('no exact precompiled Metal library for request')
         record['manifestHit'] = True
         vm.msl_cache[key] = vm.manifest_cache[key]
     # Metal's online frontend supplies standard declarations to source-only
     # kernels. The offline Windows frontend needs an explicit pre-include.
     # Keep both the guest source and its digest intact. Include flags are
     # part of the on-disk cache key.
-    implicit = (not re.search(rb'^\s*#\s*(include|import)\s*[<"]metal_stdlib[>"]', source, re.M)
-                and re.search(rb'\b(kernel|vertex|fragment|metal)\b', source) is not None)
-    prelude = 'metal_stdlib'
-    if implicit and not record.get('manifestHit'):
-        record['implicitStdlib'] = True
-        if not re.search(rb'\busing\s+namespace\s+metal\s*;', source):
-            prelude = 'online-stdlib-v1.h'
-    commands = (
-        [
-            tool / 'metal.exe',
-            tag,
-            '-target',
-            TARGET,
-            *definitions,
-            *(['-include', prelude] if implicit else []),
-            *(optimization.split() if optimization else []),
-            '-ffast-math' if fast else '-fno-fast-math',
-            '-c',
-            'shader.metal',
-            '-o',
-            'shader.air',
-        ],
-        [tool / 'metallib.exe', 'shader.air', '-o', 'shader.metallib'],
-    )
+    commands = ()
+    if not record.get('manifestHit'):
+        tool = compiler_directory()
+        require(tool.is_absolute(), 'expected absolute Metal tool directory')
+        flags = compile_flags(source, record['version'], fast, definitions, optimization)
+        if '-include' in flags:
+            record['implicitStdlib'] = True
+        commands = (
+            [tool / 'metal.exe', *flags],
+            [tool / 'metallib.exe', 'shader.air', '-o', 'shader.metallib'],
+        )
     directory = os.environ.get('RM_METALLIB_CACHE')
     entry = None
     if directory:
@@ -274,11 +294,9 @@ def compile_library(vm, device, source, options, error, optimization=None):
         record['diskCacheHit'] = data is not None
     compiled = data is None
     if compiled:
+        require(commands, 'missing compiler for Metal request')
         with tempfile.TemporaryDirectory(prefix='reverse-molten-') as temp:
-            src = Path(temp) / 'shader.metal'
-            if prelude != 'metal_stdlib':
-                (src.parent / prelude).write_bytes(b'#include <metal_stdlib>\nusing namespace metal;\n')
-            src.write_bytes(source)
+            write_source(Path(temp), source)
             for cmd in commands:
                 result = subprocess.run(
                     cmd,

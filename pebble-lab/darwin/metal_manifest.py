@@ -32,14 +32,15 @@ def load(path, expected):
     """Only the host selects the manifest and its digest.
 
     Source filenames in a manifest are informational and are never opened.
-    The guest selects a library by source bytes, version and math mode only.
+    Version 2 can also bind an exact set of preprocessor definitions.
     """
     path = Path(path).resolve(strict=True)
     require(path.is_file() and 0 < path.stat().st_size <= 2 << 20, 'invalid manifest size')
     raw = path.read_bytes()
     require(sha256(raw).hexdigest() == expected.lower(), 'Metal manifest digest mismatch')
     doc = json.loads(raw)
-    require(isinstance(doc, dict) and doc.get('schema') == 1 and doc.get('target') == TARGET,
+    require(isinstance(doc, dict) and type(doc.get('schema')) is int and doc['schema'] in (1, 2)
+            and doc.get('target') == TARGET,
             'unsupported Metal manifest')
     rows = doc.get('libraries')
     require(isinstance(rows, list) and 1 <= len(rows) <= 512, 'invalid Metal manifest entries')
@@ -54,6 +55,10 @@ def load(path, expected):
                 'invalid Metal compiler options')
         major, minor = map(int, version.split('.'))
         key = (source, (major << 16) | minor, fast, None)
+        if 'macroSha256' in row:
+            require(doc['schema'] == 2 and isinstance(row['macroSha256'], str)
+                    and re.fullmatch('[a-f0-9]{64}', row['macroSha256']), 'invalid Metal macro digest')
+            key += (row['macroSha256'],)
         require(key not in cache, 'duplicate Metal library key')
         name = row.get('file')
         require(isinstance(name, str) and re.fullmatch(r'[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,200}\.metallib', name),

@@ -123,6 +123,7 @@ def counters(vm):
         macroRequests=sum(bool(r.get('macroCount')) for r in vm.compilations),
         acceptedLibraries=sum(r['accepted'] for r in vm.compilations),
         manifestHits=sum(bool(r.get('manifestHit')) for r in vm.compilations),
+        manifestMisses=sum(bool(r.get('manifestMiss')) for r in vm.compilations),
         distinctSources=len({r['sha256'] for r in vm.compilations}),
         implicitStdlib=sum(bool(r.get('implicitStdlib')) for r in vm.compilations),
         versionFallbacks=sum(bool(r.get('compatibilityMode')) for r in vm.compilations),
@@ -332,10 +333,14 @@ class Launcher:
             with options.backend.open('rb') as binary:
                 self.report['backendSha256'] = hashlib.file_digest(binary, 'sha256').hexdigest()
         self.manifest_cache = None
+        self.msl_capture = None
         if options.metal_manifest is not None:
             from metal_manifest import load
             self.manifest_cache = load(options.metal_manifest, options.manifest_sha256)
             self.report['metalManifestSha256'] = options.manifest_sha256.lower()
+        if options.capture_msl is not None:
+            from metal_requests import Capture
+            self.msl_capture = Capture(options.capture_msl)
         self.stop = None
 
     def libraries(self, path, image):
@@ -378,6 +383,7 @@ class Launcher:
                             deadline=self.deadline, msl_ceiling=0x20003 if options.msl23 else None,
                             retry=options.retry_optimization)
             vm.manifest_cache = self.manifest_cache
+            vm.msl_capture = self.msl_capture
             vm.pipeline.cache_capacity = options.compute_cache_size
             if options.profile_blocks:
                 from slice_clock import BlockProfile
@@ -482,6 +488,11 @@ class Launcher:
             return 124 if self.stop and self.stop['kind'] == 'GuestTimeout' else 125
         finally:
             self.report['elapsedSeconds'] = round(time.monotonic()-self.started, 3)
+            if self.msl_capture is not None:
+                summary = self.report['metalCapture'] = self.msl_capture.finish()
+                if not self.options.quiet:
+                    print('Congeal | captured', summary['requests'], 'Metal requests | SHA256',
+                          summary['sha256'], file=sys.stderr)
             for item in self.report['processes']:
                 if item.get('deviceRequests') or item.get('deviceEnumerations'):
                     print('Congeal | %s | %d submissions | %d dispatches | %d draws | %d presents' % (
@@ -535,7 +546,9 @@ def parser():
             c.add_argument('--texture-handles', type=int, default=1024,
                            help='maximum live textures plus views (default 1024)')
             c.add_argument('--msl23', action='store_true', help='opt in to an MSL 2.3 language ceiling')
-            c.add_argument('--metal-manifest', type=Path, help='resolve MSL only from a trusted Xcode manifest')
+            c.add_argument('--capture-msl', type=Path, metavar='NEW_DIR',
+                           help='save private source bytes and macro definitions for offline compilation')
+            c.add_argument('--metal-manifest', type=Path, help='resolve MSL only from a trusted offline manifest')
             c.add_argument('--manifest-sha256', help='expected digest of the selected Metal manifest')
             c.add_argument('--retry-optimization', action='store_true', help='retry failed pipelines at other optimization levels')
             c.add_argument('--quiet', action='store_true', help='suppress guest console text')
@@ -620,6 +633,11 @@ def main(argv=None, *, observer=None):
                 'supply --metal-manifest and --manifest-sha256 together')
         require(opts.metal_manifest is None or not (opts.msl23 or opts.retry_optimization),
                 'a Metal manifest requires the exact language and optimization settings')
+        if opts.capture_msl is not None:
+            from metal_requests import checked_directory
+            cap = checked_directory(opts.capture_msl)
+            require(not any(path and path.resolve().is_relative_to(cap) for path in (opts.report, opts.frame)),
+                    'keep reports and frames outside the capture')
         require(len(guest) <= 255 and sum(len(x.encode())+1 for x in guest) <= 128 << 10,
                 'too many argument bytes')
         for output, suffix in ((opts.report, '.json'), (opts.frame, '.png')):

@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'pebble-lab/darwin'))
 import msl  # noqa: E402
 import metal_manifest  # noqa: E402
+import metal_requests  # noqa: E402
 
 
 def fixture(serial):
@@ -104,11 +105,19 @@ class CacheTest(unittest.TestCase):
         source = msl.hashlib.sha256(self.source).hexdigest()
         row = dict(sha256=source, librarySha256=msl.hashlib.sha256(data).hexdigest(),
                    version='3.0', fastMath=True, file='test.metallib')
-        def load(rows, digest=None):
-            raw = json.dumps(dict(schema=1, target=msl.TARGET, libraries=rows)).encode()
+        def load(rows, digest=None, schema=1):
+            raw = json.dumps(dict(schema=schema, target=msl.TARGET, libraries=rows)).encode()
             file.write_bytes(raw)
             return metal_manifest.load(file, digest or msl.hashlib.sha256(raw).hexdigest())
         self.assertEqual(load([row]), {(source, 0x30000, True, None): data})
+        macro = dict(row, macroSha256=msl.macro_digest(('-DSCALE=1',)))
+        with self.assertRaisesRegex(ValueError, 'macro digest'):
+            load([macro])
+        with self.assertRaisesRegex(ValueError, 'macro digest'):
+            load([dict(row, macroSha256='invalid')], schema=2)
+        self.assertEqual(load([row, macro], schema=2),
+                         {(source, 0x30000, True, None): data,
+                          (source, 0x30000, True, None, macro['macroSha256']): data})
         with self.assertRaisesRegex(ValueError, 'manifest digest'):
             load([row], 'f'*64)
         with self.assertRaisesRegex(ValueError, 'duplicate'):
@@ -176,8 +185,66 @@ class CacheTest(unittest.TestCase):
         vm.manifest_cache = {(msl.hashlib.sha256(self.source).hexdigest(), 0x20003, True, None): fixture(9)}
         with self.assertRaisesRegex(ValueError, 'no exact precompiled'):
             self.build(vm, preprocessorMacros=1)
+        self.assertTrue(vm.compilations[-1]['manifestMiss'])
+        key, = vm.manifest_cache
+        vm.manifest_cache[key+(msl.macro_digest(('-DCHOICE=1',)),)] = fixture(19)
+        with patch.dict(os.environ, RM_METAL_BIN='unavailable'):
+            self.assertEqual(self.build(vm, preprocessorMacros=1)[0], fixture(19))
+        table['CHOICE'] = '2'
+        with self.assertRaisesRegex(ValueError, 'no exact precompiled'):
+            self.build(vm, preprocessorMacros=1)
         self.assertFalse(self.calls)
         self.assertFalse(self.cache.exists())
+
+    def test_capture_before_ceiling_and_retry(self):
+        vm = guest()
+        dest = self.bin.parent/'private'
+        vm.msl_capture = metal_requests.Capture(dest)
+        vm.msl_ceiling = 0x20003
+        definitions = ('-DCHOICE=1', '-DSCALE=(2 + 1)')
+        for opt in (None, None, '-O3'):
+            self.build(vm, optimization=opt, languageVersion=0x30000, macroDefinitions=definitions)
+        self.build(vm, languageVersion=0x30000, fastMathEnabled=False)
+        self.build(vm, languageVersion=0x20003)
+        summary = vm.msl_capture.finish()
+        self.assertEqual((summary['sources'], summary['bytes'], summary['requests']), (1, len(self.source), 3))
+        self.assertEqual(len(list(dest.glob('*.metal'))), 1)
+        index = dest/'requests.json'
+        self.assertNotIn(self.source, index.read_bytes())
+        requests = metal_requests.read_requests(index, summary['sha256'])
+        digest = msl.hashlib.sha256(self.source).hexdigest()
+        key = (digest, 0x30000, True, None, msl.macro_digest(definitions))
+        self.assertEqual(set(requests), {key, (digest, 0x30000, False, None), (digest, 0x20003, True, None)})
+        self.assertEqual(requests[key][0]['definitions'], list(definitions))
+        self.assertEqual(requests[key][1], self.source)
+        with self.assertRaisesRegex(ValueError, 'index digest'):
+            metal_requests.read_requests(index, 'f'*64)
+        (dest/(digest+'.metal')).write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'source digest'):
+            metal_requests.read_requests(index, summary['sha256'])
+        with self.assertRaisesRegex(ValueError, 'new directory'):
+            metal_requests.Capture(dest)
+
+    def test_capture_limits(self):
+        for opts in (('23', True, []), ('2.3', 1, []), ('3.0', False, ['-include']),
+                     ('3.0', True, ['-DB=1', '-DA=0']), ('2.3', True, ['-DA=1', '-DA=2']),
+                     ('3.0', False, ['-DA=x\\']), ('3.0', False, ['-DA=\n']),
+                     ('3.0', False, ['@file']), ('3.0', False, ['-DA=1']*129)):
+            with self.assertRaises(ValueError):
+                metal_requests.validate(*opts)
+        with self.assertRaisesRegex(ValueError, 'new directory'):
+            metal_requests.Capture(self.bin.parent/'bad.app'/'private')
+        dest = self.bin.parent/'bounded'
+        cap = metal_requests.Capture(dest)
+        with patch.object(metal_requests, 'MAX_BYTES', 2), patch.object(metal_requests, 'MAX_ENTRIES', 2):
+            cap.add(b'ab', '3.0', True, ())
+            with self.assertRaisesRegex(ValueError, 'budget'):
+                cap.add(b'c', '3.0', True, ())
+            cap.add(b'ab', '3.0', False, ())
+            with self.assertRaisesRegex(ValueError, 'too many'):
+                cap.add(b'ab', '2.3', False, ())
+            digest = cap.finish()['sha256']
+            self.assertEqual(len(metal_requests.read_requests(dest/'requests.json', digest)), 2)
 
     def test_absolute_local_directory(self):
         for invalid in ('relative/path', r'\\server\share\cache'):
