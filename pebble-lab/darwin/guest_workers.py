@@ -15,6 +15,7 @@ class Job:
     queue: int = 0
     group: int = 0
     waiter: int = 0
+    barrier: bool = False
 
 
 class GuestWorkers:
@@ -92,7 +93,8 @@ class GuestWorkers:
 
     def reap(self, thread):
         require(thread.ident not in self.running and not thread.pools and not thread.copy_stack
-                and not thread.metal_stack and not thread.releasing, 'unfinished guest callback')
+                and not thread.metal_stack and not thread.releasing and not thread.once_stack,
+                'unfinished guest callback')
         self.idle.append(thread)
         if self.work:
             self._kick()

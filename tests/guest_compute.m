@@ -48,6 +48,13 @@ extern void dispatch_async_f(id, void *, DispatchFunction);
 extern void dispatch_sync_f(id, void *, DispatchFunction);
 extern void dispatch_group_async_f(id, id, void *, DispatchFunction);
 extern void dispatch_group_notify_f(id, id, void *, DispatchFunction);
+extern void dispatch_barrier_async(id, void (^)(void));
+extern void dispatch_barrier_sync(id, void (^)(void));
+extern void dispatch_barrier_async_f(id, void *, DispatchFunction);
+extern void dispatch_barrier_sync_f(id, void *, DispatchFunction);
+extern void dispatch_once(Size *, void (^)(void));
+extern void dispatch_once_f(Size *, void *, DispatchFunction);
+extern void swift_once(Size *, DispatchFunction, void *);
 
 __attribute__((objc_root_class))
 @interface NSString
@@ -547,6 +554,71 @@ static int descriptor_compute(id dev);
 
 static void increment(void *context) {
     ++*(unsigned *)context;
+}
+
+static Size onceDevice, onceNested, onceSwift;
+
+static int once_compute(id dev) {
+    id q = dispatch_queue_create("tasks", &_dispatch_queue_attr_concurrent);
+    id global = dispatch_get_global_queue(0, 0);
+    id resume = dispatch_semaphore_create(0), arrived = dispatch_semaphore_create(0);
+    id end = dispatch_semaphore_create(0);
+    __block unsigned done = 0, failed = 0, stage = 0;
+    __block int result = -1;
+    unsigned counter = 0;
+    unsigned *count = &counter;
+    dispatch_async(q, ^{
+        dispatch_once(&onceDevice, ^{
+            dispatch_once_f(&onceNested, count, increment);
+            dispatch_semaphore_signal(arrived);
+            if (dispatch_semaphore_wait(resume, ~0ul)) ++failed;
+            result = descriptor_compute(dev);
+            swift_once(&onceSwift, increment, count);
+        });
+        if (onceDevice != ~0ul || result || *count != 2) ++failed;
+        ++done;
+    });
+    if (dispatch_semaphore_wait(arrived, dispatch_time(0, 1000000000l))) return 172;
+    dispatch_async(q, ^{
+        dispatch_semaphore_signal(arrived);
+        // The Swift ABI passes the same predicate with reversed callback
+        // and context arguments. No initializer may publish early.
+        swift_once(&onceDevice, increment, count);
+        if (onceDevice != ~0ul || result || *count != 2) ++failed;
+        ++done;
+    });
+    if (dispatch_semaphore_wait(arrived, dispatch_time(0, 1000000000l))) return 173;
+    dispatch_barrier_async(q, ^{
+        if (done != 2 || stage || failed) ++failed;
+        stage = 1;
+    });
+    dispatch_async(q, ^{
+        if (stage != 1) ++failed;
+        stage = 2;
+    });
+    if (counter != 1 || done || failed || stage || onceDevice == ~0ul) return 174;
+    dispatch_semaphore_signal(resume);
+    dispatch_barrier_sync(q, ^{
+        if (stage != 2 || failed || result) ++failed;
+        stage = 3;
+    });
+    if (failed || stage != 3 || counter != 2) return 175;
+    dispatch_once(&onceDevice, ^{ ++failed; });
+    dispatch_once_f(&onceSwift, &counter, increment);
+    swift_once(&onceNested, increment, &counter);
+    dispatch_barrier_async_f(q, &counter, increment);
+    dispatch_barrier_sync_f(q, &counter, increment);
+    if (failed || counter != 4) return 176;
+    // Global queues treat a barrier as an ordinary submission. The
+    // synchronous job must be able to wake this already-running block.
+    dispatch_async(global, ^{
+        if (dispatch_semaphore_wait(resume, dispatch_time(0, 2000000000l))) ++failed;
+        dispatch_semaphore_signal(end);
+    });
+    dispatch_barrier_sync(global, ^{ dispatch_semaphore_signal(resume); });
+    if (dispatch_semaphore_wait(end, ~0ul) || failed) return 177;
+    dispatch_release(q); dispatch_release(resume); dispatch_release(arrived); dispatch_release(end);
+    return 0;
 }
 
 static int queue_compute(id dev) {
@@ -1266,6 +1338,7 @@ int main(int argc, const char **argv) {
         if (argv[1][1] == 'D') return descriptor_compute(dev);
         if (argv[1][1] == 'P') return callback_compute(dev);
         if (argv[1][1] == 'Q') return queue_compute(dev);
+        if (argv[1][1] == 'O') return once_compute(dev);
         if (argv[1][1] == 'A') return managed_alias(dev);
         if (argv[1][1] == 'G') return threadgroups(dev);
         if (argv[1][1] == 'R') return reduction_order(dev);

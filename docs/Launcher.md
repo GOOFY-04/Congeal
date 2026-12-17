@@ -164,7 +164,11 @@ The general launcher supports C [Dispatch queues](https://github.com/swiftlang/s
 
 Serial queues preserve FIFO order across waits. A group can be entered manually or by a submitted job. Its last leave wakes all unexpired waiters and enqueues notifications once, even if another thread immediately reuses the group. An empty group accepts a notification immediately. Group waits use the same deadlines as semaphore waits.
 
-Dispatch jobs share one guest CPU with other work. Up to four reusable guest stacks are available for Dispatch, separately from the Metal completion workers. Synchronous submissions also use a worker stack. The pool accepts 256 outstanding jobs including pending notifications. Code that blocks the entire pool waiting for another job can stall. The C interface does not implement main-queue servicing, custom queue attributes, priorities, targets or barriers.
+On private concurrent queues, `dispatch_barrier_async` and `dispatch_barrier_sync` (including their function variants) wait for earlier work to finish and exclude later jobs until the barrier returns. Jobs waiting for a free stack count as earlier work. On global queues a barrier behaves like a regular submission. Serial queues retain FIFO ordering.
+
+The general launcher shares the initialization state of [Dispatch once](https://github.com/swiftlang/swift-corelibs-libdispatch/blob/main/dispatch/once.h) and the [Darwin Swift once ABI](https://github.com/swiftlang/swift/blob/main/stdlib/public/runtime/Once.cpp). The initializer runs on the caller's stack. Other guest threads wait until it returns and the launcher writes the completed predicate. The ARM64 test blocks a Metal initializer, waits from a second thread through the Swift entry point and checks the result behind a barrier.
+
+Dispatch jobs share one guest CPU with other work. Up to four reusable guest stacks are available for Dispatch, separately from the Metal completion workers. Synchronous submissions also use a worker stack. The pool accepts 256 outstanding jobs including pending notifications. Code that blocks the entire pool waiting for another job can stall. The C interface does not implement main-queue servicing, custom queue attributes, priorities or targets.
 
 The process report records `dispatchQueueJobs` and `pendingDispatchJobs` without queue labels. The ARM64 queue test submits 15 jobs, exercises four blocked workers, releases queues with work outstanding and verifies a compute readback from a serial job. Both direct and forked launches run this test.
 

@@ -170,7 +170,7 @@ class SchedulerTests(unittest.TestCase):
         run('dispatch_group_notify', group, serial, 17)
         self.assertEqual(queues.running[2][0].argument, 17)
         run('dispatch_group_leave', group, 0)
-        self.assertFalse(queues.serial[serial])
+        self.assertFalse(vm.handle(serial, 'OS_dispatch_queue')['waiting'])
         vm.ref(group, -1)
         self.assertNotIn(group, vm.objects)
 
@@ -190,8 +190,67 @@ class SchedulerTests(unittest.TestCase):
         run('dispatch_async_f', serial, 0, CODE)
         with self.assertRaisesRegex(ValueError, 'too many'):
             run('dispatch_async_f', serial, 0, CODE)
-        self.assertEqual((queues.pending, len(queues.serial[serial])), (2, 1))
+        self.assertEqual((queues.pending, len(queues.vm.handle(serial, 'OS_dispatch_queue')['waiting'])), (2, 1))
         self.assertEqual(queues.vm.objects[serial][2], 3)
+
+    def test_shared_once_waits_for_initializer_and_restores_link(self):
+        vm = SchedulerGuest()
+        s = vm.scheduler
+        vm.abi.get = vm.extension.get
+        vm.extension.symbols['_lab_once_return'] = CODE+80
+        vm.uc.reg_write(LR, RETURN)
+        self.assertIsNone(s.call('swift_once', LEFT, CODE+64, 0x45, 0))
+        self.assertEqual(vm.uc.reg_read(X0), 0x45)
+        self.assertEqual(vm.uc.reg_read(LR), CODE+80)
+        with self.assertRaisesRegex(ValueError, 'recursive'):
+            s.call('dispatch_once_f', LEFT, 0, CODE+64, 0)
+        worker = s.start(CODE, 0)
+        s.ready.popleft()
+        s.current = worker
+        s.call('dispatch_once_f', LEFT, 0, CODE+64, 0)
+        self.assertTrue(worker.wait)
+        self.assertEqual(vm.abi.get(LEFT), 0)
+        s.current = s.main
+        s.call('lab_once_return', 0, 0, 0, 0)
+        self.assertEqual(vm.abi.get(LEFT), (1 << 64)-1)
+        self.assertEqual(vm.uc.reg_read(LR), RETURN)
+        self.assertFalse(worker.wait)
+        self.assertFalse(s.once)
+        self.assertEqual(s.ready.popleft(), worker)
+        self.assertEqual(s.call('dispatch_once_f', LEFT, 0, CODE+64, 0), 0)
+        with self.assertRaisesRegex(ValueError, 'predicate'):
+            s.call('swift_once', LEFT+1, CODE+64, 0, 0)
+
+    def test_barrier_cannot_overtake_runnable_jobs(self):
+        queues = self.dispatch_queues()
+        run = queues.dispatch
+        queues.concurrent_attr = 8
+        p = run('dispatch_queue_create', 0, 8)
+        state = queues.vm.handle(p, 'OS_dispatch_queue')
+        for i in range(6):
+            run('dispatch_async_f', p, i, CODE)
+        with self.assertRaisesRegex(ValueError, 'recursive Dispatch barrier'):
+            queues.threads.current = queues.threads.threads[2]
+            run('dispatch_barrier_sync_f', p, 88, CODE)
+        queues.threads.current = queues.threads.main
+        run('dispatch_barrier_async_f', p, 6, CODE)
+        run('dispatch_async_f', p, 7, CODE)
+        self.assertEqual(state['active'], 6)
+        self.assertEqual([job.argument for job in queues.work], [4, 5])
+        self.assertEqual([job.argument for job in state['waiting']], [6, 7])
+        for worker in list(queues.running):
+            queues.finished(queues.running.pop(worker)[0])
+        self.assertFalse(state['barrier'])
+        for i in range(2):
+            queues.finished(queues.work.popleft())
+        self.assertTrue(state['barrier'])
+        self.assertEqual([job.argument for job in queues.work], [6])
+        queues.finished(queues.work.popleft())
+        self.assertFalse(state['barrier'])
+        self.assertEqual([job.argument for job in queues.work], [7])
+        queues.finished(queues.work.popleft())
+        self.assertFalse(state['active'])
+        self.assertEqual(queues.vm.objects[p][2], 1)
 
     def test_dispatch_timebase_and_saturation(self):
         vm = SchedulerGuest()

@@ -100,7 +100,8 @@ class DispatchData:
             if b or a not in (0, 2, (1 << 64)-2, (1 << 64)-32768, 9, 17, 21, 25, 33):
                 return 0
             if a not in self.queues:
-                queue = self._singleton('OS_dispatch_queue', dict(label='global', qos=a, concurrent=True, dispatch=True))
+                queue = self._singleton('OS_dispatch_queue', dict(label='global', qos=a, concurrent=True,
+                                                                 dispatch=True, global_queue=True))
                 self.queues[a] = queue
             return self.queues[a]
         if name in ('dispatch_retain', 'dispatch_release'):

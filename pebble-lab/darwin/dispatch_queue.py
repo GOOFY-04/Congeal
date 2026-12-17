@@ -8,7 +8,8 @@ from image import require
 
 QUEUE = 'OS_dispatch_queue'
 GROUP = 'OS_dispatch_group'
-SUBMISSIONS = {'dispatch_async', 'dispatch_sync', 'dispatch_group_async', 'dispatch_group_notify'}
+SUBMISSIONS = {'dispatch_async', 'dispatch_sync', 'dispatch_group_async', 'dispatch_group_notify',
+               'dispatch_barrier_async', 'dispatch_barrier_sync'}
 
 
 class DispatchQueues(GuestWorkers):
@@ -23,7 +24,6 @@ class DispatchQueues(GuestWorkers):
         if '__dispatch_queue_attr_concurrent' in self.vm.image.binds.values():
             self.concurrent_attr = self.vm.alloc(8)
             stubs['__dispatch_queue_attr_concurrent'] = self.concurrent_attr
-        self.serial = {}
 
     def _enter(self, ptr):
         group = self.vm.handle(ptr, GROUP)
@@ -52,24 +52,37 @@ class DispatchQueues(GuestWorkers):
         return started
 
     def _submit(self, job):
-        if not self.vm.handle(job.queue, QUEUE)['concurrent']:
-            if job.queue in self.serial:
-                self.serial[job.queue].append(job)
-                return False
-            self.serial[job.queue] = deque()
-        return self.enqueue(job)
+        state = self.vm.handle(job.queue, QUEUE)
+        if state.get('global_queue'):
+            return self.enqueue(job)
+        state['waiting'].append(job)
+        return self._drain(state)
+
+    def _drain(self, state):
+        # Include runnable work that has not acquired a worker yet. A
+        # barrier cannot overtake an earlier job waiting for a stack.
+        started = False
+        waiting = state['waiting']
+        while waiting and not state['barrier']:
+            if state['active'] and (not state['concurrent'] or waiting[0].barrier):
+                break
+            job = waiting.popleft()
+            state['active'] += 1
+            state['barrier'] = job.barrier
+            started |= self.enqueue(job)
+        return started
 
     def finished(self, job):
         if job.group:
             self._leave(job.group)
         if job.waiter:
             require(self.threads.wake(('dispatch_sync', job.waiter)), 'lost synchronous dispatch waiter')
-        if job.queue in self.serial:
-            waiting = self.serial[job.queue]
-            if waiting:
-                self.work.append(waiting.popleft())
-            else:
-                del self.serial[job.queue]
+        state = self.vm.handle(job.queue, QUEUE)
+        if not state.get('global_queue'):
+            require(state['active'] and state['barrier'] == job.barrier, 'invalid Dispatch completion')
+            state['active'] -= 1
+            state['barrier'] = False
+            self._drain(state)
         self.vm.ref(job.queue, -1)
 
     def _schedule(self, op, args):
@@ -88,10 +101,12 @@ class DispatchQueues(GuestWorkers):
             return self.vm.callbacks.call(op, queue, argument, 0, 0)
         require(state.get('dispatch'), 'expected a C dispatch queue')
         require(self.pending < self.MAX_PENDING, 'too many outstanding Dispatch jobs')
-        sync = kind == 'dispatch_sync'
+        sync = kind in ('dispatch_sync', 'dispatch_barrier_sync')
+        barrier = kind.startswith('dispatch_barrier_') and not state.get('global_queue')
         caller = self.threads.current.ident
-        if sync and not state['concurrent'] and caller in self.running:
-            require(self.running[caller][0].queue != queue, 'synchronous dispatch to active serial queue')
+        if sync and caller in self.running and self.running[caller][0].queue == queue:
+            require(state['concurrent'], 'synchronous dispatch to active serial queue')
+            require(not (barrier or state.get('barrier')), 'recursive Dispatch barrier')
         gen = None
         if kind == 'dispatch_group_async':
             self._enter(group)
@@ -104,7 +119,7 @@ class DispatchQueues(GuestWorkers):
         self.vm.ref(queue, 1)
 
         def enqueue(copied):
-            job = Job(copied, function=target, borrowed=sync, queue=queue,
+            job = Job(copied, function=target, borrowed=sync, queue=queue, barrier=barrier,
                       group=group if kind == 'dispatch_group_async' else 0,
                       waiter=caller if sync else 0)
             if gen is not None:
@@ -133,7 +148,8 @@ class DispatchQueues(GuestWorkers):
         if name == 'dispatch_queue_create':
             require(not b or b == self.concurrent_attr, 'unsupported queue attributes')
             # Queue labels are guest data. Do not expose them in traces.
-            return self.vm.obj(QUEUE, dict(label='guest', concurrent=bool(b), dispatch=True))
+            return self.vm.obj(QUEUE, dict(label='guest', concurrent=bool(b), dispatch=True,
+                                           waiting=deque(), active=0, barrier=False))
         if name == 'dispatch_group_create':
             return self.vm.obj(GROUP, dict(count=0, generation=0, notify=[]))
         if name == 'dispatch_group_enter':

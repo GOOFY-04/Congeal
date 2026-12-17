@@ -60,7 +60,7 @@ class Threads:
         pthread_mutex_lock pthread_mutex_trylock pthread_mutex_unlock usleep nanosleep
         pthread_mach_thread_np pthread_equal pthread_key_create pthread_key_delete pthread_getspecific pthread_setspecific
         pthread_mutexattr_init pthread_mutexattr_destroy pthread_mutexattr_settype
-        pthread_once lab_once_return
+        pthread_once dispatch_once dispatch_once_f swift_once lab_once_return
         pthread_rwlock_init pthread_rwlock_destroy pthread_rwlock_rdlock pthread_rwlock_tryrdlock
         pthread_rwlock_wrlock pthread_rwlock_trywrlock pthread_rwlock_unlock
     """.split()
@@ -208,22 +208,46 @@ class Threads:
     def call(self, name, a, b, c, d):
         t = self.current
         vm = self.vm
-        if name == 'pthread_once':
-            state = self.once.get(a)
+        if name in ('pthread_once', 'dispatch_once', 'dispatch_once_f', 'swift_once'):
+            # Swift and Dispatch use a pointer-sized predicate and can
+            # bypass the import once the guest observes all bits set.
+            shared = name != 'pthread_once'
+            key = (shared, a)
+            if shared:
+                require(a and not a % 8, 'invalid once predicate')
+                value = vm.abi.get(a)
+                if value == (1 << 64) - 1:
+                    return 0
+                require(not value, 'unsupported once predicate state')
+            state = self.once.get(key)
             if state == 0:
                 return 0
             if state is not None:
-                require(state != t.ident, 'recursive pthread_once')
-                self.pause('once', a)
+                require(state != t.ident, 'recursive once initialization')
+                self.pause('once', key)
                 return 0
-            self.once[a] = t.ident
-            t.once_stack.append((a, vm.uc.reg_read(LR)))
+            args = ()
+            if name == 'dispatch_once':
+                require(b, 'missing once block')
+                b, args = vm.abi.get(b+16), (b,)
+            elif name == 'dispatch_once_f':
+                b, args = c, (b,)
+            elif name == 'swift_once':
+                args = (c,)
+            require(b and not b % 4, 'invalid once function')
+            self.once[key] = t.ident
+            t.once_stack.append((key, vm.uc.reg_read(LR)))
             vm.uc.reg_write(LR, vm.extension.symbols['_lab_once_return'])
-            return vm.branch(b)
+            return vm.branch(b, *args)
         if name == 'lab_once_return':
-            require(t.once_stack, 'missing pthread_once continuation')
+            require(t.once_stack, 'missing once continuation')
             key, lr = t.once_stack.pop()
-            self.once[key] = 0
+            require(self.once.get(key) == t.ident, 'incorrect once owner')
+            if key[0]:
+                vm.abi.put(key[1], 'Q', (1 << 64) - 1)
+                del self.once[key]
+            else:
+                self.once[key] = 0
             while self.wake(('once', key)):
                 pass
             vm.uc.reg_write(LR, lr)
