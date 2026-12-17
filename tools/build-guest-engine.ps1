@@ -66,6 +66,8 @@ try {
         if ($LASTEXITCODE) { throw 'Floating-point test helper build failed' }
         python.exe -I -B tests/guest_engine.py --check-host "$stage/bin" "$stage/obj/guest_fp_host.dll"
         if ($LASTEXITCODE) { throw 'Local engine changed host FP state' }
+        python.exe -I -B tests/guest_memory.py "$stage/bin"
+        if ($LASTEXITCODE) { throw 'Local engine failed memory validation' }
     }
     python.exe -I -B tests/guest_engine.py "$stage/bin"
     if ($LASTEXITCODE) { throw 'Local engine did not match the wheel' }

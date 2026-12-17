@@ -20,6 +20,74 @@ def insert(text, function, token, snippet):
     return text[:pos] + snippet + '\n' + text[pos:]
 
 
+def data_pages(root):
+    """Let the existing JIT cache plain writable, non-executable RAM."""
+    source = root/'qemu/accel/tcg/cputlb.c'
+    t = read(source, '902fe74afe0a88d33353cebcd73c98e739835eab37d8df76b096a8aeb2a9cb0e')
+    anchor = '            } else if (cpu_physical_memory_is_clean(iotlb)) {'
+    if t.count(anchor) != 1:
+        raise SystemExit('unexpected Unicorn RAM lookup')
+    # cpu_physical_memory_is_clean() always returns true here. The bare
+    # ARM MMU also marks data as executable. Use the *actual* mapped
+    # region for owned identity-mapped RW pages. Any other page retains
+    # Unicorn's write tracking, including executable pages and snapshots.
+    t = t.replace(anchor, '''            } else if (section->mr->perms == (UC_PROT_READ | UC_PROT_WRITE) &&
+                       !section->mr->readonly && !uc->snapshot_level &&
+                       address == vaddr_page && paddr_page == vaddr_page &&
+                       paddr_page >= section->mr->addr &&
+                       paddr_page - section->mr->addr == xlat &&
+                       !(xlat & (TARGET_PAGE_SIZE - 1)) && sz >= TARGET_PAGE_SIZE &&
+                       section->mr->ram_block &&
+                       !(section->mr->ram_block->flags & RAM_PREALLOC) &&
+                       xlat < section->mr->ram_block->used_length &&
+                       section->mr->ram_block->used_length - xlat >= TARGET_PAGE_SIZE &&
+                       !tcg_uc_has_hookmem(uc->tcg_ctx) &&
+                       !HOOK_EXISTS(uc, UC_HOOK_TLB_FILL)) {
+                /* Leave write_address unchanged. Remaining TLB flags,
+                 * watchpoints and cross-page checks still apply. */
+''' + anchor)
+    # Keep valid MMU flags on a protected mapping. A forced miss on a
+    # write-only guest region must go through the data read permission test
+    # even if an earlier store populated the TLB. The recursive second
+    # half of an unaligned read suppresses duplicate observers only.
+    t = t.replace('        tn.addr_read = address;', '''        tn.addr_read = address;
+        if (is_ram && !(section->mr->perms & UC_PROT_READ)) {
+            tn.addr_read |= TLB_INVALID_MASK;
+        }''')
+    t = t.replace('        // callback on non-readable memory', '''    }
+    if (!code_read) {
+        // callback on non-readable memory''')
+    # A callback may have replaced a mapping or triggered a TLB resize.
+    # Reload even when the old cached tag used to be a hit. Re-check the
+    # effective permissions before using the newly translated address.
+    for load in (True, False):
+        kind = 'READ' if load else 'WRITE'
+        start = t.index('if (handled) {', t.index(
+            'HOOK_FOREACH(uc, hook, UC_HOOK_MEM_' + kind + '_PROT)'))
+        start = t.rindex('\n', 0, start) + 1
+        finish = t.index('uc->invalid_addr = paddr;', start)
+        finish = t.rindex('} else {', start, finish)
+        indent = ' ' * (12 if load else 8)
+        field = 'addr_read' if load else 'addr_write'
+        access = 'MMU_DATA_LOAD' if load else 'MMU_DATA_STORE'
+        retry = f'''if (handled) {{
+    tlb_fill(env_cpu(env), addr, size, {access}, mmu_idx, retaddr);
+    index = tlb_index(env, mmu_idx, addr);
+    entry = tlb_entry(env, mmu_idx, addr);
+    tlb_addr = entry->{field} & ~TLB_INVALID_MASK;
+    paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
+    mr = uc->memory_mapping(uc, paddr);
+    handled = mr && (mr->perms & UC_PROT_{kind}) && tlb_hit(uc, tlb_addr, addr);
+}}
+if (handled) {{
+    uc->invalid_error = UC_ERR_OK;
+'''
+        t = t[:start] + indent + retry.replace('\n', '\n' + indent) + t[finish:]
+    if t.count('handled = mr && (mr->perms & UC_PROT_') != 2:
+        raise SystemExit('missing memory permission retry')
+    source.write_text(t, encoding='utf-8', newline='\n')
+
+
 def slice_clock(root):
     """Lower the launcher's private block countdown inside translated code."""
     header = root/'include/uc_priv.h'
@@ -28,6 +96,26 @@ def slice_clock(root):
     h = read(header, '622e9eda4160f8f1c9d1b02730f11d8bcf352d3df0fc8b5732e353b31f43ab78')
     c = read(api, 'af8d8281594036b2d3e7d65940999b444761e4410d3b5801c998667f59331364')
     t = read(loop, '04dcdbb2877f29c97d05395f6d4896e3c996dbb12101634126d5421fb4458e4d')
+    # Updating a whole mapped region need not change its readonly bit.
+    # Invalidate cached permissions even for RW -> RWX or RW -> W.
+    c = c.replace('    // Now we know entire region is mapped, so change permissions',
+                  '    uc->tcg_flush_tlb(uc);\n    // Now we know entire region is mapped, so change permissions')
+    # Access instrumentation is selected at translation time. Rebuild
+    # cached blocks before the next top-level emulation, never while a
+    # callback is returning to generated code.
+    h = h.replace('    uc_tb_flush_t tb_flush;', '''    uc_tb_flush_t tb_flush;
+    bool congeal_refresh_memory_hooks;''')
+    c = c.replace('    struct hook *hook = calloc(1, sizeof(struct hook));',
+                  '''    if (type & (UC_HOOK_MEM_WRITE | UC_HOOK_MEM_READ | UC_HOOK_MEM_READ_AFTER)) {
+        uc->congeal_refresh_memory_hooks = true;
+    }
+    struct hook *hook = calloc(1, sizeof(struct hook));''')
+    c = c.replace('    uc->emu_count = count;', '''    if (uc->congeal_refresh_memory_hooks && uc->nested_level == 1) {
+        uc->congeal_refresh_memory_hooks = false;
+        uc->tcg_flush_tlb(uc);
+        uc->tb_flush(uc);
+    }
+    uc->emu_count = count;''')
     h = h.replace('struct hook {\n', 'struct hook {\n    uint32_t *congeal_blocks;\n')
     # This registration is private to the host. Hook allocation uses calloc.
     # A cached ordinary hook will continue to run the full callback correctly.
@@ -455,6 +543,18 @@ static bool congeal_join_index(DisasContext *s, TCGContext *tcg_ctx)
         uint32_t ly = y >> 31 ? ~y : y ^ 0x80000000u;
         return lx < ly ? PSTATE_N : PSTATE_C;
     }''')
+    c += '\n' + Path(__file__).with_name('guest-pair.inc').read_text(encoding='utf-8')
+    a += '\nDEF_HELPER_3(congeal_pair_q, void, env, i64, i32)\n'
+    t = insert(t, 'disas_ldst_pair', '    if (is_vector) {\n        if (is_load) {', '''    if (is_vector && size == 4 && s->be_data == MO_LE &&
+        !tcg_uc_has_hookmem(tcg_ctx) && !s->uc->no_exit_request &&
+        get_mem_index(s) < 16) {
+        uint32_t info = rt | rt2 << 5 | (int)is_load << 10 |
+                        get_mem_index(s) << 11 | vec_full_reg_size(s) << 15;
+        TCGv_i32 value = tcg_const_i32(tcg_ctx, info);
+        gen_helper_congeal_pair_q(tcg_ctx, tcg_ctx->cpu_env, clean_addr, value);
+        tcg_temp_free_i32(tcg_ctx, value);
+        check_exit_request(tcg_ctx);
+    } else''')
     compare.write_text(c, encoding='utf-8', newline='\n')
     context.write_text(ctx, encoding='utf-8', newline='\n')
     a64.write_text(a, encoding='utf-8', newline='\n')
@@ -465,5 +565,6 @@ static bool congeal_join_index(DisasContext *s, TCGContext *tcg_ctx)
 
 
 if __name__ == '__main__':
+    data_pages(Path(sys.argv[1]))
     slice_clock(Path(sys.argv[1]))
     patch(Path(sys.argv[1])/'qemu/target/arm')

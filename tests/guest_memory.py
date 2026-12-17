@@ -1,0 +1,443 @@
+"""Compare AArch64 memory accesses in an isolated engine with Unicorn 2.1.4.
+
+Each DLL runs in its own process. Record observable exception, callback,
+register and memory state, including partial writes and retry behavior.
+"""
+import ctypes as ct
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+CODE, DATA = 0x10000, 0x40000
+MASK = (1 << 64) - 1
+
+
+def pair(load, first, second, base, index, delta):
+    # 0=non-temporal, 1=post-index, 2=offset, 3=pre-index. Units of 16.
+    return (0xac000000 | index << 23 | load << 22 | (delta & 127) << 15 |
+            second << 10 | base << 5 | first)
+
+
+def machine(page=1024, big=False):
+    uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_BIG_ENDIAN if big else u.UC_MODE_ARM)
+    if page != 1024:
+        uc.ctl_set_page_size(page)
+    uc.ctl_set_cpu_model(a.UC_CPU_ARM64_MAX)
+    if uc.ctl_get_page_size() != page:
+        raise RuntimeError('unexpected page size')
+    uc.mem_map(CODE, 0x4000, u.UC_PROT_READ | u.UC_PROT_EXEC)
+    return uc
+
+
+def run(uc, pc, count=1):
+    try:
+        uc.emu_start(pc, pc + count * 4)
+    except u.UcError as exc:
+        return exc.errno
+    return 0
+
+
+def reg(n):
+    return a.UC_ARM64_REG_SP if n == 31 else a.UC_ARM64_REG_X0 + n
+
+
+def q(n):
+    return a.UC_ARM64_REG_Q0 + n
+
+
+def pattern(length, seed=0):
+    return bytes((i * 117 + (i >> 8) + seed) & 255 for i in range(length))
+
+
+def ordinary(record, page, big=False, external=False):
+    uc = machine(page, big)
+    raw = pattern(page * 4, 13)
+    if external:
+        buf = ct.create_string_buffer(len(raw))
+        uc.mem_map_ptr(DATA, len(raw), 3, ct.addressof(buf))
+    else:
+        uc.mem_map(DATA, len(raw), 3)
+    uc.mem_write(DATA, raw)
+    mid = DATA + page * 2
+    pc = CODE
+    # Exercise hot entries as well as the first translation, including
+    # every way the 32 bytes can straddle a guest page.
+    for load in (True, False):
+        for mode, delta in ((0, -3), (1, 4), (1, -2), (2, -64), (2, 63), (3, -3), (3, 2)):
+            for rn, t, t2 in ((10, 31, 0), (31, 13, 22), (9, 27, 27)):
+                uc.mem_write(pc, struct.pack('<I', pair(load, t, t2, rn, mode, delta)))
+                for dist in (*range(-33, 2), 7, 31, 64):
+                    addr = mid + dist
+                    start = addr if mode == 1 else addr - delta * 16
+                    uc.reg_write(reg(rn), start)
+                    uc.reg_write(q(t), int.from_bytes(pattern(16, dist + 11), 'little'))
+                    uc.reg_write(q(t2), int.from_bytes(pattern(16, dist + 142), 'little'))
+                    before = bytes(uc.mem_read(addr - 2, 36))
+                    dest = b''.join(uc.reg_read(q(i)).to_bytes(16, 'little') for i in (t, t2))
+                    status = run(uc, pc)
+                    post = uc.reg_read(reg(rn))
+                    observed = bytes(uc.mem_read(addr - 2, 36))
+                    out = b''.join(uc.reg_read(q(i)).to_bytes(16, 'little') for i in (t, t2))
+                    if (status or uc.reg_read(a.UC_ARM64_REG_PC) != pc + 4 or
+                            post != start + (delta * 16 if mode & 1 else 0)):
+                        raise RuntimeError(f'writeback or execution error at {pc:x}, {dist}')
+                    if not big:
+                        expect = before[2:-2] if t != t2 else before[18:-2] * 2
+                        if load and (out != expect or observed != before):
+                            raise RuntimeError('load mismatch or modified source')
+                        if not load and (out != dest or observed != before[:2] + dest + before[-2:]):
+                            raise RuntimeError('store mismatch or modified guard bytes')
+                    record('ordinary', [pc, dist, post, out.hex(), observed.hex()])
+                pc += 4
+    if external and buf.raw != bytes(uc.mem_read(DATA, len(raw))):
+        raise RuntimeError('external mapping did not retain writes')
+
+
+def boundary(record, load, kind, dist):
+    page = 1024
+    uc = machine(page)
+    end = DATA + page
+    events = []
+    uc.mem_map(DATA, page, 3)
+    uc.mem_write(DATA, pattern(page, 71))
+    hooked = kind in ('hooks', 'stop')
+    repair = kind in ('map', 'permit')
+    mapped = kind not in ('unmapped', 'map')
+    if kind == 'mmio':
+        def read_cb(vm, offset, size, _):
+            events.append(['r', offset, size])
+            return int.from_bytes(pattern(size, offset + 41), 'little')
+
+        def write_cb(vm, offset, size, value, _):
+            events.append(['w', offset, size, value & MASK])
+
+        uc.mmio_map(end, page, read_cb, None, write_cb, None)
+    elif mapped:
+        prot = (2 if load else 1) if kind in ('protected', 'permit') else 3
+        uc.mem_map(end, page, prot)
+        uc.mem_write(end, pattern(page, 55))
+
+    def access(vm, op, addr, size, value, _):
+        nonlocal mapped
+        events.append([op, addr, size, value & MASK, vm.reg_read(a.UC_ARM64_REG_PC),
+                       vm.reg_read(reg(11)), vm.reg_read(q(31)), vm.reg_read(q(7))])
+        if kind == 'stop' and len(events) == 2:
+            vm.emu_stop()
+        if repair and not mapped:
+            vm.mem_map(end, page, 3)
+            mapped = True
+        elif repair:
+            vm.mem_protect(end, page, 3)
+        return repair
+
+    uc.hook_add(u.UC_HOOK_MEM_INVALID, access)
+    if hooked:
+        uc.hook_add(u.UC_HOOK_MEM_READ | u.UC_HOOK_MEM_WRITE, access)
+    addr = end - dist
+    uc.reg_write(reg(11), addr)
+    uc.reg_write(q(31), int.from_bytes(pattern(16, 23), 'little'))
+    uc.reg_write(q(7), int.from_bytes(pattern(16, 165), 'little'))
+    # A preceding instruction makes a fault restored to the TB start visible.
+    uc.mem_write(CODE, struct.pack('<III', 0xd28000a2, pair(load, 31, 7, 11, 1, 2), 0xd28000e2))
+    status = run(uc, CODE, 3)
+    state = [status, uc.reg_read(a.UC_ARM64_REG_PC), uc.reg_read(reg(2)),
+             uc.reg_read(reg(11)), uc.reg_read(q(31)), uc.reg_read(q(7)),
+             uc.mem_read(end - 40, 40).hex(), events]
+    if mapped and kind != 'mmio':
+        state.append(uc.mem_read(end, 40).hex())
+    if kind in ('unmapped', 'protected') and (not status or not events or state[3] != addr):
+        raise RuntimeError(f'missing fault or unexpected writeback {kind} {load} {dist}')
+    if kind in ('hooks', 'map', 'permit', 'mmio') and (status or not events or state[3] != addr + 32):
+        raise RuntimeError(f'missing callback or failed access {kind} {load} {dist}')
+    if kind in ('protected', 'unmapped'):
+        expected = ((u.UC_ERR_READ_PROT if load else u.UC_ERR_WRITE_PROT) if mapped else
+                    (u.UC_ERR_READ_UNMAPPED if load else u.UC_ERR_WRITE_UNMAPPED))
+        if status != expected or state[1:4] != [CODE + 4, 5, addr]:
+            raise RuntimeError(f'fault state {kind} {load} {dist}')
+    if repair:
+        original = pattern(page, 71)[-40:] + (pattern(40, 55) if kind == 'permit' else bytes(40))
+        written = pattern(16, 23) + pattern(16, 165)
+        at = 40 - dist
+        expected = original if load else original[:at] + written + original[at + 32:]
+        result = state[4].to_bytes(16, 'little') + state[5].to_bytes(16, 'little')
+        if (bytes.fromhex(state[6] + state[8]) != expected or result != expected[at:at + 32] or
+                state[1:3] != [CODE + 12, 7]):
+            raise RuntimeError(f'wrong retry result {kind} {load} {dist}')
+    record(f'{kind}-{load}-{dist}', state)
+
+
+def change_mapping(record):
+    # Warm a translation, then protect it, replace it or write instructions
+    # into it. The second access must observe the latest permissions.
+    for load in (True, False):
+        for change in ('replace', 'protect', 'snapshot', 'executable', 'write-only'):
+            uc = machine()
+            page = uc.ctl_get_page_size()
+            uc.mem_map(DATA, page, 3)
+            raw = pattern(page, 29)
+            uc.mem_write(DATA, raw)
+            uc.reg_write(reg(11), DATA)
+            uc.mem_write(CODE, struct.pack('<III', pair(load, 5, 21, 11, 2, 0),
+                                           0xf9400163, 0xf9000164))
+            uc.reg_write(q(5), 1)
+            uc.reg_write(q(21), 2)
+            if run(uc, CODE):
+                raise RuntimeError('warmup')
+            if change == 'protect':
+                uc.mem_protect(DATA, page, 2 if load else 1)
+                status = run(uc, CODE)
+                if status != (u.UC_ERR_READ_PROT if load else u.UC_ERR_WRITE_PROT):
+                    raise RuntimeError('permission change missed')
+            elif change == 'replace':
+                uc.mem_unmap(DATA, page)
+                uc.mem_map(DATA, page, 3)
+                uc.mem_write(DATA, pattern(page, 239))
+                status = run(uc, CODE)
+                if status:
+                    raise RuntimeError('remapped access failed')
+            elif change == 'write-only':
+                uc.mem_protect(DATA, page, 2)
+                uc.reg_write(reg(4), 42)
+                if run(uc, CODE + 8):
+                    raise RuntimeError('write to write-only memory failed')
+                status = run(uc, CODE + 4)
+                if status != u.UC_ERR_READ_PROT:
+                    raise RuntimeError('write-only read missed')
+            elif change == 'snapshot':
+                uc.ctl(u.UC_CTL_CONTEXT_MODE, u.UC_CTL_IO_WRITE,
+                       ct.c_int(u.UC_CTL_CONTEXT_CPU | u.UC_CTL_CONTEXT_MEMORY))
+                state = uc.context_save()
+                before = bytes(uc.mem_read(DATA, 32))
+                uc.reg_write(reg(4), 42)
+                uc.reg_write(q(5), 128)
+                status = run(uc, CODE + 8) or run(uc, CODE)
+                if status or before == uc.mem_read(DATA, 32):
+                    raise RuntimeError('snapshot write did not happen')
+                uc.context_restore(state)
+                if before != uc.mem_read(DATA, 32):
+                    raise RuntimeError('snapshot changed')
+            else:
+                uc.mem_protect(DATA, page, 7)
+                uc.mem_write(DATA, struct.pack('<I', 0xd2800022))  # mov x2,#1
+                if run(uc, DATA) or uc.reg_read(reg(2)) != 1:
+                    raise RuntimeError('first instruction')
+                # Change exactly the instruction that was just translated.
+                uc.reg_write(reg(4), 0xd2800042)  # mov x2,#2
+                uc.reg_write(q(5), 0xd2800042)
+                status = run(uc, CODE + 8 if load else CODE) or run(uc, DATA)
+                if status or uc.reg_read(reg(2)) != 2:
+                    raise RuntimeError('stale translated code')
+            record(change, [load, status, uc.reg_read(q(5)), uc.reg_read(q(21)),
+                            uc.mem_read(DATA, 32).hex()])
+
+
+def scalar(record):
+    uc = machine()
+    page = uc.ctl_get_page_size()
+    uc.mem_map(DATA, page * 2, 3)
+    pc = CODE
+    for n in range(4):
+        width = 1 << n
+        # STR{B,H,_,_} [x11], LDR{B,H,_,_} [x11]
+        uc.mem_write(pc, struct.pack('<II', 0x39000164 | n << 30, 0x39400163 | n << 30))
+        for offset in range(-16, 17):
+            address = DATA + page + offset
+            value = 0xfedcba9876543210 ^ (offset & 255)
+            uc.reg_write(reg(4), value)
+            uc.reg_write(reg(11), address)
+            uc.mem_write(address - 8, b'\xaa' * 24)
+            if run(uc, pc, 2):
+                raise RuntimeError('scalar access')
+            read = uc.reg_read(reg(3))
+            raw = uc.mem_read(address - 8, 24)
+            expected = value.to_bytes(8, 'little')[:width]
+            if read != int.from_bytes(expected, 'little') or raw != b'\xaa' * 8 + expected + b'\xaa' * (16 - width):
+                raise RuntimeError('scalar memory or register')
+            record('scalar', [n, offset, read, raw.hex()])
+        pc += 8
+
+
+def mixed_width(record):
+    # Interleave GPR, D-register, Q-register and scalar SIMD memory operations.
+    # First reduce a generated instruction stream to a byte-model state.
+    import random
+    rng = random.Random(65020)
+    uc = machine()
+    for base in (DATA, 0x180004000, 0x1c0004000):
+        uc.mem_map(base, 4096, 3)
+    regs = [reg(i) for i in range(10)] + [q(i) for i in range(32)]
+    start = {r: rng.getrandbits(64 if r in regs[:10] else 128) for r in regs}
+    for r, val in start.items():
+        uc.reg_write(r, val)
+    pages = [DATA, 0x180004000, 0x1c0004000]
+    model = [bytearray(pattern(4096, i * 19)) for i in range(3)]
+    for i, base in enumerate(pages):
+        uc.mem_write(base, bytes(model[i]))
+    # Generate an aligned or unaligned access in the middle two pages,
+    # keeping base registers disjoint from all result registers.
+    for block in range(48):
+        pc = CODE + block * 256
+        words = []
+        offsets = [rng.choice((1024, 2048, 3072)) + rng.randrange(-32, 16) for _ in pages]
+        for i, base in enumerate(pages):
+            uc.reg_write(reg(i + 11), base + offsets[i])
+        for _ in range(49):
+            i = rng.randrange(3)
+            rn = i + 11
+            load = rng.randrange(2)
+            size = rng.randrange(5)
+            width = 1 << size
+            vector = size == 4 or rng.choice((False, True))
+            if size >= 2 and rng.randrange(3) == 0:
+                rt, rt2 = rng.sample(range(32 if vector else 10), 2)
+                delta = rng.randrange(-9, 10)
+                opcode = (0x2d000000 | ((size - 2) << 30) if vector else
+                          0x29000000 | ((size - 2) << 31))
+                word = (opcode | load << 22 | (delta & 127) << 15 |
+                        rt2 << 10 | rn << 5 | rt)
+                at = offsets[i] + delta * width
+                targets = [rt, rt2]
+            else:
+                rt = rng.randrange(32 if vector else 10)
+                delta = rng.randrange(-60, 61)
+                opcode = (0x3c000000 if vector else 0x38000000)
+                word = (opcode | (size & 3) << 30 | (size >> 2) << 23 |
+                        load << 22 | (delta & 511) << 12 | rn << 5 | rt)
+                at = offsets[i] + delta
+                targets = [rt]
+            words.append(word)
+            for target in targets:
+                r = q(target) if vector else reg(target)
+                if load:
+                    start[r] = int.from_bytes(model[i][at:at + width], 'little')
+                else:
+                    model[i][at:at + width] = start[r].to_bytes(16, 'little')[:width]
+                at += width
+        uc.mem_write(pc, struct.pack(f'<{len(words)}I', *words))
+        if run(uc, pc, len(words)):
+            raise RuntimeError(f'mixed access error in block {block}')
+        if any(uc.reg_read(r) != start[r] for r in regs):
+            raise RuntimeError(f'mixed register mismatch in block {block}')
+        if any(uc.mem_read(base, 4096) != model[i] for i, base in enumerate(pages)):
+            raise RuntimeError(f'mixed memory mismatch in block {block}')
+        record('mixed', [block, list(start.values()), hashlib.sha256(b''.join(model)).hexdigest()])
+
+
+def observer_changes(record):
+    uc = machine()
+    uc.mem_map(DATA, 1024, 3)
+    uc.mem_write(CODE, struct.pack('<IIIII', pair(False, 17, 7, 11, 2, 0),
+                                   pair(True, 17, 7, 11, 2, 0), 0xf9000164, 0xf9400163, 0xd65f03c0))
+    uc.reg_write(reg(11), DATA)
+    uc.reg_write(a.UC_ARM64_REG_LR, CODE + 64)
+    uc.reg_write(q(17), 0xd2800022)
+    uc.reg_write(reg(4), 0xd2800022)
+    events = []
+
+    def observe(vm, op, addr, size, value, _):
+        events.append([op, addr, size, value & MASK])
+
+    def access():
+        uc.emu_start(CODE, CODE + 64)
+
+    access()
+    access()
+    handle = uc.hook_add(u.UC_HOOK_MEM_READ | u.UC_HOOK_MEM_WRITE, observe)
+    access()
+    uc.hook_del(handle)
+    access()
+    if len(events) != 10:
+        raise RuntimeError(f'installed or removed hooks missed after warmup, {len(events)} events')
+    record('observers', events)
+    for value in (1, 2, 3):
+        uc.mem_protect(DATA, 1024, 3)
+        insn = 0xd2800002 | value << 5
+        uc.reg_write(q(17), insn)
+        uc.reg_write(reg(4), insn)
+        access()
+        uc.mem_protect(DATA, 1024, 7)
+        if run(uc, DATA) or uc.reg_read(reg(2)) != value:
+            raise RuntimeError('stale instructions after a write/execute transition')
+        record('write-exec', [value])
+
+
+def exercise(local):
+    global u, a
+    sys.path.insert(0, str(ROOT/'pebble-lab/build/deps'))
+    import unicorn as u
+    from unicorn import arm64_const as a
+    from unicorn.unicorn_py3.unicorn import uclib
+    selected = Path(os.environ['LIBUNICORN_PATH']) if local else Path(u.__file__).parent/'lib'
+    dll = selected/'unicorn.dll'
+    if u.__version__ != '2.1.4' or not dll.samefile(uclib._name):
+        raise RuntimeError('wrong engine')
+    hashes = {}
+    count = 0
+
+    independent = 0
+
+    def check_only(_group, _values):
+        nonlocal independent
+        independent += 1
+
+    def record(group, values):
+        nonlocal count
+        count += 1
+        hashes.setdefault(group, hashlib.sha256()).update(json.dumps(values).encode() + b'\n')
+
+    for config in ((1024,), (4096,), (1024, True), (1024, False, True)):
+        ordinary(record, *config)
+    scalar(record)
+    mixed_width(record)
+    for load in (True, False):
+        for kind in ('unmapped', 'protected', 'map', 'permit', 'mmio', 'hooks', 'stop'):
+            for dist in range(32):
+                # The wheel can miss a split read protection check, and can
+                # drop the first write after a page was made writable.
+                # Check these cases on the candidate with an independent oracle.
+                oracle = ((load and dist % 8 and kind in ('protected', 'permit')) or
+                          (not load and kind == 'permit'))
+                if not oracle or local:
+                    boundary(record if not oracle else check_only, load, kind, dist)
+    if local:
+        change_mapping(check_only)
+        observer_changes(check_only)
+    print(json.dumps([hashlib.sha256(dll.read_bytes()).hexdigest(), count, independent,
+                      {k: v.hexdigest() for k, v in hashes.items()}]))
+
+
+def compare(directory):
+    def invoke(local):
+        env = os.environ.copy()
+        env.pop('LIBUNICORN_PATH', None)
+        if local:
+            env['LIBUNICORN_PATH'] = str(directory.resolve(strict=True))
+        out = subprocess.run([sys.executable, '-I', '-B', __file__, '--local' if local else '--wheel'],
+                             capture_output=True, env=env, cwd=ROOT, timeout=120)
+        if out.returncode:
+            message = out.stderr.decode(errors='replace').strip().splitlines()
+            raise SystemExit('FAIL memory test ' + (message[-1] if message else str(out.returncode)))
+        return json.loads(out.stdout)
+
+    wheel, ref_count, _, reference = invoke(False)
+    candidate, count, independent, result = invoke(True)
+    if wheel == candidate or count != ref_count or not independent:
+        raise SystemExit('FAIL memory test engine identity or sample count')
+    failed = [k for k in reference.keys() | result.keys() if reference.get(k) != result.get(k)]
+    if failed:
+        raise SystemExit('FAIL memory comparisons ' + ', '.join(sorted(failed)[:8]))
+    print(f'PASS {count} memory comparisons and {independent} independent cases')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] in (['--wheel'], ['--local']):
+        exercise(sys.argv[1] == '--local')
+    elif len(sys.argv) == 2:
+        compare(Path(sys.argv[1]))
+    else:
+        raise SystemExit('supply a directory containing the alternative Unicorn DLL')
