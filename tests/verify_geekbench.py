@@ -4,6 +4,7 @@ Verifies internal consistency without rerunning guest code. Saved counters
 cannot authenticate a measurement or validate every numerical result.
 """
 import argparse
+from collections import defaultdict
 import hashlib
 import json
 import math
@@ -466,6 +467,74 @@ def transfer_comparison(first, second):
     return report
 
 
+def readback_repeats(data):
+    """Group adjacent readback intervals by the inputs visible in one worker.
+
+    An interval ends at a submission with at least one readback. It can
+    depend on unobserved state from earlier commands. Never infer correctness
+    or determinism from a repeated combination of recorded inputs.
+    """
+    if data['check']['mode'] != 'benchmark':
+        return []
+    worker = data['execution']['processes'][1]
+    if (worker.get('transferDigestsTruncated', True) or worker.get('dispatchDigestsTruncated', True)
+            or not worker.get('transferDigests') or not worker.get('dispatchDigests')):
+        return []
+    fields = ['count', 'directInvocations', 'gridSha256', 'inlineBindings', 'inlineSha256',
+              *DETAILS.values(), *LAYOUT.values()]
+    if not all(all(k in item for k in fields) for item in worker['dispatchDigests']):
+        return []
+    inputs, outputs = defaultdict(list), defaultdict(list)
+    for item in worker['transferDigests']:
+        if item['direction'] == 'upload':
+            inputs[item['submission']].append((item['offset'], item['size'], item['sha256']))
+        else:
+            outputs[item['submission']].append(item)
+    rows = []
+    for stage, (start, stop) in zip(data['check']['stages'], stage_windows(data), strict=True):
+        begin, end = start['submissions'], stop['submissions']
+        launches = [r for r in worker['dispatchDigests'] if begin < r['submission'] <= end]
+        changes = sorted(set(r['submission'] for r in launches) |
+                         {s for s in inputs.keys() | outputs.keys() if begin < s <= end})
+        by_submission = {r['submission']: r for r in launches}
+        buckets = defaultdict(list)
+        previous, signature, skipped, count = begin, [], 0, 0
+        known = True
+        for number in changes:
+            launch = by_submission.get(number)
+            if launch:
+                known &= not (launch['unknownFunctions'] or launch['indirectGridDispatches'])
+            signature.append((number - previous, tuple(sorted(inputs.get(number, ()))),
+                              tuple(launch[k] for k in fields) if launch else ()))
+            if number not in outputs:
+                continue
+            result = outputs[number]
+            count += len(result)
+            if known:
+                key = tuple(signature), tuple(item['size'] for item in result)
+                buckets[key].append(result)
+            else:
+                skipped += len(result)
+            previous, signature, known = number, [], True
+        groups = []
+        for (_, sizes), series in buckets.items():
+            if len(series) < 2:
+                continue
+            variants = []
+            for i, (size, values) in enumerate(zip(sizes, zip(*series), strict=True)):
+                unique = len({v['sha256'] for v in values})
+                if unique > 1:
+                    variation = dict(position=i, bytes=size, distinct=unique)
+                    if worker.get('digestRecords'):
+                        variation['sortedMatches'] = [
+                            n for n in record_widths(size)
+                            if len({v['recordSha256'][str(n)] for v in values}) == 1]
+                    variants.append(variation)
+            groups.append(dict(repetitions=len(series), buffers=len(sizes), variable=variants))
+        rows.append(dict(workload=stage['workload'], readbacks=count, unavailable=skipped, groups=groups))
+    return rows
+
+
 def compare_readbacks(first, second):
     """Compare two independently verified offline runs with the same inputs."""
     left, right = comparable(first, second)
@@ -695,6 +764,7 @@ def main():
     p.add_argument('--geometry', action='store_true', help='show requested direct thread counts per workload')
     p.add_argument('--timings', action='store_true', help='show measured intervals between workload messages')
     p.add_argument('--hotspots', action='store_true', help='show the most sampled guest offsets per workload')
+    p.add_argument('--repeats', action='store_true', help='compare readbacks within one complete transfer trace')
     p.add_argument('--second-engine', type=Path, help='optionally check the second engine DLL')
     p.add_argument('--second-backend', type=Path, help='check the second run against a separate backend DLL')
     p.add_argument('--second-native-bridge', type=Path, help='check the second native import helper DLL')
@@ -708,6 +778,18 @@ def main():
     try:
         data = json.loads(args.report.read_text(encoding='utf-8'))
         verify(data, args.app, args.backend, args.library, args.engine, args.native_bridge)
+        if args.repeats:
+            rows = readback_repeats(data)
+            check(rows, 'need a benchmark with complete transfer and launch traces')
+            for row in rows:
+                total = sum(group['repetitions']*group['buffers'] for group in row['groups'])
+                print(row['workload'], 'repeated readbacks', f"{total}/{row['readbacks']}",
+                      'unavailable', row['unavailable'])
+                for group in row['groups']:
+                    for v in group['variable']:
+                        print('  buffer', v['position'], v['bytes'], 'bytes, distinct',
+                              f"{v['distinct']}/{group['repetitions']}",
+                              'stable sorted widths', v.get('sortedMatches', 'not measured'))
         if args.hotspots:
             rows = workload_profiles(data)
             check(rows, 'no captured ARM64 workload profile')

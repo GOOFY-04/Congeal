@@ -25,7 +25,7 @@ import posix_abi
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_FPCR as FPCR, UC_ARM64_REG_FPSR as FPSR
 from geekbench import WORKLOADS, PARENT, INPUTS, summarize
 from verify_geekbench import (check_geometry, check_imports, check_profile, check_readbacks, check_transfers, compare_readbacks,
-                              compare_grid_runs, record_comparison, transfer_comparison, verify_grid_runs,
+                              compare_grid_runs, readback_repeats, record_comparison, transfer_comparison, verify_grid_runs,
                               workload_geometry, workload_profiles, workload_timings)
 from readback import record_digests, record_widths
 from libc_fast import _install_memory, _install_scanners
@@ -1052,6 +1052,47 @@ class BenchmarkTests(unittest.TestCase):
         worker.update(hashedBuffers=2, synchronizedBuffers=2, managedSha256='3'*64)
         with self.assertRaisesRegex(ValueError, 'without a readback'):
             check_readbacks(dict(worker, checkpoints=[mark, dict(mark, managedSha256='2'*64)]))
+
+    def test_repeated_readbacks_within_a_workload(self):
+        transfers, launches = [], []
+        worker = dict(transferDigestsTruncated=False, dispatchDigestsTruncated=False, transferDigests=transfers,
+                      dispatchDigests=launches, checkpoints=[dict(dispatches=n, submissions=n) for n in (4, 8)])
+        data = dict(check=dict(mode='benchmark', stages=[dict(workload=name, dispatches=4) for name in ('x', 'y')]),
+                    execution=dict(processes=[{}, worker]))
+        for n in range(1, 9):
+            launches.append(dict(submission=n, count=1, directInvocations=64, gridSha256='g',
+                                 extentSha256='e', groupSha256='s', functionSha256='f', constantSha256='c',
+                                 limitsSha256='l', threadsSha256='t', bindingSha256='b', unknownFunctions=0,
+                                 indirectGridDispatches=0, inlineBindings=0, inlineSha256=None))
+            for digest in ('ab' if n % 2 else 'ba'):
+                transfers.append(dict(direction='upload', submission=n, offset=0, size=8, sha256=digest))
+            for digest in ('first', 'private' if n < 3 else 'last'):
+                transfers.append(dict(direction='readback', submission=n, offset=0, size=16, sha256=digest))
+        first, second = readback_repeats(data)
+        self.assertEqual(first, dict(workload='x', readbacks=8, unavailable=0, groups=[
+            dict(repetitions=4, buffers=2, variable=[dict(position=1, bytes=16, distinct=2)])]))
+        self.assertEqual(second['groups'], [dict(repetitions=4, buffers=2, variable=[])])
+        worker['digestRecords'] = True
+        for item in transfers:
+            if item['direction'] == 'readback':
+                item['recordSha256'] = {'4': 'stable', '8': item['sha256']}
+        first, _ = readback_repeats(data)
+        self.assertEqual(first['groups'][0]['variable'][0]['sortedMatches'], [4])
+        self.assertNotIn('private', str(first))
+        worker['digestRecords'] = False
+        launches[0]['constantSha256'] = 'different'
+        launches[1]['unknownFunctions'] = 1
+        launches[4]['indirectGridDispatches'] = 1
+        transfers[-4]['offset'] = 3
+        first, second = readback_repeats(data)
+        for row in (first, second):
+            self.assertEqual(row['unavailable'], 2)
+            self.assertEqual(row['groups'], [dict(repetitions=2, buffers=2, variable=[])])
+        worker['dispatchDigestsTruncated'] = True
+        self.assertFalse(readback_repeats(data))
+        worker['dispatchDigestsTruncated'] = False
+        del launches[0]['bindingSha256']
+        self.assertFalse(readback_repeats(data))
 
     def test_stage_comparison_does_not_propagate_a_mismatch(self):
         def result(seed):
