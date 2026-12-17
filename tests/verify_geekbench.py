@@ -737,6 +737,118 @@ def verify(data, app, backend, library, engine=None, bridge=None):
     check_transfers(worker)
 
 
+# Only these process counters can enter the public summary. Never copy a
+# process, a checkpoint or its raw transfer and instruction traces.
+PUBLIC_COUNTERS = """
+inlineSliceClock guestBlockVisits backendSeconds sleepSeconds submissions backendBatches
+gpuNanoseconds gpuTimedBatches dispatches directInvocations indirectGridDispatches
+cpuEncodedIndirectDispatches computePipelines pipelineFailures mslVersions acceptedLibraries
+distinctSources diskCacheHits versionFallbacks fileLibraries macroRequests managedUploadBytes
+managedReadbackBytes hashedBuffers managedSha256 digestRecords nativeMathCalls nativeAllocatorCalls
+metalEvents eventSignals eventWaits linearTextures linearSynchronizations inheritLinearStorage
+linearStorageOverrides linearWritesBytes linearReadsBytes peakBufferBytes peakLargeAllocationBytes
+largestLargeRequestBytes largeAllocationFailures nativeObjCCalls computeCacheSize computeCacheHits
+computeCacheEvictions idleComputePipelines dataLibraries activeCommandBuffers liveBlockCopies
+debugGroups debugSignposts peakDebugDepth liveBlockByrefs compilationCallbacks pendingCompilationCallbacks
+dispatchQueueJobs pendingDispatchJobs dispatchApplyIterations hostThreadNanoseconds allocatorImports
+reusedAllocationBytes gridRunLimit
+""".split()
+
+
+def measured_run(data):
+    """Project a verified, timed run. Source revision and engine labels are external metadata."""
+    test, runtime = data['check'], data['execution']
+    worker = runtime['processes'][1]
+    check(test['mode'] == 'benchmark' and test['score'] is None, 'need an offline benchmark')
+    row = dict(version=test['version'], outcome=test['outcome'], reachedResults=test['reachedResults'],
+               deniedNetworkCalls=worker['deniedNetworkCalls'], guestExitCode=runtime['exitCode'],
+               score=None, elapsedSeconds=runtime['elapsedSeconds'], backendSha256=runtime['backendSha256'])
+    for key in ('nativeImportsSha256', 'cpuPlacement'):
+        if key in runtime:
+            row[key] = runtime[key]
+    row.update((key, worker[key]) for key in PUBLIC_COUNTERS if key in worker)
+    stages = []
+    check(offset_marks(data) and worker.get('hashedBuffers'), 'need timed workloads and hashed readbacks')
+    for geometry, timing, (start, stop) in zip(workload_geometry(data), workload_timings(data),
+                                               stage_windows(data), strict=True):
+        check(geometry['workload'] == timing['workload'], 'inconsistent workload names')
+        stages.append(dict(geometry | timing, hashedBuffers=stop['hashedBuffers']-start['hashedBuffers'],
+                           submissions=stop['submissions']-start['submissions']))
+    row['workloads'] = stages
+    if 'blockProfile' in worker:
+        profile = worker['blockProfile']
+        row['profile'] = {k: profile[k] for k in ('samples', 'dropped', 'unmapped', 'intervalMilliseconds',
+                                                 'cpuSamples') if k in profile}
+        for stage, prof in zip(stages, workload_profiles(data), strict=True):
+            stage['profileSamples'] = prof['samples']
+            stage['topBlockSamples'] = prof['hotspots'][0][1] if prof['hotspots'] else 0
+            if 'cpuSamples' in prof:
+                stage['cpuSamples'] = prof['cpuSamples']
+    if 'gridRunLimit' in worker:
+        row['gridDispatchesRecorded'] = sum(item['count'] for item in worker['dispatchDigests']
+                                             if item['gridRuns'] is not None)
+    return row
+
+
+def published_run(data, doc):
+    """Find an exact match among timed measurements. Never infer a source revision from a DLL."""
+    runtime = data['execution']
+    check(data['check']['device'] == doc['device']
+          and runtime['processes'][1]['linkedSha256'] == [doc['libcxxSha256']],
+          'different device or guest library')
+    row = measured_run(data)
+    matches = [i for i, other in enumerate(doc['runs'])
+               if doc['engineSha256'][other['engine']] == runtime['engineSha256']
+               and {k: v for k, v in other.items() if k not in ('runtimeRevision', 'engine')} == row]
+    check(len(matches) == 1, 'no unique published measurement matches this report')
+    return matches[0]
+
+
+def measured_comparison(first, second, indices):
+    """Build a compact comparison only for aligned, fully hashed submissions."""
+    digests = transfer_comparison(first, second)
+    check(digests, 'comparison requires complete transfer logs')
+    records = record_comparison(first, second)
+    rows = []
+    keys = ('uploads', 'readbacks', 'grids', 'inline', *DETAILS, *LAYOUT)
+    for i, (item, stage) in enumerate(zip(digests, first['check']['stages'], strict=True)):
+        check('differentDispatches' not in item and set(keys) <= item.keys(),
+              'incompatible launch geometry or record format')
+        row = dict(workload=item['workload'], dispatches=stage['dispatches'])
+        for key in keys:
+            pair = item[key]
+            check(not pair.get('unavailable') and pair['first'] == pair['second'],
+                  'missing digests or different record counts')
+            row[key] = [pair['matches'], pair['first']]
+        if 'gridChanges' in item:
+            row['gridChanges'] = item['gridChanges']
+        if records:
+            check(records[i]['aligned'], 'record traces do not align')
+            if records[i]['bySize']:
+                row['changedRecords'] = {str(k): v for k, v in records[i]['bySize'].items()}
+        rows.append(row)
+    totals = {k: [sum(row[k][i] for row in rows) for i in (0, 1)] for k in keys}
+    grids = {k: sum(row['gridChanges'][k] for row in rows if 'gridChanges' in row)
+             for k in ('equal', 'groupOnly', 'extentOnly', 'both', 'indirect')}
+    a, b = (data['execution']['processes'][1]['managedSha256'] for data in (first, second))
+    result = dict(runs=indices, readbackDigestMatches=a == b, totals=totals, gridChanges=grids,
+                  workloads=rows)
+    if sum(grids.values()) != sum(row['dispatches'] for row in rows):
+        result['gridDispatchesCompared'] = sum(grids.values())
+    return result
+
+
+def check_published_pair(data, other, doc):
+    indices = [published_run(run, doc) for run in (data, other)]
+    if indices[0] > indices[1]:
+        indices.reverse()
+        data, other = other, data
+    measured = measured_comparison(data, other, indices)
+    check(any(key.startswith('comparison') and value == measured for key, value in doc.items()),
+          'no published comparison matches both reports')
+    return indices
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('app', type=Path)
@@ -748,6 +860,8 @@ def main():
     p.add_argument('--compare-readbacks', type=Path, help='also verify a second run and compare GPU readbacks')
     p.add_argument('--geometry', action='store_true', help='show requested direct thread counts per workload')
     p.add_argument('--timings', action='store_true', help='show measured intervals between workload messages')
+    p.add_argument('--check-published', action='store_true',
+                   help='match a timed benchmark to the counters and hashes in docs/Geekbench-Metal.json')
     p.add_argument('--hotspots', action='store_true', help='show the most sampled guest offsets per workload')
     p.add_argument('--repeats', action='store_true', help='compare readbacks within one complete transfer trace')
     p.add_argument('--second-engine', type=Path, help='optionally check the second engine DLL')
@@ -763,6 +877,11 @@ def main():
     try:
         data = json.loads(args.report.read_text(encoding='utf-8'))
         verify(data, args.app, args.backend, args.library, args.engine, args.native_bridge)
+        if args.check_published:
+            doc = json.loads((ROOT/'docs/Geekbench-Metal.json').read_bytes())
+            index = published_run(data, doc)
+            print('Matched published run', index, 'with recorded revision',
+                  doc['runs'][index]['runtimeRevision'][:7])
         if args.repeats:
             rows = readback_repeats(data)
             check(rows, 'need a benchmark with complete transfer and launch traces')
@@ -801,6 +920,8 @@ def main():
             other = json.loads(args.compare_readbacks.read_text(encoding='utf-8'))
             verify(other, args.app, args.second_backend or args.backend, args.library,
                    args.second_engine, args.second_native_bridge)
+            if args.check_published:
+                print('Matched published comparison', check_published_pair(data, other, doc), flush=True)
             for stage in record_comparison(data, other):
                 if not stage['aligned']:
                     print(stage['workload'], 'readbacks do not align', flush=True)

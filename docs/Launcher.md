@@ -230,6 +230,28 @@ Particle Physics and Fluid Simulation took 1,385 seconds combined. They account 
 
 This run used the optional inline clock, native imports, storage inheritance, transfer hashes, grid tracing and guest profiling at revision `a788539`. It predates the new Objective-C fast path, vector comparisons and idle compute cache. The first 7.1.2 run took 4,648.797 seconds. RAW issued 3,626 dispatches here versus 3,586 previously. The aggregate readback digests differ. Engine changes, launch choices and concurrent host activity prevent a controlled speedup or numerical equivalence claim.
 
+### Pipeline reuse on 7.1.2
+
+Revision `dc20bcb` completed all eleven workloads with the optional 128-entry compute cache and a newer CPU engine. Of 6,841 pipeline requests, 3,258 reused idle pipelines. The cache evicted 3,485 and retained 98 at exit. The worker made 9,058,462 native Objective-C calls and used the linear storage override once. All 23,717 batches had valid GPU timestamps. The GPU total fell to **62.875 seconds** and inclusive backend time to 83.651 seconds. Total elapsed time rose to **4,714.312 seconds**. This comparison spans different runtime revisions, launch choices and host activity. It cannot isolate the effect of caching.
+
+| Workload | Earlier wall s | Later wall s | Later GPU s | Matching readbacks | Matching grid sequences |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Background Blur | 303.813 | 250.234 | 6.425 | 200/200 | 1,168/1,892 |
+| Face Tracking | 274.187 | 350.219 | 7.244 | 220/220 | 1,646/2,438 |
+| Super Resolution | 737.516 | 635.641 | 20.865 | 20/20 | 771/3,932 |
+| Horizon Detection | 78.437 | 61.203 | 2.944 | 20/60 | 641/661 |
+| Photo Filter | 200.438 | 201.734 | 4.314 | 160/160 | 582/604 |
+| Video Filter | 172.328 | 160.063 | 2.067 | 800/800 | 200/200 |
+| RAW | 47.187 | 44.968 | 3.039 | 20/20 | 981/1,001 |
+| Feature Matching | 329.407 | 459.125 | 3.630 | 100/100 | 1,961/2,249 |
+| Path Tracer | 128.437 | 496.829 | 2.582 | 20/20 | 267/303 |
+| Particle Physics | 764.516 | 1,267.171 | 7.161 | 0/20 | 61/83 |
+| Fluid Simulation | 620.484 | 773.157 | 2.605 | 20/20 | 562/646 |
+
+Both reports have 347,223 dispatches. Of 14,009 submissions containing compute work, all have matching function sequences, 8,840 have identical encoded grid sequences and 11,479 have identical effective thread extents. Both traces hit the older 65,536-run limit. Only Background Blur has enough individual grid records to compare the whole workload. Grid sequence hashes remain available for every submission.
+
+Of 6,723 upload records, 6,286 match. Of 1,640 readbacks, **1,580 match**. The strict comparison first fails in Horizon Detection. Particle Physics also differs in all twenty readbacks and in 22 of 83 constant and thread extent sequences. These measurements do not establish the cause or agreement with Apple hardware. Both runs reached the blocked upload and returned 255 without a score.
+
 ### Initial 6.7.1 runs
 
 Two runs of **6.7.1** each reached result handling after all [eight compute workloads](https://www.geekbench.com/doc/geekbench6-gpu-compute-workloads.pdf). Each completed 6,306 Metal command buffers and 34,550 dispatches. The bridge accepted 896 runtime library requests across 12 distinct source hashes with no pipeline failures or language version fallback. The guest then tried to upload results. Its worker and parent returned 255 after the offline error. No official score is available.
@@ -267,6 +289,23 @@ The cache reused 70.9% of requested pipelines and finished with 53 idle entries.
 All 3,291 uploads, 3,699 inline-data digests and 6,066 function digests matched. The strict comparison failed with 560 of 660 matching readbacks. Differences occurred in Horizon Detection (20), Feature Matching (60) and Particle Physics (20). The independent specialization test above checks known results with either cache policy. Cache reuse remains opt-in.
 
 See `comparison671Cache` in the [coverage data](Geekbench-Metal.json) for the per-workload counts. Run 7 used the same engine with record sorting on an earlier revision and is excluded from this pair. All three runs reached the offline result step with no score.
+
+### Worker CPU time on 6.7.1
+
+Revision `35e82a4` completed 34,550 dispatches in **388.000 seconds**. Windows selected 16 logical processors for the emulation thread. All 25,848 samples observed the highest performance class. The worker used 311.500 seconds of CPU time on that thread. This excludes other threads and time spent waiting off CPU. The GPU reported 14.574 seconds across all 10,866 batches. CPU and GPU intervals can overlap.
+
+| Workload | Wall s | Worker thread CPU s | GPU s | Allocation calls | Native Objective-C calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Background Blur | 25.937 | 16.047 | 1.514 | 42,912 | 183,786 |
+| Face Detection | 44.453 | 34.672 | 1.671 | 67,847 | 195,981 |
+| Horizon Detection | 59.985 | 49.953 | 3.334 | 4,938 | 63,520 |
+| Edge Detection | 33.812 | 26.266 | 1.897 | 2,747 | 37,779 |
+| Gaussian Blur | 91.969 | 81.766 | 3.211 | 1,855 | 14,958 |
+| Feature Matching | 83.625 | 73.906 | 1.528 | 51,700 | 150,518 |
+| Stereo Matching | 21.234 | 15.328 | 0.406 | 2,458 | 22,209 |
+| Particle Physics | 12.547 | 6.359 | 1.013 | 36,271 | 114,746 |
+
+Compared with the earlier 128-entry run at `f5cd234`, all 3,291 uploads and 6,066 function sequences matched. Identical readbacks totaled 560 of 660. Both runs had 2,385 cache hits. The elapsed time exceeded the earlier 334.218 seconds. Differences in CPU engines, instrumentation and host activity prevent attributing this change to CPU selection.
 
 ### Run the original command-line app
 
@@ -328,6 +367,8 @@ Use `--engine` and `--second-engine` to check each DLL when comparing engines. W
 With two complete `--digest-transfers` reports the comparison also prints independent counts for each stage. Uploads within one submission are sorted by size, offset and digest. Readbacks keep their original order. Grid counts compare submissions, including the order of their dispatches. Inline counts cover only submissions with inline compute bindings. A differing readback digest always produces a nonzero comparison exit, even when both coverage checks pass.
 
 Guest networking is disabled. Foundation synchronous requests return a disconnected error. The original CLI can exit nonzero after completing all GPU workloads. The launcher preserves that code. The test harness distinguishes complete offline workload coverage from a clean benchmark exit and from a published score. It does not simulate server replies, unlock features or derive scores from time or dispatch counts. Primate Labs lists offline results as a [Pro feature](https://www.geekbench.com/editions/). License activation and online submission are outside this test.
+
+Use `--check-published` with the verifier to compare a timed local report against [the public summary](Geekbench-Metal.json). It checks the device, engine and library digests, counters, workload timings and available CPU samples. The source revision is a separately recorded label. With `--compare-readbacks` it also reproduces the corresponding published comparison, including any gaps in detailed grid coverage. A match to the published statistics still returns a strict comparison failure if the two runs produced different bytes.
 
 ### Reading a report
 

@@ -10,17 +10,40 @@ sys.path.insert(0, str(ROOT/'tests'))
 from geekbench import INPUTS, PARENT, WORKLOADS, check
 sys.path.insert(0, str(ROOT/'pebble-lab/darwin'))
 from readback import record_widths
-from verify_geekbench import check_compute_cache
+from verify_geekbench import HOST_COUNTS, check_compute_cache
+from verify_cpu import check_placement
 
 
 def digest(value):
     check(isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value), 'invalid digest')
 
 
-def verify_comparison(comparison, runs, *, timed, cache=False):
+def verify_host_work(run):
+    stages = run['workloads']
+    for key in HOST_COUNTS:
+        check(all(type(w[key]) is int and w[key] >= 0 for w in [run, *stages])
+              and sum(w[key] for w in stages) <= run[key], 'inconsistent CPU count ' + key)
+    check(all(w['nativeAllocatorCalls'] <= w['allocatorImports'] for w in [run, *stages]),
+          'native allocator calls exceed imports')
+    check(run['activeCommandBuffers'] == run['liveBlockCopies'] == run['liveBlockByrefs'] ==
+          run['pendingCompilationCallbacks'] == run['pendingDispatchJobs'] == 0, 'unfinished GPU or CPU work')
+    if 'cpuPlacement' in run:
+        prof = run['profile']
+        check_placement(dict(cpuPlacement=run['cpuPlacement'], processes=[dict(blockProfile=prof)]))
+        for sample in [prof, *stages]:
+            counts = sample['cpuSamples']
+            check(set(counts) == {'highest', 'other', 'unknown'}
+                  and all(type(x) is int and x >= 0 for x in counts.values())
+                  and sum(counts.values()) == (prof['samples'] if sample is prof else sample['profileSamples']),
+                  'invalid CPU class samples')
+        check(all(sum(w['cpuSamples'][k] for w in stages) <= n for k, n in prof['cpuSamples'].items()),
+              'sampled more CPUs than recorded')
+
+
+def verify_comparison(comparison, runs, *, timed, cache=False, cross_revision=False):
     a, b = (runs[i] for i in comparison['runs'])
     rows = comparison['workloads']
-    check(a['version'] == b['version'] == '6.7.1' and [r['workload'] for r in rows] == WORKLOADS['6.7.1']
+    check(a['version'] == b['version'] and [r['workload'] for r in rows] == WORKLOADS[a['version']]
           and a['dispatches'] == b['dispatches'] == sum(row['dispatches'] for row in rows)
           and a['hashedBuffers'] == b['hashedBuffers'] == comparison['totals']['readbacks'][1]
           and (a['managedSha256'] == b['managedSha256']) == comparison['readbackDigestMatches'],
@@ -30,10 +53,14 @@ def verify_comparison(comparison, runs, *, timed, cache=False):
               and [sum(row[key][j] for row in rows) for j in range(2)] == totals, 'comparison total ' + key)
     if not timed:
         return
-    check(a['backendSha256'] == b['backendSha256'] and a['runtimeRevision'] == b['runtimeRevision']
-          and a['nativeImportsSha256'] == b['nativeImportsSha256']
-          and all(x['digestRecords'] == (not cache) for x in (a, b)),
-          'incompatible timed runs')
+    if cross_revision:
+        check(a['runtimeRevision'] != b['runtimeRevision'] and a['digestRecords'] == b['digestRecords']
+              and a['inheritLinearStorage'] == b['inheritLinearStorage'], 'incompatible revisions')
+    else:
+        check(a['version'] == '6.7.1' and a['backendSha256'] == b['backendSha256']
+              and a['runtimeRevision'] == b['runtimeRevision']
+              and a['nativeImportsSha256'] == b['nativeImportsSha256']
+              and all(x['digestRecords'] == (not cache) for x in (a, b)), 'incompatible timed runs')
     if cache:
         check(a['engine'] == b['engine'] and a['computeCacheSize'] == 0 and b['computeCacheSize'] == 128
               and b['computeCacheHits'] > 0 and a['computePipelines'] == b['computePipelines']
@@ -41,18 +68,26 @@ def verify_comparison(comparison, runs, *, timed, cache=False):
               'incompatible pipeline cache runs')
     keys = {'equal', 'groupOnly', 'extentOnly', 'both', 'indirect'}
     check(set(comparison['gridChanges']) == keys and all(
-        sum(row['gridChanges'][k] for row in rows) == comparison['gridChanges'][k] for k in keys),
+        sum(row['gridChanges'][k] for row in rows if 'gridChanges' in row) ==
+        comparison['gridChanges'][k] for k in keys),
         'bad grid change totals')
+    covered = comparison.get('gridDispatchesCompared', a['dispatches'])
+    check(covered == sum(comparison['gridChanges'].values())
+          and (covered == a['dispatches'] or (cross_revision and 0 <= covered < a['dispatches'])),
+          'inconsistent detailed grid coverage')
     for row, x, y in zip(rows, a['workloads'], b['workloads'], strict=True):
-        changes = row['gridChanges']
-        check(set(changes) == keys and all(type(n) is int and n >= 0 for n in changes.values())
-              and sum(changes.values()) == row['dispatches'] == x['dispatches'] == y['dispatches']
-              and changes['indirect'] == x['indirectGridDispatches'] == y['indirectGridDispatches'] == 0,
-              'invalid grid comparison')
+        check(row['dispatches'] == x['dispatches'] == y['dispatches'], 'inconsistent dispatch count')
+        if 'gridChanges' in row:
+            changes = row['gridChanges']
+            check(set(changes) == keys and all(type(n) is int and n >= 0 for n in changes.values())
+                  and sum(changes.values()) == row['dispatches']
+                  and changes['indirect'] == x['indirectGridDispatches'] == y['indirectGridDispatches'] == 0,
+                  'invalid grid comparison')
         different = row.get('changedRecords', {})
         matched, total = row['readbacks']
         check(x['hashedBuffers'] == y['hashedBuffers'] == total and
-              (not different if cache else sum(z['mismatches'] for z in different.values()) == total - matched),
+              (sum(z['mismatches'] for z in different.values()) == total - matched
+               if a['digestRecords'] else not different),
               'wrong mismatch total')
         for size, z in different.items():
             widths = z['permutations']
@@ -95,6 +130,11 @@ def verify_public(doc, markdown):
             continue  # The original two log files predate exact workload timings.
         workloads = run['workloads']
         check_compute_cache([run])
+        if 'hostThreadNanoseconds' in run or 'cpuPlacement' in run:
+            verify_host_work(run)
+        if 'gridRunLimit' in run:
+            check(run['gridRunLimit'] == 524288 and 0 <= run['gridDispatchesRecorded'] <= run['dispatches'],
+                  'inconsistent grid run coverage')
         if 'profile' in run:
             prof = run['profile']
             check(prof['intervalMilliseconds'] == 10 and prof['dropped'] == 0
@@ -125,6 +165,8 @@ def verify_public(doc, markdown):
               'invalid texture policy')
     verify_comparison(doc['comparison671'], runs, timed=False)
     verify_comparison(doc['comparison671Timed'], runs, timed=True)
+    for name in ('comparison712Timed', 'comparison671Profile'):
+        verify_comparison(doc[name], runs, timed=True, cross_revision=True)
     pair = doc['comparison671Cache']
     verify_comparison(pair, runs, timed=True, cache=True)
     for index in pair['runs']:
@@ -146,6 +188,21 @@ def verify_public(doc, markdown):
         line = (f"| {w['workload']} | {w['elapsedSeconds']:,.3f} | {w['gpuNanoseconds']/1e9:.3f} | "
                 f"{w['gpuTimedBatches']:,} | {w['profileSamples']:,} |")
         check(line in markdown.splitlines(), 'timed 7.1.2 table differs from summary')
+    pair = doc['comparison712Timed']
+    baseline, cached = (runs[j] for j in pair['runs'])
+    check(baseline['version'] == '7.1.2' and cached['computeCacheSize'] == 128
+          and cached['computeCacheHits'] > 0, 'invalid timed cache comparison')
+    for w, v, k in zip(baseline['workloads'], cached['workloads'], pair['workloads'], strict=True):
+        line = (f"| {w['workload']} | {w['elapsedSeconds']:,.3f} | {v['elapsedSeconds']:,.3f} | "
+                f"{v['gpuNanoseconds']/1e9:.3f} | {k['readbacks'][0]:,}/{k['readbacks'][1]:,} | "
+                f"{k['grids'][0]:,}/{k['grids'][1]:,} |")
+        check(line in markdown.splitlines(), '7.1.2 pipeline table differs from summary')
+    host = runs[doc['comparison671Profile']['runs'][1]]
+    check(host['version'] == '6.7.1' and host['cpuPlacement']['status'] == 'selected', 'missing CPU run')
+    for v in host['workloads']:
+        line = (f"| {v['workload']} | {v['elapsedSeconds']:,.3f} | {v['hostThreadNanoseconds']/1e9:,.3f} | "
+                f"{v['gpuNanoseconds']/1e9:.3f} | {v['allocatorImports']:,} | {v['nativeObjCCalls']:,} |")
+        check(line in markdown.splitlines(), 'CPU table differs from summary')
 
 
 if __name__ == '__main__':
