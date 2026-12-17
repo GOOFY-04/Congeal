@@ -21,9 +21,9 @@ import indirect_compute as icb
 import posix_abi
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_FPCR as FPCR, UC_ARM64_REG_FPSR as FPSR
 from geekbench import WORKLOADS, PARENT, INPUTS, summarize
-from verify_geekbench import (check_geometry, check_imports, check_readbacks, check_transfers, compare_readbacks,
+from verify_geekbench import (check_geometry, check_imports, check_profile, check_readbacks, check_transfers, compare_readbacks,
                               compare_grid_runs, record_comparison, transfer_comparison, verify_grid_runs,
-                              workload_geometry, workload_timings)
+                              workload_geometry, workload_profiles, workload_timings)
 from readback import record_digests, record_widths
 from libc_fast import _install_memory, _install_scanners
 
@@ -641,6 +641,29 @@ class MathTests(unittest.TestCase):
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_bounded_executable_block_profiles(self):
+        images = [SimpleNamespace(base=256, segments=[SimpleNamespace(address=260, size=8, prot=5),
+                                                     SimpleNamespace(address=268, size=8, prot=3)])]
+        x = dict(image=0, offset=4, samples=1)
+        def profile(n):
+            return dict(samples=n, unmapped=0, dropped=0, hotspots=[dict(x, samples=n)], intervalMilliseconds=10)
+        marks = [dict(bytes=i, dispatches=i-1, guestBlockVisits=i*4096, blockProfile=profile(1))
+                 for i in range(1, 4)]
+        proc = dict(guestBlockVisits=4*4096, checkpoints=marks, blockProfile=profile(4))
+        check_profile(proc, images)
+        data = dict(check=dict(stageOffsets=[1, 3], stages=[dict(workload='check', dispatches=2)]),
+                    execution=dict(processes=[{}, proc]))
+        self.assertEqual(workload_profiles(data), [dict(workload='check', samples=2, unmapped=0, dropped=0,
+                                                        hotspots=[((0, 4), 2)])])
+        for error in [dict(samples=6), dict(dropped=1), dict(hotspots=[x, x]), dict(unmapped=1),
+                      dict(hotspots=[dict(x, offset=n) for n in (0, 12, 16, 20)]),
+                      dict(hotspots=[dict(x, image=1, samples=4)]), dict(hotspots=[dict(x, offset=6, samples=4)]),
+                      dict(hotspots=[dict(x, offset=12, samples=4)])]:
+            with self.assertRaises(ValueError):
+                check_profile(dict(proc, blockProfile=dict(profile(4), **error)), images)
+        with self.assertRaises(ValueError):
+            check_profile(dict(proc, blockProfile=profile(2)), images)
+
     def test_import_bridge_report(self):
         check_imports(dict(processes=[{}, {}]))
         slow = dict(nativeImports=False, nativeMathCalls=0, nativeAllocatorCalls=0)

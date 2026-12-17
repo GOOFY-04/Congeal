@@ -223,6 +223,7 @@ def run(opts):
                 *(['--engine', str(opts.engine.resolve())] if opts.engine else []),
                 *(['--backend', str(opts.backend.resolve())] if opts.backend else []),
                 *(['--native-imports'] if opts.native_imports else []),
+                *(['--profile-blocks'] if opts.profile_blocks else []),
                 *(['--inherit-linear-storage'] if opts.inherit_linear_storage else []),
                 *(['--digest-readbacks'] if opts.digest_readbacks else []),
                 *(['--digest-transfers'] if opts.digest_transfers else []),
@@ -269,6 +270,7 @@ if __name__ == '__main__':
     p.add_argument('--digest-records', action='store_true', help='also hash sorted records in small readbacks')
     p.add_argument('--grid-runs', action='store_true', help='also record bounded compute grid dimensions')
     p.add_argument('--native-imports', action='store_true', help='use the optional native import bridge')
+    p.add_argument('--profile-blocks', action='store_true', help='sample guest ARM64 block offsets')
     p.add_argument('--inherit-linear-storage', action='store_true',
                    help='allow a shared linear texture request to inherit managed buffer storage')
     p.add_argument('--timeout', type=int, default=10800)

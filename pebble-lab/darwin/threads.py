@@ -95,6 +95,7 @@ class Threads:
         self.switches = 0
         self.slice_end = float('inf')
         self.clock = None
+        self.block_profile = None
         self.yielded = False
         self.progress = None
         self.next_progress = 0
@@ -372,7 +373,7 @@ class Threads:
         uc = self.vm.uc
         if self.vm.timed_slices and self.clock is None:
             from slice_clock import SliceClock
-            self.clock = SliceClock(uc)
+            self.clock = SliceClock(uc, profile=self.block_profile)
         bounds = getattr(self.vm, 'stack_bounds_address', None)
         published = None
         deadline = time.monotonic() + timeout / 1e6

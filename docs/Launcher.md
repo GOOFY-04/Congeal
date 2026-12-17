@@ -247,6 +247,14 @@ Guest networking is disabled. Foundation synchronous requests return a disconnec
 - `managedUploadBytes` and `managedReadbackBytes` count explicit staging copies. A successful dispatch alone cannot establish numerical parity with native Metal. The synthetic test below checks the data directly.
 - `heapBytes` and `peakMappedBytes` describe the normal arena and mappings. For the separate large allocation pool, check `largestLargeRequestBytes`, `peakLargeAllocationBytes`, `largeAllocations` and `largeAllocationFailures`. A blocked guest can include a bridge operation and source line under `stop`. The report omits the exception message and traceback.
 
+### Finding guest CPU hotspots
+
+Add `--profile-blocks` to `congeal run` or the Geekbench harness. This is off by default. It samples the current ARM64 block at existing synchronous clock checks, at most once per 10 ms. Each check occurs after 4,096 block visits in a slice. Short slices and host calls can leave long gaps. It takes no samples while the guest is outside the emulator, and never fills in missed intervals. The resulting counts indicate where to investigate. They cannot be converted into CPU seconds.
+
+The optional `blockProfile` lists up to 32 executable offsets for each process and up to 16 per checkpoint interval. Image zero is the executable, followed by guest libraries in load order. Each offset is relative to that image. Other addresses count as `unmapped` and are omitted. Each guest process retains at most 524,288 samples (4 MiB of address storage) and counts any additional observations as `dropped`. Neither the guest memory at these addresses nor host addresses are included in the report.
+
+The harness enables checkpoints. To inspect an existing profiled run, append `--hotspots` to the `tests/verify_geekbench.py` command with the matching local binaries. It checks the offsets against executable segments and aggregates the checkpoint deltas between the workload messages. The five most frequent entries per workload are lower bounds when a checkpoint had more than sixteen distinct offsets.
+
 ### Linear texture storage and events
 
 Apple's [buffer-backed texture contract](https://developer.apple.com/documentation/metal/mtlbuffer/maketexture%28descriptor%3Aoffset%3Abytesperrow%3A%29) requires matching storage modes. The launcher normally rejects a mismatch. `--inherit-linear-storage` permits one exception. A shared texture request over a managed buffer inherits that buffer's managed storage. The caller's descriptor stays unchanged. CPU reads see synchronized staging data. The launcher never changes private storage or bridges different devices this way. The report records the option under `inheritLinearStorage` and the number of successful adjustments under `linearStorageOverrides`. The Geekbench harness accepts the same option.

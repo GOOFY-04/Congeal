@@ -87,6 +87,49 @@ class SchedulerGuest(Guest):
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_block_profile_filters_host_and_noncodable_ranges(self):
+        from slice_clock import BlockProfile
+        def image(base):
+            return SimpleNamespace(base=base, segments=[SimpleNamespace(address=base, size=256, prot=5),
+                                   SimpleNamespace(address=base+256, size=256, prot=3)])
+        p = BlockProfile(SimpleNamespace(images=[image(CODE), image(0x710000)]), capacity=8)
+        p.storage[:6] = (CODE+8, CODE+8, 0x710000, CODE+256, 0xffffffffff, CODE+1)
+        p.state.count = 6
+        first = p.snapshot()
+        self.assertEqual((first['samples'], first['unmapped'], first['hotspots']),
+                         (6, 3, [dict(image=0, offset=8, samples=2), dict(image=1, offset=0, samples=1)]))
+        self.assertEqual(p.snapshot()['samples'], 0)
+        p.storage[6:] = [CODE, CODE+252]
+        p.state.count, p.state.dropped = 8, 9
+        second = p.snapshot()
+        self.assertEqual((second['samples'], second['dropped']), (2, 9))
+        total = p.snapshot(final=True)
+        self.assertEqual((total['samples'], total['dropped'], total['unmapped']), (8, 9, 3))
+        self.assertEqual(total, p.snapshot(final=True))
+
+    def test_native_profile_survives_timer_resumes_and_saturation(self):
+        from slice_clock import BlockProfile, SliceClock
+        for inline in (False, True):
+            vm = SchedulerGuest()
+            entry = CODE + 512
+            vm.code(512, 0xF1000400, 0x54FFFFE1, 0xD65F03C0)
+            profile = BlockProfile(SimpleNamespace(base=CODE, segments=[
+                SimpleNamespace(address=CODE, size=4096, prot=5)]), capacity=1)
+            clock = SliceClock(vm.uc, inline=inline, profile=profile)
+            self.assertIs(vm.uc._congeal_clock.profile, profile)
+            vm.uc.reg_write(X0, 9000)
+            # Force a sample on each slice without a flaky wall time dependency.
+            profile.state.interval = 1
+            for n in range(2):
+                profile.state.next = 0
+                clock.run(vm.uc, entry, RETURN, 0)
+                self.assertEqual(clock.blocks, (n+1)*4096)
+            self.assertEqual(vm.uc.reg_read(X0), 810)
+            clock.run(vm.uc, entry, RETURN, 1_000_000)
+            self.assertEqual(vm.uc.reg_read(X0), 0)
+            self.assertEqual(profile.snapshot(final=True), dict(intervalMilliseconds=10, samples=1, dropped=1,
+                             unmapped=0, hotspots=[dict(image=0, offset=512, samples=1)]))
+
     def test_single_thread_progress_does_not_reset_deadline(self):
         vm = SchedulerGuest()
         ticks = []

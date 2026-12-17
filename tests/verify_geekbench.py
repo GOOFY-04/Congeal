@@ -521,6 +521,68 @@ def check_linear_storage(processes):
               and (enabled or count == 0), 'invalid linear storage override')
 
 
+def check_profile(proc, images):
+    ranges = [[(s.address-im.base, s.address-im.base+s.size) for s in im.segments if s.prot & 4]
+              for im in images]
+    previous = dict(samples=0, dropped=0, unmapped=0)
+    for mark in [*proc.get('checkpoints', []), proc]:
+        profile = mark['blockProfile']
+        final = mark is proc
+        check(set(profile) == {'samples', 'unmapped', 'dropped', 'intervalMilliseconds', 'hotspots'}
+              and profile['intervalMilliseconds'] == 10
+              and all(type(profile[k]) is int and profile[k] >= 0 for k in previous)
+              and isinstance(profile['hotspots'], list) and len(profile['hotspots']) <= (32 if final else 16),
+              'bad profile shape')
+        seen = set()
+        hits, last = 0, profile['samples']
+        for item in profile['hotspots']:
+            check(set(item) == {'image', 'offset', 'samples'} and all(type(v) is int for v in item.values()),
+                  'bad profile entry')
+            i, off, n = item['image'], item['offset'], item['samples']
+            check(0 <= i < len(ranges) and 0 <= off and off % 4 == 0
+                  and any(lo <= off < hi for lo, hi in ranges[i]) and (i, off) not in seen
+                  and 0 < n <= last, 'invalid executable image offset or frequency')
+            seen.add((i, off))
+            last = n
+            hits += n
+        check(hits + profile['unmapped'] <= profile['samples']
+              and (len(seen) == (32 if final else 16) or hits + profile['unmapped'] == profile['samples']),
+              'inconsistent hotspot counts')
+        if final:
+            check(all(previous[k] <= profile[k] for k in previous)
+                  and previous['samples']-previous['unmapped'] <= profile['samples']-profile['unmapped'],
+                  'checkpoint profiles exceed whole-process totals')
+            previous = profile
+        else:
+            for k in previous:
+                previous[k] += profile[k]
+        check(previous['samples'] <= 524288 and (not previous['dropped'] or previous['samples'] == 524288)
+              and previous['samples']+previous['dropped'] <= mark['guestBlockVisits']//4096, 'bad sample total')
+
+
+def workload_profiles(data):
+    """Aggregate checkpoint deltas. Top counts are lower bounds if a list was clipped."""
+    from collections import Counter
+    worker = data['execution']['processes'][1]
+    if 'blockProfile' not in worker or 'stageOffsets' not in data['check']:
+        return []
+    rows = []
+    for stage, (a, b) in zip(data['check']['stages'], stage_windows(data), strict=True):
+        counts = Counter()
+        samples = dropped = unmapped = 0
+        for mark in worker['checkpoints']:
+            if a['bytes'] < mark['bytes'] <= b['bytes']:
+                delta = mark['blockProfile']
+                samples += delta['samples']
+                dropped += delta['dropped']
+                unmapped += delta['unmapped']
+                for item in delta['hotspots']:
+                    counts[item['image'], item['offset']] += item['samples']
+        rows.append(dict(workload=stage['workload'], samples=samples, unmapped=unmapped, dropped=dropped,
+                         hotspots=counts.most_common(5)))
+    return rows
+
+
 def verify(data, app, backend, library, engine=None, bridge=None):
     test, runtime = data['check'], data['execution']
     version = test['version']
@@ -549,6 +611,11 @@ def verify(data, app, backend, library, engine=None, bridge=None):
     check(parent['arm64Sha256'] == PARENT[version]
           and worker['arm64Sha256'] == INPUTS[version]['geekbench_aarch64'], 'wrong ARM64 images')
     link = sha256(library)
+    if any('blockProfile' in item for p in (parent, worker) for item in [p, *p.get('checkpoints', [])]):
+        from image import Image
+        linked = Image(library.read_bytes(), dylib=True)
+        for proc, name in ((parent, 'geekbench'+version[0]), (worker, 'geekbench_aarch64')):
+            check_profile(proc, [Image((app/'Contents'/'Resources'/name).read_bytes()), linked])
     check(all(p['architecture'] == 'arm64' and p['linkedSha256'] == [link]
               and p['enteredMain'] and 'stop' not in p for p in (parent, worker)),
           'wrong guest runtime')
@@ -609,6 +676,7 @@ def main():
     p.add_argument('--compare-readbacks', type=Path, help='also verify a second run and compare GPU readbacks')
     p.add_argument('--geometry', action='store_true', help='show requested direct thread counts per workload')
     p.add_argument('--timings', action='store_true', help='show measured intervals between workload messages')
+    p.add_argument('--hotspots', action='store_true', help='show the most sampled guest offsets per workload')
     p.add_argument('--second-engine', type=Path, help='optionally check the second engine DLL')
     p.add_argument('--second-backend', type=Path, help='check the second run against a separate backend DLL')
     p.add_argument('--second-native-bridge', type=Path, help='check the second native import helper DLL')
@@ -622,6 +690,13 @@ def main():
     try:
         data = json.loads(args.report.read_text(encoding='utf-8'))
         verify(data, args.app, args.backend, args.library, args.engine, args.native_bridge)
+        if args.hotspots:
+            rows = workload_profiles(data)
+            check(rows, 'no captured ARM64 workload profile')
+            for row in rows:
+                top = ' '.join(f'image{i}+0x{off:x}={n}' for (i, off), n in row['hotspots'])
+                print(row['workload'], 'samples', row['samples'], 'unmapped', row['unmapped'],
+                      'dropped', row['dropped'], top)
         if args.timings:
             timings = workload_timings(data)
             check(timings, 'no captured workload offsets')

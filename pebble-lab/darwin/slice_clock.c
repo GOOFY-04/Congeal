@@ -3,6 +3,17 @@
 #include <windows.h>
 #include <stdint.h>
 
+// The optional sampler runs only at existing synchronous timer checks.
+// Storage and capacity belong to the host, never to guest memory.
+typedef struct {
+    uint64_t *pcs;
+    uint32_t count;
+    uint32_t capacity;
+    int64_t next;
+    int64_t interval;
+    uint64_t dropped;
+} BlockSamples;
+
 typedef struct {
     int (*stop)(void *);
     int64_t deadline;
@@ -10,12 +21,17 @@ typedef struct {
     uint32_t blocks;
     int status;
     uint64_t full_blocks;
+    BlockSamples *samples;
 } SliceClock;
 
 __declspec(dllexport) void arm_slice(SliceClock *clock, uint64_t microseconds) {
     LARGE_INTEGER now, frequency;
     QueryPerformanceFrequency(&frequency);
     QueryPerformanceCounter(&now);
+    if (clock->samples && !clock->samples->interval) {
+        clock->samples->interval = (frequency.QuadPart + 99) / 100;
+        clock->samples->next = now.QuadPart + clock->samples->interval;
+    }
     clock->deadline = now.QuadPart + frequency.QuadPart * microseconds / 1000000;
     clock->stopped_at = 0;
     clock->status = 0;
@@ -35,6 +51,15 @@ __declspec(dllexport) void check_slice(void *engine, uint64_t pc, uint32_t size,
     clock->blocks = 4096;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
+    BlockSamples *samples = clock->samples;
+    if (samples && now.QuadPart >= samples->next) {
+        // One observation at most. Never backfill an interval spent in an import.
+        if (samples->count < samples->capacity)
+            samples->pcs[samples->count++] = pc;
+        else
+            ++samples->dropped;
+        samples->next = now.QuadPart + samples->interval;
+    }
     if (now.QuadPart >= clock->deadline) {
         clock->stopped_at = pc;
         clock->status = clock->stop(engine);

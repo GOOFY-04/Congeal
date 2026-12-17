@@ -120,6 +120,8 @@ def counters(vm):
         guestThreads=len(system.threads.threads), contextSwitches=system.threads.switches,
         guestBlockVisits=system.threads.block_visits,
         inlineSliceClock=bool(system.threads.clock and system.threads.clock.inline),
+        **(dict(blockProfile=system.threads.block_profile.snapshot(final=True))
+           if system.threads.block_profile else {}),
         clockCalls=sum(vm.events[n] for n in ('clock_gettime', 'mach_absolute_time', 'mach_continuous_time',
                                               'gettimeofday', 'CACurrentMediaTime')),
         nativeImports=bool(vm.native_gate),
@@ -242,6 +244,9 @@ def record_lines(log, data, size, encoder, start, vm=None):
         if hasattr(encoder, 'direct_invocations'):
             mark.update(directInvocations=encoder.direct_invocations, indirectGridDispatches=encoder.indirect_grids)
         if vm is not None:
+            profile = getattr(vm.extension.threads, 'block_profile', None)
+            if profile is not None:
+                mark['blockProfile'] = profile.snapshot()
             if hasattr(encoder, 'gpu_nanoseconds'):
                 mark.update(gpuNanoseconds=encoder.gpu_nanoseconds, gpuTimedBatches=encoder.gpu_timed_batches)
             mark.update(backendSeconds=round(encoder.backend_seconds, 6), backendBatches=encoder.vulkan_submissions,
@@ -339,6 +344,9 @@ class Launcher:
                             deadline=self.deadline, msl_ceiling=0x20003 if options.msl23 else None,
                             retry=options.retry_optimization)
             vm.manifest_cache = self.manifest_cache
+            if options.profile_blocks:
+                from slice_clock import BlockProfile
+                system.threads.block_profile = BlockProfile(vm.image)
             if vm.native_gate:
                 with Path(vm.native_gate.dll._name).open('rb') as binary:
                     digest = hashlib.file_digest(binary, 'sha256').hexdigest()
@@ -491,6 +499,8 @@ def parser():
                            help='allow a shared linear texture request to inherit managed buffer storage')
             c.add_argument('--checkpoints', action='store_true',
                            help='include stdout byte offsets and GPU counters in the report (no text)')
+            c.add_argument('--profile-blocks', action='store_true',
+                           help='sample executable ARM64 image offsets at existing timer checks')
             c.add_argument('--digest-readbacks', action='store_true',
                            help='hash synchronized managed buffers after each completed command')
             c.add_argument('--digest-transfers', action='store_true',

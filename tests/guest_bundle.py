@@ -110,6 +110,7 @@ def run(gpu, native=False, backend=None):
                 (['--cli'], 'TMacro', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
+                       *(['--profile-blocks'] if arg == 'TBundle' else []),
                        *(['--native-imports'] if native else []),
                        *(['--backend', str(backend.resolve())] if backend else []),
                        *(['--inherit-linear-storage'] if arg == 'TAlias' else []),
@@ -137,6 +138,13 @@ def run(gpu, native=False, backend=None):
             check(all(p['enteredMain'] and p['exitCode'] == code and not p['unboundImports']
                       for p in processes), 'process entry or import resolution failed')
             worker = processes[-1]
+            for proc in processes:
+                check(('blockProfile' in proc) == (arg == 'TBundle'), 'unexpected block profile')
+                if 'blockProfile' in proc:
+                    profile = proc['blockProfile']
+                    check(profile['intervalMilliseconds'] == 10 and not profile['dropped']
+                          and sum(row['blockProfile']['samples'] for row in proc.get('checkpoints', []))
+                          <= profile['samples'] <= proc['guestBlockVisits']//4096, 'invalid guest profile')
             check(all(p['nativeImports'] is native for p in processes)
                   and ('nativeImportsSha256' in data) is native, 'unexpected import bridge')
             check(all(type(p.get('inlineSliceClock')) is bool and p['guestBlockVisits'] > 0

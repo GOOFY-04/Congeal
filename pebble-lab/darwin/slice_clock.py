@@ -1,6 +1,7 @@
 """Synchronous ARM64 time slices on Windows x64 with Unicorn 2.1.4."""
 
 import ctypes as ct
+from collections import Counter
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,9 +13,46 @@ from image import require
 from host_tools import helper_path
 
 
+class BlockSamples(ct.Structure):
+    _fields_ = [('pcs', ct.POINTER(ct.c_uint64)), ('count', ct.c_uint32), ('capacity', ct.c_uint32),
+                ('next', ct.c_int64), ('interval', ct.c_int64), ('dropped', ct.c_uint64)]
+
+
+class BlockProfile:
+    """Only export aligned offsets within executable guest images."""
+    def __init__(self, image, capacity=524288):
+        require(0 < capacity <= 524288, 'invalid profile capacity')
+        images = getattr(image, 'images', [image])
+        self.ranges = [(s.address, s.address+s.size, index, im.base)
+                       for index, im in enumerate(images) for s in im.segments if s.prot & 4]
+        self.storage = (ct.c_uint64 * capacity)()
+        self.state = BlockSamples(self.storage, 0, capacity)
+        self.previous = self.dropped = 0
+        self.total = Counter()
+
+    def snapshot(self, *, final=False):
+        """Checkpoint rows are deltas. The final process row covers all checkpoints."""
+        end = self.state.count
+        entries = Counter()
+        for pc in self.storage[self.previous:end]:
+            key = next(((i, pc-base) for lo, hi, i, base in self.ranges
+                        if lo <= pc < hi and pc >= base and not (pc-base) % 4), None)
+            entries[key] += 1
+        self.total.update(entries)
+        dropped = self.state.dropped - self.dropped
+        self.previous, self.dropped = end, self.state.dropped
+        if final:
+            entries, dropped = self.total.copy(), self.dropped
+        unmapped = entries.pop(None, 0)
+        return dict(intervalMilliseconds=10, samples=entries.total()+unmapped, unmapped=unmapped,
+                    dropped=dropped, hotspots=[dict(image=i, offset=off, samples=n)
+                    for (i, off), n in entries.most_common(32 if final else 16)])
+
+
 class State(ct.Structure):
     _fields_ = [('stop', ct.c_void_p), ('deadline', ct.c_int64), ('stopped_at', ct.c_uint64),
-                ('blocks', ct.c_uint32), ('status', ct.c_int), ('full_blocks', ct.c_uint64)]
+                ('blocks', ct.c_uint32), ('status', ct.c_int), ('full_blocks', ct.c_uint64),
+                ('samples', ct.POINTER(BlockSamples))]
 
 
 def build(source=None):
@@ -36,7 +74,7 @@ def build(source=None):
 
 
 class SliceClock:
-    def __init__(self, uc, *, inline=True):
+    def __init__(self, uc, *, inline=True, profile=None):
         require(u.__version__ == '2.1.4' and ct.sizeof(ct.c_void_p) == 8,
                 'timed slices require Unicorn 2.1.4 on Windows x64')
         from unicorn.unicorn_py3.unicorn import uclib
@@ -45,6 +83,9 @@ class SliceClock:
         self.dll.arm_slice.argtypes = [ct.POINTER(State), ct.c_uint64]
         self.dll.arm_slice.restype = None
         self.state = State(ct.cast(uclib.uc_emu_stop, ct.c_void_p))
+        self.profile = profile
+        if profile is not None:
+            self.state.samples = ct.pointer(profile.state)
         self.handle = ct.c_size_t()
         err = uclib.uc_hook_add(uc._uch, ct.byref(self.handle), u.UC_HOOK_BLOCK,
                                  ct.cast(self.dll.check_slice, ct.c_void_p), ct.byref(self.state), 1, 0)
