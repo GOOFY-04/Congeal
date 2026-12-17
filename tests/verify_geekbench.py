@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tests'))
 sys.path.insert(0, str(ROOT/'pebble-lab/darwin'))
 from geekbench import INPUTS, PARENT, WORKLOADS, check, verify_inputs  # noqa: E402
-from readback import record_widths  # noqa: E402
+from readback import GRID_RUN_LIMIT, record_widths  # noqa: E402
 from verify_cpu import check_placement, check_profile  # noqa: E402
 
 
@@ -111,6 +111,8 @@ def effective_grid(op, dims):
 
 
 def check_transfers(worker):
+    check('gridRunLimit' not in worker or ('transferDigests' in worker and 'dispatchDigests' in worker),
+          'missing launch log for grid run limit')
     sorted_records = worker.get('digestRecords', False)
     check(type(sorted_records) is bool and (not sorted_records or 'transferDigests' in worker),
           'invalid record diagnostic mode')
@@ -160,6 +162,10 @@ def check_transfers(worker):
         detailed = any(DETAIL_FIELDS.intersection(row) for row in rows)
         layout = any(key in row for row in rows for key in LAYOUT.values())
         grid_runs = any('gridRuns' in row for row in rows)
+        # Older reports used a fixed 64K run budget without a header.
+        budget = worker.get('gridRunLimit', 65536)
+        check(type(budget) is int and budget in (65536, GRID_RUN_LIMIT)
+              and ('gridRunLimit' not in worker or grid_runs or not rows), 'invalid grid run limit')
         num_runs = 0
         omitted = False
         for row in rows:
@@ -176,11 +182,11 @@ def check_transfers(worker):
             if grid_runs:
                 check(layout and 'gridRuns' in row, 'missing grid run data')
                 if row['gridRuns'] is None:
-                    check(num_runs + row['count'] > 65536 or omitted, 'premature grid truncation')
+                    check(num_runs + row['count'] > budget or omitted, 'premature grid truncation')
                     omitted = True
                 else:
                     check(not omitted and isinstance(row['gridRuns'], list)
-                          and num_runs+len(row['gridRuns']) <= 65536, 'invalid grid run budget')
+                          and num_runs+len(row['gridRuns']) <= budget, 'invalid grid run budget')
                     verify_grid_runs(row)
                     num_runs += len(row['gridRuns'])
             previous = row['submission']

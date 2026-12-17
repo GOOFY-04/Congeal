@@ -1,9 +1,12 @@
-"""Optional order-independent diagnostics for synchronized CPU-visible buffers."""
+"""Bounds and helpers for optional Metal transfer and launch diagnostics."""
 import hashlib
 
 
 WIDTHS = (4, 8, 12, 16, 20, 24, 28, 32, 48, 64)
 LIMIT = 4 << 20
+# Separate from the per-command buffer limit. A full compute run can span
+# hundreds of thousands of short launches across many submissions.
+GRID_RUN_LIMIT = 1 << 19
 
 
 def record_widths(size):

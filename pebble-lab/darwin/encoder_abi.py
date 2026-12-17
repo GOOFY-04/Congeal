@@ -14,7 +14,7 @@ from unicorn.arm64_const import UC_ARM64_REG_D0 as D0, UC_ARM64_REG_X20 as SELF,
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0
 from image import require
 from metal_abi import Record, _completed, slices
-from readback import record_digests, record_widths
+from readback import GRID_RUN_LIMIT, record_digests, record_widths
 import indirect_compute
 
 RENDERER = '_$s6Pebble13WorldRendererC'
@@ -731,11 +731,11 @@ class EncoderABI:
                     desc = [op, *dimensions]
                     if runs and runs[-1][1:] == desc:
                         runs[-1][0] += 1
-                    elif self.grid_rows + len(runs) < 65536:
+                    elif self.grid_rows + len(runs) < GRID_RUN_LIMIT:
                         runs.append([1, *desc])
                     else:
                         runs = None
-                        self.grid_rows = 65536
+                        self.grid_rows = GRID_RUN_LIMIT
                 grids.update(struct.pack('<I' + 'Q'*len(dimensions), op, *dimensions))
                 extents.update(struct.pack('<IQ' if op == 20 else '<I3Q', op, *dimensions[:-3]))
                 groups.update(struct.pack('<3Q', *dimensions[-3:]))

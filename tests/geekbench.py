@@ -258,7 +258,8 @@ def run(opts):
     if opts.save:
         opts.save.parent.mkdir(exist_ok=True, parents=True)
         with opts.save.open('x', encoding='utf-8') as out:
-            json.dump(dict(check=details, execution=data, sha256=INPUTS[version]), out, indent=2)
+            json.dump(dict(check=details, execution=data, sha256=INPUTS[version]), out,
+                      indent=None if opts.grid_runs else 2)
             out.write('\n')
     if not details['exitPropagated'] or details['outcome'] == 'incomplete':
         return 1

@@ -13,6 +13,7 @@ from bundle import Program
 from image import require
 from guest_errors import EventLoopReady
 from metal_device import Metal
+from readback import GRID_RUN_LIMIT
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE.parent
@@ -162,6 +163,7 @@ def counters(vm):
         managedBuffers=metal.managed_buffers, synchronizedBuffers=metal.synchronized_buffers,
         managedUploadBytes=metal.uploaded_bytes, managedReadbackBytes=metal.downloaded_bytes,
         hashedBuffers=enc.hashed_buffers,
+        **(dict(gridRunLimit=GRID_RUN_LIMIT) if enc.grid_runs else {}),
         **(dict(digestRecords=enc.digest_records,
                 transferDigests=enc.transfer_log, transferDigestsTruncated=enc.transfer_log_truncated,
                 dispatchDigests=enc.dispatch_log, dispatchDigestsTruncated=enc.dispatch_log_truncated)
@@ -477,7 +479,11 @@ class Launcher:
                         item['device'] or 'no adapter', item['submissions'], item['dispatches'],
                         item['draws'], item['presents']), file=sys.stderr)
             if self.options.report:
-                self.options.report.write_text(json.dumps(self.report, indent=2)+'\n', encoding='utf-8')
+                # Avoid building a second, indented copy of a long grid trace
+                # while all guest allocations are still live.
+                with self.options.report.open('w', encoding='utf-8') as out:
+                    json.dump(self.report, out, indent=None if self.options.grid_runs else 2)
+                    out.write('\n')
 
 
 def execution_options(command):

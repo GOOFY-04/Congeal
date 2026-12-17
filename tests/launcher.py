@@ -29,7 +29,7 @@ from geekbench import WORKLOADS, PARENT, INPUTS, summarize
 from verify_geekbench import (check_geometry, check_imports, check_profile, check_readbacks, check_transfers, compare_readbacks,
                               compare_grid_runs, readback_repeats, record_comparison, transfer_comparison, verify_grid_runs,
                               workload_geometry, workload_profiles, workload_timings)
-from readback import record_digests, record_widths
+from readback import GRID_RUN_LIMIT, record_digests, record_widths
 from libc_fast import _install_memory, _install_scanners
 
 
@@ -1293,6 +1293,9 @@ class BenchmarkTests(unittest.TestCase):
         check_transfers(dict(worker, dispatchDigests=[detail]))
         layout = dict(detail, bindingSha256='6'*64, threadsSha256='7'*64)
         check_transfers(dict(worker, dispatchDigests=[layout]))
+        for budget in (True, 65535, GRID_RUN_LIMIT + 1, GRID_RUN_LIMIT):
+            with self.assertRaises(ValueError):
+                check_transfers(dict(worker, dispatchDigests=[layout], gridRunLimit=budget))
         indirect = dict(layout, indirectGridDispatches=1, directInvocations=0, threadsSha256=None)
         check_transfers(dict(worker, dispatchDigests=[indirect]))
         for bad in (dict(detail, threadsSha256='7'*64), dict(layout, threadsSha256=None),
@@ -1630,6 +1633,16 @@ class BufferTests(unittest.TestCase):
         enc._digest_launches([x]*4 + [indirect])
         enc._digest_launches([x, y, dispatch(19, 16, 32), dispatch(18, 80, 16), indirect])
         a, b = enc.dispatch_log
+        sample = dict(transferDigests=[], transferDigestsTruncated=False, submissions=1,
+                      dispatchDigests=[a], dispatchDigestsTruncated=False,
+                      managedUploadBytes=0, managedReadbackBytes=0, synchronizedBuffers=0,
+                      hashedBuffers=0, dispatches=a['count'])
+        check_transfers(sample)
+        check_transfers(dict(sample, gridRunLimit=GRID_RUN_LIMIT))
+        for bad in (dict(gridRunLimit=1), dict(gridRunLimit=GRID_RUN_LIMIT + 1),
+                    dict(gridRunLimit=GRID_RUN_LIMIT, dispatchDigests=[dict(a, gridRuns=None)])):
+            with self.assertRaises(ValueError):
+                check_transfers(dict(sample, **bad))
         self.assertEqual(a['gridRuns'], [[4, 18, 1024, 1, 1, 32, 1, 1], [1, 20, 8, 32, 1, 1]])
         for row in a, b:
             verify_grid_runs(row)
@@ -1642,13 +1655,21 @@ class BufferTests(unittest.TestCase):
                        dict(gridRuns=[[1, 19, 2**32, 1, 1, 32, 1, 1]])):
             with self.assertRaises(ValueError):
                 verify_grid_runs(dict(a, **change))
-        enc.grid_rows = 65535
+        enc.grid_rows = 65536
+        enc._digest_launches([x, y])
+        self.assertEqual(len(enc.dispatch_log[-1]['gridRuns']), 2)
+        enc.grid_rows = GRID_RUN_LIMIT-1
         enc._digest_launches([x, x])
-        self.assertEqual(enc.grid_rows, 65536)
+        self.assertEqual(enc.grid_rows, GRID_RUN_LIMIT)
         self.assertEqual(enc.dispatch_log[-1]['gridRuns'][0][0], 2)
         enc._digest_launches([x])
         self.assertIsNone(enc.dispatch_log[-1]['gridRuns'])
         self.assertEqual(enc.dispatch_log[-1]['count'], 1)
+        enc.grid_rows = GRID_RUN_LIMIT-1
+        enc._digest_launches([x, x, y])
+        self.assertIsNone(enc.dispatch_log[-1]['gridRuns'])
+        self.assertEqual(enc.grid_rows, GRID_RUN_LIMIT)
+        self.assertEqual(enc.dispatch_log[-1]['count'], 3)
 
     def test_effective_extent_and_binding_aliases(self):
         enc = EncoderABI(None)
