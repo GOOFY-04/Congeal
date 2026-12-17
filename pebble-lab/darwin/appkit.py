@@ -435,12 +435,14 @@ class AppKit:
             op = self.vm.text(op)
         if kind=='NSString' and op=='stringByAppendingString:':
             return self.nsstring(v+self.string(a),True)
-        if kind in ('MTKView', '_TtC6Pebble8GameView', 'Pebble.GameView'):
+        if kind == 'MTKView':
             return self._view(p, v, op, a)
         if kind!='Class' and kind not in self.classes:
             # Preserve the guest ISA and method overrides. Properties of an
             # inherited AppKit implementation are held outside the guest.
             for record in self.objc.hierarchy(self.objc.cls(kind)):
+                if record.is_host and record.name == 'MTKView':
+                    return self._view(p, v, op, a)
                 if record.is_host and record.name in ('NSWindow','NSView'):
                     kind=record.name
                     break

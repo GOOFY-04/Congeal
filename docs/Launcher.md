@@ -1,6 +1,6 @@
 # Congeal ARM64 launcher
 
-Use `congeal.cmd` from the repository root on Windows x64. It runs trusted macOS ARM64 command-line binaries in a Windows process and sends supported Metal work to a local Vulkan GPU. The runtime needs no running Mac or macOS installation. Treat the input as native code. Congeal provides **no security isolation**.
+Use `congeal.cmd` from the repository root on Windows x64. It runs trusted macOS ARM64 command-line binaries and selected single-view applications in a Windows process and sends supported Metal work to a local Vulkan GPU. The runtime needs no running Mac or macOS installation. Treat the input as native code. Congeal provides **no security isolation**.
 
 ## Setup
 
@@ -442,7 +442,7 @@ Use `--check-published` with the verifier to compare a timed local report agains
 
 - `hostThreadNanoseconds` measures CPU time charged to the Windows emulation thread. It includes the bridge and nested child execution. It excludes time asleep, work on other host threads and GPU execution. Its resolution depends on Windows. This overlaps CPU time inside `backendSeconds`. Do not add the two.
 - `allocatorImports` counts malloc, free and the corresponding single-argument C++ new and delete calls on both import paths. `reusedAllocationBytes` counts the requested bytes satisfied from free spans. `nativeAllocatorCalls`, `nativeMathCalls` and `nativeObjCCalls` count the subsets served through the optional native bridge. With `--profile-blocks --checkpoints` these and the thread timer are captured at each output boundary, including pending native increments in the running slice. Use `--timings` on the Geekbench verifier to obtain the differences for each workload.
-- `status` is `guest-exited` for a guest return, including a nonzero return. A compatibility failure produces `blocked` with a reason such as `UnresolvedImport`. A missing import stops execution when used. Unused imports may remain unbound. Launcher errors normally return 125 and guest timeouts return 124. Check the report to distinguish a guest returning the same number.
+- `status` is `guest-exited` for a guest return, including a nonzero return. A bounded [MTKView capture](#single-view-appkit-applications) ends with `frame-limit`. A compatibility failure produces `blocked` with a reason such as `UnresolvedImport`. A missing import stops execution when used. Unused imports may remain unbound. Launcher errors normally return 125 and guest timeouts return 124. Check the report to distinguish a guest returning the same number.
 - `submissions` counts completed Metal command buffers. `backendBatches` counts successful backend record, commit and wait operations. `dispatches` counts completed compute commands. `backendSeconds` includes host driver calls, submission and waiting. It cannot measure pure GPU time. Parent elapsed time includes the child. Avoid adding both times.
 - `gpuNanoseconds` adds the completed Vulkan command intervals reported by the runtime. `gpuTimedBatches` counts batches with valid timestamps. Compare that count with `backendBatches` before interpreting a total. The figures include copies and barriers in the command stream. They exclude gaps between batches and the launcher's separate image capture. They cannot determine occupancy. Older DLLs provide no timing coverage. Progress output shows seconds and the timed/total batch count.
 - `guestBlockVisits` counts visits to ARM64 translation blocks, including visits stopped by the scheduler before execution. This can show CPU activity during long periods with no guest imports or GPU submissions. A loop can revisit the same block repeatedly, so a growing counter alone cannot prove forward progress.
@@ -478,6 +478,32 @@ The launcher also supports [shared events](https://developer.apple.com/documenta
 The `THost` fixture tests CPU and GPU signals above 32 bits, a lower signal, an expired wait, a delayed signal from another guest thread, early and late notification registration, and an unfulfilled notification dropped with its event. It checks two 4,096-element GPU results through both launcher entry paths and checks that no event, copied block or pending Dispatch job remains.
 
 ## Graphics through the same launcher
+
+### Single-view AppKit applications
+
+Use `--mtk-frames N` to drive an offscreen application for 1 to 10,000 presentations. This mode expects the main executable to reach `NSApplication.run`, call its launch delegate and expose one visible window with an active MTKView as its content view. The launcher resolves the view through its Objective-C superclass chain. It invokes the guest's resize callback when available and calls `drawInMTKView:` with an autorelease pool on the main guest thread. The process deadline applies throughout.
+
+Each draw must present exactly one drawable from that view. The report uses `status = frame-limit` and omits the guest exit code. The launcher returns success once it has captured the requested frames. The process record includes `viewCapture` with the number of frames, resize callbacks, drained main queue blocks, final dimensions and color format. Use `--frame` for the final PNG. Without the option or with a zero budget, reaching the event loop stops with `AppKitEventLoop`.
+
+Build the [independent examples](#independent-smoke-test) first. The small [Objective-C guest](../tests/guest_mtk.m) creates a window, changes its drawable size and switches from linear to sRGB output.
+
+```powershell
+.\congeal.cmd run --gpu 4060 --mtk-frames 3 --frame target/view.png --report target/view.json target/guest-compute/ViewGuest
+python -I -B tests/guest_mtk.py --gpu 4060
+```
+
+The unmodified ARM64 [Pebble 1.0.6 build](../pebble-lab/ARM64.md) also reached the main menu through this launcher. Two 1440 × 810 frames produced six draws on an RTX 4060 Laptop GPU. The runtime accepted the guest's MSL 2.3 request without a language override. The four menu button interiors matched the earlier dedicated launcher capture. The background moves between frames.
+
+```powershell
+.\congeal.cmd run --no-libcxx --gpu 4060 --timeout 720 --mtk-frames 2 --frame target/menu.png --report target/menu.json Pebble.app
+python -I -B tests/guest_pebble.py Pebble.app --gpu 4060 --frame target/menu.png --report target/menu.json
+```
+
+The [optional verifier](../tests/guest_pebble.py) checks the build hash, report, image regions and GPU readback digest. Pass `--reference` with a previous capture to compare button pixels.
+
+The loop drives a bounded subset of delegate and main-queue callbacks. It has no input source, display synchronization, SwiftUI lifecycle or multiple-window support. A paused view, missing presentation or ambiguous window selection stops the run. The elapsed time includes application initialization. Reaching the limit does not invoke the guest's termination delegate.
+
+### Drawable formats
 
 The launcher accepts both BGRA8Unorm and [BGRA8Unorm_sRGB](https://developer.apple.com/documentation/metal/mtlpixelformat/bgra8unorm_srgb) on [CAMetalLayer](https://developer.apple.com/documentation/quartzcore/cametallayer/pixelformat) and [MTKView](https://developer.apple.com/documentation/metalkit/mtkview/colorpixelformat). The default is BGRA8Unorm. The requested texture format controls the GPU conversion. Presentation preserves the stored bytes. The launcher reuses one drawable per view until its device, dimensions or format change. Applications can retain an older drawable across a change. HDR formats, display color profiles and a pool of in-flight drawables remain outside this path.
 
@@ -611,4 +637,4 @@ The [NVMTL architecture notes](https://github.com/nullmoth/nvidia-macos-driver/b
 
 The Metal device advertises a limited set of capabilities. Metal Performance Shaders and guest OpenCL are unavailable. Reflection and function constants use the same AIR descriptors as pipeline creation. Managed buffers keep a GPU-local allocation and a CPU-visible staging allocation. The bridge merges overlapping modified ranges at commit, preserves disjoint ranges and places readbacks at the recorded synchronization point. Long compute-only batches can be divided at encoder boundaries. Each encoder, dispatch grid and command order stays intact. A large individual encoder can still exceed a driver's time budget.
 
-The specialized [GravityMark](../GRAVITYMARK.md) and [Pebble](../pebble-lab/ARM64.md) harnesses retain their own validation and presentation logic. This CLI does not drive arbitrary AppKit, MetalKit or SwiftUI event loops. See [third-party notices](../THIRD_PARTY.md) for component terms.
+The specialized [GravityMark](../GRAVITYMARK.md) and [Pebble](../pebble-lab/ARM64.md) harnesses retain their own validation and presentation logic. The optional [offscreen delegate loop](#single-view-appkit-applications) covers a single active Metal view. See [third-party notices](../THIRD_PARTY.md) for component terms.

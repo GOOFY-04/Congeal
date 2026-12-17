@@ -48,6 +48,10 @@ class Checks(unittest.TestCase):
         self.assertNotIn(self.root.name, out.getvalue() + err.getvalue())
         return json.loads(out.getvalue()) if out.getvalue() else err.getvalue()
 
+    def test_metal_view_budget(self):
+        for count in (-1, 10001):
+            self.assertIn('frame count', self.invoke('run', '--mtk-frames', count, '--cli', self.app, expected=125))
+
     def test_capture_destination(self):
         new = self.root/'new'
         for path, args in ((self.app/'capture', []), (self.root, []), (new, ['--report', new/'log.json']),

@@ -39,7 +39,6 @@ FENCE = 'MTLFence'
 PASS_FENCES = ('waitForFence:', 'updateFence:')
 RENDER_FENCES = ('waitForFence:beforeStages:', 'updateFence:afterStages:')
 DRAWABLE = 'CAMetalDrawable'
-VIEWS = ('MTKView', '_TtC6Pebble8GameView', 'Pebble.GameView')
 
 # Op numbers and record field order are the public ReverseMolten ABI (Ops.inc).
 BINDINGS = {
@@ -126,6 +125,7 @@ class EncoderABI:
         self.event_signals = self.event_waits = self.event_count = 0
         self.debug_groups = self.debug_signposts = self.debug_peak = 0
         self.frame = None
+        self.last_view = 0
         self.presented = 0
         self.submissions=0
         self.vulkan_submissions=0
@@ -965,7 +965,8 @@ class EncoderABI:
     def _present(self,drawable,state):
         vm=self.vm
         records=state['records']
-        target = vm.handle(drawable, DRAWABLE)['texture']
+        display = vm.handle(drawable, DRAWABLE)
+        target = display['texture']
         require(state['status']==4 and target in state['targets'] and not state.get('displayed'),
                 'drawable is not a completed target')
         state['displayed']=True
@@ -974,6 +975,7 @@ class EncoderABI:
         require(len(raw) == desc['width'] * desc['height'] * 4, 'incomplete drawable')
         self.frame = raw
         self.presented += 1
+        self.last_view = display.get('view', 0)
         self.last = dict(width=desc['width'], height=desc['height'], pixelFormat=desc['pixelFormat'],
                          draws=state['draws'],
                          records=len(records), status=state['status'], presented=self.presented,
@@ -1012,7 +1014,7 @@ class EncoderABI:
         if kind=='CAMetalLayer' and op=='nextDrawable':
             if 'drawableSize' not in value:return 0
             return self._current(p,dict(value,colorPixelFormat=value.get('pixelFormat',80)),'currentDrawable')
-        if kind in VIEWS and op in ('currentDrawable', 'currentRenderPassDescriptor'):
+        if op in ('currentDrawable', 'currentRenderPassDescriptor') and self.vm.objc.inherits(kind, 'MTKView'):
             return self._current(p, value, op)
         if kind == DRAWABLE and op == 'texture':
             return value['texture']

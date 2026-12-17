@@ -1,4 +1,4 @@
-"""One bounded launcher for trusted ARM64 macOS command-line guests."""
+"""Bounded execution of trusted ARM64 macOS CLI and single-view Metal applications."""
 import argparse
 import hashlib
 import json
@@ -252,7 +252,7 @@ def failure(vm, exc):
 
 def diagnostic(exc):
     if isinstance(exc, EventLoopReady):
-        return 'AppKit run loop reached. This CLI does not drive an app-specific event loop.'
+        return 'AppKit run loop reached. Use --mtk-frames for a single supported Metal view.'
     if isinstance(exc, OSError):
         return type(exc).__name__ + ' (check the input, guest libraries, backend and compiler)'
     if isinstance(exc, ImportError):
@@ -441,10 +441,20 @@ class Launcher:
             vm.metal_abi.inherit_linear_storage = options.inherit_linear_storage
             if self.observer is not None:
                 self.observer.started(vm)
-            code = vm.main(args) & 255
+            limited = False
+            try:
+                code = vm.main(args) & 255
+            except EventLoopReady:
+                if not options.mtk_frames or parent:
+                    raise
+                from mtk_frames import FrameLoop
+                record['viewCapture'] = FrameLoop(vm).run(options.mtk_frames)
+                limited = True
+                code = 0
+            require(parent or not options.mtk_frames or limited, 'guest exited before reaching the AppKit loop')
             system.check_exit()
             if self.observer is not None:
-                self.observer.finished(vm, code)
+                self.observer.finished(vm, None if limited else code)
             if vm.encoder.frame:
                 data = vm.encoder.frame
                 record['frameSha256'] = hashlib.sha256(data).hexdigest()
@@ -452,7 +462,8 @@ class Launcher:
                     from PIL import Image
                     dims = (vm.encoder.last['width'], vm.encoder.last['height'])
                     Image.frombytes('RGBA', dims, data, 'raw', 'BGRA').save(options.frame, format='PNG')
-            record['exitCode'] = code
+            if not limited:
+                record['exitCode'] = code
             return code
         except Exception as exc:
             if self.stop is None:
@@ -475,8 +486,12 @@ class Launcher:
                 if policy is not None:
                     self.report['cpuPlacement'] = policy
                 code = self.run(self.program.entry, [self.program.entry, *args])
-            self.report['exitCode'] = code
-            self.report['status'] = 'guest-exited'
+            if self.options.mtk_frames:
+                self.report['status'] = 'frame-limit'
+                print('Congeal | frame limit reached |', self.options.mtk_frames, 'MTKView frames', file=sys.stderr)
+            else:
+                self.report['exitCode'] = code
+                self.report['status'] = 'guest-exited'
             return code
         except Exception as exc:
             self.report['status'] = 'blocked'
@@ -546,6 +561,8 @@ def parser():
             c.add_argument('--texture-handles', type=int, default=1024,
                            help='maximum live textures plus views (default 1024)')
             c.add_argument('--msl23', action='store_true', help='opt in to an MSL 2.3 language ceiling')
+            c.add_argument('--mtk-frames', type=int, default=0, metavar='COUNT',
+                           help='capture a bounded offscreen MTKView delegate loop after NSApplication.run')
             c.add_argument('--capture-msl', type=Path, metavar='NEW_DIR',
                            help='save private source bytes and macro definitions for offline compilation')
             c.add_argument('--metal-manifest', type=Path, help='resolve MSL only from a trusted offline manifest')
@@ -624,6 +641,7 @@ def main(argv=None, *, observer=None):
             print(json.dumps(result, indent=2))
             return 0
         require(1 <= opts.timeout <= 86400, 'timeout must be 1 to 86400 seconds')
+        require(0 <= opts.mtk_frames <= 10000, 'Metal view frame count must be 0 to 10000')
         require(0 <= opts.progress <= 3600, 'progress must be 0 to 3600 seconds')
         require(1 <= opts.buffer_mib <= 6144, 'buffer budget must be 1 to 6144 MiB')
         require(0 <= opts.compute_cache_size <= 256, 'compute cache size must be 0 to 256')

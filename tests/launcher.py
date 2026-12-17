@@ -108,6 +108,58 @@ class PlacementTests(unittest.TestCase):
                 check_placement(dict(processes=[{}], cpuPlacement=dict(good, **error)))
 
 
+class MetalViewLoopTests(unittest.TestCase):
+    def test_window_selection(self):
+        from mtk_frames import FrameLoop
+        def inherits(kind, base):
+            return kind == base or (kind, base) in (('Window', 'NSWindow'), ('Panel', 'MTKView'))
+        vm = SimpleNamespace(objects={1: ('NSWindow', dict(contentView=2, visible=False), 1),
+                                      2: ('MTKView', {}, 1), 3: ('Panel', {}, 1),
+                                      4: ('Window', dict(contentView=3, visible=True), 1)},
+                             objc=SimpleNamespace(inherits=inherits))
+        loop = FrameLoop(vm)
+        loop._select()
+        self.assertEqual((loop.window, loop.view), (4, 3))
+        vm.objects[1][1]['visible'] = True
+        with self.assertRaisesRegex(ValueError, 'one visible'):
+            loop._select()
+        vm.objects.clear()
+        with self.assertRaisesRegex(ValueError, 'one visible'):
+            loop._select()
+
+    def test_bounded_main_queue(self):
+        from mtk_frames import FrameLoop
+        vm = SimpleNamespace(callbacks=SimpleNamespace(pending=[], drain_one=lambda main_only: main_only),
+                             deadline=None, exit_status=None)
+        loop = FrameLoop(vm)
+        with self.assertRaisesRegex(ValueError, 'did not settle'):
+            loop._flush_main()
+        self.assertEqual(loop.callbacks, 128)
+        vm.deadline = 0
+        with self.assertRaisesRegex(ValueError, 'timeout'):
+            loop._flush_main()
+
+    def test_waiting_for_a_delayed_block_does_not_consume_queue_budget(self):
+        from mtk_frames import FrameLoop
+        from unittest.mock import patch
+        queue = SimpleNamespace(pending=[(0, 1)], polls=0)
+
+        def drain_one(main_only):
+            self.assertTrue(main_only)
+            queue.polls += 1
+            if queue.polls == 135:
+                queue.pending.pop()
+                return True
+            return False
+
+        queue.drain_one = drain_one
+        loop = FrameLoop(SimpleNamespace(deadline=None, callbacks=queue, exit_status=None))
+        with patch('mtk_frames.time.sleep'):
+            loop._flush_main(launch=True)
+        self.assertEqual(loop.callbacks, 1)
+        self.assertFalse(queue.pending)
+
+
 class SelectorTests(unittest.TestCase):
     def setUp(self):
         vm = self.vm = Guest(False)
@@ -131,6 +183,34 @@ class SelectorTests(unittest.TestCase):
             segments=[SimpleNamespace(name='__TEXT', address=LEFT, filesz=9, prot=5),
                       SimpleNamespace(name='__DATA', address=RIGHT, filesz=4096, prot=3)])
         vm.objc = ObjCRegistry(vm)
+
+    def test_opaque_layout_resolves_forward_superclasses(self):
+        vm = self.vm
+        registry = vm.objc
+        for index, parent in enumerate((RIGHT + 512, registry.cls('_TtCs12_SwiftObject'))):
+            cls = RIGHT + 128 + 384*index
+            meta, name = cls + 48, cls + 240
+            vm.uc.mem_write(name, (b'Leaf\0', b'Base\0')[index])
+            for address, kind, size in ((cls, 0, 0), (meta, 1, 40)):
+                ro = cls + 96 + kind*72
+                registry._pack(address, '5Q', meta, parent, 0, 0, ro)
+                registry._pack(ro, '4I7Q', kind, size, size, 0, 0, name, 0, 0, 0, 0, 0)
+            registry._pack(RIGHT + 896 + index*8, 'Q', cls)
+        vm.image.sections['__DATA', '__objc_classlist'] = (RIGHT + 896, 16)
+        registry.register()
+        for name in ('Leaf', 'Base'):
+            self.assertEqual(registry.records[registry.cls(name)].instance_size, 16)
+        self.assertTrue(registry.inherits('Leaf', 'Base'))
+
+    def test_zero_size_is_only_for_ivar_free_subclasses(self):
+        r = self.vm.objc
+        parent = r.cls('NSObject')
+        cls, ro = RIGHT + 128, RIGHT + 256
+        for sup, flags, ivars in ((0, 0, 0), (parent, 1, 0), (parent, 0, RIGHT), (parent, 2, 0)):
+            r._pack(cls, '5Q', 0, sup, 0, 0, ro)
+            r._pack(ro, '4I7Q', flags, 0, 0, 0, 0, RIGHT, 0, 0, ivars, 0, 0)
+            with self.assertRaisesRegex(ValueError, 'invalid instance layout'):
+                r._read_class(cls, bool(flags & 1))
 
     def test_only_complete_immutable_selector_strings_are_cached(self):
         vm = self.vm

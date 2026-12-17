@@ -186,6 +186,22 @@ class ObjCRegistry:
             require(record.name == meta.name, 'Objective-C metaclass mismatch')
             self._publish(record)
             self._publish(meta)
+        # An ivar-free subclass can have zero compiled size when its
+        # superclass's layout was opaque to Clang. Resolve forward references
+        # after publishing all classes and fill each chain only once.
+        for record in self.records.values():
+            if record.instance_size:
+                continue
+            pending = []
+            for parent in self.hierarchy(record.address):
+                require(not parent.is_meta, 'invalid instance superclass')
+                if parent.instance_size:
+                    for child in pending:
+                        child.instance_size = parent.instance_size
+                    break
+                pending.append(parent)
+            else:
+                raise ValueError('missing superclass layout')
         # Only trust canonical strings wholly inside read-only mapped file
         # bytes, including the terminator. Other pointers stay live reads.
         immutable = [(s.address, s.address + s.filesz) for s in self.vm.image.segments
@@ -203,7 +219,8 @@ class ObjCRegistry:
         ro = bits & ~7  # Swift ABI and ObjC class flags in the low bits
         flags, start, size, _, _, name, methods, protocols, ivars, _, _ = self._unpack(ro, '4I7Q')
         require(bool(flags & 1) == is_meta, 'wrong Objective-C class kind')
-        require(0 <= start <= size <= 16*1024**2 and size >= 8, 'invalid instance layout')
+        inherits_size = not is_meta and superclass and not (start or size or ivars or flags & 2)
+        require(inherits_size or (0 <= start <= size <= 16*1024**2 and size >= 8), 'invalid instance layout')
         record = ClassInfo(address, self.vm.text(name), isa, superclass, size, is_meta, False)
         if methods:
             record.methods = self._read_methods(methods)
@@ -282,6 +299,9 @@ class ObjCRegistry:
 
     def superclass(self, cls):
         return self.records[cls].superclass if cls in self.records else 0
+
+    def inherits(self, name, base):
+        return name == base or any(record.name == base for record in self.hierarchy(self.cls(name)))
 
     def hierarchy(self, cls):
         seen = set()

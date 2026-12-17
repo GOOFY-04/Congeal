@@ -25,3 +25,9 @@ lld -flavor darwin -arch arm64 -platform_version macos 13.0 13.0 -no_fixup_chain
 cp target/guest-compute/ComputeGuest "$app/Resources/ComputeGuest"
 printf '\000\003\005\021' > "$app/Resources/probe.bin"
 cp target/guest-compute/ComputeGuest "$app/MacOS/Compute Demo"
+
+# A second independent executable exercises NSApplication and MTKView delegates.
+clang -target arm64-apple-macos13 -ffreestanding -fno-objc-exceptions -fno-stack-protector \
+    -O2 -Wall -Wextra -Werror -c tests/guest_mtk.m -o target/guest-compute/view.o
+lld -flavor darwin -arch arm64 -platform_version macos 13.0 13.0 -fixup_chains \
+    -undefined dynamic_lookup -o target/guest-compute/ViewGuest target/guest-compute/view.o

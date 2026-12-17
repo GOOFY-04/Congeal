@@ -535,8 +535,9 @@ class Darwin:
             if op=='drain':
                 self.ref(p,-1)
                 return 0
-        if super_call:
-            if op=='init' and self.objc.name(self.objc.superclass(current))=='NSObject':return p
+        if super_call and op=='init' and self.objc.name(self.objc.superclass(current))=='NSObject':
+            return p
+        if super_call or op=='initWithFrame:device:':
             val=self.objc.view_super_init(p,op,args[0])
             if val is not NotImplemented:return val
         # Encoder calls dominate long render loops. Keep guest IMPs first,
@@ -841,7 +842,7 @@ class Darwin:
         require(len(args)<=8,'too many arguments')
         pc=fn if isinstance(fn,int) else self.image.symbols[fn]
         for i in range(8):self.uc.reg_write(X0+i,args[i]&MASK if i<len(args) else 0)
-        self.uc.reg_write(SP,STACK+0x1fff00)
+        self.uc.reg_write(SP,getattr(self,'callback_stack',STACK+0x1fff00))
         self.uc.reg_write(LR,RETURN)
         self.exit_status=None
         # Full game callbacks can execute billions of instructions. Bound
