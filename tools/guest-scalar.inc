@@ -7,6 +7,42 @@ static inline bool congeal_ordered32(uint32_t mag)
     return mag == 0 || (mag >= 0x00800000u && mag < 0x7f800000u);
 }
 
+/* FRINTN/P/M/Z/A suppress inexact. Work on the representation to avoid
+ * changing the host rounding mode or flags. Fractional values below one
+ * include a separate halfway case for +/-0.5 and preserve the sign of zero.
+ * Only SoftFloat handles denormals, signaling NaNs and other exceptions. */
+float32 HELPER(congeal_frint_s)(float32 x, void *status, uint32_t mode)
+{
+    float_status *fp = status;
+    uint32_t mag = x & 0x7fffffffu, sign = x & 0x80000000u;
+    if (!congeal_ordered32(mag)) {
+        int saved = get_float_rounding_mode(fp);
+        set_float_rounding_mode(mode, fp);
+        float32 ret = HELPER(rints)(x, fp);
+        set_float_rounding_mode(saved, fp);
+        return ret;
+    }
+    if (!mag || mag >= 0x4b000000u) {
+        return x;
+    }
+    bool away = sign ? mode == float_round_down : mode == float_round_up;
+    if (mag < 0x3f800000u) {
+        away |= (mode == float_round_nearest_even && mag > 0x3f000000u) ||
+                (mode == float_round_ties_away && mag >= 0x3f000000u);
+        return sign | (away ? 0x3f800000u : 0);
+    }
+    uint32_t unit = 1u << (150 - (mag >> 23));
+    uint32_t tail = mag & (unit - 1u);
+    if (!tail) {
+        return x;
+    }
+    if (mode == float_round_nearest_even || mode == float_round_ties_away) {
+        bool up_tie = mode == float_round_ties_away || (mag & unit);
+        away = tail > unit/2 || (up_tie && tail == unit/2);
+    }
+    return sign | ((mag - tail) + (away ? unit : 0));
+}
+
 static inline float32 congeal_extreme(float32 a, float32 b, bool minimum, bool number,
                                       float_status *fp)
 {

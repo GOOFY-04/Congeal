@@ -74,6 +74,19 @@ PAIR_PROGRAM = pairs(FULL_PROGRAM)
 PAIR_FULL = pairs(FULL_LOOP)
 PAIR_INDEX = pairs(INDEX_LOOP)
 
+# Scalar FRINTN/P/M/Z/A and FRINTI using FPCR. None should raise inexact.
+# A second sequence checks FRINTX with FPCR after an explicit rounding mode.
+ROUND_LOOP = arithmetic_loop(
+    0x1E244003, 0x1E24C004,
+    [0x1E254003, 0x1E25C003, 0x1E264003, 0x1E27C003, 0x1E264023, 0x1E244023, 0x1E254043, 0x1E25C043],
+    0x1E264021, 0x1E244000)
+EXACT_LOOP = arithmetic_loop(
+    0x1E264003, 0x1E274004,
+    [0x1E254023, 0x1E274023, 0x1E244043, 0x1E274043, 0x1E24C003, 0x1E274003, 0x1E25C023, 0x1E274023],
+    0x1E27C021, 0x1E274000)
+ROUND_PROGRAM = struct.pack('<4I', 0x1E264149, 0x1E244169, 0x1E25C149, 0x1E254169)*4 + bytes.fromhex(
+    '000400f1 e1fdff54 c0035fd6')
+
 
 def indexed(dst, src, scalar, lane, subtract=False):
     """FMLA/FMLS Vd.4S,Vn.4S,Vm.S[lane]."""
@@ -270,6 +283,10 @@ def exercise():
     uc.mem_write(0x11280, adjacent_loop())
     uc.mem_write(0x11380, DUAL_PROGRAM)
     dual_seconds = sample(0, 16, h, f, 1000000, 0x11380)
+    uc.mem_write(0x11480, ROUND_LOOP)
+    uc.mem_write(0x11680, EXACT_LOOP)
+    uc.mem_write(0x11580, ROUND_PROGRAM)
+    round_seconds = sample(0, 0, h, f, 1000000, 0x11580)
     uc.mem_write(0x11080, ORDER_LOOP)
     uc.mem_write(0x11180, pairs(ORDER_LOOP))
     uc.mem_write(0x11000, HALF_LOOP)
@@ -289,7 +306,7 @@ def exercise():
                  0x7f800001, 0x7fc00000, 0x3f800000]
     finite = [0., -0., 1., -1., 2.**-126, -2.**-126, 2.**-100, 2.**-25,
               1.-2.**-24, 1.+2.**-23, 2.**100, 2.**127]
-    for variant in range(9):
+    for variant in range(10):
         data = bytearray()
         for i in range(vectors):
             if variant == 0:
@@ -311,6 +328,12 @@ def exercise():
                 # Exact cancellation, signed zero, overflow and tiny products
                 # from normal inputs, including rounding to min-normal.
                 data.extend(struct.pack('<12f', *rng.choices(finite, k=12)))
+            elif variant == 9:
+                # Equal distance to either integer, plus the immediate
+                # binary32 neighbors, even/odd significands and signed zero.
+                mid = rng.choice([0.5, 1.5, 2.5, 3.5, 127.5, 128.5, 32767.5, 2.**22+.5, 2.**23-.5])
+                bits = struct.unpack('<I', struct.pack('<f', rng.choice((mid, -mid))))[0]
+                data.extend(struct.pack('<I12xI12xI12x', bits, bits-1, bits+1))
             else:
                 # Independent unsigned and signed boundaries, with unmasked
                 # high bits to check the 64-bit forms.
@@ -327,7 +350,10 @@ def exercise():
                 (address, flags) for address in (0x14000, 0x15000, 0x18000, 0x19000) for flags in (0, 16)]
             if variant >= 4:
                 loops = ([] if variant == 8 else loops) + [
-                    (addr, flags) for addr in (0x1a000, 0x1c000, 0x11080, 0x11180, 0x11280) for flags in (0, 16)]
+                    (addr, flags) for addr in (0x1a000, 0x1c000, 0x11080, 0x11180, 0x11280, 0x11480, 0x11680)
+                    for flags in (0, 16)]
+            if variant == 9:
+                loops = [(addr, flags) for addr in (0x11480, 0x11680) for flags in (0, 16)]
             for entry, status in loops:
                 uc.reg_write(a.UC_ARM64_REG_FPSR, 0)
                 uc.reg_write(a.UC_ARM64_REG_X0, vectors)
@@ -345,7 +371,8 @@ def exercise():
     if inline != hasattr(uclib, 'congeal_slice_v1'):
         raise RuntimeError('clock registration failed')
     fallback = timed_branch(u, a, False)[1] if inline else branch
-    print(json.dumps(dict(samples=904+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+    print(json.dumps(dict(samples=905+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+                          roundSeconds=round(round_seconds, 4),
                           dualSeconds=round(dual_seconds, 4),
                           orderSeconds=round(order_seconds, 4),
                           inlineClock=inline, branchSeconds=branch, callbackSeconds=fallback,
@@ -378,6 +405,7 @@ def compare(path):
     print(f'ARM64 FP math seconds, wheel {ref["arithmeticSeconds"]}, local {local["arithmeticSeconds"]}')
     print(f'ARM64 vector comparisons and extrema, wheel {ref["orderSeconds"]}, local {local["orderSeconds"]}')
     print(f'ARM64 adjacent indexed FMLA, wheel {ref["dualSeconds"]}, local {local["dualSeconds"]}')
+    print(f'ARM64 scalar FRINT, wheel {ref["roundSeconds"]}, local {local["roundSeconds"]}')
     print(f'ARM64 branch loop seconds, wheel {ref["branchSeconds"]}, local callback {local["callbackSeconds"]}, '
           f'local selected {local["branchSeconds"]}, inline={local["inlineClock"]}')
 

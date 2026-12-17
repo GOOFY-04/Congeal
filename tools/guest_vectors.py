@@ -127,6 +127,16 @@ def patch(root):
     h += '\nDEF_HELPER_FLAGS_6(congeal_fmla_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, ptr, i32)\n'
     h += 'DEF_HELPER_FLAGS_5(congeal_order_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)\n'
     h += 'DEF_HELPER_FLAGS_2(congeal_index_s, TCG_CALL_NO_RWG, void, env, i64)\n'
+    h += 'DEF_HELPER_FLAGS_3(congeal_frint_s, TCG_CALL_NO_RWG, f32, f32, ptr, i32)\n'
+    # Pass the explicit rounding mode to one call. Current-mode FRINTI
+    # and exact FRINTX keep their original control and exception behavior.
+    t = insert(t, 'handle_fp_1src_single', '    if (rmode >= 0) {', '''    if (rmode >= 0 && gen_fpst == gen_helper_rints) {
+        TCGv_i32 mode = tcg_const_i32(tcg_ctx, rmode);
+        gen_helper_congeal_frint_s(tcg_ctx, tcg_res, tcg_op, fpst, mode);
+        tcg_temp_free_i32(tcg_ctx, mode);
+        tcg_temp_free_ptr(tcg_ctx, fpst);
+        goto done;
+    }''')
     t = insert(t, 'disas_simd_3same_float', '        handle_3same_float(s, size, elements,', '''        if (size == 0) {
             switch (fpopcode) {
             case 0x1c: case 0x5c: case 0x7c: /* FCMEQ, FCMGE, FCMGT */
