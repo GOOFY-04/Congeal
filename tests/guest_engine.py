@@ -150,6 +150,63 @@ DISTANCE = struct.pack('<4I', vector_add(4, 10, 11, True), square(5, 4),
 DISTANCE_PROGRAM = pairs(DISTANCE)*4 + bytes.fromhex('000400f1 e1fdff54 c0035fd6')
 
 
+def norm2(x, result, a, b, subtract=True):
+    # (a +/- b)^2, then extract the second square and fuse the low product.
+    return [vector_add(x, a, b, subtract) ^ (1 << 30),
+            square(result, x) ^ (1 << 30),
+            0x5E0C0400 | (result << 5) | result,
+            0x1F000000 | (x << 16) | (result << 10) | (x << 5) | result]
+
+
+def norm_loop():
+    words = [0xD51B4424, 0xACC10420, 0x3CC10422]
+    norm = norm2(3, 4, 0, 1)
+    for ops in (norm, norm2(3, 4, 2, 1, False), norm[:3],
+                # Negative cases for the source lane, scalar sign, and
+                # intervening instructions that also read the product.
+                [*norm[:2], norm[2] ^ (8 << 16), norm[3]],
+                [*norm[:3], norm[3] ^ (1 << 15)],
+                [*norm[:2], 0x4EA41C83, *norm[2:]]):
+        words.extend([*ops, 0xAC811043])
+    words.extend([0xD53B4423, 0xF8008443, 0xF1000400])
+    words.extend([0x54000001 | ((-len(words) & 0x7ffff) << 5), 0xD65F03C0])
+    return struct.pack(f'<{len(words)}I', *words)
+
+
+NORM_PROGRAM = struct.pack('<4I', *norm2(4, 5, 10, 11))*4 + bytes.fromhex('000400f1 e1fdff54 c0035fd6')
+
+
+def norm_boundaries(u, a, digest):
+    for split in (1, 2, 3):
+        for mode in ('stop', 'count', 'page', 'hook'):
+            uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+            uc.ctl_set_cpu_model(a.UC_CPU_ARM64_MAX)
+            uc.mem_map(0x10000, 0x3000, 5)
+            base = 0x11000 - split*4 if mode == 'page' else 0x10000
+            uc.mem_write(base, NORM_PROGRAM[:16])
+            uc.reg_write(a.UC_ARM64_REG_FPSR, 16)
+            uc.reg_write(a.UC_ARM64_REG_Q10, int.from_bytes(struct.pack('<4f', 3, 4, 6, 9), 'little'))
+
+            def snapshot(step):
+                x = uc.reg_read(a.UC_ARM64_REG_Q4)
+                y = uc.reg_read(a.UC_ARM64_REG_Q5)
+                expected = ((0, 0), (0, 0), (9, 16), (16, 0), (25, 0))[step]
+                if x != (int.from_bytes(struct.pack('<2f', 3, 4), 'little') if step else 0) or (
+                        y != int.from_bytes(struct.pack('<2f', *expected), 'little')):
+                    raise RuntimeError('incorrect observable squared length state')
+                digest.update(bytes([step]))
+
+            if mode == 'hook':
+                uc.hook_add(u.UC_HOOK_CODE, lambda _, pc, size, data: snapshot((pc-base)//4))
+            if mode in ('stop', 'count'):
+                uc.emu_start(base, base+(split*4 if mode == 'stop' else 16), count=split if mode == 'count' else 0)
+                snapshot(split)
+                uc.emu_start(base+split*4, base+16, count=4-split if mode == 'count' else 0)
+            else:
+                uc.emu_start(base, base+16)
+            snapshot(4)
+
+
 def instruction_boundaries(u, a, digest, program):
     # No batching across an explicit stop, a count limit, code hooks or
     # a page boundary. Check the state observed at each guest instruction.
@@ -291,7 +348,7 @@ def check_host(directory, helper):
     uc.ctl_set_cpu_model(a.UC_CPU_ARM64_MAX)
     uc.mem_map(0x10000, 0x10000, 7)
     programs = [(0xd503201f,), (vector_add(3, 1, 2),), (square(4, 1),),
-                (vector_add(3, 1, 2), square(4, 3)),
+                (vector_add(3, 1, 2), square(4, 3)), norm2(3, 4, 1, 2), norm2(3, 4, 1, 2)[:3],
                 (indexed(3, 1, 2, 0), indexed(4, 1, 2, 1, True))]
     count = 0
     for i, ops in enumerate(programs):
@@ -336,6 +393,7 @@ def exercise():
     digest = hashlib.sha256()
     for program in (DUAL, DISTANCE):
         instruction_boundaries(u, a, digest, program)
+    norm_boundaries(u, a, digest)
     rng = random.Random(1771)
 
     def sample(mode, status, half, single, n=1, entry=65536):
@@ -389,6 +447,9 @@ def exercise():
     uc.mem_write(0x11c00, pairs(distance_loop()))
     uc.mem_write(0x11d00, DISTANCE_PROGRAM)
     distance_seconds = sample(0, 16, h, f, 1000000, 0x11d00)
+    uc.mem_write(0x11e00, norm_loop())
+    uc.mem_write(0x11f00, NORM_PROGRAM)
+    norm_seconds = sample(0, 16, h, f, 1000000, 0x11f00)
     uc.mem_write(0x11080, ORDER_LOOP)
     uc.mem_write(0x11180, pairs(ORDER_LOOP))
     uc.mem_write(0x11000, HALF_LOOP)
@@ -468,7 +529,7 @@ def exercise():
             if variant >= 4:
                 loops.extend((0x11800, flags) for flags in (0, 16))
             if 4 <= variant <= 8:
-                loops.extend((addr, flags) for addr in (0x11b00, 0x11c00) for flags in (0, 16))
+                loops.extend((addr, flags) for addr in (0x11b00, 0x11c00, 0x11e00) for flags in (0, 16))
             for entry, status in loops:
                 uc.reg_write(a.UC_ARM64_REG_FPSR, 0)
                 uc.reg_write(a.UC_ARM64_REG_X0, vectors)
@@ -486,7 +547,8 @@ def exercise():
     if inline != hasattr(uclib, 'congeal_slice_v1'):
         raise RuntimeError('clock registration failed')
     fallback = timed_branch(u, a, False)[1] if inline else branch
-    print(json.dumps(dict(samples=908+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+    print(json.dumps(dict(samples=909+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+                          normSeconds=round(norm_seconds, 4),
                           zeroSeconds=round(zero_seconds, 4),
                           distanceSeconds=round(distance_seconds, 4),
                           conversionSeconds=round(conversion_seconds, 4),
@@ -527,6 +589,7 @@ def compare(path):
     print(f'ARM64 scalar FRINT, wheel {ref["roundSeconds"]}, local {local["roundSeconds"]}')
     print(f'ARM64 scalar FCVT, wheel {ref["conversionSeconds"]}, local {local["conversionSeconds"]}')
     print(f'ARM64 squared vectors, wheel {ref["distanceSeconds"]}, local {local["distanceSeconds"]}')
+    print(f'ARM64 squared lengths, wheel {ref["normSeconds"]}, local {local["normSeconds"]}')
     print(f'ARM64 branch loop seconds, wheel {ref["branchSeconds"]}, local callback {local["callbackSeconds"]}, '
           f'local selected {local["branchSeconds"]}, inline={local["inlineClock"]}')
 

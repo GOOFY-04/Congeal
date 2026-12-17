@@ -111,10 +111,12 @@ def patch(root):
     ctx = read(context, 'c5ebcd1fb7c4749047ee9f327c9badf1190beddf8c1bcaa87c3c6801dd55ec18')
     ctx = ctx.replace('    TCGOp *insn_start;', '''    TCGOp *insn_start;
     TCGOp *congeal_data, *congeal_end, *congeal_sum_call;
+    TCGOp *congeal_reduce_data, *congeal_reduce_tail;
     uint32_t congeal_sum_code;''')
     t = insert(t, 'aarch64_tr_init_disas_context', '    dc->aarch64 = 1;', '''
     dc->congeal_data = dc->congeal_end = NULL;
-    dc->congeal_sum_call = NULL;''')
+    dc->congeal_sum_call = NULL;
+    dc->congeal_reduce_data = dc->congeal_reduce_tail = NULL;''')
     if ctx.count('congeal_end') != 1:
         raise SystemExit('unexpected translation context layout')
 
@@ -130,6 +132,7 @@ def patch(root):
     h += 'DEF_HELPER_FLAGS_5(congeal_order_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)\n'
     h += 'DEF_HELPER_FLAGS_2(congeal_index_s, TCG_CALL_NO_RWG, void, env, i64)\n'
     h += 'DEF_HELPER_FLAGS_2(congeal_sum_s, TCG_CALL_NO_RWG, void, env, i64)\n'
+    h += 'DEF_HELPER_FLAGS_2(congeal_length_s, TCG_CALL_NO_RWG, void, env, i64)\n'
     h += 'DEF_HELPER_FLAGS_3(congeal_frint_s, TCG_CALL_NO_RWG, f32, f32, ptr, i32)\n'
     h += 'DEF_HELPER_FLAGS_4(congeal_cvt_w_s, TCG_CALL_NO_RWG, i32, f32, ptr, i32, i32)\n'
     # FCVT with an explicit mode need not write the shared FPCR state.
@@ -193,8 +196,15 @@ def patch(root):
                                 s->congeal_sum_call = NULL;
                                 TCGv_i64 info = tcg_const_i64(tcg_ctx, prior | (rd << 17) |
                                                    ((uint64_t)vec_full_reg_size(s) << 22));
+                                TCGOp *literal = tcg_last_op(tcg_ctx);
                                 gen_helper_congeal_sum_s(tcg_ctx, tcg_ctx->cpu_env, info);
                                 tcg_temp_free_i64(tcg_ctx, info);
+                                /* Retain both architected values. An immediately
+                                 * following scalar extract may consume lane 1. */
+                                if (!is_q && rd != rn && literal->opc == INDEX_op_movi_i64) {
+                                    s->congeal_reduce_data = literal;
+                                    s->congeal_reduce_tail = tcg_last_op(tcg_ctx);
+                                }
                                 return;
                             }
                         }
@@ -253,6 +263,39 @@ def patch(root):
                           is_fp16 ? gen_helper_gvec_fmul_idx_h : gen_helper_gvec_fmul_idx_s);
         return;
     }''')
+
+    # A two-lane squared sum can end in a scalar lane extract followed
+    # by a fused multiply-add. Extend the prior helper only after each
+    # instruction passes its own decode checks. Leave all TB exits intact.
+    t = insert(t, 'handle_simd_dupes', '    index = imm5 >> (size + 1);', '''    if (imm5 == 12 && rn == rd && s->congeal_reduce_data &&
+        tcg_last_op(tcg_ctx) == s->insn_start &&
+        QTAILQ_PREV(s->insn_start, link) == s->congeal_reduce_tail) {
+        uint64_t code = s->congeal_reduce_data->args[1];
+        if (!(code >> 40) && ((code >> 17) & 31) == rd &&
+            s->congeal_reduce_tail->opc == INDEX_op_call) {
+            /* Use a separate helper to leave the sum-and-square path alone. */
+            tcg_op_remove(tcg_ctx, s->congeal_reduce_tail);
+            TCGv_i64 info = tcg_const_i64(tcg_ctx, code | (UINT64_C(1) << 40));
+            TCGOp *literal = tcg_last_op(tcg_ctx);
+            gen_helper_congeal_length_s(tcg_ctx, tcg_ctx->cpu_env, info);
+            tcg_temp_free_i64(tcg_ctx, info);
+            s->congeal_reduce_data = literal->opc == INDEX_op_movi_i64 ? literal : NULL;
+            s->congeal_reduce_tail = tcg_last_op(tcg_ctx);
+            return;
+        }
+    }''')
+    t = insert(t, 'disas_fp_3src', '        handle_fp_3src_single(s, o0, o1, rd, rn, rm, ra);',
+               '''        TCGContext *tcg_ctx = s->uc->tcg_ctx;
+        if (!o0 && !o1 && rd == ra && rn == rm && s->congeal_reduce_data &&
+            tcg_last_op(tcg_ctx) == s->insn_start &&
+            QTAILQ_PREV(s->insn_start, link) == s->congeal_reduce_tail) {
+            uint64_t code = s->congeal_reduce_data->args[1];
+            if ((code >> 40) == 1 && (code & 31) == rn && ((code >> 17) & 31) == rd) {
+                s->congeal_reduce_data->args[1] |= UINT64_C(1) << 41;
+                s->congeal_reduce_data = NULL;
+                return;
+            }
+        }''')
 
     v = v.replace('#include "fpu/softfloat.h"', '#include "fpu/softfloat.h"\n#include <immintrin.h>')
     for name in ('gvec_fadd_h', 'gvec_fmul_h', 'gvec_fmul_idx_h', 'gvec_fmla_idx_s',
