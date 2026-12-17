@@ -108,7 +108,8 @@ def run(gpu, native=False, backend=None):
                 (['--cli'], 'TLarge', 0), (['--cli'], 'TX', 0), (['--cli'], 'TEvent', 0),
                 (['--cli'], 'TAlias', 0), (['--cli'], 'TGroups', 0), (['--cli'], 'TReduce', 0),
                 (['--cli'], 'TMacro', 0), (['--cli'], 'TCache', 0), ([], 'TCache', 0),
-                (['--cli'], 'TDescriptor', 0), (['--cli'], 'TPipeline', 0))):
+                (['--cli'], 'TDescriptor', 0), (['--cli'], 'TPipeline', 0),
+                (['--cli'], 'TQueue', 0), ([], 'TQueue', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--profile-blocks'] if arg == 'TBundle' else []),
@@ -120,7 +121,7 @@ def run(gpu, native=False, backend=None):
                        *(['--grid-runs'] if arg == 'TReduce' else []),
                        *(['--digest-records'] if arg == 'TEvent' and entry else
                          ['--digest-transfers'] if arg == 'TCache' or (arg in ('TBundle', 'TReduce', 'TMacro') and entry) else
-                         ['--digest-readbacks'] if entry else []),
+                         ['--digest-readbacks'] if entry or arg == 'TQueue' else []),
                        '--report', str(report), '--gpu', gpu, '--timeout', '90', *entry, str(APP), '--', arg]
             env = dict(os.environ, CONGEAL_PRIVATE_TEST='marker')
             result = subprocess.run(command, capture_output=True, timeout=150, cwd=ROOT, env=env)
@@ -134,7 +135,8 @@ def run(gpu, native=False, backend=None):
             check(data['status'] == 'guest-exited' and data['exitCode'] == result.returncode == code,
                   'unexpected launcher exit')
             check(not any(s in content for s in ('invalid.invalid', 'TBundle', 'TICB', 'Compute Demo', 'http://',
-                                                 'https://', 'argv', 'UserName', ':/', ':\\', 'PASS ARM64')),
+                                                 'https://', 'argv', 'UserName', ':/', ':\\', 'PASS ARM64',
+                                                 'private label')),
                   'raw inputs or console text in report')
             processes = data['processes']
             check(all(p['enteredMain'] and p['exitCode'] == code and not p['unboundImports']
@@ -172,7 +174,7 @@ def run(gpu, native=False, backend=None):
                 continue
             check(worker['gpuTimedBatches'] == worker['backendBatches'] > 0
                   and worker['gpuNanoseconds'] > 0, 'missing Vulkan command timestamps')
-            if arg in ('TDescriptor', 'TPipeline'):
+            if arg in ('TDescriptor', 'TPipeline', 'TQueue'):
                 expected = hashlib.sha256(struct.pack('<Q128I', 512, *(5*i+23 for i in range(128))))
                 asynchronous = arg == 'TPipeline'
                 check(worker['computePipelines'] == (3 if asynchronous else 1)
@@ -181,6 +183,9 @@ def run(gpu, native=False, backend=None):
                       and worker['managedSha256'] == expected.hexdigest() and not worker['pipelineFailures'],
                       'descriptor lookup or reflection failed')
                 check(worker['compilationCallbacks'] == (55 if asynchronous else 0)
+                      and worker['dispatchQueueJobs'] == (15 if arg == 'TQueue' else 0)
+                      and worker['pendingDispatchJobs'] == 0
+                      and (arg != 'TQueue' or worker['guestThreads'] == 5)
                       and worker['pendingCompilationCallbacks'] == worker['liveBlockCopies'] == worker['liveBlockByrefs'] == 0
                       and (not asynchronous or (worker['guestThreads'] == 5 and worker['contextSwitches'] >= 80)),
                       'missing callback, worker reuse or block cleanup')
@@ -324,7 +329,7 @@ def run(gpu, native=False, backend=None):
     check(files() == original, 'demo bundle changed')
     print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, '
           'direct, indirect, macro variants, function descriptors, deferred compilation callbacks, '
-          'cache reuse and eviction, partial groups, reduction orders, '
+          'Dispatch queues and groups, cache reuse and eviction, partial groups, reduction orders, '
           'GPU timestamps, events and textures')
 
 

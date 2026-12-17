@@ -262,7 +262,7 @@ class Threads:
             else:
                 self.pause('join', a, b)
         elif name == 'pthread_exit':
-            require(t.service_queue is None, 'pthread_exit in a completion handler')
+            require(t.service_queue is None, 'pthread_exit in a guest callback')
             t.result = a
             t.exited = True
             self.pause()

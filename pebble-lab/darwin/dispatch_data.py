@@ -100,11 +100,12 @@ class DispatchData:
             if b or a not in (0, 2, (1 << 64)-2, (1 << 64)-32768, 9, 17, 21, 25, 33):
                 return 0
             if a not in self.queues:
-                queue = self._singleton('OS_dispatch_queue', dict(label='global', qos=a, concurrent=True))
+                queue = self._singleton('OS_dispatch_queue', dict(label='global', qos=a, concurrent=True, dispatch=True))
                 self.queues[a] = queue
             return self.queues[a]
         if name in ('dispatch_retain', 'dispatch_release'):
-            require(vm.objects.get(a, [None])[0] in (KIND, 'OS_dispatch_queue', 'OS_dispatch_semaphore'),
+            require(vm.objects.get(a, [None])[0] in (KIND, 'OS_dispatch_queue', 'OS_dispatch_semaphore',
+                                                     'OS_dispatch_group'),
                     'expected Dispatch object')
             vm.ref(a, 1 if name == 'dispatch_retain' else -1)
             return 0

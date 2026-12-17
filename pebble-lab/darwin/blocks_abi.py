@@ -60,6 +60,15 @@ class Blocks:
             return dst,vm.branch(get(desc+16),dst,a)
         return dst,0
 
+    def copy_then(self, block, enqueue):
+        """Do not submit a block until all its guest copy helpers have returned."""
+        copied, status = self.copy_block(block)
+        if status is None:
+            lr, _ = self.continuations[-1]
+            self.continuations[-1] = (lr, lambda: enqueue(copied))
+            return None
+        return enqueue(copied)
+
     def drain_deallocators(self):
         # Invocations run as guest ARM64. Preserve the return value and PC
         # of the import which dropped the last resource reference.

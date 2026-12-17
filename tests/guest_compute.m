@@ -33,6 +33,21 @@ extern long dispatch_semaphore_signal(id);
 extern Size pthread_self(void);
 extern Size dispatch_time(Size, long);
 extern Size dispatch_walltime(const void *, long);
+extern char _dispatch_queue_attr_concurrent;
+extern id dispatch_queue_create(const char *, const void *);
+extern id dispatch_group_create(void);
+extern void dispatch_group_enter(id);
+extern void dispatch_group_leave(id);
+extern long dispatch_group_wait(id, Size);
+extern void dispatch_group_async(id, id, void (^)(void));
+extern void dispatch_group_notify(id, id, void (^)(void));
+extern void dispatch_async(id, void (^)(void));
+extern void dispatch_sync(id, void (^)(void));
+typedef void (*DispatchFunction)(void *);
+extern void dispatch_async_f(id, void *, DispatchFunction);
+extern void dispatch_sync_f(id, void *, DispatchFunction);
+extern void dispatch_group_async_f(id, id, void *, DispatchFunction);
+extern void dispatch_group_notify_f(id, id, void *, DispatchFunction);
 
 __attribute__((objc_root_class))
 @interface NSString
@@ -526,6 +541,96 @@ static int callback_compute(id dev) {
     if (rendered) return rendered;
     dispatch_release(start); dispatch_release(go); dispatch_release(done); dispatch_release(nested);
     return check_scale(dev, pipeline);
+}
+
+static int descriptor_compute(id dev);
+
+static void increment(void *context) {
+    ++*(unsigned *)context;
+}
+
+static int queue_compute(id dev) {
+    id serial = dispatch_queue_create("private label", 0);
+    id parallel = dispatch_queue_create("tasks", &_dispatch_queue_attr_concurrent);
+    id global = dispatch_get_global_queue(0, 0);
+    id group = dispatch_group_create();
+    id proceed = dispatch_semaphore_create(0), done = dispatch_semaphore_create(0);
+    if (!serial || !parallel || !global || !group || dispatch_group_wait(group, 0)) return 161;
+    __block unsigned step = 0, failures = 0;
+    __block int result = -1;
+    dispatch_group_enter(group);
+    dispatch_group_notify(group, serial, ^{
+        if (step != 4 || result) ++failures;
+        step = 5;
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_async(serial, ^{
+        if (step || dispatch_semaphore_wait(proceed, ~0ul)) ++failures;
+        step = 1;
+    });
+    // The serial queue must not start this block before the preceding
+    // block returns. The GPU command itself is built on a guest worker.
+    dispatch_group_async(group, serial, ^{
+        if (step != 1) ++failures;
+        result = descriptor_compute(dev);
+        step = 2;
+    });
+    if (dispatch_group_wait(group, dispatch_time(0, 1000000)) != 49 || step || failures) return 162;
+    dispatch_semaphore_signal(proceed);
+    dispatch_sync(serial, ^{
+        if (step != 2 || result) ++failures;
+        step = 3;
+    });
+    if (step != 3 || failures || !dispatch_group_wait(group, 0)) return 163;
+    dispatch_group_async(group, parallel, ^{
+        if (step != 3) ++failures;
+        step = 4;
+    });
+    dispatch_group_leave(group);
+    if (dispatch_group_wait(group, dispatch_time(0, 10000000000l)) ||
+        dispatch_semaphore_wait(done, dispatch_time(0, 10000000000l)) ||
+        step != 5 || failures || result) return 164;
+    // Reuse the group, submit both kinds of function callbacks, notify an
+    // already empty group and force the serial queue to drain.
+    unsigned count = 0;
+    dispatch_group_enter(group);
+    dispatch_group_async_f(group, serial, &count, increment);
+    dispatch_group_notify_f(group, serial, &count, increment);
+    dispatch_group_leave(group);
+    if (dispatch_group_wait(group, ~0ul)) return 165;
+    dispatch_async_f(serial, &count, increment);
+    dispatch_sync_f(serial, &count, increment);
+    if (count != 4) return 166;
+    dispatch_group_notify(group, global, ^{
+        dispatch_semaphore_signal(done);
+    });
+    if (dispatch_semaphore_wait(done, dispatch_time(0, 1000000000l))) return 167;
+    // Occupy every worker. The queue and an additional notification must
+    // outlive the caller's references while work is waiting to finish.
+    unsigned slots[4] = {0};
+    unsigned *out = slots;
+    for (unsigned i = 0; i < 4; ++i) {
+        dispatch_group_async(group, parallel, ^{
+            dispatch_semaphore_signal(done);
+            if (!dispatch_semaphore_wait(proceed, ~0ul)) out[i] = i + 1;
+        });
+    }
+    dispatch_group_notify(group, serial, ^{
+        for (unsigned i = 0; i < 4; ++i)
+            if (out[i] != i + 1) ++failures;
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_release(parallel);
+    dispatch_release(serial);
+    for (unsigned i = 0; i < 4; ++i)
+        if (dispatch_semaphore_wait(done, dispatch_time(0, 1000000000l))) return 168;
+    if (dispatch_group_wait(group, 0) != 49) return 169;
+    for (unsigned i = 0; i < 4; ++i) dispatch_semaphore_signal(proceed);
+    if (dispatch_group_wait(group, ~0ul)) return 170;
+    dispatch_release(group);
+    if (dispatch_semaphore_wait(done, dispatch_time(0, 1000000000l)) || failures) return 171;
+    dispatch_release(proceed); dispatch_release(done);
+    return 0;
 }
 
 static int descriptor_compute(id dev) {
@@ -1160,6 +1265,7 @@ int main(int argc, const char **argv) {
         if (argv[1][1] == 'F') return file_libraries(dev);
         if (argv[1][1] == 'D') return descriptor_compute(dev);
         if (argv[1][1] == 'P') return callback_compute(dev);
+        if (argv[1][1] == 'Q') return queue_compute(dev);
         if (argv[1][1] == 'A') return managed_alias(dev);
         if (argv[1][1] == 'G') return threadgroups(dev);
         if (argv[1][1] == 'R') return reduction_order(dev);

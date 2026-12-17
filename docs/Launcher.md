@@ -158,6 +158,16 @@ The launcher implements [Dispatch deadlines](https://github.com/swiftlang/swift-
 
 The [ARM64 test](../tests/guest_compute.m) executes 55 callbacks. It blocks four workers, queues eight additional requests, checks missing-function errors, submits a nested compute pipeline, creates a render pipeline and verifies all 128 compute results. The [bundle harness](../tests/guest_bundle.py) checks the independent digest and requires no pending callbacks or captured block references at exit.
 
+### Dispatch queues and groups
+
+The general launcher supports C [Dispatch queues](https://github.com/swiftlang/swift-corelibs-libdispatch/blob/main/dispatch/queue.h) and [groups](https://github.com/swiftlang/swift-corelibs-libdispatch/blob/main/dispatch/group.h). Use a serial queue, a queue created with the standard concurrent attribute, or a global queue. Async, sync, group async and group notify accept guest blocks or the corresponding `_f` entry points with a guest function and context. The caller owns a synchronous block until the call returns. Asynchronous submissions copy their blocks and retain their queues.
+
+Serial queues preserve FIFO order across waits. A group can be entered manually or by a submitted job. Its last leave wakes all unexpired waiters and enqueues notifications once, even if another thread immediately reuses the group. An empty group accepts a notification immediately. Group waits use the same deadlines as semaphore waits.
+
+Dispatch jobs share one guest CPU with other work. Up to four reusable guest stacks are available for Dispatch, separately from the Metal completion workers. Synchronous submissions also use a worker stack. The pool accepts 256 outstanding jobs including pending notifications. Code that blocks the entire pool waiting for another job can stall. The C interface does not implement main-queue servicing, custom queue attributes, priorities, targets or barriers.
+
+The process report records `dispatchQueueJobs` and `pendingDispatchJobs` without queue labels. The ARM64 queue test submits 15 jobs, exercises four blocked workers, releases queues with work outstanding and verifies a compute readback from a serial job. Both direct and forked launches run this test.
+
 ### Feature discovery
 
 The launcher handles [Objective-C selector queries](https://developer.apple.com/documentation/objectivec/nsobjectprotocol/responds%28to%3A%29) through both message sends and the optimized runtime import. Guest methods take precedence. For bridged Metal receivers it checks a [conservative set of selectors](../pebble-lab/darwin/metal_selectors.py) without encoding a command or compiling a shader. For example, the library enumeration probe checks the loaded backend for the matching export. The runtime source compiler probe checks the launch option.

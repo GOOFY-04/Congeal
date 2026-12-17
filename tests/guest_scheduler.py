@@ -12,6 +12,7 @@ from guest_compares import Guest, LEFT, RIGHT, RETURN, X0
 from unicorn.arm64_const import UC_ARM64_REG_X19 as X19, UC_ARM64_REG_LR as LR, UC_ARM64_REG_X16 as X16
 from unicorn.arm64_const import UC_ARM64_REG_SP as SP, UC_ARM64_REG_NZCV as NZCV
 from threads import Thread, Threads
+from dispatch_queue import DispatchQueues
 import clocks
 
 CODE = 0x30000
@@ -93,6 +94,77 @@ class SchedulerGuest(Guest):
 
 
 class SchedulerTests(unittest.TestCase):
+    def dispatch_queues(self):
+        vm = SchedulerGuest()
+        vm.image = SimpleNamespace(binds={})
+        vm.alloc = lambda _: 16 * (len(vm.objects) + 1)
+        vm.objc = vm.abi = vm.pipeline = None
+        vm.classes = vm.metal_labels = {}
+        return DispatchQueues(vm.extension, {'_' + key: CODE for key in DispatchQueues.callbacks})
+
+    def test_dispatch_group_wakes_each_generation_once(self):
+        queues = self.dispatch_queues()
+        s, run = queues.threads, queues.dispatch
+        group = run('dispatch_group_create', 0, 0)
+        self.assertEqual(run('dispatch_group_wait', group, 0), 0)
+        for i in range(2):
+            run('dispatch_group_enter', group, 0)
+        self.assertEqual(run('dispatch_group_wait', group, 0), 49)
+        for n in (2, 3):
+            s.current = Thread(n, 0, 0, 0)
+            run('dispatch_group_wait', group, clocks.FOREVER)
+        s.current = s.main
+        run('dispatch_group_leave', group, 0)
+        self.assertFalse(s.ready)
+        run('dispatch_group_leave', group, 0)
+        run('dispatch_group_enter', group, 0)
+        self.assertEqual(run('dispatch_group_wait', group, 0), 49)
+        self.assertEqual([(t.ident, t.resume_value) for t in s.ready], [(2, 0), (3, 0)])
+        self.assertFalse(s.semaphore_waiters)
+        run('dispatch_group_leave', group, 0)
+        self.assertEqual(len(s.ready), 2)
+        with self.assertRaisesRegex(ValueError, 'unbalanced'):
+            run('dispatch_group_leave', group, 0)
+        queues.vm.ref(group, -1)
+        self.assertNotIn(group, queues.vm.objects)
+
+    def test_dispatch_notification_copy_can_span_a_group_reuse(self):
+        queues = self.dispatch_queues()
+        vm, run = queues.vm, queues.dispatch
+        serial = run('dispatch_queue_create', 0, 0)
+        group = run('dispatch_group_create', 0, 0)
+        run('dispatch_group_enter', group, 0)
+        def copy_then(block, enqueue):
+            run('dispatch_group_leave', group, 0)
+            run('dispatch_group_enter', group, 0)
+            return enqueue(block)
+        vm.callbacks.copy_then = copy_then
+        run('dispatch_group_notify', group, serial, 17)
+        self.assertEqual(queues.running[2][0].argument, 17)
+        run('dispatch_group_leave', group, 0)
+        self.assertFalse(queues.serial[serial])
+        vm.ref(group, -1)
+        self.assertNotIn(group, vm.objects)
+
+    def test_dispatch_queue_rejections_do_not_enqueue(self):
+        queues = self.dispatch_queues()
+        run = queues.dispatch
+        with self.assertRaisesRegex(ValueError, 'attributes'):
+            run('dispatch_queue_create', 0, 77)
+        serial = run('dispatch_queue_create', 0, 0)
+        with self.assertRaisesRegex(ValueError, 'missing dispatch'):
+            run('dispatch_async_f', serial, 0, 0)
+        queues.MAX_PENDING = 2
+        run('dispatch_async_f', serial, 0, CODE)
+        queues.threads.current = queues.threads.threads[2]
+        with self.assertRaisesRegex(ValueError, 'active serial queue'):
+            run('dispatch_sync_f', serial, 0, CODE)
+        run('dispatch_async_f', serial, 0, CODE)
+        with self.assertRaisesRegex(ValueError, 'too many'):
+            run('dispatch_async_f', serial, 0, CODE)
+        self.assertEqual((queues.pending, len(queues.serial[serial])), (2, 1))
+        self.assertEqual(queues.vm.objects[serial][2], 3)
+
     def test_dispatch_timebase_and_saturation(self):
         vm = SchedulerGuest()
         def invoke(name, a, b):
