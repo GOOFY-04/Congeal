@@ -50,6 +50,26 @@ def measured(row):
     # binds it to the three measured lines retained in the local evidence.
     check(type(row['score']) is int and row['score'] >= 0
           and row['metricsSha256'] == metrics_digest(row), 'changed application result')
+    if 'frameSamples' in row:
+        samples = row['frameSamples']
+        check(1 <= len(samples) <= 7 and samples[0]['ordinal'] == row['sceneOrdinal'],
+              'missing initial frame sample')
+        pixels, last, time = 1440*810, 0, -25
+        for item in samples:
+            check(last < item['ordinal'] <= counts['scenePresents'] and item['pixelFormat'] in (80, 81)
+                  and time + 25 <= item['elapsedSeconds'] <= row['elapsedSeconds']
+                  and 64 <= item['interiorColors'] <= 4097 and 11664 <= item['interiorLitPixels'] <= pixels
+                  and 0 <= item['white'] <= item['nearWhite'] <= item['interiorLitPixels']
+                  and 255*item['white']+250*(item['nearWhite']-item['white']) <= item['lumaSum'] <= pixels*255,
+                  'invalid frame statistics')
+            last, time = item['ordinal'], item['elapsedSeconds']
+    if 'cpuSamples' in row:
+        cpu = row['cpuSamples']
+        check(set(cpu) == {'highest', 'other', 'unknown'} and all(type(v) is int and v >= 0 for v in cpu.values())
+              and sum(cpu.values()) == row['samples'] and 0 <= row['dropped']
+              and row['samples'] + row['dropped'] <= row['guestBlockVisits']//4096
+              and 0 < row['hostThreadNanoseconds'] < (row['elapsedSeconds']+.1)*1e9,
+              'invalid graphics CPU observations')
     return counts
 
 
@@ -73,6 +93,17 @@ def summarize(summary, execution, work, description, revision):
     metrics = ''.join(line for line in description.splitlines(keepends=True)
                       if line.startswith(('Score: ', 'Time: ', 'FPS: ')))
     row['metricsSha256'] = hashlib.sha256(metrics.encode('ascii')).hexdigest()
+    if 'frameSamples' in summary:
+        row['frameSamples'] = []
+        for item in summary['frameSamples']:
+            scene = summary['scenePresentations'][item['ordinal']-1]
+            row['frameSamples'].append(dict(item, pixelFormat=scene['pixelFormat'],
+                                            elapsedSeconds=scene['elapsedSeconds']))
+    if 'blockProfile' in process:
+        profile = process['blockProfile']
+        row.update(cpuPlacement=execution['cpuPlacement'], cpuSamples=profile['cpuSamples'],
+                   samples=profile['samples'], dropped=profile['dropped'],
+                   guestBlockVisits=process['guestBlockVisits'], hostThreadNanoseconds=process['hostThreadNanoseconds'])
     row['timing'] = {k: summary['frameTimes'][k] for k in (
         'timestamps', 'intervals', 'passIndices', 'deltaSum', 'measuredSpan',
         'firstPresentSeconds', 'medianSeconds', 'maxSeconds')}

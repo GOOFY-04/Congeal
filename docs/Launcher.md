@@ -519,14 +519,19 @@ The observer checks the input hashes and embedded ARM64 code pages. It requires 
 
 The observer retains the first qualifying scene and up to six later varied frames at least 25 seconds apart. It encodes the PNGs after the process exits. For each retained image the verifier checks the BGRA digest and the central 1440 × 810 crop. The samples record the drawable pixel format, the sum of 8-bit luma values and counts at or above 250 and at 255. These statistics describe the stored image. Lighting, exposure and tone mapping can all affect the result. Earlier recordings retain only the first qualifying scene.
 
-The original 1.89 release reported the following results on the RTX 4060 Laptop GPU. Both runs used the optional vector engine and native imports. The second used the updated vector comparisons and Objective-C path. The loading column counts presents before the measured interval. Draws, dispatches and times in the last four columns cover the measured interval alone.
+The original 1.89 release reported the following results on the RTX 4060 Laptop GPU. All three runs used the optional vector engine and native imports. The second used the updated vector comparisons and Objective-C path. The third also enabled CPU sampling and preferred performance cores. The loading column counts presents before the measured interval. Draws, dispatches and times in the last four columns cover the measured interval alone.
 
 | Revision | Points | FPS | Seconds | Loading | Scene frames | Draws | Dispatches | Backend (s) | GPU (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `8b8002c` | 124 | 0.6 | 199.7 | 318 | 123 | 1,717,865 | 21,146 | 16.794 | 15.723 |
 | `f5cd234` | 267 | 1.4 | 184.3 | 312 | 266 | 3,520,568 | 45,742 | 25.938 | 23.915 |
+| `2a3a252` | 133 | 0.5 | 248.2 | 318 | 132 | 1,860,677 | 22,695 | 22.025 | 19.840 |
 
-All 371 and 800 measured Vulkan batches respectively had GPU timestamps. The later run took 512.547 seconds including setup and teardown. Its first scene present took 46.238 seconds after benchmark start, and the median of 267 guest intervals was 0.495 seconds. The worker issued 8,712,966 Objective-C calls via the optional bridge across the full run. All 294 library requests succeeded, including 290 under the explicit MSL 2.3 limit. Both runs exited successfully with unchanged application files. Their saved scenes show unusually bright highlights. A scene check cannot establish native image parity, and the runs do not isolate the performance of any single change.
+All measured Vulkan batches had GPU timestamps. The second run took 512.547 seconds including setup and teardown. Its first scene present took 46.238 seconds after benchmark start, and the median of 267 guest intervals was 0.495 seconds. It issued 8,712,966 Objective-C calls via the optional bridge across the full run.
+
+The third run took 898 seconds. The host emulation thread used 851.719 CPU seconds, with all 72,668 CPU samples in the highest performance class. Its first scene present took 108.716 seconds and the median interval rose to 1.073 seconds. It issued 4,523,401 Objective-C calls via the bridge. A timed benchmark can produce fewer frames and calls on a slower run. CPU placement alone cannot explain the difference. These runs used different runtime builds and instrumentation under uncontrolled host conditions.
+
+The second and third runs each accepted all 294 library requests, including 290 under the explicit MSL 2.3 limit. All three runs exited successfully with unchanged application files. Six samples from the third run span multiple camera positions. Some sunlit objects look unusually bright. The readback checks establish frame variation. They leave native Metal image parity unverified.
 
 The [aggregate records](GravityMark-Runs.json) include binary digests, frame statistics and work within the measured interval. Run `python -I -B tests/graphics_summary.py` to check the totals and table without installing the benchmark. This tests internal consistency. It cannot authenticate the measurements or establish visual accuracy.
 
