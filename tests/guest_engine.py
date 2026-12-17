@@ -274,6 +274,43 @@ def timed_branch(u, a, inline):
     return clock.inline, round(statistics.median(samples[1:]), 5)
 
 
+def check_host(directory, helper):
+    """Check accepted vector paths with both clean and sticky host flags."""
+    import ctypes as ct
+    os.environ['LIBUNICORN_PATH'] = str(directory.resolve(strict=True))
+    sys.path.insert(0, str(ROOT/'pebble-lab/build/deps'))
+    import unicorn as u
+    from unicorn import arm64_const as a
+    from unicorn.unicorn_py3.unicorn import uclib
+    if not (directory/'unicorn.dll').samefile(uclib._name):
+        raise RuntimeError('unexpected Unicorn engine')
+    check = ct.CDLL(str(helper.resolve(strict=True))).host_fp_state
+    check.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_uint64, ct.c_uint64, ct.c_uint]
+    check.restype = ct.c_int
+    uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+    uc.ctl_set_cpu_model(a.UC_CPU_ARM64_MAX)
+    uc.mem_map(0x10000, 0x10000, 7)
+    programs = [(0xd503201f,), (vector_add(3, 1, 2),), (square(4, 1),),
+                (vector_add(3, 1, 2), square(4, 3)),
+                (indexed(3, 1, 2, 0), indexed(4, 1, 2, 1, True))]
+    count = 0
+    for i, ops in enumerate(programs):
+        pc = 0x10000 + i*256
+        end = pc + len(ops)*4
+        uc.mem_write(pc, struct.pack(f'<{len(ops)}I', *ops))
+        uc.emu_start(pc, end)  # Warm the translation cache first.
+        for values in ((1.123456, 0.0023, -2.34, 0.), (-0., 0., 1.1, -1.), (1., 2.**-40, 1., 2.)):
+            for flags in range(64):
+                for index, data in enumerate((values, values[::-1], [0.]*4, [-0.]*4), 1):
+                    uc.reg_write(a.UC_ARM64_REG_Q0 + index, int.from_bytes(struct.pack('<4f', *data), 'little'))
+                uc.reg_write(a.UC_ARM64_REG_FPSR, 16)
+                result = check(uclib.uc_emu_start, uc._uch, pc, end, flags)
+                if result != (0x1f80 | flags) or uc.reg_read(a.UC_ARM64_REG_PC) != end:
+                    raise RuntimeError(f'host FP state changed in program {i} for flags {flags}')
+                count += 1
+    print('PASS', count, 'host FP status checks')
+
+
 def exercise():
     sys.path.insert(0, str(ROOT/'pebble-lab/build/deps'))
     sys.path.insert(0, str(ROOT/'pebble-lab/darwin'))
@@ -336,6 +373,11 @@ def exercise():
     uc.mem_write(0x11280, adjacent_loop())
     uc.mem_write(0x11380, DUAL_PROGRAM)
     dual_seconds = sample(0, 16, h, f, 1000000, 0x11380)
+    for register in (4, 5, 6):
+        uc.reg_write(a.UC_ARM64_REG_Q0+register, 0)
+    zeros = [bytes(16), struct.pack('<4f', 0.125, 0., -0., -0.0625),
+             struct.pack('<4f', 0., -0., 0.25, -0.5)]
+    zero_seconds = sample(0, 16, h, zeros, 1000000, 0x11380)
     uc.mem_write(0x11480, ROUND_LOOP)
     uc.mem_write(0x11680, EXACT_LOOP)
     uc.mem_write(0x11580, ROUND_PROGRAM)
@@ -444,7 +486,8 @@ def exercise():
     if inline != hasattr(uclib, 'congeal_slice_v1'):
         raise RuntimeError('clock registration failed')
     fallback = timed_branch(u, a, False)[1] if inline else branch
-    print(json.dumps(dict(samples=907+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+    print(json.dumps(dict(samples=908+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+                          zeroSeconds=round(zero_seconds, 4),
                           distanceSeconds=round(distance_seconds, 4),
                           conversionSeconds=round(conversion_seconds, 4),
                           roundSeconds=round(round_seconds, 4),
@@ -480,6 +523,7 @@ def compare(path):
     print(f'ARM64 FP math seconds, wheel {ref["arithmeticSeconds"]}, local {local["arithmeticSeconds"]}')
     print(f'ARM64 vector comparisons and extrema, wheel {ref["orderSeconds"]}, local {local["orderSeconds"]}')
     print(f'ARM64 adjacent indexed FMLA, wheel {ref["dualSeconds"]}, local {local["dualSeconds"]}')
+    print(f'ARM64 indexed FMLA with zeros, wheel {ref["zeroSeconds"]}, local {local["zeroSeconds"]}')
     print(f'ARM64 scalar FRINT, wheel {ref["roundSeconds"]}, local {local["roundSeconds"]}')
     print(f'ARM64 scalar FCVT, wheel {ref["conversionSeconds"]}, local {local["conversionSeconds"]}')
     print(f'ARM64 squared vectors, wheel {ref["distanceSeconds"]}, local {local["distanceSeconds"]}')
@@ -488,7 +532,9 @@ def compare(path):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--exercise']:
+    if len(sys.argv) == 4 and sys.argv[1] == '--check-host':
+        check_host(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif sys.argv[1:] == ['--exercise']:
         exercise()
     elif len(sys.argv) == 2:
         compare(Path(sys.argv[1]))

@@ -64,10 +64,17 @@ void HELPER(congeal_index_s)(CPUARMState *env, uint64_t code)
                 __m256 r = _mm256_fmadd_ps(a, b, c);
                 __m256i bits = _mm256_and_si256(_mm256_castps_si256(r), _mm256_set1_epi32(0x7fffffff));
                 __m256i tiny = _mm256_cmpgt_epi32(_mm256_set1_epi32(0x800001), bits);
+                /* Zero from a zero product and a zero accumulator is exact.
+                 * Never accept a nonzero product rounded to zero. */
+                __m256 zeros = _mm256_or_ps(_mm256_cmp_ps(a, _mm256_setzero_ps(), _CMP_EQ_OQ),
+                                            _mm256_cmp_ps(b, _mm256_setzero_ps(), _CMP_EQ_OQ));
+                __m256i exact = _mm256_and_si256(_mm256_castps_si256(zeros),
+                                                 _mm256_cmpeq_epi32(bits, _mm256_setzero_si256()));
+                tiny = _mm256_andnot_si256(exact, tiny);
                 __m256i large = _mm256_cmpgt_epi32(bits, _mm256_set1_epi32(0x7f7fffff));
                 int retry = _mm256_movemask_epi8(_mm256_or_si256(tiny, large));
                 __asm__ volatile ("" : "+r"(retry) : : "memory");
-                _mm_setcsr(saved);
+                congeal_restore32(saved, retry);
                 if (!retry) {
                     void *dx = congeal_reg(env, x), *dy = congeal_reg(env, y);
                     _mm_storeu_si128((__m128i *)dx, _mm_castps_si128(_mm256_castps256_ps128(r)));

@@ -40,7 +40,7 @@ void HELPER(congeal_sum_s)(CPUARMState *env, uint64_t code)
                 __m128i big = _mm_cmpgt_epi32(bits, _mm_set1_epi32(0x7f7fffff));
                 int retry = _mm_movemask_epi8(_mm_or_si128(_mm_andnot_si128(zero, tiny), big));
                 __asm__ volatile ("" : "+r"(retry) : : "memory");
-                _mm_setcsr(saved);
+                congeal_restore32(saved, retry);
                 if (!retry) {
                     congeal_put_sum(sum, x, size, maxsz);
                     congeal_put_sum(product, y, size, maxsz);

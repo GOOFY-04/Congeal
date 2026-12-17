@@ -87,6 +87,17 @@ static inline __m128i congeal_special32(__m128 a)
 
 enum congeal_op { CONGEAL_ADD, CONGEAL_SUB, CONGEAL_MUL, CONGEAL_FMA };
 
+/* The accepted FP32 arithmetic paths have normal or zero operands and
+ * either normal results above FLT_MIN or an exact zero. The only possible
+ * new MXCSR flag is inexact. Avoid reloading an unchanged control word
+ * when that host flag was already set. Always restore on a rejected result. */
+static inline void congeal_restore32(unsigned saved, int retry)
+{
+    if (retry || !(saved & _MM_EXCEPT_INEXACT)) {
+        _mm_setcsr(saved);
+    }
+}
+
 static inline __m128 congeal_read32(void *src, unsigned size)
 {
     if (size == 8) {
@@ -209,7 +220,7 @@ static inline bool congeal_single(void *vd, void *vn, void *vm, void *va,
     /* Consume the result before restoring host FP state. */
     int retry = _mm_movemask_epi8(_mm_or_si128(tiny, large));
     __asm__ volatile ("" : "+r"(retry) : : "memory");
-    _mm_setcsr(saved);
+    congeal_restore32(saved, retry);
     if (!retry) {
         if (size == 8) {
             _mm_storel_epi64((__m128i *)vd, _mm_castps_si128(result));
