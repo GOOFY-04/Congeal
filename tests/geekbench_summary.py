@@ -10,6 +10,7 @@ sys.path.insert(0, str(ROOT/'tests'))
 from geekbench import INPUTS, PARENT, WORKLOADS, check
 sys.path.insert(0, str(ROOT/'pebble-lab/darwin'))
 from readback import record_widths
+from verify_geekbench import check_compute_cache
 
 
 def digest(value):
@@ -86,6 +87,14 @@ def verify_public(doc, markdown):
         if 'workloads' not in run:
             continue  # The original two log files predate exact workload timings.
         workloads = run['workloads']
+        check_compute_cache([run])
+        if 'profile' in run:
+            prof = run['profile']
+            check(prof['intervalMilliseconds'] == 10 and prof['dropped'] == 0
+                  and 0 <= prof['unmapped'] <= prof['samples'] <= 524288
+                  and sum(w['profileSamples'] for w in workloads) <= prof['samples']
+                  and all(0 <= w['topBlockSamples'] <= w['profileSamples'] for w in workloads),
+                  'invalid guest sampling totals')
         check([w['workload'] for w in workloads] == WORKLOADS[run['version']], 'unexpected workload order')
         if 'gpuTimedBatches' in run or 'gpuNanoseconds' in run:
             for counter in ('gpuTimedBatches', 'gpuNanoseconds'):
@@ -117,6 +126,11 @@ def verify_public(doc, markdown):
         line = (f"| {w['workload']} | {w['dispatches']:,} | {w['hashedBuffers']:,} | "
                 f"{w['elapsedSeconds']:,.3f} | {w['backendSeconds']:,.3f} |")
         check(line in markdown.splitlines(), 'documentation workload differs from summary')
+    timed = next(run for run in runs if run['version'] == '7.1.2' and 'profile' in run)
+    for w in timed['workloads']:
+        line = (f"| {w['workload']} | {w['elapsedSeconds']:,.3f} | {w['gpuNanoseconds']/1e9:.3f} | "
+                f"{w['gpuTimedBatches']:,} | {w['profileSamples']:,} |")
+        check(line in markdown.splitlines(), 'timed 7.1.2 table differs from summary')
 
 
 if __name__ == '__main__':

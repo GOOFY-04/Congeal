@@ -168,7 +168,31 @@ The full launcher run took 4,648.797 seconds including startup and shutdown. The
 
 **7.1.0 completed all eleven workloads** in 4,091.657 seconds. The worker submitted 14,289 Metal command buffers containing 347,223 dispatches. All 1,370 MSL 2.3 library requests succeeded. The run created 6,841 compute pipelines, recorded 1,640 synchronized readbacks and used the same single texture storage adjustment during Path Tracer. The worker and parent returned 255 after a blocked network request at result handling. No score was obtained or submitted.
 
-The 7.1.0 run spent 102.465 seconds in the synchronous backend calls. Particle Physics and Fluid Simulation together took 1,645.406 seconds and accounted for over 66 billion ARM64 block visits. Both 7.x runs predate the inline countdown and GPU timestamp measurements. They used different guest engine builds, and RAW issued 40 additional dispatches on 7.1.0. Their elapsed times cannot isolate the effect of an engine change.
+The 7.1.0 run spent 102.465 seconds in the synchronous backend calls. Particle Physics and Fluid Simulation together took 1,645.406 seconds and accounted for over 66 billion ARM64 block visits. These first two 7.x runs predate the inline countdown and GPU timestamp measurements. They used different guest engine builds, and RAW issued 40 additional dispatches on 7.1.0. Their elapsed times cannot isolate the effect of an engine change.
+
+### Timed 7.1.2 run
+
+The second 7.1.2 run took **3,670.671 seconds**. The original CLI and worker reached the offline result step after 14,289 command buffers, 347,223 dispatches and 1,640 synchronized readbacks. All 6,841 compute pipeline requests succeeded. The synchronous backend calls took 109.681 seconds, including GPU waits. All 23,357 Vulkan batches reported timestamps totaling **82.485 seconds**. The application attempted one blocked network operation and returned 255. There is no official score.
+
+| Workload | Wall time (s) | Vulkan time (s) | Timed batches | Guest samples |
+| --- | ---: | ---: | ---: | ---: |
+| Background Blur | 303.813 | 8.803 | 1,912 | 21,549 |
+| Face Tracking | 274.187 | 12.099 | 3,410 | 21,437 |
+| Super Resolution | 737.516 | 35.236 | 4,932 | 52,663 |
+| Horizon Detection | 78.437 | 3.022 | 2,801 | 5,475 |
+| Photo Filter | 200.438 | 4.146 | 1,588 | 13,519 |
+| Video Filter | 172.328 | 2.506 | 260 | 13,192 |
+| RAW | 47.187 | 3.226 | 2,021 | 3,051 |
+| Feature Matching | 329.407 | 3.379 | 3,177 | 24,357 |
+| Path Tracer | 128.437 | 1.801 | 343 | 10,897 |
+| Particle Physics | 764.516 | 2.547 | 267 | 74,478 |
+| Fluid Simulation | 620.484 | 5.721 | 2,646 | 57,389 |
+
+Particle Physics and Fluid Simulation took 1,385 seconds combined. They account for 88.3% of the worker's 75.52 billion ARM64 block visits and 8.268 seconds of measured Vulkan execution. Three blocks accounted for at least 96.2% of Particle Physics samples. Sampling occurs at guest timer checks and excludes time spent inside long host calls. Super Resolution alone accounted for 35.236 seconds of Vulkan time.
+
+This run used the optional inline clock, native imports, storage inheritance, transfer hashes, grid tracing and guest profiling at revision `a788539`. It predates the new Objective-C fast path, vector comparisons and idle compute cache. The first 7.1.2 run took 4,648.797 seconds. RAW issued 3,626 dispatches here versus 3,586 previously. The aggregate readback digests differ. Engine changes, launch choices and concurrent host activity prevent a controlled speedup or numerical equivalence claim.
+
+### Initial 6.7.1 runs
 
 Two runs of **6.7.1** each reached result handling after all [eight compute workloads](https://www.geekbench.com/doc/geekbench6-gpu-compute-workloads.pdf). Each completed 6,306 Metal command buffers and 34,550 dispatches. The bridge accepted 896 runtime library requests across 12 distinct source hashes with no pipeline failures or language version fallback. The guest then tried to upload results. Its worker and parent returned 255 after the offline error. No official score is available.
 
