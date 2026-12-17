@@ -50,6 +50,10 @@ class Checks(unittest.TestCase):
 
     def test_metal_view_budget(self):
         self.assertIn('requires a positive', self.invoke('run', '--mtk-window', '--cli', self.app, expected=125))
+        self.assertIn('requires a positive', self.invoke('run', '--mtk-work-items', 0, '--cli', self.app, expected=125))
+        for count in (-1, 65):
+            self.assertIn('work item count', self.invoke('run', '--mtk-frames', 2, '--mtk-work-items', count,
+                                                         '--cli', self.app, expected=125))
         for count in (-1, 10001):
             self.assertIn('frame count', self.invoke('run', '--mtk-frames', count, '--cli', self.app, expected=125))
 

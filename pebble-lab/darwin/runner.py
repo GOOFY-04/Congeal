@@ -452,7 +452,8 @@ class Launcher:
                 if not options.mtk_frames or parent:
                     raise
                 from mtk_frames import FrameLoop
-                record['viewCapture'] = FrameLoop(vm).run(options.mtk_frames, options.mtk_window)
+                work_items = 1 if options.mtk_work_items is None else options.mtk_work_items
+                record['viewCapture'] = FrameLoop(vm).run(options.mtk_frames, options.mtk_window, work_items)
                 limited = True
                 code = 0
             require(parent or not options.mtk_frames or limited, 'guest exited before reaching the AppKit loop')
@@ -572,6 +573,8 @@ def parser():
                            help='capture a bounded MTKView delegate loop after NSApplication.run')
             c.add_argument('--mtk-window', action='store_true',
                            help='display --mtk-frames in an interactive Win32 preview')
+            c.add_argument('--mtk-work-items', type=int, metavar='N',
+                           help='run up to N Swift worker blocks between draws (0 to 64, default 1)')
             c.add_argument('--capture-msl', type=Path, metavar='NEW_DIR',
                            help='save private source bytes and macro definitions for offline compilation')
             c.add_argument('--metal-manifest', type=Path, help='resolve MSL only from a trusted offline manifest')
@@ -652,6 +655,9 @@ def main(argv=None, *, observer=None):
         require(1 <= opts.timeout <= 86400, 'timeout must be 1 to 86400 seconds')
         require(0 <= opts.mtk_frames <= 10000, 'Metal view frame count must be 0 to 10000')
         require(not opts.mtk_window or opts.mtk_frames, '--mtk-window requires a positive --mtk-frames count')
+        if opts.mtk_work_items is not None:
+            require(opts.mtk_frames, '--mtk-work-items requires a positive --mtk-frames count')
+            require(0 <= opts.mtk_work_items <= 64, 'Metal view work item count must be 0 to 64')
         require(0 <= opts.progress <= 3600, 'progress must be 0 to 3600 seconds')
         require(1 <= opts.buffer_mib <= 6144, 'buffer budget must be 1 to 6144 MiB')
         require(0 <= opts.compute_cache_size <= 256, 'compute cache size must be 0 to 256')

@@ -15,6 +15,7 @@ class FrameLoop:
     def __init__(self, vm):
         self.vm = vm
         self.frames = self.resizes = self.callbacks = 0
+        self.worker_callbacks = 0
         self.window = self.view = self.delegate = 0
         self.size = None
         self.preview = None
@@ -24,14 +25,14 @@ class FrameLoop:
     def _deadline(self):
         require(self.vm.deadline is None or time.monotonic() < self.vm.deadline, 'guest execution timeout')
 
-    def _flush_main(self, launch=False):
+    def _flush_main(self, launch=False, budget=128):
         vm = self.vm
         queue = vm.callbacks
         stop = time.monotonic()+10
         # A launch animation may schedule a delayed block before the window
         # is ready. Never wait for a timer outside this bounded launch phase.
         dispatched = 0
-        while dispatched < 128:
+        while dispatched < budget:
             self._deadline()
             if queue.drain_one(main_only=True):
                 require(vm.exit_status is None, 'guest exited in a main queue callback')
@@ -45,6 +46,21 @@ class FrameLoop:
             delay = (queue.pending[0][0] - time.monotonic_ns()) * 1e-9
             time.sleep(max(0, min(delay, stop - now, .025)))
         raise ValueError('main queue did not settle')
+
+    def _advance(self, worker_limit):
+        """Pump Swift queues between guest draws with a single shared main budget."""
+        vm = self.vm
+        before = self.callbacks
+        self._flush_main()
+        for _ in range(worker_limit):
+            self._deadline()
+            if self.preview and self._closed():
+                break
+            if not vm.callbacks.drain_worker():
+                break
+            self.worker_callbacks += 1
+            require(vm.exit_status is None, 'guest exited in a worker queue callback')
+            self._flush_main(budget=128-(self.callbacks-before))
 
     def _select(self):
         vm = self.vm
@@ -165,7 +181,7 @@ class FrameLoop:
                 and vm.encoder.frame, 'expected one presentation on the selected MTKView')
         self.frames += 1
 
-    def run(self, count, interactive=False):
+    def run(self, count, interactive=False, work_items=1):
         from runtime import SP, STACK
         vm = self.vm
         threads = vm.extension.threads
@@ -181,7 +197,7 @@ class FrameLoop:
             self._select()
             for n in range(count):
                 if n:
-                    self._flush_main()
+                    self._advance(work_items)
                     if self.preview:
                         closed = self._closed()
                         if closed:
@@ -210,6 +226,8 @@ class FrameLoop:
         frame = vm.encoder.last
         result = dict(frames=self.frames, sizeCallbacks=self.resizes, mainCallbacks=self.callbacks,
                       width=frame['width'], height=frame['height'], pixelFormat=frame['pixelFormat'])
+        if self.worker_callbacks:
+            result.update(workerCallbacks=self.worker_callbacks)
         if interactive:
             result.update(window=True, previewFrames=self.displayed,
                           deliveredEvents=self.delivered, ignoredEvents=self.ignored)

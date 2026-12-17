@@ -128,6 +128,66 @@ class MetalViewLoopTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'one visible'):
             loop._select()
 
+    def test_mtk_worker_budget_rotates_queues_and_drains_main(self):
+        from blocks_abi import Blocks
+        from collections import deque
+        from mtk_frames import FrameLoop
+        vm = SimpleNamespace(deadline=None, exit_status=None, foundation=SimpleNamespace(main_queue=1))
+        work = vm.callbacks = Blocks.__new__(Blocks)
+        work.vm = vm
+        work.pending = []
+        work.ready = {1: deque([10]), 2: deque([20, 21]), 3: deque([30])}
+        work.workers = deque([2, 3])
+        calls = []
+
+        def execute(queue, block):
+            calls.append((queue, block))
+            if queue != 1:
+                work.ready[1].append(block+100)
+            if block == 30:
+                self.assertFalse(work.ready[3])
+                work.ready[3].append(31)
+                work.workers.append(3)
+        work._execute = execute
+        loop = FrameLoop(vm)
+        loop._advance(0)
+        self.assertEqual(calls, [(1, 10)])
+        loop._advance(2)
+        self.assertEqual(calls[1:], [(2, 20), (1, 120), (3, 30), (1, 130)])
+        loop._advance(64)
+        self.assertEqual(calls[5:], [(2, 21), (1, 121), (3, 31), (1, 131)])
+        self.assertEqual((loop.callbacks, loop.worker_callbacks), (5, 4))
+        self.assertEqual(list(work.workers), [])
+
+    def test_mtk_worker_budget_is_bounded_and_checks_guest_exit(self):
+        from mtk_frames import FrameLoop
+        queue = SimpleNamespace(pending=[], drain_one=lambda main_only: False, drain_worker=lambda: True)
+        vm = SimpleNamespace(deadline=None, exit_status=None, callbacks=queue)
+        loop = FrameLoop(vm)
+        loop._advance(3)
+        self.assertEqual(loop.worker_callbacks, 3)
+        def worker():
+            vm.exit_status = 0
+            return True
+        queue.drain_worker = worker
+        with self.assertRaisesRegex(ValueError, 'exited in a worker'):
+            loop._advance(3)
+        self.assertEqual(loop.worker_callbacks, 4)
+        vm.exit_status = None
+        budget = [120]
+        def drain(main_only):
+            if not budget[0]:
+                return False
+            budget[0] -= 1
+            return True
+        def more():
+            budget[0] = 10
+            return True
+        queue.drain_one, queue.drain_worker = drain, more
+        with self.assertRaisesRegex(ValueError, 'did not settle'):
+            loop._advance(2)
+        self.assertEqual(loop.callbacks, 128)
+
     def test_bounded_main_queue(self):
         from mtk_frames import FrameLoop
         vm = SimpleNamespace(callbacks=SimpleNamespace(pending=[], drain_one=lambda main_only: main_only),

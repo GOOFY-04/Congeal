@@ -539,7 +539,9 @@ python -I -B tests/guest_pebble.py Pebble.app --gpu 4060 --frame target/menu.png
 
 The [optional verifier](../tests/guest_pebble.py) checks the build hash, report, image regions and GPU readback digest. Pass `--reference` with a previous capture to compare button pixels.
 
-The loop drives a bounded subset of delegate and main-queue callbacks. A paused view, missing presentation or ambiguous window selection stops the run. Elapsed time includes application initialization. Reaching a limit or closing the host preview ends capture without invoking the guest's termination delegate. Do not rely on this mode to save application state.
+Use `--mtk-work-items N` with a positive frame budget to run up to 64 Swift worker blocks between frames. The default is one. Zero disables worker draining. Ready queues take turns in submission order. Each queue keeps FIFO order. The launcher checks for main-queue work before the first worker and after every worker, with a shared main-queue limit of 128 callbacks per frame. The report includes `viewCapture.workerCallbacks` when workers ran. All guest callbacks execute cooperatively on one emulated CPU. A single task can take several seconds.
+
+A paused view, missing presentation or ambiguous window selection stops the run. Elapsed time includes application initialization. Reaching a limit or closing the host preview ends capture without invoking the guest's termination delegate. Do not rely on this mode to save application state.
 
 #### Interactive window
 
@@ -553,11 +555,21 @@ python -I -B tests/guest_window.py --gpu 4060 --app Pebble.app
 
 The host queues mouse, wheel and a subset of keyboard events for delivery between frames. The guest receives NSEvent messages in window points. The preview scales and letterboxes the last readback on resize. Frame pacing uses the preferred view rate as an upper bound. There is no display synchronization, general responder chain, IME, SwiftUI lifecycle or multiple-window support.
 
-A local startup comparison kept native imports enabled and disabled only the Swift entries in the helper table for the control. Both paths used the same vector engine, performance-core preference and warm Metal cache, each time in a fresh process. From launch through the second offscreen frame the four runs took 81.984 s (control), 61.281 s, 61.250 s and 81.469 s (control). Mean host thread CPU time decreased from 73.14 s to 53.06 s. Each run passed the menu pixel checks. These are startup measurements on one system. The interactive loop falls back to regular import handling while it needs to poll the preview.
+A local startup comparison kept native imports enabled and disabled only the Swift entries in the helper table for the control. Both paths used the same vector engine, performance-core preference and warm Metal cache, each time in a fresh process. From launch through the second offscreen frame the four runs took 81.984 s (control), 61.281 s, 61.250 s and 81.469 s (control). Mean host thread CPU time decreased from 73.14 s to 53.06 s. Each run passed the menu pixel checks. These are startup measurements on one system. The scheduler now polls the preview between guest time slices with native imports still enabled.
 
 The [window test](../tests/guest_window.py) posts messages only to its own hidden window. The Objective-C example checks the event order, coordinates and event properties in ARM64 code. With the Pebble build the test opens Options and presses Escape to return to the menu. It produced three frames, nine draws and six delivered events on the RTX 4060 Laptop GPU. Pass `--reference` with a prior Options PNG to check matching control regions.
 
 Closing the preview or requesting termination in the guest ends capture successfully with `status = window-closed` and `viewCapture.closedBy` set to `host` or `guest`. The report records event counts and `previewFrames`, the number of readbacks handed to the preview. This can be smaller than the number of GPU presentations if the guest closes the window during a draw. Input text and key codes are omitted from these counters.
+
+#### From the menu to an interactive world
+
+The [world test](../tests/guest_world.py) starts Pebble through the same launcher, clicks Singleplayer and Create New, types a fixed seed, selects Create World and waits for textured terrain below the horizon. It uses a hidden Win32 window, an in-memory world and the original ARM64 code. Escape opens the pause screen and resumes the game. A wheel message selects the second hotbar slot. The test checks the executable hash before and after launch, the rendered slot border, cursor capture, draw records, GPU timestamps and the last PNG against the readback digest. It sends no input to other windows.
+
+```powershell
+python -I -B tests/guest_world.py Pebble.app --gpu 4060 --engine target/guest-engine/vectors --native-imports --prefer-performance-cores --out target/world-test
+```
+
+Use a new output directory. The optional engine requires the [local build](#optional-cpu-acceleration). This run with six worker blocks per draw produced 20 frames, 521 draws and 40 delivered events at 1440 × 810. The last frame had five indexed terrain draws totaling 6,480 indices. There were 90 worker and 96 main callbacks. With cached MSL 2.3, it took 219 seconds including startup. The Windows emulation thread used 207.36 CPU seconds and the 20 Vulkan intervals totaled 76 ms. The guest was still generating distant chunks when the test closed the preview. The benchmark excludes termination and saving. The previous demo video used the dedicated launcher.
 
 ### Drawable formats
 

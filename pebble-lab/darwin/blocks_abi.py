@@ -244,6 +244,20 @@ class Blocks:
         return {self.vm.handle(q, 'OS_dispatch_queue')['label']:len(fifo)
                 for q,fifo in self.ready.items() if fifo}
 
+    def drain_worker(self):
+        """Run one Swift queue item, rotating ready queues in submission order."""
+        if not self.workers:
+            return False
+        queue = self.workers.popleft()
+        fifo = self.ready[queue]
+        block = fifo.popleft()
+        # Requeue before executing. A callback can append to the current
+        # queue or submit to another queue while its body is running.
+        if fifo:
+            self.workers.append(queue)
+        self._execute(queue, block)
+        return True
+
     def drain_one(self, main_only=False):
         """Cooperative FIFO queues on one ARM64 CPU, outside emu_start."""
         vm = self.vm
@@ -263,10 +277,10 @@ class Blocks:
                             self.workers.remove(q)
                             self.workers.appendleft(q)
                             break
-                queue = self.workers.popleft()
+                queue = self.workers[0]
                 self.mesh_burst = (self.mesh_burst+1 if
                     vm.handle(queue,'OS_dispatch_queue')['label']=='pebble.mesh' else 0)
-                if len(self.ready[queue]) > 1:self.workers.append(queue)
+                return self.drain_worker()
             else:return False
             block = self.ready[queue].popleft()
         self._execute(queue,block)
