@@ -49,11 +49,16 @@ def run(gpu, native):
           and all(name.encode() not in raw for name in names), 'incorrect library digests or exposed paths')
     check(worker['enteredMain'] and worker['initialized'] == 5 and worker['nativeImports'] is native
           and not worker['unboundImports'] and worker['exitCode'] == 0, 'guest initialization failed')
-    check(worker['device'] and worker['dispatches'] == 1 and worker['submissions'] == 2
+    # The shared TX fixture synchronizes the linear view first and then its
+    # whole backing buffer. Only the latter includes the surrounding padding.
+    check(worker['device'] and worker['dispatches'] == 1 and worker['submissions'] == worker['backendBatches'] == 3
           and worker['acceptedLibraries'] == worker['mslRequests'] == worker['computePipelines'] == 1
           and not worker['pipelineFailures'] and not worker['versionFallbacks']
-          and worker['linearTextures'] == 2 and worker['managedSha256'] == linear_digest(),
-          'GPU output differs from independent CPU calculation')
+          and worker['linearTextures'] == 2 and worker['linearSynchronizations'] == 1
+          and worker['synchronizedTextures'] == worker['synchronizedBuffers'] == worker['hashedBuffers'] == 1
+          and worker['managedTextureReadbackBytes'] == 256 and worker['managedReadbackBytes'] == 5120,
+          'unexpected TX submissions or synchronization, rebuild the guest libraries')
+    check(worker['managedSha256'] == linear_digest(), 'GPU output differs from independent CPU calculation')
     check(before == hashes(), 'guest files changed')
     print('PASS', worker['device'], '4 guest libraries, 5 constructors, 64 texels and row padding verified')
 

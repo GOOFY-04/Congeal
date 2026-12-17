@@ -17,7 +17,7 @@ for part in BASE HELPER LEFT RIGHT MAIN; do
     clang -target arm64-apple-macos13 -ffreestanding -fno-stack-protector -D"$part" \
         -O2 -Wall -Wextra -Werror -c tests/guest_libraries.c -o "$work/$part.o"
 done
-clang -target arm64-apple-macos13 -ffreestanding -fblocks -fno-stack-protector -Dmain=guest_compute \
+clang -target arm64-apple-macos13 -ffreestanding -fblocks -fno-objc-exceptions -fno-stack-protector -Dmain=guest_compute \
     -O2 -Wall -Wextra -Werror -c tests/guest_compute.m -o "$work/compute.o"
 link=(lld -flavor darwin -arch arm64 -platform_version macos 13.0 13.0 -undefined dynamic_lookup)
 "${link[@]}" -dylib -fixup_chains -install_name @rpath/base.dylib \
