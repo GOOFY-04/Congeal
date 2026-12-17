@@ -729,6 +729,60 @@ class SchedulerTests(unittest.TestCase):
                 extra = {'restore': 9, 'tail': 7}.get(action, 0)
                 self.assertEqual(vm.uc.reg_read(X19 + 6), n * (n + 1) // 2 + n * (100 + extra))
 
+    def test_preview_poll_between_slices_preserves_native_calls(self):
+        vm = SchedulerGuest(native=True)
+        calls = []
+        def poll():
+            self.assertFalse(vm.native_gate.state.enabled)
+            calls.append(vm.events['cos'])
+            if len(calls) == 3:
+                vm.uc.mem_write(LEFT, struct.pack('<Q', 1))
+                vm.window.hwnd = 0
+        vm.window = SimpleNamespace(input_enabled=True, hwnd=1, poll=poll)
+        # blr x22 ; ldr x0,[x19] ; cbz x0,loop ; ret x24. The only
+        # imports execute inside the C bridge, with no Python callbacks.
+        vm.code(608, 0xD63F02C0, 0xF9400260, 0xB4FFFFC0, 0xD65F0300)
+        vm.uc.reg_write(X19+3, vm.stubs['_cos'])
+        vm.scheduler.run(CODE+608, RETURN, 2_000_000)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0], 0)
+        self.assertGreater(calls[-1], 0)
+        self.assertEqual(vm.uc.reg_read(X0), 1)
+        self.assertEqual(vm.events['cos'], vm.native_gate.math_calls)
+        self.assertFalse(vm.native_gate.state.enabled)
+
+    def test_preview_poll_during_sleep_and_compute(self):
+        for native in (False, True):
+            vm = SchedulerGuest(native=native)
+            polls = []
+            def poll():
+                polls.append(vm.scheduler.current.wait[:1])
+                if polls[-1] == ():
+                    vm.uc.mem_write(LEFT, struct.pack('<Q', 1))
+            vm.window = SimpleNamespace(input_enabled=True, hwnd=1, poll=poll)
+            vm.scheduler.next_poll = time.monotonic()+.025
+            vm.uc.reg_write(X0, 150_000)
+            vm.scheduler.run(vm.stubs['_usleep'], RETURN, 2_000_000)
+            self.assertEqual(vm.events['usleep'], 1)
+            self.assertIn(('sleep',), polls)
+            self.assertGreaterEqual(vm.scheduler.sleep_seconds, .1)
+            vm.uc.mem_write(LEFT, bytes(8))
+            polls.clear()
+            vm.scheduler.next_poll = time.monotonic()+.025
+            vm.scheduler.run(CODE+192, RETURN, 2_000_000)
+            self.assertTrue(polls)
+            self.assertEqual(vm.uc.reg_read(X0), 1)
+            self.assertEqual(vm.scheduler.switches, 0)
+
+    def test_preview_poll_does_not_extend_deadline(self):
+        vm = SchedulerGuest(native=True)
+        ticks = []
+        vm.window = SimpleNamespace(input_enabled=True, hwnd=1, poll=lambda: ticks.append(1))
+        with self.assertRaisesRegex((ValueError, RuntimeError), 'timeout'):
+            vm.scheduler.run(CODE+192, RETURN, 150_000)
+        self.assertGreater(len(ticks), 1)
+        self.assertFalse(vm.native_gate.state.enabled)
+
     def test_native_import_deadline(self):
         vm = SchedulerGuest(native=True)
         # Repeated cos(d0) followed by free(NULL). The two calls cannot be

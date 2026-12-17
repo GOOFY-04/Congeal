@@ -104,6 +104,7 @@ class Threads:
         self.progress = None
         self.next_progress = 0
         self.sleep_seconds = 0.0
+        self.next_poll = 0.0
 
     @property
     def block_visits(self):
@@ -467,6 +468,18 @@ class Threads:
             owners[ident] = owners.get(ident, 0) + mode
         return 0
 
+    def _window_tick(self, end):
+        """Peek at native messages outside emulation, never dispatch to the guest here."""
+        window = getattr(self.vm, 'window', None)
+        if self.vm.timed_slices and window and window.input_enabled and window.hwnd:
+            now = time.monotonic()
+            if now >= self.next_poll:
+                window.poll()
+                self.next_poll = time.monotonic() + .025
+            if window.hwnd:
+                return min(end, self.next_poll)
+        return end
+
     def run(self, pc, stop, timeout):
         uc = self.vm.uc
         if self.vm.timed_slices and self.clock is None:
@@ -500,6 +513,7 @@ class Threads:
                 if self.progress and time.monotonic() >= self.next_progress:
                     self.next_progress = time.monotonic() + self.progress()
                 end = min(deadline, self.next_progress) if self.progress else deadline
+                end = self._window_tick(end)
                 self.slice_end = min(time.monotonic() + .025, end) if quantum else end
                 duration = max(1, int((self.slice_end - time.monotonic()) * 1e6))
                 # A timer thread can leave PC at a load whose destination has
@@ -523,7 +537,9 @@ class Threads:
                 t.result = uc.reg_read(X0)
                 t.exited = True
             elif not self.yielded and not quantum and not self.reslice:
-                if self.progress and self.next_progress <= deadline:
+                # A preview tick, like a progress tick, may interrupt a single
+                # runnable thread. Resume from its PC without switching contexts.
+                if self.vm.timed_slices and end < deadline:
                     continue
                 raise RuntimeError('guest execution timeout')
             if t.exited:
@@ -565,8 +581,10 @@ class Threads:
                 if self.ready:
                     break
                 require(sleeps, 'no runnable guest thread')
-                time.sleep(max(0, min(min(sleeps), deadline) - now))
-                self.sleep_seconds += time.monotonic() - now
+                wake = self._window_tick(min(min(sleeps), deadline))
+                before_sleep = time.monotonic()
+                time.sleep(max(0, wake - before_sleep))
+                self.sleep_seconds += time.monotonic() - before_sleep
             nxt = self.ready.popleft()
             self.current = nxt
             if nxt is not t:

@@ -711,7 +711,9 @@ class Darwin:
     def _service(self,uc,pc,size,user):
         # World generation can run for seconds inside one guest callback.
         # Keep HWND responsive without re-entering the guest or its queues.
-        if self.window and self.window.input_enabled and self.window.hwnd:
+        # The timed scheduler already polls between slices, including loops
+        # that never call a host service.
+        if not self.timed_slices and self.window and self.window.input_enabled and self.window.hwnd:
             self._until_poll-=1
             if self._until_poll==0:
                 self._until_poll=4096

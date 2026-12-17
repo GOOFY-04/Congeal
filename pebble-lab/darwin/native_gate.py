@@ -102,11 +102,10 @@ class NativeGate:
 
     def refresh(self):
         # A fork child must exec immediately. ARC can claim a pending value
-        # only on the next import. A window may need host input polling.
+        # only on the next import. Timed slices poll any attached window.
         system = self.vm.extension
         self.state.enabled = int(getattr(system, 'fork_state', None) is None
-                                 and not system.threads.current.pending_return
-                                 and not self.vm.window)
+                                 and not system.threads.current.pending_return)
 
     def _fallback(self, uc, number):
         if number == 0xffffffff:
