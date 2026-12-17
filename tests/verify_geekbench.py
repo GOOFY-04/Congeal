@@ -498,6 +498,8 @@ def check_imports(runtime, bridge=None):
     if bridge is not None:
         check(digest and sha256(bridge) == digest, 'native import bridge changed or not used')
     fields = ('nativeImports', 'nativeMathCalls', 'nativeAllocatorCalls')
+    if any('nativeObjCCalls' in p for p in processes):
+        fields += ('nativeObjCCalls',)
     if 'nativeImportsSha256' not in runtime and not any(k in p for p in processes for k in fields):
         return
     enabled = 'nativeImportsSha256' in runtime

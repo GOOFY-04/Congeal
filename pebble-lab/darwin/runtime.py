@@ -62,12 +62,7 @@ class Darwin:
             # Apple Silicon binaries use LSE and RCpc even without bundled dylibs.
             from unicorn.arm64_const import UC_CPU_ARM64_MAX
             self.uc.ctl_set_cpu_model(UC_CPU_ARM64_MAX)
-        # One reusable C batch for the fixed ARM64 calling convention. The
-        # stock reg_read_batch path allocates ctypes arrays on every syscall.
-        self._arg_ids=(ct.c_int*9)(*range(X0,X0+8),LR)
-        self._arg_values=(Q*9)()
-        self._arg_ptrs=(P*9)(*(ct.addressof(self._arg_values)+i*8 for i in range(9)))
-        self._batch=getattr(self.uc,'_do_reg_read_batch',None) if u.__version__=='2.1.4' else None
+        self._argument_batch()
         self.heap_size=(512 if diagnostic else 64)<<20
         self.heap_limit=self.heap_size if heap_limit is None else heap_limit
         require(self.heap_size <= self.heap_limit <= min(3<<30, STACK-HEAP) and not self.heap_limit % (64<<20),
@@ -193,6 +188,12 @@ class Darwin:
             self.uc.hook_add(u.UC_HOOK_EDGE_GENERATED,self._edge)
         else:
             self.uc.hook_add(u.UC_HOOK_BLOCK,lambda uc,addr,size,user:self.blocks.add(addr))
+    def _argument_batch(self):
+        # Reuse the same batch for the launcher and the import microbenchmark.
+        self._arg_ids=(ct.c_int*9)(*range(X0,X0+8),LR)
+        self._arg_values=(Q*9)()
+        self._arg_ptrs=(P*9)(*(ct.addressof(self._arg_values)+i*8 for i in range(9)))
+        self._batch=getattr(self.uc,'_do_reg_read_batch',None) if u.__version__=='2.1.4' else None
     def _import_stubs(self,syms):
         # A wall-clock timeout in an instruction hook can leave PC at the
         # import even though the host has already replaced x0 with a result.

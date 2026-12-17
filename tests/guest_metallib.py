@@ -55,7 +55,8 @@ def run(opts):
             (sub/'default.metallib').write_bytes(libraries[1])
             original = fingerprint(app)
             report = root/(label+'.json')
-            process = subprocess.run([*args, *flags, '--report', str(report), str(app), '--', 'TFiles'],
+            imports = ['--native-imports'] if flags else []
+            process = subprocess.run([*args, *flags, *imports, '--report', str(report), str(app), '--', 'TFiles'],
                                      cwd=ROOT, env=env, capture_output=True, timeout=150)
             check(report.is_file(), 'no guest report')
             data = json.loads(report.read_bytes())
@@ -66,6 +67,7 @@ def run(opts):
             check(len(data['processes']) == 1+bool(flags) and data['guestNetwork'] is False,
                   'wrong launch mode')
             worker = data['processes'][-1]
+            check((worker['nativeObjCCalls'] > 0) == bool(imports), 'wrong Objective-C import path')
             for field, value in dict(mslRequests=0, fileLibraries=5, dataLibraries=2, pipelineFailures=0,
                                      dispatchDataBytes=0, peakDispatchDataBytes=2*len(libraries[1]),
                                      computePipelines=7, directInvocations=7, dispatches=7,

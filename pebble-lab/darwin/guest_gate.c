@@ -23,11 +23,34 @@ typedef struct {
     uint64_t gate, result;
     uint32_t count;
     int pc, x0, enabled;
+    int (*batch)(void *, const int *, void **, int);
+    void (*objc)(void *, uint32_t);
+    uint64_t args[8];
+    int write_result;
 } Gate;
 
-_Static_assert(sizeof(Gate) == 72 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 160 && sizeof(Entry) == 24, "native import ABI mismatch");
 
-enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8 };
+enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, OBJC = 16 };
+
+static int objc_import(void *uc, Gate *gate, uint32_t index)
+{
+    int ids[8];
+    void *values[8];
+    for (int i = 0; i < 8; ++i) {
+        ids[i] = gate->x0 + i;
+        values[i] = &gate->args[i];
+    }
+    if (gate->batch(uc, ids, values, 8))
+        return 0;
+    // Python owns all object lifetimes and may redirect to a guest method,
+    // set a pending ARC return or run a deallocator. Never replay this call.
+    gate->write_result = 0;
+    gate->objc(uc, index);
+    if (gate->write_result && gate->write(uc, gate->x0, &gate->result))
+        gate->fallback(uc, UINT32_MAX);
+    return 1;
+}
 
 static int scalar(void *uc, Gate *gate, Entry *entry)
 {
@@ -78,6 +101,8 @@ __declspec(dllexport) void import_trap(void *uc, uint32_t number, Gate *gate)
         uint64_t index = offset >> 3;
         if (!(offset & 7) && index < gate->count) {
             Entry *entry = gate->entries + index;
+            if (entry->kind == OBJC && objc_import(uc, gate, (uint32_t)index))
+                return;
             if ((entry->kind & MATH) && scalar(uc, gate, entry)) {
                 ++entry->calls;
                 return;

@@ -147,6 +147,8 @@ def run(gpu, native=False, backend=None):
                           <= profile['samples'] <= proc['guestBlockVisits']//4096, 'invalid guest profile')
             check(all(p['nativeImports'] is native for p in processes)
                   and ('nativeImportsSha256' in data) is native, 'unexpected import bridge')
+            if code == 0 and arg != 'TLarge':
+                check((worker['nativeObjCCalls'] > 0) is native, 'unexpected Objective-C import route')
             check(all(type(p.get('inlineSliceClock')) is bool and p['guestBlockVisits'] > 0
                       for p in processes), 'invalid slice clock report')
             if entry == ['--cli']:

@@ -129,6 +129,7 @@ def counters(vm):
         nativeImports=bool(vm.native_gate),
         nativeMathCalls=vm.native_gate.math_calls if vm.native_gate else 0,
         nativeAllocatorCalls=vm.native_gate.unary_calls if vm.native_gate else 0,
+        nativeObjCCalls=vm.native_gate.objc_calls if vm.native_gate else 0,
         queryMPS=vm.events['MPSSupportsMTLDevice'],
         computeEncoders=vm.events['msg.computeCommandEncoder'],
         dispatches=enc.completed_dispatches,
@@ -496,7 +497,7 @@ def parser():
             c.add_argument('--retry-optimization', action='store_true', help='retry failed pipelines at other optimization levels')
             c.add_argument('--quiet', action='store_true', help='suppress guest console text')
             c.add_argument('--native-imports', action='store_true',
-                           help='opt in to the native scalar math and allocation register bridge')
+                           help='opt in to native scalar math and allocation and Objective-C register transfers')
             c.add_argument('--inherit-linear-storage', action='store_true',
                            help='allow a shared linear texture request to inherit managed buffer storage')
             c.add_argument('--checkpoints', action='store_true',

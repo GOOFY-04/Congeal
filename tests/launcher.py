@@ -671,6 +671,9 @@ class BenchmarkTests(unittest.TestCase):
         check_imports(dict(processes=[slow, slow]))
         record = dict(processes=[fast, fast], nativeImportsSha256='a'*64)
         check_imports(record)
+        check_imports(dict(record, processes=[dict(fast, nativeObjCCalls=30)]))
+        with self.assertRaises(ValueError):
+            check_imports(dict(processes=[dict(slow, nativeObjCCalls=30)]))
         with tempfile.TemporaryDirectory() as tmp:
             dll = Path(tmp)/'bridge.dll'
             dll.write_bytes(b'test file')

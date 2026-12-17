@@ -13,6 +13,7 @@ from unicorn import arm64_const as arm
 
 def check_path(name, count, native):
     vm = SchedulerGuest(native=native)
+    vm._argument_batch()
     vm.allocation_limit = 8192
     vm.sizes = {}
     vm.alloc = lambda n: LEFT
@@ -29,7 +30,12 @@ def check_path(name, count, native):
     uc.reg_write(reg['Q0'], (0xA5A5 << 80) | (0x3F400000 if name == 'cosf' else 0x3FE8000000000000))
     uc.reg_write_batch([(reg['X21'], vm.stubs['_free']), (reg['X22'], vm.stubs['_'+name]),
                         (reg['X23'], count), (reg['X24'], RETURN), (reg['X30'], RETURN)])
-    if name == 'malloc':
+    if name == 'objc_msgSend':
+        # Model a host service returning a 64-bit result from all argument registers.
+        vm.dispatch = lambda super_call, *args: sum(args)
+        vm.code(640, 0xD63F02C0, 0xF10006F7, 0x54FFFFC1, 0xD65F0300)
+        expected = {name: count}
+    elif name == 'malloc':
         # mov x0,#17 / blr x22 / blr x21 / subs x23,x23,#1 / b.ne loop / ret x24
         vm.code(640, 0xD2800220, 0xD63F02C0, 0xD63F02A0, 0xF10006F7, 0x54FFFF81, 0xD65F0300)
         expected = {'malloc': count, 'free': count}
@@ -40,11 +46,17 @@ def check_path(name, count, native):
     start = time.perf_counter()
     vm.scheduler.run(CODE + 640, RETURN, 60_000_000)
     elapsed = time.perf_counter() - start
+    if name == 'objc_msgSend':
+        # x0 accumulates the seven remaining argument registers on every call.
+        expected_result = ((1+35*count) * 0x100000003) & ((1 << 64)-1)
+        if uc.reg_read(reg['X0']) != expected_result:
+            raise AssertionError('wrong result from Objective-C argument registers')
     if any(vm.events[k] != n for k, n in expected.items()) or vm.extension.live:
         raise AssertionError('missing import, replay or leaked allocation')
     if native:
-        calls = (vm.native_gate.math_calls, vm.native_gate.unary_calls)
-        if calls != ((0, 2*count) if name == 'malloc' else (count, 0)):
+        calls = (vm.native_gate.math_calls, vm.native_gate.unary_calls, vm.native_gate.objc_calls)
+        totals = {'malloc': (0, 2*count, 0), 'objc_msgSend': (0, 0, count)}
+        if calls != totals.get(name, (count, 0, 0)):
             raise AssertionError('unexpected fallback')
     return {key: uc.reg_read(r) for key, r in reg.items()}, elapsed
 
@@ -56,7 +68,7 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.count <= 1_000_000 or not 1 <= args.repeat <= 100:
         parser.error('expected 1..1000000 iterations and 1..100 repetitions')
-    for name in ('cos', 'cosf', 'malloc'):
+    for name in ('cos', 'cosf', 'malloc', 'objc_msgSend'):
         elapsed = {False: [], True: []}
         for i in range(args.repeat):
             state = {}

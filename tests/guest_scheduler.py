@@ -20,11 +20,14 @@ class SchedulerGuest(Guest):
         super().__init__(fast, timed=timed, native=native, symbols=(
             'probe', 'usleep', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
             '_Znwm', '_Znam', '_ZdlPv', '_ZdaPv',
+            'objc_msgSend', 'objc_msgSendSuper2', 'objc_retain', 'objc_release',
+            'objc_autoreleaseReturnValue', 'objc_retainAutoreleasedReturnValue',
             'pthread_join', 'pthread_exit', 'pthread_cond_timedwait', 'pthread_cond_timedwait_relative_np',
         ))
         self.uc.mem_map(CODE, 4096, 5)
         self.pools = []
-        self.callbacks = SimpleNamespace(continuations=[], metal_stack=[])
+        self.audio = self.foundation = None
+        self.callbacks = SimpleNamespace(continuations=[], metal_stack=[], deallocators=[], functions=set())
         self.exit_status = None
         self.abi = SimpleNamespace(
             put=lambda addr, fmt, n: self.uc.mem_write(addr, struct.pack('<' + fmt, n))
@@ -205,6 +208,69 @@ class SchedulerTests(unittest.TestCase):
         vm.scheduler.run(vm.stubs['_free'], RETURN, 1_000_000)
         self.assertEqual(vm.native_gate.unary_calls, 1)
         self.assertEqual(vm.events['free'], 2)
+
+    def test_objc_argument_registers_branch_return_and_exception(self):
+        for native in (False, True):
+            vm = SchedulerGuest(native=native)
+            vm._argument_batch()
+            values = [0xfeed000000000000+i for i in range(8)]
+            def call(name):
+                vm.uc.reg_write_batch([*((X0+i, x) for i, x in enumerate(values)), (LR, RETURN)])
+                vm.scheduler.run(vm.stubs['_'+name], RETURN, 1_000_000)
+                self.assertEqual(list(vm.uc.reg_read_batch(tuple(range(X0+1, X0+8)))), values[1:])
+                return vm.uc.reg_read(X0)
+            def dispatch(super_call, *args):
+                self.assertEqual(list(args), values)
+                if super_call:
+                    return vm.branch(CODE+64, 222)
+                return -9
+            vm.dispatch = dispatch
+            self.assertEqual(call('objc_msgSend'), (1<<64)-9)
+            self.assertEqual(call('objc_msgSendSuper2'), 229)
+            def fail(*_):
+                raise ValueError('unsupported test selector')
+            vm.dispatch = fail
+            with self.assertRaisesRegex(ValueError, 'unsupported test selector'):
+                call('objc_msgSend')
+            self.assertEqual(vm.events['objc_msgSend'], 2)
+            self.assertEqual(vm.events['objc_msgSendSuper2'], 1)
+            if native:
+                self.assertEqual(vm.native_gate.objc_calls, 3)
+                self.assertFalse(vm.native_gate.state.enabled)
+                self.assertEqual(vm.uc.reg_read(X0), values[0])
+
+    def test_objc_pending_return_and_deallocator(self):
+        for native in (False, True):
+            vm = SchedulerGuest(native=native)
+            vm.extension.arc_returns = True
+            vm.abi.functions = set()
+            releases = []
+            def ref(p, delta):
+                self.assertEqual(p, LEFT)
+                releases.append(delta)
+                if delta < 0:
+                    vm.callbacks.deallocators.append(1)
+                return p
+            vm.ref = ref
+            def drain():
+                self.assertEqual(vm.uc.reg_read(X0), 0)
+                vm.callbacks.deallocators.clear()
+                vm.branch(CODE+64, 35)
+            vm.callbacks.drain_deallocators = drain
+            def call(name):
+                vm.uc.reg_write_batch([(X0, LEFT), (LR, RETURN)])
+                vm.scheduler.run(vm.stubs['_'+name], RETURN, 1_000_000)
+                return vm.uc.reg_read(X0)
+            self.assertEqual(call('objc_autoreleaseReturnValue'), LEFT)
+            self.assertEqual(vm.scheduler.current.pending_return, LEFT)
+            self.assertEqual(call('objc_retainAutoreleasedReturnValue'), LEFT)
+            self.assertEqual(vm.scheduler.current.pending_return, 0)
+            self.assertEqual(releases, [])
+            self.assertEqual(call('objc_retain'), LEFT)
+            self.assertEqual(call('objc_release'), 42)
+            self.assertEqual(releases, [1, -1])
+            if native:
+                self.assertEqual(vm.native_gate.objc_calls, 3)
 
     def test_stack_check(self):
         for timed in (False, True):
