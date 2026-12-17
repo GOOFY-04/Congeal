@@ -45,6 +45,26 @@ class FreeSpans:
             block = self.blocks[i]
             return block[bisect_left(block, key)]
 
+    def take(self, size, alignment=16):
+        """Remove the same span find() would select without searching for it twice."""
+        ends = self.ends
+        if not ends or ends[-1][0] < size:
+            return
+        key = (size, 0)
+        i = bisect_left(ends, key)
+        block = self.blocks[i]
+        j = bisect_left(block, key)
+        # Preserve the original choice on over-aligned requests. The first
+        # candidate stays free if the second search cannot find a fit.
+        if alignment != 16 and block[j][1] % alignment:
+            key = (size + alignment - 16, 0)
+            if ends[-1] < key:
+                return
+            i = bisect_left(ends, key)
+            block = self.blocks[i]
+            j = bisect_left(block, key)
+        return self._pop(i, block, j)
+
     def add(self, key):
         if not self.blocks:
             self.blocks.append([key])
@@ -68,19 +88,25 @@ class FreeSpans:
 
     def remove(self, key):
         i = bisect_left(self.ends, key)
+        require(i < len(self.blocks), 'guest free span index mismatch')
         block = self.blocks[i]
         j = bisect_left(block, key)
-        require(block[j] == key, 'guest free span index mismatch')
-        block.pop(j)
+        require(j < len(block) and block[j] == key, 'guest free span index mismatch')
+        self._pop(i, block, j)
+
+    def _pop(self, i, block, j):
+        item = block.pop(j)
         if not block:
             del self.blocks[i], self.ends[i]
-            return
-        self.ends[i] = block[-1]
+            return item
+        if j == len(block):
+            self.ends[i] = block[-1]
         if len(block) < self.LIMIT // 4 and len(self.blocks) > 1:
             left = min(i, len(self.blocks) - 2)
             if len(self.blocks[left]) + len(self.blocks[left + 1]) <= self.LIMIT:
                 self.blocks[left].extend(self.blocks.pop(left + 1))
                 del self.ends[left]
+        return item
 
 
 class LibSystem:
@@ -174,18 +200,17 @@ class LibSystem:
         self.spans.remove((size, p))
 
     def _malloc(self, n, zero=False, alignment=16):
-        n = max(1, n)
+        if n < 1:
+            n = 1
         vm = self.vm
-        require(n <= vm.allocation_limit, 'invalid guest allocation size')
+        if n > vm.allocation_limit:
+            raise ValueError('invalid guest allocation size')
         size = (n + 15) & -16
-        fit = self.spans.find(size)
-        if fit and fit[1] % alignment:
-            fit = self.spans.find(size + alignment - 16)
+        fit = self.spans.take(size, alignment)
         if fit:
             length, p = fit
-            self._remove_span(p, length)
-            padding = (-p) % alignment
-            if padding:
+            del self.by_start[p], self.by_end[p + length]
+            if alignment != 16 and (padding := (-p) % alignment):
                 self._insert_span(p, padding)
                 p += padding
                 length -= padding

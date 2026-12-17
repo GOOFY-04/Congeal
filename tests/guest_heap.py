@@ -106,6 +106,33 @@ def allocation_order():
     print('PASS adjacent frees in both directions and 15,000 mixed allocation operations')
 
 
+def aligned_takes():
+    # Exercise ties and both searches as the index repeatedly splits and
+    # coalesces. A failed aligned search must leave every interval intact.
+    rng = random.Random(208)
+    index, ordered = FreeSpans(), []
+    for i in range(12000):
+        key = (16 * rng.randint(1, 256), HEAP + 8192*i + 16*rng.randrange(32))
+        index.add(key)
+        insort(ordered, key)
+    for i in range(24000):
+        size = 16 * rng.randint(1, 280)
+        alignment = 16 << rng.randrange(10)
+        j = bisect_left(ordered, (size, 0))
+        if j < len(ordered) and ordered[j][1] % alignment:
+            j = bisect_left(ordered, (size + alignment - 16, 0))
+        expected = ordered.pop(j) if j < len(ordered) else None
+        require(index.take(size, alignment) == expected, 'aligned selection changed')
+        if i % 257 == 0:
+            require([block[-1] for block in index.blocks] == index.ends, 'wrong aligned block bounds')
+            require([x for block in index.blocks for x in block] == ordered, 'wrong aligned span order')
+    while ordered:
+        require(index.take(16) == ordered.pop(0), 'failed to drain index')
+    require(index.take(16) is None and not index.ends, 'empty index after aligned requests')
+    rejected(lambda: index.remove((16, HEAP)), 'index mismatch')
+    print('PASS 24,000 aligned best-fit requests and failed lookup preservation')
+
+
 def dispatch_regions(vm, syslib):
     vm.extension = syslib
     vm.classes, vm.objects, vm.swift, vm.metal_labels = {}, {}, {}, {}
@@ -166,6 +193,7 @@ def dispatch_regions(vm, syslib):
 
 def test():
     allocation_order()
+    aligned_takes()
     fragmented()
     # Avoid an app fixture. Use the same allocator, service and mapping as the guest.
     vm = Darwin.__new__(Darwin)
