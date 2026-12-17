@@ -10,6 +10,7 @@ from unicorn.arm64_const import UC_ARM64_REG_X0 as X, UC_ARM64_REG_X20 as SELF
 from appkit import swift_text, swift_words
 from image import require
 import swift_fast
+import swift_tuple
 
 MASK=(1<<64)-1
 DICT='s18_DictionaryStorageC'
@@ -25,6 +26,7 @@ class SwiftABI:
         self.symbols={}
         self.types={}
         self.metas={}
+        self.tuple_elements={}
         self.empty={}
         self.hashers={}
         self.access={}
@@ -169,31 +171,10 @@ class SwiftABI:
         if name in self.metas:return self.metas[name]
         if name.endswith('CSg') and name[:-2] in self.layout:
             self.layout[name]=(8,8,0x10007,2044)
+        elements=None
         if name not in self.layout and name.endswith('t'):
-            # Two-field unlabeled tuples, with natural alignment and no
-            # padding after the last field until the next stride.
-            for left in tuple(self.layout):
-                if not name.startswith(left+'_'):continue
-                right=name[len(left)+1:-1]
-                if right not in self.layout and right.startswith(('Say','SDy','Shy')) and right.endswith('G'):
-                    self.meta(right)
-                if right not in self.layout:continue
-                ls,_,lf,_=self.layout[left]
-                rs,_,rf,_=self.layout[right]
-                mask=max(lf&255,rf&255)
-                off=(ls+(rf&255))&~(rf&255)
-                size=off+rs
-                flags=mask|((lf|rf)&0x110000)|(0x20000 if size>24 else 0)
-                for t in (left,right):
-                    if self.layout[t][2]&0x10000 and self.layout[t][1]==8:
-                        self.ref_offsets.setdefault(t,(0,))
-                if any(self.layout[t][2]&0x10000 and t not in self.ref_offsets for t in (left,right)):
-                    break
-                self.layout[name]=(size,(size+mask)&~mask,flags,0)
-                if flags&0x10000:
-                    self.ref_offsets[name]=self.ref_offsets.get(left,())+tuple(
-                        off+i for i in self.ref_offsets.get(right,()))
-                break
+            elements=swift_tuple.prepare(self,name)
+            if elements:self.tuple_elements[name]=elements
         if name not in self.layout:
             if name.startswith((ARR+'y',DICT+'y','Say','SDy','Shy','s11_SetStorageCy','__Empty','s17_NativeDictionaryVy','s10_NativeSetVy')):
                 self.layout[name]=(8,8,0x10007,2045)
@@ -203,9 +184,10 @@ class SwiftABI:
         for i,key in enumerate(self.vwt_entries):
             self.put(table+(8*i if i<8 else 88+8*(i-8)),'Q',self.symbols['_lab_vwt_'+key])
         self.put(table+64,'QQII',sz,stride,flags,extra)
-        p=self.vm.alloc(112)+16
+        p=self.vm.alloc(max(112,40+16*len(elements or ())))+16
         kind=0x202 if name.endswith('Sg') else 0x201 if name.endswith('O') else 0x301 if name.endswith('t') else 0x200
         self.put(p-8,'QQ',table,kind)
+        if elements:swift_tuple.write_metadata(self,p,elements)
         self.metas[name]=p
         self.types[p]=name
         return p
@@ -462,6 +444,14 @@ class SwiftABI:
             self.put(p+16,'Q',len(value))
         else:raise NotImplementedError('unsupported JSON type '+type(value).__name__)
     def active_offsets(self,ty,ptr):
+        if ty in self.tuple_elements:
+            # Optional and enum fields can contain inactive reference slots.
+            offsets=[]
+            for field,_,offset in self.tuple_elements[ty]:
+                if self.layout[field][2]&0x10000:
+                    indexes=self.active_offsets(field,ptr+offset) if field in self.ref_offsets else (0,)
+                    offsets.extend(offset+i for i in indexes)
+            return tuple(offsets)
         if ty==PLAN+'Sg' and not self.get(ptr+8):return ()
         if ty=='SS_ypt':
             # The Any after the key holds 24 inline bytes plus metadata.
@@ -487,7 +477,7 @@ class SwiftABI:
         if not ty:raise NotImplementedError('VWT '+op+' '+hex(meta))
         sz,_,flags,_=self.layout[ty]
         if op=='buffer_copy':
-            if sz>24:raise NotImplementedError('out-of-line existential '+ty)
+            if sz>24 or flags&0x20000:raise NotImplementedError('out-of-line existential '+ty)
             op='copy'
         if ty=='10Foundation3URLV':
             if op=='enum_store' and c==1 and b in (0,1):

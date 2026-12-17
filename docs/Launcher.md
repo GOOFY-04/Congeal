@@ -119,6 +119,12 @@ Bindings use the library ordinal in each importing image. An install name must m
 
 The guest environment returned by `NSProcessInfo` uses the same virtual values as `getenv`. Swift can bridge string dictionaries with normalized key hashing and linear probing. Foundation directory creation, file copies and listings use the in-memory filesystem shared by the guest parent and child. Copying an indexed app resource into guest storage leaves the original file unchanged. The bridge supports single files, a subset of directory options and the guest's existing in-memory database adapter. These changes do not persist when the launcher exits.
 
+### Swift value layouts
+
+The [fixed-layout tuple decoder](../pebble-lab/darwin/swift_tuple.py) accepts two to sixteen known fields with optional plain ASCII labels. It reads local struct layouts from the guest's value witnesses, uses natural field alignment and writes [Swift tuple metadata](https://github.com/swiftlang/swift/blob/main/docs/ABI/TypeMetadata.rst#tuple-metadata) with element offsets and type references. Array copies and destruction visit the active reference fields. Labels use a length followed by identifier bytes in the [Swift mangling](https://github.com/swiftlang/swift/blob/main/docs/ABI/Mangling.rst).
+
+Unknown or ambiguous fields, unsupported ownership conventions and incomplete layouts stop synthesis. Earlier, explicitly defined layouts still have separate handling. This covers only a subset of Swift metadata and value witnesses. Run `python -B tests/swift_tuples.py` to check the synthesized records, array strides, copy and destruction using a synthetic guest.
+
 ## Runtime MSL options
 
 The Windows compiler path accepts [preprocessorMacros](https://developer.apple.com/documentation/metal/mtlcompileoptions/preprocessormacros) with identifier keys and string or finite number values. A request can include up to 128 definitions, 8,192 argument characters in total and 512 printable ASCII characters per replacement. A trailing backslash is unsupported. The bridge copies the dictionary when assigned, supplies each definition as one compiler argument and keeps the original source bytes. Definitions are sorted for reproducible memory and disk cache keys. The report counts requests with definitions in `macroRequests`. The application test changes a numeric macro, restores it, and checks both the GPU output and the request hashes.
