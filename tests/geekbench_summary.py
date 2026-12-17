@@ -17,7 +17,7 @@ def digest(value):
     check(isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value), 'invalid digest')
 
 
-def verify_comparison(comparison, runs, *, timed):
+def verify_comparison(comparison, runs, *, timed, cache=False):
     a, b = (runs[i] for i in comparison['runs'])
     rows = comparison['workloads']
     check(a['version'] == b['version'] == '6.7.1' and [r['workload'] for r in rows] == WORKLOADS['6.7.1']
@@ -31,8 +31,14 @@ def verify_comparison(comparison, runs, *, timed):
     if not timed:
         return
     check(a['backendSha256'] == b['backendSha256'] and a['runtimeRevision'] == b['runtimeRevision']
-          and a['nativeImportsSha256'] == b['nativeImportsSha256'] and all(x['digestRecords'] for x in (a, b)),
+          and a['nativeImportsSha256'] == b['nativeImportsSha256']
+          and all(x['digestRecords'] == (not cache) for x in (a, b)),
           'incompatible timed runs')
+    if cache:
+        check(a['engine'] == b['engine'] and a['computeCacheSize'] == 0 and b['computeCacheSize'] == 128
+              and b['computeCacheHits'] > 0 and a['computePipelines'] == b['computePipelines']
+              and all(x['activeCommandBuffers'] == x['liveBlockCopies'] == 0 for x in (a, b)),
+              'incompatible pipeline cache runs')
     keys = {'equal', 'groupOnly', 'extentOnly', 'both', 'indirect'}
     check(set(comparison['gridChanges']) == keys and all(
         sum(row['gridChanges'][k] for row in rows) == comparison['gridChanges'][k] for k in keys),
@@ -46,7 +52,8 @@ def verify_comparison(comparison, runs, *, timed):
         different = row.get('changedRecords', {})
         matched, total = row['readbacks']
         check(x['hashedBuffers'] == y['hashedBuffers'] == total and
-              sum(z['mismatches'] for z in different.values()) == total - matched, 'wrong mismatch total')
+              (not different if cache else sum(z['mismatches'] for z in different.values()) == total - matched),
+              'wrong mismatch total')
         for size, z in different.items():
             widths = z['permutations']
             check(0 < int(size) and set(widths) == {str(i) for i in record_widths(int(size))}
@@ -118,6 +125,14 @@ def verify_public(doc, markdown):
               'invalid texture policy')
     verify_comparison(doc['comparison671'], runs, timed=False)
     verify_comparison(doc['comparison671Timed'], runs, timed=True)
+    pair = doc['comparison671Cache']
+    verify_comparison(pair, runs, timed=True, cache=True)
+    for index in pair['runs']:
+        r = runs[index]
+        line = (f"| {r['computeCacheSize']} | {r['computePipelines']:,} | {r['computeCacheHits']:,} | "
+                f"{r['computeCacheEvictions']:,} | {r['elapsedSeconds']:.3f} | "
+                f"{r['backendSeconds']:.3f} | {r['gpuNanoseconds']/1e9:.3f} |")
+        check(line in markdown.splitlines(), 'timed 6.7.1 cache table differs from summary')
     strict = doc['strictStorage712']
     check(strict['outcome'] == 'incomplete' and strict['completedWorkloads'] == 8
           and strict['blockedWorkload'] == 'Path Tracer' and strict['score'] is None, 'invalid strict run')

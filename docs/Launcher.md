@@ -221,6 +221,21 @@ All 3,291 managed uploads, 3,699 submissions with inline data and 6,066 function
 
 The strict readback check still fails. Of 660 readbacks, 540 matched exactly. Forty 96,000-byte Feature Matching buffers matched after sorting 24-byte chunks. A permutation can still change an application's behavior. The other 80 differences include the four-byte Horizon Detection result and larger buffers in all three affected workloads. No tested chunk width reconciled those larger buffers. The comparison makes no claim of numerical parity with a Mac.
 
+### Pipeline reuse on 6.7.1
+
+Two runs at `f5cd234` used the same vector engine, bridge, Vulkan DLL, warm MSL cache, transfer hashes, grid tracing and block profiling. Each completed 6,306 command buffers and 34,550 dispatches on the RTX 4060 Laptop GPU. The Vulkan column is included in the synchronous backend time.
+
+| Cache limit | Pipeline requests | Hits | Evictions | Wall (s) | Backend (s) | Vulkan (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 3,362 | 0 | 0 | 347.937 | 23.344 | 14.784 |
+| 128 | 3,362 | 2,385 | 924 | 334.218 | 24.003 | 15.798 |
+
+The cache reused 70.9% of requested pipelines and finished with 53 idle entries. No command buffers or block copies remained active at worker exit. The second run took 13.719 seconds less, but the guest changed the group shape for 12,424 dispatches, including 6,864 with a different effective grid extent. These two observations cannot isolate a cache speedup.
+
+All 3,291 uploads, 3,699 inline-data digests and 6,066 function digests matched. The strict comparison failed with 560 of 660 matching readbacks. Differences occurred in Horizon Detection (20), Feature Matching (60) and Particle Physics (20). The independent specialization test above checks known results with either cache policy. Cache reuse remains opt-in.
+
+See `comparison671Cache` in the [coverage data](Geekbench-Metal.json) for the per-workload counts. Run 7 used the same engine with record sorting on an earlier revision and is excluded from this pair. All three runs reached the offline result step with no score.
+
 ### Run the original command-line app
 
 Obtain your own macOS build from Primate Labs ([Geekbench 6](https://www.geekbench.com/legacy/), [Geekbench 7](https://www.geekbench.com/download/mac/)). Extract the complete bundle with its Resources directory. The example assumes it is in the working directory. Set `$app` to your copy of either version.
