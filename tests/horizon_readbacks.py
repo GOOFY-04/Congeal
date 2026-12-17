@@ -109,11 +109,14 @@ def main():
     p.add_argument('--native-bridge', type=Path)
     p.add_argument('--engine', type=Path, required=True)
     p.add_argument('--second-engine', type=Path)
+    p.add_argument('--second-backend', type=Path)
+    p.add_argument('--second-native-bridge', type=Path)
     p.add_argument('--check-published', action='store_true')
     args = p.parse_args()
     first, second = [json.loads(file.read_bytes()) for file in (args.first, args.second)]
-    for data, engine in ((first, args.engine), (second, args.second_engine or args.engine)):
-        verify(data, args.app, args.backend, args.library, engine, args.native_bridge)
+    verify(first, args.app, args.backend, args.library, args.engine, args.native_bridge)
+    verify(second, args.app, args.second_backend or args.backend, args.library, args.second_engine or args.engine,
+           args.second_native_bridge or args.native_bridge)
     comparable(first, second, require_counts=False)
     result = compare(inspect_capture(first, args.first_dir), inspect_capture(second, args.second_dir))
     if args.check_published:

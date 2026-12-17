@@ -157,6 +157,76 @@ def verify_layouts(doc, markdown):
           'unexpected layout details')
 
 
+def verify_particle_groups(doc, markdown):
+    summary = doc['particle712']
+    groups = summary['groups']
+    seen, comparisons = set(), 0
+    for group in groups:
+        indices = group['runs']
+        width = group['threadsPerGroup']
+        check(len(indices) >= 2 and sorted(set(indices)) == indices and not seen.intersection(indices)
+              and group['readbacks'] == len(indices)*20 and group['distinctIntervals'] == 2
+              and group['distinctOutputs'] == 1 and width in (64, 128), 'invalid particle group')
+        seen.update(indices)
+        for i in indices:
+            run = doc['runs'][i]
+            check(i >= 0 and run['version'] == '7.1.2'
+                  and any(w['workload'] == 'Particle Physics' and w['hashedBuffers'] == 20
+                          and w['dispatches'] == 21444 for w in run['workloads']), 'unexpected particle inputs')
+        line = f"| {', '.join(map(str, indices))} | {width} | {group['readbacks']} | {group['distinctOutputs']} |"
+        check(line in markdown.splitlines(), 'wrong particle group table')
+        comparisons += math.comb(len(indices), 2)*20
+    check(len(groups) == summary['distinctOutputs'] == 2
+          and {row['threadsPerGroup'] for row in groups} == {64, 128}
+          and summary['equalInputMatches'] == summary['equalInputComparisons'] == comparisons
+          and summary['changedFields'] == ['bindings', 'constants', 'grid', 'groups', 'limits', 'threads'],
+          'invalid cross-run particle comparison')
+
+
+def verify_additional_layouts(doc, markdown):
+    seen = set()
+    for layout in doc.get('additionalLayouts', []):
+        i, j = layout['runs']
+        runs = doc['runs']
+        check(0 <= i < j < len(runs) and (i, j) not in seen, 'invalid layout indices')
+        seen.add((i, j))
+        a, b = runs[i], runs[j]
+        check(a['version'] == b['version'] and layout['repetitions'] == 20
+              and all(r['readbackCapture']['skipped'] == 0 and r['hashedBuffers'] ==
+                      sum(r['readbackCapture'][k] for k in ('files', 'duplicates', 'oversized'))
+                      for r in (a, b)), 'missing captured inputs')
+        pair = next((item for key, item in doc.items() if key.startswith('comparison')
+                     and item['runs'] == [i, j]), None)
+        check(pair is not None, 'missing strict comparison for layouts')
+        verify_comparison(pair, runs, timed=True, cross_revision=True)
+        check(pair['totals']['readbacks'] == [layout['rawMatches'], layout['rawReadbacks']]
+              and f"{b['elapsedSeconds']:,.3f} seconds" in markdown, 'wrong comparison totals or elapsed time')
+        data = layout['candidateLayouts']
+        dense = a['version'] == '7.1.2'
+        expected = {'leftFeatures20', 'rightFeatures20', 'unmatchedLeft'} if dense else {
+            'leftFeatures24', 'rightFeatures24'}
+        check(set(data) == expected | {'horizonNonzero12', 'resolvedPairs'}, 'wrong feature layout')
+        for row in data.values():
+            (x, y), (u, v) = row['countRanges']
+            low, high = row['commonRange']
+            check(row['stable'] == [True, True] and x == y and u == v
+                  and 0 <= low == high <= min(x, u) and row['same'] == (20 if x == u == low else 0),
+                  'inconsistent feature record counts')
+        if dense:
+            for side in (0, 1):
+                counts = {key: row['countRanges'][side][0] for key, row in data.items()}
+                check(counts['resolvedPairs'] + counts['unmatchedLeft'] == counts['leftFeatures20']
+                      and max(counts['leftFeatures20'], counts['rightFeatures20']) <= 4000,
+                      'unaccounted dense feature rows')
+        fp = layout['hypotheticalFP32']
+        check(fp['words'] == 8192 and sum(fp['ulp'].values()) + fp['nonfinitePairs'] == fp['words']
+              and 0 <= fp['signedZeroChanges'] <= fp['wordsWithDifferentBits'] <= fp['words']
+              and fp['maxAbsolute'] >= 0 and 0 <= fp['maxRelative'] <= 2, 'invalid particle totals')
+        particle = next(row for row in pair['workloads'] if row['workload'] == 'Particle Physics')
+        check(particle['readbacks'] == [0 if fp['wordsWithDifferentBits'] else 20, 20],
+              'particle comparison differs from raw digest')
+
+
 def verify_counted_outputs(doc, markdown):
     measured = doc['comparison671Pages']
     runs = doc['runs']
@@ -305,6 +375,8 @@ def verify_public(doc, markdown):
               'invalid texture policy')
     verify_layouts(doc, markdown)
     verify_counted_outputs(doc, markdown)
+    verify_additional_layouts(doc, markdown)
+    verify_particle_groups(doc, markdown)
     verify_comparison(doc['comparison671'], runs, timed=False)
     verify_comparison(doc['comparison671Timed'], runs, timed=True)
     for name in ('comparison712Timed', 'comparison671Profile', 'comparison671Norm', 'comparison712Norm'):

@@ -9,7 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tests'))
-from geekbench_readbacks import features, compare_series  # noqa: E402
+from geekbench_readbacks import features, features712, compare_series  # noqa: E402
 from horizon_readbacks import partition, submission  # noqa: E402
 from readback_data import capture_buffers, numeric_delta, overlap, records  # noqa: E402
 from readback import ReadbackCapture, LIMIT  # noqa: E402
@@ -111,6 +111,73 @@ class ReadbackChecks(unittest.TestCase):
                 features(bad)
         with self.assertRaisesRegex(ValueError, 'bounds'):
             features(pack((b'a', b'b'), 2))
+
+    def test_dense_feature_rows_verify_both_indices_sentinel_and_tail(self):
+        word = struct.Struct('<I').pack
+
+        def pack(left=b'ab', right=b'cd', target=0, payload=7, missing=0, first=0):
+            i = left.index(b'a')
+            rows = [(0xffffffff, missing)] * 2
+            rows[i] = (target, payload)
+            matches = b''.join(struct.pack('<III', k if k else first, *row) for k, row in enumerate(rows))
+            return [word(2), (left[:1]*20 + left[1:]*20).ljust(80000, b'\0'),
+                    word(2), (right[:1]*20 + right[1:]*20).ljust(80000, b'\0'),
+                    matches.ljust(48000, b'\0')]
+
+        ref = features712(pack())
+        self.assertEqual(ref, features712(pack(b'ba', b'dc', 1)))
+        self.assertEqual(ref[3], Counter({b'b'*20: 1}))
+        self.assertNotEqual(ref, features712(pack(target=1)))
+        self.assertNotEqual(ref, features712(pack(payload=9)))
+        self.assertEqual(features712(pack(b'a\0'))[3], Counter({bytes(20): 1}))
+        for data in (pack(target=2), pack(first=1), pack(missing=1), pack()[:-1]):
+            with self.assertRaises(ValueError):
+                features712(data)
+        for pos in range(5):
+            data = pack()
+            data[pos] = word(4001) if pos in (0, 2) else data[pos][:-1]+b'x'
+            with self.assertRaises(ValueError):
+                features712(data)
+
+    def test_particle_groups_use_complete_inputs_and_count_real_mismatches(self):
+        from particle_readbacks import summarize
+
+        def run(width, code, last):
+            cold = (('grid', (width,)), ('constants', ('initial',)))
+            hot = (('grid', (width,)), ('constants', (code,)))
+            return width, (cold,) + (hot,)*19, ('one',)*19 + (last,)
+
+        a, b = run(64, 'x', 'one'), run(64, 'x', 'two')
+        result = summarize({1: a, 2: b, 3: run(64, 'y', 'one'), 4: run(128, 'x', 'two')})
+        self.assertEqual([r['runs'] for r in result['groups']], [[1, 2], [3], [4]])
+        self.assertEqual(result['changedFields'], ['constants', 'grid'])
+        self.assertEqual(result['groups'][0]['distinctOutputs'], 2)
+        self.assertEqual((result['equalInputMatches'], result['equalInputComparisons']), (19, 20))
+        with self.assertRaises(ValueError):
+            summarize({1: a, 2: (128, b[1], b[2])})
+        with self.assertRaises(ValueError):
+            summarize({1: a, 2: (64, b[1], b[2][:-1])})
+
+    def test_particle_grid_hypothesis_checks_every_digest(self):
+        from particle_readbacks import launch_width
+
+        def digest(fmt, *args):
+            return hashlib.sha256(struct.pack('<'+fmt, *args)*1000).hexdigest()
+        dims = (4096, 1, 1, 64, 1, 1)
+        row = dict(count=1000, directInvocations=1000*4096*64, gridRuns=None,
+                   unknownFunctions=0, indirectGridDispatches=0,
+                   gridSha256=digest('I6Q', 19, *dims), extentSha256=digest('I3Q', 19, *dims[:3]),
+                   groupSha256=digest('3Q', *dims[3:]), threadsSha256=digest('3Q', 4096*64, 1, 1))
+        self.assertEqual(launch_width(row), 64)
+        row['gridRuns'] = [[1000, 19, *dims]]
+        self.assertEqual(launch_width(row), 64)
+        for key in ('extentSha256', 'threadsSha256', 'groupSha256', 'gridSha256'):
+            with self.assertRaises(ValueError):
+                launch_width(dict(row, **{key: 'e'*64}))
+        for bad in (dict(unknownFunctions=1), dict(gridRuns=[[1000, 18, *dims]]),
+                    dict(directInvocations=1000*4096*128)):
+            with self.assertRaises(ValueError):
+                launch_width({**row, **bad})
 
     def test_float_diagnostics_preserve_strict_differences(self):
         a = struct.pack('<9I', 0, 0x7f800000, 0xffc00000, 1, 0xbf800000, 4, 13, 33, 0x3f800000)

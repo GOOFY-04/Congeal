@@ -399,10 +399,13 @@ Revision `021e2b0` ran the same eight workloads with the updated CPU engine. It 
 | 15 | 401.672 | 320.375 | 15.574 | 429 × 2 | 32 × 16 | 40 | 15,200 |
 | 16 | 398.953 | 320.031 | 15.401 | 429 × 11 | 32 × 2 | 59 | 15,181 |
 | 17 | 218.985 | 150.625 | 14.713 | 215 × 21 | 64 × 1 | 50 | 15,190 |
+| 19 | 219.328 | 149.984 | 15.127 | 429 × 21 | 32 × 1 | 68 | 15,172 |
 
 Runs 16 and 17 matched all 3,291 uploads and 6,066 function sequences. Grid shapes matched on 26,276 dispatches. A further 5,320 changed only group size and 2,954 changed both extent and group size. The strict check still fails. The raw match count was 560/660 across the eight workloads.
 
 The final Horizon reduction chooses a candidate per threadgroup and can append a 12-byte result through an atomic counter. The [counted output probe](../tests/horizon_readbacks.py) uses the preceding four-byte readback as a candidate count. The 15,240 nonzero slots in the full buffer include a nonzero tail beyond that count. Within each run, all 20 prefixes differed in order but agreed as multisets, and the tail stayed byte-identical. Runs 15 and 16 shared 40 candidate records. Runs 16 and 17 shared 43. Different threadgroup partitions can select different winners. This evidence cannot determine native Metal parity or the significance of unused bytes.
+
+Run 19 at `c074195` completed in 219.328 seconds, within 0.2% of run 17. The CPU engine and backend both changed. The raw comparison again matched 560 of 660 readbacks. Of 34,550 grids, 25,811 were identical, 5,832 changed only group size and 2,907 changed both group size and extent. Both runs had the same 637 resolved feature pairs and identical particle results. The counted Horizon prefixes shared 50 records.
 
 To verify a pair of saved captures with different engines, pass both DLLs. The probe checks the hashes and the final 2D group geometry for all 20 repetitions. Use `--check-published` only for the exact recorded files in the listed order.
 
@@ -449,6 +452,40 @@ The 23,517 timed Vulkan batches took 58.098 GPU seconds within 77.059 seconds of
 RAW added 40 single-dispatch submissions in total, for 3,626 dispatches versus 3,586. The strict comparison fails on counts. Pairing by workload, size, offset and readback order found **1,600 of 1,640 readbacks identical**, including all 20 RAW outputs. Across the ten workloads with matching dispatch counts all 13,008 recorded function sequences agreed, along with 5,911 of 6,417 uploads.
 
 All 40 byte differences were Horizon Detection counters and candidate tables. All 20 final images agreed. The final group size changed from 64 × 2 to 32 × 2. The old counter hashes matched the four-byte encoding of 38. The new capture contained 59 candidates and 15,181 nonzero tail records. Its 20 prefixes had the same multiset in 20 orders and the tail stayed fixed. The [probe](../tests/horizon_readbacks.py) checks this interpretation independently of the image digests. These comparisons do not establish parity with Apple hardware.
+
+### Paired vector rows on 7.1.2
+
+Run 20 at `e6e7239` finished all eleven workloads offline in **1,476.453 seconds**, 10.4% less elapsed time than run 18. The CPU engine and Vulkan DLL changed between runs. Guest choices of grid dimensions, host load and simultaneous development work also affect timing. Both runs used the native import bridge, the 128-entry compute cache, one storage override and private readback capture. Both reached result handling and exited 255 with no official score.
+
+Run 20 issued 347,223 dispatches and accepted 1,370 libraries. It reused 3,258 of 6,841 compute pipelines. The 23,357 Vulkan batches took 55.238 GPU seconds within 72.717 seconds of backend calls. The worker used 1,329.500 CPU seconds. The highest costs were Particle Physics (301.781), Fluid Simulation (278.875) and Super Resolution (272.656).
+
+**The strict comparison failed.** The [comparison](Geekbench-Metal.json) matched 1,580 of 1,640 raw readbacks, 6,159 of 6,723 uploads, all 14,009 function sequences and all 10,609 inline data sequences. There were 94,273 identical grids, 166,150 changes of group size alone and 86,800 changes of both group size and effective thread count. No differing output followed an interval with identical recorded inputs in this pair.
+
+| Run | Wall s | Worker CPU s | GPU s | Final Horizon groups | Threads per group | Candidate active lines | Nonzero tail records |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 18 | 1,647.516 | 1,494.406 | 58.098 | 429 × 11 | 32 × 2 | 59 | 15,181 |
+| 20 | 1,476.453 | 1,329.500 | 55.238 | 215 × 3 | 64 × 8 | 30 | 15,210 |
+
+Horizon Detection accounted for 40 differences in counters and candidate tables. The final images matched in all 20 repetitions. The smaller counted prefix shared all 30 of its records with the larger prefix, including multiplicity. The five-buffer Feature Matching layout differs from 6.7.1. The [layout probe](../tests/geekbench_readbacks.py) found 3,993 active 20-byte records per table and one 12-byte row per left record. Under the candidate interpretation, 170 rows link two features and 3,823 have a missing index and zero payload. All resolved records agreed in all 20 pairs.
+
+Particle Physics accounted for the other 20 differences. Each run produced one repeated 32,768-byte result. Interpreting the bytes as 8,192 little-endian floats, 7,529 words differed, with a maximum absolute difference of 0.332354. All 42 uploads and 83 function sequences matched. The measured loop dispatched 4,096 groups 1,000 times per observation. Changing the width changed the total thread count. The constant, pipeline limit and binding digests changed too.
+
+The [particle probe](../tests/particle_readbacks.py) groups six saved runs by the complete sequence of launch and upload signatures across the 20 observations. The first interval includes setup. The remaining 19 share a signature within each run. For older reports that lack individual grid rows, the probe reconstructs each proposed launch and checks all four geometry digests.
+
+| Runs with identical recorded inputs | Threads per group | Readbacks | Distinct outputs |
+| --- | ---: | ---: | ---: |
+| 6, 12, 20 | 64 | 60 | 1 |
+| 10, 14, 18 | 128 | 60 | 1 |
+
+All 120 pairwise comparisons at corresponding positions within the two groups matched. The output differed between groups. This association cannot isolate the effect of group width, exclude unrecorded state or establish native Metal parity. The probes leave the original dispatches, data and strict comparison intact.
+
+To check local runs, pass a separate set of four files for each. Repeat `--run` for further reports. Add `--check-published` only for the exact six reports above. The [layout](../tests/geekbench_readbacks.py) and [horizon](../tests/horizon_readbacks.py) probes accept `--second-backend`, `--second-engine` and `--second-native-bridge` when the two DLL sets differ.
+
+```powershell
+python -I -B tests/particle_readbacks.py $app `
+  --run $reportA $backendA $engineA $bridgeA `
+  --run $reportB $backendB $engineB $bridgeB
+```
 
 ### Run the original command-line app
 
