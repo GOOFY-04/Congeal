@@ -209,6 +209,11 @@ def capture(args, version, timeout, progress):
 def run(opts):
     check(1 <= opts.timeout <= 86400 and 0 <= opts.progress <= 3600, 'invalid timeout or progress interval')
     check(0 <= opts.compute_cache_size <= 256, 'invalid compute cache size')
+    if opts.capture_readbacks is not None:
+        check(opts.save is not None, 'readback capture requires --save')
+        destination = opts.capture_readbacks.resolve()
+        check(not opts.save.resolve().is_relative_to(destination)
+              and not destination.is_relative_to(opts.save.resolve()), 'choose separate capture and report locations')
     root = opts.app.resolve(strict=True)/'Contents'
     version = plistlib.loads((root/'Info.plist').read_bytes())['CFBundleShortVersionString']
     verify_inputs(root, version)
@@ -230,6 +235,7 @@ def run(opts):
                 *(['--inherit-linear-storage'] if opts.inherit_linear_storage else []),
                 *(['--digest-readbacks'] if opts.digest_readbacks else []),
                 *(['--digest-transfers'] if opts.digest_transfers else []),
+                *(['--capture-readbacks', str(opts.capture_readbacks)] if opts.capture_readbacks else []),
                 *(['--digest-records'] if opts.digest_records else []),
                 *(['--grid-runs'] if opts.grid_runs else []),
                 '--timeout', str(opts.timeout), '--progress', str(opts.progress),
@@ -275,6 +281,7 @@ if __name__ == '__main__':
     p.add_argument('--benchmark', action='store_true', help='run the Metal workloads, offline')
     p.add_argument('--digest-readbacks', action='store_true', help='hash managed buffer readbacks')
     p.add_argument('--digest-transfers', action='store_true', help='hash individual managed transfers')
+    p.add_argument('--capture-readbacks', type=Path, metavar='NEW_DIR', help='save small private readbacks locally')
     p.add_argument('--digest-records', action='store_true', help='also hash sorted records in small readbacks')
     p.add_argument('--grid-runs', action='store_true', help='also record bounded compute grid dimensions')
     p.add_argument('--native-imports', action='store_true', help='use the optional native import bridge')

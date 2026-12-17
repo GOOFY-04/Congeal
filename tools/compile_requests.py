@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'pebble-lab/darwin'))
 from image import require  # noqa: E402
 from metal_manifest import check_library, load  # noqa: E402
-from metal_requests import MAX_BYTES, checked_directory, new_directory, read_requests  # noqa: E402
+from capture_directory import checked_directory, new_directory  # noqa: E402
+from metal_requests import MAX_BYTES, read_requests  # noqa: E402
 from msl import TARGET, _MAX_METALLIB, compile_flags, compiler_directory, write_source  # noqa: E402
 
 

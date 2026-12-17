@@ -141,6 +141,7 @@ class EncoderABI:
         self.hashed_buffers = 0
         self.transfer_log = None
         self.digest_records = False
+        self.readback_capture = None
         self.transfer_log_truncated = False
         self.dispatch_log = []
         self.dispatch_log_truncated = False
@@ -789,6 +790,8 @@ class EncoderABI:
         if digest is not None:
             item = dict(submission=self.submissions+1, dispatches=self.completed_dispatches,
                         direction=direction, offset=offset, size=size, sha256=digest.hexdigest())
+            if self.readback_capture is not None and direction == 'readback':
+                self.readback_capture.add(item['sha256'], size, lambda: ct.string_at(address+offset, size))
             if self.digest_records and direction == 'readback':
                 item['recordSha256'] = (record_digests(ct.string_at(address+offset, size))
                                         if record_widths(size) else {})

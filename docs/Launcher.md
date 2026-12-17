@@ -89,6 +89,12 @@ In each of the two 6.7.1 cache runs, 631 out of 660 readbacks belonged to repeat
 
 A [controlled reduction test](../tests/guest_compute.m) uses the same 1,024 inputs, grid extent and compute pipeline with two threadgroup widths. It disables fast math and checks an integer result alongside a group sum. Pairing 2²⁴ with 1 before adding −2²⁴ loses the one in binary32. Cancelling the two large terms first preserves it. The [host reference](../tests/guest_bundle.py) rounds each addition to binary32 and checks the complete managed output. Only the group and full grid hashes change in the launch comparison. This illustrates a potential source of variation. It cannot attribute differences in a third-party workload.
 
+### Private readback capture
+
+Use `--capture-readbacks NEW_DIR --report run.json` for local debugging on trusted inputs. With the Geekbench harness use `--save` instead of `--report`. This also enables the transfer log. Each distinct synchronized managed buffer of up to 4 MiB is written under its SHA-256 plus `.readback` in a new local directory outside the application bundle. All guest processes share a 4,096-file, 128 MiB budget. The JSON `readbackCapture` field reports file and byte counts, duplicate buffers, oversized buffers and entries skipped for budget reasons. Only entries in the bounded transfer log are eligible. Check `transferDigestsTruncated` before using the capture. Uploads and textures are excluded.
+
+**Keep the directory private.** Buffers can contain application data, images and padding. The directory includes its own Git ignore rule. The launcher never includes buffer contents or the folder name in the JSON report. Capture adds CPU and disk work. Use it for correctness investigations and keep it off for performance measurements.
+
 ### Command queues and resource lifetime
 
 Each Objective-C queue lazily creates one backend queue and reuses it for subsequent submissions. The launcher defaults to 64 unfinished command buffers per queue. [Selecting a smaller or larger limit](https://developer.apple.com/documentation/metal/mtldevice/makecommandqueue%28maxcommandbuffercount%3A%29) affects guest recording as well as the backend. When full, the queue suspends the requesting guest thread until another command completes or an unsubmitted buffer is destroyed. Waiters receive slots in request order. GPU submission still runs synchronously on the host.

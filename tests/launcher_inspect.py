@@ -66,6 +66,16 @@ class Checks(unittest.TestCase):
         self.assertFalse(new.exists())
         self.assertFalse((self.app/'capture').exists())
 
+    def test_capture_readback_destinations_are_separate(self):
+        fresh = self.root/'new'
+        for request, message in (([], 'needs a JSON report'),
+                                 (['--report', fresh/'log.json'], 'outside the capture'),
+                                 (['--report', self.root/'out.json', '--capture-msl', fresh], 'separate'),
+                                 (['--report', self.root/'out.json', '--capture-msl', fresh/'sub'], 'separate')):
+            error = self.invoke('run', '--capture-readbacks', fresh, *request, '--cli', self.app, expected=125)
+            self.assertIn(message, error)
+        self.assertFalse(fresh.exists())
+
     def test_cli_inspection_uses_only_static_dependencies(self):
         with patch.dict(sys.modules, {k: None for k in ('runtime', 'unicorn', 'guest_exec', 'clocks')}):
             with patch('ctypes.CDLL', side_effect=AssertionError('unexpected DLL load')):

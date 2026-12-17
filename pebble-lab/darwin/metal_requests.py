@@ -5,7 +5,8 @@ from pathlib import Path
 import re
 
 from image import require
-from msl import TARGET, local_directory, macro_digest
+from msl import TARGET, macro_digest
+from capture_directory import new_directory
 
 MAX_ENTRIES = 512
 MAX_BYTES = 128 << 20
@@ -29,23 +30,6 @@ def request_key(digest, version, fast, definitions):
     major, minor = map(int, version.split('.'))
     key = (digest, (major << 16) | minor, fast, None)
     return key + (macro_digest(definitions),) if definitions else key
-
-
-def checked_directory(path):
-    lexical = Path(path).absolute()
-    path = local_directory(str(lexical), 'Metal requests').resolve()
-    require(not any(p.suffix.lower() == '.app' for root in (lexical, path) for p in (root, *root.parents))
-            and not lexical.is_symlink() and not path.exists(), 'choose a new directory outside app bundles')
-    return path
-
-
-def new_directory(path):
-    path = checked_directory(path)
-    path.mkdir(mode=0o700, parents=True)
-    # Captured source and macro values can contain arbitrary private text.
-    with (path/'.gitignore').open('x', encoding='ascii') as out:
-        out.write('*\n')
-    return path
 
 
 class Capture:

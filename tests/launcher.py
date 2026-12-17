@@ -2385,6 +2385,37 @@ class BufferTests(unittest.TestCase):
         self.assertTrue(e['dirty'])  # cleared only after a successful wait
         self.assertEqual(api.pending_uploads({2}), ([], []))
 
+    def test_private_readback_capture_is_bounded_and_deduplicated(self):
+        from unittest.mock import patch
+        from readback import ReadbackCapture, LIMIT
+        def no_copy():
+            self.fail('unnecessary copy')
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)/'capture'
+            capture = ReadbackCapture(folder)
+            raw = b'private'
+            digest = hashlib.sha256(raw).hexdigest()
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                capture.add(digest, len(raw), lambda: raw[::-1])
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                capture.add('../unsafe', len(raw), lambda: raw)
+            capture.add(digest, len(raw), lambda: raw)
+            capture.add(digest, len(raw), no_copy)
+            capture.add('a'*64, LIMIT+1, no_copy)
+            with patch('readback.CAPTURE_BYTES', len(raw)):
+                capture.add('b'*64, 1, no_copy)
+            with patch('readback.CAPTURE_FILES', 1):
+                capture.add('c'*64, 1, no_copy)
+            self.assertEqual((folder/(digest+'.readback')).read_bytes(), raw)
+            self.assertEqual((folder/'.gitignore').read_text(), '*\n')
+            self.assertEqual(len(list(folder.iterdir())), 2)
+            s = capture.summary()
+            self.assertEqual([s[k] for k in ('files', 'bytes', 'duplicates', 'oversized', 'skipped')],
+                             [1, len(raw), 1, 1, 2])
+            self.assertNotIn('private', str(s))
+            with self.assertRaises(ValueError):
+                ReadbackCapture(folder)
+
     def test_transfer_digests_cross_chunk_boundary(self):
         import ctypes as ct
         enc = EncoderABI(None)

@@ -129,7 +129,8 @@ def run(gpu, native=False, backend=None):
                        *(['--backend', str(backend.resolve())] if backend else []),
                        *(['--inherit-linear-storage'] if arg == 'TAlias' else []),
                        '--large-mib', '513',
-                       *(['--grid-runs'] if arg == 'TReduce' else []),
+                       *(['--grid-runs', '--capture-readbacks', str(Path(td)/'private-buffers')]
+                         if arg == 'TReduce' else []),
                        *(['--digest-records'] if arg == 'TEvent' and entry else
                         ['--digest-transfers'] if arg == 'TCache' or (arg in ('TBundle', 'TReduce', 'TMacro', 'TSync', 'THost', 'TNarrow') and entry) else
                          ['--digest-readbacks'] if entry or arg == 'TQueue' else []),
@@ -261,7 +262,17 @@ def run(gpu, native=False, backend=None):
                     a, b, c = [entry[key] for entry in worker[items]]
                     check(a and b and a == c and a != b, 'macro variants were not distinguished')
                 continue
+            check(('readbackCapture' in data) == (arg == 'TReduce'), 'unexpected readback capture')
             if arg == 'TReduce':
+                saved = data['readbackCapture']
+                destination = Path(td)/'private-buffers'
+                check((destination/'.gitignore').read_text().strip() == '*' and 'private-buffers' not in content,
+                      'private readbacks must stay outside reports and Git')
+                check([saved[k] for k in ('files', 'bytes', 'duplicates', 'oversized', 'skipped')]
+                      == [2, 16384, 0, 0, 0], 'invalid capture summary')
+                check({hashlib.sha256(file.read_bytes()).hexdigest() for file in destination.glob('*.readback')}
+                      == {x['sha256'] for x in worker['transferDigests'] if x['direction'] == 'readback'},
+                      'captured readback mismatch')
                 for key, value in dict(submissions=2, dispatches=2, backendBatches=2, directInvocations=2048,
                                        synchronizedBuffers=2, managedUploadBytes=4096, managedReadbackBytes=16384,
                                        computePipelines=1, pipelineFailures=0, hashedBuffers=2,

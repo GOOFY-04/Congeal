@@ -27,3 +27,44 @@ def record_digests(data):
         result[str(width)] = digest.hexdigest()
         del chunks
     return result
+
+
+# A launch shares one budget with all its children. Duplicate buffers take
+# one slot and one file, regardless of PID or submission count.
+CAPTURE_BYTES = 128 << 20
+CAPTURE_FILES = 4096
+
+
+class ReadbackCapture:
+    """Private output. Keep guest bytes out of reports, errors and file names."""
+    def __init__(self, path):
+        from capture_directory import new_directory
+        self.path = new_directory(path)
+        self.saved = set()
+        self.total = self.duplicates = self.oversized = self.skipped = 0
+
+    def add(self, digest, size, snapshot):
+        # Take a copy only for a new, bounded buffer. Never retain a borrowed
+        # staging address beyond the synchronous call.
+        if size > LIMIT:
+            self.oversized += 1
+            return
+        if digest in self.saved:
+            self.duplicates += 1
+            return
+        if len(self.saved) >= CAPTURE_FILES or self.total + size > CAPTURE_BYTES:
+            self.skipped += 1
+            return
+        data = snapshot()
+        if size <= 0 or len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError('readback changed during capture')
+        with (self.path/(digest + '.readback')).open('xb') as file:
+            if file.write(data) != size:
+                raise OSError('short readback write')
+        self.total += size
+        self.saved.add(digest)
+
+    def summary(self):
+        return dict(files=len(self.saved), bytes=self.total, duplicates=self.duplicates,
+                    oversized=self.oversized, skipped=self.skipped, maxBufferBytes=LIMIT,
+                    maxFiles=CAPTURE_FILES, maxBytes=CAPTURE_BYTES)

@@ -338,6 +338,7 @@ class Launcher:
                 self.report['backendSha256'] = hashlib.file_digest(binary, 'sha256').hexdigest()
         self.manifest_cache = None
         self.msl_capture = None
+        self.readback_capture = None
         if options.metal_manifest is not None:
             from metal_manifest import load
             self.manifest_cache = load(options.metal_manifest, options.manifest_sha256)
@@ -345,6 +346,9 @@ class Launcher:
         if options.capture_msl is not None:
             from metal_requests import Capture
             self.msl_capture = Capture(options.capture_msl)
+        if options.capture_readbacks is not None:
+            from readback import ReadbackCapture
+            self.readback_capture = ReadbackCapture(options.capture_readbacks)
         self.stop = None
 
     def libraries(self, path, image):
@@ -412,6 +416,7 @@ class Launcher:
             if options.digest_transfers or options.digest_records or options.grid_runs:
                 vm.encoder.transfer_log = []
                 vm.encoder.digest_records = options.digest_records
+                vm.encoder.readback_capture = self.readback_capture
                 vm.encoder.grid_runs = options.grid_runs
                 vm.trace_launches = True
             if options.progress:
@@ -511,6 +516,8 @@ class Launcher:
             return 124 if self.stop and self.stop['kind'] == 'GuestTimeout' else 125
         finally:
             self.report['elapsedSeconds'] = round(time.monotonic()-self.started, 3)
+            if self.readback_capture is not None:
+                self.report['readbackCapture'] = self.readback_capture.summary()
             if self.msl_capture is not None:
                 summary = self.report['metalCapture'] = self.msl_capture.finish()
                 if not self.options.quiet:
@@ -591,6 +598,8 @@ def parser():
                            help='sample executable ARM64 image offsets at existing timer checks')
             c.add_argument('--compute-cache-size', type=int, default=0,
                            help='keep up to this many idle compute pipeline handles per process (0 to 256)')
+            c.add_argument('--capture-readbacks', type=Path, metavar='NEW_DIR',
+                           help='save private synchronized buffer contents up to 4 MiB per file and 128 MiB total')
             c.add_argument('--digest-readbacks', action='store_true',
                            help='hash synchronized managed buffers after each completed command')
             c.add_argument('--digest-transfers', action='store_true',
@@ -667,11 +676,21 @@ def main(argv=None, *, observer=None):
                 'supply --metal-manifest and --manifest-sha256 together')
         require(opts.metal_manifest is None or not (opts.msl23 or opts.retry_optimization),
                 'a Metal manifest requires the exact language and optimization settings')
-        if opts.capture_msl is not None:
-            from metal_requests import checked_directory
-            cap = checked_directory(opts.capture_msl)
-            require(not any(path and path.resolve().is_relative_to(cap) for path in (opts.report, opts.frame)),
+        if opts.capture_readbacks is not None:
+            opts.digest_transfers = True
+            require(opts.report is not None, 'readback capture needs a JSON report')
+        captures = []
+        for folder in (opts.capture_msl, opts.capture_readbacks):
+            if folder is None:
+                continue
+            from capture_directory import checked_directory
+            cap = checked_directory(folder)
+            require(not any(cap.is_relative_to(p) or p.is_relative_to(cap) for p in captures),
+                    'choose separate capture directories')
+            require(not any(path and (path.resolve().is_relative_to(cap) or cap.is_relative_to(path.resolve()))
+                            for path in (opts.report, opts.frame)),
                     'keep reports and frames outside the capture')
+            captures.append(cap)
         require(len(guest) <= 255 and sum(len(x.encode())+1 for x in guest) <= 128 << 10,
                 'too many argument bytes')
         for output, suffix in ((opts.report, '.json'), (opts.frame, '.png')):
