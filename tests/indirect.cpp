@@ -68,6 +68,20 @@ int main(int argc, char **argv) {
         auto indices = own(device->newBuffer(index, sizeof index, MTL::ResourceStorageModeShared));
 
         auto cmd = queue->commandBuffer();
+        auto shared = own(device->newSharedEvent());
+        auto ordinary = own(device->newEvent());
+        uint64_t value = 7;
+        if (shared->signaledValue() || shared->waitUntilSignaledValue(1, 0) ||
+            rm_shared_event_value(ordinary->native(), &value) || value != 7 ||
+            rm_shared_event_signal(ordinary->native(), 1) || rm_shared_event_wait(ordinary->native(), 0, 0) != -1 ||
+            rm_shared_event_value(shared->native(), nullptr))
+            throw std::runtime_error("invalid shared event initialization or type check");
+        constexpr uint64_t start = (uint64_t(1) << 37) + 1;
+        shared->setSignaledValue(start);
+        shared->setSignaledValue(3);
+        if (shared->signaledValue() != start || !shared->waitUntilSignaledValue(start, 0))
+            throw std::runtime_error("host shared event signal lost");
+        cmd->encodeWait(shared.get(), start);
         auto fence = own(device->newFence());
         auto c = cmd->computeCommandEncoder();
         c->setComputePipelineState(kernel.get());
@@ -93,6 +107,7 @@ int main(int argc, char **argv) {
         read->waitForFence(fence.get());
         read->copyFromTexture(target.get(), 0, 0, {0, 0, 0}, {w, h, 1}, result.get(), 0, w * 4, 0);
         read->endEncoding();
+        cmd->encodeSignal(shared.get(), start + 1);
         if (cmd->kernelStartTime() || cmd->kernelEndTime() || cmd->GPUStartTime() || cmd->GPUEndTime())
             throw std::runtime_error("timestamps before commit");
         auto timed = [](MTL::CommandBuffer *b) {
@@ -102,6 +117,8 @@ int main(int argc, char **argv) {
         auto completion = std::make_shared<std::atomic<bool>>(false);
         cmd->addCompletedHandler([completion, timed](MTL::CommandBuffer *b) { *completion = timed(b); });
         cmd->commit();
+        if (!shared->waitUntilSignaledValue(start + 1, 30000) || shared->signaledValue() != start + 1)
+            throw std::runtime_error("GPU shared event signal missing");
         cmd->waitUntilScheduled();
         if (!(cmd->kernelStartTime() > 0 && cmd->kernelEndTime() >= cmd->kernelStartTime()))
             throw std::runtime_error("missing scheduling times");

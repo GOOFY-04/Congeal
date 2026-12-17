@@ -50,6 +50,10 @@ uint32_t rm_device_type(RMRef);
 uint32_t rm_device_compute_limit(RMRef, uint32_t);
 void rm_destroy(RMHandle *);
 RMHandle *rm_object(RMRef, uint32_t, uint32_t);
+bool rm_shared_event_value(RMRef, uint64_t *out);
+bool rm_shared_event_signal(RMRef, uint64_t);
+// 1 reached, 0 timeout or loss, -1 error.
+int32_t rm_shared_event_wait(RMRef, uint64_t, uint64_t timeoutMS);
 RMHandle *rm_buffer(RMRef, uint64_t, uint32_t, const void *);
 void *rm_contents(RMRef);
 RMHandle *rm_library(RMRef, const void *, size_t, uint32_t);

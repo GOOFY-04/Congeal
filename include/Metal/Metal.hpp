@@ -240,9 +240,29 @@ class SamplerState final : public ResourceObject {
   public:
     using ResourceObject::ResourceObject;
 };
-class Event final : public ResourceObject {
+class Event : public ResourceObject {
   public:
     using ResourceObject::ResourceObject;
+};
+class SharedEvent final : public Event {
+  public:
+    using Event::Event;
+    uint64_t signaledValue() const {
+        uint64_t result;
+        if (!rm_shared_event_value(native(), &result))
+            throw std::runtime_error(rm_last_error());
+        return result;
+    }
+    void setSignaledValue(uint64_t value) {
+        if (!rm_shared_event_signal(native(), value))
+            throw std::runtime_error(rm_last_error());
+    }
+    bool waitUntilSignaledValue(uint64_t value, uint64_t timeoutMS) {
+        auto reached = rm_shared_event_wait(native(), value, timeoutMS);
+        if (reached < 0)
+            throw std::runtime_error(rm_last_error());
+        return reached == 1;
+    }
 };
 class Fence final : public ResourceObject {
   public:
@@ -454,6 +474,7 @@ class Device final : public ResourceObject {
     }
     Fence *newFence() { return new Fence(rm_object(native(), 2, 0)); }
     Event *newEvent() { return new Event(rm_object(native(), 3, 0)); }
+    SharedEvent *newSharedEvent() { return new SharedEvent(rm_object(native(), 4, 0)); }
 };
 Device *CreateSystemDefaultDevice();
 Device *CreateDeviceAtIndex(uint32_t);

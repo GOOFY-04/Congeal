@@ -9,6 +9,7 @@ from encoder_abi import (BINDINGS, BINDING_RANGES, BUFFERS, BYTES, CMD, COMMAND_
 from metal_abi import BLIT, COPY_IMAGE, DOWNLOAD, UPLOAD
 from metal_device import ZERO_QUERIES
 from pipeline_abi import ARRAYS, BOOL_FIELDS, DEFAULTS, PIPELINE
+import shared_event
 
 
 FILE_LOADERS = frozenset("""
@@ -105,6 +106,15 @@ METHODS[PIPELINE].update(('sampleCount', 'setSampleCount:'))
 
 
 def supports(vm, kind, value, name):
+    if kind == 'MTLDevice' and name == 'newSharedEvent':
+        return shared_event.available(vm)
+    if kind == shared_event.SHARED:
+        if name in ('device', 'signaledValue', 'setSignaledValue:'):
+            return True
+        if name in (shared_event.CPU_WAIT, shared_event.NOTIFY):
+            return bool(getattr(vm.extension, 'queues', None))
+    if kind == shared_event.LISTENER:
+        return name in ('init', 'initWithDispatchQueue:', 'dispatchQueue')
     if kind in ('MTLDevice', 'MTLLibrary') and name.endswith('completionHandler:'):
         from metal_completion import METHODS as ASYNC_METHODS
         sync = ASYNC_METHODS.get((kind, name))

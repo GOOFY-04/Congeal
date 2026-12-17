@@ -116,6 +116,7 @@ pub(crate) enum Object {
     Command(rt::CommandBuffer),
     Fence(rt::Fence),
     Event(rt::Event),
+    SharedEvent(rt::SharedEvent),
 }
 pub struct Handle {
     pub(crate) obj: Object,
@@ -184,9 +185,41 @@ pub unsafe extern "C" fn rm_object(h: H, kind: u32, n: u32) -> *mut Handle {
             1 => Object::Queue(d.new_command_queue(n).map_err(describe)?),
             2 => Object::Fence(d.new_fence()),
             3 => Object::Event(d.new_event().map_err(describe)?),
+            4 => Object::SharedEvent(d.new_shared_event().map_err(describe)?),
             _ => return Err("unknown object kind".into()),
         };
         Ok(pack(&h.ctx, obj))
+    })
+}
+unsafe fn shared_event<'a>(h: H) -> Result<&'a rt::SharedEvent> {
+    match &get(h)?.obj {
+        Object::SharedEvent(event) => Ok(event),
+        _ => Err("expected a shared event".into()),
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_shared_event_value(h: H, value: *mut u64) -> bool {
+    ffi(false, || {
+        let out = value.as_mut().ok_or("missing shared event value")?;
+        *out = shared_event(h)?.signaled_value();
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_shared_event_signal(h: H, value: u64) -> bool {
+    ffi(false, || {
+        shared_event(h)?.set_signaled_value(value);
+        Ok(true)
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_shared_event_wait(h: H, value: u64, timeout_ms: u64) -> i32 {
+    ffi(-1, || {
+        let timeout = std::time::Duration::from_millis(timeout_ms);
+        let reached = shared_event(h)?
+            .wait_until_signaled_value(value, timeout)
+            .map_err(describe)?;
+        Ok(i32::from(reached))
     })
 }
 #[no_mangle]

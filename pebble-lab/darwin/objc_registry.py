@@ -66,7 +66,7 @@ class ObjCRegistry:
         NSRunningApplication NSScreen NSView NSNotificationCenter CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions MTLComputePipelineDescriptor MTLHeapDescriptor NSBitmapImageRep NSImage
         MTLStageInputOutputDescriptor MTLFunctionConstantValues MTLFunctionConstant MTLFunctionDescriptor
-        MTLComputePipelineReflection MTLBinding MTLIndirectCommandBufferDescriptor
+        MTLComputePipelineReflection MTLBinding MTLIndirectCommandBufferDescriptor MTLSharedEventListener
     """.split())
     # Host objects use out-of-line state. A single ISA word in the instance
     # matches the first subclass ivar emitted for Pebble.GameView.
@@ -330,6 +330,8 @@ class ObjCRegistry:
                        or name in ('hide', 'unhide', 'arrowCursor'))
         if kind == 'Class' and value == 'MTLFunctionDescriptor':
             return int(name in ('functionDescriptor', 'new', 'alloc'))
+        if kind == 'Class' and value == 'MTLSharedEventListener':
+            return int(name in ('alloc', 'new') and bool(getattr(self.vm.extension, 'queues', None)))
         if kind and kind.startswith('MTL'):
             from metal_selectors import supports
             return int(supports(self.vm, kind, value, name))

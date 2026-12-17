@@ -31,6 +31,7 @@ extern id dispatch_semaphore_create(long);
 extern long dispatch_semaphore_wait(id, Size);
 extern long dispatch_semaphore_signal(id);
 extern Size pthread_self(void);
+extern int usleep(unsigned);
 extern Size dispatch_time(Size, long);
 extern Size dispatch_walltime(const void *, long);
 extern char _dispatch_queue_attr_concurrent;
@@ -200,6 +201,14 @@ __attribute__((objc_root_class))
 @end
 
 __attribute__((objc_root_class))
+@interface MTLSharedEventListener
++ (id)new;
++ (id)alloc;
+- (id)initWithDispatchQueue:(id)queue;
+- (id)dispatchQueue;
+@end
+
+__attribute__((objc_root_class))
 @interface MetalObjects
 - (signed char)respondsToSelector:(SEL)selector;
 - (signed char)supportsRaytracing;
@@ -236,6 +245,11 @@ __attribute__((objc_root_class))
                                reflection:(id *)reflection error:(id *)error;
 - (id)newCommandQueue;
 - (id)newEvent;
+- (id)newSharedEvent;
+- (Size)signaledValue;
+- (void)setSignaledValue:(Size)value;
+- (signed char)waitUntilSignaledValue:(Size)value timeoutMS:(Size)timeout;
+- (void)notifyListener:(id)listener atValue:(Size)value block:(void (^)(id, Size))block;
 - (id)newFence;
 - (void)waitForFence:(id)fence;
 - (void)updateFence:(id)fence;
@@ -1435,6 +1449,7 @@ int main(int argc, const char **argv) {
         [buffer didModifyRange:(Range){0, 16384}];
         id queue = [dev newCommandQueue];
         id event = argv[1][1] == 'E' ? [dev newEvent] : 0;
+        id shared = argv[1][1] == 'H' ? [dev newSharedEvent] : 0;
         id fence = argv[1][1] == 'S' ? [dev newFence] : 0;
         if (argv[1][1] == 'S') {
             if (!fence || [fence device] != dev || ![dev respondsToSelector:@selector(newFence)])
@@ -1446,6 +1461,41 @@ int main(int argc, const char **argv) {
         const Size target = (1UL << 33) + 9;
         if (argv[1][1] == 'E' && (!event || [event device] != dev)) return 27;
         id cmd = [queue commandBuffer];
+        id listener = 0, serial = 0;
+        __block unsigned notices = 0;
+        if (argv[1][1] == 'H') {
+            if (!shared || [shared device] != dev || [shared signaledValue] ||
+                ![dev respondsToSelector:@selector(newSharedEvent)] ||
+                ![shared respondsToSelector:@selector(waitUntilSignaledValue:timeoutMS:)] ||
+                ![shared respondsToSelector:@selector(notifyListener:atValue:block:)]) return 205;
+            if ([shared waitUntilSignaledValue:1 timeoutMS:0] ||
+                [shared waitUntilSignaledValue:1 timeoutMS:1]) return 206;
+            [shared setSignaledValue:target-2];
+            [shared setSignaledValue:1];
+            if ([shared signaledValue] != target-2 ||
+                ![shared waitUntilSignaledValue:target-2 timeoutMS:0]) return 207;
+            serial = dispatch_queue_create("local listener", 0);
+            listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:serial];
+            if ([listener dispatchQueue] != serial) return 208;
+            Size caller = pthread_self();
+            [shared notifyListener:listener atValue:1 block:^(id source, Size value) {
+                if (source == shared && value == target-2 && pthread_self() != caller) ++notices;
+            }];
+            dispatch_sync(serial, ^{});
+            if (notices != 1) return 209;
+            id cancelled = [dev newSharedEvent];
+            [cancelled notifyListener:listener atValue:1 block:^(id source, Size value) {
+                if (source && value) notices = 99;
+            }];
+            [cancelled release];
+            [shared notifyListener:listener atValue:target block:^(id source, Size value) {
+                if (source == shared && [source signaledValue] == target &&
+                    value == target && a[0] == 38 && notices == 1) ++notices;
+                [source setSignaledValue:target+1];
+            }];
+            [listener release];
+            [cmd encodeWaitForEvent:shared value:target-2];
+        }
         double before = CACurrentMediaTime();
         if ([cmd kernelStartTime] != 0 || [cmd kernelEndTime] != 0 ||
             [cmd GPUStartTime] != 0 || [cmd GPUEndTime] != 0) return 28;
@@ -1471,16 +1521,33 @@ int main(int argc, const char **argv) {
         [blit synchronizeResource:buffer];
         if (fence) [blit updateFence:fence];
         [blit endEncoding];
+        if (shared) [cmd encodeSignalEvent:shared value:target];
         [cmd commit];
         [cmd waitUntilScheduled];
         [cmd waitUntilCompleted];
         if (!timed(cmd, before)) return 29;
         if (a[0] != 38 || callbacks != 0) return 22;
+        if (shared) {
+            if (![shared waitUntilSignaledValue:target+1 timeoutMS:5000] || notices != 2) return 210;
+            dispatch_async(serial, ^{
+                usleep(10000);
+                [shared setSignaledValue:target+2];
+            });
+            if (![shared waitUntilSignaledValue:target+2 timeoutMS:5000] ||
+                [shared waitUntilSignaledValue:target+3 timeoutMS:1]) return 211;
+            dispatch_sync(serial, ^{});
+            dispatch_release(serial);
+            listener = [MTLSharedEventListener new];
+            if (![listener dispatchQueue]) return 212;
+            [shared notifyListener:listener atValue:target+3 block:^(id source, Size value) {
+                if ([source signaledValue] == target+4 && value == target+4 && a[0] == 131) ++notices;
+            }];
+        }
         for (unsigned i = 1; i < 4096; ++i) if (a[i] != 3*i+17) return 24;
 
         // Modify one CPU range after encoding. The second submit should
         // upload only these four bytes before the dispatch.
-        if (event || fence) {
+        if (event || fence || shared) {
             [queue release];
             queue = [dev newCommandQueue];
         }
@@ -1502,6 +1569,10 @@ int main(int argc, const char **argv) {
         blit = [cmd blitCommandEncoder];
         [blit synchronizeResource:buffer];
         [blit endEncoding];
+        if (shared) {
+            [cmd encodeSignalEvent:shared value:target+4];
+            [shared release]; // Command owns the event until the notification takes it.
+        }
         [cmd addCompletedHandler:^(id done) {
             if ([done status] == 4 && timed(done, before) && a[0] == 131 && a[1] == 32) ++completions;
         }];
@@ -1510,6 +1581,11 @@ int main(int argc, const char **argv) {
         [cmd commit];
         [cmd waitUntilCompleted];
         if (completions != 1 || a[0] != 131 || a[1] != 32) return 25;
+        if (shared) {
+            dispatch_sync([listener dispatchQueue], ^{});
+            [listener release];
+            if (notices != 3) return 213;
+        }
         for (unsigned i = 2; i < 4096; ++i) if (a[i] != 9*i+68) return 26;
         [buffer release];
         if (callbacks != 1 || a[0] != 131) return 23;

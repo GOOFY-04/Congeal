@@ -85,6 +85,22 @@ Record a command buffer on one thread with one encoder open at a time. Call `end
 
 Create a fence with `device->newFence()` to order passes on the same device. Compute and blit encoders expose `updateFence(fence)` and `waitForFence(fence)`. On render encoders, pass a second argument selecting `RenderStageVertex`, `RenderStageFragment` or their bitwise union. The runtime conservatively orders the entire pass and rejects other stage masks.
 
+For CPU and GPU synchronization, create a shared event on the device that owns the command queue. Use increasing 64-bit values. A zero timeout polls the current value. This example assumes a fresh command buffer and an event whose lifetime covers the wait.
+
+```cpp
+auto *event = device->newSharedEvent();
+event->setSignaledValue(1);
+cmd->encodeWait(event, 1);
+// Encode the producer pass here, then end its encoder.
+cmd->encodeSignal(event, 2);
+cmd->commit();
+bool reached = event->waitUntilSignaledValue(2, 30000); // milliseconds
+cmd->waitUntilCompleted();
+event->release();
+```
+
+The wait returns false on timeout and throws on a backend error. Check command status separately. Congeal does not export shared event handles to other processes.
+
 If recording or submission fails, `commit()` throws and no completion notification is issued. For accepted submissions, use `waitUntilCompleted()` or inspect `status()` in the callback to detect GPU errors. Callbacks run on a device completion thread. Waiting for later submissions from that thread can stall progress.
 
 Create an `NS::AutoreleasePool` on each calling thread and drain nested pools in reverse order each frame. Use `NS::TransferPtr` for owned `new`, `alloc` or `Create` results and `NS::RetainPtr` for objects that must survive a pool. Synchronize CPU access to shared storage. Private buffers return a null pointer from `contents()`. Wait for outstanding GPU work and release resources before exiting.

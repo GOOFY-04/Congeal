@@ -28,6 +28,11 @@ class ApplyJob(Job):
 
 
 @dataclass
+class EventJob(Job):
+    """One retained shared event and a scalar signal value as block arguments."""
+
+
+@dataclass
 class InlineApply:
     function: int
     argument: int
@@ -100,6 +105,8 @@ class DispatchQueues(GuestWorkers):
         return started
 
     def finished(self, job):
+        if isinstance(job, EventJob):
+            self.vm.ref(job.outputs[0], -1)
         if isinstance(job, ApplyJob):
             job.batch.active -= 1
             if not job.batch.active:
@@ -115,6 +122,21 @@ class DispatchQueues(GuestWorkers):
             state['barrier'] = False
             self._drain(state)
         self.vm.ref(job.queue, -1)
+
+    def reserve_event(self, queue):
+        require(self.vm.handle(queue, QUEUE).get('dispatch'), 'expected a C dispatch queue')
+        require(self.pending < self.MAX_PENDING, 'too many outstanding Dispatch jobs')
+        self.pending += 1
+        self.vm.ref(queue, 1)
+
+    def discard_event(self, queue, block):
+        self.pending -= 1
+        self.vm.ref(queue, -1)
+        if not getattr(self.vm, 'closing', False):
+            self.vm.callbacks.discard_handlers([block])
+
+    def submit_event(self, queue, block, event, value):
+        return self._submit(EventJob(block, (self.vm.ref(event, 1), value), queue=queue))
 
     def another_iteration(self, job):
         if not isinstance(job, ApplyJob):

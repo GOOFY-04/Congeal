@@ -113,6 +113,12 @@ class Threads:
         self.yielded = True
         self.vm.uc.emu_stop()
 
+    def reschedule(self):
+        # Finish the current import first. It may have installed a callback
+        # as the next PC, so resuming at the caller's LR would skip work.
+        self.reslice = True
+        self.slice_end = 0
+
     def wake(self, reason):
         for t in self.threads.values():
             if t.wait[: len(reason)] == reason:
@@ -127,6 +133,28 @@ class Threads:
         self.semaphore_waiters.setdefault(key, deque()).append(self.current)
         self.pause('semaphore', key, expiry)
         return 0
+
+    def wait_shared_event(self, event, target, timeout_ms):
+        if not timeout_ms:
+            return 0
+        expiry = clocks.uptime_ns() + timeout_ms * 1_000_000
+        self.vm.ref(event, 1)
+        self.pause('shared_event', event, target, expiry)
+        return 0
+
+    def _event_done(self, thread, reached):
+        self.vm.ref(thread.wait[1], -1)
+        thread.resume_value = int(reached)
+        thread.wait = ()
+        self.ready.append(thread)
+
+    def signal_shared_event(self, event, value):
+        now = clocks.uptime_ns()
+        for thread in self.threads.values():
+            if thread.wait[:2] == ('shared_event', event):
+                _, _, target, expiry = thread.wait
+                if value >= target or now >= expiry:
+                    self._event_done(thread, now < expiry)
 
     def _semaphore_done(self, waiter, status):
         key = waiter.wait[1]
@@ -457,6 +485,7 @@ class Threads:
                 uc.mem_write(bounds, struct.pack('<QQ', t.stack, t.stack + t.size))
                 published = t
             self.yielded = False
+            self.reslice = False
             remaining = int((deadline - time.monotonic()) * 1e6)
             require(remaining > 0, 'guest execution timeout')
             # Yield on instruction boundaries even if a guest spin loop
@@ -492,7 +521,7 @@ class Threads:
                     return
                 t.result = uc.reg_read(X0)
                 t.exited = True
-            elif not self.yielded and not quantum:
+            elif not self.yielded and not quantum and not self.reslice:
                 if self.progress and self.next_progress <= deadline:
                     continue
                 raise RuntimeError('guest execution timeout')
@@ -509,6 +538,12 @@ class Threads:
                 require(now < deadline, 'guest execution timeout')
                 sleeps = []
                 for item in self.threads.values():
+                    if item.wait[:1] == ('shared_event',):
+                        remaining_ns = item.wait[3] - clocks.uptime_ns()
+                        if remaining_ns <= 0:
+                            self._event_done(item, False)
+                        else:
+                            sleeps.append(now + remaining_ns / 1e9)
                     if item.wait[:1] == ('semaphore',) and item.wait[2] is not None:
                         remaining_ns = item.wait[2] - clocks.uptime_ns()
                         if remaining_ns <= 0:

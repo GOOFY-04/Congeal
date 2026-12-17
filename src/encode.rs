@@ -207,7 +207,11 @@ fn record(
         }
         WaitEvent | SignalEvent => {
             active.idle()?;
-            let event = resource!(Event, r.a);
+            let event = match q.peer(r.a)? {
+                Object::Event(event) => event,
+                Object::SharedEvent(event) => event.as_event(),
+                _ => return Err("expected a Metal event".into()),
+            };
             return if matches!(op, WaitEvent) {
                 cb.encode_wait_for_event(event, a[0])
             } else {

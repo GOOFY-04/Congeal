@@ -333,6 +333,28 @@ class SchedulerTests(unittest.TestCase):
                 self.assertEqual(invoke('dispatch_semaphore_wait', deadline), 0)
                 self.assertEqual(invoke('dispatch_semaphore_wait', 0), 49)
 
+    def test_shared_event_fanout_deadlines_and_ownership(self):
+        vm = SchedulerGuest()
+        s, refs = vm.scheduler, []
+        vm.ref = lambda ptr, change: refs.append((ptr, change))
+        high = (1 << 44) + 5
+        with patch.object(clocks, 'uptime_ns', return_value=100):
+            self.assertEqual(s.wait_shared_event(80, high, 0), 0)
+            self.assertFalse(refs)
+            for i, target, ms in ((5, high, 1), (3, high, 2), (7, high-1, 2), (9, high+1, 3)):
+                s.threads[i] = s.current = Thread(i, 0, 0, 0)
+                s.wait_shared_event(80, target, ms)
+        with patch.object(clocks, 'uptime_ns', return_value=1_000_100):
+            s.signal_shared_event(81, high)
+            self.assertFalse(s.ready)
+            s.signal_shared_event(80, high)
+            s.signal_shared_event(80, high)
+            self.assertEqual([(t.ident, t.resume_value) for t in s.ready], [(5, 0), (3, 1), (7, 1)])
+            self.assertEqual(s.threads[9].wait, ('shared_event', 80, high+1, 3_000_100))
+            s.signal_shared_event(80, high+2)
+            self.assertEqual([(t.ident, t.resume_value) for t in s.ready][-1], (9, 1))
+        self.assertEqual(refs, [(80, 1)]*4 + [(80, -1)]*4)
+
     def test_semaphore_fifo_excludes_expired_signals(self):
         s = SchedulerGuest().scheduler
         # The first waiter has the largest thread number. A late signal

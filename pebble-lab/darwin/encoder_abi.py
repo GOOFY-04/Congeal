@@ -16,6 +16,7 @@ from image import require
 from metal_abi import Record, _completed, slices
 from readback import GRID_RUN_LIMIT, record_digests, record_widths
 import indirect_compute
+import shared_event
 
 RENDERER = '_$s6Pebble13WorldRendererC'
 TITLE = RENDERER + '11renderTitle3cmd3rpdSo23MTLRenderCommandEncoder_pSo16MTLCommandBuffer_p_So0H14PassDescriptorCtF'
@@ -115,6 +116,8 @@ class EncoderABI:
         self.last = {}
         self.active = {}
         self.events = {}
+        self.shared_events = set()
+        self.shared_count = self.event_host_signals = self.event_host_waits = self.event_notifications = 0
         self.fences = {}
         self.fence_count = self.fence_updates = self.fence_waits = 0
         self.event_signals = self.event_waits = self.event_count = 0
@@ -192,29 +195,41 @@ class EncoderABI:
         state['records'].append(record)
         return 0
 
-    def _new_event(self, device, native):
+    def _new_event(self, device, native, shared=False):
         vm = self.vm
         vm.metal_abi._bind()
-        handle = vm.metal.checked(vm.metal_abi.lib.rm_object(native, 3, 0))
+        if shared:
+            shared_event.bind(vm)
+        handle = vm.metal.checked(vm.metal_abi.lib.rm_object(native, 4 if shared else 3, 0))
         try:
-            ptr = vm.obj(EVENT, dict(device=device, completed=0))
+            ptr = vm.obj(shared_event.SHARED if shared else EVENT, dict(device=device, completed=0))
             vm.ref(device, 1)
             self.events[ptr] = handle
+            if shared:
+                self.shared_events.add(ptr)
+                self.shared_count += 1
             self.event_count += 1
             return ptr
         except BaseException:
             vm.metal.destroy(handle)
             raise
 
+    def _event_info(self, ptr):
+        return self.vm.handle(ptr, shared_event.SHARED if ptr in self.shared_events else EVENT)
+
     def release_event(self, ptr):
         handle = self.events.pop(ptr, None)
         if handle:
+            info = self._event_info(ptr)
+            self.shared_events.discard(ptr)
+            for _, queue, block in info.pop('notifications', ()):
+                self.vm.extension.queues.discard_event(queue, block)
             self.vm.metal.destroy(handle)
-            self.vm.ref(self.vm.handle(ptr, EVENT)['device'], -1)
+            self.vm.ref(info['device'], -1)
 
     def _encode_event(self, cmd, state, event, target, signal):
         require(not state['status'] and not state['encoder'], 'events must be encoded between passes')
-        obj = self.vm.handle(event, EVENT)
+        obj = self._event_info(event)
         require(event in self.events and obj['device'] == state['device'], 'wrong Metal event device')
         require(0 <= target < (1 << 64), 'invalid Metal event value')
         self._hold(cmd, event)
@@ -230,7 +245,7 @@ class EncoderABI:
         # Validate in submission order, before sending anything to Vulkan.
         values = {}
         for ptr, target, signal in state.get('events', ()):
-            current = values.get(ptr, self.vm.handle(ptr, EVENT)['completed'])
+            current = values.get(ptr, self._event_info(ptr)['completed'])
             if signal:
                 values[ptr] = max(current, target)
             elif current < target:
@@ -888,7 +903,11 @@ class EncoderABI:
                     uploads = []
         # Only publish values after every batch has completed successfully.
         for ptr, value in event_values.items():
-            vm.handle(ptr, EVENT)['completed'] = value
+            info = self._event_info(ptr)
+            if ptr in self.shared_events:
+                shared_event.publish(self, ptr, info, value)
+            else:
+                info['completed'] = value
         for _, _, signal in state.get('events', ()):
             if signal:
                 self.event_signals += 1
@@ -949,12 +968,16 @@ class EncoderABI:
         if not obj:
             return NotImplemented
         kind, value, _ = obj
-        if kind == 'MTLDevice' and op == 'newEvent':
-            return self._new_event(p, value)
+        if kind == 'MTLDevice' and op in ('newEvent', 'newSharedEvent'):
+            return self._new_event(p, value, op == 'newSharedEvent')
         if kind == 'MTLDevice' and op == 'newFence':
             return self._new_fence(p, value)
-        if kind in (EVENT, FENCE) and op == 'device':
+        if kind in (EVENT, FENCE, shared_event.SHARED) and op == 'device':
             return value['device']
+        if kind == shared_event.SHARED:
+            return shared_event.message(self, p, value, op, args)
+        if kind == shared_event.LISTENER or (kind == 'Class' and value == shared_event.LISTENER):
+            return shared_event.listener(self.vm, p, kind, value, op, args)
         if kind in (indirect_compute.COMMAND, indirect_compute.ICB, 'MTLDevice'):
             reply = indirect_compute.message(self.vm, p, kind, value, op, args)
             if reply is not NotImplemented:
