@@ -160,6 +160,21 @@ The two runs used the stock Unicorn wheel and the optional vector engine. All 3,
 
 The two logs have identical dispatch counts per workload. Seven of the eight workloads have different totals for requested direct threads. For example, Particle Physics issued 4,742 dispatches in both runs. The vector build requested 1,093,140,522 direct threads in total and the stock build requested 1,617,428,522. This difference in launch geometry complicates comparisons of the final buffer contents. It does not establish what caused those differences.
 
+### Timed 6.7.1 comparison
+
+Two further 6.7.1 runs used the same launcher revision, Vulkan DLL and native import helper. Each completed all eight workloads, used twelve cached libraries and reached the blocked upload step. The [coverage summary](Geekbench-Metal.json) stores these as runs 4 and 5 (zero-based), with the detailed comparison in `comparison671Timed`.
+
+| ARM64 engine | Wall time (s) | Synchronous backend (s) | Vulkan timestamp sum (s) | Timed batches |
+| --- | ---: | ---: | ---: | ---: |
+| Optional vector build with inline clock | 463.484 | 30.354 | 18.804 | 10,806 / 10,806 |
+| Stock wheel | 818.781 | 32.413 | 19.436 | 10,826 / 10,826 |
+
+The backend interval includes the GPU wait. Do not add these columns together. Both runs included transfer hashing and about 45 seconds of guest sleep. These wall times describe individual runs with different dispatch choices and host activity. They cannot isolate the speedup of any one optimization.
+
+All 3,291 managed uploads, 3,699 submissions with inline data and 6,066 function digests matched. Among 34,550 dispatches, 23,639 had the same effective extent and group dimensions, 3,356 changed only group dimensions, and 7,555 changed both. In Particle Physics each of twenty submissions repeated a 4,096-group grid 200 times. The two runs used 32 and 64 threads per group respectively. Those twenty submissions also differed in specialization, pipeline limits and binding digests.
+
+The strict readback check still fails. Of 660 readbacks, 540 matched exactly. Forty 96,000-byte Feature Matching buffers matched after sorting 24-byte chunks. A permutation can still change an application's behavior. The other 80 differences include the four-byte Horizon Detection result and larger buffers in all three affected workloads. No tested chunk width reconciled those larger buffers. The comparison makes no claim of numerical parity with a Mac.
+
 ### Run the original command-line app
 
 Obtain your own macOS build from Primate Labs ([Geekbench 6](https://www.geekbench.com/legacy/), [Geekbench 7](https://www.geekbench.com/download/mac/)). Extract the complete bundle with its Resources directory. The example assumes it is in the working directory. Set `$app` to your copy of either version.
