@@ -111,6 +111,23 @@ Library *Device::newLibrary(const NS::String *source, const CompileOptions *opti
 Library *Device::newLibraryFromBytes(const void *bytes, size_t n, NS::Error **error) {
     return attempt<Library>(error, [&]() { return new Library(rm_library(native(), bytes, n, 0)); });
 }
+NS::Array *Library::functionNames() const {
+    const int32_t size = rm_library_names(native(), nullptr, 0);
+    if (size < 0)
+        throw std::runtime_error(rm_last_error());
+    std::vector<uint8_t> bytes(size);
+    if (rm_library_names(native(), bytes.data(), bytes.size()) != size)
+        throw std::runtime_error("inconsistent library function names");
+    std::vector<NS::SharedPtr<NS::Object>> items;
+    for (auto start = bytes.begin(); start != bytes.end();) {
+        auto end = std::find(start, bytes.end(), 0);
+        if (end == bytes.end() || end == start)
+            throw std::runtime_error("invalid library function name");
+        items.emplace_back(NS::TransferPtr<NS::Object>(new NS::String(std::string(start, end))));
+        start = end + 1;
+    }
+    return NS::autorelease(new NS::Array(std::move(items)));
+}
 Function *Library::newFunction(const NS::String *name) {
     if (!name)
         return nullptr;

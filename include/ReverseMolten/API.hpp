@@ -53,6 +53,9 @@ RMHandle *rm_object(RMRef, uint32_t, uint32_t);
 RMHandle *rm_buffer(RMRef, uint64_t, uint32_t, const void *);
 void *rm_contents(RMRef);
 RMHandle *rm_library(RMRef, const void *, size_t, uint32_t);
+// Concatenated UTF-8 function names, each NUL-terminated. Returns the byte
+// count (also with a null output), or -1 without writing on failure.
+int32_t rm_library_names(RMRef, uint8_t *output, size_t capacity);
 RMHandle *rm_function(RMRef, const char *);
 // Query 0 returns MTLFunctionType. Queries 1 and 2 write function constants
 // and compute bindings, respectively. Return a count, or -1 on failure.

@@ -200,6 +200,7 @@ class Function final : public ResourceObject {
 class Library final : public ResourceObject {
   public:
     using ResourceObject::ResourceObject;
+    NS::Array *functionNames() const;
     Function *newFunction(const NS::String *name);
 };
 class CompileOptions final : public detail::Descriptor<CompileOptions> {

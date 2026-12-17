@@ -101,6 +101,16 @@ template <class T> SharedPtr<T> RetainPtr(T *obj) {
         obj->retain();
     return SharedPtr<T>(obj);
 }
+class Array final : public Object {
+    std::vector<SharedPtr<Object>> items_;
+
+  public:
+    explicit Array(std::vector<SharedPtr<Object>> items) : items_(std::move(items)) {}
+    UInteger count() const { return items_.size(); }
+    template <class T = Object> T *object(UInteger index) const {
+        return static_cast<T *>(items_.at(index).get());
+    }
+};
 class String final : public Object {
     std::string value_;
 

@@ -435,10 +435,12 @@ class Darwin:
                 self.trace.append('metallib=%d bytes'%len(data))
                 return self.obj('MTLLibrary',handle)
         if typ=='MTLLibrary' and op=='newFunctionWithName:':
+            if not a:return 0
             sym=self.handle(a,'NSString')
             if not self.frameworks:require(sym in ('sky_vs','sky_fs'),'only the sky pass is bound on the probe bridge')
-            require(sym.isascii() and sym.isidentifier() and len(sym)<128,'invalid Metal function name')
-            fn=self.metal.checked(self.metal.function(value,sym.encode()))
+            if not sym or '\0' in sym or len(sym.encode()) > 4096:return 0
+            fn=self.metal.function(value,sym.encode())
+            if not fn:return 0
             self.trace.append('MTLFunction='+sym)
             obj=self.obj('MTLFunction',fn)
             self.metal_functions[obj]=sym

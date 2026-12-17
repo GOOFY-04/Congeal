@@ -52,6 +52,25 @@ def binding_list(vm, function):
     return result
 
 
+def function_names(vm, library):
+    names = getattr(vm.metal.lib, 'rm_library_names', None)
+    if names is None:
+        raise NotImplementedError('rebuild the Vulkan backend for library enumeration')
+    names.argtypes = [P, P, N]
+    names.restype = ct.c_int32
+    size = names(library, None, 0)
+    require(0 <= size <= 4 << 20, 'invalid Metal library name table')
+    out = ct.create_string_buffer(size)
+    require(names(library, out, size) == size, 'inconsistent library names')
+    table = out.raw
+    require(not table or table.endswith(b'\0'), 'unterminated library names')
+    require(table.count(b'\0') <= 65536, 'too many library entries')
+    entries = table[:-1].split(b'\0') if table else []
+    require(all(0 < len(name) <= 4096 for name in entries), 'invalid library entries')
+    return vm.autorelease(vm.objc.array_taking_ownership(
+        vm.kit.nsstring(name.decode('utf-8')) for name in entries))
+
+
 def _size(ty):
     for scalar, size in ((3,4), (16,2), (29,4), (33,4), (37,2), (41,2), (45,1),
                          (49,1), (53,1), (81,8), (85,8)):
@@ -76,6 +95,9 @@ def _specialize(vm, library, args):
     name, values, error = args[:3]
     base = vm.message(library, vm.objc.sel('newFunctionWithName:'), name, 0)
     if not base:
+        if error:
+            vm.abi.put(error, 'Q', vm.obj('NSError', dict(domain='MTLLibraryErrorDomain', code=5,
+                       reason='No matching function in library'), True))
         return 0
     try:
         inputs = vm.handle(values, 'MTLFunctionConstantValues') if values else {}
@@ -104,6 +126,10 @@ def _specialize(vm, library, args):
 
 
 def send(vm, receiver, kind, value, op, args):
+    if kind in ('MTLLibrary', 'MTLFunction') and op == 'device' and vm.extension:
+        return vm.default_device
+    if kind == 'MTLLibrary' and op == 'functionNames':
+        return function_names(vm, value)
     if kind == 'MTLFunction':
         if op == 'functionConstantsDictionary':
             items = {}

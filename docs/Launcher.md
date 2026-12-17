@@ -112,6 +112,20 @@ The launcher verifies the manifest, each library digest, MSL version and AIR tar
 
 The tested Xcode 16.4 set produced the same 1920 × 1080 image with MSL 2.3 and 3.0 through this CLI. The [independent guest test](../tests/xcode_guest.py) checks the GPU version word and all pixels. The local Windows 1.2 tools could compile the 2.3 variant from source. This setup provides no general MSL 3.0 source compiler on Windows.
 
+### Libraries shipped with an application
+
+The ARM64 launcher can open precompiled [Metal libraries](https://developer.apple.com/documentation/metal/metal-libraries) without invoking a source compiler. The default search location is `Contents/Resources/default.metallib` in the main app. For [an explicit bundle](https://developer.apple.com/documentation/metal/mtldevice/makedefaultlibrary%28bundle%3A%29), the bridge also understands indexed `.bundle` directories under the app's `Contents` tree, with resources in `Contents/Resources` or at the bundle root. These are resource lookups only. They do not load nested executable code.
+
+File and file-URL requests must resolve to a file in the read-only guest index. The loader caps each library at 32 MiB and reports missing and malformed files to the guest. A missing nested library cannot fall back to the main one. Programs can enumerate [function names](https://developer.apple.com/documentation/metal/mtllibrary/functionnames) and receive a nil function for an unknown name. Rebuild the backend DLL to use enumeration. With launch tracing enabled, the function digest distinguishes libraries by binary content, even if two kernels have the same name.
+
+The following regression uses the trusted Xcode fixture set above to populate a temporary app. The test harness needs the manifest to verify its inputs. The guest itself opens the files directly with the source compiler unavailable. Build the Objective-C worker as described in [Independent smoke test](#independent-smoke-test) first.
+
+```powershell
+python -I -B tests/guest_metallib.py --manifest "$set/manifest.json" --manifest-sha256 $env:TRUSTED_MANIFEST_SHA256 --gpu 4060
+```
+
+Both direct and child launches check the 2.3 and 3.0 version words, indirect command arguments and untouched padding. Each launch must read back exactly 320 expected bytes across five library opens with zero MSL requests.
+
 ## Geekbench Metal
 
 The [local validation summary](Geekbench-Metal.json) includes SHA-256 digests of the macOS archives, ARM64 executables, workload files and runtime components. All three tested versions listed the selected RTX 4060 Laptop GPU and exited with code 0 in device enumeration mode.

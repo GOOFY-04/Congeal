@@ -517,6 +517,23 @@ class Foundation:
             return self.manager
         if obj[:2] == ['Class', 'NSURL'] and op == 'fileURLWithPath:' and vm.extension:
             return self._new('NSURL', vm.handle(a, 'NSString'), True)
+        if (obj[:2] == ['Class', 'NSBundle'] and op in ('bundleWithPath:', 'bundleWithURL:')
+                and getattr(vm.extension, 'process_files', False)):
+            if not a:
+                return 0
+            path = vm.handle(a, 'NSURL' if op.endswith('URL:') else 'NSString')
+            if not path or len(path) > 4096 or any(c in path for c in '\0\\:'):
+                return 0
+            path = self._path(path)
+            system = vm.extension
+            if path == system.bundle:
+                return vm.kit.message(p, 'mainBundle')
+            # Only indexed resource bundles. Never load nested executable code.
+            if (not system.bundle or not path.startswith(system.bundle + '/Contents/')
+                    or not path.endswith('.bundle') or path not in system.dirs):
+                return 0
+            root = path + '/Contents/Resources'
+            return self._new('NSBundle', dict(bundleRoot=path, resourceRoot=root if root in system.dirs else path), True)
         if (obj[:2] == ['Class', 'NSData'] and op in ('dataWithContentsOfFile:', 'dataWithContentsOfURL:')
                 and getattr(vm.extension, 'process_files', False)):
             path = vm.handle(a, 'NSURL' if op.endswith('URL:') else 'NSString')
@@ -528,9 +545,17 @@ class Foundation:
             system = getattr(vm, 'extension', None)
             bundle = getattr(system, 'bundle', None)
             if bundle:
-                root = bundle + '/Contents/Resources'
-                paths = {'resourcePath': root, 'bundlePath': bundle,
-                         'executablePath': getattr(system, 'executable', vm.argv[0])}
+                info = obj[1] if isinstance(obj[1], dict) else {}
+                nested = 'bundleRoot' in info
+                if not nested and p != vm.kit.bundle:
+                    return 0
+                bundle = info.get('bundleRoot', bundle)
+                root = info.get('resourceRoot', bundle + '/Contents/Resources')
+                paths = {'resourcePath': root, 'bundlePath': bundle}
+                if nested and op in ('executablePath', 'executableURL', 'bundleIdentifier', 'objectForInfoDictionaryKey:'):
+                    return 0
+                if not nested:
+                    paths['executablePath'] = getattr(system, 'executable', vm.argv[0])
                 if op in paths:
                     return self._new('NSString', paths[op], True)
                 if op in ('resourceURL', 'bundleURL', 'executableURL'):
@@ -546,7 +571,7 @@ class Foundation:
                     folder = vm.handle(c, 'NSString') if op.endswith(('inDirectory:', 'subdirectory:')) and c else ''
                     path = root + '/' + (folder + '/' if folder else '') + label + ('.' + suffix if suffix else '')
                     kind = 'NSURL' if op.startswith('URL') else 'NSString'
-                    return self._new(kind, path, True) if path in system.readonly else 0
+                    return self._new(kind, path, True) if path in system.readonly or path in getattr(system, 'dirs', ()) else 0
             if op == 'resourcePath' and system is None:
                 return self._new('NSString', RESOURCES, True)
         if obj[0] == 'NSData':

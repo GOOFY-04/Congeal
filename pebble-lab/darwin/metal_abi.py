@@ -4,6 +4,7 @@ Guest objects store only descriptors and guest IDs. Native handles and data
 pointers used by the C ABI always come from this process.
 """
 import ctypes as ct
+import hashlib
 import posixpath
 import struct
 from contextlib import ExitStack
@@ -317,28 +318,42 @@ class MetalABI:
 
     def _file_library(self, device, op, args):
         vm, system = self.vm, self.vm.extension
-        if not getattr(system, 'readonly', None):
+        if not getattr(system, 'process_files', False) and not getattr(system, 'readonly', None):
             return NotImplemented
-        if op == 'newDefaultLibrary':
-            if not system.bundle:
-                return 0
-            path, error = system.bundle + '/Contents/Resources/default.metallib', 0
+        error = 0 if op == 'newDefaultLibrary' else args[1]
+        if op in ('newDefaultLibrary', 'newDefaultLibraryWithBundle:error:'):
+            root = system.bundle and system.bundle + '/Contents/Resources'
+            if op != 'newDefaultLibrary' and (not args[0] or args[0] != vm.kit.bundle):
+                info = vm.handle(args[0], 'NSBundle') if args[0] else None
+                root = info.get('resourceRoot') if isinstance(info, dict) else None
+            path = root and root + '/default.metallib'
         else:
-            path = vm.handle(args[0], 'NSURL' if 'WithURL' in op else 'NSString')
-            path = posixpath.normpath(posixpath.join(system.cwd, path))
-            error = args[1]
+            path = vm.handle(args[0], 'NSURL' if 'WithURL' in op else 'NSString') if args[0] else ''
+            if len(path) > 4096 or any(c in path for c in '\0\\:'):
+                path = None
+            elif path:
+                path = posixpath.normpath(posixpath.join(system.cwd, path))
         file = system.readonly.get(path)
-        if file and 24 <= file.stat().st_size <= 32 << 20:
-            raw = file.read_bytes()
+        if file:
+            require(file.resolve(strict=True) == file and file.is_file(), 'guest library changed')
+            size = file.stat().st_size
+            raw = b''
+            if 24 <= size <= 32 << 20:
+                with file.open('rb') as src:
+                    raw = src.read(size + 1)
+                require(len(raw) == size, 'guest library size changed')
             if raw.startswith(b'MTLB'):
                 handle = vm.metal.library(vm.handle(device, 'MTLDevice'), raw, len(raw), 0)
                 if handle:
                     self.file_libraries += 1
                     if error:
                         vm.abi.put(error, 'Q', 0)
-                    return vm.obj('MTLLibrary', handle)
+                    ptr = vm.obj('MTLLibrary', handle)
+                    if getattr(vm, 'trace_launches', False):
+                        vm.library_records[ptr] = dict(sha256=hashlib.sha256(raw).hexdigest(), binary=True)
+                    return ptr
         if error:
-            failure = vm.obj('NSError', dict(domain='MTLLibraryErrorDomain', code=1,
+            failure = vm.obj('NSError', dict(domain='MTLLibraryErrorDomain', code=1 if file else 6,
                              reason='Library unavailable or invalid in the app bundle'), True)
             vm.abi.put(error, 'Q', failure)
         return 0
@@ -878,7 +893,8 @@ class MetalABI:
             vm.uc.reg_write(UC_ARM64_REG_X1,out[1])
             return out[0]
         if kind == 'MTLDevice' and op in (
-                'newDefaultLibrary', 'newLibraryWithFile:error:', 'newLibraryWithURL:error:'):
+                'newDefaultLibrary', 'newDefaultLibraryWithBundle:error:',
+                'newLibraryWithFile:error:', 'newLibraryWithURL:error:'):
             return self._file_library(receiver, op, args)
         if kind == 'MTLDevice' and op == 'newBufferWithLength:options:':
             return self._buffer(receiver, args[0], args[1])

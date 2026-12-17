@@ -40,6 +40,41 @@ fn entry(name: &str, index: u32, kind: u32, access: u32, flags: u32) -> Result<R
     Ok(out)
 }
 
+/// The caller owns the output. Return the UTF-8 byte count, including one NUL per
+/// entry. A null output queries the size. Never return pointers into the library.
+#[no_mangle]
+pub unsafe extern "C" fn rm_library_names(h: H, output: *mut u8, capacity: usize) -> i32 {
+    ffi(-1, || {
+        let Object::Library(lib) = &get(h)?.obj else {
+            return Err("library required".into());
+        };
+        let mut len = 0usize;
+        for entry in lib.functions() {
+            if entry.name.is_empty() || entry.name.contains('\0') {
+                return Err("invalid library entry name".into());
+            }
+            len = len
+                .checked_add(entry.name.len() + 1)
+                .filter(|&n| n <= i32::MAX as usize)
+                .ok_or("library entry names too large")?;
+        }
+        if !output.is_null() {
+            if len > capacity {
+                return Err("library names capacity exceeded".into());
+            }
+            let mut pos = 0;
+            for entry in lib.functions() {
+                let n = entry.name.len();
+                ptr::copy_nonoverlapping(entry.name.as_ptr(), output.add(pos), n);
+                pos += n;
+                output.add(pos).write(0);
+                pos += 1;
+            }
+        }
+        Ok(len as i32)
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rm_reflect_function(
     h: H,

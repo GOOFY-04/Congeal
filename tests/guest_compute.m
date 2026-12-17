@@ -20,6 +20,7 @@ __attribute__((objc_root_class))
 + (id)stringWithUTF8String:(const char *)string;
 + (id)stringWithFormat:(id)format, ...;
 - (const char *)UTF8String;
+- (signed char)isEqualToString:(id)other;
 @end
 
 __attribute__((objc_root_class))
@@ -58,6 +59,10 @@ __attribute__((objc_root_class))
 __attribute__((objc_root_class))
 @interface NSBundle
 + (id)mainBundle;
++ (id)bundleWithPath:(id)path;
++ (id)bundleWithURL:(id)url;
+- (id)bundlePath;
+- (id)bundleURL;
 - (id)resourcePath;
 - (id)pathForResource:(id)name ofType:(id)extension;
 - (id)URLForResource:(id)name withExtension:(id)extension;
@@ -129,6 +134,11 @@ __attribute__((objc_root_class))
 
 __attribute__((objc_root_class))
 @interface MetalObjects
+- (id)newDefaultLibrary;
+- (id)newDefaultLibraryWithBundle:(id)bundle error:(id *)error;
+- (id)newLibraryWithFile:(id)path error:(id *)error;
+- (id)newLibraryWithURL:(id)url error:(id *)error;
+- (id)functionNames;
 - (id)newLibraryWithSource:(id)source options:(id)opts error:(id *)error;
 - (id)newFunctionWithName:(id)name;
 - (id)newFunctionWithName:(id)name constantValues:(id)values error:(id *)error;
@@ -620,6 +630,77 @@ static int offline_client(void) {
     return 0;
 }
 
+static int file_libraries(id dev) {
+    id main = [NSBundle mainBundle], error = 0;
+    if (!main || [NSBundle bundleWithURL:[main bundleURL]] != main) return 101;
+    id missing = [dev newLibraryWithFile:str("no-such.metallib") error:&error];
+    if (missing || [error code] != 6 || ![[error domain] isEqualToString:str("MTLLibraryErrorDomain")]) return 102;
+    id invalid = [main URLForResource:str("probe") withExtension:str("bin")];
+    if (!invalid || [dev newLibraryWithURL:invalid error:&error] || [error code] != 1) return 103;
+    id url = [main URLForResource:str("Shaders") withExtension:str("bundle")];
+    id nested = [NSBundle bundleWithURL:url];
+    id again = [NSBundle bundleWithPath:[nested bundlePath]];
+    if (!nested || !again || ![[nested resourcePath] isEqualToString:[again resourcePath]]) return 104;
+    id path = [main pathForResource:str("default") ofType:str("metallib")];
+    id file = [nested URLForResource:str("default") withExtension:str("metallib")];
+    if (!path || !file || [NSBundle bundleWithPath:str("/tmp/nonexistent.bundle")]) return 105;
+    id empty = [NSBundle bundleWithURL:[main URLForResource:str("Empty") withExtension:str("bundle")]];
+    if (!empty || [empty pathForResource:str("default") ofType:str("metallib")]
+            || [dev newDefaultLibraryWithBundle:empty error:&error] || [error code] != 6) return 115;
+    if ([dev newDefaultLibraryWithBundle:0 error:&error] || [error code] != 6) return 116;
+    id queue = [dev newCommandQueue];
+    for (unsigned i = 0; i < 5; ++i) {
+        @autoreleasepool {
+            error = 0;
+            id lib = i == 0 ? [dev newDefaultLibrary] :
+                     i == 1 ? [dev newDefaultLibraryWithBundle:main error:&error] :
+                     i == 2 ? [dev newLibraryWithFile:path error:&error] :
+                     i == 3 ? [dev newDefaultLibraryWithBundle:nested error:&error] :
+                              [dev newLibraryWithURL:file error:&error];
+            if (!lib || error || [lib device] != dev) return 106;
+            id names = [lib functionNames];
+            if ([names count] != 3 || [lib newFunctionWithName:str("unavailable")]
+                    || [lib newFunctionWithName:0]) return 107;
+            if ([lib newFunctionWithName:str("unavailable") constantValues:0 error:&error]
+                    || [error code] != 5) return 108;
+            unsigned stages = 0;
+            id kernel = 0;
+            for (Size n = 0; n < [names count]; ++n) {
+                id name = [names objectAtIndex:n];
+                id fn = [lib newFunctionWithName:name];
+                Size ty = [fn functionType];
+                if (!fn || [fn device] != dev || ty < 1 || ty > 3) return 109;
+                stages |= 1u << ty;
+                if ([name isEqualToString:str("commands")] && ty == 3) kernel = fn;
+                else [fn release];
+            }
+            [lib release];
+            if (stages != 14 || !kernel) return 110;
+            id pipeline = [dev newComputePipelineStateWithFunction:kernel error:0];
+            [kernel release];
+            if (!pipeline) return 111;
+            id out = [dev newBufferWithLength:64 options:16];
+            unsigned *words = [out contents];
+            for (unsigned k = 0; k < 16; ++k) words[k] = 0xababababu;
+            [out didModifyRange:(Range){0,64}];
+            id cmd = [queue commandBuffer];
+            id enc = [cmd computeCommandEncoder];
+            [enc setComputePipelineState:pipeline];
+            [enc setBuffer:out offset:0 atIndex:0];
+            [enc dispatchThreadgroups:(Grid){1,1,1} threadsPerThreadgroup:(Grid){1,1,1}];
+            [enc endEncoding];
+            id blit = [cmd blitCommandEncoder];
+            [blit synchronizeResource:out];
+            [blit endEncoding];
+            [cmd commit]; [cmd waitUntilCompleted];
+            if ([cmd status] != 4 || words[0] != (i < 3 ? 230u : 300u) || words[12] != 500000) return 112;
+            [out release]; [pipeline release];
+        }
+    }
+    [queue release];
+    return 0;
+}
+
 static int large_guest_memory(void) {
     const Size size = (512ul << 20) + 16384;
     volatile unsigned char *bytes = malloc(size);
@@ -647,6 +728,7 @@ int main(int argc, const char **argv) {
         status = offline_client();
         if (status) return status;
         id dev = MTLCreateSystemDefaultDevice();
+        if (argv[1][1] == 'F') return file_libraries(dev);
         if (argv[1][1] == 'A') return managed_alias(dev);
         if (argv[1][1] == 'G') return threadgroups(dev);
         if (argv[1][1] == 'R') return reduction_order(dev);

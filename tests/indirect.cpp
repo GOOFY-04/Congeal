@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -30,6 +31,20 @@ int main(int argc, char **argv) {
         auto queue = own(device->newCommandQueue());
         NS::Error *err = nullptr;
         auto lib = own(device->newLibrary(NS::String::string(argv[1]), &err), &err);
+        auto names = lib->functionNames();
+        std::set<std::string> entries;
+        for (NS::UInteger i = 0; i < names->count(); ++i) {
+            auto name = names->object<NS::String>(i);
+            entries.insert(name->utf8String());
+            auto function = own(lib->newFunction(name));
+        }
+        if (names->count() != 3 || entries != std::set<std::string>{"commands", "tile", "paint"}
+            || lib->newFunction(NS::String::string("absent")))
+            throw std::runtime_error("library function list or lookup failed");
+        uint8_t guard[2] = {0x54, 0x21};
+        if (rm_library_names(lib->native(), guard, 2) != -1 || guard[0] != 0x54 || guard[1] != 0x21
+            || rm_library_names(device->native(), nullptr, 0) != -1)
+            throw std::runtime_error("invalid name buffer or library accepted");
         auto fn = [&](const char *s) { return own(lib->newFunction(NS::String::string(s))); };
         auto cs = fn("commands"), vs = fn("tile"), fs = fn("paint");
         auto kernel = own(device->newComputePipelineState(cs.get(), &err), &err);

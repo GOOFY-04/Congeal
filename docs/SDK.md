@@ -64,6 +64,7 @@ Use a matching Release configuration. Include only one implementation of the Met
 
 - The default device is the first eligible non-CPU Vulkan device in enumeration order. A laptop may select its integrated GPU. Use `MTL::CreateDeviceAtIndex(i)` to select an adapter explicitly.
 - `Device::newLibrary(path, error)` and `newLibraryFromBytes` take supported metallib or AIR input. The backend translates shaders and chooses bindings for the selected Vulkan device at pipeline creation.
+- `Library::functionNames()` returns an autoreleased `NS::Array`. Iterate up to `count()` and use `object<NS::String>(index)` to borrow a name. Retain the array or a string if you need it beyond the autorelease pool. Rebuild the DLL alongside the C++ wrapper to include `rm_library_names`.
 - `Device::newLibrary(source, options, error)` uses the Windows Metal tools to build a temporary macOS MSL 2.3 library with the requested fast-math setting. Pass only trusted, self-contained source. Set `RM_METAL_BIN` to the compiler directory if necessary.
 - Disk caching is off by default. Set `RM_PIPELINE_CACHE` to a dedicated writable directory to enable it.
 
