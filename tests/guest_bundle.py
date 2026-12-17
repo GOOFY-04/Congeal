@@ -43,6 +43,9 @@ def indirect_digest():
 
 def linear_digest():
     data = bytearray(b'\xcc' * 5120)
+    data[:512] = b'\x22' * 512
+    data[544:1024] = b'\x33' * 480
+    data[-512:] = b'\x44' * 512
     for y in range(8):
         for x in range(8):
             struct.pack_into('<I', data, (y+1)*512+4*x, (100*y+x)*3+7)
@@ -113,7 +116,8 @@ def run(gpu, native=False, backend=None):
                 (['--cli'], 'TYApply', 0), (['--cli'], 'TSync', 0), ([], 'TSync', 0),
                 (['--cli'], 'THost', 0), ([], 'THost', 0),
                 (['--cli'], 'TNarrow', 0), ([], 'TNarrow', 0),
-                (['--cli'], 'TView', 0), ([], 'TView', 0))):
+                (['--cli'], 'TView', 0), ([], 'TView', 0),
+                (['--cli'], 'TZPlanes', 0), ([], 'TZPlanes', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--profile-blocks'] if arg == 'TBundle' else []),
@@ -186,6 +190,14 @@ def run(gpu, native=False, backend=None):
                 continue
             check(worker['gpuTimedBatches'] == worker['backendBatches'] > 0
                   and worker['gpuNanoseconds'] > 0, 'missing Vulkan command timestamps')
+            if arg == 'TZPlanes':
+                for key, value in dict(managedTextures=1, synchronizedTextures=3, textureViews=2,
+                                       liveTextures=0, peakTextureStagingBytes=1184,
+                                       managedTextureReadbackBytes=1184+2*96, submissions=3,
+                                       backendBatches=3, synchronizedBuffers=0, managedReadbackBytes=0,
+                                       linearTextures=0, dispatches=0, pipelineFailures=0).items():
+                    check(worker[key] == value, 'unexpected managed texture result ' + key)
+                continue
             if arg == 'TView':
                 check(worker['submissions'] == worker['draws'] == worker['presents'] == 2
                       and not worker['dispatches'] and not worker['pipelineFailures']
@@ -260,6 +272,7 @@ def run(gpu, native=False, backend=None):
                 continue
             if arg == 'TAlias':
                 for key, value in dict(linearTextures=1, inheritLinearStorage=True, linearStorageOverrides=1,
+                                       linearStorageOverrideSources=dict(default=0, storageMode=0, resourceOptions=1),
                                        linearSynchronizations=1, submissions=1, dispatches=1, backendBatches=1,
                                        directInvocations=1024*512, synchronizedBuffers=1, managedUploadBytes=0,
                                        managedReadbackBytes=1024*512*4, hashedBuffers=1, pipelineFailures=0,
@@ -269,7 +282,8 @@ def run(gpu, native=False, backend=None):
             if arg == 'TX':
                 for key, value in dict(linearTextures=2, linearSynchronizations=1, linearWritesBytes=256,
                                        inheritLinearStorage=False, linearStorageOverrides=0,
-                                       linearReadsBytes=256, submissions=2, dispatches=1, backendBatches=2,
+                                       linearReadsBytes=256, submissions=3, dispatches=1, backendBatches=3,
+                                       synchronizedTextures=1, managedTextureReadbackBytes=256,
                                        directInvocations=64, indirectGridDispatches=0,
                                        synchronizedBuffers=1, managedUploadBytes=5376,
                                        managedReadbackBytes=5120, hashedBuffers=1, pipelineFailures=0,
@@ -366,7 +380,7 @@ def run(gpu, native=False, backend=None):
           'direct, indirect, macro variants, function descriptors, deferred compilation callbacks, '
           'Dispatch queues, groups, barriers, apply, Swift once, cache reuse and eviction, partial groups, reduction orders, '
           'GPU timestamps, fences, shared events, limited command queues, unretained buffers, '
-          'textures, linear and sRGB drawables')
+          'managed texture subresources, linear and sRGB drawables')
 
 
 if __name__ == '__main__':

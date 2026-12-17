@@ -13,10 +13,10 @@ from loader import initialization_order
 from dyld_info import fixups
 from encoder_abi import EncoderABI, command_interval, compute_batches
 from guest_exec import GuestProcess
-from metal_abi import MetalABI, Record, linear_storage, resource_options, set_options
+from metal_abi import MetalABI, Record, linear_storage, resource_options, set_options, texture_size
 from objc_registry import Method, ObjCRegistry
 from pipeline_abi import PipelineABI
-from verify_geekbench import check_compute_cache
+from verify_geekbench import check_compute_cache, check_linear_storage
 from runner import engine_digest, failure, diagnostic, record_lines
 from host_cpu import topology, placement
 from verify_cpu import check_placement
@@ -1883,6 +1883,80 @@ class EventTests(unittest.TestCase):
 
 
 class BufferTests(unittest.TestCase):
+    def test_override_count_and_source_agree(self):
+        sample = dict(inheritLinearStorage=True, linearStorageOverrides=1, linearTextures=2)
+        check_linear_storage([sample])
+        fields = dict(default=1, storageMode=0, resourceOptions=0)
+        valid = dict(sample, linearStorageOverrideSources=fields)
+        check_linear_storage([valid])
+        for other in (sample, *(dict(sample, linearStorageOverrideSources=v) for v in (
+                {}, dict(fields, extra=0), dict(fields, default=True),
+                dict(fields, default=2, storageMode=-1), dict(fields, storageMode=1)))):
+            with self.assertRaisesRegex(ValueError, 'source counters'):
+                check_linear_storage([valid, other])
+
+    def test_standalone_texture_budget_and_view_sizes(self):
+        tex = dict(width=13, height=9, pixelFormat=70, textureType=3,
+                   mipmapLevelCount=4, arrayLength=2)
+        self.assertEqual(texture_size(tex), 1184)
+        self.assertEqual(texture_size(tex, 1), 96)
+        tex.update(pixelFormat=130, textureType=6, height=13)
+        self.assertEqual(texture_size(tex), 12 * (16+4+1+1) * 8)
+        self.assertEqual(texture_size(tex, 3), 8)
+        api = MetalABI.__new__(MetalABI)
+        tex.update(storageMode=1, usage=1)
+        api.vm = SimpleNamespace(handle=lambda ptr, kind: tex)
+        api.lib = object()
+        api.texture_bytes = api.live_texture_views = 0
+        api.textures = {}
+        api.texture_handle_limit = 10
+        api.texture_limit = 2 * texture_size(tex) - 1
+        with self.assertRaisesRegex(ValueError, 'texture byte limit'):
+            api._texture(1, 2)
+
+    def test_managed_sync_preserves_stream_position_and_checks_ranges(self):
+        tex = dict(width=13, height=9, pixelFormat=70, textureType=3,
+                   mipmapLevelCount=4, arrayLength=2, device=3, storageMode=1)
+        state = dict(device=3, records=[], status=0, encoder=8)
+        api = MetalABI.__new__(MetalABI)
+        held = []
+        api.vm = SimpleNamespace(handle=lambda ptr, kind: {1: tex, 2: state}[ptr],
+                                 encoder=SimpleNamespace(_hold=lambda cmd, ptr: held.append((cmd, ptr))))
+        api.textures, api.buffer_textures = {1: 123}, {}
+        partial = 'synchronizeTexture:slice:level:'
+        for args in ((1, 2, 0), (1, 0, 4), (1, 0, 1 << 32), (9, 0, 0)):
+            with self.assertRaises(ValueError):
+                api._blit(8, 2, partial, args)
+        for changed in (dict(device=4), dict(storageMode=0), dict(storageMode=2)):
+            old = tex.copy()
+            tex.update(changed)
+            with self.assertRaisesRegex(ValueError, 'managed texture'):
+                api._blit(8, 2, 'synchronizeResource:', (1,))
+            tex.update(old)
+        self.assertEqual((state['records'], held), ([], []))
+        api._blit(8, 2, partial, (1, 1, 2))
+        state['records'].append(Record(op=7))
+        api._blit(8, 2, 'synchronizeResource:', (1,))
+        self.assertEqual([r.op for r in state['records']], [49, 7, 48])
+        self.assertEqual(state['records'][0].args[:2], [1, 2])
+        self.assertEqual(state['textureDownloads'], [24, 1184])
+        self.assertEqual(held, [(2, 1), (2, 1)])
+
+    def test_linear_storage_sources_follow_the_last_successful_setter(self):
+        api = MetalABI.__new__(MetalABI)
+        desc = dict(storageMode=0)
+        api.vm = SimpleNamespace(objects={1: ('MTLTextureDescriptor', desc, 1)})
+        self.assertEqual(desc.get('_storageSource', 0), 0)
+        api.send(1, 'setResourceOptions:', (0,))
+        self.assertEqual(desc['_storageSource'], 2)
+        api.send(1, 'setStorageMode:', (0,))
+        self.assertEqual(desc['_storageSource'], 1)
+        api.send(1, 'setUsage:', (1,))
+        with self.assertRaises(ValueError):
+            api.send(1, 'setResourceOptions:', (0x30,))
+        self.assertEqual(desc['_storageSource'], 1)
+        self.assertIs(api.send(1, '_storageSource', ()), NotImplemented)
+
     def test_linear_options_round_trip_and_reject_reserved_bits(self):
         desc = dict(storageMode=2)
         for cpu in range(2):

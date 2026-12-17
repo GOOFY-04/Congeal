@@ -70,6 +70,7 @@ METHODS = {
         INDIRECT, INDEXED_INDIRECT, INDEXED, INDEXED + 'instanceCount:',
         INDEXED + 'instanceCount:baseVertex:baseInstance:'}),
     BLIT: {UPLOAD, COPY_IMAGE, DOWNLOAD, 'device', 'endEncoding', 'synchronizeResource:',
+           'synchronizeTexture:slice:level:',
            'copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:',
            'fillBuffer:range:value:', 'generateMipmapsForTexture:'},
     'MTLBuffer': set("""

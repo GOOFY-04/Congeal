@@ -109,7 +109,7 @@ pub(crate) enum Object {
     Function(Box<rt::FunctionDescriptor>),
     Buffer(rt::Buffer, rt::Block),
     Heap(rt::Block, u64),
-    Texture(rt::Texture),
+    Texture(rt::Texture, Option<Box<crate::managed::Managed>>),
     Sampler(rt::SamplerState),
     Compute(rt::ComputePipelineState),
     Render(rt::RenderPipelineState),
@@ -591,6 +591,7 @@ fn texture_desc(
     desc.usage = usage.try_into().map_err(describe)?;
     desc.storage_mode = match storage {
         0 => rt::StorageMode::Shared,
+        1 => rt::StorageMode::Managed,
         2 => rt::StorageMode::Private,
         _ => return Err("unsupported storage mode".into()),
     };
@@ -668,7 +669,7 @@ pub unsafe extern "C" fn rm_heap_texture(
         let lease = texture_lease(&h.ctx, desc.pixel_format, desc.usage)?;
         let index = lease.as_ref().map(|l| l.ids[0]);
         let t = h.ctx.dev.new_heap_texture(&desc, index, range, offset).map_err(describe)?;
-        let handle = with_lease(&h.ctx, Object::Texture(t), lease);
+        let handle = with_lease(&h.ctx, Object::Texture(t, None), lease);
         (*handle)._heap = Some(block.clone());
         Ok(handle)
     })
@@ -690,8 +691,13 @@ pub unsafe extern "C" fn rm_texture_typed(
         let desc = texture_desc(pixel, width, height, usage, storage, levels, layers, kind)?;
         let lease = texture_lease(&h.ctx, desc.pixel_format, desc.usage)?;
         let index = lease.as_ref().map(|l| l.ids[0]);
-        let t = h.ctx.dev.new_texture(&desc, index).map_err(describe)?;
-        Ok(with_lease(&h.ctx, Object::Texture(t), lease))
+        let (t, managed) = if desc.storage_mode == rt::StorageMode::Managed {
+            let (texture, managed) = crate::managed::Managed::create(&h.ctx.dev, &desc, index)?;
+            (texture, Some(managed))
+        } else {
+            (h.ctx.dev.new_texture(&desc, index).map_err(describe)?, None)
+        };
+        Ok(with_lease(&h.ctx, Object::Texture(t, managed), lease))
     })
 }
 #[no_mangle]
@@ -716,7 +722,7 @@ pub unsafe extern "C" fn rm_buffer_texture(
         let lease = texture_lease(&h.ctx, desc.pixel_format, desc.usage)?;
         let index = lease.as_ref().map(|l| l.ids[0]);
         let t = buffer.new_texture(&desc, index, offset, pitch).map_err(describe)?;
-        let result = with_lease(&h.ctx, Object::Texture(t), lease);
+        let result = with_lease(&h.ctx, Object::Texture(t, None), lease);
         (*result)._heap = Some(block.clone());
         Ok(result)
     })
@@ -727,7 +733,7 @@ pub unsafe extern "C" fn rm_texture_view(
 ) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
-        let Object::Texture(parent) = &h.obj else {
+        let Object::Texture(parent, managed) = &h.obj else {
             return Err("texture view requires a texture".into());
         };
         let levels = base_level..base_level.checked_add(level_count).ok_or("level range overflow")?;
@@ -737,7 +743,10 @@ pub unsafe extern "C" fn rm_texture_view(
         let lease = texture_lease(&h.ctx, pixel, parent.descriptor().usage)?;
         let index = lease.as_ref().map(|l| l.ids[0]);
         let t = parent.new_texture_view(pixel, kind, levels, slices, index).map_err(describe)?;
-        let handle = with_lease(&h.ctx, Object::Texture(t), lease);
+        let managed = managed.as_ref()
+            .map(|m| m.view(base_level, level_count, base_slice, slice_count))
+            .transpose()?;
+        let handle = with_lease(&h.ctx, Object::Texture(t, managed), lease);
         // Heap allocations must also survive the destruction of the parent's C handle.
         (*handle)._heap = h._heap.clone();
         Ok(handle)
@@ -764,7 +773,7 @@ pub unsafe extern "C" fn rm_region_slice(
     data: *mut u8, len: usize, slice: u32,
 ) -> bool {
     ffi(false, || {
-        let Object::Texture(t) = &get(h)?.obj else {
+        let Object::Texture(t, _) = &get(h)?.obj else {
             return Err("texture required".into());
         };
         if data.is_null() || len == 0 || len > isize::MAX as usize {

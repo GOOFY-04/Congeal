@@ -719,7 +719,8 @@ def check_compute_cache(processes):
 
 
 def check_linear_storage(processes):
-    if not any('inheritLinearStorage' in p or 'linearStorageOverrides' in p for p in processes):
+    sources = any('linearStorageOverrideSources' in p for p in processes)
+    if not sources and not any('inheritLinearStorage' in p or 'linearStorageOverrides' in p for p in processes):
         return
     enabled = processes[0].get('inheritLinearStorage')
     for process in processes:
@@ -727,6 +728,11 @@ def check_linear_storage(processes):
         check(type(enabled) is bool and process.get('inheritLinearStorage') is enabled
               and type(count) is int and 0 <= count <= process['linearTextures']
               and (enabled or count == 0), 'invalid linear storage override')
+        if sources:
+            fields = process.get('linearStorageOverrideSources')
+            check(type(fields) is dict and set(fields) == {'default', 'storageMode', 'resourceOptions'}
+                  and all(type(n) is int and n >= 0 for n in fields.values())
+                  and sum(fields.values()) == count, 'invalid storage override source counters')
 
 
 def workload_profiles(data):
@@ -847,7 +853,8 @@ cpuEncodedIndirectDispatches computePipelines pipelineFailures mslVersions accep
 distinctSources diskCacheHits versionFallbacks fileLibraries macroRequests managedUploadBytes
 managedReadbackBytes hashedBuffers managedSha256 digestRecords nativeMathCalls nativeAllocatorCalls
 metalEvents eventSignals eventWaits linearTextures linearSynchronizations inheritLinearStorage
-linearStorageOverrides linearWritesBytes linearReadsBytes peakBufferBytes peakLargeAllocationBytes
+linearStorageOverrides linearStorageOverrideSources linearWritesBytes linearReadsBytes peakBufferBytes peakLargeAllocationBytes
+managedTextures synchronizedTextures managedTextureReadbackBytes peakTextureStagingBytes
 largestLargeRequestBytes largeAllocationFailures nativeObjCCalls computeCacheSize computeCacheHits
 computeCacheEvictions idleComputePipelines dataLibraries activeCommandBuffers liveBlockCopies
 debugGroups debugSignposts peakDebugDepth liveBlockByrefs compilationCallbacks pendingCompilationCallbacks

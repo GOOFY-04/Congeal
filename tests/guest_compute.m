@@ -232,6 +232,9 @@ __attribute__((objc_root_class))
 @interface MTLTextureDescriptor
 + (id)texture2DDescriptorWithPixelFormat:(Size)pixel width:(Size)w height:(Size)h mipmapped:(signed char)mip;
 - (void)setResourceOptions:(Size)options;
+- (void)setStorageMode:(Size)mode;
+- (void)setTextureType:(Size)type;
+- (void)setArrayLength:(Size)n;
 - (void)setUsage:(Size)usage;
 @end
 
@@ -301,6 +304,8 @@ __attribute__((objc_root_class))
 - (Size)resourceOptions;
 - (Size)cpuCacheMode;
 - (Size)minimumLinearTextureAlignmentForPixelFormat:(Size)pixel;
+- (id)newTextureWithDescriptor:(id)descriptor;
+- (id)newTextureViewWithPixelFormat:(Size)pixel textureType:(Size)kind levels:(Range)levels slices:(Range)slices;
 - (id)newTextureWithDescriptor:(id)desc offset:(Size)offset bytesPerRow:(Size)pitch;
 - (id)buffer;
 - (Size)bufferOffset;
@@ -343,6 +348,11 @@ __attribute__((objc_root_class))
 - (void)dispatchThreads:(Grid)grid threadsPerThreadgroup:(Grid)threads;
 - (void)setThreadgroupMemoryLength:(Size)length atIndex:(Size)index;
 - (void)synchronizeResource:(id)resource;
+- (void)fillBuffer:(id)buffer range:(Range)range value:(unsigned char)value;
+- (void)synchronizeTexture:(id)texture slice:(Size)slice level:(Size)level;
+- (void)copyFromBuffer:(id)buffer sourceOffset:(Size)offset sourceBytesPerRow:(Size)pitch
+   sourceBytesPerImage:(Size)image sourceSize:(Grid)size toTexture:(id)texture
+      destinationSlice:(Size)slice destinationLevel:(Size)level destinationOrigin:(Grid)origin;
 - (void)endEncoding;
 - (void)addCompletedHandler:(void (^)(id))handler;
 - (void)addScheduledHandler:(void (^)(id))handler;
@@ -1072,6 +1082,79 @@ static int threadgroups(id dev) {
     return 0;
 }
 
+static int check_plane(id texture, Size level, Size slice, unsigned seed) {
+    // Read the full 6 x 4 plane. Each row has two untouched padding words.
+    unsigned pixels[32];
+    for (unsigned i = 0; i < 32; ++i) pixels[i] = 0xdeadc0de;
+    [texture getBytes:pixels bytesPerRow:32 bytesPerImage:sizeof pixels
+           fromRegion:(Region){{0,0,0},{6,4,1}} mipmapLevel:level slice:slice];
+    for (unsigned i = 0; i < 32; ++i)
+        if (pixels[i] != (i%8 < 6 ? seed+i : 0xdeadc0de)) return 0;
+    return 1;
+}
+
+static void plane_copy(id blit, id src, Size off, id texture, Size slice) {
+    [blit copyFromBuffer:src sourceOffset:off sourceBytesPerRow:32 sourceBytesPerImage:128
+              sourceSize:(Grid){6,4,1} toTexture:texture destinationSlice:slice
+        destinationLevel:1 destinationOrigin:(Grid){0,0,0}];
+}
+
+static int managed_planes(id dev) {
+    id desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:70 width:13 height:9 mipmapped:1];
+    [desc setStorageMode:1];
+    [desc setTextureType:3];
+    [desc setArrayLength:2];
+    id tex = [dev newTextureWithDescriptor:desc];
+    if (!tex || [tex buffer] || [tex storageMode] != 1 || [tex resourceOptions] != 16) return 181;
+    id sub = [tex newTextureViewWithPixelFormat:70 textureType:3 levels:(Range){1,2} slices:(Range){0,2}];
+    id leaf = [sub newTextureViewWithPixelFormat:70 textureType:2 levels:(Range){0,1} slices:(Range){1,1}];
+    [sub release];
+    if (!leaf || [leaf storageMode] != 1) return 182;
+    id src = [dev newBufferWithLength:512 options:0];
+    unsigned *p = [src contents];
+    for (unsigned i = 0; i < 128; ++i) p[i] = 1000*(i/32+1) + i%32;
+    Region r = {{0,0,0},{6,4,1}};
+    for (Size slice = 0; slice < 2; ++slice)
+        [tex replaceRegion:r mipmapLevel:1 slice:slice withBytes:p bytesPerRow:32 bytesPerImage:128];
+    if (!check_plane(leaf, 0, 0, 1000)) return 183;
+    id q = [dev newCommandQueue];
+    id cmd = [q commandBuffer];
+    id blit = [cmd blitCommandEncoder];
+    if (![blit respondsToSelector:sel_registerName("synchronizeTexture:slice:level:")]) return 184;
+    plane_copy(blit, src, 128, tex, 0);
+    plane_copy(blit, src, 256, tex, 1);
+    [blit synchronizeTexture:leaf slice:0 level:0];
+    plane_copy(blit, src, 384, tex, 1);
+    [blit endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if ([cmd status] != 4 || !check_plane(tex, 1, 0, 1000) || !check_plane(tex, 1, 1, 3000))
+        return 185;
+    cmd = [q commandBuffer];
+    blit = [cmd blitCommandEncoder];
+    [blit synchronizeResource:tex];
+    [blit endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if ([cmd status] != 4 || !check_plane(tex, 1, 0, 2000) || !check_plane(leaf, 0, 0, 4000))
+        return 186;
+    // Release the guest handles before commit. Only the recorded resources
+    // and the chain of parent views should keep the native image alive.
+    cmd = [q commandBuffer];
+    blit = [cmd blitCommandEncoder];
+    plane_copy(blit, src, 0, tex, 1);
+    [blit synchronizeResource:leaf];
+    [blit endEncoding];
+    [tex release];
+    [src release];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if ([cmd status] != 4 || !check_plane(leaf, 0, 0, 1000)) return 187;
+    [leaf release];
+    [q release];
+    return 0;
+}
+
 static int managed_alias(id dev) {
     // RGBA8Uint with a shared request over a managed allocation. This case
     // requires explicit storage inheritance in the host launcher.
@@ -1174,7 +1257,11 @@ static int linear_compute(id dev) {
     if (out[offset/4] != 0xccccccccu) return 67;
     cmd = [q commandBuffer];
     id blit = [cmd blitCommandEncoder];
-    [blit synchronizeResource:dst];
+    // The texture does not own the buffer prefix, row gaps or suffix.
+    [blit fillBuffer:b range:(Range){0, offset} value:0x22];
+    [blit fillBuffer:b range:(Range){offset+32, pitch-32} value:0x33];
+    [blit fillBuffer:b range:(Range){length-pitch, pitch} value:0x44];
+    [blit synchronizeTexture:dst slice:0 level:0];
     [blit endEncoding];
     [cmd commit];
     [cmd waitUntilCompleted];
@@ -1190,6 +1277,15 @@ static int linear_compute(id dev) {
             if (values[y][x] != (x < 8 ? v*3+7 : v)) return 69;
         }
     }
+    // A subsequent explicit buffer synchronization exposes the other writes.
+    cmd = [q commandBuffer];
+    blit = [cmd blitCommandEncoder];
+    [blit synchronizeResource:b];
+    [blit endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (out[0] != 0x22222222u || out[offset/4+8] != 0x33333333u ||
+        out[length/4-1] != 0x44444444u) return 70;
     [dst release];
     [b release];
     [q release];
@@ -1550,6 +1646,7 @@ int main(int argc, const char **argv) {
         if (argv[1][1] == 'O') return once_compute(dev);
         if (argv[1][1] == 'Y') return apply_compute(dev);
         if (argv[1][1] == 'A') return managed_alias(dev);
+        if (argv[1][1] == 'Z') return managed_planes(dev);
         if (argv[1][1] == 'G') return threadgroups(dev);
         if (argv[1][1] == 'R') return reduction_order(dev);
         if (argv[1][1] == 'M') return macros(dev);

@@ -937,6 +937,10 @@ class EncoderABI:
             else:
                 self.event_waits += 1
         downloads = state.get('downloads', ())
+        texture_downloads = state.get('textureDownloads')
+        if texture_downloads:
+            vm.metal_abi.synchronized_textures += len(texture_downloads)
+            vm.metal_abi.texture_downloaded_bytes += sum(texture_downloads)
         vm.metal_abi.synchronized_buffers += len(downloads)
         vm.metal_abi.downloaded_bytes += sum(size for _, size in downloads)
         if self.readback_hash is not None and downloads:

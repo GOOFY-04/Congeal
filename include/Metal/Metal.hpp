@@ -45,7 +45,7 @@ struct ScissorRect {
     UInteger x, y, width, height;
 };
 enum ResourceOptions : UInteger { ResourceStorageModeShared = 0, ResourceStorageModePrivate = 32 };
-enum StorageMode : uint32_t { StorageModeShared = 0, StorageModePrivate = 2 };
+enum StorageMode : uint32_t { StorageModeShared = 0, StorageModeManaged = 1, StorageModePrivate = 2 };
 enum CommandBufferStatus : uint32_t {
     CommandBufferStatusNotEnqueued,
     CommandBufferStatusEnqueued,

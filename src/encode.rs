@@ -258,6 +258,16 @@ fn record(
                 r.layout(),
             ),
             GenerateMipmaps => b.generate_mipmaps(resource!(Texture, r.a)),
+            SynchronizeResource | SynchronizeTexture => {
+                let Object::Texture(texture, Some(managed)) = q.peer(r.a)? else {
+                    return Err("synchronization requires a managed texture".into());
+                };
+                return if matches!(op, SynchronizeResource) {
+                    b.synchronize_resource(rt::Resource::Texture(texture)).map_err(describe)
+                } else {
+                    managed.synchronize(b, texture, r.n(0)?, r.n(1)?)
+                };
+            }
             WaitFence => b.wait_for_fence(resource!(Fence, r.a)),
             SignalFence => b.update_fence(resource!(Fence, r.a)),
             _ => return Err("wrong command in blit encoder".into()),

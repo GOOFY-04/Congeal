@@ -232,7 +232,7 @@ Texture *Texture::newTextureView(PixelFormat format, TextureType type, NS::Range
 }
 void Texture::transfer(bool write, void *data, UInteger pitch, Region r, UInteger level,
                        UInteger slice, UInteger image) {
-    if (mode_ != StorageModeShared)
+    if (mode_ != StorageModeShared && mode_ != StorageModeManaged)
         throw std::invalid_argument("use a blit encoder for private textures");
     auto w = detail::small(r.size.width), h = detail::small(r.size.height);
     auto row = texelBytes(format_) * w;
@@ -488,6 +488,18 @@ void BlitCommandEncoder::copyFromTexture(Texture *src, UInteger slice, UInteger 
         throw std::invalid_argument("only 2D texture copies supported");
     args(emit(RMOp::CopyTexture, src, dst),
          {o.x, o.y, o.z, level, slice, d.x, d.y, d.z, otherLevel, otherSlice, size.width, size.height});
+}
+void BlitCommandEncoder::synchronizeResource(Texture *t) {
+    if (!t || t->storageMode() != StorageModeManaged)
+        throw std::invalid_argument("synchronization requires a managed texture");
+    emit(RMOp::SynchronizeResource, t);
+}
+void BlitCommandEncoder::synchronizeTexture(Texture *t, UInteger slice, UInteger level) {
+    if (!t || t->storageMode() != StorageModeManaged)
+        throw std::invalid_argument("synchronization requires a managed texture");
+    if (slice >= t->arrayLength() * faces(t->textureType()) || level >= t->mipmapLevelCount())
+        throw std::out_of_range("managed texture slice or level");
+    args(emit(RMOp::SynchronizeTexture, t), {slice, level});
 }
 void RenderCommandEncoder::setViewport(Viewport v) {
     auto &r = emit(RMOp::Viewport);

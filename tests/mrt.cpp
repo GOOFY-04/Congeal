@@ -39,6 +39,50 @@ void cubeFaces(Device *dev) {
     std::puts("PASS cube array views, face indexing and aliasing");
 }
 
+void managedTexture(Device *dev, CommandQueue *queue) {
+    // An odd row pitch also exercises offsets not divisible by four. The
+    // final 1x1 level of the second face must not clobber another subresource.
+    constexpr auto pixel = PixelFormatR8Unorm;
+    auto td = TextureDescriptor::texture2DDescriptor(pixel, 7, 7, true);
+    td->setTextureType(TextureTypeCube);
+    td->setStorageMode(StorageModeManaged);
+    auto tex = NS::TransferPtr(dev->newTexture(td));
+    auto leaf = NS::TransferPtr(tex->newTextureView(pixel, TextureType2D, {1, 2}, {1, 1}));
+    auto shared = TextureDescriptor::texture2DDescriptor(pixel, 1, 1, false);
+    auto src = NS::TransferPtr(dev->newTexture(shared));
+    uint8_t a = 7, b = 29, c = 0;
+    const Region r{0, 0, 1, 1};
+    tex->replaceRegion(r, 2, 0, &a, 1, 1);
+    tex->replaceRegion(r, 2, 1, &a, 1, 1);
+    src->replaceRegion(r, 0, &b, 1);
+    auto cmd = queue->commandBuffer();
+    auto blit = cmd->blitCommandEncoder();
+    reject([&] { blit->synchronizeResource(src.get()); });
+    reject([&] { blit->synchronizeTexture(leaf.get(), 0, 2); });
+    reject([&] { blit->synchronizeTexture(leaf.get(), 1, 0); });
+    for (unsigned i = 0; i < 2; ++i)
+        blit->copyFromTexture(src.get(), 0, 0, {}, {1,1,1}, tex.get(), i, 2, {});
+    blit->synchronizeTexture(leaf.get(), 0, 1);
+    blit->endEncoding();
+    cmd->commit();
+    cmd->waitUntilCompleted();
+    tex->getBytes(&c, 1, 1, r, 2, 0);
+    if (cmd->status() != CommandBufferStatusCompleted || c != a)
+        throw std::runtime_error("Managed cube flushed the wrong face");
+    leaf->getBytes(&c, 1, r, 1);
+    if (c != b) throw std::runtime_error("Managed cube selected face missing");
+    cmd = queue->commandBuffer();
+    blit = cmd->blitCommandEncoder();
+    blit->synchronizeResource(tex.get());
+    blit->endEncoding();
+    cmd->commit();
+    cmd->waitUntilCompleted();
+    tex->getBytes(&c, 1, 1, r, 2, 0);
+    if (cmd->status() != CommandBufferStatusCompleted || c != b)
+        throw std::runtime_error("Managed cube synchronization failed");
+    std::puts("PASS managed R8 cube, nested mip range and synchronized face isolation");
+}
+
 void subresources(Device *dev, CommandQueue *queue, RenderPipelineState *pipeline) {
     constexpr UInteger w = 16, h = 8;
     const auto pixel = PixelFormatBGRA8Unorm;
@@ -188,6 +232,7 @@ int main(int argc, char **argv) {
         std::printf("%s PASS C++ MRT, 2 x %u BGRA pixels\n", dev->name()->utf8String(), n*n);
         subresources(dev.get(), queue.get(), pipeline.get());
         cubeFaces(dev.get());
+        managedTexture(dev.get(), queue.get());
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "%s\n", e.what());

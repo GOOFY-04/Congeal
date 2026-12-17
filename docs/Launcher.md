@@ -471,6 +471,16 @@ Each sample includes the class of the Windows processor running the emulation th
 
 The harness enables checkpoints. To inspect an existing profiled run, append `--hotspots` to the `tests/verify_geekbench.py` command with the matching local binaries. It checks the offsets against executable segments and aggregates the checkpoint deltas between the workload messages. The five most frequent entries per workload are lower bounds when a checkpoint had more than sixteen distinct offsets.
 
+### Managed textures
+
+On the Windows Vulkan backend, a standalone managed color texture has a device image and a separate CPU copy. Both count against the launcher's texture memory budget. Views reference the same storage. CPU writes via `replaceRegion` upload the specified region. GPU writes become visible to `getBytes` after the corresponding [synchronization](https://developer.apple.com/documentation/metal/synchronizing-a-managed-resource-in-macos) completes.
+
+Use `synchronizeResource:` for the whole texture or view. Use [`synchronizeTexture:slice:level:`](https://developer.apple.com/documentation/metal/mtlblitcommandencoder/synchronize%28texture%3Aslice%3Alevel%3A%29) to copy just one subresource. Both commands execute at their recorded position. The C++ entry points are `MTL::BlitCommandEncoder::synchronizeResource` and `synchronizeTexture`. Rebuild the backend and C++ frontend together. Standalone managed support covers single-sample 2D color textures, 2D arrays, cubes and cube arrays. Depth, stencil and heap placements are excluded.
+
+The report tracks standalone allocations in `managedTextures` and peak CPU copy size in `peakTextureStagingBytes`. Texture-only syncs count toward `synchronizedTextures` and `managedTextureReadbackBytes`. A linear alias spanning a complete packed buffer keeps the existing buffer counters and digest. A view with an offset or row padding synchronizes only its texels. Buffer digests omit these texture-only transfers.
+
+The ARM64 `TZPlanes` test checks a 13 × 9 two-layer RGBA8 array, four mipmap levels, nested views, a later write in the same command buffer and early guest release. The [C++ test](../tests/mrt.cpp) isolates one single-byte mip of an R8 cube and rejects invalid ranges.
+
 ### Linear texture storage and events
 
 Apple's [buffer-backed texture contract](https://developer.apple.com/documentation/metal/mtlbuffer/maketexture%28descriptor%3Aoffset%3Abytesperrow%3A%29) requires matching storage modes. The launcher normally rejects a mismatch. `--inherit-linear-storage` permits one exception. A shared texture request over a managed buffer inherits that buffer's managed storage. The caller's descriptor stays unchanged. CPU reads see synchronized staging data. The launcher never changes private storage or bridges different devices this way. The report records the option under `inheritLinearStorage` and the number of successful adjustments under `linearStorageOverrides`. The Geekbench harness accepts the same option.
@@ -480,6 +490,8 @@ The Objective-C bridge exposes same-device `MTLEvent` objects. It forwards [sign
 The launcher also supports [shared events](https://developer.apple.com/documentation/metal/mtlsharedevent) within a single device and process. CPU code can read or raise a 64-bit value, poll with a zero timeout, or wait in milliseconds while other ARM64 contexts run. A [listener](https://developer.apple.com/documentation/metal/mtlsharedeventlistener) uses a private serial queue by default or a supplied Dispatch queue. Each copied block receives the event and its observed value once the threshold is met. GPU notifications become runnable after the whole submission completes. A callback cannot unblock a later pass in that same submission. Cross-device and exported event handles are unsupported.
 
 The `THost` fixture tests CPU and GPU signals above 32 bits, a lower signal, an expired wait, a delayed signal from another guest thread, early and late notification registration, and an unfulfilled notification dropped with its event. It checks two 4,096-element GPU results through both launcher entry paths and checks that no event, copied block or pending Dispatch job remains.
+
+For each successful override, `linearStorageOverrideSources` counts the last explicit descriptor setter (`storageMode` or `resourceOptions`) or `default` if neither was used. When creation fails, `lastLinearTexture.storageSource` uses 0, 1 and 2 for default, storage mode and resource options respectively. The default strict policy is unchanged.
 
 ## Graphics through the same launcher
 

@@ -1,6 +1,7 @@
 //! C ABI used by the ReverseMolten C++ recording layer.
 mod compiler;
 mod encode;
+mod managed;
 mod objects;
 mod reflection;
 

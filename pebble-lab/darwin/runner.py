@@ -170,6 +170,9 @@ def counters(vm):
         textureViews=metal.texture_views_created, peakTextureViews=metal.peak_texture_views,
         linearTextures=metal.linear_created, linearWritesBytes=metal.linear_written,
         inheritLinearStorage=metal.inherit_linear_storage, linearStorageOverrides=metal.linear_storage_overrides,
+        linearStorageOverrideSources=metal.linear_override_sources.copy(),
+        managedTextures=metal.managed_textures, synchronizedTextures=metal.synchronized_textures,
+        peakTextureStagingBytes=metal.managed_texture_peak, managedTextureReadbackBytes=metal.texture_downloaded_bytes,
         linearReadsBytes=metal.linear_read, linearSynchronizations=metal.linear_syncs,
         managedBuffers=metal.managed_buffers, synchronizedBuffers=metal.synchronized_buffers,
         managedUploadBytes=metal.uploaded_bytes, managedReadbackBytes=metal.downloaded_bytes,
@@ -231,7 +234,7 @@ def failure(vm, exc):
     if metal and getattr(metal, 'last_linear', None):
         info['lastLinearTexture'] = {k: v for k, v in metal.last_linear.items()
                                      if k in ('width', 'height', 'pixelFormat', 'usage',
-                                              'bufferMode', 'storageMode', 'pitch')
+                                              'bufferMode', 'storageMode', 'storageSource', 'pitch')
                                      and type(v) is int and 0 <= v <= 0xffffffff}
     if isinstance(exc, (ValueError, RuntimeError)) and 'execution timeout' in str(exc):
         info['kind'] = 'GuestTimeout'

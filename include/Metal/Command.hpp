@@ -96,6 +96,8 @@ class BlitCommandEncoder final : public CommandEncoder {
                          Origin);
     void fillBuffer(Buffer *, NS::Range, uint8_t);
     void generateMipmaps(Texture *t) { emit(RMOp::GenerateMipmaps, t); }
+    void synchronizeResource(Texture *);
+    void synchronizeTexture(Texture *, UInteger slice, UInteger level);
     void waitForFence(Fence *f) { emit(RMOp::WaitFence, f); }
     void updateFence(Fence *f) { emit(RMOp::SignalFence, f); }
 };
