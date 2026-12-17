@@ -331,8 +331,10 @@ def run(path, png=None):
         vm.call(methods[0])
         tex = vm.abi.get(obj + offset)
         desc = vm.handle(tex, 'MTLTexture')
-        check(desc == dict(width=128, height=128, pixelFormat=70, usage=1, storageMode=0,
-                           mipmapLevelCount=1, device=device), 'guest texture descriptor')
+        check(desc == dict(width=128, height=128, depth=1, pixelFormat=70, usage=1, storageMode=0,
+                           mipmapLevelCount=1, arrayLength=1, sampleCount=1, textureType=2,
+                           cpuCacheMode=0, hazardTrackingMode=0, allowGPUOptimizedContents=1,
+                           device=device), 'guest texture descriptor')
         check(len(bridge.uploads) == 1, 'expected one guest upload')
         handle, level, src, pitch, length = bridge.uploads[0]
         check((handle, level, pitch, length) == (tex, 0, 512, 65536), 'guest upload ABI')
