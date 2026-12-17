@@ -2,7 +2,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 mkdir -p target/guest-compute
-clang -target arm64-apple-macos13 -ffreestanding -fblocks -fno-stack-protector \
+clang -target arm64-apple-macos13 -ffreestanding -fblocks -fno-objc-exceptions -fno-stack-protector \
     -O2 -Wall -Wextra -Werror -c tests/guest_compute.m -o target/guest-compute/guest.o
 lld -flavor darwin -arch arm64 -platform_version macos 13.0 13.0 -fixup_chains \
     -undefined dynamic_lookup -o target/guest-compute/ComputeGuest target/guest-compute/guest.o

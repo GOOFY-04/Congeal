@@ -103,6 +103,11 @@ METHODS[PIPELINE].update(('sampleCount', 'setSampleCount:'))
 
 
 def supports(vm, kind, value, name):
+    if kind in ('MTLDevice', 'MTLLibrary') and name.endswith('completionHandler:'):
+        from metal_completion import METHODS as ASYNC_METHODS
+        sync = ASYNC_METHODS.get((kind, name))
+        return bool(sync and getattr(vm.extension, 'completions', None)
+                    and supports(vm, kind, value, sync))
     if name in ('label', 'setLabel:') and kind not in DEFAULTS:
         return True
     if name in METHODS.get(kind, ()):

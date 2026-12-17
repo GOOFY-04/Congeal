@@ -142,6 +142,16 @@ The bridge accepts [MTLFunctionDescriptor](https://developer.apple.com/documenta
 
 The [range setter](https://developer.apple.com/documentation/metal/mtlfunctionconstantvalues/setconstantvalues%3Atype%3Awithrange%3A) accepts scalar constants, up to 1,024 entries and indices below 65,536. The synchronous [compute pipeline and reflection](https://developer.apple.com/documentation/metal/mtldevice/makecomputepipelinestate%28function%3Aoptions%3Areflection%3A%29) overload also accepts a function directly. The test specializes two constants, releases the descriptor inputs and checks one reflected binding plus 128 GPU values.
 
+### Metal compilation callbacks
+
+The general launcher accepts completion handlers for source libraries, functions with constants or descriptors, compute pipelines (including reflection) and render pipelines without reflection. See Apple's [compute completion signatures](https://developer.apple.com/documentation/metal/mtldevice/makecomputepipelinestate%28function%3Acompletionhandler%3A%29) and the [Clang Blocks ABI](https://clang.llvm.org/docs/Block-ABI-Apple.html).
+
+The Windows compiler and Vulkan pipeline creation still run synchronously. The launcher copies the guest block, waits for its ARM64 copy helper and delivers the result, reflection or error on a separate guest stack. This lets a caller hold a semaphore until the handler is ready. A guest that keeps a result beyond the call must retain it. The worker drains an autorelease pool and releases the block after each invocation.
+
+The scheduler runs one guest context at a time. It reuses up to four completion workers within the existing 32-thread limit and accepts at most 256 outstanding callbacks. A wait cycle that blocks all workers can still stall execution. No worker invokes guest code directly on a Windows driver thread. The process report counts delivered and pending callbacks, live block copies and live by-reference captures.
+
+The [ARM64 test](../tests/guest_compute.m) executes 55 callbacks. It blocks four workers, queues eight additional requests, checks missing-function errors, submits a nested compute pipeline, creates a render pipeline and verifies all 128 compute results. The [bundle harness](../tests/guest_bundle.py) checks the independent digest and requires no pending callbacks or captured block references at exit.
+
 ### Feature discovery
 
 The launcher handles [Objective-C selector queries](https://developer.apple.com/documentation/objectivec/nsobjectprotocol/responds%28to%3A%29) through both message sends and the optimized runtime import. Guest methods take precedence. For bridged Metal receivers it checks a [conservative set of selectors](../pebble-lab/darwin/metal_selectors.py) without encoding a command or compiling a shader. For example, the library enumeration probe checks the loaded backend for the matching export. The runtime source compiler probe checks the launch option.

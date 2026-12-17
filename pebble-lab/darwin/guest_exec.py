@@ -8,6 +8,7 @@ subprocess, PATH search, shell or user environment is involved.
 import ctypes as ct
 import posixpath
 import dispatch_data
+from metal_completion import CompletionQueue
 
 from runtime import LR, u
 from image import require
@@ -18,7 +19,8 @@ class GuestProcess(LibSystem):
     fast_memory = True
     track_edges = False
     process_files = True
-    functions = LibSystem.functions | dispatch_data.FUNCTIONS | {'fork', 'vfork', 'execv', 'execvp', 'wait', 'waitpid'}
+    functions = (LibSystem.functions | dispatch_data.FUNCTIONS | CompletionQueue.functions
+                 | {'fork', 'vfork', 'execv', 'execvp', 'wait', 'waitpid'})
 
     def __init__(self, cwd, files, *, run_child, pid, ppid, **kwargs):
         super().__init__(cwd, files, **kwargs)
@@ -39,6 +41,7 @@ class GuestProcess(LibSystem):
         self.unary_imports['_Znwm'] = self.unary_imports['_Znam'] = self._new
 
     def bind(self, stubs):
+        self.completions = CompletionQueue(self, stubs)
         self.dispatch_data = dispatch_data.DispatchData(self)
         self.dispatch_data.bind(stubs)
         super().bind(stubs)
@@ -150,6 +153,8 @@ class GuestProcess(LibSystem):
         return child_pid
 
     def call(self, name, *args):
+        if name in CompletionQueue.functions:
+            return self.completions.call(name)
         if name in dispatch_data.FUNCTIONS:
             return self.dispatch_data.call(name, *args)
         if name in ('fork', 'vfork'):

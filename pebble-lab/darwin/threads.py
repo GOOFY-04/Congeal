@@ -45,6 +45,7 @@ class Thread:
     once_stack: list = field(default_factory=list)
     comparisons: list = field(default_factory=list)
     pending_return: int = 0
+    service_queue: object = None
 
 
 class Threads:
@@ -148,12 +149,27 @@ class Threads:
         worker.joined = True
 
     def _reap(self, worker):
+        if worker.service_queue is not None:
+            worker.service_queue.reap(worker)
+            return
         for waiter in self.threads.values():
             if waiter.wait[:2] == ('join', worker.ident):
                 self._join(worker, waiter.wait[2])
                 waiter.wait = ()
                 self.ready.append(waiter)
                 break
+
+    def start(self, pc, arg, size=512 << 10, service_queue=None):
+        ident = len(self.threads) + 1
+        if ident > 32:
+            return None
+        base = 0x310000000 + ident * 0x1000000
+        self.vm.uc.mem_map(base, size, 3)
+        thread = Thread(ident, base, size, self.vm.alloc(4), pc, arg,
+                        detached=service_queue is not None, service_queue=service_queue)
+        self.threads[ident] = thread
+        self.ready.append(thread)
+        return thread
 
     def call(self, name, a, b, c, d):
         t = self.current
@@ -192,16 +208,10 @@ class Threads:
         elif name == 'pthread_create':
             if b and b not in self.attrs:
                 return 22
-            ident = len(self.threads) + 1
-            if ident > 32:
+            thread = self.start(c, d, self.attrs.get(b, 512 << 10))
+            if thread is None:
                 return 35
-            size = self.attrs.get(b, 512 << 10)
-            base = 0x310000000 + ident * 0x1000000
-            vm.uc.mem_map(base, size, 3)
-            thread = Thread(ident, base, size, vm.alloc(4), c, d)
-            self.threads[ident] = thread
-            vm.abi.put(a, 'Q', ident)
-            self.ready.append(thread)
+            vm.abi.put(a, 'Q', thread.ident)
             self.pause()
         elif name in ('pthread_detach', 'pthread_join'):
             target = self.threads.get(a)
@@ -218,6 +228,7 @@ class Threads:
             else:
                 self.pause('join', a, b)
         elif name == 'pthread_exit':
+            require(t.service_queue is None, 'pthread_exit in a completion handler')
             t.result = a
             t.exited = True
             self.pause()

@@ -467,6 +467,10 @@ class PipelineABI:
         if not obj:
             return NotImplemented
         kind, value, _ = obj
+        if kind in ('MTLDevice', 'MTLLibrary') and op.endswith('completionHandler:'):
+            queue = getattr(getattr(vm, 'extension', None), 'completions', None)
+            if queue is not None:
+                return queue.submit(p, kind, op, args)
         if kind in ('MTLFunction', 'MTLFunctionConstantValues', 'MTLFunctionConstant',
                     'MTLBinding', 'MTLComputePipelineReflection', 'MTLLibrary') or (
                 kind == 'Class' and value == 'MTLFunctionConstantValues'):

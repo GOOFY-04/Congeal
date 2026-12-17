@@ -27,6 +27,10 @@ extern id dispatch_data_create_map(id, const void **, Size *);
 extern Size dispatch_data_get_size(id);
 extern void dispatch_retain(id);
 extern void dispatch_release(id);
+extern id dispatch_semaphore_create(long);
+extern long dispatch_semaphore_wait(id, Size);
+extern long dispatch_semaphore_signal(id);
+extern Size pthread_self(void);
 
 __attribute__((objc_root_class))
 @interface NSString
@@ -145,6 +149,15 @@ __attribute__((objc_root_class))
 @end
 
 __attribute__((objc_root_class))
+@interface MTLRenderPipelineDescriptor
++ (id)new;
+- (void)setVertexFunction:(id)fn;
+- (void)setFragmentFunction:(id)fn;
+- (id)colorAttachments;
+- (void)setPixelFormat:(Size)format;
+@end
+
+__attribute__((objc_root_class))
 @interface MTLIndirectCommandBufferDescriptor
 + (id)new;
 - (void)setCommandTypes:(Size)mask;
@@ -174,6 +187,15 @@ __attribute__((objc_root_class))
 - (id)newFunctionWithName:(id)name;
 - (id)newFunctionWithName:(id)name constantValues:(id)values error:(id *)error;
 - (id)newFunctionWithDescriptor:(id)desc error:(id *)error;
+- (void)newLibraryWithSource:(id)source options:(id)opts completionHandler:(void (^)(id,id))block;
+- (void)newFunctionWithName:(id)name constantValues:(id)values completionHandler:(void (^)(id,id))block;
+- (void)newFunctionWithDescriptor:(id)desc completionHandler:(void (^)(id,id))block;
+- (void)newComputePipelineStateWithFunction:(id)fn completionHandler:(void (^)(id,id))block;
+- (void)newComputePipelineStateWithFunction:(id)fn options:(Size)flags
+                          completionHandler:(void (^)(id,id,id))block;
+- (void)newComputePipelineStateWithDescriptor:(id)desc options:(Size)flags
+                            completionHandler:(void (^)(id,id,id))block;
+- (void)newRenderPipelineStateWithDescriptor:(id)desc completionHandler:(void (^)(id,id))block;
 - (id)name;
 - (id)functionConstantsDictionary;
 - (Size)functionType;
@@ -250,6 +272,7 @@ __attribute__((objc_root_class))
 - (void)commit;
 - (void)waitUntilScheduled;
 - (void)waitUntilCompleted;
+- (id)retain;
 - (void)release;
 @end
 
@@ -351,13 +374,159 @@ static int reuse_pipelines(id dev, id lib) {
     return 0;
 }
 
-static int descriptor_compute(id dev) {
-    id lib = [dev newLibraryWithSource:str(
+static id scale_source(void) {
+    return str(
         "#include <metal_stdlib>\nusing namespace metal;\n"
         "constant uint gain [[function_constant(2)]];\n"
         "constant uint additive [[function_constant(3)]];\n"
         "kernel void scale(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { "
-        "out[i] = gain * i + additive; }\n") options:0 error:0];
+        "out[i] = gain * i + additive; }\n");
+}
+
+static int check_scale(id dev, id pso);
+
+// Fill every callback worker with a blocking global block. Remaining
+// requests must queue, then reuse the same stacks as workers finish.
+static id gate, drained;
+static unsigned completed_jobs, failed_jobs;
+static int queued_errors(id lib, id desc) {
+    gate = dispatch_semaphore_create(0);
+    drained = dispatch_semaphore_create(0);
+    for (unsigned i = 0; i < 12; ++i)
+        [lib newFunctionWithDescriptor:desc completionHandler:^(id fn, id error) {
+            if (dispatch_semaphore_wait(gate, ~0ul) || fn || [error code] != 5) ++failed_jobs;
+            ++completed_jobs;
+            dispatch_semaphore_signal(drained);
+        }];
+    if (completed_jobs || !dispatch_semaphore_wait(drained, 0)) return 152;
+    for (unsigned i = 0; i < 12; ++i) dispatch_semaphore_signal(gate);
+    for (unsigned i = 0; i < 12; ++i)
+        if (dispatch_semaphore_wait(drained, ~0ul)) return 153;
+    dispatch_release(gate); dispatch_release(drained);
+    return completed_jobs == 12 && !failed_jobs ? 0 : 154;
+}
+
+static int callback_render(id dev, id done) {
+    id lib = [dev newLibraryWithSource:str(
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        "vertex float4 position(uint i [[vertex_id]]) { return float4(float(i), 0, 0, 1); }\n"
+        "fragment float4 color() { return float4(0.25f, 0.5f, 0.75f, 1); }\n")
+        options:0 error:0];
+    if (!lib || ![dev respondsToSelector:@selector(newRenderPipelineStateWithDescriptor:completionHandler:)])
+        return 150;
+    id vertex = [lib newFunctionWithName:str("position")];
+    id fragment = [lib newFunctionWithName:str("color")];
+    id desc = [MTLRenderPipelineDescriptor new];
+    [desc setVertexFunction:vertex]; [desc setFragmentFunction:fragment];
+    [[[desc colorAttachments] objectAtIndex:0] setPixelFormat:80];
+    [vertex release]; [fragment release]; [lib release];
+    __block int valid = 0;
+    [dev newRenderPipelineStateWithDescriptor:desc completionHandler:^(id state, id error) {
+        valid = [state device] == dev && !error;
+        dispatch_semaphore_signal(done);
+    }];
+    [desc release];
+    if (dispatch_semaphore_wait(done, ~0ul) || !valid) return 151;
+    return 0;
+}
+
+// Every wait uses a separate translated guest stack. An inline callback
+// would deadlock on the first go signal or the nested pipeline request.
+static int callback_compute(id dev) {
+    if (![dev respondsToSelector:@selector(newLibraryWithSource:options:completionHandler:)] ||
+        !objc_opt_respondsToSelector(dev, @selector(newComputePipelineStateWithFunction:completionHandler:)))
+        return 141;
+    Size caller = pthread_self();
+    id start = dispatch_semaphore_create(0), go = dispatch_semaphore_create(0);
+    id done = dispatch_semaphore_create(0), nested = dispatch_semaphore_create(0);
+    __block id library = 0, pipeline = 0, function = 0;
+    __block unsigned failures = 0, replies = 0;
+    // A Block field has its own copy and dispose helpers for captured objects.
+    id witness = [dev newBufferWithLength:64 options:0];
+    void (^loaded)(id) = ^(id item) {
+        if ([witness device] != dev || [witness retainCount] != 2) ++failures;
+        library = [item retain];
+    };
+    [dev newLibraryWithSource:scale_source() options:0 completionHandler:^(id lib, id error) {
+        if (pthread_self() == caller || !lib || error) ++failures;
+        dispatch_semaphore_signal(start);
+        if (dispatch_semaphore_wait(go, ~0ul)) ++failures;
+        loaded(lib);
+        ++replies;
+        dispatch_semaphore_signal(done);
+    }];
+    if (dispatch_semaphore_wait(start, ~0ul) || library || !dispatch_semaphore_wait(done, 0)) return 142;
+    dispatch_semaphore_signal(go);
+    if (dispatch_semaphore_wait(done, ~0ul) || failures || !library || replies != 1) return 143;
+    if ([witness retainCount] != 1) return 155;
+    [witness release];
+    if (![library respondsToSelector:@selector(newFunctionWithDescriptor:completionHandler:)]) return 144;
+    id desc = [MTLFunctionDescriptor new];
+    [desc setName:str("absent")];
+    int queued = queued_errors(library, desc);
+    if (queued) return queued;
+    // Repeated error callbacks must not consume the launcher's pthread limit.
+    for (unsigned i = 0; i < 36; ++i) {
+        [library newFunctionWithDescriptor:desc completionHandler:^(id fn, id error) {
+            if (fn || [error code] != 5 || i != replies-1) ++failures;
+            ++replies;
+            dispatch_semaphore_signal(done);
+        }];
+        if (dispatch_semaphore_wait(done, ~0ul) || failures) return 145;
+    }
+    id values = [MTLFunctionConstantValues new];
+    unsigned inputs[] = {5, 23};
+    [values setConstantValues:inputs type:33 withRange:(Range){2, 2}];
+    [desc setName:str("scale")];
+    [desc setConstantValues:values];
+    [library newFunctionWithDescriptor:desc completionHandler:^(id fn, id error) {
+        if (!fn || error) ++failures;
+        function = [fn retain];
+        ++replies;
+        dispatch_semaphore_signal(done);
+    }];
+    [desc release];
+    if (dispatch_semaphore_wait(done, ~0ul) || !function || failures) return 146;
+    [dev newComputePipelineStateWithFunction:function completionHandler:^(id state, id error) {
+        if (![state threadExecutionWidth] || error) ++failures;
+        ++replies;
+        dispatch_semaphore_signal(done);
+    }];
+    if (dispatch_semaphore_wait(done, ~0ul) || failures) return 147;
+    id config = [MTLComputePipelineDescriptor new];
+    [config setComputeFunction:function];
+    [function release];
+    [dev newComputePipelineStateWithDescriptor:config options:1 completionHandler:^(id state, id info, id error) {
+        if (!state || [[info bindings] count] != 1 || error) ++failures;
+        ++replies;
+        dispatch_semaphore_signal(done);
+    }];
+    [config release];
+    if (dispatch_semaphore_wait(done, ~0ul) || failures) return 148;
+    [library newFunctionWithName:str("scale") constantValues:values completionHandler:^(id fn, id error) {
+        Size outer = pthread_self();
+        if (fn && !error) {
+            [dev newComputePipelineStateWithFunction:fn options:1 completionHandler:^(id state, id info, id err) {
+                if (!state || err || [[info bindings] count] != 1 || pthread_self() == outer) ++failures;
+                pipeline = [state retain];
+                ++replies;
+                dispatch_semaphore_signal(nested);
+            }];
+            if (dispatch_semaphore_wait(nested, ~0ul)) ++failures;
+        } else ++failures;
+        ++replies;
+        dispatch_semaphore_signal(done);
+    }];
+    [values reset]; [values release]; [library release];
+    if (dispatch_semaphore_wait(done, ~0ul) || failures || !pipeline || replies != 42) return 149;
+    int rendered = callback_render(dev, done);
+    if (rendered) return rendered;
+    dispatch_release(start); dispatch_release(go); dispatch_release(done); dispatch_release(nested);
+    return check_scale(dev, pipeline);
+}
+
+static int descriptor_compute(id dev) {
+    id lib = [dev newLibraryWithSource:scale_source() options:0 error:0];
     if (!lib || ![lib respondsToSelector:@selector(newFunctionWithDescriptor:error:)]) return 132;
     id desc = [MTLFunctionDescriptor functionDescriptor];
     id error = 0;
@@ -389,6 +558,10 @@ static int descriptor_compute(id dev) {
     id pso = [dev newComputePipelineStateWithFunction:fn options:1 reflection:&info error:&error];
     [fn release];
     if (!pso || error || [[info bindings] count] != 1 || [[[info bindings] objectAtIndex:0] index]) return 138;
+    return check_scale(dev, pso);
+}
+
+static int check_scale(id dev, id pso) {
     id queue = [dev newCommandQueue];
     id out = [dev newBufferWithLength:512 options:16];
     id cmd = [queue commandBuffer];
@@ -983,6 +1156,7 @@ int main(int argc, const char **argv) {
         id dev = MTLCreateSystemDefaultDevice();
         if (argv[1][1] == 'F') return file_libraries(dev);
         if (argv[1][1] == 'D') return descriptor_compute(dev);
+        if (argv[1][1] == 'P') return callback_compute(dev);
         if (argv[1][1] == 'A') return managed_alias(dev);
         if (argv[1][1] == 'G') return threadgroups(dev);
         if (argv[1][1] == 'R') return reduction_order(dev);

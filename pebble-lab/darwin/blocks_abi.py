@@ -158,7 +158,13 @@ class Blocks:
                     self.byrefs[cell]+=1
                     put(a,'Q',cell)
                 return 0
-            if c&255==131:
+            if c&255==7:
+                # Capturing another block requires its own escaping copy.
+                # A nested ARM64 helper can redirect execution recursively.
+                block, status = self.copy_block(b)
+                put(a, 'Q', block)
+                return status
+            if c&255 in (131,135):
                 put(a,'Q',b)
                 return 0
             require(c&255==3,'unsupported block field '+str(c))
@@ -175,7 +181,8 @@ class Blocks:
                     del self.byrefs[cell]
                     if get(cell+16,'I')&0x2000000:return vm.branch(get(cell+32),cell)
                 return 0
-            if b&255==131:return 0
+            if b&255==7:return self._release(a)
+            if b&255 in (131,135):return 0
             require(b&255==3,'unsupported block field '+str(b))
             vm.ref(a,-1)
             return 0
@@ -185,6 +192,10 @@ class Blocks:
         if name == 'lab_copy_done':
             lr, dst = self.continuations.pop()
             vm.uc.reg_write(LR,lr)
+            # A queued handler becomes runnable only after the guest copy
+            # helper has retained all of its captures, even across a yield.
+            if callable(dst):
+                return dst()
             return dst
         if name == '_Block_release':
             return self._release(a)
