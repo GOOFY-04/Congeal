@@ -349,6 +349,10 @@ Revision `35e82a4` completed 34,550 dispatches in **388.000 seconds**. Windows s
 
 Compared with the earlier 128-entry run at `f5cd234`, all 3,291 uploads and 6,066 function sequences matched. Identical readbacks totaled 560 of 660. Both runs had 2,385 cache hits. The elapsed time exceeded the earlier 334.218 seconds. Differences in CPU engines, instrumentation and host activity prevent attributing this change to CPU selection.
 
+Revision `67b1b52` repeated the 128-entry test with the newer ARM64 engine and import bridge. It took 611.438 seconds. The worker thread used 521.688 CPU seconds and the GPU reported 19.758 seconds across 10,846 batches. All 41,346 CPU samples were in the highest performance class. This run was slower than `35e82a4`. The measurements cover different launch parameters and host conditions.
+
+All 34,550 dispatches ran. Compared with `35e82a4`, all 3,291 uploads and 6,066 function sequences matched. Only 5,538 grid sequences and 540 of 660 readbacks matched. Horizon Detection matched 20 of 60, Feature Matching 380 of 440 and Particle Physics 0 of 20. Of the 120 differences, 100 followed changes in recorded inputs and 20 followed no new upload or dispatch. Those 20 may reflect earlier work. The strict readback comparison fails. See `comparison671Norm` in the [coverage data](Geekbench-Metal.json).
+
 ### Worker CPU time on 7.1.2
 
 Revision `a1eed67` completed 347,183 dispatches in **6,678.891 seconds** with the native import bridge, performance-core preference, the 128-entry pipeline cache and one linear storage override. The worker thread used 6,321.8125 seconds of CPU time. Its 23,517 timed GPU batches totaled 111.959 seconds within 147.549 seconds of synchronous backend time. The trace covers all dispatches. It recorded 3,238 cache hits across 6,821 compute pipeline requests.

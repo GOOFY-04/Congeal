@@ -190,8 +190,16 @@ def verify_public(doc, markdown):
               'invalid texture policy')
     verify_comparison(doc['comparison671'], runs, timed=False)
     verify_comparison(doc['comparison671Timed'], runs, timed=True)
-    for name in ('comparison712Timed', 'comparison671Profile'):
+    for name in ('comparison712Timed', 'comparison671Profile', 'comparison671Norm'):
         verify_comparison(doc[name], runs, timed=True, cross_revision=True)
+    norm = doc['comparison671Norm']
+    left, right = (runs[i] for i in norm['runs'])
+    totals = norm['totals']
+    check(left['version'] == '6.7.1' and left['computeCacheSize'] == right['computeCacheSize'] == 128
+          and left['computeCacheHits'] == right['computeCacheHits']
+          and f"{totals['readbacks'][0]} of {totals['readbacks'][1]} readbacks matched" in markdown
+          and f"{right['elapsedSeconds']:.3f} seconds" in markdown,
+          'incorrect 6.7.1 repeat comparison')
     pair = doc['comparison671Cache']
     verify_comparison(pair, runs, timed=True, cache=True)
     for index in pair['runs']:
