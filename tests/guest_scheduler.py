@@ -221,6 +221,45 @@ class SchedulerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'predicate'):
             s.call('swift_once', LEFT+1, CODE+64, 0, 0)
 
+    def test_apply_bounded_participants_and_unique_indices(self):
+        queues = self.dispatch_queues()
+        run = queues.dispatch
+        queues.concurrent_attr = 8
+        p = run('dispatch_queue_create', 0, 8)
+        self.assertEqual(run('dispatch_apply_f', 0, p, 0, CODE), 0)
+        self.assertFalse(queues.pending)
+        self.assertFalse(queues.threads.current.wait)
+        queues.MAX_PENDING = 3
+        run('dispatch_apply_f', 41, p, 0, CODE)
+        self.assertEqual((len(queues.running), queues.pending), (3, 3))
+        visited = []
+        jobs = [row[0] for row in queues.running.values()]
+        while jobs:
+            job = jobs.pop()
+            visited.extend(job.outputs)
+            if queues.another_iteration(job):
+                jobs.insert(0, job)
+            else:
+                queues.finished(job)
+                self.assertEqual(bool(queues.threads.main.wait), bool(jobs))
+        self.assertEqual(sorted(visited), list(range(41)))
+        self.assertEqual(queues.iterations, 41)
+        self.assertEqual(queues.vm.objects[p][2], 1)
+
+    def test_apply_budget_and_nested_serial_rejection(self):
+        queues = self.dispatch_queues()
+        run = queues.dispatch
+        p = run('dispatch_queue_create', 0, 0)
+        run('dispatch_apply_f', (1 << 64)-1, p, 0, CODE)
+        self.assertEqual((len(queues.running), queues.pending), (1, 1))
+        queues.threads.current = queues.threads.threads[2]
+        with self.assertRaisesRegex(ValueError, 'exclusive queue'):
+            run('dispatch_apply_f', 1, p, 0, CODE)
+        with self.assertRaisesRegex(ValueError, 'missing apply'):
+            run('dispatch_apply_f', 1, p, 0, 0)
+        with self.assertRaisesRegex(ValueError, 'continuation'):
+            run('lab_dispatch_apply_next', 0, 0, 0, 0)
+
     def test_barrier_cannot_overtake_runnable_jobs(self):
         queues = self.dispatch_queues()
         run = queues.dispatch

@@ -134,6 +134,7 @@ def counters(vm):
         compilationCallbacks=system.completions.completed,
         pendingCompilationCallbacks=system.completions.pending,
         dispatchQueueJobs=system.queues.completed, pendingDispatchJobs=system.queues.pending,
+        dispatchApplyIterations=system.queues.iterations,
         debugGroups=enc.debug_groups, debugSignposts=enc.debug_signposts, peakDebugDepth=enc.debug_peak,
         gpuNanoseconds=enc.gpu_nanoseconds, gpuTimedBatches=enc.gpu_timed_batches,
         backendSeconds=round(enc.backend_seconds, 6), longestBatchSeconds=round(enc.longest_batch_seconds, 6),

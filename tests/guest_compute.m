@@ -55,6 +55,8 @@ extern void dispatch_barrier_sync_f(id, void *, DispatchFunction);
 extern void dispatch_once(Size *, void (^)(void));
 extern void dispatch_once_f(Size *, void *, DispatchFunction);
 extern void swift_once(Size *, DispatchFunction, void *);
+extern void dispatch_apply(Size, id, void (^)(Size));
+extern void dispatch_apply_f(Size, id, void *, void (*)(void *, Size));
 
 __attribute__((objc_root_class))
 @interface NSString
@@ -741,9 +743,8 @@ static int descriptor_compute(id dev) {
     return check_scale(dev, pso);
 }
 
-static int check_scale(id dev, id pso) {
+static int submit_scale(id dev, id pso, id out) {
     id queue = [dev newCommandQueue];
-    id out = [dev newBufferWithLength:512 options:16];
     id cmd = [queue commandBuffer];
     id enc = [cmd computeCommandEncoder];
     [enc setComputePipelineState:pso];
@@ -760,6 +761,53 @@ static int check_scale(id dev, id pso) {
         if (output[i] != 5*i+23) return 139;
     [pso release]; [out release]; [queue release];
     return 0;
+}
+
+static int check_scale(id dev, id pso) {
+    return submit_scale(dev, pso, [dev newBufferWithLength:512 options:16]);
+}
+
+static void apply_fill(void *context, Size i) {
+    ((unsigned *)context)[i] = (unsigned)i;
+}
+
+static int apply_compute(id dev) {
+    id serial = dispatch_queue_create("serial", 0);
+    id parallel = dispatch_queue_create("parallel", &_dispatch_queue_attr_concurrent);
+    id out = [dev newBufferWithLength:512 options:16];
+    unsigned *data = [out contents];
+    if (!data) return 178;
+    // Empty apply must return immediately and never call the block.
+    __block Size position = 0;
+    dispatch_apply(0, 0, ^(Size i) { position = i + 1; });
+    if (position) return 179;
+    dispatch_apply_f(128, 0, data, apply_fill);
+    // Exercise more iterations than the job limit without enqueuing
+    // one dispatch job per iteration. Verify serial submission order.
+    dispatch_apply(384, serial, ^(Size i) {
+        if (i == position) {
+            data[i % 128] += 1;
+            ++position;
+        }
+    });
+    if (position != 384) return 180;
+    dispatch_apply(4, parallel, ^(Size row) {
+        dispatch_apply(32, 0, ^(Size column) {
+            data[row * 32 + column] += 1;
+        });
+    });
+    for (unsigned i = 0; i < 128; ++i)
+        if (data[i] != i+4) return 181;
+    [out didModifyRange:(Range){0,512}];
+    dispatch_release(serial); dispatch_release(parallel);
+    id lib = [dev newLibraryWithSource:str(
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void applyScale(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { "
+        "out[i] = 5u * out[i] + 3u; }") options:0 error:0];
+    id fn = [lib newFunctionWithName:str("applyScale")];
+    id pso = [dev newComputePipelineStateWithFunction:fn error:0];
+    [fn release]; [lib release];
+    return pso ? submit_scale(dev, pso, out) : 182;
 }
 
 static int reduction_order(id dev) {
@@ -1339,6 +1387,7 @@ int main(int argc, const char **argv) {
         if (argv[1][1] == 'P') return callback_compute(dev);
         if (argv[1][1] == 'Q') return queue_compute(dev);
         if (argv[1][1] == 'O') return once_compute(dev);
+        if (argv[1][1] == 'Y') return apply_compute(dev);
         if (argv[1][1] == 'A') return managed_alias(dev);
         if (argv[1][1] == 'G') return threadgroups(dev);
         if (argv[1][1] == 'R') return reduction_order(dev);

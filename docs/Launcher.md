@@ -170,7 +170,9 @@ The general launcher shares the initialization state of [Dispatch once](https://
 
 Dispatch jobs share one guest CPU with other work. Up to four reusable guest stacks are available for Dispatch, separately from the Metal completion workers. Synchronous submissions also use a worker stack. The pool accepts 256 outstanding jobs including pending notifications. Code that blocks the entire pool waiting for another job can stall. The C interface does not implement main-queue servicing, custom queue attributes, priorities or targets.
 
-The process report records `dispatchQueueJobs` and `pendingDispatchJobs` without queue labels. The ARM64 queue test submits 15 jobs, exercises four blocked workers, releases queues with work outstanding and verifies a compute readback from a serial job. Both direct and forked launches run this test.
+`dispatch_apply` and `dispatch_apply_f` synchronously invoke the guest block or function for each index. On serial queues one worker processes all indices in order. On concurrent queues up to four workers draw from a shared counter. This keeps the number of jobs independent of the iteration count. Automatic selection uses the default global queue. Nested global applies run on the calling worker so the outer apply cannot exhaust all available stacks. The ARM64 integration test performs 644 iterations across serial, concurrent and nested automatic calls, then uploads the prepared buffer and verifies all 128 GPU results.
+
+The process report records `dispatchQueueJobs`, `pendingDispatchJobs` and `dispatchApplyIterations` without queue labels. The ARM64 queue test submits 15 jobs, exercises four blocked workers, releases queues with work outstanding and verifies a compute readback from a serial job. Both direct and forked launches run this test.
 
 ### Feature discovery
 

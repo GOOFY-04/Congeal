@@ -65,6 +65,9 @@ class GuestWorkers:
         for obj in job.outputs:
             self.vm.ref(obj, -1)
 
+    def another_iteration(self, job):
+        return False
+
     def call(self, name):
         vm, thread = self.vm, self.threads.current
         require(thread.service_queue is self and thread.ident in self.running, 'callback outside a worker')
@@ -78,6 +81,10 @@ class GuestWorkers:
             target = job.function or vm.abi.get(job.argument + 16)
             return vm.branch(target, job.argument, *job.outputs)
         if stage == 'dispose':
+            if self.another_iteration(job):
+                vm.uc.reg_write(LR, self.dispose)
+                target = job.function or vm.abi.get(job.argument + 16)
+                return vm.branch(target, job.argument, *job.outputs)
             self.running[thread.ident] = (job, 'finish', lr, pool)
             vm.uc.reg_write(LR, self.finish)
             if job.function or job.borrowed:
