@@ -436,6 +436,12 @@ python -I -B tests/general_graphics.py --app '.\GravityMark_1.89.app' --native-i
 
 The event test signals a value above 32 bits, then submits a lower value on another queue and waits for the earlier value. The storage test independently checks the 1024 × 512 RGBA8Uint result with a 4096-byte pitch. This uses the same layout and storage mismatch observed in a 7.1.2 Path Tracer run.
 
+### Encoder fences
+
+The device supports [synchronizing passes with a fence](https://developer.apple.com/documentation/metal/synchronizing-passes-with-a-fence). Compute and blit encoders accept `updateFence:` and `waitForFence:`. Render encoders accept `updateFence:afterStages:` and `waitForFence:beforeStages:` for vertex, fragment or both stages. The pinned runtime uses a single Vulkan queue and orders whole passes with existing barriers. A Metal fence here tracks submitted work on that device. It does not allocate a separate Vulkan fence or wait for an unsubmitted producer.
+
+The ARM64 `TSync` test updates a fence after a compute pass, waits on it in a blit pass, updates it again and waits in a second queue's compute pass. It releases the guest reference before commit. Both 4,096-element readbacks are checked independently. The report separates `metalFences`, `liveFences`, `fenceUpdates` and `fenceWaits` from event counts. A completed batch contributes to the operation counts only after the backend reports success. The C++ indirect draw test passes its generated arguments through compute, render and blit encoders with two fence dependencies.
+
 Build the small [Objective-C worker](../tests/guest_compute.m) and [C parent](../tests/guest_launcher.c) using Clang and LLD in Linux or WSL. This test needs neither a commercial app nor the guest C++ library.
 
 ```bash

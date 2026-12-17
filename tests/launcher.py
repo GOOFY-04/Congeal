@@ -1418,6 +1418,40 @@ class BindingRangeTests(unittest.TestCase):
         self.enc = EncoderABI(vm)
         self.enc.active[10] = set()
 
+    def test_compute_and_render_fences_retain_until_completion(self):
+        from metal_selectors import supports
+        self.state['status'] = 0
+        self.enc.fences[4] = 1004
+        self.enc.fences[5] = 1005
+        self.resources[5]['device'] = 2
+        send = self.enc.send
+        for fence in (0, 5):
+            with self.assertRaisesRegex(ValueError, 'device'):
+                send(20, 'updateFence:', (fence,))
+        self.assertEqual(send(20, 'updateFence:', (4,)), 0)
+        self.assertEqual(self.refs, [(4, 1)])
+        self.enc.vm.objects[20] = ('MTLRenderCommandEncoder', 10, 1)
+        wait, update = 'waitForFence:beforeStages:', 'updateFence:afterStages:'
+        for kind in ('MTLRenderCommandEncoder', 'MTLComputeCommandEncoder', 'MTLBlitCommandEncoder'):
+            self.assertEqual(supports(self.enc.vm, kind, 10, wait), kind == 'MTLRenderCommandEncoder')
+            self.assertEqual(supports(self.enc.vm, kind, 10, 'updateFence:'), kind != 'MTLRenderCommandEncoder')
+        for mask in (0, 4, 7, 1 << 32):
+            with self.assertRaisesRegex(ValueError, 'stages'):
+                send(20, wait, (4, mask))
+        self.assertEqual(send(20, wait, (4, 1)), 0)
+        self.assertEqual(send(20, update, (4, 3)), 0)
+        self.state['status'] = 4
+        with self.assertRaisesRegex(ValueError, 'inactive'):
+            send(20, update, (4, 2))
+        records = self.state['records']
+        self.assertEqual([(r.op, r.a, r.args[0]) for r in records], [(40,1004,0),(39,1004,1),(40,1004,3)])
+        self.assertEqual((self.enc.fence_updates, self.enc.fence_waits), (0, 0))
+        self.enc._completed_batch(records)
+        self.assertEqual((self.enc.fence_updates, self.enc.fence_waits, self.enc.completed_dispatches), (2, 1, 0))
+        self.assertEqual(self.refs, [(4, 1)])
+        self.enc._cancel(10)
+        self.assertEqual(self.refs, [(4, 1), (4, -1)])
+
     def test_debug_groups_are_scoped_bounded_and_not_render_records(self):
         self.state['status'] = 0
         self.enc.vm.objects[10] = ('MTLCommandBuffer', self.state, 1)

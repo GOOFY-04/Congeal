@@ -86,6 +86,8 @@ enum PixelFormat : uint32_t {
     PixelFormatRGBA16Float = 115,
     PixelFormatRGBA32Float = 125
 };
+using RenderStages = UInteger;
+constexpr RenderStages RenderStageVertex = 1, RenderStageFragment = 2;
 enum PrimitiveType : uint32_t {
     PrimitiveTypePoint,
     PrimitiveTypeLine,

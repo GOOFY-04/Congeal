@@ -236,6 +236,10 @@ __attribute__((objc_root_class))
                                reflection:(id *)reflection error:(id *)error;
 - (id)newCommandQueue;
 - (id)newEvent;
+- (id)newFence;
+- (void)waitForFence:(id)fence;
+- (void)updateFence:(id)fence;
+- (void)waitForFence:(id)fence beforeStages:(Size)stages;
 - (id)device;
 - (void)encodeSignalEvent:(id)event value:(Size)value;
 - (void)encodeWaitForEvent:(id)event value:(Size)value;
@@ -1431,6 +1435,14 @@ int main(int argc, const char **argv) {
         [buffer didModifyRange:(Range){0, 16384}];
         id queue = [dev newCommandQueue];
         id event = argv[1][1] == 'E' ? [dev newEvent] : 0;
+        id fence = argv[1][1] == 'S' ? [dev newFence] : 0;
+        if (argv[1][1] == 'S') {
+            if (!fence || [fence device] != dev || ![dev respondsToSelector:@selector(newFence)])
+                return 201;
+            id label = str("private label");
+            [fence setLabel:label];
+            if ([fence label] != label) return 202;
+        }
         const Size target = (1UL << 33) + 9;
         if (argv[1][1] == 'E' && (!event || [event device] != dev)) return 27;
         id cmd = [queue commandBuffer];
@@ -1441,13 +1453,23 @@ int main(int argc, const char **argv) {
         [enc setComputePipelineState:pso];
         [enc setBuffer:buffer offset:0 atIndex:0];
         [enc dispatchThreadgroups:(Grid){64,1,1} threadsPerThreadgroup:(Grid){64,1,1}];
+        if (fence) {
+            if (![enc respondsToSelector:@selector(updateFence:)] ||
+                [enc respondsToSelector:@selector(waitForFence:beforeStages:)]) return 203;
+            [enc updateFence:fence];
+        }
         [enc endEncoding];
         if (event) {
             [cmd encodeSignalEvent:event value:target];
             [cmd encodeWaitForEvent:event value:target];
         }
         id blit = [cmd blitCommandEncoder];
+        if (fence) {
+            if (![blit respondsToSelector:@selector(waitForFence:)]) return 204;
+            [blit waitForFence:fence];
+        }
         [blit synchronizeResource:buffer];
+        if (fence) [blit updateFence:fence];
         [blit endEncoding];
         [cmd commit];
         [cmd waitUntilScheduled];
@@ -1458,7 +1480,7 @@ int main(int argc, const char **argv) {
 
         // Modify one CPU range after encoding. The second submit should
         // upload only these four bytes before the dispatch.
-        if (event) {
+        if (event || fence) {
             [queue release];
             queue = [dev newCommandQueue];
         }
@@ -1469,6 +1491,10 @@ int main(int argc, const char **argv) {
             [event release]; // The pending command retains the event.
         }
         enc = [cmd computeCommandEncoder];
+        if (fence) {
+            [enc waitForFence:fence];
+            [fence release]; // Last guest reference. The second command owns the wait.
+        }
         [enc setComputePipelineState:pso];
         [enc setBuffer:buffer offset:0 atIndex:0];
         [enc dispatchThreadgroups:(Grid){64,1,1} threadsPerThreadgroup:(Grid){64,1,1}];

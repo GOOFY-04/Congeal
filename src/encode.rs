@@ -282,6 +282,19 @@ fn record(
             _ => return Err("wrong command in compute encoder".into()),
         },
         Active::R(g) => match op {
+            WaitFence | SignalFence => {
+                // The runtime orders the entire pass. Accept the vertex and
+                // fragment stages supported by this front end.
+                if !(1..=3).contains(&a[0]) {
+                    return Err("invalid render fence stages".into());
+                }
+                let fence = resource!(Fence, r.a);
+                if matches!(op, WaitFence) {
+                    g.wait_for_fence(fence)
+                } else {
+                    g.update_fence(fence)
+                }
+            }
             DepthState => {
                 let mut desc = rt::DepthStencilDescriptor::default();
                 desc.depth_compare_function = r.n(0)?.try_into().map_err(describe)?;

@@ -105,6 +105,12 @@ class RenderCommandEncoder final : public CommandEncoder {
 
   public:
     void setRenderPipelineState(RenderPipelineState *p) { emit(RMOp::UseRender, p); }
+    void waitForFence(Fence *f, RenderStages beforeStages) {
+        emit(RMOp::WaitFence, f).args[0] = beforeStages;
+    }
+    void updateFence(Fence *f, RenderStages afterStages) {
+        emit(RMOp::SignalFence, f).args[0] = afterStages;
+    }
     void setVertexBuffer(Buffer *b, UInteger off, UInteger i) {
         emit(RMOp::VertexBuffer, b, nullptr, i).args[0] = off;
     }

@@ -5,7 +5,7 @@ and the values of hardware capability queries. Never try a send as a probe.
 """
 from encoder_abi import (BINDINGS, BINDING_RANGES, BUFFERS, BYTES, CMD, COMMAND_TIMES,
                          COMPUTE, DEBUG_GROUPS, ENC, ENCODER_MARKERS, INDEXED, INDEXED_INDIRECT,
-                         INDIRECT, OFFSETS)
+                         INDIRECT, OFFSETS, PASS_FENCES, RENDER_FENCES)
 from metal_abi import BLIT, COPY_IMAGE, DOWNLOAD, UPLOAD
 from metal_device import ZERO_QUERIES
 from pipeline_abi import ARRAYS, BOOL_FIELDS, DEFAULTS, PIPELINE
@@ -19,7 +19,7 @@ FILE_LOADERS = frozenset("""
 METHODS = {
     'MTLDevice': ZERO_QUERIES.union("""
         name registryID supportsTextureSampleCount: maxBufferLength recommendedMaxWorkingSetSize
-        currentAllocatedSize newCommandQueue newEvent newHeapWithDescriptor:
+        currentAllocatedSize newCommandQueue newEvent newFence newHeapWithDescriptor:
         newBufferWithLength:options: newBufferWithBytes:length:options:
         newBufferWithBytesNoCopy:length:options:deallocator: newTextureWithDescriptor:
         heapTextureSizeAndAlignWithDescriptor: heapBufferSizeAndAlignWithLength:options:
@@ -36,6 +36,7 @@ METHODS = {
     'MTLFunctionConstantValues': {'init', 'reset', 'setConstantValue:type:atIndex:',
                                   'setConstantValue:type:withName:', 'setConstantValues:type:withRange:'},
     'MTLEvent': {'device'},
+    'MTLFence': {'device'},
     'MTLCommandQueue': {'commandBuffer', 'device'},
     CMD: set(COMMAND_TIMES).union("""
         device commandQueue retainedReferences
@@ -87,6 +88,7 @@ for selector, (_, _, _, compute) in BINDING_RANGES.items():
 METHODS[CMD].update(DEBUG_GROUPS)
 for encoder in (BLIT, COMPUTE, ENC):
     METHODS[encoder].update(ENCODER_MARKERS)
+    METHODS[encoder].update(RENDER_FENCES if encoder == ENC else PASS_FENCES)
 
 for descriptor, fields in DEFAULTS.items():
     properties = METHODS.setdefault(descriptor, {'init'})

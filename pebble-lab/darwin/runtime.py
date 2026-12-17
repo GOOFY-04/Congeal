@@ -339,6 +339,7 @@ class Darwin:
             if ob[0]=='MTLBuffer' and self.metal_abi:self.metal_abi.release_buffer(p)
             if ob[0]=='MTLHeap' and self.metal_abi:self.metal_abi.release_heap(p)
             if ob[0]=='MTLEvent' and self.encoder:self.encoder.release_event(p)
+            if ob[0]=='MTLFence' and self.encoder:self.encoder.release_fence(p)
             if ob[0]=='MTLCommandBuffer' and self.encoder:self.encoder.release_command(p,ob[1])
             if ob[0]=='OS_dispatch_data' and ob[1]:self.extension.dispatch_data.destroy(ob[1])
             if self.pipeline and ob[0].startswith('MTL'):

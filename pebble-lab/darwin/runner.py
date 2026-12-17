@@ -155,6 +155,8 @@ def counters(vm):
         directInvocations=enc.direct_invocations, indirectGridDispatches=enc.indirect_grids,
         cpuEncodedIndirectDispatches=enc.indirect_dispatches,
         metalEvents=enc.event_count, eventSignals=enc.event_signals, eventWaits=enc.event_waits,
+        metalFences=enc.fence_count, fenceUpdates=enc.fence_updates, fenceWaits=enc.fence_waits,
+        liveFences=len(enc.fences),
         draws=enc.completed_draws, presents=enc.presented,
         textureViews=metal.texture_views_created, peakTextureViews=metal.peak_texture_views,
         linearTextures=metal.linear_created, linearWritesBytes=metal.linear_written,

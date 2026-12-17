@@ -68,10 +68,12 @@ int main(int argc, char **argv) {
         auto indices = own(device->newBuffer(index, sizeof index, MTL::ResourceStorageModeShared));
 
         auto cmd = queue->commandBuffer();
+        auto fence = own(device->newFence());
         auto c = cmd->computeCommandEncoder();
         c->setComputePipelineState(kernel.get());
         c->setBuffer(args.get(), 0, 0);
         c->dispatchThreadgroups({1, 1, 1}, {1, 1, 1});
+        c->updateFence(fence.get());
         c->endEncoding();
         auto pass = MTL::RenderPassDescriptor::renderPassDescriptor();
         auto color = pass->colorAttachments()->object(0);
@@ -80,12 +82,15 @@ int main(int argc, char **argv) {
         color->setClearColor({0, 0, 0, 1});
         color->setStoreAction(MTL::StoreActionStore);
         auto draw = cmd->renderCommandEncoder(pass);
+        draw->waitForFence(fence.get(), MTL::RenderStageVertex);
         draw->setRenderPipelineState(pipeline.get());
         draw->drawPrimitives(MTL::PrimitiveTypeTriangle, args.get(), 16);
         draw->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle, MTL::IndexTypeUInt16, indices.get(),
                                     2, args.get(), 32);
+        draw->updateFence(fence.get(), MTL::RenderStageVertex | MTL::RenderStageFragment);
         draw->endEncoding();
         auto read = cmd->blitCommandEncoder();
+        read->waitForFence(fence.get());
         read->copyFromTexture(target.get(), 0, 0, {0, 0, 0}, {w, h, 1}, result.get(), 0, w * 4, 0);
         read->endEncoding();
         if (cmd->kernelStartTime() || cmd->kernelEndTime() || cmd->GPUStartTime() || cmd->GPUEndTime())

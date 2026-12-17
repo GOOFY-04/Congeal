@@ -110,7 +110,7 @@ def run(gpu, native=False, backend=None):
                 (['--cli'], 'TMacro', 0), (['--cli'], 'TCache', 0), ([], 'TCache', 0),
                 (['--cli'], 'TDescriptor', 0), (['--cli'], 'TPipeline', 0),
                 (['--cli'], 'TQueue', 0), ([], 'TQueue', 0), (['--cli'], 'TOnce', 0),
-                (['--cli'], 'TYApply', 0))):
+                (['--cli'], 'TYApply', 0), (['--cli'], 'TSync', 0), ([], 'TSync', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--profile-blocks'] if arg == 'TBundle' else []),
@@ -122,7 +122,7 @@ def run(gpu, native=False, backend=None):
                        '--large-mib', '513',
                        *(['--grid-runs'] if arg == 'TReduce' else []),
                        *(['--digest-records'] if arg == 'TEvent' and entry else
-                         ['--digest-transfers'] if arg == 'TCache' or (arg in ('TBundle', 'TReduce', 'TMacro') and entry) else
+                        ['--digest-transfers'] if arg == 'TCache' or (arg in ('TBundle', 'TReduce', 'TMacro', 'TSync') and entry) else
                          ['--digest-readbacks'] if entry or arg == 'TQueue' else []),
                        '--report', str(report), '--gpu', gpu, '--timeout', '90', *entry, str(APP), '--', arg]
             env = dict(os.environ, CONGEAL_PRIVATE_TEST='marker')
@@ -284,6 +284,8 @@ def run(gpu, native=False, backend=None):
             check(worker['device'] and worker['outputBytes'] and not worker['errorBytes'], 'unexpected output')
             event_counts = tuple(worker[k] for k in ('metalEvents', 'eventSignals', 'eventWaits'))
             check(event_counts == ((1,2,2) if arg == 'TEvent' else (0,0,0)), 'invalid event counters')
+            fence_counts = tuple(worker[k] for k in ('metalFences', 'fenceUpdates', 'fenceWaits', 'liveFences'))
+            check(fence_counts == ((1,2,2,0) if arg == 'TSync' else (0,0,0,0)), 'invalid fence counters')
             last = worker['checkpoints'][-1]
             check(0 < last['guestBlockVisits'] <= worker['guestBlockVisits']
                   and all(a['guestBlockVisits'] <= b['guestBlockVisits'] for a, b in zip(
@@ -341,7 +343,7 @@ def run(gpu, native=False, backend=None):
     print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, '
           'direct, indirect, macro variants, function descriptors, deferred compilation callbacks, '
           'Dispatch queues, groups, barriers, apply, Swift once, cache reuse and eviction, partial groups, reduction orders, '
-          'GPU timestamps, events and textures')
+          'GPU timestamps, fences, events and textures')
 
 
 if __name__ == '__main__':

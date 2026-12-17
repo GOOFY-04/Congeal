@@ -33,6 +33,9 @@ COMMAND_TIMES = ('kernelStartTime', 'kernelEndTime', 'GPUStartTime', 'GPUEndTime
 DEBUG_GROUPS = ('pushDebugGroup:', 'popDebugGroup')
 ENCODER_MARKERS = DEBUG_GROUPS + ('insertDebugSignpost:',)
 EVENT = 'MTLEvent'
+FENCE = 'MTLFence'
+PASS_FENCES = ('waitForFence:', 'updateFence:')
+RENDER_FENCES = ('waitForFence:beforeStages:', 'updateFence:afterStages:')
 DRAWABLE = 'CAMetalDrawable'
 VIEWS = ('MTKView', '_TtC6Pebble8GameView', 'Pebble.GameView')
 
@@ -112,6 +115,8 @@ class EncoderABI:
         self.last = {}
         self.active = {}
         self.events = {}
+        self.fences = {}
+        self.fence_count = self.fence_updates = self.fence_waits = 0
         self.event_signals = self.event_waits = self.event_count = 0
         self.debug_groups = self.debug_signposts = self.debug_peak = 0
         self.frame = None
@@ -146,6 +151,46 @@ class EncoderABI:
             self._discard(view)
         for ptr in list(self.events):
             self.release_event(ptr)
+        for ptr in list(self.fences):
+            self.release_fence(ptr)
+
+    def _new_fence(self, device, native):
+        vm = self.vm
+        vm.metal_abi._bind()
+        handle = vm.metal.checked(vm.metal_abi.lib.rm_object(native, 2, 0))
+        try:
+            ptr = vm.obj(FENCE, dict(device=device))
+            vm.ref(device, 1)
+            self.fences[ptr] = handle
+            self.fence_count += 1
+            return ptr
+        except BaseException:
+            vm.metal.destroy(handle)
+            raise
+
+    def release_fence(self, ptr):
+        handle = self.fences.pop(ptr, None)
+        if handle:
+            self.vm.metal.destroy(handle)
+            self.vm.ref(self.vm.handle(ptr, FENCE)['device'], -1)
+
+    def encode_fence(self, cmd, state, op, args):
+        require(state['encoder'] and not state['status'] and cmd in self.active, 'inactive fence encoder')
+        require(len(state['records']) < 65535, 'too many fence records')
+        ptr = args[0]
+        require(ptr in self.fences and self.vm.handle(ptr, FENCE)['device'] == state['device'],
+                'wrong Metal fence device')
+        stages = 0
+        if op in RENDER_FENCES:
+            stages = args[1]
+            require(stages in (1, 2, 3), 'unsupported render fence stages')
+        else:
+            require(op in PASS_FENCES, 'invalid fence selector')
+        self._hold(cmd, ptr)
+        record = Record(op=39 if op.startswith('wait') else 40, a=self.fences[ptr])
+        record.args[0] = stages
+        state['records'].append(record)
+        return 0
 
     def _new_event(self, device, native):
         vm = self.vm
@@ -787,6 +832,10 @@ class EncoderABI:
             elif op == 20:
                 self.indirect_grids += 1
             else:
+                if op == 39:
+                    self.fence_waits += 1
+                elif op == 40:
+                    self.fence_updates += 1
                 continue
             self.completed_dispatches += 1
 
@@ -902,7 +951,9 @@ class EncoderABI:
         kind, value, _ = obj
         if kind == 'MTLDevice' and op == 'newEvent':
             return self._new_event(p, value)
-        if kind == EVENT and op == 'device':
+        if kind == 'MTLDevice' and op == 'newFence':
+            return self._new_fence(p, value)
+        if kind in (EVENT, FENCE) and op == 'device':
             return value['device']
         if kind in (indirect_compute.COMMAND, indirect_compute.ICB, 'MTLDevice'):
             reply = indirect_compute.message(self.vm, p, kind, value, op, args)
@@ -1032,6 +1083,8 @@ class EncoderABI:
             if op == 'device':
                 return state['device']
             require(state['encoder'] == p, 'render encoder no longer active')
+            if op in (PASS_FENCES if kind == COMPUTE else RENDER_FENCES):
+                return self.encode_fence(value, state, op, args)
             if op in ENCODER_MARKERS:
                 return self.debug_marker(state, op, args)
             if op == 'endEncoding':

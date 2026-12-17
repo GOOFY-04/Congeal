@@ -733,6 +733,8 @@ class MetalABI:
         vm = self.vm
         state = vm.handle(cmd, 'MTLCommandBuffer')
         require(state['encoder'] == receiver and not state['status'], 'inactive blit encoder')
+        if op in ('waitForFence:', 'updateFence:'):
+            return vm.encoder.encode_fence(cmd, state, op, args)
         if op in ('pushDebugGroup:', 'popDebugGroup', 'insertDebugSignpost:'):
             return vm.encoder.debug_marker(state, op, args)
         records = state['records']
