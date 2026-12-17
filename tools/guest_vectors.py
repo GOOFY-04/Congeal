@@ -128,6 +128,23 @@ def patch(root):
     h += 'DEF_HELPER_FLAGS_5(congeal_order_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)\n'
     h += 'DEF_HELPER_FLAGS_2(congeal_index_s, TCG_CALL_NO_RWG, void, env, i64)\n'
     h += 'DEF_HELPER_FLAGS_3(congeal_frint_s, TCG_CALL_NO_RWG, f32, f32, ptr, i32)\n'
+    h += 'DEF_HELPER_FLAGS_4(congeal_cvt_w_s, TCG_CALL_NO_RWG, i32, f32, ptr, i32, i32)\n'
+    # FCVT with an explicit mode need not write the shared FPCR state.
+    # Scaled inputs, X destinations, other widths and SIMD keep their paths.
+    t = insert(t, 'handle_fpfpcvt', '        gen_helper_set_rmode(', '''        if (type == 0 && !sf && scale == 64) {
+            TCGv_i32 sign = tcg_const_i32(tcg_ctx, is_signed);
+            TCGv_i32 dest = tcg_temp_new_i32(tcg_ctx);
+            tcg_single = read_fp_sreg(s, rn);
+            gen_helper_congeal_cvt_w_s(tcg_ctx, dest, tcg_single, tcg_fpstatus, tcg_rmode, sign);
+            tcg_gen_extu_i32_i64(tcg_ctx, tcg_int, dest);
+            tcg_temp_free_i32(tcg_ctx, dest);
+            tcg_temp_free_i32(tcg_ctx, sign);
+            tcg_temp_free_i32(tcg_ctx, tcg_single);
+            tcg_temp_free_i32(tcg_ctx, tcg_rmode);
+            tcg_temp_free_i32(tcg_ctx, tcg_shift);
+            tcg_temp_free_ptr(tcg_ctx, tcg_fpstatus);
+            return;
+        }''')
     # Pass the explicit rounding mode to one call. Current-mode FRINTI
     # and exact FRINTX keep their original control and exception behavior.
     t = insert(t, 'handle_fp_1src_single', '    if (rmode >= 0) {', '''    if (rmode >= 0 && gen_fpst == gen_helper_rints) {

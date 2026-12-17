@@ -98,26 +98,57 @@ float32 HELPER(vfp_uqtos)(uint64_t value, uint32_t shift, void *fp)
     return uint64_to_float32_scalbn(value, -shift, fp);
 }
 
+/* Unscaled FCVT{N,P,M,Z,A}{S,U} Wd, Sn. Keep the rounding mode local.
+ * Negative unsigned operands, saturation and exceptional values go through
+ * the pinned helper so invalid still takes precedence over inexact. */
+uint32_t HELPER(congeal_cvt_w_s)(float32 value, void *status, uint32_t mode,
+                                 uint32_t is_signed)
+{
+    float_status *fp = status;
+    uint32_t mag = value & 0x7fffffffu;
+    bool negative = value >> 31;
+    if (!mag) {
+        return 0;
+    }
+    if (mag >= 0x00800000u && (is_signed ? mag < 0x4f000000u
+                                           : value < 0x4f800000u)) {
+        unsigned exponent = mag >> 23;
+        uint32_t bits = (mag & 0x7fffffu) | 0x800000u;
+        uint32_t integer;
+        if (exponent >= 150) {
+            integer = bits << (exponent - 150);
+        } else {
+            unsigned drop = exponent < 127 ? 24 : 150 - exponent;
+            integer = bits >> drop;
+            uint32_t tail = bits - (integer << drop);
+            if (tail) {
+                float_raise(float_flag_inexact, fp);
+                bool up = negative ? mode == float_round_down : mode == float_round_up;
+                if (exponent >= 126 &&
+                    (mode == float_round_nearest_even || mode == float_round_ties_away)) {
+                    uint32_t half = 1u << (drop - 1);
+                    up = tail > half || (tail == half &&
+                         (mode == float_round_ties_away || (integer & 1u)));
+                }
+                integer += up;
+            }
+        }
+        return negative ? 0u - integer : integer;
+    }
+    if (float32_is_any_nan(value)) {
+        float_raise(float_flag_invalid, fp);
+        return 0;
+    }
+    return is_signed ? (uint32_t)float32_to_int32_scalbn(value, mode, 0, fp)
+                     : float32_to_uint32_scalbn(value, mode, 0, fp);
+}
+
 uint32_t HELPER(vfp_tosls)(float32 value, uint32_t shift, void *status)
 {
     float_status *fp = status;
     int mode = get_float_rounding_mode(fp);
-    uint32_t mag = value & 0x7fffffffu;
-    if (!shift && congeal_ordered32(mag) && mag < 0x4b800000u &&
-        (mode == float_round_to_zero || mode == float_round_down)) {
-        /* The range restriction keeps the integer part below 2^24. */
-        unsigned exponent = mag >> 23;
-        unsigned drop = exponent < 127 ? 24 : 150 - exponent;
-        uint32_t bits = mag ? (mag & 0x7fffffu) | 0x800000u : 0;
-        uint32_t integer = bits >> drop;
-        bool fractional = bits != (integer << drop);
-        if (!fractional || (fp->float_exception_flags & float_flag_inexact)) {
-            if (value >> 31) {
-                integer += fractional && mode == float_round_down;
-                return 0u - integer;
-            }
-            return integer;
-        }
+    if (!shift && (mode == float_round_to_zero || mode == float_round_down)) {
+        return HELPER(congeal_cvt_w_s)(value, fp, mode, true);
     }
     if (float32_is_any_nan(value)) {
         float_raise(float_flag_invalid, fp);
