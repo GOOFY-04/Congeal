@@ -42,6 +42,7 @@ ATTR = 'MTLVertexAttributeDescriptor'
 LAYOUT = 'MTLVertexBufferLayoutDescriptor'
 
 DEFAULTS = {
+    'MTLCommandBufferDescriptor': dict(retainedReferences=1, errorOptions=0),
     'MTLFunctionDescriptor': dict(name=0, specializedName=0, constantValues=0, options=0),
     'MTLIndirectCommandBufferDescriptor': dict(commandTypes=0, inheritBuffers=0,
                                              inheritPipelineState=0, maxKernelBufferBindCount=0),
@@ -82,7 +83,7 @@ REFERENCES = {'stageInputDescriptor':'MTLStageInputOutputDescriptor',
 BOOL_FIELDS = {'threadGroupSizeIsMultipleOfThreadExecutionWidth',
                'blendingEnabled', 'depthWriteEnabled', 'rasterizationEnabled',
                'alphaToCoverageEnabled', 'alphaToOneEnabled', 'supportIndirectCommandBuffers',
-               'inheritPipelineState', 'inheritBuffers'}
+               'inheritPipelineState', 'inheritBuffers', 'retainedReferences'}
 
 
 def launch_key(vm, fn, constant, limits):

@@ -111,7 +111,8 @@ def run(gpu, native=False, backend=None):
                 (['--cli'], 'TDescriptor', 0), (['--cli'], 'TPipeline', 0),
                 (['--cli'], 'TQueue', 0), ([], 'TQueue', 0), (['--cli'], 'TOnce', 0),
                 (['--cli'], 'TYApply', 0), (['--cli'], 'TSync', 0), ([], 'TSync', 0),
-                (['--cli'], 'THost', 0), ([], 'THost', 0))):
+                (['--cli'], 'THost', 0), ([], 'THost', 0),
+                (['--cli'], 'TNarrow', 0), ([], 'TNarrow', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--profile-blocks'] if arg == 'TBundle' else []),
@@ -123,7 +124,7 @@ def run(gpu, native=False, backend=None):
                        '--large-mib', '513',
                        *(['--grid-runs'] if arg == 'TReduce' else []),
                        *(['--digest-records'] if arg == 'TEvent' and entry else
-                        ['--digest-transfers'] if arg == 'TCache' or (arg in ('TBundle', 'TReduce', 'TMacro', 'TSync', 'THost') and entry) else
+                        ['--digest-transfers'] if arg == 'TCache' or (arg in ('TBundle', 'TReduce', 'TMacro', 'TSync', 'THost', 'TNarrow') and entry) else
                          ['--digest-readbacks'] if entry or arg == 'TQueue' else []),
                        '--report', str(report), '--gpu', gpu, '--timeout', '90', *entry, str(APP), '--', arg]
             env = dict(os.environ, CONGEAL_PRIVATE_TEST='marker')
@@ -284,6 +285,11 @@ def run(gpu, native=False, backend=None):
                 check(worker[key] == value, 'unexpected counter ' + key)
             check(worker['device'] and worker['outputBytes'] and not worker['errorBytes'], 'unexpected output')
             event_counts = tuple(worker[k] for k in ('metalEvents', 'eventSignals', 'eventWaits'))
+            queues = 2 if arg in ('TEvent', 'TSync', 'THost') else 1
+            check(worker['commandQueues'] == worker['backendCommandQueues'] == queues
+                  and not worker['liveCommandQueues'], 'unexpected Metal queue lifetime')
+            queue_counts = tuple(worker[k] for k in ('commandQueueWaits', 'unretainedCommandBuffers'))
+            check(queue_counts == ((2,3) if arg == 'TNarrow' else (0,0)), 'invalid queue capacity or ownership')
             check(event_counts == {'TEvent': (1,2,2), 'THost': (2,2,1)}.get(arg, (0,0,0)),
                   'invalid event counters')
             shared_counts = tuple(worker[k] for k in ('sharedEvents', 'hostEventSignals', 'hostEventWaits',
@@ -351,7 +357,7 @@ def run(gpu, native=False, backend=None):
     print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, '
           'direct, indirect, macro variants, function descriptors, deferred compilation callbacks, '
           'Dispatch queues, groups, barriers, apply, Swift once, cache reuse and eviction, partial groups, reduction orders, '
-          'GPU timestamps, fences, events and textures')
+          'GPU timestamps, fences, shared events, limited command queues, unretained buffers and textures')
 
 
 if __name__ == '__main__':

@@ -21,6 +21,7 @@ METHODS = {
     'MTLDevice': ZERO_QUERIES.union("""
         name registryID supportsTextureSampleCount: maxBufferLength recommendedMaxWorkingSetSize
         currentAllocatedSize newCommandQueue newEvent newFence newHeapWithDescriptor:
+        newCommandQueueWithMaxCommandBufferCount:
         newBufferWithLength:options: newBufferWithBytes:length:options:
         newBufferWithBytesNoCopy:length:options:deallocator: newTextureWithDescriptor:
         heapTextureSizeAndAlignWithDescriptor: heapBufferSizeAndAlignWithLength:options:
@@ -38,9 +39,10 @@ METHODS = {
                                   'setConstantValue:type:withName:', 'setConstantValues:type:withRange:'},
     'MTLEvent': {'device'},
     'MTLFence': {'device'},
-    'MTLCommandQueue': {'commandBuffer', 'device'},
+    'MTLCommandQueue': {'commandBuffer', 'device', 'commandBufferWithDescriptor:',
+                        'commandBufferWithUnretainedReferences'},
     CMD: set(COMMAND_TIMES).union("""
-        device commandQueue retainedReferences
+        device commandQueue retainedReferences errorOptions
         encodeSignalEvent:value: encodeWaitForEvent:value: computeCommandEncoder
         computeCommandEncoderWithDispatchType: blitCommandEncoder renderCommandEncoderWithDescriptor:
         addScheduledHandler: addCompletedHandler: presentDrawable: commit

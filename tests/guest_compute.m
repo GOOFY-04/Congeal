@@ -185,6 +185,14 @@ __attribute__((objc_root_class))
 @end
 
 __attribute__((objc_root_class))
+@interface MTLCommandBufferDescriptor
++ (id)new;
+- (void)setRetainedReferences:(signed char)retain;
+- (void)setErrorOptions:(Size)options;
+- (Size)errorOptions;
+@end
+
+__attribute__((objc_root_class))
 @interface MTLIndirectCommandBufferDescriptor
 + (id)new;
 - (void)setCommandTypes:(Size)mask;
@@ -244,6 +252,9 @@ __attribute__((objc_root_class))
 - (id)newComputePipelineStateWithFunction:(id)fn options:(Size)flags
                                reflection:(id *)reflection error:(id *)error;
 - (id)newCommandQueue;
+- (id)newCommandQueueWithMaxCommandBufferCount:(Size)limit;
+- (id)commandBufferWithDescriptor:(id)descriptor;
+- (id)commandBufferWithUnretainedReferences;
 - (id)newEvent;
 - (id)newSharedEvent;
 - (Size)signaledValue;
@@ -1235,6 +1246,31 @@ static id memory_library(id dev, id file, int transfer, id *error) {
 
 // Both handlers capture a strong object. Dropping the buffer before commit
 // must dispose the captures and encoded resources without invoking either.
+static int limited_queue(id queue, id serial) {
+    id started = dispatch_semaphore_create(0);
+    id acquired = dispatch_semaphore_create(0);
+    __block int valid = 0;
+    @autoreleasepool {
+        id abandoned = [queue commandBuffer];
+        if (![abandoned retainedReferences]) return 214;
+        dispatch_async(serial, ^{
+            dispatch_semaphore_signal(started);
+            id next = [queue commandBufferWithUnretainedReferences];
+            if ([next commandQueue] == queue && ![next retainedReferences]) ++valid;
+            dispatch_semaphore_signal(acquired);
+        });
+        if (dispatch_semaphore_wait(started, dispatch_time(0, 2000000000l)) ||
+            !dispatch_semaphore_wait(acquired, dispatch_time(0, 2000000))) return 215;
+    }
+    // Dropping the first command should return capacity to the waiting
+    // worker. Its own autorelease pool drops the second, also uncommitted.
+    if (dispatch_semaphore_wait(acquired, dispatch_time(0, 2000000000l))) return 216;
+    dispatch_sync(serial, ^{});
+    dispatch_release(started);
+    dispatch_release(acquired);
+    return valid == 1 ? 0 : 217;
+}
+
 static int abandoned_command(id dev) {
     id captured = [dev newBufferWithLength:64 options:0];
     if (!captured || [captured retainCount] != 1) return 122;
@@ -1447,7 +1483,8 @@ int main(int argc, const char **argv) {
         if (!buffer || [buffer contents] != mem || [buffer storageMode] != 1) return 21;
         a[0] = 7;
         [buffer didModifyRange:(Range){0, 16384}];
-        id queue = [dev newCommandQueue];
+        int limited = argv[1][1] == 'N';
+        id queue = limited ? [dev newCommandQueueWithMaxCommandBufferCount:1] : [dev newCommandQueue];
         id event = argv[1][1] == 'E' ? [dev newEvent] : 0;
         id shared = argv[1][1] == 'H' ? [dev newSharedEvent] : 0;
         id fence = argv[1][1] == 'S' ? [dev newFence] : 0;
@@ -1460,8 +1497,30 @@ int main(int argc, const char **argv) {
         }
         const Size target = (1UL << 33) + 9;
         if (argv[1][1] == 'E' && (!event || [event device] != dev)) return 27;
-        id cmd = [queue commandBuffer];
-        id listener = 0, serial = 0;
+        id cmd, listener = 0, serial = 0;
+        __block unsigned acquired = 0;
+        if (limited) {
+            if (!queue || ![dev respondsToSelector:@selector(newCommandQueueWithMaxCommandBufferCount:)] ||
+                ![queue respondsToSelector:@selector(commandBufferWithDescriptor:)] ||
+                ![queue respondsToSelector:@selector(commandBufferWithUnretainedReferences)]) return 218;
+            serial = dispatch_queue_create("queue capacity", 0);
+            int result = limited_queue(queue, serial);
+            if (result) return result;
+            id config = [MTLCommandBufferDescriptor new];
+            if (![config retainedReferences] || [config errorOptions]) return 219;
+            [config setRetainedReferences:0];
+            [config setErrorOptions:0];
+            cmd = [queue commandBufferWithDescriptor:config];
+            [config setRetainedReferences:1];
+            [config release];
+            if (!cmd || [cmd retainedReferences] || [cmd errorOptions]) return 220;
+            dispatch_async(serial, ^{
+                id pending = [queue commandBuffer];
+                if ([pending retainedReferences] && [pending commandQueue] == queue) ++acquired;
+            });
+            usleep(2000);
+            if (acquired) return 221;
+        } else cmd = [queue commandBuffer];
         __block unsigned notices = 0;
         if (argv[1][1] == 'H') {
             if (!shared || [shared device] != dev || [shared signaledValue] ||
@@ -1522,11 +1581,17 @@ int main(int argc, const char **argv) {
         if (fence) [blit updateFence:fence];
         [blit endEncoding];
         if (shared) [cmd encodeSignalEvent:shared value:target];
+        if (limited && ([buffer retainCount] != 1 || [pso retainCount] != 1)) return 222;
         [cmd commit];
         [cmd waitUntilScheduled];
         [cmd waitUntilCompleted];
         if (!timed(cmd, before)) return 29;
         if (a[0] != 38 || callbacks != 0) return 22;
+        if (limited) {
+            dispatch_sync(serial, ^{});
+            dispatch_release(serial);
+            if (acquired != 1 || [buffer retainCount] != 1) return 223;
+        }
         if (shared) {
             if (![shared waitUntilSignaledValue:target+1 timeoutMS:5000] || notices != 2) return 210;
             dispatch_async(serial, ^{
@@ -1551,7 +1616,8 @@ int main(int argc, const char **argv) {
             [queue release];
             queue = [dev newCommandQueue];
         }
-        cmd = [queue commandBuffer];
+        cmd = limited ? [queue commandBufferWithUnretainedReferences] : [queue commandBuffer];
+        if (limited && [cmd retainedReferences]) return 224;
         if (event) {
             [cmd encodeSignalEvent:event value:target-1];
             [cmd encodeWaitForEvent:event value:target];

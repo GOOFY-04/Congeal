@@ -38,6 +38,7 @@ class Thread:
     result: int = 0
     joined: bool = False
     resume_value: int | None = None
+    resume_object: int = 0
     cancelstate: int = 0
     canceltype: int = 0
     specific: dict = field(default_factory=dict)
@@ -583,4 +584,8 @@ class Threads:
             if nxt.resume_value is not None:
                 uc.reg_write(X0, nxt.resume_value)
                 nxt.resume_value = None
+            if nxt.resume_object:
+                # Return into the requester's autorelease pool and ARC context.
+                uc.reg_write(X0, self.vm.autorelease(nxt.resume_object))
+                nxt.resume_object = 0
             pc = nxt.pc

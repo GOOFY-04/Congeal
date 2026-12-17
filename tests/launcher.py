@@ -1516,6 +1516,64 @@ class BindingRangeTests(unittest.TestCase):
         self.assertFalse(self.refs)
 
 
+class CommandQueueTests(unittest.TestCase):
+    def setUp(self):
+        self.refs = []
+        self.objects = {1: ['MTLDevice', 315, 1], 2: ['MTLBuffer', {}, 1]}
+        def make(kind, value):
+            ptr = max(self.objects) + 1
+            self.objects[ptr] = [kind, value, 1]
+            return ptr
+        def handle(ptr, kind):
+            self.assertEqual(self.objects[ptr][0], kind)
+            return self.objects[ptr][1]
+        self.vm = SimpleNamespace(obj=make, objects=self.objects, handle=handle, autorelease=lambda p: p,
+                                  ref=lambda p, d: self.refs.append((p,d)) or p, extension=None,
+                                  objc=SimpleNamespace(owned_arrays={}), metal_abi=SimpleNamespace(lib=None))
+        self.enc = EncoderABI(self.vm)
+
+    def test_unretained_resource_dies_before_commit(self):
+        queue = self.enc.queues.create(1, 1)
+        cmd = self.enc.send(queue, 'commandBufferWithUnretainedReferences', ())
+        self.enc._hold(cmd, 2)
+        self.assertNotIn((2,1), self.refs)
+        # Even replacing the resource by an identical one at the same
+        # address cannot make a previously recorded native handle valid.
+        old = self.objects.pop(2)
+        for replacement in (None, list(old)):
+            if replacement:
+                self.objects[2] = replacement
+            with self.assertRaisesRegex(ValueError, 'released before commit'):
+                self.enc.send(cmd, 'commit', ())
+        self.enc._cancel(cmd)
+        self.assertNotIn((2,-1), self.refs)
+        self.assertFalse(self.enc.borrowed)
+        self.assertFalse(self.enc.queues.commands)
+        self.assertEqual(self.enc.queues.queues[queue].active, 0)
+
+    def test_capacity_and_descriptor_validation_before_reservation(self):
+        for count in (0, -1, 1 << 32):
+            with self.assertRaisesRegex(ValueError, 'command buffer count'):
+                self.enc.send(1, 'newCommandQueueWithMaxCommandBufferCount:', (count,))
+        queue = self.enc.queues.create(1, 1)
+        config = dict(retainedReferences=1, errorOptions=1)
+        descriptor = self.vm.obj('MTLCommandBufferDescriptor', config)
+        with self.assertRaisesRegex(ValueError, 'extended command'):
+            self.enc.send(queue, 'commandBufferWithDescriptor:', (descriptor,))
+        self.assertFalse(self.enc.active)
+        config['errorOptions'] = 0
+        cmd = self.enc.send(queue, 'commandBufferWithDescriptor:', (descriptor,))
+        config['retainedReferences'] = 0
+        self.assertEqual(self.enc.send(cmd, 'retainedReferences', ()), 1)
+        self.enc._hold(cmd, 2)
+        self.enc._hold(cmd, 2)
+        with self.assertRaisesRegex(ValueError, 'no free buffer'):
+            self.enc.send(queue, 'commandBuffer', ())
+        self.enc._cancel(cmd)
+        self.assertEqual([d for p,d in self.refs if p == 2], [1,-1])
+        self.assertTrue(self.enc.send(queue, 'commandBuffer', ()))
+
+
 class EventTests(unittest.TestCase):
     def setUp(self):
         self.objects = {10: dict(device=1, completed=7), 11: dict(device=2, completed=3)}

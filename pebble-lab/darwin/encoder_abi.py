@@ -16,6 +16,7 @@ from image import require
 from metal_abi import Record, _completed, slices
 from readback import GRID_RUN_LIMIT, record_digests, record_widths
 import indirect_compute
+import command_queue
 import shared_event
 
 RENDERER = '_$s6Pebble13WorldRendererC'
@@ -115,6 +116,8 @@ class EncoderABI:
         self.vm = vm
         self.last = {}
         self.active = {}
+        self.borrowed = {}
+        self.queues = command_queue.CommandQueues(self)
         self.events = {}
         self.shared_events = set()
         self.shared_count = self.event_host_signals = self.event_host_waits = self.event_notifications = 0
@@ -156,6 +159,7 @@ class EncoderABI:
             self.release_event(ptr)
         for ptr in list(self.fences):
             self.release_fence(ptr)
+        self.queues.close()
 
     def _new_fence(self, device, native):
         vm = self.vm
@@ -288,10 +292,17 @@ class EncoderABI:
     def _hold(self, cmd, ptr):
         refs = self.active[cmd]
         if ptr not in refs:
-            refs.add(self.vm.ref(ptr, 1))
+            if cmd in self.borrowed:
+                # Preserve the guest object identity without extending its
+                # Metal lifetime. A recycled address must not pass validation.
+                self.borrowed[cmd][ptr] = self.vm.objects[ptr]
+                refs.add(ptr)
+            else:
+                refs.add(self.vm.ref(ptr, 1))
 
-    def _command(self, device, queue=0):
+    def _command(self, device, queue=0, retained=True):
         state = dict(device=device, commandQueue=queue, status=0, records=[], data=[], draws=[], encoder=0,
+                     retainedReferences=int(retained),
                      pipeline=0, textures={}, samplers={}, uniforms={}, buffers={},
                      targets=set(), present=0)
         cmd = self.vm.obj(CMD, state)
@@ -299,6 +310,8 @@ class EncoderABI:
             self.vm.objc.owned_arrays[cmd] = (self.vm.ref(queue, 1),)
         self.active[cmd] = set()
         self._hold(cmd, device)
+        if not retained:
+            self.borrowed[cmd] = {}
         return cmd
 
     def release_command(self, cmd, state):
@@ -859,6 +872,8 @@ class EncoderABI:
         # A command buffer may carry completion handlers and no encoders.
         require(not state['status'] and not state['encoder'], 'invalid render commit')
         require(not state.get('commandDebugDepth'), 'unclosed command debug group')
+        for ptr, obj in self.borrowed.get(cmd, {}).items():
+            require(vm.objects.get(ptr) is obj, 'unretained Metal resource released before commit')
         event_values = self._event_values(state)
         records, indirect_count = indirect_compute.expand(self, cmd, state)
         uploads, pending = vm.metal_abi.pending_uploads(self.active[cmd])
@@ -871,8 +886,7 @@ class EncoderABI:
         device = vm.handle(state['device'], 'MTLDevice')
         samples = []
         with ExitStack() as stack:
-            queue = vm.metal.checked(lib.rm_object(device, 1, 64))
-            stack.callback(vm.metal.destroy, queue)
+            queue = self.queues.native(state['commandQueue'], device, stack)
             for batch in compute_batches(records):
                 commands = uploads + batch if uploads else batch
                 raw = (Record * len(commands))(*commands)
@@ -968,6 +982,9 @@ class EncoderABI:
         if not obj:
             return NotImplemented
         kind, value, _ = obj
+        if kind == 'MTLDevice' and op in ('newCommandQueue', command_queue.NEW):
+            limit = args[0] if op == command_queue.NEW else command_queue.DEFAULT_COUNT
+            return self.queues.create(p, limit)
         if kind == 'MTLDevice' and op in ('newEvent', 'newSharedEvent'):
             return self._new_event(p, value, op == 'newSharedEvent')
         if kind == 'MTLDevice' and op == 'newFence':
@@ -995,8 +1012,8 @@ class EncoderABI:
         if kind == 'MTLCommandQueue':
             if op == 'device':
                 return value
-            if op == 'commandBuffer':
-                return self.vm.autorelease(self._command(value, p))
+            if op in ('commandBuffer', command_queue.BORROWED, command_queue.CONFIGURED):
+                return self.queues.buffer(p, op, args)
         if kind == 'Class' and value == PASS and op in ('renderPassDescriptor','new'):
             ptr = self._pass(self.vm.objc.alloc_instance(p))
             return self.vm.autorelease(ptr) if op=='renderPassDescriptor' else ptr
@@ -1060,7 +1077,9 @@ class EncoderABI:
             if op in ('device', 'commandQueue'):
                 return value[op]
             if op == 'retainedReferences':
-                return 1
+                return value['retainedReferences']
+            if op == 'errorOptions':
+                return 0
             if op in ('encodeSignalEvent:value:', 'encodeWaitForEvent:value:'):
                 return self._encode_event(p, value, *args[:2], op == 'encodeSignalEvent:value:')
             if op in ('computeCommandEncoder','computeCommandEncoderWithDispatchType:'):
@@ -1178,5 +1197,8 @@ class EncoderABI:
             return raw
 
     def _cancel(self, cmd):
+        self.queues.finish(cmd)
+        borrowed = self.borrowed.pop(cmd, ())
         for ptr in self.active.pop(cmd, ()):
-            self.vm.ref(ptr, -1)
+            if ptr not in borrowed:
+                self.vm.ref(ptr, -1)

@@ -89,9 +89,17 @@ In each of the two 6.7.1 cache runs, 631 out of 660 readbacks belonged to repeat
 
 A [controlled reduction test](../tests/guest_compute.m) uses the same 1,024 inputs, grid extent and compute pipeline with two threadgroup widths. It disables fast math and checks an integer result alongside a group sum. Pairing 2²⁴ with 1 before adding −2²⁴ loses the one in binary32. Cancelling the two large terms first preserves it. The [host reference](../tests/guest_bundle.py) rounds each addition to binary32 and checks the complete managed output. Only the group and full grid hashes change in the launch comparison. This illustrates a potential source of variation. It cannot attribute differences in a third-party workload.
 
+### Command queues and resource lifetime
+
+Each Objective-C queue lazily creates one backend queue and reuses it for subsequent submissions. The launcher defaults to 64 unfinished command buffers per queue. [Selecting a smaller or larger limit](https://developer.apple.com/documentation/metal/mtldevice/makecommandqueue%28maxcommandbuffercount%3A%29) affects guest recording as well as the backend. When full, the queue suspends the requesting guest thread until another command completes or an unsubmitted buffer is destroyed. Waiters receive slots in request order. GPU submission still runs synchronously on the host.
+
+By default a [command buffer](https://developer.apple.com/documentation/metal/mtlcommandqueue/makecommandbuffer%28%29) holds its resources through GPU completion. Use `commandBufferWithUnretainedReferences` or disable [retainedReferences](https://developer.apple.com/documentation/metal/mtlcommandbufferdescriptor/retainedreferences) on an `MTLCommandBufferDescriptor` to manage those lifetimes in the app. The launcher checks resource identity before submitting an unretained buffer. A missing or replaced resource stops the run. Only the default zero error options are supported.
+
+The `TNarrow` ARM64 test requests a one-buffer queue, verifies blocking and wakeup on both discard and completion, and submits two GPU passes through one native queue. The report counts guest and backend queues, waits, unretained buffers and remaining live queues.
+
 ### Binding multiple resources
 
-The Objective-C bridge accepts [buffer arrays](https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/setbuffers%28_%3Aoffsets%3Arange%3A%29), texture arrays and sampler arrays in compute, vertex and [fragment](https://developer.apple.com/documentation/metal/mtlrendercommandencoder/setfragmentbuffers%28_%3Aoffsets%3Arange%3A%29) stages. Each range uses the same recording path as individual bindings. A nil element clears its slot. The bridge reads the array when the guest encodes the command and holds live resources through submission. The compute encoder also accepts `useResources:count:usage:` for buffers and textures.
+The Objective-C bridge accepts [buffer arrays](https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/setbuffers%28_%3Aoffsets%3Arange%3A%29), texture arrays and sampler arrays in compute, vertex and [fragment](https://developer.apple.com/documentation/metal/mtlrendercommandencoder/setfragmentbuffers%28_%3Aoffsets%3Arange%3A%29) stages. Each range uses the same recording path as individual bindings. A nil element clears its slot. The bridge reads the array when the guest encodes the command and applies the command buffer's resource retention policy. The compute encoder also accepts `useResources:count:usage:` for buffers and textures.
 
 ### Reusing compute pipelines
 
