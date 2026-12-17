@@ -349,6 +349,28 @@ Revision `35e82a4` completed 34,550 dispatches in **388.000 seconds**. Windows s
 
 Compared with the earlier 128-entry run at `f5cd234`, all 3,291 uploads and 6,066 function sequences matched. Identical readbacks totaled 560 of 660. Both runs had 2,385 cache hits. The elapsed time exceeded the earlier 334.218 seconds. Differences in CPU engines, instrumentation and host activity prevent attributing this change to CPU selection.
 
+### Worker CPU time on 7.1.2
+
+Revision `a1eed67` completed 347,183 dispatches in **6,678.891 seconds** with the native import bridge, performance-core preference, the 128-entry pipeline cache and one linear storage override. The worker thread used 6,321.8125 seconds of CPU time. Its 23,517 timed GPU batches totaled 111.959 seconds within 147.549 seconds of synchronous backend time. The trace covers all dispatches. It recorded 3,238 cache hits across 6,821 compute pipeline requests.
+
+| Workload | Wall s | Worker thread CPU s | GPU s | Allocation calls | Native Objective-C calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Background Blur | 538.281 | 498.750 | 7.260 | 64,446 | 1,037,358 |
+| Face Tracking | 572.515 | 524.812 | 18.205 | 9,148,746 | 1,427,380 |
+| Super Resolution | 1,142.938 | 1,043.109 | 53.729 | 62,490 | 3,821,375 |
+| Horizon Detection | 132.547 | 117.859 | 3.455 | 4,923 | 80,585 |
+| Photo Filter | 334.031 | 316.391 | 5.276 | 6,844 | 97,346 |
+| Video Filter | 392.250 | 375.000 | 4.308 | 731,695 | 76,938 |
+| RAW | 83.281 | 71.953 | 3.531 | 4,246 | 99,362 |
+| Feature Matching | 582.500 | 561.953 | 3.690 | 440,920 | 297,941 |
+| Path Tracer | 270.547 | 257.281 | 2.201 | 4,669,694 | 58,086 |
+| Particle Physics | 1,524.297 | 1,489.875 | 3.543 | 1,612 | 772,896 |
+| Fluid Simulation | 1,087.594 | 1,055.109 | 6.761 | 12,819 | 1,288,030 |
+
+All 524,288 retained samples observed the highest performance class. The old fixed buffer dropped 16,126 more, including 16,095 during Fluid Simulation. Later revisions reuse sample storage at each checkpoint. This run took longer than the earlier 4,714.312-second pass. CPU selection, engine changes, instrumentation and other host work varied together.
+
+**The strict comparison with `dc20bcb` fails.** RAW used 3,586 dispatches instead of 3,626. A separate comparison by workload and output order checks byte sizes and offsets before counting identical data. It found 1,580 of 1,640 readbacks identical, including all 20 RAW buffers. Horizon Detection matched 20 of 60 and Particle Physics matched 0 of 20. This check cannot establish that the inputs or command streams were the same. Both runs ended at the disabled network step without a Geekbench score.
+
 ### Run the original command-line app
 
 Obtain your own macOS build from Primate Labs ([Geekbench 6](https://www.geekbench.com/legacy/), [Geekbench 7](https://www.geekbench.com/download/mac/)). Extract the complete bundle with its Resources directory. The example assumes it is in the working directory. Set `$app` to your copy of either version.

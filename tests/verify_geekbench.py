@@ -623,6 +623,33 @@ def compare_intervals(first, second):
     return rows
 
 
+def ordered_readbacks(first, second):
+    """A weaker output-only comparison for differing command streams.
+
+    Match by workload and readback ordinal. If any range differs, do not
+    continue matching the remaining buffers in that workload by position.
+    """
+    workers = comparable(first, second, require_counts=False)
+    if any(w.get('transferDigestsTruncated', True) or 'transferDigests' not in w for w in workers):
+        return []
+
+    def windows(report, proc):
+        for start, stop in stage_windows(report):
+            yield [(x['size'], x['offset'], x['sha256']) for x in proc['transferDigests']
+                   if x['direction'] == 'readback' and start['submissions'] < x['submission'] <= stop['submissions']]
+
+    result = []
+    for a, b, left, right in zip(first['check']['stages'], second['check']['stages'],
+                                  *map(windows, (first, second), workers), strict=True):
+        aligned = bool(left) and len(left) == len(right) and all(x[:2] == y[:2] for x, y in zip(left, right))
+        item = dict(workload=a['workload'], dispatches=[a['dispatches'], b['dispatches']],
+                    counts=[len(left), len(right)], aligned=aligned)
+        if aligned:
+            item.update(matches=sum(x == y for x, y in zip(left, right)), bytes=sum(x[0] for x in left))
+        result.append(item)
+    return result
+
+
 def compare_readbacks(first, second):
     """Compare two independently verified offline runs with the same inputs."""
     left, right = comparable(first, second)
@@ -925,6 +952,11 @@ def check_published_pair(data, other, doc):
     if indices[0] > indices[1]:
         indices.reverse()
         data, other = other, data
+    if data['check']['stages'] != other['check']['stages']:
+        rows = ordered_readbacks(data, other)
+        check(rows and doc.get('orderedOutputs') == dict(runs=indices, workloads=rows),
+              'no published ordered output comparison matches both reports')
+        return indices
     measured = measured_comparison(data, other, indices)
     check(any(key.startswith('comparison') and value == measured for key, value in doc.items()),
           'no published comparison matches both reports')
@@ -1004,6 +1036,11 @@ def main():
                    args.second_engine, args.second_native_bridge)
             if args.check_published:
                 print('Matched published comparison', check_published_pair(data, other, doc), flush=True)
+            if data['check']['stages'] != other['check']['stages']:
+                for row in ordered_readbacks(data, other):
+                    print(row['workload'], 'by output order only',
+                          f"{row['matches']}/{row['counts'][0]}" if row['aligned'] else 'incompatible ranges',
+                          flush=True)
             for row in compare_intervals(data, other):
                 if not row['aligned']:
                     print(row['workload'], 'readback intervals do not align', flush=True)

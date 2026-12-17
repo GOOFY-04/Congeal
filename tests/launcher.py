@@ -28,7 +28,7 @@ from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_FPCR as FPCR
 from geekbench import WORKLOADS, PARENT, INPUTS, summarize
 from verify_geekbench import (check_geometry, check_imports, check_profile, check_readbacks, check_transfers, compare_readbacks,
                               compare_grid_runs, compare_intervals, readback_repeats, record_comparison,
-                              transfer_comparison, verify_grid_runs,
+                              transfer_comparison, ordered_readbacks, verify_grid_runs,
                               workload_geometry, workload_profiles, workload_timings)
 from readback import GRID_RUN_LIMIT, record_digests, record_widths
 from libc_fast import _install_memory, _install_scanners
@@ -1337,6 +1337,21 @@ class BenchmarkTests(unittest.TestCase):
         rows = transfer_comparison(left, right)
         self.assertEqual(rows[0]['readbacks'], dict(matches=1, first=1, second=1))
         self.assertEqual(rows[1], dict(workload='b', differentDispatches=[2, 3]))
+        outputs = ordered_readbacks(left, right)
+        self.assertEqual(outputs[1], dict(workload='b', dispatches=[2, 3], counts=[1, 1], aligned=True,
+                                         matches=1, bytes=16))
+        self.assertEqual(len(outputs), 3)
+        changed = run(1)
+        worker = changed['execution']['processes'][1]
+        worker['transferDigests'][2]['sha256'] = 'f'*64
+        self.assertEqual(ordered_readbacks(left, changed)[1]['matches'], 0)
+        worker['transferDigests'][2]['offset'] = 1
+        self.assertNotIn('matches', ordered_readbacks(left, changed)[1])
+        worker['transferDigests'].pop(2)
+        self.assertFalse(ordered_readbacks(left, changed)[1]['aligned'])
+        self.assertTrue(ordered_readbacks(left, changed)[2]['aligned'])
+        worker['transferDigestsTruncated'] = True
+        self.assertEqual(ordered_readbacks(left, changed), [])
         self.assertEqual(rows[2]['readbacks'], dict(matches=1, first=1, second=1))
         self.assertEqual([r['aligned'] for r in record_comparison(left, right)], [True, False, True])
         with self.assertRaisesRegex(ValueError, 'dispatch counts'):
