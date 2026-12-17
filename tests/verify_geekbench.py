@@ -969,7 +969,8 @@ def check_published_pair(data, other, doc):
         data, other = other, data
     if data['check']['stages'] != other['check']['stages']:
         rows = ordered_readbacks(data, other)
-        check(rows and doc.get('orderedOutputs') == dict(runs=indices, workloads=rows),
+        published = [doc.get('orderedOutputs'), *doc.get('additionalOrderedOutputs', [])]
+        check(rows and dict(runs=indices, workloads=rows) in published,
               'no published ordered output comparison matches both reports')
         return indices
     measured = measured_comparison(data, other, indices)

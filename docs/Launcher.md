@@ -432,9 +432,19 @@ All 524,288 retained samples observed the highest performance class. The old fix
 
 Run 14 in the [coverage summary](Geekbench-Metal.json) used revision `e3adc4d`, the optional vector engine, native imports and a 128-entry compute cache. The original CLI completed all 11 workloads in 4,554.047 seconds. It stopped at the disabled upload and exited 255 without a score. The emulation thread used 4,277.938 CPU seconds. No profiling samples were dropped. All 23,477 Vulkan batches produced timestamps totaling 90.410 GPU seconds within 122.897 seconds of backend calls.
 
-The two latest runs both used 347,183 dispatches. The [comparison](Geekbench-Metal.json) against `a1eed67` found 121,138 identical grids, 149,671 changes in group size alone and 76,374 changes in both extent and group size. All 13,969 recorded function sequences matched. Only 6,224 of 6,703 upload records matched. The strict digest comparison failed. Across both runs 1,580 of 1,640 readbacks matched byte for byte. Horizon Detection accounted for 40 differences and Particle Physics for 20. Changed inputs and launch shapes limit what these comparisons say about numerical accuracy or performance.
+Runs 12 and 14 both used 347,183 dispatches. The [comparison](Geekbench-Metal.json) against `a1eed67` found 121,138 identical grids, 149,671 changes in group size alone and 76,374 changes in both extent and group size. All 13,969 recorded function sequences matched. Only 6,224 of 6,703 upload records matched. The strict digest comparison failed. Across both runs 1,580 of 1,640 readbacks matched byte for byte. Horizon Detection accounted for 40 differences and Particle Physics for 20. Changed inputs and launch shapes limit what these comparisons say about numerical accuracy or performance.
 
 This run recorded the source of the one linear storage adjustment. The guest explicitly set `resourceOptions` before requesting a shared texture over a managed buffer. Keep `--inherit-linear-storage` enabled to reproduce this test. Strict storage matching remains the default.
+
+### Writable data pages on 7.1.2
+
+Run 18 used revision `021e2b0` and completed all 11 workloads in **1,647.516 seconds**, 63.8% less wall time than run 14. The guest execution thread consumed 1,494.406 CPU seconds. The application reached its offline result path and exited 255. There is no official score. Both runs enabled native imports, the 128-entry compute cache and the explicit linear storage workaround. The CPU engine, Vulkan library and native import bridge all changed. Run 18 also captured small buffers. Different binaries, dispatch sequences and host conditions limit attribution of the timing difference.
+
+The 23,517 timed Vulkan batches took 58.098 GPU seconds within 77.059 seconds of backend calls. The launcher recorded 347,223 dispatches and 6,841 pipeline creations, with 3,258 compute cache hits. The three largest CPU costs were Particle Physics (315.8 seconds), Super Resolution (314.4) and Fluid Simulation (300.9).
+
+RAW added 40 single-dispatch submissions in total, for 3,626 dispatches versus 3,586. The strict comparison fails on counts. Pairing by workload, size, offset and readback order found **1,600 of 1,640 readbacks identical**, including all 20 RAW outputs. Across the ten workloads with matching dispatch counts all 13,008 recorded function sequences agreed, along with 5,911 of 6,417 uploads.
+
+All 40 byte differences were Horizon Detection counters and candidate tables. All 20 final images agreed. The final group size changed from 64 × 2 to 32 × 2. The old counter hashes matched the four-byte encoding of 38. The new capture contained 59 candidates and 15,181 nonzero tail records. Its 20 prefixes had the same multiset in 20 orders and the tail stayed fixed. The [probe](../tests/horizon_readbacks.py) checks this interpretation independently of the image digests. These comparisons do not establish parity with Apple hardware.
 
 ### Run the original command-line app
 

@@ -204,6 +204,28 @@ def verify_counted_outputs(doc, markdown):
         check(pair['identicalActive'] == (n if lengths == [high, high] else 0), 'wrong overlap')
 
 
+def verify_ordered_outputs(comparison, runs, markdown):
+    indices = comparison['runs']
+    check(len(indices) == 2 and all(type(i) is int for i in indices)
+          and 0 <= indices[0] < indices[1] < len(runs), 'invalid ordered comparison indices')
+    a, b = [runs[i] for i in indices]
+    check(a['version'] == b['version'] == '7.1.2' and any(x['dispatches'] != y['dispatches'] for x, y in
+              zip(a['workloads'], b['workloads'], strict=True))
+          and a['managedReadbackBytes'] == b['managedReadbackBytes'] ==
+          sum(w['bytes'] for w in comparison['workloads']), 'wrong ordered readback totals')
+    for row, left, right in zip(comparison['workloads'], a['workloads'], b['workloads'], strict=True):
+        check(row['workload'] == left['workload'] == right['workload'] and row['aligned'] is True
+              and row['dispatches'] == [left['dispatches'], right['dispatches']]
+              and row['counts'] == [left['hashedBuffers'], right['hashedBuffers']]
+              and row['counts'][0] == row['counts'][1] and 0 <= row['matches'] <= row['counts'][0]
+              and type(row['bytes']) is int and row['bytes'] > 0, 'invalid ordered readback comparison')
+    matched = sum(w['matches'] for w in comparison['workloads'])
+    check(sum(row['counts'][0] for row in comparison['workloads']) == a['hashedBuffers'] == b['hashedBuffers']
+          and f"{matched:,} of {b['hashedBuffers']:,} readbacks identical" in markdown
+          and (matched == b['hashedBuffers']) == (a['managedSha256'] == b['managedSha256']),
+          'inconsistent ordered readbacks')
+
+
 def verify_public(doc, markdown):
     check(doc['schema'] == 2 and doc['backend'] == 'Vulkan' and doc['guestNetwork'] is False
           and doc['score'] is None, 'wrong coverage summary mode')
@@ -337,21 +359,13 @@ def verify_public(doc, markdown):
                 f"{v['gpuNanoseconds']/1e9:.3f} | {k['readbacks'][0]:,}/{k['readbacks'][1]:,} | "
                 f"{k['grids'][0]:,}/{k['grids'][1]:,} |")
         check(line in markdown.splitlines(), '7.1.2 pipeline table differs from summary')
-    comparison = doc['orderedOutputs']
-    a, b = [runs[i] for i in comparison['runs']]
-    check(a['version'] == b['version'] == '7.1.2' and a['dispatches'] != b['dispatches']
-          and a['managedReadbackBytes'] == b['managedReadbackBytes'] ==
-          sum(w['bytes'] for w in comparison['workloads']), 'wrong ordered readback totals')
-    for row, left, right in zip(comparison['workloads'], a['workloads'], b['workloads'], strict=True):
-        check(row['workload'] == left['workload'] == right['workload'] and row['aligned'] is True
-              and row['dispatches'] == [left['dispatches'], right['dispatches']]
-              and row['counts'] == [left['hashedBuffers'], right['hashedBuffers']]
-              and row['counts'][0] == row['counts'][1] and 0 <= row['matches'] <= row['counts'][0]
-              and type(row['bytes']) is int and row['bytes'] > 0, 'invalid ordered readback comparison')
-    matched = sum(w['matches'] for w in comparison['workloads'])
-    check(f"{matched:,} of {b['hashedBuffers']:,} readbacks identical" in markdown
-          and (matched == b['hashedBuffers']) == (a['managedSha256'] == b['managedSha256']),
-          'inconsistent ordered readbacks')
+    seen = set()
+    for comparison in (doc['orderedOutputs'], *doc.get('additionalOrderedOutputs', [])):
+        verify_ordered_outputs(comparison, runs, markdown)
+        key = tuple(comparison['runs'])
+        check(key not in seen, 'duplicate ordered comparison')
+        seen.add(key)
+    b = runs[doc['orderedOutputs']['runs'][1]]
     for version, host in [('6.7.1', runs[doc['comparison671Profile']['runs'][1]]), ('7.1.2', b)]:
         check(host['version'] == version and host['cpuPlacement']['status'] == 'selected', 'missing CPU run')
         for v in host['workloads']:
