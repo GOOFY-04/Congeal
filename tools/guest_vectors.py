@@ -110,9 +110,11 @@ def patch(root):
     context = root/'translate.h'
     ctx = read(context, 'c5ebcd1fb7c4749047ee9f327c9badf1190beddf8c1bcaa87c3c6801dd55ec18')
     ctx = ctx.replace('    TCGOp *insn_start;', '''    TCGOp *insn_start;
-    TCGOp *congeal_data, *congeal_end;''')
+    TCGOp *congeal_data, *congeal_end, *congeal_sum_call;
+    uint32_t congeal_sum_code;''')
     t = insert(t, 'aarch64_tr_init_disas_context', '    dc->aarch64 = 1;', '''
-    dc->congeal_data = dc->congeal_end = NULL;''')
+    dc->congeal_data = dc->congeal_end = NULL;
+    dc->congeal_sum_call = NULL;''')
     if ctx.count('congeal_end') != 1:
         raise SystemExit('unexpected translation context layout')
 
@@ -127,6 +129,7 @@ def patch(root):
     h += '\nDEF_HELPER_FLAGS_6(congeal_fmla_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, ptr, i32)\n'
     h += 'DEF_HELPER_FLAGS_5(congeal_order_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)\n'
     h += 'DEF_HELPER_FLAGS_2(congeal_index_s, TCG_CALL_NO_RWG, void, env, i64)\n'
+    h += 'DEF_HELPER_FLAGS_2(congeal_sum_s, TCG_CALL_NO_RWG, void, env, i64)\n'
     h += 'DEF_HELPER_FLAGS_3(congeal_frint_s, TCG_CALL_NO_RWG, f32, f32, ptr, i32)\n'
     h += 'DEF_HELPER_FLAGS_4(congeal_cvt_w_s, TCG_CALL_NO_RWG, i32, f32, ptr, i32, i32)\n'
     # FCVT with an explicit mode need not write the shared FPCR state.
@@ -173,6 +176,38 @@ def patch(root):
                 return;
             }
             if (fpopcode == 0x1a || fpopcode == 0x3a || fpopcode == 0x5b) {
+                /* Combine a sum or difference and its square only when both
+                 * instructions were decoded in sequence, with the same VL. */
+                if (!s->base.singlestep_enabled && !s->ss_active &&
+                    !HOOK_EXISTS(s->uc, UC_HOOK_CODE) && !HOOK_EXISTS(s->uc, UC_HOOK_TCG_OPCODE) &&
+                    tcg_last_op(tcg_ctx) == s->insn_start) {
+                    if (fpopcode == 0x5b) {
+                        if (s->congeal_sum_call && rn == rm &&
+                            QTAILQ_PREV(s->insn_start, link) == s->congeal_sum_call) {
+                            uint64_t prior = s->congeal_sum_code;
+                            if ((prior & 31) == rn && ((prior >> 15) & 1) == is_q) {
+                                /* Only replace the previous helper once a
+                                 * square has been decoded. Its pointer and
+                                 * descriptor temps are now dead. */
+                                tcg_op_remove(tcg_ctx, s->congeal_sum_call);
+                                s->congeal_sum_call = NULL;
+                                TCGv_i64 info = tcg_const_i64(tcg_ctx, prior | (rd << 17) |
+                                                   ((uint64_t)vec_full_reg_size(s) << 22));
+                                gen_helper_congeal_sum_s(tcg_ctx, tcg_ctx->cpu_env, info);
+                                tcg_temp_free_i64(tcg_ctx, info);
+                                return;
+                            }
+                        }
+                    } else {
+                        gen_gvec_op3_fpst(s, is_q, rd, rn, rm, false, 0,
+                                          fpopcode == 0x1a ? gen_helper_gvec_fadd_s : gen_helper_gvec_fsub_s);
+                        TCGOp *call = tcg_last_op(tcg_ctx);
+                        s->congeal_sum_call = call->opc == INDEX_op_call ? call : NULL;
+                        s->congeal_sum_code = rd | (rn << 5) | (rm << 10) | (is_q << 15) |
+                                              ((fpopcode == 0x3a) << 16);
+                        return;
+                    }
+                }
                 gen_gvec_op3_fpst(s, is_q, rd, rn, rm, false, 0,
                                   fpopcode == 0x1a ? gen_helper_gvec_fadd_s :
                                   fpopcode == 0x3a ? gen_helper_gvec_fsub_s : gen_helper_gvec_fmul_s);
@@ -227,6 +262,7 @@ def patch(root):
         v = v.replace('(' + name + ',', '(' + name + '_ref,')
     v += '\n' + Path(__file__).with_name('guest-vectors.inc').read_text(encoding='utf-8')
     v += '\n' + Path(__file__).with_name('guest-index.inc').read_text(encoding='utf-8')
+    v += '\n' + Path(__file__).with_name('guest-sum.inc').read_text(encoding='utf-8')
     # Only replace the selected helpers. The original FP32-to-integer
     # function for an explicitly specified rounding mode is still needed.
     for name in ('min', 'max', 'minnum', 'maxnum'):

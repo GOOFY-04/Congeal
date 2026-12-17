@@ -117,7 +117,40 @@ DUAL = struct.pack('<4I', *(indexed(dst, 10, 11, lane) for lane, dst in enumerat
 DUAL_PROGRAM = DUAL*4 + bytes.fromhex('000400f1 e1fdff54 c0035fd6')
 
 
-def indexed_boundaries(u, a, digest):
+def vector_add(d, n, m, subtract=False):
+    return 0x4E20D400 | (int(subtract) << 23) | (m << 16) | (n << 5) | d
+
+
+def square(d, n):
+    return 0x6E20DC00 | (n << 16) | (n << 5) | d
+
+
+def distance_loop():
+    # Both outputs, destructive updates, an input alias, mixed widths,
+    # crossed pairing categories and a non-square product.
+    words = [0xD51B4424, 0xACC10420, 0x3CC10422]
+    for ops in ((vector_add(3, 0, 1, True), square(4, 3)),
+                (vector_add(3, 1, 2), square(4, 3)),
+                (vector_add(3, 3, 3, True), square(3, 3)),
+                (vector_add(3, 2, 0), square(4, 3) ^ (1 << 30)),
+                (vector_add(3, 0, 1, True), indexed(4, 0, 2, 0)),
+                (indexed(3, 1, 2, 1), square(4, 3))):
+        words.extend([*ops, 0xAC811043])
+    # Replace the last store to exercise a non-square multiply, overwrite
+    # an input and capture both registers, keeping the 200-byte record.
+    words[-1:] = [vector_add(3, 3, 2), 0x6E21DC64, vector_add(3, 3, 4, True),
+                  square(1, 3), 0xAC810443]
+    words.extend([0xD53B4423, 0xF8008443, 0xF1000400])
+    words.extend([0x54000001 | ((-len(words) & 0x7ffff) << 5), 0xD65F03C0])
+    return struct.pack(f'<{len(words)}I', *words)
+
+
+DISTANCE = struct.pack('<4I', vector_add(4, 10, 11, True), square(5, 4),
+                       vector_add(6, 11, 10), square(9, 6))
+DISTANCE_PROGRAM = pairs(DISTANCE)*4 + bytes.fromhex('000400f1 e1fdff54 c0035fd6')
+
+
+def instruction_boundaries(u, a, digest, program):
     # No batching across an explicit stop, a count limit, code hooks or
     # a page boundary. Check the state observed at each guest instruction.
     for mode in ('hook', 'stop', 'count', 'page'):
@@ -125,15 +158,15 @@ def indexed_boundaries(u, a, digest):
         uc.ctl_set_cpu_model(a.UC_CPU_ARM64_MAX)
         uc.mem_map(0x10000, 0x3000, 5)
         base = 0x10ffc if mode == 'page' else 0x10000
-        uc.mem_write(base, DUAL)
+        uc.mem_write(base, program)
         one = int.from_bytes(struct.pack('<4f', 1., 1., 1., 1.), 'little')
         uc.reg_write(a.UC_ARM64_REG_Q10, one)
-        uc.reg_write(a.UC_ARM64_REG_Q11, one)
+        uc.reg_write(a.UC_ARM64_REG_Q11, one if program == DUAL else 0)
         uc.reg_write(a.UC_ARM64_REG_FPSR, 16)
         def snapshot(n):
             values = [uc.reg_read(a.UC_ARM64_REG_Q0 + r) for r in (4, 5, 6, 9)]
             if values != [one]*n + [0]*(4-n):
-                raise RuntimeError('indexed operation crossed an execution boundary')
+                raise RuntimeError('paired operation crossed an execution boundary')
             digest.update(bytes([n]))
         if mode == 'hook':
             uc.hook_add(u.UC_HOOK_CODE, lambda _, pc, size, data: snapshot((pc-base)//4))
@@ -264,7 +297,8 @@ def exercise():
     uc.mem_write(0x1f000, ORDER_PROGRAM)
     uc.reg_write(a.UC_ARM64_REG_LR, 73728)
     digest = hashlib.sha256()
-    indexed_boundaries(u, a, digest)
+    for program in (DUAL, DISTANCE):
+        instruction_boundaries(u, a, digest, program)
     rng = random.Random(1771)
 
     def sample(mode, status, half, single, n=1, entry=65536):
@@ -309,6 +343,10 @@ def exercise():
     uc.mem_write(0x11800, conversion_loop())
     uc.mem_write(0x11a00, CONVERT_PROGRAM)
     conversion_seconds = sample(0, 16, h, f, 1000000, 0x11a00)
+    uc.mem_write(0x11b00, distance_loop())
+    uc.mem_write(0x11c00, pairs(distance_loop()))
+    uc.mem_write(0x11d00, DISTANCE_PROGRAM)
+    distance_seconds = sample(0, 16, h, f, 1000000, 0x11d00)
     uc.mem_write(0x11080, ORDER_LOOP)
     uc.mem_write(0x11180, pairs(ORDER_LOOP))
     uc.mem_write(0x11000, HALF_LOOP)
@@ -387,6 +425,8 @@ def exercise():
                 loops = []
             if variant >= 4:
                 loops.extend((0x11800, flags) for flags in (0, 16))
+            if 4 <= variant <= 8:
+                loops.extend((addr, flags) for addr in (0x11b00, 0x11c00) for flags in (0, 16))
             for entry, status in loops:
                 uc.reg_write(a.UC_ARM64_REG_FPSR, 0)
                 uc.reg_write(a.UC_ARM64_REG_X0, vectors)
@@ -404,7 +444,8 @@ def exercise():
     if inline != hasattr(uclib, 'congeal_slice_v1'):
         raise RuntimeError('clock registration failed')
     fallback = timed_branch(u, a, False)[1] if inline else branch
-    print(json.dumps(dict(samples=906+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+    print(json.dumps(dict(samples=907+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+                          distanceSeconds=round(distance_seconds, 4),
                           conversionSeconds=round(conversion_seconds, 4),
                           roundSeconds=round(round_seconds, 4),
                           dualSeconds=round(dual_seconds, 4),
@@ -441,6 +482,7 @@ def compare(path):
     print(f'ARM64 adjacent indexed FMLA, wheel {ref["dualSeconds"]}, local {local["dualSeconds"]}')
     print(f'ARM64 scalar FRINT, wheel {ref["roundSeconds"]}, local {local["roundSeconds"]}')
     print(f'ARM64 scalar FCVT, wheel {ref["conversionSeconds"]}, local {local["conversionSeconds"]}')
+    print(f'ARM64 squared vectors, wheel {ref["distanceSeconds"]}, local {local["distanceSeconds"]}')
     print(f'ARM64 branch loop seconds, wheel {ref["branchSeconds"]}, local callback {local["callbackSeconds"]}, '
           f'local selected {local["branchSeconds"]}, inline={local["inlineClock"]}')
 
