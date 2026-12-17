@@ -360,6 +360,25 @@ SCALAR_PROGRAM = bytes.fromhex('49792b1e 29692b1e 2501381e a900221e')*4 + bytes.
     '000400f1 e1fdff54 c0035fd6')
 
 
+def half_conversion_loop():
+    # Load two independent integers from each 48-byte row. Record all
+    # destination bits, including the cleared upper bits, and each FPSR.
+    words = [0xACC10420, 0x3CC10422]  # ldp q0, q1 / ldr q2
+    for source in (0, 2):
+        words.append(0x9E660005 | (source << 5))  # fmov x5, dN
+        for op in (0x1EE200A3, 0x1EE300A3, 0x9EE200A3, 0x9EE300A3):
+            words.extend([0xD51B4424, op, 0x3C810443, 0xD53B4423, 0xF8008443])
+    # A scaled conversion must go through the original helper.
+    words.extend([0x9EC3E0A3, 0x9E660063, 0xF8008443, 0xF1000400])
+    words.extend([0x54000001 | ((-len(words) & 0x7ffff) << 5), 0xD65F03C0])
+    return struct.pack(f'<{len(words)}I', *words)
+
+
+# SCVTF/UCVTF with ordinary signed and unsigned pixel-sized inputs.
+INT_HALF_PROGRAM = struct.pack('<4I', 0x1EE20149, 0x1EE30169, 0x9EE20149, 0x9EE30169)*4 + bytes.fromhex(
+    '000400f1 e1fdff54 c0035fd6')
+
+
 def conversion_loop():
     # Capture the result as X5 and the FPSR separately for each W conversion.
     # Each row has the same 200-byte stride as the vector tests.
@@ -441,6 +460,8 @@ def check_host(directory, helper):
                 tuple(indexed(reg, 1, 2, reg-3, reg % 2 == 0) for reg in range(3, 7)),
                 (vector_add(3, 1, 2), square(4, 3)), norm2(3, 4, 1, 2), norm2(3, 4, 1, 2)[:3],
                 (indexed(3, 1, 2, 0), indexed(4, 1, 2, 1, True))]
+    # Convert signed and unsigned W/X inputs with nonzero sticky host flags.
+    programs.append((0x9280FFE5, 0x1EE200A3, 0x9EE200A3, 0xD2810005, 0x1EE300A3, 0x9EE300A3))
     int_simd = len(programs)
     programs.append((0x5E21D823, 0x7E21D844, 0x4E21D825, 0x6E21D846))
     # Prime the separate half-precision exception state with an inexact
@@ -560,6 +581,11 @@ def exercise():
     half_pair_seconds = sample(0, 16, h, f, 400000, 0x12100)
     uc.mem_write(0x12200, half_pairs(0))
     uc.mem_write(0x12300, half_pairs(4))
+    uc.mem_write(0x12800, half_conversion_loop())
+    uc.mem_write(0x12900, INT_HALF_PROGRAM)
+    uc.reg_write(a.UC_ARM64_REG_X10, -2048 & 0xffffffffffffffff)
+    uc.reg_write(a.UC_ARM64_REG_X11, 255)
+    half_conversion = sample(0, 0, h, f, 400000, 0x12900)
     uc.mem_write(0x12600, INT_SIMD_LOOP)
     uc.mem_write(0x12700, INT_SIMD_PROGRAM)
     small = [bytes(16), struct.pack('<4i', -12, 1, 16384, -2**24),
@@ -584,7 +610,7 @@ def exercise():
                  0x7f800001, 0x7fc00000, 0x3f800000]
     finite = [0., -0., 1., -1., 2.**-126, -2.**-126, 2.**-100, 2.**-25,
               1.-2.**-24, 1.+2.**-23, 2.**100, 2.**127]
-    for variant in range(12):
+    for variant in range(13):
         data = bytearray()
         for i in range(vectors):
             if variant == 0:
@@ -606,6 +632,13 @@ def exercise():
                 # Exact cancellation, signed zero, overflow and tiny products
                 # from normal inputs, including rounding to min-normal.
                 data.extend(struct.pack('<12f', *rng.choices(finite, k=12)))
+            elif variant == 12:
+                # Exhaust the exact small range and exercise the first inexact
+                # values of both signs. Distinguish W and X using high bits.
+                x = i - 4096
+                edges = [0, 1, 2048, 2049, 65504, 65520, 2**31, 2**32, 2**63, 2**64-1]
+                y = rng.choice(edges) + rng.randint(-3, 3) if i % 2 else rng.getrandbits(64)
+                data.extend(struct.pack('<q24xQ8x', x, y & 0xffffffffffffffff))
             elif variant == 11:
                 # Exact small integers, rounding boundaries on both sides
                 # of 2**24, and the full signed and unsigned domains.
@@ -657,6 +690,8 @@ def exercise():
                 loops.extend((0x11800, flags) for flags in (0, 16))
             if variant == 11:
                 loops = [(0x12600, flags) for flags in (0, 16)]
+            if variant == 12:
+                loops = [(0x12800, flags) for flags in (0, 16)]
             if 4 <= variant <= 8:
                 loops.extend((addr, flags) for addr in (0x11b00, 0x11c00, 0x11e00) for flags in (0, 16))
             for entry, status in loops:
@@ -683,6 +718,7 @@ def exercise():
                           distanceSeconds=round(distance_seconds, 4),
                           conversionSeconds=round(conversion_seconds, 4),
                           simdConversionSeconds=round(simd_conversion, 4),
+                          halfConversionSeconds=round(half_conversion, 4),
                           roundSeconds=round(round_seconds, 4),
                           dualSeconds=round(dual_seconds, 4),
                           orderSeconds=round(order_seconds, 4),
@@ -721,6 +757,7 @@ def compare(path):
     print(f'ARM64 scalar FRINT, wheel {ref["roundSeconds"]}, local {local["roundSeconds"]}')
     print(f'ARM64 scalar FCVT, wheel {ref["conversionSeconds"]}, local {local["conversionSeconds"]}')
     print(f'ARM64 SIMD SCVTF/UCVTF, wheel {ref["simdConversionSeconds"]}, local {local["simdConversionSeconds"]}')
+    print(f'ARM64 integer to FP16, wheel {ref["halfConversionSeconds"]}, local {local["halfConversionSeconds"]}')
     print(f'ARM64 squared vectors, wheel {ref["distanceSeconds"]}, local {local["distanceSeconds"]}')
     print(f'ARM64 squared lengths, wheel {ref["normSeconds"]}, local {local["normSeconds"]}')
     print(f'ARM64 branch loop seconds, wheel {ref["branchSeconds"]}, local callback {local["callbackSeconds"]}, '
