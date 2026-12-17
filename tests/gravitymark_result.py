@@ -99,6 +99,42 @@ def frame_times(raw, scenes=None):
                 medianSeconds=median(intervals), maxSeconds=max(intervals))
 
 
+def scene_work(summary):
+    """Reconcile per-presentation observations with independent launcher counters."""
+    scenes = summary['scenePresentations']
+    start, finish = summary['startCounters'], summary['finishCounters']
+    check(scenes and summary['presented'] >= len(scenes), 'empty scene list')
+    keys = ('submissions', 'draws', 'dispatches', 'indirectDraws', 'mrtDraws', 'computeBarriers', 'depthPasses')
+    totals = dict.fromkeys(keys, 0)
+    first = None
+    hashes = set()
+    loading = summary['presented'] - len(scenes)
+    for ordinal, frame in enumerate(scenes, 1):
+        check(frame['presented'] == loading + ordinal
+              and all(type(frame[k]) is int and frame[k] >= 0 for k in (*keys, 'maxColors'))
+              and 0 < frame['submissions'] and frame['indirectDraws'] <= frame['draws']
+              and frame['mrtDraws'] <= frame['draws'] and frame['maxColors'] <= 8
+              and (not frame['mrtDraws'] or frame['maxColors'] > 1), 'invalid scene work')
+        check(re.fullmatch(r'[a-f0-9]{64}', frame['bgraSha256'])
+              and type(frame['interiorColors']) is int and 1 <= frame['interiorColors'] <= 4097
+              and type(frame['interiorLitPixels']) is int and 0 <= frame['interiorLitPixels'] <= 1440*810
+              and frame['variedInterior'] is (frame['interiorColors'] >= 64 and frame['interiorLitPixels'] >= 11664),
+              'invalid scene readback')
+        hashes.add(frame['bgraSha256'])
+        if (first is None and frame['variedInterior'] and frame['indirectDraws'] and frame['mrtDraws']
+                and frame['dispatches'] and frame['depthPasses']
+                and frame['bgraSha256'] != summary['lastLoadingBgraSha256']):
+            first = ordinal
+        for key in keys:
+            totals[key] += frame[key]
+    check(first and type(summary['sceneOrdinal']) is int and first == summary['sceneOrdinal'],
+          'not the first qualifying scene')
+    for key in ('submissions', 'draws', 'dispatches'):
+        check(totals[key] == finish[key]-start[key] > 0, 'scene totals disagree with launcher for ' + key)
+    return dict(**totals, loadingPresents=loading, scenePresents=len(scenes), distinctFrames=len(hashes),
+                variedFrames=sum(s['variedInterior'] for s in scenes), maxColors=max(s['maxColors'] for s in scenes))
+
+
 def verified_metrics(data, stdout, raw_times):
     check(data.get('exitCode') == 0 and data['status'] in ('incomplete', 'benchmark-finished'),
           'the guest did not exit cleanly')

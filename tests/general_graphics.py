@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tests'))
 from gravitymark import (BENCHMARK_ARGV, EXPECTED, OUT, TIMES, ProgressLog, SceneCapture,
                          code_pages, deferred_light_status, hashes)
-from gravitymark_result import check, result_lines, verified_metrics
+from gravitymark_result import check, result_lines, scene_work, verified_metrics
 from runner import BACKEND, main as launch
 from verify_cpu import check_placement, check_profile
 from bundle import Program
@@ -124,6 +124,8 @@ def verify_saved(opts):
     check([code_pages(obj.raw) for obj in [image, *(lib.image for lib in libraries)]]
           == summary['verifiedArm64CodePages'] == [130, 3140], 'unexpected ARM64 pages')
     worker, = execution['processes']
+    if opts.gpu and not opts.gpu.isdecimal():
+        check(opts.gpu.casefold() in worker['device'].casefold(), 'unexpected Vulkan device')
     check_placement(execution)
     if opts.profile_blocks:
         check_profile(worker, [image, *(lib.image for lib in libraries)])
@@ -158,10 +160,8 @@ def verify_saved(opts):
               and (timed or mark['gpuNanoseconds'] == prev['gpuNanoseconds']),
               'inconsistent benchmark timestamps')
         prev = mark
-    for key in ('draws', 'dispatches', 'submissions'):
-        check(finish[key] > start[key], 'missing measured Metal work')
+    work = scene_work(summary)
     scenes = summary['scenePresentations']
-    check(1 <= summary['sceneOrdinal'] <= len(scenes), 'invalid scene number')
     chosen = scenes[summary['sceneOrdinal']-1]
     check(chosen['maxColors'] >= 4 and chosen['variedInterior'] and chosen['computeBarriers']
           and chosen['mrtDraws'] and chosen['dispatches'] and chosen['depthPasses'] and chosen['indirectDraws']
@@ -176,8 +176,18 @@ def verify_saved(opts):
         lit = sum(middle.convert('L').histogram()[4:])
         check(colors == chosen['interiorColors'] and lit == chosen['interiorLitPixels']
               and colors >= 64 and lit >= 11664, 'wrong interior statistics')
+    if opts.check_published:
+        from graphics_summary import summarize, verify_public
+        doc = json.loads((ROOT/'docs/GravityMark-Runs.json').read_bytes())
+        verify_public(doc, (ROOT/'docs/Launcher.md').read_text(encoding='utf-8'))
+        row = next((r for r in doc['runs'] if r['executionSha256'] == summary['executionSha256']), None)
+        check(row and doc['device'] == worker['device'] and
+              row == summarize(summary, execution, work, description, row['runtimeRevision']),
+              'no matching published result')
     print('PASS', worker['device'], 'Metal', metrics['score'], 'points,', metrics['fps'], 'FPS,',
-          metrics['benchmarkSeconds'], 'seconds,', len(scenes), 'scene frames')
+          metrics['benchmarkSeconds'], 'seconds,', len(scenes), 'scene frames,', work['distinctFrames'],
+          'distinct readbacks')
+    return summary, execution, work, description
 
 
 def run(opts):
@@ -235,6 +245,7 @@ if __name__ == '__main__':
     parser.add_argument('--gpu', default='4060')
     parser.add_argument('--backend', type=Path, help='trusted Congeal Vulkan DLL')
     parser.add_argument('--verify-only', action='store_true', help='check a saved run without starting a guest')
+    parser.add_argument('--check-published', action='store_true', help='also match the published aggregate for this run')
     parser.add_argument('--engine-dll', type=Path, help='verify the CPU engine digest after execution')
     parser.add_argument('--native-bridge', type=Path, help='verify the import helper digest after execution')
     parser.add_argument('--native-imports', action='store_true')
@@ -244,6 +255,8 @@ if __name__ == '__main__':
     parser.add_argument('--progress', type=int, default=60)
     try:
         opts = parser.parse_args()
+        if opts.check_published and not opts.verify_only:
+            parser.error('--check-published requires --verify-only')
         (verify_saved if opts.verify_only else run)(opts)
     except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
         print('FAIL', str(exc) if type(exc) is ValueError else type(exc).__name__, file=sys.stderr)

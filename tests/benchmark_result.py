@@ -2,7 +2,7 @@
 
 import unittest
 
-from gravitymark_result import frame_times, result_from_log, result_lines, verified_metrics
+from gravitymark_result import frame_times, result_from_log, result_lines, scene_work, verified_metrics
 
 
 OUTPUT = """M:  2:08.111: Starting 1920x1080 Metal Benchmark
@@ -34,6 +34,25 @@ def fixture():
 
 
 class BenchmarkResults(unittest.TestCase):
+    def test_scene_counters_match_interval(self):
+        data = fixture()
+        data.update(startCounters=dict(submissions=10, dispatches=1, draws=20),
+                    finishCounters=dict(submissions=12, dispatches=3, draws=30), sceneOrdinal=1)
+        for s in data['scenePresentations']:
+            s.update(draws=5, submissions=1, computeBarriers=9, maxColors=4,
+                     interiorColors=65, interiorLitPixels=11664, bgraSha256='b'*64)
+        totals = scene_work(data)
+        self.assertEqual((totals['loadingPresents'], totals['scenePresents'], totals['distinctFrames'],
+                          totals['indirectDraws'], totals['mrtDraws']), (24, 2, 1, 8, 2))
+        for error in [dict(draws=4), dict(dispatches=0), dict(submissions=2), dict(mrtDraws=6),
+                      dict(indirectDraws=-1), dict(maxColors=1), dict(interiorColors=60),
+                      dict(interiorLitPixels=1), dict(bgraSha256='raw'), dict(presented=3)]:
+            left, right = data['scenePresentations']
+            with self.assertRaises(ValueError):
+                scene_work(dict(data, scenePresentations=[left, dict(right, **error)]))
+        with self.assertRaisesRegex(ValueError, 'first qualifying'):
+            scene_work(dict(data, sceneOrdinal=2))
+
     def test_keeps_guest_rounding(self):
         result = verified_metrics(fixture(), OUTPUT, TIMING)
         self.assertEqual(result['score'], 2)
