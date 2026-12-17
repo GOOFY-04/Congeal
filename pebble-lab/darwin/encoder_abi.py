@@ -258,7 +258,7 @@ class EncoderABI:
 
     def _discard(self, view):
         current = self.drawables.pop(view)
-        for name in ('drawable', 'rpd', 'colors', 'color', 'texture'):
+        for name in ('drawable', 'rpd'):
             self.vm.ref(current[name], -1)
 
     def _current(self, view, info, op):
@@ -266,15 +266,18 @@ class EncoderABI:
         vm = self.vm
         width, height = map(int, info['drawableSize'])
         if not width or not height or not info['device']:
+            if view in self.drawables:
+                self._discard(view)
             return 0
-        require(info['colorPixelFormat'] == 80, 'drawable requires BGRA8Unorm')
-        key = info['device'], width, height
+        pixel = info['colorPixelFormat']
+        require(pixel in (80, 81), 'drawable requires BGRA8Unorm or BGRA8Unorm_sRGB')
+        key = info['device'], width, height, pixel
         current = self.drawables.get(view)
         if current and current['key'] != key:
             self._discard(view)
             current = None
         if not current:
-            desc = vm.obj('MTLTextureDescriptor', dict(pixelFormat=80, width=width, height=height,
+            desc = vm.obj('MTLTextureDescriptor', dict(pixelFormat=pixel, width=width, height=height,
                           usage=5, mipmapLevelCount=1, storageMode=0))
             try:
                 target = vm.metal_abi.send(info['device'], 'newTextureWithDescriptor:', (desc,))
@@ -285,6 +288,12 @@ class EncoderABI:
             colors = vm.obj(COLOR + 'Array', [color])
             rpd = vm.obj(PASS, dict(colorAttachments=colors))
             drawable = vm.obj(DRAWABLE, dict(texture=target, view=view))
+            # Either the drawable or an attachment retained by the app can
+            # outlive the layer's cached pair after a size or format change.
+            vm.objc.owned_arrays[drawable] = (target,)
+            vm.objc.owned_arrays[rpd] = (colors,)
+            vm.objc.owned_arrays[colors] = (color,)
+            vm.objc.owned_arrays[color] = (vm.ref(target, 1),)
             current = self.drawables[view] = dict(key=key, texture=target, color=color,
                                                  colors=colors, rpd=rpd, drawable=drawable)
         return current['drawable' if op == 'currentDrawable' else 'rpd']
@@ -965,7 +974,8 @@ class EncoderABI:
         require(len(raw) == desc['width'] * desc['height'] * 4, 'incomplete drawable')
         self.frame = raw
         self.presented += 1
-        self.last = dict(width=desc['width'], height=desc['height'], draws=state['draws'],
+        self.last = dict(width=desc['width'], height=desc['height'], pixelFormat=desc['pixelFormat'],
+                         draws=state['draws'],
                          records=len(records), status=state['status'], presented=self.presented,
                          passes=[dict(color=bool(r.a or (i and records[i-1].op == 47)),depth=bool(r.b))
                                  for i, r in enumerate(records) if r.op==3],
@@ -1000,7 +1010,7 @@ class EncoderABI:
             if reply is not NotImplemented:
                 return reply
         if kind=='CAMetalLayer' and op=='nextDrawable':
-            if not value.get('device') or 'drawableSize' not in value:return 0
+            if 'drawableSize' not in value:return 0
             return self._current(p,dict(value,colorPixelFormat=value.get('pixelFormat',80)),'currentDrawable')
         if kind in VIEWS and op in ('currentDrawable', 'currentRenderPassDescriptor'):
             return self._current(p, value, op)

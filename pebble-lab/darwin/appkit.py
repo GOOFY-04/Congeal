@@ -138,6 +138,9 @@ class AppKit:
             value = dict(dateStyle=0, timeStyle=0)
         elif kind == 'NSRunLoop':
             value = dict(timers={})
+        elif kind == 'CAMetalLayer':
+            value = dict(device=0, pixelFormat=80, drawableSize=(0., 0.), framebufferOnly=1,
+                         displaySyncEnabled=1, presentsWithTransaction=0)
         elif kind == 'AVAudioEngine':
             value = dict(running=False, attached=set())
         elif kind == 'NSWindow':
@@ -226,7 +229,7 @@ class AppKit:
         if name=='NSColor' and op in ('blackColor','clearColor','whiteColor'):
             c=float(op=='whiteColor')
             return self._new(name,(c,c,c,float(op!='clearColor')),True)
-        if name=='CAMetalLayer' and op=='layer':return self._new(name,{},True)
+        if name=='CAMetalLayer' and op=='layer':return self._new(name,auto=True)
         if (name,op) in (('NSRunningApplication','currentApplication'),
                          ('NSNotificationCenter','defaultCenter')):
             if not hasattr(self,'singletons'):self.singletons={}
@@ -857,8 +860,10 @@ class AppKit:
                 v[op[3].lower()+op[4:-1]]=a
                 return 0
             if op in ('setDrawableSize:','setFrame:','setContentsScale:'):
-                v[op[3].lower()+op[4:-1]]=self._doubles(2 if op=='setDrawableSize:' else
-                                                           4 if op=='setFrame:' else 1)
+                values = self._doubles(2 if op=='setDrawableSize:' else 4 if op=='setFrame:' else 1)
+                if op == 'setDrawableSize:':
+                    require(all(math.isfinite(x) and x >= 0 for x in values), 'invalid drawable dimensions')
+                v[op[3].lower()+op[4:-1]] = values
                 return 0
             if op in v and not op.endswith(':'):
                 return self._return_doubles(*v[op]) if isinstance(v[op],(list,tuple)) else v[op]

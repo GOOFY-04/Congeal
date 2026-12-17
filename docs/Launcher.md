@@ -423,6 +423,10 @@ The `THost` fixture tests CPU and GPU signals above 32 bits, a lower signal, an 
 
 ## Graphics through the same launcher
 
+The launcher accepts both BGRA8Unorm and [BGRA8Unorm_sRGB](https://developer.apple.com/documentation/metal/mtlpixelformat/bgra8unorm_srgb) on [CAMetalLayer](https://developer.apple.com/documentation/quartzcore/cametallayer/pixelformat) and [MTKView](https://developer.apple.com/documentation/metalkit/mtkview/colorpixelformat). The default is BGRA8Unorm. The requested texture format controls the GPU conversion. Presentation preserves the stored bytes. The launcher reuses one drawable per view until its device, dimensions or format change. Applications can retain an older drawable across a change. HDR formats, display color profiles and a pool of in-flight drawables remain outside this path.
+
+The `TView` ARM64 fixture renders linear RGBA (0.25, 0.5, 0.75, 0.4) to two 16 × 8 targets on one layer. It checks every pixel against BGRA (191, 128, 64, 102) and (225, 188, 137, 102), respectively, allowing one code of rounding error. It then reads the original texture after the layer is gone. This test covers the render target conversion in isolation.
+
 The [GravityMark observer](../tests/general_graphics.py) runs a complete Metal pass through the same `runner.main` entry as `congeal.py`. It uses the ARM64 slice, bundled Tellusim library and resources from the [original 1.89 app](../GRAVITYMARK.md). Provide an unmodified copy and a new output directory. The test selects the explicit MSL 2.3 ceiling, a 5120 MiB buffer budget and 16384 texture handles. Use a GPU and host with sufficient free memory. Close other GPU tests before this run.
 
 ```powershell

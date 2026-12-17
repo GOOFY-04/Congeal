@@ -333,6 +333,18 @@ class ObjCRegistry:
             return int(name in ('functionDescriptor', 'new', 'alloc'))
         if kind == 'Class' and value == 'MTLCommandBufferDescriptor':
             return int(name in ('alloc', 'new'))
+        if kind == 'Class' and value == 'MTLRenderPassDescriptor':
+            return int(name in ('alloc', 'new', 'renderPassDescriptor'))
+        if kind == 'Class' and value == 'CAMetalLayer':
+            return int(name in ('alloc', 'layer'))
+        if kind == 'CAMetalLayer':
+            return int(name in ('device', 'setDevice:', 'pixelFormat', 'setPixelFormat:',
+                                'framebufferOnly', 'setFramebufferOnly:', 'drawableSize', 'setDrawableSize:',
+                                'displaySyncEnabled', 'setDisplaySyncEnabled:', 'presentsWithTransaction',
+                                'setPresentsWithTransaction:', 'nextDrawable', 'setMaximumDrawableCount:',
+                                'setOpaque:', 'setFrame:', 'setContentsScale:'))
+        if kind == 'CAMetalDrawable':
+            return int(name in ('texture', 'present'))
         if kind == 'Class' and value == 'MTLSharedEventListener':
             return int(name in ('alloc', 'new') and bool(getattr(self.vm.extension, 'queues', None)))
         if kind and kind.startswith('MTL'):
@@ -424,8 +436,11 @@ class ObjCRegistry:
         obj = self.vm.objects.get(receiver)
         if not obj or not isinstance(obj[1], dict):
             return
-        if not any(r.name == 'MTKView' for r in self.hierarchy(self.cls(obj[0]))):
+        if obj[0] != 'CAMetalLayer' and not any(r.name == 'MTKView' for r in self.hierarchy(self.cls(obj[0]))):
             return
+        encoder = getattr(self.vm, 'encoder', None)
+        if encoder and receiver in encoder.drawables:
+            encoder._discard(receiver)
         device = obj[1].pop('device', 0)
         if device:
             self.vm.ref(device, -1)

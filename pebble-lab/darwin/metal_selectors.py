@@ -5,7 +5,7 @@ and the values of hardware capability queries. Never try a send as a probe.
 """
 from encoder_abi import (BINDINGS, BINDING_RANGES, BUFFERS, BYTES, CMD, COMMAND_TIMES,
                          COMPUTE, DEBUG_GROUPS, ENC, ENCODER_MARKERS, INDEXED, INDEXED_INDIRECT,
-                         INDIRECT, OFFSETS, PASS_FENCES, RENDER_FENCES)
+                         INDIRECT, OFFSETS, PASS_FENCES, RENDER_FENCES, PASS, COLOR, DEPTH, STENCIL)
 from metal_abi import BLIT, COPY_IMAGE, DOWNLOAD, UPLOAD
 from metal_device import ZERO_QUERIES
 from pipeline_abi import ARRAYS, BOOL_FIELDS, DEFAULTS, PIPELINE
@@ -18,6 +18,8 @@ FILE_LOADERS = frozenset("""
 """.split())
 
 METHODS = {
+    PASS: {'init', 'renderTargetArrayLength', 'setRenderTargetArrayLength:'},
+    COLOR + 'Array': {'objectAtIndexedSubscript:'},
     'MTLDevice': ZERO_QUERIES.union("""
         name registryID supportsTextureSampleCount: maxBufferLength recommendedMaxWorkingSetSize
         currentAllocatedSize newCommandQueue newEvent newFence newHeapWithDescriptor:
@@ -86,6 +88,11 @@ METHODS = {
     'MTLDepthStencilState': {'device'},
     'MTLSamplerState': {'device'},
 }
+for kind, clear in ((COLOR, 'Color'), (DEPTH, 'Depth'), (STENCIL, 'Stencil')):
+    METHODS[kind] = set("""
+        level setLevel: slice setSlice: depthPlane setDepthPlane: texture setTexture:
+        loadAction setLoadAction: storeAction setStoreAction:
+    """.split()) | {'clear' + clear, 'setClear' + clear + ':'}
 for selector, (_, _, _, compute) in BINDING_RANGES.items():
     METHODS[COMPUTE if compute else ENC].add(selector)
 METHODS[CMD].update(DEBUG_GROUPS)
@@ -108,6 +115,8 @@ METHODS[PIPELINE].update(('sampleCount', 'setSampleCount:'))
 
 
 def supports(vm, kind, value, name):
+    if kind == PASS and name in ('colorAttachments', 'depthAttachment', 'stencilAttachment'):
+        return bool(value and name in value)
     if kind == 'MTLDevice' and name == 'newSharedEvent':
         return shared_event.available(vm)
     if kind == shared_event.SHARED:

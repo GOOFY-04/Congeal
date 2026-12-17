@@ -164,6 +164,7 @@ def counters(vm):
         metalFences=enc.fence_count, fenceUpdates=enc.fence_updates, fenceWaits=enc.fence_waits,
         liveFences=len(enc.fences),
         draws=enc.completed_draws, presents=enc.presented,
+        liveDrawableViews=len(enc.drawables), liveTextures=len(metal.textures),
         textureViews=metal.texture_views_created, peakTextureViews=metal.peak_texture_views,
         linearTextures=metal.linear_created, linearWritesBytes=metal.linear_written,
         inheritLinearStorage=metal.inherit_linear_storage, linearStorageOverrides=metal.linear_storage_overrides,

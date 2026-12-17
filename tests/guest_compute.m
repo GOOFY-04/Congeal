@@ -4,6 +4,7 @@ typedef unsigned long Size;
 typedef struct { Size x, y, z; } Grid;
 typedef struct { Grid origin, size; } Region;
 typedef struct { Size location, length; } Range;
+typedef struct { double width, height; } Dimensions;
 typedef void (^Cleanup)(void *, Size);
 extern id MTLCreateSystemDefaultDevice(void);
 extern SEL sel_registerName(const char *);
@@ -176,12 +177,38 @@ __attribute__((objc_root_class))
 @end
 
 __attribute__((objc_root_class))
+@interface CAMetalLayer
++ (id)layer;
+- (void)setDrawableSize:(Dimensions)size;
+- (Dimensions)drawableSize;
+- (void)setDevice:(id)device;
+- (void)setFramebufferOnly:(signed char)value;
+- (id)nextDrawable;
+- (Size)pixelFormat;
+@end
+
+__attribute__((objc_root_class))
+@interface MTLRenderPassDescriptor
++ (id)renderPassDescriptor;
+- (id)objectAtIndexedSubscript:(Size)index;
+@end
+
+__attribute__((objc_root_class))
 @interface MTLRenderPipelineDescriptor
 + (id)new;
 - (void)setVertexFunction:(id)fn;
 - (void)setFragmentFunction:(id)fn;
 - (id)colorAttachments;
 - (void)setPixelFormat:(Size)format;
+- (id)newRenderPipelineStateWithDescriptor:(id)descriptor error:(id *)error;
+- (void)setTexture:(id)texture;
+- (id)texture;
+- (void)setLoadAction:(Size)action;
+- (void)setStoreAction:(Size)action;
+- (id)renderCommandEncoderWithDescriptor:(id)pass;
+- (void)setRenderPipelineState:(id)pipeline;
+- (void)drawPrimitives:(Size)primitive vertexStart:(Size)start vertexCount:(Size)count;
+- (void)presentDrawable:(id)drawable;
 @end
 
 __attribute__((objc_root_class))
@@ -459,6 +486,85 @@ static int queued_errors(id lib, id desc) {
         if (dispatch_semaphore_wait(drained, ~0ul)) return 153;
     dispatch_release(gate); dispatch_release(drained);
     return completed_jobs == 12 && !failed_jobs ? 0 : 154;
+}
+
+static int check_colors(id drawable, Size format) {
+    id target = [drawable texture];
+    if (!target || [target pixelFormat] != format) return 225;
+    unsigned char bytes[16 * 8 * 4];
+    [target getBytes:bytes bytesPerRow:64 bytesPerImage:sizeof bytes
+            fromRegion:(Region){{0,0,0},{16,8,1}} mipmapLevel:0 slice:0];
+    // BGRA storage of linear RGBA (0.25, 0.5, 0.75, 0.4). Alpha is linear
+    // in both formats. Permit a one-code rounding difference per channel.
+    const int linear[] = {191,128,64,102}, srgb[] = {225,188,137,102};
+    for (Size i = 0; i < sizeof bytes; ++i) {
+        int diff = bytes[i] - (format == 80 ? linear : srgb)[i % 4];
+        if (diff < -1 || diff > 1) return format == 80 ? 226 : 227;
+    }
+    return 0;
+}
+
+static int drawable_colors(id dev) {
+    id old = 0;
+    Size before = [dev retainCount];
+    @autoreleasepool {
+        id layer = [CAMetalLayer layer];
+        if (!layer || [layer pixelFormat] != 80 || [layer nextDrawable]) return 228;
+        if (![layer respondsToSelector:@selector(nextDrawable)] ||
+            ![layer respondsToSelector:@selector(setPixelFormat:)]) return 235;
+        [layer setDevice:dev];
+        [layer setFramebufferOnly:0];
+        [layer setDrawableSize:(Dimensions){16,8}];
+        Dimensions size = [layer drawableSize];
+        if (size.width != 16 || size.height != 8) return 229;
+        id lib = [dev newLibraryWithSource:str(
+            "#include <metal_stdlib>\nusing namespace metal;\n"
+            "vertex float4 pos(uint i [[vertex_id]]) {\n"
+            "  return float4(i==1?3.f:-1.f, i==2?3.f:-1.f, 0.5f, 1.f); }\n"
+            "fragment float4 color() { return float4(0.25f, 0.5f, 0.75f, 0.4f); }\n")
+            options:0 error:0];
+        if (!lib) return 230;
+        id vertex = [lib newFunctionWithName:str("pos")];
+        id fragment = [lib newFunctionWithName:str("color")];
+        id queue = [dev newCommandQueue];
+        for (Size format = 80; format <= 81; ++format) @autoreleasepool {
+            [layer setPixelFormat:format];
+            id drawable = [layer nextDrawable];
+            if (!drawable || [layer pixelFormat] != format || old == drawable) return 231;
+            id desc = [MTLRenderPipelineDescriptor new];
+            [desc setVertexFunction:vertex]; [desc setFragmentFunction:fragment];
+            [[[desc colorAttachments] objectAtIndex:0] setPixelFormat:format];
+            id pipeline = [dev newRenderPipelineStateWithDescriptor:desc error:0];
+            [desc release];
+            if (!pipeline) return 232;
+            id pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            if (![pass respondsToSelector:@selector(colorAttachments)] ||
+                ![drawable respondsToSelector:@selector(texture)]) return 236;
+            id attachment = [[pass colorAttachments] objectAtIndexedSubscript:0];
+            if (![attachment respondsToSelector:@selector(setTexture:)]) return 237;
+            [attachment setTexture:[drawable texture]];
+            [attachment setLoadAction:2]; [attachment setStoreAction:1];
+            id cmd = [queue commandBuffer];
+            id enc = [cmd renderCommandEncoderWithDescriptor:pass];
+            [enc setRenderPipelineState:pipeline];
+            [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+            [pipeline release];
+            [cmd presentDrawable:drawable];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            int result = check_colors(drawable, format);
+            if (result) return result;
+            if (format == 80) old = [drawable retain];
+        }
+        [layer setDrawableSize:(Dimensions){0,0}];
+        if ([layer nextDrawable]) return 233;
+        [queue release]; [vertex release]; [fragment release]; [lib release];
+    }
+    int result = check_colors(old, 80);
+    [old release];
+    if ([dev retainCount] != before) return 234;
+    return result;
 }
 
 static int callback_render(id dev, id done) {
@@ -1438,6 +1544,7 @@ int main(int argc, const char **argv) {
         id dev = MTLCreateSystemDefaultDevice();
         if (argv[1][1] == 'F') return file_libraries(dev);
         if (argv[1][1] == 'D') return descriptor_compute(dev);
+        if (argv[1][1] == 'V') return drawable_colors(dev);
         if (argv[1][1] == 'P') return callback_compute(dev);
         if (argv[1][1] == 'Q') return queue_compute(dev);
         if (argv[1][1] == 'O') return once_compute(dev);

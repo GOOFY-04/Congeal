@@ -112,7 +112,8 @@ def run(gpu, native=False, backend=None):
                 (['--cli'], 'TQueue', 0), ([], 'TQueue', 0), (['--cli'], 'TOnce', 0),
                 (['--cli'], 'TYApply', 0), (['--cli'], 'TSync', 0), ([], 'TSync', 0),
                 (['--cli'], 'THost', 0), ([], 'THost', 0),
-                (['--cli'], 'TNarrow', 0), ([], 'TNarrow', 0))):
+                (['--cli'], 'TNarrow', 0), ([], 'TNarrow', 0),
+                (['--cli'], 'TView', 0), ([], 'TView', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--profile-blocks'] if arg == 'TBundle' else []),
@@ -185,6 +186,13 @@ def run(gpu, native=False, backend=None):
                 continue
             check(worker['gpuTimedBatches'] == worker['backendBatches'] > 0
                   and worker['gpuNanoseconds'] > 0, 'missing Vulkan command timestamps')
+            if arg == 'TView':
+                check(worker['submissions'] == worker['draws'] == worker['presents'] == 2
+                      and not worker['dispatches'] and not worker['pipelineFailures']
+                      and worker['backendCommandQueues'] == 1 and worker['liveCommandQueues'] == 0
+                      and worker['liveTextures'] == worker['liveDrawableViews'] == 0,
+                      'unexpected BGRA drawable work or lifetime')
+                continue
             if arg in ('TDescriptor', 'TPipeline', 'TQueue', 'TOnce', 'TYApply'):
                 expected = hashlib.sha256(struct.pack('<Q128I', 512, *(5*i+23 for i in range(128))))
                 asynchronous = arg == 'TPipeline'
@@ -357,7 +365,8 @@ def run(gpu, native=False, backend=None):
     print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, '
           'direct, indirect, macro variants, function descriptors, deferred compilation callbacks, '
           'Dispatch queues, groups, barriers, apply, Swift once, cache reuse and eviction, partial groups, reduction orders, '
-          'GPU timestamps, fences, shared events, limited command queues, unretained buffers and textures')
+          'GPU timestamps, fences, shared events, limited command queues, unretained buffers, '
+          'textures, linear and sRGB drawables')
 
 
 if __name__ == '__main__':
