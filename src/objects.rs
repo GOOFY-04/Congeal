@@ -147,7 +147,7 @@ impl Handle {
         }
         Ok(&h.obj)
     }
-    fn stage(&self, p: H) -> Result<rt::StageSource> {
+    pub(crate) fn stage(&self, p: H) -> Result<rt::StageSource> {
         let Object::Function(f) = self.peer(p)? else {
             return Err("function required".into());
         };
@@ -364,7 +364,17 @@ impl ColorSettings {
     }
 }
 impl Graphics {
-    fn apply_vertex(&self, desc: &mut rt::RenderPipelineDescriptor) -> Result<()> {
+    /// Reflection must see the same specialized functions and vertex layouts as compilation.
+    pub(crate) fn render_stages(
+        &self,
+        device: &Handle,
+        vertex: H,
+        fragment: H,
+    ) -> Result<rt::RenderPipelineDescriptor> {
+        let mut desc = rt::RenderPipelineDescriptor::new(device.stage(vertex)?);
+        if !fragment.is_null() {
+            desc.fragment = Some(device.stage(fragment)?);
+        }
         let mut v = rt::VertexDescriptor::new();
         for (i, &[format, off, binding]) in self.attr.iter().enumerate() {
             if format != 0 {
@@ -387,9 +397,9 @@ impl Graphics {
             }
         }
         if !v.attributes.is_empty() || !v.layouts.is_empty() {
-            desc.vertex_descriptor = Some(v)
+            desc.vertex_descriptor = Some(v);
         }
-        Ok(())
+        Ok(desc)
     }
 }
 
@@ -478,7 +488,6 @@ unsafe fn pipeline(
             return Err("raster options on compute pipeline".into());
         }
         let h = get(h)?;
-        let stage = h.stage(first)?;
         let mut lease = None;
         let give = |samplers: &[rt::NumberedSampler]| -> std::result::Result<Vec<u32>, rt::Error> {
             let Some(slots) = h.ctx.samplers.take(samplers.len()) else {
@@ -490,15 +499,12 @@ unsafe fn pipeline(
             Ok(ids)
         };
         let obj = if let Some(g) = graphics.as_ref() {
-            let mut desc = rt::RenderPipelineDescriptor::new(stage);
+            let mut desc = g.render_stages(h, first, fragment)?;
             desc.raster_sample_count = samples;
             desc.rasterization_enabled = flags & 1 == 0;
             desc.alpha_to_coverage = flags & 2 != 0;
             desc.alpha_to_one = flags & 4 != 0;
             desc.support_indirect_command_buffers = flags & 8 != 0;
-            if !fragment.is_null() {
-                desc.fragment = Some(h.stage(fragment)?)
-            }
             if let Some(colors) = colors {
                 for (out, slot) in desc.color_attachments.iter_mut().zip(colors) {
                     *out = slot.settings.descriptor(slot.mask)?;
@@ -509,7 +515,6 @@ unsafe fn pipeline(
             if depth == 0 && desc.rasterization_enabled && desc.color_attachments.iter().all(Option::is_none) {
                 return Err("render pipeline requires a color or depth format".into());
             }
-            g.apply_vertex(&mut desc)?;
             if depth != 0 {
                 desc.depth_format = Some(depth.try_into().map_err(describe)?);
             }
@@ -524,7 +529,7 @@ unsafe fn pipeline(
             state.finish_pipeline().map_err(describe)?;
             Object::Render(state)
         } else {
-            let mut desc = rt::ComputePipelineDescriptor::new(stage);
+            let mut desc = rt::ComputePipelineDescriptor::new(h.stage(first)?);
             if let Some(options) = compute {
                 desc.max_total_threads_per_threadgroup = (options.maximum != 0).then_some(options.maximum);
                 desc.threadgroup_size_is_multiple_of_execution_width = options.multiple;

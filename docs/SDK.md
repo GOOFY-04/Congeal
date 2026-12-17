@@ -82,6 +82,34 @@ g++.exe -std=c++17 -O2 -Iinclude tests/raster.cpp dist/lib/libReverseMoltenCpp.a
 ./dist/bin/raster.exe 4060
 ```
 
+## Pipeline reflection
+
+The [C++ test](https://github.com/GOOFY-04/Congeal/blob/main/tests/reflection.cpp) queries render and compute bindings. It checks reflected indices, access, buffer and threadgroup layouts, textures, samplers, a depth-only pass, object lifetimes and short output arrays. Rebuild the DLL and C++ library together.
+
+```cpp
+MTL::AutoreleasedRenderPipelineReflection info = nullptr;
+NS::Error *error = nullptr;
+auto options = MTL::PipelineOptionBindingInfo | MTL::PipelineOptionBufferTypeInfo;
+auto state = NS::TransferPtr(device->newRenderPipelineState(descriptor, options, &info, &error));
+if (state && info) {
+    auto inputs = info->vertexBindings();
+    for (NS::UInteger i = 0; i < inputs->count(); ++i) {
+        auto binding = inputs->object<MTL::Binding>(i);
+        if (binding->type() == MTL::BindingTypeBuffer) {
+            auto buffer = inputs->object<MTL::BufferBinding>(i);
+            // Use buffer->index(), buffer->bufferDataSize() and buffer->bufferAlignment().
+        }
+    }
+}
+```
+
+Retain the reflection or an array with `NS::RetainPtr` before its autorelease pool drains. Use `fragmentBindings()` for fragment inputs. The compute overload takes a function and returns a `ComputePipelineReflection` with `bindings()`. Legacy argument arrays select bindings that report `isArgument()`. Stage arrays accept up to 1,024 entries. Nested struct and pointer reflection is outside this subset. See Apple's [Metal-cpp headers](https://github.com/apple/metal-cpp/tree/main/Metal) for the full API.
+
+```powershell
+g++.exe -std=c++17 -O2 -Iinclude tests/reflection.cpp dist/lib/libReverseMoltenCpp.a dist/lib/libreverse_molten.dll.a -static -o dist/bin/reflection.exe
+./dist/bin/reflection.exe 4060
+```
+
 ## Concurrent compute
 
 `computeCommandEncoder()` defaults to serial dispatch. A caller can select `MTL::DispatchTypeConcurrent` directly or set it on a `MTL::ComputePassDescriptor` before creating the encoder. The encoder keeps a snapshot. Use a barrier before a dispatch that consumes earlier writes. A scope can select buffers, textures or both. This implementation also accepts resource lists and synchronizes the whole compute encoder for either form.

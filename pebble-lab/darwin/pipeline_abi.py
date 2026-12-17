@@ -360,6 +360,40 @@ class PipelineABI:
             vm.uc.mem_write(error, bytes(8))
         return ptr
 
+    def _with_options(self, device, op, args):
+        from reflection import pipeline_info
+        vm = self.vm
+        desc, options, reflection, error = args[:4]
+        if reflection:
+            vm.abi.put(reflection, 'Q', 0)
+
+        def fail(reason):
+            vm.trace.append('Metal pipeline options failed: ' + reason)
+            if error:
+                info = dict(domain='ReverseMolten', code=1, reason=reason)
+                vm.abi.put(error, 'Q', vm.obj('NSError', info, True))
+            return 0
+
+        render = op.startswith('newRenderPipelineState')
+        if options & ~3:
+            return fail('Unsupported pipeline options')
+        if render:
+            result = self._pipeline(device, desc, error)
+            fn = None
+        else:
+            config = (vm.handle(desc, COMPUTE) if op.startswith('newComputePipelineStateWithDescriptor:')
+                      else dict(computeFunction=desc))
+            result = self._compute(device, config, error)
+            fn = config['computeFunction']
+        if result and reflection and options:
+            try:
+                info = pipeline_info(vm, result, fn)
+            except NotImplementedError as exc:
+                vm.ref(result, -1)
+                return fail(str(exc))
+            vm.abi.put(reflection, 'Q', info)
+        return result
+
     def _compute(self,device,desc,error):
         vm=self.vm
         fn=desc['computeFunction']
@@ -497,7 +531,7 @@ class PipelineABI:
             if queue is not None:
                 return queue.submit(p, kind, op, args)
         if kind in ('MTLFunction', 'MTLFunctionConstantValues', 'MTLFunctionConstant',
-                    'MTLBinding', 'MTLComputePipelineReflection', 'MTLLibrary') or (
+                    'MTLBinding', 'MTLComputePipelineReflection', 'MTLRenderPipelineReflection', 'MTLLibrary') or (
                 kind == 'Class' and value == 'MTLFunctionConstantValues'):
             import reflection
             reply = reflection.send(vm, p, kind, value, op, args)
@@ -521,25 +555,13 @@ class PipelineABI:
             return vm.autorelease(ptr) if op in FACTORIES else ptr
         if kind == 'MTLDevice':
             if op in ('newComputePipelineStateWithDescriptor:options:reflection:error:',
-                      'newComputePipelineStateWithFunction:options:reflection:error:'):
-                desc,options,reflection,error=args[:4]
-                require(not (options & ~3),'unsupported compute pipeline options')
-                descriptor=(vm.handle(desc,COMPUTE) if op.startswith('newComputePipelineStateWithDescriptor:')
-                            else dict(computeFunction=desc))
-                result=self._compute(p,descriptor,error)
-                if reflection:
-                    from reflection import binding_list
-                    info=binding_list(vm,descriptor['computeFunction']) if result and options else 0
-                    vm.abi.put(reflection,'Q',info)
-                return result
+                      'newComputePipelineStateWithFunction:options:reflection:error:',
+                      'newRenderPipelineStateWithDescriptor:options:reflection:error:'):
+                return self._with_options(p, op, args)
             if op=='newComputePipelineStateWithFunction:error:':
                 return self._compute(p,dict(computeFunction=args[0]),args[1])
             if op == 'newRenderPipelineStateWithDescriptor:error:':
                 return self._pipeline(p, *args[:2])
-            if op=='newRenderPipelineStateWithDescriptor:options:reflection:error:':
-                desc,options,reflection,error=args[:4]
-                require(not options and not reflection,'render reflection unavailable')
-                return self._pipeline(p,desc,error)
             if op == 'newSamplerStateWithDescriptor:':
                 return self._sampler(p, args[0])
             if op == 'newDepthStencilStateWithDescriptor:':

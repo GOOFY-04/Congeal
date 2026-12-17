@@ -375,6 +375,74 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual([api.send(plane, k, ()) for k in ('arrayLength', 'textureType', 'mipmapLevelCount')],
                          [1, 2, 1])
 
+    def test_reflection_rows_selectors_and_argument_ownership(self):
+        import ctypes
+        from reflection import Row, Binding, _rows, _binding_arrays
+        self.assertEqual((ctypes.sizeof(Row), ctypes.sizeof(Binding)), (272, 304))
+        vm = self.vm
+        vm.objc.register()
+        vm.abi = vm.pipeline = None
+        vm.pools, vm.metal_labels = [(0, [])], {}
+        original = set(vm.objects)
+        rows = (Binding * 3)()
+        rows[0].index, rows[0].flags, rows[0].dataSize = 1, 1, 16
+        rows[1].index, rows[1].flags, rows[1].dataSize = 7, 3, 8
+        rows[2].index, rows[2].flags, rows[2].type, rows[2].textureType = 4, 3, 2, 2
+        rows[2].arrayLength, rows[2].depthTexture = 5, 1
+        data = _rows(rows, 3)
+        result = _binding_arrays(vm, 'MTLRenderPipelineReflection',
+                                 (('vertex', data[:2]), ('fragment', data[2:])))
+        info = vm.handle(result, 'MTLRenderPipelineReflection')
+        pos, shift = vm.handle(info['vertexBindings'], 'NSArray')
+        tex, = vm.handle(info['fragmentBindings'], 'NSArray')
+        self.assertEqual(vm.handle(info['vertexArguments'], 'NSArray'), [shift])
+        self.assertEqual(info['fragmentBindings'], info['fragmentArguments'])
+        self.assertFalse(vm.objc.responds(pos, 'flags'))
+        self.assertTrue(vm.objc.responds(shift, 'bufferDataSize'))
+        self.assertFalse(vm.objc.responds(shift, 'textureType'))
+        self.assertTrue(vm.objc.responds(tex, 'textureType'))
+        self.assertFalse(vm.objc.responds(tex, 'bufferAlignment'))
+        self.assertEqual(vm.handle(tex, 'MTLBinding')['arrayLength'], 5)
+        self.assertEqual(vm.handle(tex, 'MTLBinding')['isDepthTexture'], 1)
+        vm.ref(info['vertexArguments'], 1)
+        vm.ref(result, -1)
+        self.assertIn(shift, vm.objects)
+        self.assertNotIn(pos, vm.objects)
+        self.assertNotIn(tex, vm.objects)
+        vm.ref(info['vertexArguments'], -1)
+        self.assertEqual(set(vm.objects), original)
+        self.assertFalse(vm.objc.owned_arrays)
+
+    def test_reflection_error_releases_pipeline_and_clears_outputs(self):
+        from unittest.mock import patch
+        vm = self.vm
+        vm.objc.register()
+        vm.metal_labels, vm.swift, vm.trace, vm.pools = {}, {}, [], [(0, [])]
+        vm.abi = SimpleNamespace(immortal=(), put=lambda addr, fmt, value:
+                                 vm.uc.mem_write(addr, struct.pack('<' + fmt, value)))
+        destroyed = []
+        vm.metal = SimpleNamespace(destroy=destroyed.append)
+        api = vm.pipeline = PipelineABI(vm)
+        device = vm.obj('MTLDevice', 11)
+        state = vm.obj('MTLRenderPipelineState', {})
+        api.pipelines[state] = 33
+        render = 'newRenderPipelineStateWithDescriptor:options:reflection:error:'
+        vm.uc.mem_write(RIGHT, bytes([0xff]) * 16)
+        with patch.object(api, '_pipeline', return_value=state) as build, \
+             patch('reflection.pipeline_info', side_effect=NotImplementedError('bad AIR')) as get:
+            self.assertFalse(api.send(device, render, (0, 4, RIGHT, RIGHT+8)))
+            build.assert_not_called()
+            self.assertEqual(api.send(device, render, (0, 1, 0, 0)), state)
+            get.assert_not_called()
+            self.assertFalse(api.send(device, render, (0, 1, RIGHT, RIGHT+8)))
+            get.assert_called_once_with(vm, state, None)
+        info, error = struct.unpack('<QQ', vm.uc.mem_read(RIGHT, 16))
+        self.assertEqual(info, 0)
+        self.assertEqual(vm.handle(error, 'NSError')['reason'], 'bad AIR')
+        self.assertEqual(destroyed, [33])
+        self.assertNotIn(state, vm.objects)
+        self.assertNotIn(state, api.pipelines)
+
     def test_selector_availability_depends_on_receiver_backend_and_options(self):
         vm = self.vm
         vm.metal = SimpleNamespace(lib=SimpleNamespace())
@@ -392,6 +460,10 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(responds('functionNames'), 0)
         self.assertEqual(responds('supportsRaytracing'), 1)
         self.assertEqual(responds('newDynamicLibrary:error:'), 0)
+        render = 'newRenderPipelineStateWithDescriptor:options:reflection:error:'
+        self.assertEqual(responds(render), 0)
+        vm.metal.lib.rm_reflect_render = lambda *_: self.fail('probe called the GPU')
+        self.assertEqual(responds(render), 1)
         self.assertEqual(responds('newLibraryWithSource:options:error:'), 0)
         vm.runtime_compilation = True
         self.assertEqual(responds('newLibraryWithSource:options:error:'), 1)

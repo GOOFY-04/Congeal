@@ -66,7 +66,8 @@ class ObjCRegistry:
         NSRunningApplication NSScreen NSView NSNotificationCenter CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions MTLComputePipelineDescriptor MTLHeapDescriptor NSBitmapImageRep NSImage
         MTLStageInputOutputDescriptor MTLFunctionConstantValues MTLFunctionConstant MTLFunctionDescriptor
-        MTLComputePipelineReflection MTLBinding MTLIndirectCommandBufferDescriptor MTLSharedEventListener
+        MTLComputePipelineReflection MTLRenderPipelineReflection MTLBinding
+        MTLIndirectCommandBufferDescriptor MTLSharedEventListener
         MTLCommandBufferDescriptor MTLComputePassDescriptor
     """.split())
     # Host objects use out-of-line state. A single ISA word in the instance
@@ -351,6 +352,8 @@ class ObjCRegistry:
                        or name in ('hide', 'unhide', 'arrowCursor'))
         if kind == 'Class' and value == 'MTLFunctionDescriptor':
             return int(name in ('functionDescriptor', 'new', 'alloc'))
+        if kind == 'Class' and value == 'MTLVertexDescriptor':
+            return int(name in ('vertexDescriptor', 'new', 'alloc'))
         if kind == 'Class' and value == 'MTLComputePassDescriptor':
             return int(name in ('alloc', 'new', 'computePassDescriptor'))
         if kind == 'Class' and value == 'MTLCommandBufferDescriptor':

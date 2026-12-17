@@ -226,6 +226,117 @@ class Library final : public ResourceObject {
     NS::Array *functionNames() const;
     Function *newFunction(const NS::String *name);
 };
+enum PipelineOption : UInteger {
+    PipelineOptionNone = 0,
+    PipelineOptionBindingInfo = 1,
+    PipelineOptionArgumentInfo = PipelineOptionBindingInfo,
+    PipelineOptionBufferTypeInfo = 2
+};
+constexpr PipelineOption operator|(PipelineOption a, PipelineOption b) {
+    return PipelineOption(UInteger(a) | UInteger(b));
+}
+enum BindingAccess : UInteger {
+    BindingAccessReadOnly = 0,
+    BindingAccessReadWrite = 1,
+    BindingAccessWriteOnly = 2
+};
+enum BindingType : Integer {
+    BindingTypeBuffer = 0,
+    BindingTypeThreadgroupMemory = 1,
+    BindingTypeTexture = 2,
+    BindingTypeSampler = 3
+};
+enum DataType : UInteger {
+    DataTypeNone = 0, DataTypeStruct = 1, DataTypeArray = 2,
+    DataTypeFloat = 3, DataTypeFloat2, DataTypeFloat3, DataTypeFloat4,
+    DataTypeHalf = 16, DataTypeHalf2, DataTypeHalf3, DataTypeHalf4,
+    DataTypeInt = 29, DataTypeInt2, DataTypeInt3, DataTypeInt4,
+    DataTypeUInt = 33, DataTypeUInt2, DataTypeUInt3, DataTypeUInt4,
+    DataTypeShort = 37, DataTypeShort2, DataTypeShort3, DataTypeShort4,
+    DataTypeUShort = 41, DataTypeUShort2, DataTypeUShort3, DataTypeUShort4,
+    DataTypeChar = 45, DataTypeChar2, DataTypeChar3, DataTypeChar4,
+    DataTypeUChar = 49, DataTypeUChar2, DataTypeUChar3, DataTypeUChar4,
+    DataTypeBool = 53, DataTypeBool2, DataTypeBool3, DataTypeBool4,
+    DataTypeTexture = 58, DataTypeSampler = 59, DataTypePointer = 60
+};
+namespace detail { struct StageBindings; }
+class Binding : public NS::Object {
+    friend struct detail::StageBindings;
+    static Binding *fromRow(const RMBinding &row);
+
+  protected:
+    NS::SharedPtr<NS::String> name_;
+    RMBinding row_;
+    explicit Binding(const RMBinding &row) : name_(new NS::String(row.base.name)), row_(row) {}
+
+  public:
+    NS::String *name() const { return name_.get(); }
+    UInteger index() const { return row_.base.index; }
+    BindingType type() const { return BindingType(row_.base.type); }
+    BindingAccess access() const { return BindingAccess(row_.base.access); }
+    bool isUsed() const { return row_.base.flags & 1; }
+    bool isArgument() const { return row_.base.flags & 2; }
+    bool isActive() const { return isUsed(); }
+    bool argument() const { return isArgument(); }
+    bool used() const { return isUsed(); }
+};
+class BufferBinding final : public Binding {
+    friend class Binding;
+    using Binding::Binding;
+
+  public:
+    UInteger bufferAlignment() const { return row_.alignment; }
+    UInteger bufferDataSize() const { return row_.dataSize; }
+    DataType bufferDataType() const { return DataType(row_.dataType); }
+};
+class ThreadgroupBinding final : public Binding {
+    friend class Binding;
+    using Binding::Binding;
+
+  public:
+    UInteger threadgroupMemoryAlignment() const { return row_.alignment; }
+    UInteger threadgroupMemoryDataSize() const { return row_.dataSize; }
+};
+class TextureBinding final : public Binding {
+    friend class Binding;
+    using Binding::Binding;
+
+  public:
+    TextureType textureType() const { return TextureType(row_.textureType); }
+    DataType textureDataType() const { return DataType(row_.dataType); }
+    bool isDepthTexture() const { return row_.depthTexture != 0; }
+    UInteger arrayLength() const { return row_.arrayLength; }
+};
+namespace detail {
+struct StageBindings {
+    NS::SharedPtr<NS::Array> bindings;
+    NS::SharedPtr<NS::Array> arguments;
+    StageBindings(const RMBinding *rows, size_t count);
+};
+} // namespace detail
+class ComputePipelineReflection final : public NS::Object {
+    friend class Device;
+    detail::StageBindings compute_;
+    ComputePipelineReflection(const RMBinding *rows, size_t count) : compute_(rows, count) {}
+
+  public:
+    NS::Array *bindings() const { return compute_.bindings.get(); }
+    NS::Array *arguments() const { return compute_.arguments.get(); }
+};
+class RenderPipelineReflection final : public NS::Object {
+    friend class Device;
+    detail::StageBindings vertex_, fragment_;
+    RenderPipelineReflection(const RMBinding *vs, size_t n, const RMBinding *fs, size_t m)
+        : vertex_(vs, n), fragment_(fs, m) {}
+
+  public:
+    NS::Array *vertexBindings() const { return vertex_.bindings.get(); }
+    NS::Array *fragmentBindings() const { return fragment_.bindings.get(); }
+    NS::Array *vertexArguments() const { return vertex_.arguments.get(); }
+    NS::Array *fragmentArguments() const { return fragment_.arguments.get(); }
+};
+using AutoreleasedComputePipelineReflection = ComputePipelineReflection *;
+using AutoreleasedRenderPipelineReflection = RenderPipelineReflection *;
 class CompileOptions final : public detail::Descriptor<CompileOptions> {
     bool fast_ = true;
 
@@ -575,7 +686,11 @@ class Device final : public ResourceObject {
     Library *newLibrary(const NS::String *source, const CompileOptions *options, NS::Error **error);
     Library *newLibraryFromBytes(const void *data, size_t size, NS::Error **error);
     ComputePipelineState *newComputePipelineState(const Function *, NS::Error **error);
+    ComputePipelineState *newComputePipelineState(const Function *, PipelineOption,
+                                                   AutoreleasedComputePipelineReflection *, NS::Error **);
     RenderPipelineState *newRenderPipelineState(const RenderPipelineDescriptor *, NS::Error **error);
+    RenderPipelineState *newRenderPipelineState(const RenderPipelineDescriptor *, PipelineOption,
+                                                 AutoreleasedRenderPipelineReflection *, NS::Error **);
     Buffer *newBuffer(UInteger length, ResourceOptions opts);
     Buffer *newBuffer(const void *data, UInteger length, ResourceOptions opts);
     Texture *newTexture(const TextureDescriptor *);

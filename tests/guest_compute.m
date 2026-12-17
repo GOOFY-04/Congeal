@@ -188,6 +188,7 @@ __attribute__((objc_root_class))
 @end
 
 #include "raster_shared.h"
+#include "reflection_shared.h"
 typedef struct { double x, y, w, h, znear, zfar; } RasterViewport;
 typedef struct { Size x, y, width, height; } RasterScissor;
 
@@ -241,9 +242,22 @@ __attribute__((objc_root_class))
 @end
 
 __attribute__((objc_root_class))
+@interface MTLVertexDescriptor
++ (id)vertexDescriptor;
+- (id)attributes;
+- (id)layouts;
+- (void)setFormat:(Size)format;
+- (void)setBufferIndex:(Size)index;
+- (void)setStride:(Size)stride;
+@end
+
+__attribute__((objc_root_class))
 @interface MTLRenderPipelineDescriptor
 + (id)new;
+- (void)setVertexDescriptor:(id)descriptor;
 - (void)setVertexFunction:(id)fn;
+- (void)setVertexBytes:(const void *)bytes length:(Size)length atIndex:(Size)index;
+- (void)setFragmentBytes:(const void *)bytes length:(Size)length atIndex:(Size)index;
 - (void)setFragmentFunction:(id)fn;
 - (id)colorAttachments;
 - (void)setPixelFormat:(Size)format;
@@ -342,6 +356,22 @@ __attribute__((objc_root_class))
 - (id)functionConstantsDictionary;
 - (Size)functionType;
 - (id)bindings;
+- (id)newRenderPipelineStateWithDescriptor:(id)desc options:(Size)flags
+                                reflection:(id *)reflection error:(id *)error;
+- (void)newRenderPipelineStateWithDescriptor:(id)desc options:(Size)flags
+                           completionHandler:(void (^)(id,id,id))block;
+- (id)vertexBindings;
+- (id)fragmentBindings;
+- (id)vertexArguments;
+- (id)fragmentArguments;
+- (Size)type;
+- (Size)bufferDataSize;
+- (Size)bufferAlignment;
+- (Size)bufferDataType;
+- (Size)textureDataType;
+- (signed char)isUsed;
+- (signed char)isActive;
+- (signed char)isArgument;
 - (Size)count;
 - (id)objectAtIndex:(Size)index;
 - (Size)index;
@@ -807,6 +837,85 @@ static int raster_states(id dev) {
         if (code) return code;
     }
     return [dev retainCount] == before ? 0 : 207;
+}
+
+// Use reflected indices to bind both the stage input and shader arguments.
+static int render_reflection(id dev) {
+    if (![dev respondsToSelector:@selector(newRenderPipelineStateWithDescriptor:options:reflection:error:)] ||
+        ![dev respondsToSelector:@selector(newRenderPipelineStateWithDescriptor:options:completionHandler:)])
+        return 51;
+    id lib = [dev newLibraryWithSource:str(reflectionSource) options:0 error:0];
+    if (!lib) return 52;
+    id vs = [lib newFunctionWithName:str("movePoint")], fs = [lib newFunctionWithName:str("paint")];
+    id layout = [MTLVertexDescriptor vertexDescriptor];
+    id attr = [[layout attributes] objectAtIndexedSubscript:2];
+    [attr setFormat:29]; [attr setBufferIndex:1];
+    [[[layout layouts] objectAtIndexedSubscript:1] setStride:8];
+    id desc = [MTLRenderPipelineDescriptor new];
+    [desc setVertexDescriptor:layout]; [desc setVertexFunction:vs]; [desc setFragmentFunction:fs];
+    id slot = [[desc colorAttachments] objectAtIndex:0];
+    [slot setPixelFormat:80];
+    [vs release]; [fs release]; [lib release];
+    id info = dev, error = dev;
+    id state = [dev newRenderPipelineStateWithDescriptor:desc options:0 reflection:&info error:&error];
+    if (!state || info || error) return 53;
+    [state release];
+    info = dev;
+    if ([dev newRenderPipelineStateWithDescriptor:desc options:0x80000000ul reflection:&info error:&error] ||
+        info || !error || ![[error localizedDescription] UTF8String]) return 54;
+    state = [dev newRenderPipelineStateWithDescriptor:desc options:1 reflection:&info error:&error];
+    if (!state || !info || error || ![info respondsToSelector:@selector(vertexBindings)] ||
+        ![info respondsToSelector:@selector(fragmentArguments)] || [[info vertexBindings] count] != 2 ||
+        [[info vertexArguments] count] != 1 || [[info fragmentBindings] count] != 1 ||
+        [[info fragmentArguments] count] != 1) return 55;
+    id pos = [[info vertexBindings] objectAtIndex:0], shift = [[info vertexBindings] objectAtIndex:1];
+    id tint = [[info fragmentBindings] objectAtIndex:0];
+    if ([pos index] != 1 || ![pos isUsed] || [pos isArgument] || [pos type] ||
+        [shift index] != 3 || ![shift isUsed] || ![shift isArgument] || [shift access] ||
+        [tint index] != 4 || ![tint isActive] || ![tint isArgument] || [tint type] ||
+        [pos bufferDataSize] != 8 || [shift bufferAlignment] != 8 || [shift bufferDataSize] != 8 ||
+        [tint bufferDataSize] != 16 || [tint bufferDataType] != 6 ||
+        ![tint respondsToSelector:@selector(bufferAlignment)] || [tint respondsToSelector:@selector(textureDataType)] ||
+        ![tint respondsToSelector:@selector(isUsed)] || ![[shift name] isEqualToString:str("shift")] ||
+        ![[tint name] isEqualToString:str("tint")] || [[info vertexArguments] objectAtIndex:0] != shift)
+        return 56;
+    // Block until the caller has changed and released the originating descriptor.
+    id ready = dispatch_semaphore_create(0), done = dispatch_semaphore_create(0);
+    __block id copy = 0;
+    Size caller = pthread_self();
+    [dev newRenderPipelineStateWithDescriptor:desc options:3 completionHandler:^(id pipeline, id data, id err) {
+        if (!dispatch_semaphore_wait(ready, ~0ul) && pipeline && !err && pthread_self() != caller)
+            copy = [data retain];
+        dispatch_semaphore_signal(done);
+    }];
+    [desc setFragmentFunction:0]; [slot setPixelFormat:0]; [desc setDepthAttachmentPixelFormat:252];
+    id depth = [dev newRenderPipelineStateWithDescriptor:desc options:1 reflection:&info error:&error];
+    if (!depth || error || [[info vertexBindings] count] != 2 ||
+        ![info fragmentBindings] || [[info fragmentBindings] count] || [[info fragmentArguments] count])
+        return 57;
+    [depth release]; [desc release]; [attr setBufferIndex:6];
+    dispatch_semaphore_signal(ready);
+    if (dispatch_semaphore_wait(done, ~0ul) || [[copy fragmentBindings] count] != 1 ||
+        [[[copy vertexBindings] objectAtIndex:0] index] != 1) return 58;
+    [copy release]; dispatch_release(ready); dispatch_release(done);
+
+    id layer = [CAMetalLayer layer];
+    [layer setDevice:dev]; [layer setFramebufferOnly:0]; [layer setDrawableSize:(Dimensions){16,8}];
+    id drawable = [layer nextDrawable], queue = [dev newCommandQueue], cmd = [queue commandBuffer];
+    id pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    id color = [[pass colorAttachments] objectAtIndexedSubscript:0];
+    [color setTexture:[drawable texture]]; [color setLoadAction:2]; [color setStoreAction:1];
+    id encoder = [cmd renderCommandEncoderWithDescriptor:pass];
+    [encoder setRenderPipelineState:state];
+    const float coords[] = {-2,-1, 2,-1, -2,3}, delta[] = {1,0}, rgba[] = {0.25f,0.5f,0.75f,0.4f};
+    [encoder setVertexBytes:coords length:sizeof coords atIndex:[pos index]];
+    [encoder setVertexBytes:delta length:sizeof delta atIndex:[shift index]];
+    [encoder setFragmentBytes:rgba length:sizeof rgba atIndex:[tint index]];
+    [encoder drawPrimitives:3 vertexStart:0 vertexCount:3];
+    [encoder endEncoding]; [state release];
+    [cmd presentDrawable:drawable]; [cmd commit]; [cmd waitUntilCompleted];
+    [queue release];
+    return check_colors(drawable, 80);
 }
 
 static int callback_render(id dev, id done) {
@@ -1968,6 +2077,7 @@ int main(int argc, const char **argv) {
         if (argv[1][1] == 'D') return descriptor_compute(dev);
         if (argv[1][1] == 'V') return drawable_colors(dev);
         if (argv[1][1] == 'P') return callback_compute(dev);
+        if (argv[1][1] == 'J') return render_reflection(dev);
         if (argv[1][1] == 'Q') return queue_compute(dev);
         if (argv[1][1] == 'O') return once_compute(dev);
         if (argv[1][1] == 'Y') return apply_compute(dev);

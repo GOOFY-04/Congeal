@@ -138,16 +138,72 @@ Function *Library::newFunction(const NS::String *name) {
     auto h = rm_function(native(), name->utf8String());
     return h ? new Function(h) : nullptr;
 }
+Binding *Binding::fromRow(const RMBinding &row) {
+    switch (row.base.type) {
+    case BindingTypeBuffer:
+        return new BufferBinding(row);
+    case BindingTypeThreadgroupMemory:
+        return new ThreadgroupBinding(row);
+    case BindingTypeTexture:
+        return new TextureBinding(row);
+    default:
+        return new Binding(row);
+    }
+}
+
+detail::StageBindings::StageBindings(const RMBinding *rows, size_t count) {
+    std::vector<NS::SharedPtr<NS::Object>> all, args;
+    all.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        all.emplace_back(Binding::fromRow(rows[i]));
+        if (rows[i].base.flags & 2)
+            args.push_back(all.back());
+    }
+    bindings = NS::TransferPtr(new NS::Array(std::move(all)));
+    arguments = args.size() == count ? bindings : NS::TransferPtr(new NS::Array(std::move(args)));
+}
+
+namespace {
+void validateOptions(PipelineOption options) {
+    if (UInteger(options) & ~UInteger(PipelineOptionBindingInfo | PipelineOptionBufferTypeInfo))
+        throw std::invalid_argument("unsupported pipeline options");
+}
+constexpr size_t maxBindings = 1024;
+} // namespace
+
 ComputePipelineState *Device::newComputePipelineState(const Function *kernel, NS::Error **error) {
+    return newComputePipelineState(kernel, PipelineOptionNone, nullptr, error);
+}
+ComputePipelineState *Device::newComputePipelineState(const Function *kernel, PipelineOption options,
+                                                      ComputePipelineReflection **reflection, NS::Error **error) {
+    if (reflection)
+        *reflection = nullptr;
     return attempt<ComputePipelineState>(error, [&]() {
+        validateOptions(options);
         if (!kernel)
             throw std::invalid_argument("compute entry missing");
-        return new ComputePipelineState(rm_pipeline(native(), kernel->native(), nullptr, nullptr));
+        auto state = NS::TransferPtr(new ComputePipelineState(rm_pipeline(native(), kernel->native(), nullptr, nullptr)));
+        if (reflection && options) {
+            std::vector<RMBinding> rows(maxBindings);
+            auto count = rm_reflect_compute(kernel->native(), rows.data(), rows.size());
+            if (count < 0)
+                throw std::runtime_error(rm_last_error());
+            *reflection = NS::autorelease(new ComputePipelineReflection(rows.data(), count));
+        }
+        state->retain();
+        return state.get();
     });
 }
 RenderPipelineState *Device::newRenderPipelineState(const RenderPipelineDescriptor *d,
                                                     NS::Error **error) {
+    return newRenderPipelineState(d, PipelineOptionNone, nullptr, error);
+}
+RenderPipelineState *Device::newRenderPipelineState(const RenderPipelineDescriptor *d, PipelineOption options,
+                                                    RenderPipelineReflection **reflection, NS::Error **error) {
+    if (reflection)
+        *reflection = nullptr;
     return attempt<RenderPipelineState>(error, [&]() {
+        validateOptions(options);
         if (!d || !d->vs_)
             throw std::invalid_argument("vertex entry missing");
         RMGraphics g{};
@@ -166,8 +222,19 @@ RenderPipelineState *Device::newRenderPipelineState(const RenderPipelineDescript
                 g.layouts[i][2] = l.rate_;
             }
         }
-        return new RenderPipelineState(rm_pipeline_mrt(native(), raw(d->vs_.get()), raw(d->fs_.get()),
-                                                       &g, d->depth_, d->stencil_, 1, 0, colors.data()));
+        auto vertex = raw(d->vs_.get()), fragment = raw(d->fs_.get());
+        auto state = NS::TransferPtr(new RenderPipelineState(
+            rm_pipeline_mrt(native(), vertex, fragment, &g, d->depth_, d->stencil_, 1, 0, colors.data())));
+        if (reflection && options) {
+            std::vector<RMBinding> v(maxBindings), f(maxBindings);
+            uint32_t m = 0;
+            auto n = rm_reflect_render(native(), vertex, fragment, &g, v.data(), f.data(), maxBindings, &m);
+            if (n < 0)
+                throw std::runtime_error(rm_last_error());
+            *reflection = NS::autorelease(new RenderPipelineReflection(v.data(), n, f.data(), m));
+        }
+        state->retain();
+        return state.get();
     });
 }
 Buffer *Device::newBuffer(UInteger length, ResourceOptions opts) {

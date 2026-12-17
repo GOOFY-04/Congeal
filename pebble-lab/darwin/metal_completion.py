@@ -23,6 +23,8 @@ METHODS = {
         'newComputePipelineStateWithDescriptor:options:reflection:error:',
     ('MTLDevice', 'newRenderPipelineStateWithDescriptor:completionHandler:'):
         'newRenderPipelineStateWithDescriptor:error:',
+    ('MTLDevice', 'newRenderPipelineStateWithDescriptor:options:completionHandler:'):
+        'newRenderPipelineStateWithDescriptor:options:reflection:error:',
 }
 
 

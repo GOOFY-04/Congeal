@@ -128,6 +128,7 @@ def run(gpu, native=False, backend=None):
                 (['--cli'], 'TZPlanes', 0), ([], 'TZPlanes', 0),
                 (['--cli'], 'TKMips', 0), ([], 'TKMips', 0),
                 (['--cli'], 'TWConcurrent', 0), ([], 'TWConcurrent', 0),
+                (['--cli'], 'TJReflection', 0), ([], 'TJReflection', 0),
                 (['--cli'], 'TURaster', 0), ([], 'TURaster', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
@@ -210,6 +211,13 @@ def run(gpu, native=False, backend=None):
                                        computePipelines=2, acceptedLibraries=1, pipelineFailures=0,
                                        hashedBuffers=1, managedSha256=concurrent_digest()).items():
                     check(worker[key] == value, 'unexpected concurrent result ' + key)
+                continue
+            if arg == 'TJReflection':
+                for key, value in dict(draws=1, submissions=1, presents=1, dispatches=0, acceptedLibraries=1,
+                                       liveTextures=0, liveDrawableViews=0, pipelineFailures=0,
+                                       compilationCallbacks=1, pendingCompilationCallbacks=0,
+                                       liveBlockCopies=0, liveBlockByrefs=0).items():
+                    check(worker[key] == value, 'unexpected render reflection result ' + key)
                 continue
             if arg == 'TURaster':
                 for key, value in dict(draws=14, submissions=1, backendBatches=1, dispatches=0,
@@ -421,7 +429,7 @@ def run(gpu, native=False, backend=None):
     check(files() == original, 'demo bundle changed')
     print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, '
           'direct, indirect, concurrent passes, compute barriers, macro variants, function descriptors, '
-          'deferred compilation callbacks, '
+          'render reflection, deferred compilation callbacks, '
           'Dispatch queues, groups, barriers, apply, Swift once, cache reuse and eviction, partial groups, reduction orders, '
           'GPU timestamps, fences, shared events, limited command queues, unretained buffers, '
           'managed texture subresources, whole and ranged texture blits, depth/stencil and raster states, '

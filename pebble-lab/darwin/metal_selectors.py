@@ -35,11 +35,13 @@ METHODS = {
         newComputePipelineStateWithFunction:error:
         newComputePipelineStateWithDescriptor:options:reflection:error:
         newRenderPipelineStateWithDescriptor:error:
-        newRenderPipelineStateWithDescriptor:options:reflection:error:
         newSamplerStateWithDescriptor: newDepthStencilStateWithDescriptor:
     """.split()),
     'MTLLibrary': {'newFunctionWithName:'},
     'MTLFunction': {'name'},
+    'MTLFunctionConstant': {'name', 'type', 'index', 'required'},
+    'MTLComputePipelineReflection': {'bindings', 'arguments'},
+    'MTLRenderPipelineReflection': {'vertexBindings', 'fragmentBindings', 'vertexArguments', 'fragmentArguments'},
     'MTLFunctionConstantValues': {'init', 'reset', 'setConstantValue:type:atIndex:',
                                   'setConstantValue:type:withName:', 'setConstantValues:type:withRange:'},
     'MTLEvent': {'device'},
@@ -124,6 +126,8 @@ METHODS[PIPELINE].update(('sampleCount', 'setSampleCount:'))
 
 
 def supports(vm, kind, value, name):
+    if kind == 'MTLBinding':
+        return isinstance(value, dict) and name in value and name != 'flags'
     if kind == PASS and name in ('colorAttachments', 'depthAttachment', 'stencilAttachment'):
         return bool(value and name in value)
     if kind == 'MTLDevice' and name == 'newSharedEvent':
@@ -145,6 +149,8 @@ def supports(vm, kind, value, name):
     if name in METHODS.get(kind, ()):
         return True
     if kind == 'MTLDevice':
+        if name == 'newRenderPipelineStateWithDescriptor:options:reflection:error:':
+            return hasattr(vm.metal.lib, 'rm_reflect_render')
         if name in FILE_LOADERS:
             return bool(getattr(vm.extension, 'process_files', False) or getattr(vm.extension, 'readonly', None))
         if name == 'newLibraryWithData:error:':

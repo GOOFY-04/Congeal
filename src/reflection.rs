@@ -1,11 +1,11 @@
 //! Reflection and specialization share the same AIR function descriptor as pipeline creation.
 use crate::{
     describe, ffi,
-    objects::{get, pack, Handle, Object, H},
+    objects::{get, pack, Graphics, Handle, Object, H},
     Result,
 };
 use std::{ffi::CStr, os::raw::c_char, ptr, slice};
-use translator::{library::FunctionConstantValue, metal::DataType, Budget};
+use translator::{library::FunctionConstantValue, metal::DataType, reflection::Binding, Budget};
 
 #[repr(C)]
 pub struct Reflection {
@@ -14,6 +14,19 @@ pub struct Reflection {
     kind: u32,
     access: u32,
     flags: u32,
+}
+
+/// Extra fields for pipeline bindings. Keep Reflection stable for constants
+/// and old clients of rm_reflect_function.
+#[repr(C)]
+pub struct BindingInfo {
+    base: Reflection,
+    alignment: u64,
+    data_size: u64,
+    data_type: u32,
+    texture_type: u32,
+    array_length: u32,
+    depth_texture: u32,
 }
 
 #[repr(C)]
@@ -38,6 +51,46 @@ fn entry(name: &str, index: u32, kind: u32, access: u32, flags: u32) -> Result<R
     };
     out.name[..name.len()].copy_from_slice(name.as_bytes());
     Ok(out)
+}
+
+fn binding_entry(b: &Binding) -> Result<Reflection> {
+    entry(
+        b.name(),
+        b.index(),
+        b.binding_type().as_raw(),
+        b.access().as_raw(),
+        u32::from(b.is_used()) | (u32::from(b.is_argument()) << 1),
+    )
+}
+
+fn binding_info(b: &Binding) -> Result<BindingInfo> {
+    let mut row = BindingInfo {
+        base: binding_entry(b)?,
+        alignment: 0,
+        data_size: 0,
+        data_type: 0,
+        texture_type: 0,
+        array_length: 0,
+        depth_texture: 0,
+    };
+    if let Some(buf) = b.buffer() {
+        row.alignment = buf.buffer_alignment();
+        row.data_size = buf.buffer_data_size();
+        row.data_type = buf.buffer_data_type().as_raw();
+    } else if let Some(shared) = b.threadgroup() {
+        row.alignment = shared.threadgroup_memory_alignment();
+        row.data_size = shared.threadgroup_memory_data_size();
+    } else if let Some(texture) = b.texture() {
+        row.data_type = texture.texture_data_type().as_raw();
+        row.texture_type = texture.texture_type().as_raw();
+        row.array_length = texture.array_length();
+        row.depth_texture = u32::from(texture.is_depth_texture());
+    }
+    Ok(row)
+}
+
+fn binding_rows(bindings: &[Binding]) -> Result<Vec<BindingInfo>> {
+    bindings.iter().map(binding_info).collect()
 }
 
 /// The caller owns the output. Return the UTF-8 byte count, including one NUL per
@@ -116,15 +169,7 @@ pub unsafe extern "C" fn rm_reflect_function(
                 .map_err(describe)?
                 .bindings()
                 .iter()
-                .map(|b| {
-                    entry(
-                        b.name(),
-                        b.index(),
-                        b.binding_type().as_raw(),
-                        b.access().as_raw(),
-                        u32::from(b.is_used()) | (u32::from(b.is_argument()) << 1),
-                    )
-                })
+                .map(binding_entry)
                 .collect::<Result<_>>()?,
             _ => return Err("unknown reflection query".into()),
         };
@@ -135,6 +180,73 @@ pub unsafe extern "C" fn rm_reflect_function(
             ptr::copy_nonoverlapping(rows.as_ptr(), output, rows.len());
         }
         i32::try_from(rows.len()).map_err(describe)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rm_reflect_compute(
+    function: H,
+    output: *mut BindingInfo,
+    capacity: usize,
+) -> i32 {
+    ffi(-1, || {
+        let h = get(function)?;
+        let info = rt::ComputePipelineDescriptor::new(h.stage(function)?)
+            .reflection(&Budget::standard())
+            .map_err(describe)?;
+        let n = i32::try_from(info.bindings().len()).map_err(describe)?;
+        if !output.is_null() {
+            if info.bindings().len() > capacity {
+                return Err("compute reflection capacity exceeded".into());
+            }
+            let rows = binding_rows(info.bindings())?;
+            ptr::copy_nonoverlapping(rows.as_ptr(), output, rows.len());
+        }
+        Ok(n)
+    })
+}
+
+/// Return the vertex count and write the fragment count. Either stage's
+/// buffer can be null to query its size. Validate both before writing either.
+#[no_mangle]
+pub unsafe extern "C" fn rm_reflect_render(
+    device: H,
+    vertex: H,
+    fragment: H,
+    graphics: *const Graphics,
+    vs: *mut BindingInfo,
+    fs: *mut BindingInfo,
+    capacity: usize,
+    fragment_count: *mut u32,
+) -> i32 {
+    ffi(-1, || {
+        let h = get(device)?;
+        if !matches!(h.obj, Object::Device) || fragment_count.is_null() {
+            return Err("device and fragment count required".into());
+        }
+        let g = graphics.as_ref().ok_or("render descriptor required")?;
+        let info = g
+            .render_stages(h, vertex, fragment)?
+            .reflection(&Budget::standard())
+            .map_err(describe)?;
+        let vertex = info.vertex_bindings();
+        let fragment = info.fragment_bindings();
+        if (!vs.is_null() && vertex.len() > capacity)
+            || (!fs.is_null() && fragment.len() > capacity)
+        {
+            return Err("render reflection capacity exceeded".into());
+        }
+        let n = i32::try_from(vertex.len()).map_err(describe)?;
+        let m = u32::try_from(fragment.len()).map_err(describe)?;
+        let (v, f) = (binding_rows(vertex)?, binding_rows(fragment)?);
+        if !vs.is_null() {
+            ptr::copy_nonoverlapping(v.as_ptr(), vs, v.len());
+        }
+        if !fs.is_null() {
+            ptr::copy_nonoverlapping(f.as_ptr(), fs, f.len());
+        }
+        fragment_count.write(m);
+        Ok(n)
     })
 }
 

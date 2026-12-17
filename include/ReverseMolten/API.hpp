@@ -7,6 +7,12 @@ struct RMReflection {
     char name[256];
     uint32_t index, type, access, flags;
 };
+struct RMBinding {
+    RMReflection base;
+    uint64_t alignment, dataSize;
+    uint32_t dataType, textureType, arrayLength, depthTexture;
+};
+static_assert(sizeof(RMBinding) == 304);
 struct RMConstant {
     const char *name;
     uint32_t index, type;
@@ -65,6 +71,13 @@ RMHandle *rm_function(RMRef, const char *);
 // and compute bindings, respectively. Return a count, or -1 on failure.
 // Constant flags bit 0 means required. Binding bits 0 and 1 mean used and argument.
 int32_t rm_reflect_function(RMRef, uint32_t query, RMReflection *, size_t capacity);
+// Query compute bindings including layout information. Null output queries size.
+int32_t rm_reflect_compute(RMRef function, RMBinding *output, size_t capacity);
+// Return the vertex binding count and write the fragment count, or -1 with
+// no writes on failure. Capacity applies to each non-null stage array.
+// Pass null arrays to query counts, or a null fragment for vertex-only pipelines.
+int32_t rm_reflect_render(RMRef device, RMRef vertex, RMRef fragment, const RMGraphics *,
+                          RMBinding *vs, RMBinding *fs, size_t capacity, uint32_t *fragmentCount);
 RMHandle *rm_specialize_function(RMRef, const RMConstant *, size_t count);
 RMHandle *rm_pipeline(RMRef, RMRef, RMRef, const RMGraphics *);
 // With RMGraphics.pixel == 0, supply a depth format for depth-only rendering.

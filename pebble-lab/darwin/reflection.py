@@ -12,6 +12,11 @@ class Row(ct.Structure):
     _fields_ = [('name', ct.c_char*256), ('index', U), ('type', U), ('access', U), ('flags', U)]
 
 
+class Binding(Row):
+    _fields_ = [('alignment', ct.c_uint64), ('dataSize', ct.c_uint64), ('dataType', U),
+                ('textureType', U), ('arrayLength', U), ('depthTexture', U)]
+
+
 class Constant(ct.Structure):
     _fields_ = [('name', ct.c_char_p), ('index', U), ('type', U), ('bytes', ct.c_char_p), ('size', N)]
 
@@ -27,6 +32,23 @@ def _api(vm):
     return lib
 
 
+def _rows(rows, count):
+    require(0 <= count <= len(rows), 'invalid AIR reflection count')
+    result = []
+    for r in rows[:count]:
+        item = dict(name=r.name.decode(), index=r.index, type=r.type, access=r.access, flags=r.flags)
+        if isinstance(r, Binding):
+            if r.type == 0:
+                item.update(bufferAlignment=r.alignment, bufferDataSize=r.dataSize, bufferDataType=r.dataType)
+            elif r.type == 1:
+                item.update(threadgroupMemoryAlignment=r.alignment, threadgroupMemoryDataSize=r.dataSize)
+            elif r.type == 2:
+                item.update(textureDataType=r.dataType, textureType=r.textureType,
+                            arrayLength=r.arrayLength, isDepthTexture=r.depthTexture)
+        result.append(item)
+    return result
+
+
 def reflect(vm, fn, query):
     native = vm.handle(fn, 'MTLFunction')
     lib = _api(vm)
@@ -36,20 +58,68 @@ def reflect(vm, fn, query):
         raise NotImplementedError('AIR reflection: ' + vm.metal.last_error().decode(errors='replace')[:512])
     if not query:
         return n
-    require(n <= len(rows), 'invalid AIR reflection count')
-    return [dict(name=r.name.decode(), index=r.index, type=r.type, access=r.access,
-                 flags=r.flags) for r in rows[:n]]
+    return _rows(rows, n)
 
 
-def binding_list(vm, function):
-    objects = []
-    for item in reflect(vm, function, 2):
-        item.update(isUsed=item['flags'] & 1, isArgument=(item['flags'] >> 1) & 1)
-        objects.append(vm.obj('MTLBinding', item))
-    array = vm.objc.array_taking_ownership(objects)
-    result = vm.obj('MTLComputePipelineReflection', dict(bindings=array, arguments=array), True)
-    vm.objc.owned_arrays[result] = (array,)
+def _compute_rows(vm, function):
+    native = getattr(vm.metal.lib, 'rm_reflect_compute', None)
+    if native is None:
+        return reflect(vm, function, 2)
+    native.argtypes = [P, ct.POINTER(Binding), N]
+    native.restype = ct.c_int32
+    rows = (Binding * 1024)()
+    n = native(vm.handle(function, 'MTLFunction'), rows, len(rows))
+    if n < 0:
+        raise NotImplementedError('AIR compute reflection: ' + vm.metal.last_error().decode(errors='replace')[:512])
+    return _rows(rows, n)
+
+
+def _render_rows(vm, state):
+    native = getattr(vm.metal.lib, 'rm_reflect_render', None)
+    if native is None:
+        raise NotImplementedError('rebuild the Vulkan backend for render reflection')
+    native.argtypes = [P, P, P, P, ct.POINTER(Binding), ct.POINTER(Binding), N, ct.POINTER(U)]
+    native.restype = ct.c_int32
+    device = vm.handle(state['device'], 'MTLDevice')
+    vertex = vm.handle(state['vertexFunction'], 'MTLFunction')
+    fragment = vm.handle(state['fragmentFunction'], 'MTLFunction') if state['fragmentFunction'] else None
+    vs, fs, count = (Binding * 1024)(), (Binding * 1024)(), U()
+    n = native(device, vertex, fragment, ct.byref(state['graphics']), vs, fs, len(vs), ct.byref(count))
+    if n < 0:
+        raise NotImplementedError('AIR render reflection: ' + vm.metal.last_error().decode(errors='replace')[:512])
+    return _rows(vs, n), _rows(fs, count.value)
+
+
+def _binding_arrays(vm, kind, stages):
+    fields, owned = {}, []
+    for prefix, rows in stages:
+        bindings, arguments = [], []
+        for item in rows:
+            used = item['flags'] & 1
+            item.update(isUsed=used, isActive=used, isArgument=(item['flags'] >> 1) & 1)
+            ref = vm.obj('MTLBinding', item)
+            bindings.append(ref)
+            if item['isArgument']:
+                arguments.append(ref)
+        array = vm.objc.array_taking_ownership(bindings)
+        owned.append(array)
+        fields[prefix + 'Bindings' if prefix else 'bindings'] = array
+        # Descriptor-supplied stage inputs aren't arguments in the function signature.
+        if len(arguments) != len(bindings):
+            array = vm.objc.array_taking_ownership(vm.ref(ref, 1) for ref in arguments)
+            owned.append(array)
+        fields[prefix + 'Arguments' if prefix else 'arguments'] = array
+    result = vm.obj(kind, fields, True)
+    vm.objc.owned_arrays[result] = tuple(owned)
     return result
+
+
+def pipeline_info(vm, state, compute_function=None):
+    if compute_function is not None:
+        rows = _compute_rows(vm, compute_function)
+        return _binding_arrays(vm, 'MTLComputePipelineReflection', (('', rows),))
+    vertex, fragment = _render_rows(vm, vm.handle(state, 'MTLRenderPipelineState'))
+    return _binding_arrays(vm, 'MTLRenderPipelineReflection', (('vertex', vertex), ('fragment', fragment)))
 
 
 def function_names(vm, library):
@@ -186,7 +256,8 @@ def send(vm, receiver, kind, value, op, args):
             return vm.kit.nsstring(vm.pipeline.specialized_names.get(receiver, vm.metal_functions[receiver]), True)
     if kind == 'MTLLibrary' and op == 'newFunctionWithName:constantValues:error:':
         return _specialize(vm, receiver, args)
-    if kind in ('MTLComputePipelineReflection', 'MTLBinding', 'MTLFunctionConstant') and op in value:
+    if kind in ('MTLComputePipelineReflection', 'MTLRenderPipelineReflection',
+                'MTLBinding', 'MTLFunctionConstant') and op in value and op != 'flags':
         return vm.kit.nsstring(value[op], True) if op == 'name' else value[op]
     if kind == 'Class' and value == 'MTLFunctionConstantValues' and op in ('new', 'alloc'):
         return vm.obj(value, {})
