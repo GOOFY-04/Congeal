@@ -7,7 +7,7 @@ import argparse
 import statistics
 import time
 
-from guest_scheduler import CODE, LEFT, RETURN, SchedulerGuest
+from guest_scheduler import CODE, HASH_ARITY, LEFT, RETURN, SWIFT_RUNTIME, SchedulerGuest
 from unicorn import arm64_const as arm
 
 
@@ -35,13 +35,16 @@ def check_path(name, count, native):
         vm.dispatch = lambda super_call, *args: sum(args)
         vm.code(640, 0xD63F02C0, 0xF10006F7, 0x54FFFFC1, 0xD65F0300)
         expected = {name: count}
-    elif name == 'swift_bridgeObjectRetain':
+    elif name == 'swift_bridgeObjectRetain' or name in HASH_ARITY:
         from types import SimpleNamespace
         from swift_abi import SwiftABI
         vm.image = SimpleNamespace(symbols={})
         vm.abi = SwiftABI(vm)
         vm.swift = {LEFT: 1}
         uc.reg_write(reg['X0'], LEFT)
+        if name in HASH_ARITY:
+            uc.reg_write(reg['X1'], 0x80000000ABCD517A)
+            uc.reg_write(reg['X2'], 8)
         vm.code(640, 0xD63F02C0, 0xF10006F7, 0x54FFFFC1, 0xD65F0300)
         expected = {name: count}
     elif name == 'malloc':
@@ -68,7 +71,7 @@ def check_path(name, count, native):
         calls = (vm.native_gate.math_calls, vm.native_gate.unary_calls,
                  vm.native_gate.objc_calls, vm.native_gate.swift_calls)
         totals = {'malloc': (0, 2*count, 0, 0), 'objc_msgSend': (0, 0, count, 0),
-                  'swift_bridgeObjectRetain': (0, 0, 0, count)}
+                  'swift_bridgeObjectRetain': (0, 0, 0, count), **dict.fromkeys(HASH_ARITY, (0, 0, 0, count))}
         if calls != totals.get(name, (count, 0, 0, 0)):
             raise AssertionError('unexpected fallback')
     return {key: uc.reg_read(r) for key, r in reg.items()}, elapsed
@@ -81,7 +84,8 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.count <= 1_000_000 or not 1 <= args.repeat <= 100:
         parser.error('expected 1..1000000 iterations and 1..100 repetitions')
-    for name in ('cos', 'cosf', 'malloc', 'objc_msgSend', 'swift_bridgeObjectRetain'):
+    hashes = HASH_ARITY if SWIFT_RUNTIME.is_file() else ()
+    for name in ('cos', 'cosf', 'malloc', 'objc_msgSend', 'swift_bridgeObjectRetain', *hashes):
         elapsed = {False: [], True: []}
         for i in range(args.repeat):
             state = {}

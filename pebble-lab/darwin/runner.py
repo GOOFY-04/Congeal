@@ -97,13 +97,13 @@ def dependencies(image, libraries):
 
 def host_counters(vm):
     system, gate = vm.extension, vm.native_gate
-    math, allocations = gate.pending_calls() if gate else (0, 0)
+    math, allocations, swift = gate.pending_calls() if gate else (0, 0, 0)
     return dict(hostThreadNanoseconds=time.thread_time_ns()-system.thread_start_ns,
                 allocatorImports=sum(vm.events[name] for name in system.unary_imports)+allocations,
                 reusedAllocationBytes=system.reused_bytes,
                 nativeMathCalls=gate.math_calls+math if gate else 0,
                 nativeAllocatorCalls=gate.unary_calls+allocations if gate else 0,
-                nativeSwiftCalls=gate.swift_calls if gate else 0,
+                nativeSwiftCalls=gate.swift_calls+swift if gate else 0,
                 nativeObjCCalls=gate.objc_calls if gate else 0)
 
 

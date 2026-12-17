@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from itertools import product
+from pathlib import Path
 import struct
 import time
 from types import SimpleNamespace
@@ -15,6 +16,9 @@ from threads import Thread, Threads
 from dispatch_queue import DispatchQueues
 import clocks
 
+from native_gate import HASH_ARITY
+
+SWIFT_RUNTIME = Path(__file__).resolve().parents[1] / 'pebble-lab/build/swiftCore.dll'
 CODE = 0x30000
 DATA_INDEX = '$s10Foundation4DataV15_RepresentationOys5UInt8VSicig'
 STRING_COMPARE = '$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF'
@@ -28,7 +32,7 @@ class SchedulerGuest(Guest):
             'objc_msgSend', 'objc_msgSendSuper2', 'objc_retain', 'objc_release',
             'objc_autoreleaseReturnValue', 'objc_retainAutoreleasedReturnValue',
             'swift_bridgeObjectRetain', 'swift_bridgeObjectRelease', 'swift_beginAccess', 'swift_endAccess',
-            DATA_INDEX, STRING_COMPARE,
+            DATA_INDEX, STRING_COMPARE, *HASH_ARITY,
             'pthread_join', 'pthread_exit', 'pthread_cond_timedwait', 'pthread_cond_timedwait_relative_np',
             'dispatch_time', 'dispatch_walltime', 'dispatch_semaphore_wait', 'dispatch_semaphore_signal',
         ))
@@ -520,6 +524,53 @@ class SchedulerTests(unittest.TestCase):
         vm.scheduler.run(vm.stubs['_free'], RETURN, 1_000_000)
         self.assertEqual(vm.native_gate.unary_calls, 1)
         self.assertEqual(vm.events['free'], 2)
+
+    @unittest.skipUnless(SWIFT_RUNTIME.is_file(), 'optional Swift runtime unavailable')
+    def test_native_swift_hashes_are_scalar_and_counted(self):
+        from native_gate import HASH, SERVICE
+        from swift_abi import SwiftABI
+        from runner import host_counters
+        vm = SchedulerGuest(native=True)
+        vm._argument_batch()
+        vm.image = SimpleNamespace(symbols={})
+        vm.abi = SwiftABI(vm)
+        gate = vm.native_gate
+        vm.extension.thread_start_ns = time.thread_time_ns()
+        mask = (1 << 64) - 1
+        def invoke(name, words):
+            regs = [*words, *range(len(words), 8)]
+            vm.uc.reg_write_batch([*((X0+i, x) for i, x in enumerate(regs)), (LR, RETURN)])
+            vm.scheduler.run(vm.stubs['_'+name], RETURN, 1_000_000)
+            self.assertEqual(list(vm.uc.reg_read_batch(tuple(range(X0+1, X0+8)))), regs[1:])
+            return vm.uc.reg_read(X0)
+        slots = dict(gate.slots)
+        self.assertIsNone(vm.abi.lib)
+        total = 0
+        for name, arity in HASH_ARITY.items():
+            self.assertEqual(slots[name].kind, SERVICE)
+            for seed in (0, 1, 0x8000000000000000, mask):
+                for size in range(9):
+                    for bits in (0, (1 << (size*8))-1):
+                        args = (seed, bits, size)[:arity]
+                        result = invoke(name, args)
+                        self.assertEqual(slots[name].kind, HASH)
+                        self.assertEqual(result, vm.abi.scalar_hash(name, *args))
+                        total += 1
+            self.assertEqual(vm.events[name], 72)
+            self.assertEqual(gate.swift_calls, total)
+            if arity == 3:
+                for invalid in (9, mask):
+                    with self.assertRaisesRegex(ValueError, 'too many hash bytes'):
+                        invoke(name, (1, 0, invalid))
+                self.assertEqual(gate.swift_calls, total)
+                self.assertEqual(vm.events[name], 74)
+        self.assertNotIn('$ss6HasherV5_hash4seed5bytesS2i_SWtFZ', slots)
+        slots[name].calls = 13
+        for _ in range(2):
+            self.assertEqual(host_counters(vm)['nativeSwiftCalls'], total+13)
+        gate.collect()
+        self.assertEqual(host_counters(vm)['nativeSwiftCalls'], total+13)
+        self.assertEqual((gate.math_calls, gate.unary_calls), (0, 0))
 
     def test_swift_reference_access_data_and_strings(self):
         from foundation import Foundation

@@ -13,7 +13,13 @@ from math_abi import parameters
 from slice_clock import build
 
 P, Q, U, I = ct.c_void_p, ct.c_uint64, ct.c_uint32, ct.c_int
-SINGLE, BINARY, MATH, UNARY, SERVICE = 1, 2, 4, 8, 16
+SINGLE, BINARY, MATH, UNARY, SERVICE, HASH = 1, 2, 4, 8, 16, 32
+# Restrict direct Swift exports to scalar arguments. The raw-buffer
+# overload and all calls with guest object references stay in the VM.
+HASH_ARITY = {
+    '$ss6HasherV5_hash4seed_S2i_s6UInt64VtFZ': 2,
+    '$ss6HasherV5_hash4seed5bytes5countS2i_s6UInt64VSitFZ': 3,
+}
 OBJC_CALLS = frozenset(('objc_msgSend', 'objc_msgSendSuper2', 'objc_retain', 'objc_release',
                         'objc_autorelease', 'objc_autoreleaseReturnValue', 'objc_retainAutoreleasedReturnValue',
                         'objc_autoreleasePoolPush', 'objc_autoreleasePoolPop', 'objc_opt_self'))
@@ -69,6 +75,10 @@ class NativeGate:
             if name in vm.unary_imports:
                 table[index].kind = UNARY
                 self.handlers[index] = vm.unary_imports[name]
+            elif name in HASH_ARITY and name not in vm.extension.functions:
+                # Let the regular Swift ABI load its own runtime on first use.
+                table[index].kind = SERVICE
+                self.services[index] = name, True
             elif (name in OBJC_CALLS or name in SWIFT_CALLS) and name not in vm.extension.functions:
                 table[index].kind = SERVICE
                 self.services[index] = name, name in SWIFT_CALLS
@@ -141,6 +151,13 @@ class NativeGate:
         except Exception:
             vm.recent.append((hex(uc.reg_read(LR)), name, *(hex(x) for x in args[:4])))
             raise
+        if name in HASH_ARITY and getattr(vm.abi, 'lib', None) is not None:
+            # The first call just completed through the checked Python path.
+            # The ABI object owns the DLL for the lifetime of this guest.
+            entry = state.entries[index]
+            entry.function = ct.cast(getattr(vm.abi.lib, name), P)
+            entry.reg = HASH_ARITY[name]
+            entry.kind = HASH
         if getattr(vm.callbacks, 'deallocators', None):
             # The block trampoline snapshots the return registers before branching.
             if result is not None:
@@ -157,13 +174,15 @@ class NativeGate:
         # A stdout import can emit a checkpoint before the current slice
         # returns. Read native increments in place, without flushing events
         # or changing the state of the import bridge.
-        math = unary = 0
+        math = unary = swift = 0
         for _, entry in self.slots:
             if entry.kind == UNARY:
                 unary += entry.calls
+            elif entry.kind == HASH:
+                swift += entry.calls
             else:
                 math += entry.calls
-        return math, unary
+        return math, unary, swift
 
     def collect(self):
         # Called on every exit from the emulator including errors and yields.
@@ -173,6 +192,8 @@ class NativeGate:
                 self.vm.events[name] += entry.calls
                 if entry.kind == UNARY:
                     self.unary_calls += entry.calls
+                elif entry.kind == HASH:
+                    self.swift_calls += entry.calls
                 else:
                     self.math_calls += entry.calls
                 entry.calls = 0

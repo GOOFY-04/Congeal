@@ -31,7 +31,7 @@ typedef struct {
 
 _Static_assert(sizeof(Gate) == 160 && sizeof(Entry) == 24, "native import ABI mismatch");
 
-enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16 };
+enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32 };
 
 static int service_import(void *uc, Gate *gate, uint32_t index)
 {
@@ -48,6 +48,30 @@ static int service_import(void *uc, Gate *gate, uint32_t index)
     gate->write_result = 0;
     gate->service(uc, index);
     if (gate->write_result && gate->write(uc, gate->x0, &gate->result))
+        gate->fallback(uc, UINT32_MAX);
+    return 1;
+}
+
+// Only the two scalar Hasher exports accept this ABI. A count belongs to
+// the single UInt64 argument. Neither operation receives a buffer pointer.
+static int swift_hash(void *uc, Gate *gate, Entry *entry)
+{
+    int ids[3] = { gate->x0, gate->x0 + 1, gate->x0 + 2 };
+    uint64_t args[3];
+    void *values[3] = { &args[0], &args[1], &args[2] };
+    int n = entry->reg;
+    if ((n != 2 && n != 3) || gate->batch(uc, ids, values, n))
+        return 0;
+    uint64_t result;
+    if (n == 3) {
+        if (args[2] > 8)
+            return 0;
+        result = ((uint64_t (*)(uint64_t, uint64_t, uint64_t))entry->function)
+            (args[0], args[1], args[2]);
+    } else {
+        result = ((uint64_t (*)(uint64_t, uint64_t))entry->function)(args[0], args[1]);
+    }
+    if (gate->write(uc, gate->x0, &result))
         gate->fallback(uc, UINT32_MAX);
     return 1;
 }
@@ -103,6 +127,10 @@ __declspec(dllexport) void import_trap(void *uc, uint32_t number, Gate *gate)
             Entry *entry = gate->entries + index;
             if (entry->kind == SERVICE && service_import(uc, gate, (uint32_t)index))
                 return;
+            if (entry->kind == HASH && swift_hash(uc, gate, entry)) {
+                ++entry->calls;
+                return;
+            }
             if ((entry->kind & MATH) && scalar(uc, gate, entry)) {
                 ++entry->calls;
                 return;
