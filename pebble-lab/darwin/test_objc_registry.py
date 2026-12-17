@@ -35,7 +35,9 @@ def exercise(vm, registry):
     check((n_classes, n_meta, n_ivars, n_methods) == (218, 218, 1040, 27), 'unexpected registry')
     check(len(registry.protocols) == 13 and len(registry.selrefs) == 507, 'protocols and selectors')
     check(registry.register() is registry, 'idempotence')
+    check(registry._selector_names, 'missing immutable selectors')
     for slot, sel in registry.selrefs.items():
+        check(registry.selector_name(sel) == vm.text(sel), 'selector text mismatch')
         check(sel == registry.sel(vm.text(sel)), 'noncanonical selector')
         check(vm.uc.mem_read(slot, 8) == struct.pack('<Q',sel), 'selref rebinding')
     check(not registry.cls('NoSuchClass'), 'missing class')

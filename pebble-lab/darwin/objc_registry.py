@@ -89,6 +89,8 @@ class ObjCRegistry:
         self.vm = vm
         self.records = {}
         self.selectors = vm.selectors
+        self._selector_names = {}
+        self._implementations = {}
         self.classes = vm.classes
         self.protocols = {}
         self.bindings = {}
@@ -183,6 +185,14 @@ class ObjCRegistry:
             require(record.name == meta.name, 'Objective-C metaclass mismatch')
             self._publish(record)
             self._publish(meta)
+        # Only trust canonical strings wholly inside read-only mapped file
+        # bytes, including the terminator. Other pointers stay live reads.
+        immutable = [(s.address, s.address + s.filesz) for s in self.vm.image.segments
+                     if (s.prot & 1 and not s.prot & 2) or s.name == '__DATA_CONST']
+        for name, address in self.selectors.items():
+            end = address + len(name.encode('utf-8')) + 1
+            if any(lo <= address and end <= hi for lo, hi in immutable):
+                self._selector_names[address] = name
         self.registered = True
         return self
 
@@ -249,6 +259,11 @@ class ObjCRegistry:
             self.selectors[name] = self.vm.bytes(name.encode('utf-8') + b'\0')
         return self.selectors[name]
 
+    def selector_name(self, selector):
+        if isinstance(selector, str):
+            return selector
+        return self._selector_names.get(selector) or self.vm.text(selector)
+
     def class_of(self, obj):
         if not obj:
             return 0
@@ -276,11 +291,23 @@ class ObjCRegistry:
             cls = self.superclass(cls)
 
     def lookup(self, cls, selector):
-        name = selector if isinstance(selector, str) else self.vm.text(selector)
+        name = self.selector_name(selector)
+        if not cls:
+            return 0
+        # Registration freezes the method tables. Resolve the receiver ISA
+        # (and the start of a super send) separately on every invocation.
+        key = cls, name
+        imp = self._implementations.get(key)
+        if imp is not None:
+            return imp
+        imp = 0
         for record in self.hierarchy(cls):
             if name in record.methods:
-                return record.methods[name].imp
-        return 0
+                imp = record.methods[name].imp
+                break
+        if self.registered and len(self._implementations) < 4096 and name in self.selectors:
+            self._implementations[key] = imp
+        return imp
 
     def resolve(self, receiver, selector, current_class=0):
         if not receiver:

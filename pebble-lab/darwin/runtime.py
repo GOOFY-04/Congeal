@@ -315,7 +315,7 @@ class Darwin:
         if not p:return 0
         if self.objc and p in self.objc.records:return p
         if self.abi and (p in self.swift or p in self.abi.immortal):return self.abi.ref(p,d)
-        if p in self.classes.values():return p
+        if not self.objc and p in self.classes.values():return p
         require(p in self.objects,'unrecognized object')
         ob=self.objects[p]
         ob[2]+=d
@@ -357,7 +357,7 @@ class Darwin:
         return self.objects[p][1]
     def message(self,p,selector,a,b,c=0):
         if not p:return 0
-        op=self.text(selector)
+        op=selector if isinstance(selector,str) else self.text(selector)
         self.events['msg.'+op]+=1
         if op=='retain':return self.ref(p,1)
         if op=='release':self.ref(p,-1);return 0
@@ -518,7 +518,7 @@ class Darwin:
             p,current=struct.unpack('<QQ',self.uc.mem_read(p,16))
             self.uc.reg_write(X0,p)
         if not p:return 0
-        op=self.text(sel)
+        op=self.objc.selector_name(sel)
         if self.extension:self.last_selectors.append(op)
         if p in getattr(self,'unresolved',{}):
             raise NotImplementedError('unresolved '+self.unresolved[p])
@@ -528,7 +528,8 @@ class Darwin:
             self.events['imp.'+op]+=1
             return self.branch(imp)
         self.recent.append('msg '+op+' '+hex(p))
-        if self.objects.get(p,[None])[0]=='NSAutoreleasePool':
+        kind=self.objects.get(p,(None,))[0]
+        if kind=='NSAutoreleasePool':
             if op=='init':
                 self.objects[p][1]=self.service('objc_autoreleasePoolPush',0,0,0,0)
                 return p
@@ -539,14 +540,19 @@ class Darwin:
             if op=='init' and self.objc.name(self.objc.superclass(current))=='NSObject':return p
             val=self.objc.view_super_init(p,op,args[0])
             if val is not NotImplemented:return val
-        res=self.kit.message(p,op,*args)
-        if res is NotImplemented and self.objects.get(p,[None])[0]=='NSError' and op in ('localizedDescription','domain','code'):
+        # Encoder calls dominate long render loops. Keep guest IMPs first,
+        # and leave shared label properties to the pipeline bridge.
+        direct=(not super_call and kind in ('MTLRenderCommandEncoder','MTLComputeCommandEncoder')
+                and self.encoder and op not in ('label','setLabel:'))
+        res=self.encoder.send(p,op,args) if direct else NotImplemented
+        if res is NotImplemented:res=self.kit.message(p,op,*args)
+        if res is NotImplemented and kind=='NSError' and op in ('localizedDescription','domain','code'):
             info=self.handle(p,'NSError')
             if op=='code':return info.get('code',1)
             if op=='domain':return self.kit.nsstring(info.get('domain','NSCocoaErrorDomain'),True)
             return self.kit.nsstring(info.get('reason',info.get('localizedDescription','')),True)
         if res is NotImplemented and self.audio:res=self.audio.message(p,op,args)
-        if res is NotImplemented and self.objects.get(p,[None])[0]=='NSWindow':
+        if res is NotImplemented and kind=='NSWindow':
             if self.window is None:
                 from window import Window
                 self.window=Window(self)
@@ -554,7 +560,7 @@ class Darwin:
         if res is NotImplemented and self.foundation:res=self.foundation.message(p,op,*args)
         if res is NotImplemented and self.metal_abi:res=self.metal_abi.send(p,op,args)
         if res is NotImplemented and self.pipeline:res=self.pipeline.send(p,op,args)
-        if res is NotImplemented and self.encoder:res=self.encoder.send(p,op,args)
+        if res is NotImplemented and self.encoder and not direct:res=self.encoder.send(p,op,args)
         if res is not NotImplemented:
             self.events['msg.'+op]+=1
             return res
@@ -562,7 +568,7 @@ class Darwin:
             return p
         if op=='init' and self.objects.get(p,[None])[0] not in ('NSObject','NSString','MTLRenderPipelineDescriptor'):
             raise NotImplementedError('init '+str(self.objects.get(p,[None])[0]))
-        return self.message(p,sel,*args[:3])
+        return self.message(p,op,*args[:3])
     def service(self,name,a,b,c,d,*rest):
         if self.frameworks:
             if name in self.cg.functions:return self.cg.call(name,a,b,c,d,*rest)

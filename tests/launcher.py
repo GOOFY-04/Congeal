@@ -14,6 +14,7 @@ from dyld_info import fixups
 from encoder_abi import EncoderABI, command_interval, compute_batches
 from guest_exec import GuestProcess
 from metal_abi import MetalABI, Record, linear_storage, resource_options, set_options
+from objc_registry import Method, ObjCRegistry
 from runner import engine_digest, failure, diagnostic, record_lines
 from swift_abi import SwiftABI
 import math_abi
@@ -51,6 +52,56 @@ def fat(cpu, wide=False):
         struct.pack('>IIQQII', cpu, 0, 40, 32, 0, 0) if wide
         else struct.pack('>IIIII', cpu, 0, 40, 32, 0) + bytes(12)
     ) + thin(cpu)
+
+
+class SelectorTests(unittest.TestCase):
+    def setUp(self):
+        vm = self.vm = Guest(False)
+        vm.classes, vm.selectors = {}, {}
+        vm.uc.mem_map(0x30000, 65536, 3)
+        vm.top = 0x30000
+
+        def alloc(n):
+            base = vm.top
+            vm.top += (n + 15) & ~15
+            return base
+
+        vm.alloc = alloc
+        del vm.bytes
+        vm.uc.mem_write(LEFT, b'run\0limit\0')
+        vm.uc.mem_write(RIGHT, b'change\0')
+        vm.uc.mem_write(RIGHT + 64, struct.pack('<3Q', LEFT, LEFT + 4, RIGHT))
+        vm.uc.mem_protect(LEFT, 4096, 1)
+        vm.image = SimpleNamespace(
+            sections={('__DATA', '__objc_selrefs'): (RIGHT + 64, 24)},
+            segments=[SimpleNamespace(name='__TEXT', address=LEFT, filesz=9, prot=5),
+                      SimpleNamespace(name='__DATA', address=RIGHT, filesz=4096, prot=3)])
+        vm.objc = ObjCRegistry(vm)
+
+    def test_only_complete_immutable_selector_strings_are_cached(self):
+        vm = self.vm
+        registry = vm.objc.register()
+        self.assertEqual(registry._selector_names, {LEFT: 'run'})
+        self.assertEqual(registry.selector_name(LEFT + 4), 'limit')
+        self.assertEqual(registry.selector_name(RIGHT), 'change')
+        vm.uc.mem_write(RIGHT, b'after\0')
+        self.assertEqual(registry.selector_name(RIGHT), 'after')
+        self.assertEqual(registry.selector_name(registry.sel('dynamic')), 'dynamic')
+
+    def test_method_cache_separates_superclass_and_reads_live_isa(self):
+        vm = self.vm
+        registry = vm.objc
+        base, child = registry.cls('NSResponder'), registry.cls('NSView')
+        for cls, imp in [(base, 4), (child, 8)]:
+            registry.records[cls].methods['run'] = Method('run', LEFT, 'v@:', imp, False)
+        registry.register()
+        vm.uc.mem_write(RIGHT + 32, struct.pack('<Q', child))
+        for _ in range(2):
+            self.assertEqual(registry.resolve(RIGHT + 32, LEFT), 8)
+            self.assertEqual(registry.resolve(RIGHT + 32, LEFT, child), 4)
+            self.assertEqual(registry.resolve(child, LEFT), 0)
+        vm.uc.mem_write(RIGHT + 32, struct.pack('<Q', base))
+        self.assertEqual(registry.resolve(RIGHT + 32, LEFT), 4)
 
 
 class BundleTests(unittest.TestCase):
