@@ -332,7 +332,14 @@ python -I -B tests/general_graphics.py --app '.\GravityMark_1.89.app' --gpu 4060
 
 The observer checks the input hashes and embedded ARM64 code pages. It requires a 1920 × 1080 Metal pass with temporal antialiasing, one million asteroids, compute work, indirect draws, depth and multiple color targets. It checks the guest's frame times against presentation timestamps and reads the result from the application's own completion message. `execution.json` is the launcher's report. A successful run also writes `summary.json` and a lossless `scene.png` from the first qualifying scene readback. A loading screen, a title over a black center or an incomplete pass cannot supply a score.
 
-With the original 1.89 release and the optional inline-clock engine, revision `8b8002c` returned **124 points, 0.6 FPS, 199.7 seconds** on the RTX 4060 Laptop GPU. The saved run contained 318 loading presents and 123 scene presents. During the measured interval the guest issued 1,717,865 draws and 21,146 compute dispatches. All 371 Vulkan batches in that interval had GPU timestamps, totaling 15.723 seconds within 16.794 seconds of synchronous backend calls. The first present took about 59.86 seconds after benchmark start. The saved scene shows bright highlights. These checks cannot establish native image parity.
+The original 1.89 release reported the following results on the RTX 4060 Laptop GPU. Both runs used the optional vector engine and native imports. The second used the updated vector comparisons and Objective-C path. The loading column counts presents before the measured interval. Draws, dispatches and times in the last four columns cover the measured interval alone.
+
+| Revision | Points | FPS | Seconds | Loading | Scene frames | Draws | Dispatches | Backend (s) | GPU (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `8b8002c` | 124 | 0.6 | 199.7 | 318 | 123 | 1,717,865 | 21,146 | 16.794 | 15.723 |
+| `f5cd234` | 267 | 1.4 | 184.3 | 312 | 266 | 3,520,568 | 45,742 | 25.938 | 23.915 |
+
+All 371 and 800 measured Vulkan batches respectively had GPU timestamps. The later run took 512.547 seconds including setup and teardown. Its first scene present took 46.238 seconds after benchmark start, and the median of 267 guest intervals was 0.495 seconds. The worker issued 8,712,966 Objective-C calls via the optional bridge across the full run. All 294 library requests succeeded, including 290 under the explicit MSL 2.3 limit. Both runs exited successfully with unchanged application files. Their saved scenes show unusually bright highlights. A scene check cannot establish native image parity, and the runs do not isolate the performance of any single change.
 
 To recheck the result against local inputs without running the app again, use the same paths, native import choice and `--verify-only`. Supply `--engine-dll` and `--native-bridge` to check both additional binary digests. The observer checks the backend digest even when using the default DLL. Keep the binaries used for each run available if you rebuild later.
 
