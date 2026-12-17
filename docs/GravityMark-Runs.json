@@ -442,6 +442,152 @@
         "gpuNanoseconds": 18017699840,
         "backendSeconds": 20.106457
       }
+    },
+    {
+      "runtimeRevision": "99687e3e8e537fcfd23aa707040abf912f098db2",
+      "elapsedSeconds": 577.313,
+      "sceneBgraSha256": "970f4bdc7aa7282d7aedb6428d42eb49b47fd27dd8b933249c761d50d0089aaf",
+      "score": 195,
+      "fps": 0.9,
+      "benchmarkSeconds": 209.7,
+      "exitCode": 0,
+      "inputUnchanged": true,
+      "startupVerified": true,
+      "verifiedArm64CodePages": [
+        130,
+        3140
+      ],
+      "executionSha256": "9fe02d499ed8c2a45ccbb7cb844670c099039a4d8ef6d05d03088a37a66c8cb0",
+      "timesSha256": "5b7dc493e5ec54a03e0a3c8725bd3df6cb6b42513f84eed633eddab5f87cf792",
+      "sceneOrdinal": 3,
+      "engineSha256": "6030f23e1787f9d9b1a55c1c83b796b3b1b75d278dfb5e1bcb32edc3beb7ec2d",
+      "backendSha256": "fb845e11bf9785f2f79cdf1e82dc5ed39755278527060c79af05a0b5ff51846d",
+      "nativeImportsSha256": "cb756afec34a848b9201a44be59d1fe757ee761c744dd14250a04072ea87cbba",
+      "presents": 507,
+      "nativeAllocatorCalls": 26501559,
+      "nativeObjCCalls": 6509835,
+      "computePipelines": 197,
+      "textureViews": 2127,
+      "pipelineFailures": 0,
+      "acceptedLibraries": 294,
+      "mslRequests": 294,
+      "mslVersions": {
+        "1.2": 4,
+        "2.3": 290
+      },
+      "versionFallbacks": 290,
+      "metricsSha256": "5153f649fac1031e9f6643ce2f0b01d1650557d9bc1453e91d45c04cfc6824a0",
+      "frameSamples": [
+        {
+          "ordinal": 3,
+          "interiorColors": 4097,
+          "interiorLitPixels": 901280,
+          "nearWhite": 11865,
+          "white": 0,
+          "lumaSum": 38701514,
+          "pixelFormat": 80,
+          "elapsedSeconds": 343.594
+        },
+        {
+          "ordinal": 37,
+          "interiorColors": 4097,
+          "interiorLitPixels": 264870,
+          "nearWhite": 10105,
+          "white": 15,
+          "lumaSum": 37250049,
+          "pixelFormat": 80,
+          "elapsedSeconds": 369.266
+        },
+        {
+          "ordinal": 70,
+          "interiorColors": 4097,
+          "interiorLitPixels": 1153312,
+          "nearWhite": 286,
+          "white": 0,
+          "lumaSum": 64306276,
+          "pixelFormat": 80,
+          "elapsedSeconds": 395.032
+        },
+        {
+          "ordinal": 109,
+          "interiorColors": 4097,
+          "interiorLitPixels": 618740,
+          "nearWhite": 14144,
+          "white": 141,
+          "lumaSum": 32806332,
+          "pixelFormat": 80,
+          "elapsedSeconds": 420.5
+        },
+        {
+          "ordinal": 141,
+          "interiorColors": 4097,
+          "interiorLitPixels": 1046770,
+          "nearWhite": 89874,
+          "white": 268,
+          "lumaSum": 66097756,
+          "pixelFormat": 80,
+          "elapsedSeconds": 445.844
+        },
+        {
+          "ordinal": 180,
+          "interiorColors": 4097,
+          "interiorLitPixels": 861624,
+          "nearWhite": 0,
+          "white": 0,
+          "lumaSum": 100286967,
+          "pixelFormat": 80,
+          "elapsedSeconds": 471.047
+        }
+      ],
+      "cpuPlacement": {
+        "requested": true,
+        "status": "selected",
+        "selected": 16
+      },
+      "cpuSamples": {
+        "highest": 46196,
+        "other": 0,
+        "unknown": 0
+      },
+      "samples": 46196,
+      "dropped": 0,
+      "guestBlockVisits": 3790317247,
+      "hostThreadNanoseconds": 541765625000,
+      "timing": {
+        "timestamps": 196,
+        "intervals": 195,
+        "passIndices": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "deltaSum": 209.73969,
+        "measuredSpan": 209.70042,
+        "firstPresentSeconds": 70.112248,
+        "medianSeconds": 0.710752,
+        "maxSeconds": 70.112248
+      },
+      "measured": {
+        "submissions": 584,
+        "draws": 2678476,
+        "dispatches": 33358,
+        "indirectDraws": 2677692,
+        "mrtDraws": 801843,
+        "computeBarriers": 32284,
+        "depthPasses": 966,
+        "loadingPresents": 313,
+        "scenePresents": 194,
+        "distinctFrames": 194,
+        "variedFrames": 188,
+        "maxColors": 4,
+        "backendBatches": 584,
+        "gpuTimedBatches": 584,
+        "gpuNanoseconds": 17412911392,
+        "backendSeconds": 19.481965
+      }
     }
   ]
 }

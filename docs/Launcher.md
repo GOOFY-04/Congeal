@@ -587,7 +587,7 @@ The observer checks the input hashes and embedded ARM64 code pages. It requires 
 
 The observer retains the first qualifying scene and up to six later varied frames at least 25 seconds apart. It encodes the PNGs after the process exits. For each retained image the verifier checks the BGRA digest and the central 1440 × 810 crop. The samples record the drawable pixel format, the sum of 8-bit luma values and counts at or above 250 and at 255. These statistics describe the stored image. Lighting, exposure and tone mapping can all affect the result. Earlier recordings retain only the first qualifying scene.
 
-The original 1.89 release reported the following results on the RTX 4060 Laptop GPU. All four runs used the optional vector engine and native imports. The second used the updated vector comparisons and Objective-C path. The last two enabled CPU sampling and preferred performance cores. The loading column counts presents before the measured interval. Draws, dispatches and times in the last four columns cover the measured interval alone.
+The original 1.89 release reported the following results on the RTX 4060 Laptop GPU. All five runs used the optional vector engine and native imports. The second used the updated vector comparisons and Objective-C path. The last three enabled CPU sampling and preferred performance cores. The loading column counts presents before the measured interval. Draws, dispatches and times in the last four columns cover the measured interval alone.
 
 | Revision | Points | FPS | Seconds | Loading | Scene frames | Draws | Dispatches | Backend (s) | GPU (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -595,6 +595,7 @@ The original 1.89 release reported the following results on the RTX 4060 Laptop 
 | `f5cd234` | 267 | 1.4 | 184.3 | 312 | 266 | 3,520,568 | 45,742 | 25.938 | 23.915 |
 | `2a3a252` | 133 | 0.5 | 248.2 | 318 | 132 | 1,860,677 | 22,695 | 22.025 | 19.840 |
 | `67b1b52` | 134 | 0.5 | 251.9 | 316 | 133 | 1,870,156 | 22,866 | 20.106 | 18.018 |
+| `99687e3` | 195 | 0.9 | 209.7 | 313 | 194 | 2,678,476 | 33,358 | 19.482 | 17.413 |
 
 All measured Vulkan batches had GPU timestamps. The second run took 512.547 seconds including setup and teardown. Its first scene present took 46.238 seconds after benchmark start, and the median of 267 guest intervals was 0.495 seconds. It issued 8,712,966 Objective-C calls via the optional bridge across the full run.
 
@@ -602,7 +603,9 @@ The third run took 898 seconds. The host emulation thread used 851.719 CPU secon
 
 The fourth run took 843.985 seconds including setup and teardown. The emulation thread used 796.781 seconds of CPU time. All 68,497 samples landed in the highest performance class. Its first scene present took 110.774 seconds and the median interval was 1.062 seconds. The 133 scene frames had 133 distinct readback digests. The reduced total run time did not translate into a meaningful frame rate improvement.
 
-The last three runs each accepted all 294 library requests, including 290 under the explicit MSL 2.3 limit. All four runs exited successfully with unchanged application files. Six samples from each of the last two runs span multiple camera positions. Some sunlit objects look unusually bright. The readback checks establish frame variation. They leave native Metal image parity unverified.
+The fifth run took 577.313 seconds including setup and teardown. Its emulation thread used 541.766 CPU seconds, with all 46,196 CPU samples in the highest performance class. The first scene present took 70.112 seconds and the median interval was 0.711 seconds. All 194 scene frames had distinct readback digests. This revision included faster integer-to-float vector conversions. Several components changed between runs, and the result does not isolate the effect of that optimization.
+
+The last four runs each accepted all 294 library requests, including 290 under the explicit MSL 2.3 limit. All five runs exited successfully with unchanged application files. Six samples from each of the last three runs span multiple camera positions. Some sunlit objects look unusually bright. The readback checks establish frame variation. They leave native Metal image parity unverified.
 
 The [aggregate records](GravityMark-Runs.json) include binary digests, frame statistics and work within the measured interval. Run `python -I -B tests/graphics_summary.py` to check the totals and table without installing the benchmark. This tests internal consistency. It cannot authenticate the measurements or establish visual accuracy.
 
