@@ -483,6 +483,23 @@ CONVERT_PROGRAM = struct.pack('<4I', 0x1E300149, 0x1E380149, 0x1E200149, 0x1E390
     '000400f1 e1fdff54 c0035fd6')
 
 
+def flag_loop(start):
+    # Use both zero and register comparisons and both conditional paths.
+    # Read NZCV immediately and exercise the result with conditional selects.
+    words = [0xD51B4424, 0xACC10420, 0x3CC10422]  # set FPSR, read q0..q2
+    for step in range(12):
+        cond = (start + step) & 15
+        compare = (0x1E212000, 0x1E212010, 0x1E202008, 0x1E202018)[cond % 4]
+        # FCCMP[E] s2, s1, #nzcv, cond. The false path sets literal flags
+        # and must leave signaling inputs untouched.
+        conditional = 0x1E210440 | (cond << 12) | (((cond ^ (start >> 3)) & 1) << 4) | (15 - cond)
+        # MRS x3, NZCV / CSEL x5,x3,xzr,cond / STP x3,x5,[x2],#16
+        words.extend([compare, conditional, 0xD53B4203, 0x9A9F0065 | (cond << 12), 0xA8811443])
+    words.extend([0xD53B4423, 0xF8008443, 0xF1000400])
+    words.extend([0x54000001 | ((-len(words) & 0x7ffff) << 5), 0xD65F03C0])
+    return struct.pack(f'<{len(words)}I', *words)
+
+
 def fp_loop():
     # FCMP/FCMPE (register and zero forms), followed by all four binary
     # and fused scalar arithmetic operations. Save every NZCV and Q result.
@@ -546,6 +563,7 @@ def check_host(directory, helper):
                 (vector_add(3, 1, 2), square(4, 3)), norm2(3, 4, 1, 2), norm2(3, 4, 1, 2)[:3],
                 (indexed(3, 1, 2, 0), indexed(4, 1, 2, 1, True))]
     programs.append(row_ops(1, 2, 1))
+    programs.append((0x1E222020, 0x1E220430, 0x1E202028, 0x1E22042F))
     # Convert signed and unsigned W/X inputs with nonzero sticky host flags.
     programs.append((0x9280FFE5, 0x1EE200A3, 0x9EE200A3, 0xD2810005, 0x1EE300A3, 0x9EE300A3))
     int_simd = len(programs)
@@ -644,6 +662,8 @@ def exercise():
     uc.mem_write(0x11280, adjacent_loop())
     uc.mem_write(0x12500, quartet_loop())
     uc.mem_write(0x12a00, row_loop())
+    uc.mem_write(0x12c00, flag_loop(0))
+    uc.mem_write(0x12e00, flag_loop(8))
     timed_rows = row_ops(1, 2, 0)
     uc.mem_write(0x12b00, struct.pack('<16I', *(timed_rows*2)) + bytes.fromhex('000400f1 e1fdff54 c0035fd6'))
     for reg in range(4, 12):
@@ -786,7 +806,8 @@ def exercise():
             if variant == 12:
                 loops = [(0x12800, flags) for flags in (0, 16)]
             if 4 <= variant <= 8:
-                loops.extend((addr, flags) for addr in (0x11b00, 0x11c00, 0x11e00, 0x12a00) for flags in (0, 16))
+                loops.extend((addr, flags) for addr in (0x11b00, 0x11c00, 0x11e00, 0x12a00, 0x12c00, 0x12e00)
+                             for flags in (0, 16))
             for entry, status in loops:
                 uc.reg_write(a.UC_ARM64_REG_FPSR, 0)
                 uc.reg_write(a.UC_ARM64_REG_X0, vectors)
