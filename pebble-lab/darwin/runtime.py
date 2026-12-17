@@ -339,6 +339,7 @@ class Darwin:
             if ob[0]=='MTLBuffer' and self.metal_abi:self.metal_abi.release_buffer(p)
             if ob[0]=='MTLHeap' and self.metal_abi:self.metal_abi.release_heap(p)
             if ob[0]=='MTLEvent' and self.encoder:self.encoder.release_event(p)
+            if ob[0]=='MTLCommandBuffer' and self.encoder:self.encoder.release_command(p,ob[1])
             if ob[0]=='OS_dispatch_data' and ob[1]:self.extension.dispatch_data.destroy(ob[1])
             if self.pipeline and ob[0].startswith('MTL'):
                 self.pipeline.release(p)
@@ -394,7 +395,10 @@ class Darwin:
                 if op=='maxThreadgroupMemoryLength':return limit(value,3)
                 self.abi.put(self.uc.reg_read(X0+8),'3Q',*(limit(value,i) for i in range(3)))
                 return 0
-            if op=='newCommandQueue':return self.obj('MTLCommandQueue',p)
+            if op=='newCommandQueue':
+                queue=self.obj('MTLCommandQueue',p)
+                if self.objc:self.objc.owned_arrays[queue]=(self.ref(p,1),)
+                return queue
             if op=='newLibraryWithSource:options:error:' and self.frameworks:
                 options=self.handle(b,'MTLCompileOptions') if b else {}
                 source=self.handle(a,'NSString').encode()

@@ -30,6 +30,8 @@ ENC = 'MTLRenderCommandEncoder'
 COMPUTE = 'MTLComputeCommandEncoder'
 CMD = 'MTLCommandBuffer'
 COMMAND_TIMES = ('kernelStartTime', 'kernelEndTime', 'GPUStartTime', 'GPUEndTime')
+DEBUG_GROUPS = ('pushDebugGroup:', 'popDebugGroup')
+ENCODER_MARKERS = DEBUG_GROUPS + ('insertDebugSignpost:',)
 EVENT = 'MTLEvent'
 DRAWABLE = 'CAMetalDrawable'
 VIEWS = ('MTKView', '_TtC6Pebble8GameView', 'Pebble.GameView')
@@ -111,6 +113,7 @@ class EncoderABI:
         self.active = {}
         self.events = {}
         self.event_signals = self.event_waits = self.event_count = 0
+        self.debug_groups = self.debug_signposts = self.debug_peak = 0
         self.frame = None
         self.presented = 0
         self.submissions=0
@@ -227,14 +230,48 @@ class EncoderABI:
         if ptr not in refs:
             refs.add(self.vm.ref(ptr, 1))
 
-    def _command(self, device):
-        state = dict(device=device, status=0, records=[], data=[], draws=[], encoder=0,
+    def _command(self, device, queue=0):
+        state = dict(device=device, commandQueue=queue, status=0, records=[], data=[], draws=[], encoder=0,
                      pipeline=0, textures={}, samplers={}, uniforms={}, buffers={},
                      targets=set(), present=0)
         cmd = self.vm.obj(CMD, state)
+        if queue:
+            self.vm.objc.owned_arrays[cmd] = (self.vm.ref(queue, 1),)
         self.active[cmd] = set()
         self._hold(cmd, device)
         return cmd
+
+    def release_command(self, cmd, state):
+        if cmd in self.active:
+            self._cancel(cmd)
+            handlers = state.pop('scheduled', []) + state.pop('completed', [])
+            if handlers and not getattr(self.vm, 'closing', False):
+                self.vm.callbacks.discard_handlers(handlers)
+
+    def make_encoder(self, kind, cmd):
+        encoder = self.vm.obj(kind, cmd, True)
+        self.vm.objc.owned_arrays[encoder] = (self.vm.ref(cmd, 1),)
+        return encoder
+
+    def debug_marker(self, state, op, args, encoder=True):
+        """Keep command and encoder nesting separate. Never log guest strings."""
+        require(not state['status'], 'debug marker on submitted command buffer')
+        key = 'encoderDebugDepth' if encoder else 'commandDebugDepth'
+        depth = state.get(key, 0)
+        if op == 'popDebugGroup':
+            require(depth, 'empty Metal debug group stack')
+            state[key] = depth - 1
+            return 0
+        self.vm.handle(args[0], 'NSString')
+        if op == 'pushDebugGroup:':
+            require(depth < 256, 'too many nested Metal debug groups')
+            state[key] = depth + 1
+            self.debug_groups += 1
+            self.debug_peak = max(self.debug_peak, depth + 1)
+        else:
+            require(encoder and op == 'insertDebugSignpost:', 'unexpected Metal debug marker')
+            self.debug_signposts += 1
+        return 0
 
     def _pass(self, p):
         vm = self.vm
@@ -307,7 +344,7 @@ class EncoderABI:
         state['uniforms'].clear()
         state['buffers'].clear()
         state['extraStages'] = {}
-        state['encoder'] = vm.obj(ENC, cmd, True)
+        state['encoder'] = self.make_encoder(ENC, cmd)
         return state['encoder']
 
     def _array(self, address, count):
@@ -757,6 +794,7 @@ class EncoderABI:
         vm, lib = self.vm, self.vm.metal_abi.lib
         # A command buffer may carry completion handlers and no encoders.
         require(not state['status'] and not state['encoder'], 'invalid render commit')
+        require(not state.get('commandDebugDepth'), 'unclosed command debug group')
         event_values = self._event_values(state)
         records, indirect_count = indirect_compute.expand(self, cmd, state)
         uploads, pending = vm.metal_abi.pending_uploads(self.active[cmd])
@@ -880,8 +918,11 @@ class EncoderABI:
         if kind==DRAWABLE and op=='present' and self.vm.callbacks.metal_stack:
             _,cmd,_=self.vm.callbacks.metal_stack[-1]
             return self._present(p,self.vm.handle(cmd,CMD))
-        if kind == 'MTLCommandQueue' and op == 'commandBuffer':
-            return self.vm.autorelease(self._command(value))
+        if kind == 'MTLCommandQueue':
+            if op == 'device':
+                return value
+            if op == 'commandBuffer':
+                return self.vm.autorelease(self._command(value, p))
         if kind == 'Class' and value == PASS and op in ('renderPassDescriptor','new'):
             ptr = self._pass(self.vm.objc.alloc_instance(p))
             return self.vm.autorelease(ptr) if op=='renderPassDescriptor' else ptr
@@ -940,6 +981,12 @@ class EncoderABI:
             if op in ('texture', 'loadAction', 'storeAction'):
                 return value[op]
         if kind == CMD and 'records' in value:
+            if op in DEBUG_GROUPS:
+                return self.debug_marker(value, op, args, encoder=False)
+            if op in ('device', 'commandQueue'):
+                return value[op]
+            if op == 'retainedReferences':
+                return 1
             if op in ('encodeSignalEvent:value:', 'encodeWaitForEvent:value:'):
                 return self._encode_event(p, value, *args[:2], op == 'encodeSignalEvent:value:')
             if op in ('computeCommandEncoder','computeCommandEncoderWithDispatchType:'):
@@ -950,7 +997,7 @@ class EncoderABI:
                 value['buffers'].clear()
                 value['computeBindings']={}
                 value['indirectUnsupportedBindings']=False
-                value['encoder']=self.vm.obj(COMPUTE,p,True)
+                value['encoder']=self.make_encoder(COMPUTE,p)
                 return value['encoder']
             if op in ('addScheduledHandler:','addCompletedHandler:'):
                 require(not value['status'] and args[0],'invalid command handler')
@@ -982,7 +1029,13 @@ class EncoderABI:
         if kind in (ENC,COMPUTE) and isinstance(value, int) and op not in (
                 'retain', 'release', 'autorelease', 'class', 'retainCount'):
             state = self.vm.handle(value, CMD)
+            if op == 'device':
+                return state['device']
             require(state['encoder'] == p, 'render encoder no longer active')
+            if op in ENCODER_MARKERS:
+                return self.debug_marker(state, op, args)
+            if op == 'endEncoding':
+                require(not state.get('encoderDebugDepth'), 'unclosed encoder debug group')
             if op in BINDING_RANGES:
                 return self._range(value, state, op, args, kind == COMPUTE)
             if kind==COMPUTE:return self._compute(value,state,op,args)

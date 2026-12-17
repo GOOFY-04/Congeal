@@ -65,9 +65,15 @@ class Blocks:
         # of the import which dropped the last resource reference.
         vm = self.vm
         pending, self.deallocators = self.deallocators, []
-        work = deque((item, invoke) for item in pending for invoke in (True, False))
+        # A dropped command buffer disposes its handler captures without
+        # calling the handler. Only buffer deallocators have an address.
+        work = deque((item, invoke) for item in pending
+                     for invoke in ((True, False) if item[1] is not None else (False,)))
         self.releasing.append((vm.uc.context_save(), work))
         return self._deallocate()
+
+    def discard_handlers(self, blocks):
+        self.deallocators.extend((block, None, 0) for block in blocks)
 
     def _deallocate(self):
         context, work = self.releasing[-1]

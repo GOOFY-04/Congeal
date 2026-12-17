@@ -4,7 +4,8 @@ Advertise implemented methods, independently of the supported argument ranges
 and the values of hardware capability queries. Never try a send as a probe.
 """
 from encoder_abi import (BINDINGS, BINDING_RANGES, BUFFERS, BYTES, CMD, COMMAND_TIMES,
-                         COMPUTE, ENC, INDEXED, INDEXED_INDIRECT, INDIRECT, OFFSETS)
+                         COMPUTE, DEBUG_GROUPS, ENC, ENCODER_MARKERS, INDEXED, INDEXED_INDIRECT,
+                         INDIRECT, OFFSETS)
 from metal_abi import BLIT, COPY_IMAGE, DOWNLOAD, UPLOAD
 from metal_device import ZERO_QUERIES
 from pipeline_abi import ARRAYS, BOOL_FIELDS, DEFAULTS, PIPELINE
@@ -33,15 +34,16 @@ METHODS = {
     'MTLLibrary': {'newFunctionWithName:'},
     'MTLFunction': {'name'},
     'MTLEvent': {'device'},
-    'MTLCommandQueue': {'commandBuffer'},
+    'MTLCommandQueue': {'commandBuffer', 'device'},
     CMD: set(COMMAND_TIMES).union("""
+        device commandQueue retainedReferences
         encodeSignalEvent:value: encodeWaitForEvent:value: computeCommandEncoder
         computeCommandEncoderWithDispatchType: blitCommandEncoder renderCommandEncoderWithDescriptor:
         addScheduledHandler: addCompletedHandler: presentDrawable: commit
         waitUntilScheduled waitUntilCompleted status
     """.split()),
     COMPUTE: set("""
-        endEncoding setComputePipelineState: useResource:usage: useResources:count:usage:
+        device endEncoding setComputePipelineState: useResource:usage: useResources:count:usage:
         executeCommandsInBuffer:withRange: setBuffer:offset:atIndex: setBufferOffset:atIndex:
         setBytes:length:atIndex: setTexture:atIndex: setSamplerState:atIndex:
         setThreadgroupMemoryLength:atIndex: dispatchThreads:threadsPerThreadgroup:
@@ -50,7 +52,7 @@ METHODS = {
         memoryBarrierWithResources:count: memoryBarrierWithScope:
     """.split()),
     ENC: set("""
-        endEncoding setRenderPipelineState: setDepthStencilState: setDepthBias:slopeScale:clamp:
+        device endEncoding setRenderPipelineState: setDepthStencilState: setDepthBias:slopeScale:clamp:
         setTriangleFillMode: setDepthClipMode: setStencilReferenceValue: setViewport:
         setViewports:count: setScissorRect: setScissorRects:count: setCullMode:
         setFrontFacingWinding: drawPrimitives:vertexStart:vertexCount:
@@ -59,7 +61,7 @@ METHODS = {
     """.split()).union(BINDINGS, BUFFERS, BYTES, OFFSETS, {
         INDIRECT, INDEXED_INDIRECT, INDEXED, INDEXED + 'instanceCount:',
         INDEXED + 'instanceCount:baseVertex:baseInstance:'}),
-    BLIT: {UPLOAD, COPY_IMAGE, DOWNLOAD, 'endEncoding', 'synchronizeResource:',
+    BLIT: {UPLOAD, COPY_IMAGE, DOWNLOAD, 'device', 'endEncoding', 'synchronizeResource:',
            'copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:',
            'fillBuffer:range:value:', 'generateMipmapsForTexture:'},
     'MTLBuffer': set("""
@@ -80,6 +82,9 @@ METHODS = {
 }
 for selector, (_, _, _, compute) in BINDING_RANGES.items():
     METHODS[COMPUTE if compute else ENC].add(selector)
+METHODS[CMD].update(DEBUG_GROUPS)
+for encoder in (BLIT, COMPUTE, ENC):
+    METHODS[encoder].update(ENCODER_MARKERS)
 
 for descriptor, fields in DEFAULTS.items():
     properties = METHODS.setdefault(descriptor, {'init'})

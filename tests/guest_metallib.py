@@ -69,6 +69,8 @@ def run(opts):
             worker = data['processes'][-1]
             check((worker['nativeObjCCalls'] > 0) == bool(imports), 'wrong Objective-C import path')
             for field, value in dict(mslRequests=0, fileLibraries=5, dataLibraries=2, pipelineFailures=0,
+                                     activeCommandBuffers=0, liveBlockCopies=0,
+                                     debugGroups=28, debugSignposts=14, peakDebugDepth=2,
                                      dispatchDataBytes=0, peakDispatchDataBytes=2*len(libraries[1]),
                                      computePipelines=7, directInvocations=7, dispatches=7,
                                      hashedBuffers=7, managedUploadBytes=448, managedReadbackBytes=448,
@@ -79,6 +81,7 @@ def run(opts):
             check(len(keys) == 7 and all(keys) and len(set(keys[:3])) == len(set(keys[3:])) == 1
                   and keys[0] != keys[3], 'wrong library identity')
             check(fingerprint(app) == original, 'changed bundle')
+            check('shader pass' not in report.read_text(encoding='utf-8'), 'leaked debug group text')
             print('PASS', label, worker['device'], '5 file opens, 2 memory loads, 0 MSL requests, 448 bytes verified')
 
 

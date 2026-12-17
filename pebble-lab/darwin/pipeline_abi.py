@@ -139,9 +139,12 @@ class PipelineABI:
         return lib
 
     def _retain(self, owner, key, ptr):
-        old = self._owned.pop((owner, key), 0)
+        slots = self._owned.setdefault(owner, {})
+        old = slots.pop(key, 0)
         if ptr:
-            self._owned[owner, key] = self.vm.ref(ptr, 1)
+            slots[key] = self.vm.ref(ptr, 1)
+        elif not slots:
+            self._owned.pop(owner)
         if old:
             self.vm.ref(old, -1)
 
@@ -153,8 +156,8 @@ class PipelineABI:
             handle = states.pop(ptr, None)
             if handle:
                 self.vm.metal.destroy(handle)
-        for key in [key for key in self._owned if key[0] == ptr]:
-            self.vm.ref(self._owned.pop(key), -1)
+        for child in self._owned.pop(ptr, {}).values():
+            self.vm.ref(child, -1)
 
     def close(self):
         self.constant_keys.clear()
@@ -164,8 +167,9 @@ class PipelineABI:
                 self.vm.metal.destroy(handle)
             states.clear()
         owned, self._owned = self._owned, {}
-        for ptr in owned.values():
-            self.vm.ref(ptr, -1)
+        for slots in owned.values():
+            for ptr in slots.values():
+                self.vm.ref(ptr, -1)
 
     def _array(self, descriptor, kind, name):
         if name not in descriptor:

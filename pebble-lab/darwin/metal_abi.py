@@ -732,9 +732,12 @@ class MetalABI:
         vm = self.vm
         state = vm.handle(cmd, 'MTLCommandBuffer')
         require(state['encoder'] == receiver and not state['status'], 'inactive blit encoder')
+        if op in ('pushDebugGroup:', 'popDebugGroup', 'insertDebugSignpost:'):
+            return vm.encoder.debug_marker(state, op, args)
         records = state['records']
         require(len(records) < 65536, 'too many blit records')
         if op == 'endEncoding':
+            require(not state.get('encoderDebugDepth'), 'unclosed blit debug group')
             records.append(Record(op=4))
             state['encoder'] = 0
             return 0
@@ -890,9 +893,13 @@ class MetalABI:
                     'command buffer unavailable for blit')
             require(len(value['records']) < 65535, 'too many blit records')
             value['records'].append(Record(op=1))
-            value['encoder'] = vm.obj(BLIT, receiver, True)
+            value['encoder'] = vm.encoder.make_encoder(BLIT, receiver)
             return value['encoder']
         if kind == BLIT:
+            if op == 'device':
+                return vm.handle(value, 'MTLCommandBuffer')['device']
+            if op in ('label', 'setLabel:', 'retain', 'release', 'autorelease', 'class', 'retainCount'):
+                return NotImplemented
             return self._blit(receiver, value, op, args)
         if kind=='MTLDevice' and op in ('heapTextureSizeAndAlignWithDescriptor:', 'heapBufferSizeAndAlignWithLength:options:'):
             from unicorn.arm64_const import UC_ARM64_REG_X1

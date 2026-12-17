@@ -116,6 +116,8 @@ def counters(vm):
         versionFallbacks=sum(bool(r.get('compatibilityMode')) for r in vm.compilations),
         computePipelines=vm.pipeline.compute_count, pipelineFailures=len(vm.pipeline_failures),
         submissions=enc.submissions, backendBatches=enc.vulkan_submissions,
+        activeCommandBuffers=len(enc.active), liveBlockCopies=len(vm.callbacks.copies),
+        debugGroups=enc.debug_groups, debugSignposts=enc.debug_signposts, peakDebugDepth=enc.debug_peak,
         gpuNanoseconds=enc.gpu_nanoseconds, gpuTimedBatches=enc.gpu_timed_batches,
         backendSeconds=round(enc.backend_seconds, 6), longestBatchSeconds=round(enc.longest_batch_seconds, 6),
         sleepSeconds=round(system.threads.sleep_seconds, 6),

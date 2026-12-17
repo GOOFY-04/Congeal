@@ -191,6 +191,14 @@ __attribute__((objc_root_class))
 - (id)newComputePipelineStateWithFunction:(id)fn error:(id *)error;
 - (void)didModifyRange:(Range)range;
 - (id)commandBuffer;
+- (id)commandQueue;
+- (signed char)retainedReferences;
+- (Size)retainCount;
+- (void)setLabel:(id)name;
+- (id)label;
+- (void)pushDebugGroup:(id)name;
+- (void)popDebugGroup;
+- (void)insertDebugSignpost:(id)name;
 - (id)computeCommandEncoder;
 - (id)blitCommandEncoder;
 - (void)setComputePipelineState:(id)p;
@@ -214,6 +222,7 @@ __attribute__((objc_root_class))
 - (void)synchronizeResource:(id)resource;
 - (void)endEncoding;
 - (void)addCompletedHandler:(void (^)(id))handler;
+- (void)addScheduledHandler:(void (^)(id))handler;
 - (Size)status;
 - (double)kernelStartTime;
 - (double)kernelEndTime;
@@ -683,7 +692,40 @@ static id memory_library(id dev, id file, int transfer, id *error) {
     return library;
 }
 
+// Both handlers capture a strong object. Dropping the buffer before commit
+// must dispose the captures and encoded resources without invoking either.
+static int abandoned_command(id dev) {
+    id captured = [dev newBufferWithLength:64 options:0];
+    if (!captured || [captured retainCount] != 1) return 122;
+    @autoreleasepool {
+        id queue = [dev newCommandQueue];
+        id cmd = [queue commandBuffer];
+        [queue release];
+        if ([cmd commandQueue] != queue || [[cmd commandQueue] device] != dev ||
+                [cmd device] != dev || ![cmd retainedReferences]) return 123;
+        [cmd addScheduledHandler:^(id done) {
+            if ([done device] == [captured device]) ++completions;
+        }];
+        [cmd addCompletedHandler:^(id done) {
+            if ([done device] == [captured device]) ++completions;
+        }];
+        id enc = [cmd computeCommandEncoder];
+        if ([enc device] != dev) return 124;
+        id label = str("discarded encoder");
+        [enc setLabel:label];
+        if ([enc label] != label) return 128;
+        [enc setBuffer:captured offset:0 atIndex:0];
+        [enc endEncoding];
+        if ([captured retainCount] != 4) return 125;
+    }
+    if (completions || [captured retainCount] != 1) return 126;
+    [captured release];
+    return 0;
+}
+
 static int file_libraries(id dev) {
+    int abandoned = abandoned_command(dev);
+    if (abandoned) return abandoned;
     SEL fromData = sel_registerName("newLibraryWithData:error:");
     SEL dynamic = sel_registerName("newDynamicLibrary:error:");
     if (![dev respondsToSelector:fromData] || !objc_opt_respondsToSelector(dev, fromData) ||
@@ -754,6 +796,8 @@ static int file_libraries(id dev) {
             for (unsigned k = 0; k < 16; ++k) words[k] = 0xababababu;
             [out didModifyRange:(Range){0,64}];
             id cmd = [queue commandBuffer];
+            id marker = str("shader pass");
+            [cmd pushDebugGroup:marker];
             id enc = [cmd computeCommandEncoder];
             if (![pipeline respondsToSelector:@selector(threadExecutionWidth)] ||
                     ![out respondsToSelector:@selector(contents)] ||
@@ -761,14 +805,25 @@ static int file_libraries(id dev) {
                     ![enc respondsToSelector:@selector(dispatchThreadgroups:threadsPerThreadgroup:)] ||
                     [enc respondsToSelector:sel_registerName("setRenderPipelineState:")])
                 return 121;
+            [enc pushDebugGroup:marker];
+            [enc pushDebugGroup:marker];
+            [enc insertDebugSignpost:marker];
             [enc setComputePipelineState:pipeline];
             [enc setBuffer:out offset:0 atIndex:0];
             [enc dispatchThreadgroups:(Grid){1,1,1} threadsPerThreadgroup:(Grid){1,1,1}];
+            [enc popDebugGroup];
+            [enc popDebugGroup];
             [enc endEncoding];
             id blit = [cmd blitCommandEncoder];
+            [blit pushDebugGroup:marker];
+            [blit insertDebugSignpost:marker];
             [blit synchronizeResource:out];
+            [blit popDebugGroup];
             [blit endEncoding];
+            [cmd popDebugGroup];
             [cmd commit]; [cmd waitUntilCompleted];
+            if ([blit device] != dev || [enc device] != dev ||
+                    [cmd commandQueue] != queue || [queue device] != dev) return 127;
             if ([cmd status] != 4 || words[0] != (i < 3 ? 230u : 300u) || words[12] != 500000) return 112;
             [out release]; [pipeline release];
         }

@@ -1192,6 +1192,29 @@ class BindingRangeTests(unittest.TestCase):
         self.enc = EncoderABI(vm)
         self.enc.active[10] = set()
 
+    def test_debug_groups_are_scoped_bounded_and_not_render_records(self):
+        self.state['status'] = 0
+        self.enc.vm.objects[10] = ('MTLCommandBuffer', self.state, 1)
+        self.enc.vm.objects[20] = ('MTLRenderCommandEncoder', 10, 1)
+        send = self.enc.send
+        send(10, 'pushDebugGroup:', (4,))
+        with self.assertRaisesRegex(ValueError, 'empty'):
+            send(20, 'popDebugGroup', ())
+        send(20, 'pushDebugGroup:', (4,))
+        send(20, 'insertDebugSignpost:', (4,))
+        with self.assertRaisesRegex(ValueError, 'unclosed'):
+            send(20, 'endEncoding', ())
+        send(20, 'popDebugGroup', ())
+        send(10, 'popDebugGroup', ())
+        self.assertEqual(self.state['records'], [])
+        self.assertEqual((self.enc.debug_groups, self.enc.debug_signposts, self.enc.debug_peak), (2, 1, 1))
+        self.state['encoderDebugDepth'] = 256
+        with self.assertRaisesRegex(ValueError, 'nested'):
+            send(20, 'pushDebugGroup:', (4,))
+        self.state['status'] = 4
+        with self.assertRaisesRegex(ValueError, 'submitted'):
+            send(10, 'pushDebugGroup:', (4,))
+
     def test_ranged_resources_preserve_indices_and_unbind(self):
         for stage, opcodes in [('', (12, 15, 16)), ('Vertex', (23, 26, 27)), ('Fragment', (28, 31, 32))]:
             if stage:
