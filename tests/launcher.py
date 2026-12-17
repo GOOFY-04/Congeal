@@ -148,6 +148,26 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(responds('setRequiredThreadsPerThreadgroup:'), 1)
 
 
+class ConstantRangeTests(unittest.TestCase):
+    def test_constant_range_copy_overwrite_and_atomic_failure(self):
+        from reflection import _constant_range
+        vm = Guest(False)
+        vm.uc.mem_write(LEFT, struct.pack('<3I', 0xfeed, 0x1234, 0xcafe))
+        values = {}
+        _constant_range(vm, values, LEFT, 33, 65534, 2)
+        _constant_range(vm, values, LEFT+8, 33, 65535, 1)
+        vm.uc.mem_write(LEFT, bytes(12))
+        self.assertEqual(values, {65534: (33, struct.pack('<I', 0xfeed)),
+                                  65535: (33, struct.pack('<I', 0xcafe))})
+        original = values.copy()
+        self.assertEqual(_constant_range(vm, values, 0, 33, 65536, 0), 0)
+        for args in ((0, 33, 1, 1), (LEFT, 33, 65535, 2), (LEFT, 33, 2, 1025),
+                     (LEFT, 33, 0, 1024), (LEFT, 34, 0, 3), (2**64-3, 33, 0, 1)):
+            with self.assertRaises(ValueError):
+                _constant_range(vm, values, *args)
+            self.assertEqual(values, original)
+
+
 class ComputeCacheTests(unittest.TestCase):
     def setUp(self):
         self.destroyed, self.built = [], []

@@ -94,6 +94,21 @@ __attribute__((objc_root_class))
 @interface MTLFunctionConstantValues
 + (id)new;
 - (void)setConstantValue:(const void *)value type:(Size)type withName:(id)name;
+- (void)setConstantValues:(const void *)values type:(Size)type withRange:(Range)range;
+- (void)reset;
+@end
+
+__attribute__((objc_root_class))
+@interface MTLFunctionDescriptor
++ (id)new;
++ (id)functionDescriptor;
+- (void)setName:(id)name;
+- (void)setSpecializedName:(id)name;
+- (void)setConstantValues:(id)values;
+- (void)setOptions:(Size)options;
+- (Size)options;
+- (id)specializedName;
+- (id)constantValues;
 @end
 
 __attribute__((objc_root_class))
@@ -158,6 +173,8 @@ __attribute__((objc_root_class))
 - (id)newLibraryWithSource:(id)source options:(id)opts error:(id *)error;
 - (id)newFunctionWithName:(id)name;
 - (id)newFunctionWithName:(id)name constantValues:(id)values error:(id *)error;
+- (id)newFunctionWithDescriptor:(id)desc error:(id *)error;
+- (id)name;
 - (id)functionConstantsDictionary;
 - (Size)functionType;
 - (id)bindings;
@@ -167,6 +184,8 @@ __attribute__((objc_root_class))
 - (Size)access;
 - (id)newComputePipelineStateWithDescriptor:(id)desc options:(Size)flags
                                  reflection:(id *)reflection error:(id *)error;
+- (id)newComputePipelineStateWithFunction:(id)fn options:(Size)flags
+                               reflection:(id *)reflection error:(id *)error;
 - (id)newCommandQueue;
 - (id)newEvent;
 - (id)device;
@@ -329,6 +348,64 @@ static int reuse_pipelines(id dev, id lib) {
     }
     [queue release];
     [lib release];
+    return 0;
+}
+
+static int descriptor_compute(id dev) {
+    id lib = [dev newLibraryWithSource:str(
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        "constant uint gain [[function_constant(2)]];\n"
+        "constant uint additive [[function_constant(3)]];\n"
+        "kernel void scale(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { "
+        "out[i] = gain * i + additive; }\n") options:0 error:0];
+    if (!lib || ![lib respondsToSelector:@selector(newFunctionWithDescriptor:error:)]) return 132;
+    id desc = [MTLFunctionDescriptor functionDescriptor];
+    id error = 0;
+    if ([desc name] || [desc options] || [desc specializedName] || [desc constantValues]) return 133;
+    [desc setName:str("missing")];
+    if ([lib newFunctionWithDescriptor:desc error:&error] || [error code] != 5) return 134;
+    [desc setName:str("scale")];
+    [desc setOptions:1];
+    if ([lib newFunctionWithDescriptor:desc error:&error] || !error) return 135;
+    [desc setOptions:0];
+    id base = [lib newFunctionWithDescriptor:desc error:&error];
+    if (!base || error || ![[base name] isEqualToString:str("scale")] ||
+            [[base functionConstantsDictionary] count] != 2) return 136;
+    [base release];
+    id constants = [MTLFunctionConstantValues new];
+    unsigned inputs[] = {5, 23};
+    [constants setConstantValues:inputs type:33 withRange:(Range){2, 2}];
+    [desc setConstantValues:constants];
+    [constants release];
+    [desc setSpecializedName:str("adjusted")];
+    id fn = [lib newFunctionWithDescriptor:desc error:&error];
+    [[desc constantValues] reset];
+    [desc setConstantValues:0];
+    [desc setSpecializedName:0];
+    [desc setName:0];
+    [lib release];
+    if (!fn || error || ![[fn name] isEqualToString:str("adjusted")]) return 137;
+    id info = 0;
+    id pso = [dev newComputePipelineStateWithFunction:fn options:1 reflection:&info error:&error];
+    [fn release];
+    if (!pso || error || [[info bindings] count] != 1 || [[[info bindings] objectAtIndex:0] index]) return 138;
+    id queue = [dev newCommandQueue];
+    id out = [dev newBufferWithLength:512 options:16];
+    id cmd = [queue commandBuffer];
+    id enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:out offset:0 atIndex:0];
+    [enc dispatchThreads:(Grid){128,1,1} threadsPerThreadgroup:(Grid){32,1,1}];
+    [enc endEncoding];
+    id blit = [cmd blitCommandEncoder];
+    [blit synchronizeResource:out];
+    [blit endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    const unsigned *output = [out contents];
+    for (unsigned i = 0; i < 128; ++i)
+        if (output[i] != 5*i+23) return 139;
+    [pso release]; [out release]; [queue release];
     return 0;
 }
 
@@ -905,6 +982,7 @@ int main(int argc, const char **argv) {
         if (status) return status;
         id dev = MTLCreateSystemDefaultDevice();
         if (argv[1][1] == 'F') return file_libraries(dev);
+        if (argv[1][1] == 'D') return descriptor_compute(dev);
         if (argv[1][1] == 'A') return managed_alias(dev);
         if (argv[1][1] == 'G') return threadgroups(dev);
         if (argv[1][1] == 'R') return reduction_order(dev);

@@ -92,14 +92,18 @@ def constant_key(values, *, ordered=False):
     return digest.digest()
 
 
+def _function_error(vm, error, code, reason):
+    if error:
+        vm.abi.put(error, 'Q', vm.obj('NSError', dict(domain='MTLLibraryErrorDomain', code=code,
+                                                        reason=reason), True))
+    return 0
+
+
 def _specialize(vm, library, args):
     name, values, error = args[:3]
     base = vm.message(library, vm.objc.sel('newFunctionWithName:'), name, 0)
     if not base:
-        if error:
-            vm.abi.put(error, 'Q', vm.obj('NSError', dict(domain='MTLLibraryErrorDomain', code=5,
-                       reason='No matching function in library'), True))
-        return 0
+        return _function_error(vm, error, 5, 'No matching function in library')
     try:
         inputs = vm.handle(values, 'MTLFunctionConstantValues') if values else {}
         rows = (Constant * len(inputs))()
@@ -109,10 +113,7 @@ def _specialize(vm, library, args):
         lib = _api(vm)
         native = lib.rm_specialize_function(vm.handle(base, 'MTLFunction'), rows, len(rows))
         if not native:
-            if error:
-                vm.abi.put(error, 'Q', vm.obj('NSError', dict(domain='MTLLibraryErrorDomain', code=3,
-                           reason=vm.metal.last_error().decode(errors='replace')[:512]), True))
-            return 0
+            return _function_error(vm, error, 3, vm.metal.last_error().decode(errors='replace')[:512])
         result = vm.obj('MTLFunction', native)
         vm.metal_functions[result] = vm.metal_functions[base]
         vm.pipeline.remember_function(result, library, vm.metal_functions[result], inputs)
@@ -127,11 +128,49 @@ def _specialize(vm, library, args):
         vm.ref(base, -1)
 
 
+def _by_descriptor(vm, library, descriptor, error):
+    desc = vm.handle(descriptor, 'MTLFunctionDescriptor')
+    require(desc is not None, 'uninitialized function descriptor')
+    if desc['options']:
+        return _function_error(vm, error, 1, 'Unsupported function options')
+    name = desc['name']
+    if desc['constantValues']:
+        fn = _specialize(vm, library, (name, desc['constantValues'], error))
+        if not fn:
+            return 0
+    else:
+        fn = vm.message(library, 'newFunctionWithName:', name, 0)
+        if not fn:
+            return _function_error(vm, error, 5, 'No matching function in library')
+        if error:
+            vm.abi.put(error, 'Q', 0)
+    # Keep the original entry point for backend lookup and shader retry.
+    if desc['specializedName']:
+        vm.pipeline.specialized_names[fn] = vm.handle(desc['specializedName'], 'NSString')
+    return fn
+
+
+def _constant_range(vm, values, addr, ty, first, count):
+    require(0 <= first <= 65536 and 0 <= count <= min(1024, 65536-first), 'invalid Metal constant range')
+    if not count:
+        return 0
+    require(ty in (3, 16, 29, 33, 37, 41, 45, 49, 53, 81, 85), 'expected scalar constant range')
+    size = _size(ty)
+    require(addr and addr <= (1 << 64)-count*size, 'invalid Metal constant array')
+    require(len(values.keys() | set(range(first, first+count))) <= 1024, 'too many Metal constants')
+    raw = bytes(vm.uc.mem_read(addr, count * size))
+    for i in range(count):
+        values[first+i] = (ty, raw[i*size:(i+1)*size])
+    return 0
+
+
 def send(vm, receiver, kind, value, op, args):
     if kind in ('MTLLibrary', 'MTLFunction') and op == 'device' and vm.extension:
         return vm.default_device
     if kind == 'MTLLibrary' and op == 'functionNames':
         return function_names(vm, value)
+    if kind == 'MTLLibrary' and op == 'newFunctionWithDescriptor:error:':
+        return _by_descriptor(vm, receiver, *args[:2])
     if kind == 'MTLFunction':
         if op == 'functionConstantsDictionary':
             items = {}
@@ -144,7 +183,7 @@ def send(vm, receiver, kind, value, op, args):
         if op == 'functionType':
             return reflect(vm, receiver, 0)
         if op == 'name':
-            return vm.kit.nsstring(vm.metal_functions[receiver], True)
+            return vm.kit.nsstring(vm.pipeline.specialized_names.get(receiver, vm.metal_functions[receiver]), True)
     if kind == 'MTLLibrary' and op == 'newFunctionWithName:constantValues:error:':
         return _specialize(vm, receiver, args)
     if kind in ('MTLComputePipelineReflection', 'MTLBinding', 'MTLFunctionConstant') and op in value:
@@ -158,13 +197,16 @@ def send(vm, receiver, kind, value, op, args):
         if op == 'reset':
             value.clear()
             return 0
+        if op == 'setConstantValues:type:withRange:':
+            return _constant_range(vm, value, *args[:4])
         if op in ('setConstantValue:type:withName:', 'setConstantValue:type:atIndex:'):
             addr, ty, key = args[:3]
             if op.endswith('withName:'):
                 key = vm.handle(key, 'NSString')
+                require(key and '\0' not in key and len(key.encode()) <= 4096, 'invalid Metal constant name')
             else:
                 require(key < 65536, 'Metal constant index')
-            require(addr and len(value) < 1024, 'invalid function constant')
+            require(addr and (key in value or len(value) < 1024), 'invalid function constant')
             value[key] = (ty, bytes(vm.uc.mem_read(addr, _size(ty))))
             return 0
     return NotImplemented

@@ -65,7 +65,7 @@ class ObjCRegistry:
         NSJSONSerialization NSEvent NSCursor NSNull
         NSRunningApplication NSScreen NSView NSNotificationCenter CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions MTLComputePipelineDescriptor MTLHeapDescriptor NSBitmapImageRep NSImage
-        MTLStageInputOutputDescriptor MTLFunctionConstantValues MTLFunctionConstant
+        MTLStageInputOutputDescriptor MTLFunctionConstantValues MTLFunctionConstant MTLFunctionDescriptor
         MTLComputePipelineReflection MTLBinding MTLIndirectCommandBufferDescriptor
     """.split())
     # Host objects use out-of-line state. A single ISA word in the instance
@@ -328,6 +328,8 @@ class ObjCRegistry:
         if kind == 'Class' and value == 'NSCursor':
             return int(name in getattr(self.vm.kit, 'cursors', {})
                        or name in ('hide', 'unhide', 'arrowCursor'))
+        if kind == 'Class' and value == 'MTLFunctionDescriptor':
+            return int(name in ('functionDescriptor', 'new', 'alloc'))
         if kind and kind.startswith('MTL'):
             from metal_selectors import supports
             return int(supports(self.vm, kind, value, name))

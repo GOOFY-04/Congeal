@@ -107,7 +107,8 @@ def run(gpu, native=False, backend=None):
                 (['--entry', 'Resources/ComputeGuest'], 'Bad', 10), (['--cli'], 'TICB', 0),
                 (['--cli'], 'TLarge', 0), (['--cli'], 'TX', 0), (['--cli'], 'TEvent', 0),
                 (['--cli'], 'TAlias', 0), (['--cli'], 'TGroups', 0), (['--cli'], 'TReduce', 0),
-                (['--cli'], 'TMacro', 0), (['--cli'], 'TCache', 0), ([], 'TCache', 0))):
+                (['--cli'], 'TMacro', 0), (['--cli'], 'TCache', 0), ([], 'TCache', 0),
+                (['--cli'], 'TDescriptor', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--profile-blocks'] if arg == 'TBundle' else []),
@@ -171,6 +172,13 @@ def run(gpu, native=False, backend=None):
                 continue
             check(worker['gpuTimedBatches'] == worker['backendBatches'] > 0
                   and worker['gpuNanoseconds'] > 0, 'missing Vulkan command timestamps')
+            if arg == 'TDescriptor':
+                expected = hashlib.sha256(struct.pack('<Q128I', 512, *(5*i+23 for i in range(128))))
+                check(worker['computePipelines'] == worker['submissions'] == worker['dispatches'] == 1
+                      and worker['directInvocations'] == 128 and worker['hashedBuffers'] == 1
+                      and worker['managedSha256'] == expected.hexdigest() and not worker['pipelineFailures'],
+                      'descriptor lookup or reflection failed')
+                continue
             if arg == 'TCache':
                 expected = hashlib.sha256()
                 for k in (17, 91, 17, 6, 91):
@@ -309,7 +317,7 @@ def run(gpu, native=False, backend=None):
                   'GPU readback differs from independent host result')
     check(files() == original, 'demo bundle changed')
     print('PASS default, --cli and --entry, resources, exit 0 and 10, offline, large malloc, '
-          'direct, indirect, macro variants, cache reuse and eviction, partial groups, reduction orders, '
+          'direct, indirect, macro variants, function descriptors, cache reuse and eviction, partial groups, reduction orders, '
           'GPU timestamps, events and textures')
 
 

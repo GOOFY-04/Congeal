@@ -33,6 +33,8 @@ METHODS = {
     """.split()),
     'MTLLibrary': {'newFunctionWithName:'},
     'MTLFunction': {'name'},
+    'MTLFunctionConstantValues': {'init', 'reset', 'setConstantValue:type:atIndex:',
+                                  'setConstantValue:type:withName:', 'setConstantValues:type:withRange:'},
     'MTLEvent': {'device'},
     'MTLCommandQueue': {'commandBuffer', 'device'},
     CMD: set(COMMAND_TIMES).union("""
@@ -119,7 +121,9 @@ def supports(vm, kind, value, name):
     if kind == 'MTLLibrary' and name == 'functionNames':
         return hasattr(vm.metal.lib, 'rm_library_names')
     if ((kind == 'MTLFunction' and name in ('functionType', 'functionConstantsDictionary'))
-            or (kind == 'MTLLibrary' and name == 'newFunctionWithName:constantValues:error:')):
+            or (kind == 'MTLLibrary' and name in ('newFunctionWithName:constantValues:error:',
+                                                   'newFunctionWithDescriptor:error:'))
+            or (kind == 'MTLDevice' and name == 'newComputePipelineStateWithFunction:options:reflection:error:')):
         return all(hasattr(vm.metal.lib, fn) for fn in ('rm_reflect_function', 'rm_specialize_function'))
     if kind == 'MTLComputePipelineState':
         return name in value

@@ -136,6 +136,12 @@ Both direct and child launches check the 2.3 and 3.0 version words, indirect com
 
 For [in-memory libraries](https://developer.apple.com/documentation/metal/mtldevice/makelibrary%28data%3A%29), the bridge implements [Dispatch data creation](https://developer.apple.com/documentation/dispatch/dispatch_data_create), mapping, size, subranges, concatenation and reference counting. The default destructor copies the bytes. The free destructor transfers ownership of a live guest malloc allocation. A mapped view or subrange keeps the original storage alive, and concatenation of two nonempty regions makes a new contiguous copy. Mapped bytes are read-only by contract. The bridge rejects a custom block destructor or unmap destructor. The current limits are 32 MiB per region and 128 MiB of live backing data per process. `dispatchDataBytes` and `peakDispatchDataBytes` track this storage independently of Metal buffers.
 
+### Function descriptors and reflection
+
+The bridge accepts [MTLFunctionDescriptor](https://developer.apple.com/documentation/metal/mtlfunctiondescriptor) for synchronous library lookup. It supports a name, an optional specialized name and function constant values. A specialized name changes the guest-visible name while the original symbol still identifies the AIR entry point. A missing function or nonzero function options return nil with an error when requested. Binary archives and linked functions are unsupported.
+
+The [range setter](https://developer.apple.com/documentation/metal/mtlfunctionconstantvalues/setconstantvalues%3Atype%3Awithrange%3A) accepts scalar constants, up to 1,024 entries and indices below 65,536. The synchronous [compute pipeline and reflection](https://developer.apple.com/documentation/metal/mtldevice/makecomputepipelinestate%28function%3Aoptions%3Areflection%3A%29) overload also accepts a function directly. The test specializes two constants, releases the descriptor inputs and checks one reflected binding plus 128 GPU values.
+
 ### Feature discovery
 
 The launcher handles [Objective-C selector queries](https://developer.apple.com/documentation/objectivec/nsobjectprotocol/responds%28to%3A%29) through both message sends and the optimized runtime import. Guest methods take precedence. For bridged Metal receivers it checks a [conservative set of selectors](../pebble-lab/darwin/metal_selectors.py) without encoding a command or compiling a shader. For example, the library enumeration probe checks the loaded backend for the matching export. The runtime source compiler probe checks the launch option.

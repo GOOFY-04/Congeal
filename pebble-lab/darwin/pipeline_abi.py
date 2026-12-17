@@ -42,6 +42,7 @@ ATTR = 'MTLVertexAttributeDescriptor'
 LAYOUT = 'MTLVertexBufferLayoutDescriptor'
 
 DEFAULTS = {
+    'MTLFunctionDescriptor': dict(name=0, specializedName=0, constantValues=0, options=0),
     'MTLIndirectCommandBufferDescriptor': dict(commandTypes=0, inheritBuffers=0,
                                              inheritPipelineState=0, maxKernelBufferBindCount=0),
     'MTLStageInputOutputDescriptor':dict(indexType=0,indexBufferIndex=0),
@@ -75,6 +76,7 @@ ARRAYS = {
     (PIPELINE, 'colorAttachments'): (COLOR, 8),
 }
 REFERENCES = {'stageInputDescriptor':'MTLStageInputOutputDescriptor',
+              'name':'NSString', 'specializedName':'NSString', 'constantValues':'MTLFunctionConstantValues',
               'computeFunction':'MTLFunction','vertexFunction': 'MTLFunction', 'fragmentFunction': 'MTLFunction',
               'vertexDescriptor': VERTEX, 'label': 'NSString'}
 BOOL_FIELDS = {'threadGroupSizeIsMultipleOfThreadExecutionWidth',
@@ -107,6 +109,7 @@ class PipelineABI:
         self.pipelines = {}
         self.compute = {}
         self.constant_keys = {}
+        self.specialized_names = {}
         self.launch_keys = {}
         self.compute_count = 0
         self.cache_capacity = 0
@@ -187,6 +190,7 @@ class PipelineABI:
 
     def release(self, ptr):
         self.constant_keys.pop(ptr, None)
+        self.specialized_names.pop(ptr, None)
         self.library_keys.pop(ptr, None)
         self.function_keys.pop(ptr, None)
         handle = self.compute.pop(ptr, None)
@@ -202,6 +206,7 @@ class PipelineABI:
 
     def close(self):
         self.constant_keys.clear()
+        self.specialized_names.clear()
         self.launch_keys.clear()
         self.library_keys.clear()
         self.function_keys.clear()
@@ -479,18 +484,21 @@ class PipelineABI:
                 vm.metal_labels[p] = vm.ref(args[0], 1)
             vm.ref(old, -1)
             return 0
-        if kind == 'Class' and value in DEFAULTS and op in ('new', 'alloc', 'vertexDescriptor'):
-            if op == 'vertexDescriptor' and value != VERTEX:
+        if kind == 'Class' and value in DEFAULTS and op in ('new', 'alloc', 'vertexDescriptor', 'functionDescriptor'):
+            if ((op == 'vertexDescriptor' and value != VERTEX)
+                    or (op == 'functionDescriptor' and value != 'MTLFunctionDescriptor')):
                 return NotImplemented
             ptr = vm.objc.alloc_instance(p)
             if op != 'alloc':
                 vm.objects[ptr][1] = DEFAULTS[value].copy()
-            return vm.autorelease(ptr) if op == 'vertexDescriptor' else ptr
+            return vm.autorelease(ptr) if op in ('vertexDescriptor', 'functionDescriptor') else ptr
         if kind == 'MTLDevice':
-            if op=='newComputePipelineStateWithDescriptor:options:reflection:error:':
+            if op in ('newComputePipelineStateWithDescriptor:options:reflection:error:',
+                      'newComputePipelineStateWithFunction:options:reflection:error:'):
                 desc,options,reflection,error=args[:4]
                 require(not (options & ~3),'unsupported compute pipeline options')
-                descriptor=vm.handle(desc,COMPUTE)
+                descriptor=(vm.handle(desc,COMPUTE) if op.startswith('newComputePipelineStateWithDescriptor:')
+                            else dict(computeFunction=desc))
                 result=self._compute(p,descriptor,error)
                 if reflection:
                     from reflection import binding_list
