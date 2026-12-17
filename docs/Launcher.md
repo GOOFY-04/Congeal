@@ -263,6 +263,14 @@ python -I -B tests/general_graphics.py --app '.\GravityMark_1.89.app' --gpu 4060
 
 The observer checks the input hashes and embedded ARM64 code pages. It requires a 1920 × 1080 Metal pass with temporal antialiasing, one million asteroids, compute work, indirect draws, depth and multiple color targets. It checks the guest's frame times against presentation timestamps and reads the result from the application's own completion message. `execution.json` is the launcher's report. A successful run also writes `summary.json` and a lossless `scene.png` from the first qualifying scene readback. A loading screen, a title over a black center or an incomplete pass cannot supply a score.
 
+With the original 1.89 release and the optional inline-clock engine, revision `8b8002c` returned **124 points, 0.6 FPS, 199.7 seconds** on the RTX 4060 Laptop GPU. The saved run contained 318 loading presents and 123 scene presents. During the measured interval the guest issued 1,717,865 draws and 21,146 compute dispatches. All 371 Vulkan batches in that interval had GPU timestamps, totaling 15.723 seconds within 16.794 seconds of synchronous backend calls. The first present took about 59.86 seconds after benchmark start. The saved scene shows bright highlights. These checks cannot establish native image parity.
+
+To recheck the result against local inputs without running the app again, use the same paths, native import choice and `--verify-only`. Supply `--engine-dll` and `--native-bridge` to check both additional binary digests. The observer checks the backend digest even when using the default DLL. Keep the binaries used for each run available if you rebuild later.
+
+```powershell
+python -I -B tests/general_graphics.py --app '.\GravityMark_1.89.app' --native-imports --save target/gravitymark/general --verify-only
+```
+
 ## Independent smoke test
 
 The event test signals a value above 32 bits, then submits a lower value on another queue and waits for the earlier value. The storage test independently checks the 1024 × 512 RGBA8Uint result with a 4096-byte pitch. This uses the same layout and storage mismatch observed in a 7.1.2 Path Tracer run.
