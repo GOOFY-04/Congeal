@@ -103,6 +103,7 @@ def host_counters(vm):
                 reusedAllocationBytes=system.reused_bytes,
                 nativeMathCalls=gate.math_calls+math if gate else 0,
                 nativeAllocatorCalls=gate.unary_calls+allocations if gate else 0,
+                nativeSwiftCalls=gate.swift_calls if gate else 0,
                 nativeObjCCalls=gate.objc_calls if gate else 0)
 
 

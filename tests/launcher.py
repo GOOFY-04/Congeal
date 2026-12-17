@@ -1093,6 +1093,7 @@ class BenchmarkTests(unittest.TestCase):
         record = dict(processes=[fast, fast], nativeImportsSha256='a'*64)
         check_imports(record)
         check_imports(dict(record, processes=[dict(fast, nativeObjCCalls=30)]))
+        check_imports(dict(record, processes=[dict(fast, nativeObjCCalls=30, nativeSwiftCalls=50)]))
         with self.assertRaises(ValueError):
             check_imports(dict(processes=[dict(slow, nativeObjCCalls=30)]))
         with tempfile.TemporaryDirectory() as tmp:
@@ -1106,6 +1107,8 @@ class BenchmarkTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'not used'):
                 check_imports(dict(processes=[slow, slow]), dll)
         for bad in (dict(processes=[slow, {}]), dict(processes=[fast]),
+                    dict(processes=[dict(slow, nativeSwiftCalls=1)]),
+                    dict(record, processes=[dict(fast, nativeSwiftCalls=1), fast]),
                     dict(processes=[dict(slow, nativeMathCalls=1)]),
                     dict(record, nativeImportsSha256=None), dict(record, nativeImportsSha256='abc'),
                     dict(record, processes=[slow, fast]), dict(record, processes=[dict(fast, nativeMathCalls=True)]),

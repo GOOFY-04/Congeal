@@ -35,6 +35,15 @@ def check_path(name, count, native):
         vm.dispatch = lambda super_call, *args: sum(args)
         vm.code(640, 0xD63F02C0, 0xF10006F7, 0x54FFFFC1, 0xD65F0300)
         expected = {name: count}
+    elif name == 'swift_bridgeObjectRetain':
+        from types import SimpleNamespace
+        from swift_abi import SwiftABI
+        vm.image = SimpleNamespace(symbols={})
+        vm.abi = SwiftABI(vm)
+        vm.swift = {LEFT: 1}
+        uc.reg_write(reg['X0'], LEFT)
+        vm.code(640, 0xD63F02C0, 0xF10006F7, 0x54FFFFC1, 0xD65F0300)
+        expected = {name: count}
     elif name == 'malloc':
         # mov x0,#17 / blr x22 / blr x21 / subs x23,x23,#1 / b.ne loop / ret x24
         vm.code(640, 0xD2800220, 0xD63F02C0, 0xD63F02A0, 0xF10006F7, 0x54FFFF81, 0xD65F0300)
@@ -46,6 +55,8 @@ def check_path(name, count, native):
     start = time.perf_counter()
     vm.scheduler.run(CODE + 640, RETURN, 60_000_000)
     elapsed = time.perf_counter() - start
+    if name == 'swift_bridgeObjectRetain' and (vm.swift != {LEFT: count+1} or uc.reg_read(reg['X0']) != LEFT):
+        raise AssertionError('invalid Swift reference count or return')
     if name == 'objc_msgSend':
         # x0 accumulates the seven remaining argument registers on every call.
         expected_result = ((1+35*count) * 0x100000003) & ((1 << 64)-1)
@@ -54,9 +65,11 @@ def check_path(name, count, native):
     if any(vm.events[k] != n for k, n in expected.items()) or vm.extension.live:
         raise AssertionError('missing import, replay or leaked allocation')
     if native:
-        calls = (vm.native_gate.math_calls, vm.native_gate.unary_calls, vm.native_gate.objc_calls)
-        totals = {'malloc': (0, 2*count, 0), 'objc_msgSend': (0, 0, count)}
-        if calls != totals.get(name, (count, 0, 0)):
+        calls = (vm.native_gate.math_calls, vm.native_gate.unary_calls,
+                 vm.native_gate.objc_calls, vm.native_gate.swift_calls)
+        totals = {'malloc': (0, 2*count, 0, 0), 'objc_msgSend': (0, 0, count, 0),
+                  'swift_bridgeObjectRetain': (0, 0, 0, count)}
+        if calls != totals.get(name, (count, 0, 0, 0)):
             raise AssertionError('unexpected fallback')
     return {key: uc.reg_read(r) for key, r in reg.items()}, elapsed
 
@@ -68,7 +81,7 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.count <= 1_000_000 or not 1 <= args.repeat <= 100:
         parser.error('expected 1..1000000 iterations and 1..100 repetitions')
-    for name in ('cos', 'cosf', 'malloc', 'objc_msgSend'):
+    for name in ('cos', 'cosf', 'malloc', 'objc_msgSend', 'swift_bridgeObjectRetain'):
         elapsed = {False: [], True: []}
         for i in range(args.repeat):
             state = {}

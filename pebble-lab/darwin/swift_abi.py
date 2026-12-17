@@ -547,7 +547,6 @@ class SwiftABI:
         raise NotImplementedError('VWT '+op+' '+ty)
     def call(self,name,a,b,c,d,e,f,g,h):
         vm=self.vm
-        this=self.uc.reg_read(SELF)
         for module in self.extensions:
             if name in module.functions:
                 result=module.call(name,a,b,c,d,e,f,g,h)
@@ -871,9 +870,9 @@ class SwiftABI:
         if name=='$sSS4hash4intoys6HasherVz_tF':
             self.hashers[a][1].extend(unicodedata.normalize('NFC',self.swift_string(b,c)).encode()+b'\xff');return 0
         if name.startswith('$ss6HasherV8_combine'):
-            self.hashers[this][1].extend(struct.pack('<Q',a)[:1 if 'UInt8' in name else 8]);return 0
+            self.hashers[self.uc.reg_read(SELF)][1].extend(struct.pack('<Q',a)[:1 if 'UInt8' in name else 8]);return 0
         if name=='$ss6HasherV9_finalizeSiyF':
-            seed,raw=self.hashers.pop(this)
+            seed,raw=self.hashers.pop(self.uc.reg_read(SELF))
             buf=ct.create_string_buffer(bytes(raw));start=ct.addressof(buf)
             return self.hashfn('$ss6HasherV5_hash4seed5bytesS2i_SWtFZ',seed,start,start+len(raw))
         if name.startswith('$ss27_stringCompareWithSmolCheck'):

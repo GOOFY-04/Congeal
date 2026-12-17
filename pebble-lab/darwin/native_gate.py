@@ -13,10 +13,23 @@ from math_abi import parameters
 from slice_clock import build
 
 P, Q, U, I = ct.c_void_p, ct.c_uint64, ct.c_uint32, ct.c_int
-SINGLE, BINARY, MATH, UNARY, OBJC = 1, 2, 4, 8, 16
+SINGLE, BINARY, MATH, UNARY, SERVICE = 1, 2, 4, 8, 16
 OBJC_CALLS = frozenset(('objc_msgSend', 'objc_msgSendSuper2', 'objc_retain', 'objc_release',
                         'objc_autorelease', 'objc_autoreleaseReturnValue', 'objc_retainAutoreleasedReturnValue',
                         'objc_autoreleasePoolPush', 'objc_autoreleasePoolPop', 'objc_opt_self'))
+
+# These services use the same checked guest ABI as the ordinary import path.
+# Only the transfer of x0..x7 and the scalar return goes through the C bridge.
+SWIFT_CALLS = frozenset("""
+    swift_bridgeObjectRetain swift_bridgeObjectRelease swift_bridgeObjectRetain_n swift_bridgeObjectRelease_n
+    swift_retain swift_release swift_retain_n swift_release_n swift_retainCount
+    swift_unknownObjectRetain swift_unknownObjectRelease swift_unknownObjectRetain_n swift_unknownObjectRelease_n
+    swift_beginAccess swift_endAccess swift_allocObject swift_stdlib_random
+    $s10Foundation4DataV15_RepresentationOys5UInt8VSicig
+    $ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF
+    $ss6HasherV5_seedABSi_tcfC $sSS4hash4intoys6HasherVz_tF $ss6HasherV9_finalizeSiyF
+    $ss6HasherV8_combineyySuF $ss6HasherV8_combineyys5UInt8VF $ss6HasherV8_combineyys6UInt64VF
+""".split())
 
 # Explicit library exports only. Python's hypot uses a different algorithm.
 CRT = frozenset('''acos acosh asin asinh atan atan2 atanh cbrt cos cosh exp exp2
@@ -32,7 +45,7 @@ class Gate(ct.Structure):
     _fields_ = [('read', P), ('write', P), ('fallback', P), ('unary', P),
                 ('entries', ct.POINTER(Entry)), ('gate', Q), ('result', Q),
                 ('count', U), ('pc', I), ('x0', I), ('enabled', I),
-                ('batch', P), ('objc', P), ('args', Q * 8), ('write_result', I)]
+                ('batch', P), ('service', P), ('args', Q * 8), ('write_result', I)]
 
 
 class NativeGate:
@@ -43,8 +56,8 @@ class NativeGate:
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
         self.crt = ct.CDLL('ucrtbase.dll')
-        self.math_calls = self.unary_calls = self.objc_calls = 0
-        self.objc_names = {}
+        self.math_calls = self.unary_calls = self.objc_calls = self.swift_calls = 0
+        self.services = {}
         self.handlers = {}
         self.slots = []
         count = len(vm.imports)
@@ -56,9 +69,9 @@ class NativeGate:
             if name in vm.unary_imports:
                 table[index].kind = UNARY
                 self.handlers[index] = vm.unary_imports[name]
-            elif name in OBJC_CALLS and name not in vm.extension.functions:
-                table[index].kind = OBJC
-                self.objc_names[index] = name
+            elif (name in OBJC_CALLS or name in SWIFT_CALLS) and name not in vm.extension.functions:
+                table[index].kind = SERVICE
+                self.services[index] = name, name in SWIFT_CALLS
                 continue  # Count before invoking the same guest-visible service.
             elif name in vm.scalar_math.calls:
                 single, binary = parameters(name)
@@ -76,10 +89,10 @@ class NativeGate:
         # ctypes never passes a guest-provided pointer to either callback.
         self.fallback = uccallback(vm.uc, ct.CFUNCTYPE(None, P, U))(self._fallback)
         self.unary = uccallback(vm.uc, ct.CFUNCTYPE(None, P, U, Q))(self._unary)
-        self.objc = uccallback(vm.uc, ct.CFUNCTYPE(None, P, U))(self._objc)
+        self.service = uccallback(vm.uc, ct.CFUNCTYPE(None, P, U))(self._service)
         self.state = Gate(ct.cast(uclib.uc_reg_read, P), ct.cast(uclib.uc_reg_write, P),
                           ct.cast(self.fallback, P), ct.cast(self.unary, P), table, base, 0,
-                          count, PC, X0, 0, ct.cast(uclib.uc_reg_read_batch, P), ct.cast(self.objc, P))
+                          count, PC, X0, 0, ct.cast(uclib.uc_reg_read_batch, P), ct.cast(self.service, P))
         hook = ct.c_size_t()
         err = uclib.uc_hook_add(vm.uc._uch, ct.byref(hook), u.UC_HOOK_INTR,
                                ct.cast(self.dll.import_trap, P), ct.byref(self.state), 1, 0)
@@ -114,12 +127,15 @@ class NativeGate:
         if time.monotonic() >= self.vm.extension.threads.slice_end:
             uc.emu_stop()
 
-    def _objc(self, uc, index):
+    def _service(self, uc, index):
         vm, state = self.vm, self.state
         state.enabled = 0
-        name = self.objc_names[index]
+        name, swift = self.services[index]
         vm.events[name] += 1
-        self.objc_calls += 1
+        if swift:
+            self.swift_calls += 1
+        else:
+            self.objc_calls += 1
         args = state.args[:]
         try:
             result = vm.service(name, *args)

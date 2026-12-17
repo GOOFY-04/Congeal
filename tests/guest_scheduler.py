@@ -16,6 +16,8 @@ from dispatch_queue import DispatchQueues
 import clocks
 
 CODE = 0x30000
+DATA_INDEX = '$s10Foundation4DataV15_RepresentationOys5UInt8VSicig'
+STRING_COMPARE = '$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF'
 
 
 class SchedulerGuest(Guest):
@@ -25,6 +27,8 @@ class SchedulerGuest(Guest):
             '_Znwm', '_Znam', '_ZdlPv', '_ZdaPv',
             'objc_msgSend', 'objc_msgSendSuper2', 'objc_retain', 'objc_release',
             'objc_autoreleaseReturnValue', 'objc_retainAutoreleasedReturnValue',
+            'swift_bridgeObjectRetain', 'swift_bridgeObjectRelease', 'swift_beginAccess', 'swift_endAccess',
+            DATA_INDEX, STRING_COMPARE,
             'pthread_join', 'pthread_exit', 'pthread_cond_timedwait', 'pthread_cond_timedwait_relative_np',
             'dispatch_time', 'dispatch_walltime', 'dispatch_semaphore_wait', 'dispatch_semaphore_signal',
         ))
@@ -114,7 +118,7 @@ class SchedulerTests(unittest.TestCase):
             return info
         snapshot = read()
         self.assertEqual(snapshot, dict(allocatorImports=5, nativeAllocatorCalls=3,
-                                       nativeMathCalls=5, nativeObjCCalls=0, reusedAllocationBytes=0))
+                                       nativeMathCalls=5, nativeObjCCalls=0, nativeSwiftCalls=0, reusedAllocationBytes=0))
         self.assertEqual(read(), snapshot)
         self.assertTrue(gate.state.enabled)
         self.assertEqual(vm.events['malloc'], 0)
@@ -516,6 +520,54 @@ class SchedulerTests(unittest.TestCase):
         vm.scheduler.run(vm.stubs['_free'], RETURN, 1_000_000)
         self.assertEqual(vm.native_gate.unary_calls, 1)
         self.assertEqual(vm.events['free'], 2)
+
+    def test_swift_reference_access_data_and_strings(self):
+        from foundation import Foundation
+        from swift_abi import SwiftABI
+        for native in (False, True):
+            vm = SchedulerGuest(native=native)
+            vm._argument_batch()
+            vm.image = SimpleNamespace(symbols={})
+            vm.abi = SwiftABI(vm)
+            vm.abi.writer_table = LEFT + 512
+            vm.swift = {LEFT: 1}
+            vm.foundation = object.__new__(Foundation)
+            vm.foundation.vm, vm.foundation.abi = vm, vm.abi
+            vm.foundation.world = SimpleNamespace(functions=set())
+            vm.foundation.mutable_data = {}
+            vm.foundation.functions = {DATA_INDEX}
+
+            def invoke(name, *args):
+                regs = [*args, *range(len(args), 8)]
+                vm.uc.reg_write_batch([*((X0+i, x) for i, x in enumerate(regs)), (LR, RETURN)])
+                vm.scheduler.run(vm.stubs['_'+name], RETURN, 1_000_000)
+                self.assertEqual(list(vm.uc.reg_read_batch(tuple(range(X0+1, X0+8)))), regs[1:])
+                return vm.uc.reg_read(X0)
+
+            self.assertEqual(invoke('swift_bridgeObjectRetain', LEFT), LEFT)
+            self.assertEqual(vm.swift[LEFT], 2)
+            self.assertEqual(invoke('swift_bridgeObjectRelease', LEFT), 0)
+            self.assertEqual(vm.swift[LEFT], 1)
+            tagged = (1 << 63) | 9
+            self.assertEqual(invoke('swift_bridgeObjectRetain', tagged), tagged)
+            self.assertEqual(invoke('swift_bridgeObjectRelease', tagged), 0)
+            self.assertEqual(invoke('swift_beginAccess', LEFT, RIGHT, 33), 0)
+            self.assertEqual(vm.abi.access, {RIGHT: (LEFT, 33)})
+            self.assertEqual(invoke('swift_endAccess', RIGHT), 0)
+            self.assertFalse(vm.abi.access)
+            self.assertEqual(invoke(DATA_INDEX, 1, 0x4102, 2 << 48), 65)
+            nfc = vm.abi.string('é')
+            nfd = vm.abi.string('e\u0301')
+            self.assertEqual(invoke(STRING_COMPARE, *nfc, *nfd, 0), 1)
+            self.assertEqual(invoke(STRING_COMPARE, *nfc, *nfd, 2), 0)
+            with self.assertRaisesRegex(ValueError, 'Data index out of bounds'):
+                invoke(DATA_INDEX, 2, 0x4102, 2 << 48)
+            self.assertEqual(vm.recent[-1][1], DATA_INDEX)
+            self.assertEqual(vm.events[DATA_INDEX], 2)
+            if native:
+                self.assertEqual(vm.native_gate.swift_calls, 10)
+                self.assertEqual(vm.native_gate.objc_calls, 0)
+                self.assertFalse(vm.native_gate.state.enabled)
 
     def test_objc_argument_registers_branch_return_and_exception(self):
         for native in (False, True):

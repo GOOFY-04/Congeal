@@ -684,6 +684,8 @@ def check_imports(runtime, bridge=None):
     fields = ('nativeImports', 'nativeMathCalls', 'nativeAllocatorCalls')
     if any('nativeObjCCalls' in p for p in processes):
         fields += ('nativeObjCCalls',)
+    if any('nativeSwiftCalls' in p for p in processes):
+        fields += ('nativeSwiftCalls',)
     if 'nativeImportsSha256' not in runtime and not any(k in p for p in processes for k in fields):
         return
     enabled = 'nativeImportsSha256' in runtime
