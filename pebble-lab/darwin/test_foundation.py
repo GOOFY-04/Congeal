@@ -268,6 +268,42 @@ def resources(vm):
     print('PASS ARM64 bundle lookup, NSData, in-memory pack selection and path isolation')
 
 
+def string_dictionary(vm):
+    abi = vm.abi
+    kind = abi.meta('SS')
+    data = {'name': 'Ada', 'empty': '', 'café': '中文', 'last': vm.kit.nsstring('a long bridged string')}
+    source = vm.foundation._new('NSDictionary', data)
+    check(abi.bridge_dictionary(0, kind, kind) == abi.empty['dictionary'], 'missing empty dictionary')
+    # Start every key at the last bucket. The next three must wrap into 0, 1 and 2.
+    with patch.object(abi, 'hashfn', return_value=7):
+        p = abi.bridge_dictionary(source, kind, kind)
+    check(abi.get(p+16) == 4 and abi.get(p+32, 'B') == 3 and abi.get(p+64, 'B') == 0x87,
+          'dictionary shape or bitmap')
+    def text(offset, slot):
+        address = abi.get(p+offset)+slot*16
+        return abi.swift_string(abi.get(address), abi.get(address+8))
+    for i, (k, v) in zip((7, 0, 1, 2), data.items()):
+        check(text(48, i) == k and text(56, i) == (vm.kit.string(v) if type(v) is int else v),
+              'wrong dictionary key or value')
+    abi.ref(p, -1)
+    try:
+        abi.bridge_dictionary(source, kind, abi.meta('Si'))
+    except NotImplementedError:
+        pass
+    else:
+        raise AssertionError('unsupported bridge type')
+    data['cafe\u0301'] = 'duplicate'
+    try:
+        abi.bridge_dictionary(source, kind, kind)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('duplicate normalized key')
+    vm.ref(source, -1)
+    vm.ref(data['last'], -1)
+    print('PASS Swift string dictionaries, collisions, Unicode and rejected types')
+
+
 def run(path):
     vm = Darwin(path, diagnostic=True, frameworks=True)
     try:
@@ -277,6 +313,7 @@ def run(path):
         vm.call(SAVE + 'fd')
         check(vm.foundation.db is None, 'SaveDB deinit')
         values(vm)
+        string_dictionary(vm)
         strings(vm)
         formatting(vm)
         isolation(vm)

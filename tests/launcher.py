@@ -551,6 +551,52 @@ class ForkTests(unittest.TestCase):
         vm.uc.mem_write(LEFT, b'parent\0')
         vm.uc.mem_write(RIGHT, struct.pack('<QQ', LEFT, 0))
 
+    def test_guest_foundation_directories_and_copies(self):
+        from foundation import Foundation
+        vm, system = self.vm, self.proc
+        fs = Foundation.__new__(Foundation)
+        fs.vm, fs.db = vm, None
+        vm.cls = lambda name: 0
+        vm.autorelease = lambda obj: obj
+        vm.objc.array_taking_ownership = lambda seq: new('NSArray', list(seq))
+        def new(kind, value, auto=False):
+            ptr = len(vm.objects)+1
+            vm.objects[ptr] = [kind, value, 1]
+            return ptr
+        fs._new = new
+        manager = new('NSFileManager', {})
+        def call(*arguments):
+            return fs.message(manager, *arguments)
+        folder = '/tmp/example/sub'
+        url = new('NSURL', folder)
+        mkdir = 'createDirectoryAtURL:withIntermediateDirectories:attributes:error:'
+        self.assertFalse(call(mkdir, url, 0, 0, RIGHT))
+        self.assertEqual(vm.handle(system.get(RIGHT), 'NSError')['code'], 4)
+        self.assertNotIn('/tmp/example', system.dirs)
+        self.assertTrue(call(mkdir, url, 1))
+        self.assertTrue(call(mkdir, url, 1))
+        self.assertFalse(call(mkdir, url, 0))
+        self.assertTrue(call('fileExistsAtPath:isDirectory:', new('NSString', folder), RIGHT))
+        self.assertEqual(system.get(RIGHT, 'B'), 1)
+        for path in (self.cwd+'/new', '/tmp/../private', '/tmp/Other.app/Contents'):
+            self.assertFalse(call(mkdir, new('NSURL', path), 1))
+        src = new('NSString', self.cwd+'/worker')
+        dst = new('NSString', folder+'/copy')
+        copy = 'copyItemAtPath:toPath:error:'
+        self.assertTrue(call(copy, src, dst, 0))
+        self.assertEqual(system.files[folder+'/copy'], Path(__file__).read_bytes())
+        self.assertFalse(call(copy, src, dst, RIGHT))
+        self.assertEqual(vm.handle(system.get(RIGHT), 'NSError')['code'], 516)
+        self.assertFalse(call(copy, dst, src, RIGHT))
+        self.assertEqual(vm.handle(system.get(RIGHT), 'NSError')['code'], 513)
+        self.assertFalse(call(mkdir, new('NSURL', folder+'/copy/deeper'), 1))
+        self.assertNotIn(folder+'/copy', system.dirs)
+        paths = call('contentsOfDirectoryAtPath:error:', new('NSString', folder))
+        self.assertEqual([vm.handle(p, 'NSString') for p in vm.handle(paths, 'NSArray')], ['copy'])
+        urls = call('contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:', url)
+        self.assertEqual([vm.handle(p, 'NSURL') for p in vm.handle(urls, 'NSArray')], [folder+'/copy'])
+        self.assertIs(call(copy, new('NSString', folder), dst, RIGHT), NotImplemented)
+
     def test_release_large_allocations_and_preserve_failed_realloc(self):
         from runtime import u
         p, vm = self.proc, self.vm

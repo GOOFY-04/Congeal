@@ -160,13 +160,16 @@ class Foundation:
         # Opaque identities consumed only by _format. Never call through these.
         self.data.update({name: vm.alloc(8) for name in VARARG.values()})
         self.manager = self.main_queue = 0
-        self.files = {}
+        system = getattr(vm, 'extension', None)
+        if not getattr(system, 'process_files', False):
+            system = None
+        self.files = system.files if system else {}
         self.data_ptrs = {}
         self.mutable_data = {}
         self.storage_class=vm.alloc(96)
         self.abi.put(self.storage_class+48,'IH',32,7)
         self.queues = []
-        self.dirs = {SUPPORT}
+        self.dirs = system.dirs if system else {SUPPORT}
         self.db = None
         self.handle = 0
         self.statements = {}
@@ -270,6 +273,39 @@ class Foundation:
                 all(part not in ('', '.', '..') for part in path[1:].split('/')),
                 'invalid guest path')
         return path
+
+    @staticmethod
+    def _writable(system, path):
+        return (path.startswith(('/Users/guest/', '/tmp/')) and path not in system.readonly
+                and not any(part.lower().endswith('.app') for part in path.split('/')))
+
+    def _mkdir(self, system, path, parents, error):
+        """Stage every component before updating the guest-only directory index."""
+        pending = []
+        current = path
+        code = 0
+        if current in system.dirs and not parents:
+            code = 516
+        while current not in system.dirs:
+            if (current in system.files or current in system.readonly
+                    or (current == DB and self.db is not None)):
+                code = 516
+                break
+            if not self._writable(system, current):
+                code = 513
+                break
+            if pending and not parents:
+                code = 4
+                break
+            pending.append(current)
+            current = posixpath.dirname(current)
+        if code:
+            if error:
+                self._write(error, self._new('NSError', dict(domain='NSCocoaErrorDomain',
+                                                              path=path, code=code), True))
+            return 0
+        system.dirs.update(pending)
+        return 1
 
     def _url(self, address):
         return self._path(self.vm.handle(self._read(address), 'NSURL'))
@@ -594,10 +630,57 @@ class Foundation:
                 folder = path in system.dirs
                 if op.endswith('isDirectory:') and b:
                     self._write(b, int(folder), 'B')
-                return int(folder or path in system.files or path in system.readonly)
+                return int(folder or path in system.files or path in system.readonly
+                           or (path == DB and self.db is not None))
+            if op in ('createDirectoryAtURL:withIntermediateDirectories:attributes:error:',
+                      'createDirectoryAtPath:withIntermediateDirectories:attributes:error:'):
+                if c:
+                    return NotImplemented
+                path = self._path(vm.handle(a, 'NSURL' if 'AtURL:' in op else 'NSString'))
+                return self._mkdir(system, path, bool(b), d)
+            if op in ('contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:',
+                      'contentsOfDirectoryAtPath:error:'):
+                urls = op.startswith('contentsOfDirectoryAtURL:')
+                if urls and (b or c):
+                    return NotImplemented
+                folder = self._path(vm.handle(a, 'NSURL' if urls else 'NSString'))
+                if folder not in system.dirs:
+                    error = d if urls else b
+                    if error:
+                        self._write(error, self._new('NSError', dict(domain='NSCocoaErrorDomain',
+                                                                      path=folder, code=260), True))
+                    return 0
+                names = system.dirs.union(system.files, system.readonly)
+                if self.db is not None:
+                    names.add(DB)
+                children = sorted(path for path in names if path != folder and posixpath.dirname(path) == folder)
+                items = (self._new('NSURL', path) if urls else self._new('NSString', posixpath.basename(path))
+                         for path in children)
+                return vm.autorelease(vm.objc.array_taking_ownership(items))
             if op == 'contentsAtPath:':
                 data = self._file(self._path(vm.handle(a, 'NSString')))
                 return self._new('NSData', data, True) if data is not None else 0
+            if op in ('copyItemAtPath:toPath:error:', 'copyItemAtURL:toURL:error:'):
+                kind = 'NSURL' if 'AtURL:' in op else 'NSString'
+                src, dst = (self._path(vm.handle(ptr, kind)) for ptr in (a, b))
+                if src in system.dirs:
+                    return NotImplemented
+                if not self._writable(system, dst):
+                    code = 513
+                elif dst in system.files or dst in system.dirs or (dst == DB and self.db is not None):
+                    code = 516
+                elif posixpath.dirname(dst) not in system.dirs:
+                    code = 4
+                else:
+                    data = self._file(src)
+                    if data is not None:
+                        system.files[dst] = bytes(data)
+                        return 1
+                    code = 260
+                if c:
+                    self._write(c, self._new('NSError', dict(domain='NSCocoaErrorDomain',
+                                                              path=src if code == 260 else dst, code=code), True))
+                return 0
             if op != 'URLsForDirectory:inDomains:':
                 return NotImplemented
         if op == 'URLsForDirectory:inDomains:' and (a, b) == (14, 1):

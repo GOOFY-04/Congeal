@@ -399,6 +399,36 @@ class SwiftABI:
         fn.argtypes=[ct.c_uint64]*len(args)
         fn.restype=ct.c_uint64
         return fn(*args)
+    def string_slot(self,p,key):
+        """Claim a linear-probed bucket with the same seed and bytes as Swift.String.hash."""
+        mask=(1<<self.get(p+32,'B'))-1
+        raw=unicodedata.normalize('NFC',key).encode()+b'\xff'
+        buf=ct.create_string_buffer(raw)
+        start=ct.addressof(buf)
+        i=self.hashfn('$ss6HasherV5_hash4seed5bytesS2i_SWtFZ',self.get(p+40),start,start+len(raw))&mask
+        while self.get(p+64+i//8,'B')&(1<<(i%8)):i=(i+1)&mask
+        self.put(p+64+i//8,'B',self.get(p+64+i//8,'B')|(1<<(i%8)))
+        self.put(self.get(p+48)+i*16,'QQ',*self.string(key))
+        return i
+    def bridge_dictionary(self,source,keys,values):
+        items=self.vm.handle(source,'NSDictionary') if source else {}
+        if not items:return self.empty['dictionary']
+        if self.types.get(keys)!='SS' or self.types.get(values)!='SS':
+            raise NotImplementedError('unsupported NSDictionary bridge types')
+        require(len(items)<=4096,'too many bridged string pairs')
+        strings={}
+        for k,v in items.items():
+            if type(v)==int:v=self.vm.kit.string(v)
+            require(type(k)==type(v)==str,'expected string dictionary')
+            canonical=unicodedata.normalize('NFC',k)
+            require(canonical not in strings,'duplicate Swift.String key')
+            strings[canonical]=(k,v)
+        p=self.dictionary(self.meta(DICT+'ySSSSG'),len(strings))
+        for k,v in strings.values():
+            i=self.string_slot(p,k)
+            self.put(self.get(p+56)+i*16,'QQ',*self.string(v))
+        self.put(p+16,'Q',len(strings))
+        return p
     def store_any(self,ptr,value,depth=0):
         # Inline Swift.Any for the JSON scalar and dictionary types used
         # by NSJSONSerialization. Populate Swift's native hash buckets so
@@ -426,15 +456,8 @@ class SwiftABI:
             require(len(value)<=4096,'too many JSON keys')
             p=self.dictionary(self.meta(DICT+'ySSypG'),len(value))
             self.put(ptr,'4Q',p,0,0,self.meta('SDySSypG'))
-            mask=(1<<self.get(p+32,'B'))-1
             for key,child in value.items():
-                raw=unicodedata.normalize('NFC',key).encode()+b'\xff'
-                buf=ct.create_string_buffer(raw)
-                start=ct.addressof(buf)
-                i=self.hashfn('$ss6HasherV5_hash4seed5bytesS2i_SWtFZ',self.get(p+40),start,start+len(raw))&mask
-                while self.get(p+64+i//8,'B')&(1<<(i%8)):i=(i+1)&mask
-                self.put(p+64+i//8,'B',self.get(p+64+i//8,'B')|(1<<(i%8)))
-                self.put(self.get(p+48)+i*16,'QQ',*self.string(key))
+                i=self.string_slot(p,key)
                 self.store_any(self.get(p+56)+i*32,child,depth+1)
             self.put(p+16,'Q',len(value))
         else:raise NotImplementedError('unsupported JSON type '+type(value).__name__)
@@ -860,8 +883,7 @@ class SwiftABI:
         if name.startswith('$sSS10FoundationE19_bridge'):return vm.kit.from_swift(a,b)
         if name.startswith('$sSS10FoundationE36_'):return self.pair(*vm.kit.to_swift(a))
         if name.startswith('$sSD10FoundationE36_'):
-            if a and vm.handle(a,'NSDictionary'):raise NotImplementedError('non-empty NSDictionary')
-            return self.empty['dictionary']
+            return self.bridge_dictionary(a,b,c)
         if name=='$s10Foundation12NotificationVMa':return self.pair(self.meta(N),0)
         if name=='$s10Foundation6LocaleVMa':return self.pair(self.meta('10Foundation6LocaleV'),0)
         if name.startswith('$s10Foundation12NotificationV36_'):

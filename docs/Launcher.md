@@ -115,6 +115,10 @@ The launcher resolves up to 16 ARM64 libraries before entering the application. 
 
 Bindings use the library ordinal in each importing image. An install name must match its provider. The loader rejects conflicting providers and cycles. Constructors run once per image, dependencies first. `dlopen` and `dlsym` can refer to loaded images. They do not scan the host for additional code. Discovery reports `linkedLibraries`, `transitiveLibraries`, `libraryInitializers` and Metal imports across the loaded images. Execution reports include full-file SHA-256 digests in discovery order.
 
+## Guest environment and files
+
+The guest environment returned by `NSProcessInfo` uses the same virtual values as `getenv`. Swift can bridge string dictionaries with normalized key hashing and linear probing. Foundation directory creation, file copies and listings use the in-memory filesystem shared by the guest parent and child. Copying an indexed app resource into guest storage leaves the original file unchanged. The bridge supports single files, a subset of directory options and the guest's existing in-memory database adapter. These changes do not persist when the launcher exits.
+
 ## Runtime MSL options
 
 The Windows compiler path accepts [preprocessorMacros](https://developer.apple.com/documentation/metal/mtlcompileoptions/preprocessormacros) with identifier keys and string or finite number values. A request can include up to 128 definitions, 8,192 argument characters in total and 512 printable ASCII characters per replacement. A trailing backslash is unsupported. The bridge copies the dictionary when assigned, supplies each definition as one compiler argument and keeps the original source bytes. Definitions are sorted for reproducible memory and disk cache keys. The report counts requests with definitions in `macroRequests`. The application test changes a numeric macro, restores it, and checks both the GPU output and the request hashes.

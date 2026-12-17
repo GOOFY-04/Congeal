@@ -377,7 +377,7 @@ class Launcher:
             if parent:
                 system.files = parent.files
                 system.env = parent.env.copy()
-                system.dirs.update(parent.dirs)
+                system.dirs = parent.dirs
             vm = open_guest(program.files[path], system, libraries=libraries, image=image,
                             frameworks=True, gpu=options.gpu, backend=options.backend, timeout=options.timeout,
                             deadline=self.deadline, msl_ceiling=0x20003 if options.msl23 else None,
