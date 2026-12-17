@@ -17,7 +17,8 @@
     "ordered": "afa0165f939b5337a59b0df8be4ed55f9ae64ca64ba3f0555d6e906269839a40",
     "fcvt": "8361371285abb3ac752499c25a9c1e541ee2e0f9870d03c7a8c19026b3a9e672",
     "norm2": "555f4e1b274c88909ac1db24ba6be4de8d32cf9d774f58a80bab7f82b05a0473",
-    "cv3": "6030f23e1787f9d9b1a55c1c83b796b3b1b75d278dfb5e1bcb32edc3beb7ec2d"
+    "cv3": "6030f23e1787f9d9b1a55c1c83b796b3b1b75d278dfb5e1bcb32edc3beb7ec2d",
+    "dataPages": "e02f3f35ae49797bb19dc408871203b8167f92b10ccb2f69db3904308479ca5e"
   },
   "packages": {
     "6.7.1": {
@@ -4487,6 +4488,370 @@
         "checkpointCapacity": 524288
       },
       "gridDispatchesRecorded": 34550
+    },
+    {
+      "engine": "dataPages",
+      "runtimeRevision": "021e2b048e81656bdb504011e05bbc01c942a050",
+      "version": "6.7.1",
+      "outcome": "workloads-complete-offline",
+      "reachedResults": true,
+      "deniedNetworkCalls": 1,
+      "guestExitCode": 255,
+      "score": null,
+      "elapsedSeconds": 218.985,
+      "backendSha256": "7f10688a5faad678230346739b18631a104c463b2385685fe4abfcf1e6f74800",
+      "nativeImportsSha256": "cb756afec34a848b9201a44be59d1fe757ee761c744dd14250a04072ea87cbba",
+      "cpuPlacement": {
+        "requested": true,
+        "status": "selected",
+        "selected": 16
+      },
+      "readbackCapture": {
+        "files": 96,
+        "bytes": 75248812,
+        "duplicates": 484,
+        "oversized": 80,
+        "skipped": 0,
+        "maxBufferBytes": 4194304,
+        "maxFiles": 4096,
+        "maxBytes": 134217728
+      },
+      "inlineSliceClock": true,
+      "guestBlockVisits": 3200844801,
+      "backendSeconds": 21.807551,
+      "sleepSeconds": 45.0,
+      "submissions": 6306,
+      "backendBatches": 10866,
+      "gpuNanoseconds": 14712991040,
+      "gpuTimedBatches": 10866,
+      "dispatches": 34550,
+      "directInvocations": 154025088347,
+      "indirectGridDispatches": 0,
+      "cpuEncodedIndirectDispatches": 0,
+      "computePipelines": 3362,
+      "pipelineFailures": 0,
+      "mslVersions": {
+        "2.3": 896
+      },
+      "acceptedLibraries": 896,
+      "distinctSources": 12,
+      "diskCacheHits": 12,
+      "versionFallbacks": 0,
+      "fileLibraries": 0,
+      "macroRequests": 0,
+      "managedUploadBytes": 7069917348,
+      "managedReadbackBytes": 4535078080,
+      "hashedBuffers": 660,
+      "managedSha256": "9f92e1249d86b3cc603393e74165abf6f9abf5c78ef878d9c810a2d755527a5c",
+      "digestRecords": false,
+      "nativeMathCalls": 46496,
+      "nativeAllocatorCalls": 240631,
+      "metalEvents": 0,
+      "eventSignals": 0,
+      "eventWaits": 0,
+      "linearTextures": 0,
+      "linearSynchronizations": 0,
+      "inheritLinearStorage": false,
+      "linearStorageOverrides": 0,
+      "linearStorageOverrideSources": {
+        "default": 0,
+        "storageMode": 0,
+        "resourceOptions": 0
+      },
+      "linearWritesBytes": 0,
+      "linearReadsBytes": 0,
+      "peakBufferBytes": 501377024,
+      "peakLargeAllocationBytes": 0,
+      "managedTextures": 0,
+      "synchronizedTextures": 0,
+      "managedTextureReadbackBytes": 0,
+      "peakTextureStagingBytes": 0,
+      "largestLargeRequestBytes": 0,
+      "largeAllocationFailures": 0,
+      "nativeObjCCalls": 783570,
+      "computeCacheSize": 128,
+      "computeCacheHits": 2385,
+      "computeCacheEvictions": 924,
+      "idleComputePipelines": 53,
+      "dataLibraries": 0,
+      "activeCommandBuffers": 0,
+      "liveBlockCopies": 0,
+      "debugGroups": 0,
+      "debugSignposts": 0,
+      "peakDebugDepth": 0,
+      "liveBlockByrefs": 0,
+      "compilationCallbacks": 0,
+      "pendingCompilationCallbacks": 0,
+      "dispatchQueueJobs": 0,
+      "pendingDispatchJobs": 0,
+      "dispatchApplyIterations": 0,
+      "hostThreadNanoseconds": 150625000000,
+      "allocatorImports": 240631,
+      "reusedAllocationBytes": 307092000,
+      "gridRunLimit": 524288,
+      "workloads": [
+        {
+          "workload": "Background Blur",
+          "dispatches": 8246,
+          "directInvocations": 4565836214,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 15.719,
+          "backendSeconds": 3.568912,
+          "sleepSeconds": 5.0,
+          "backendBatches": 1458,
+          "linearTextures": 0,
+          "computePipelines": 395,
+          "guestBlockVisits": 14230021,
+          "gpuTimedBatches": 1458,
+          "gpuNanoseconds": 1291068768,
+          "hostThreadNanoseconds": 7453125000,
+          "allocatorImports": 42912,
+          "reusedAllocationBytes": 5987028,
+          "nativeMathCalls": 113,
+          "nativeAllocatorCalls": 42912,
+          "nativeObjCCalls": 183786,
+          "hashedBuffers": 20,
+          "submissions": 1458,
+          "profileSamples": 630,
+          "profileDropped": 0,
+          "topBlockSamples": 21,
+          "cpuSamples": {
+            "highest": 630,
+            "other": 0,
+            "unknown": 0
+          }
+        },
+        {
+          "workload": "Face Detection",
+          "dispatches": 8594,
+          "directInvocations": 12151345811,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 26.078,
+          "backendSeconds": 3.617391,
+          "sleepSeconds": 5.0,
+          "backendBatches": 1614,
+          "linearTextures": 0,
+          "computePipelines": 483,
+          "guestBlockVisits": 95462879,
+          "gpuTimedBatches": 1614,
+          "gpuNanoseconds": 1930223072,
+          "hostThreadNanoseconds": 17468750000,
+          "allocatorImports": 67847,
+          "reusedAllocationBytes": 16466467,
+          "nativeMathCalls": 33600,
+          "nativeAllocatorCalls": 67847,
+          "nativeObjCCalls": 195981,
+          "hashedBuffers": 60,
+          "submissions": 1402,
+          "profileSamples": 1341,
+          "profileDropped": 0,
+          "topBlockSamples": 174,
+          "cpuSamples": {
+            "highest": 1341,
+            "other": 0,
+            "unknown": 0
+          }
+        },
+        {
+          "workload": "Horizon Detection",
+          "dispatches": 3043,
+          "directInvocations": 61480396283,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 36.25,
+          "backendSeconds": 4.406386,
+          "sleepSeconds": 5.0,
+          "backendBatches": 2801,
+          "linearTextures": 0,
+          "computePipelines": 132,
+          "guestBlockVisits": 642754210,
+          "gpuTimedBatches": 2801,
+          "gpuNanoseconds": 3335772704,
+          "hostThreadNanoseconds": 26734375000,
+          "allocatorImports": 4946,
+          "reusedAllocationBytes": 36365041,
+          "nativeMathCalls": 0,
+          "nativeAllocatorCalls": 4946,
+          "nativeObjCCalls": 63520,
+          "hashedBuffers": 60,
+          "submissions": 721,
+          "profileSamples": 2043,
+          "profileDropped": 0,
+          "topBlockSamples": 524,
+          "cpuSamples": {
+            "highest": 2043,
+            "other": 0,
+            "unknown": 0
+          }
+        },
+        {
+          "workload": "Edge Detection",
+          "dispatches": 1981,
+          "directInvocations": 46703155221,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 17.781,
+          "backendSeconds": 2.752158,
+          "sleepSeconds": 5.0,
+          "backendBatches": 2001,
+          "linearTextures": 0,
+          "computePipelines": 27,
+          "guestBlockVisits": 430965969,
+          "gpuTimedBatches": 2001,
+          "gpuNanoseconds": 1989476704,
+          "hostThreadNanoseconds": 10156250000,
+          "allocatorImports": 2749,
+          "reusedAllocationBytes": 227034642,
+          "nativeMathCalls": 0,
+          "nativeAllocatorCalls": 2749,
+          "nativeObjCCalls": 37779,
+          "hashedBuffers": 20,
+          "submissions": 421,
+          "profileSamples": 767,
+          "profileDropped": 0,
+          "topBlockSamples": 78,
+          "cpuSamples": {
+            "highest": 767,
+            "other": 0,
+            "unknown": 0
+          }
+        },
+        {
+          "workload": "Gaussian Blur",
+          "dispatches": 682,
+          "directInvocations": 15246499882,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 35.266,
+          "backendSeconds": 3.680447,
+          "sleepSeconds": 5.0,
+          "backendBatches": 681,
+          "linearTextures": 0,
+          "computePipelines": 44,
+          "guestBlockVisits": 475025311,
+          "gpuTimedBatches": 681,
+          "gpuNanoseconds": 3325686784,
+          "hostThreadNanoseconds": 26515625000,
+          "allocatorImports": 1855,
+          "reusedAllocationBytes": 6747332,
+          "nativeMathCalls": 75,
+          "nativeAllocatorCalls": 1855,
+          "nativeObjCCalls": 14958,
+          "hashedBuffers": 20,
+          "submissions": 181,
+          "profileSamples": 2175,
+          "profileDropped": 0,
+          "topBlockSamples": 558,
+          "cpuSamples": {
+            "highest": 2175,
+            "other": 0,
+            "unknown": 0
+          }
+        },
+        {
+          "workload": "Feature Matching",
+          "dispatches": 6399,
+          "directInvocations": 11062370671,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 47.859,
+          "backendSeconds": 1.983384,
+          "sleepSeconds": 5.0,
+          "backendBatches": 1977,
+          "linearTextures": 0,
+          "computePipelines": 2168,
+          "guestBlockVisits": 150980540,
+          "gpuTimedBatches": 1977,
+          "gpuNanoseconds": 1248999712,
+          "hostThreadNanoseconds": 40640625000,
+          "allocatorImports": 51700,
+          "reusedAllocationBytes": 10320675,
+          "nativeMathCalls": 8289,
+          "nativeAllocatorCalls": 51700,
+          "nativeObjCCalls": 150518,
+          "hashedBuffers": 440,
+          "submissions": 1861,
+          "profileSamples": 3590,
+          "profileDropped": 0,
+          "topBlockSamples": 2013,
+          "cpuSamples": {
+            "highest": 3590,
+            "other": 0,
+            "unknown": 0
+          }
+        },
+        {
+          "workload": "Stereo Matching",
+          "dispatches": 863,
+          "directInvocations": 149479743,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 17.0,
+          "backendSeconds": 0.463626,
+          "sleepSeconds": 5.0,
+          "backendBatches": 181,
+          "linearTextures": 0,
+          "computePipelines": 65,
+          "guestBlockVisits": 1228898899,
+          "gpuTimedBatches": 181,
+          "gpuNanoseconds": 376720128,
+          "hostThreadNanoseconds": 11546875000,
+          "allocatorImports": 2458,
+          "reusedAllocationBytes": 1698096,
+          "nativeMathCalls": 0,
+          "nativeAllocatorCalls": 2458,
+          "nativeObjCCalls": 22209,
+          "hashedBuffers": 20,
+          "submissions": 181,
+          "profileSamples": 1147,
+          "profileDropped": 0,
+          "topBlockSamples": 181,
+          "cpuSamples": {
+            "highest": 1147,
+            "other": 0,
+            "unknown": 0
+          }
+        },
+        {
+          "workload": "Particle Physics",
+          "dispatches": 4742,
+          "directInvocations": 2666004522,
+          "indirectGridDispatches": 0,
+          "elapsedSeconds": 10.5,
+          "backendSeconds": 1.335247,
+          "sleepSeconds": 5.0,
+          "backendBatches": 153,
+          "linearTextures": 0,
+          "computePipelines": 48,
+          "guestBlockVisits": 15296275,
+          "gpuTimedBatches": 153,
+          "gpuNanoseconds": 1215043168,
+          "hostThreadNanoseconds": 4109375000,
+          "allocatorImports": 36273,
+          "reusedAllocationBytes": 1803672,
+          "nativeMathCalls": 1,
+          "nativeAllocatorCalls": 36273,
+          "nativeObjCCalls": 114746,
+          "hashedBuffers": 20,
+          "submissions": 81,
+          "profileSamples": 327,
+          "profileDropped": 0,
+          "topBlockSamples": 9,
+          "cpuSamples": {
+            "highest": 327,
+            "other": 0,
+            "unknown": 0
+          }
+        }
+      ],
+      "profile": {
+        "samples": 12541,
+        "dropped": 0,
+        "unmapped": 922,
+        "intervalMilliseconds": 10,
+        "cpuSamples": {
+          "highest": 12541,
+          "other": 0,
+          "unknown": 0
+        },
+        "checkpointCapacity": 524288
+      },
+      "gridDispatchesRecorded": 34550
     }
   ],
   "comparison671": {
@@ -6869,5 +7234,335 @@
         "larger": 0
       }
     }
-  }
+  },
+  "comparison671Pages": {
+    "runs": [16, 17],
+    "readbackDigestMatches": false,
+    "totals": {
+      "uploads": [3291, 3291],
+      "readbacks": [560, 660],
+      "grids": [5512, 6066],
+      "inline": [3699, 3699],
+      "extents": [5519, 6066],
+      "groups": [5512, 6066],
+      "functions": [6066, 6066],
+      "constants": [6066, 6066],
+      "limits": [6066, 6066],
+      "threads": [5792, 6066],
+      "bindings": [6066, 6066]
+    },
+    "gridChanges": {
+      "equal": 26276,
+      "groupOnly": 5320,
+      "extentOnly": 0,
+      "both": 2954,
+      "indirect": 0
+    },
+    "workloads": [
+      {
+        "workload": "Background Blur",
+        "dispatches": 8246,
+        "uploads": [374, 374],
+        "readbacks": [20, 20],
+        "grids": [1262, 1438],
+        "inline": [1064, 1064],
+        "extents": [1262, 1438],
+        "groups": [1262, 1438],
+        "functions": [1438, 1438],
+        "constants": [1438, 1438],
+        "limits": [1438, 1438],
+        "threads": [1364, 1438],
+        "bindings": [1438, 1438],
+        "gridChanges": {
+          "equal": 5470,
+          "groupOnly": 1942,
+          "extentOnly": 0,
+          "both": 834,
+          "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
+        }
+      },
+      {
+        "workload": "Face Detection",
+        "dispatches": 8594,
+        "uploads": [467, 467],
+        "readbacks": [60, 60],
+        "grids": [1129, 1342],
+        "inline": [875, 875],
+        "extents": [1136, 1342],
+        "groups": [1129, 1342],
+        "functions": [1342, 1342],
+        "constants": [1342, 1342],
+        "limits": [1342, 1342],
+        "threads": [1250, 1342],
+        "bindings": [1342, 1342],
+        "gridChanges": {
+          "equal": 4681,
+          "groupOnly": 2681,
+          "extentOnly": 0,
+          "both": 1232,
+          "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 40,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
+        }
+      },
+      {
+        "workload": "Horizon Detection",
+        "dispatches": 3043,
+        "uploads": [123, 123],
+        "readbacks": [20, 60],
+        "grids": [621, 661],
+        "inline": [580, 580],
+        "extents": [621, 661],
+        "groups": [621, 661],
+        "functions": [661, 661],
+        "constants": [661, 661],
+        "limits": [661, 661],
+        "threads": [641, 661],
+        "bindings": [661, 661],
+        "gridChanges": {
+          "equal": 2823,
+          "groupOnly": 120,
+          "extentOnly": 0,
+          "both": 100,
+          "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 20,
+          "differentWithoutUploadsOrDispatches": 20,
+          "differentWithChangedInputs": 20,
+          "changedFields": {
+            "extents": 20,
+            "grid": 20,
+            "groups": 20,
+            "threads": 20
+          }
+        }
+      },
+      {
+        "workload": "Edge Detection",
+        "dispatches": 1981,
+        "uploads": [21, 21],
+        "readbacks": [20, 20],
+        "grids": [381, 401],
+        "inline": [380, 380],
+        "extents": [381, 401],
+        "groups": [381, 401],
+        "functions": [401, 401],
+        "constants": [401, 401],
+        "limits": [401, 401],
+        "threads": [381, 401],
+        "bindings": [401, 401],
+        "gridChanges": {
+          "equal": 1861,
+          "groupOnly": 20,
+          "extentOnly": 0,
+          "both": 100,
+          "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
+        }
+      },
+      {
+        "workload": "Gaussian Blur",
+        "dispatches": 682,
+        "uploads": [42, 42],
+        "readbacks": [20, 20],
+        "grids": [141, 161],
+        "inline": [140, 140],
+        "extents": [141, 161],
+        "groups": [141, 161],
+        "functions": [161, 161],
+        "constants": [161, 161],
+        "limits": [161, 161],
+        "threads": [141, 161],
+        "bindings": [161, 161],
+        "gridChanges": {
+          "equal": 642,
+          "groupOnly": 0,
+          "extentOnly": 0,
+          "both": 40,
+          "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
+        }
+      },
+      {
+        "workload": "Feature Matching",
+        "dispatches": 6399,
+        "uploads": [2159, 2159],
+        "readbacks": [380, 440],
+        "grids": [1776, 1841],
+        "inline": [480, 480],
+        "extents": [1776, 1841],
+        "groups": [1776, 1841],
+        "functions": [1841, 1841],
+        "constants": [1841, 1841],
+        "limits": [1841, 1841],
+        "threads": [1793, 1841],
+        "bindings": [1841, 1841],
+        "gridChanges": {
+          "equal": 5374,
+          "groupOnly": 377,
+          "extentOnly": 0,
+          "both": 648,
+          "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 60,
+          "changedFields": {
+            "extents": 60,
+            "grid": 60,
+            "groups": 60,
+            "threads": 60
+          }
+        }
+      },
+      {
+        "workload": "Stereo Matching",
+        "dispatches": 863,
+        "uploads": [63, 63],
+        "readbacks": [20, 20],
+        "grids": [141, 161],
+        "inline": [140, 140],
+        "extents": [141, 161],
+        "groups": [141, 161],
+        "functions": [161, 161],
+        "constants": [161, 161],
+        "limits": [161, 161],
+        "threads": [161, 161],
+        "bindings": [161, 161],
+        "gridChanges": {
+          "equal": 683,
+          "groupOnly": 180,
+          "extentOnly": 0,
+          "both": 0,
+          "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
+        }
+      },
+      {
+        "workload": "Particle Physics",
+        "dispatches": 4742,
+        "uploads": [42, 42],
+        "readbacks": [20, 20],
+        "grids": [61, 61],
+        "inline": [40, 40],
+        "extents": [61, 61],
+        "groups": [61, 61],
+        "functions": [61, 61],
+        "constants": [61, 61],
+        "limits": [61, 61],
+        "threads": [61, 61],
+        "bindings": [61, 61],
+        "gridChanges": {
+          "equal": 4742,
+          "groupOnly": 0,
+          "extentOnly": 0,
+          "both": 0,
+          "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 20,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
+        }
+      }
+    ]
+  },
+  "horizonComparisons": [
+    {
+      "runs": [15, 16],
+      "captures": [
+        {
+          "groups": [429, 2],
+          "threadsPerGroup": [32, 16],
+          "countRange": [40, 40],
+          "trailingNonzeroRange": [15200, 15200],
+          "distinctPrefixes": 20,
+          "distinctTails": 1,
+          "stablePrefixMultiset": true
+        },
+        {
+          "groups": [429, 11],
+          "threadsPerGroup": [32, 2],
+          "countRange": [59, 59],
+          "trailingNonzeroRange": [15181, 15181],
+          "distinctPrefixes": 20,
+          "distinctTails": 1,
+          "stablePrefixMultiset": true
+        }
+      ],
+      "commonActiveRange": [40, 40],
+      "identicalActive": 0,
+      "repetitions": 20
+    },
+    {
+      "runs": [16, 17],
+      "captures": [
+        {
+          "groups": [429, 11],
+          "threadsPerGroup": [32, 2],
+          "countRange": [59, 59],
+          "trailingNonzeroRange": [15181, 15181],
+          "distinctPrefixes": 20,
+          "distinctTails": 1,
+          "stablePrefixMultiset": true
+        },
+        {
+          "groups": [215, 21],
+          "threadsPerGroup": [64, 1],
+          "countRange": [50, 50],
+          "trailingNonzeroRange": [15190, 15190],
+          "distinctPrefixes": 20,
+          "distinctTails": 1,
+          "stablePrefixMultiset": true
+        }
+      ],
+      "commonActiveRange": [43, 43],
+      "identicalActive": 0,
+      "repetitions": 20
+    }
+  ]
 }

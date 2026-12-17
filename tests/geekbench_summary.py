@@ -6,12 +6,12 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT/'tests'))
-from geekbench import INPUTS, PARENT, WORKLOADS, check
 sys.path.insert(0, str(ROOT/'pebble-lab/darwin'))
-from readback import record_widths
-from verify_geekbench import HOST_COUNTS, check_compute_cache
-from verify_cpu import check_placement
+sys.path.insert(0, str(ROOT/'tests'))
+from geekbench import INPUTS, PARENT, WORKLOADS, check  # noqa: E402
+from readback import record_widths  # noqa: E402
+from verify_geekbench import HOST_COUNTS, check_compute_cache  # noqa: E402
+from verify_cpu import check_placement  # noqa: E402
 
 
 def digest(value):
@@ -157,6 +157,53 @@ def verify_layouts(doc, markdown):
           'unexpected layout details')
 
 
+def verify_counted_outputs(doc, markdown):
+    measured = doc['comparison671Pages']
+    runs = doc['runs']
+    verify_comparison(measured, runs, timed=True, cross_revision=True)
+    previous, updated = (runs[i] for i in measured['runs'])
+    check(previous['version'] == '6.7.1' and previous['engine'] != updated['engine']
+          and previous['backendSha256'] == updated['backendSha256']
+          and previous['nativeImportsSha256'] == updated['nativeImportsSha256']
+          and previous['computeCacheSize'] == updated['computeCacheSize'] == 128
+          and previous['computeCacheHits'] == updated['computeCacheHits']
+          and all(r['gridDispatchesRecorded'] == r['dispatches'] and
+                  r['gpuTimedBatches'] == r['backendBatches'] > 0 for r in (previous, updated)),
+          'mismatched 6.7.1 engine comparison')
+    check(measured['totals']['readbacks'] == [560, 660] and '560/660' in markdown
+          and f"{100*(1-updated['elapsedSeconds']/previous['elapsedSeconds']):.1f}% less" in markdown,
+          'incorrect page timing or raw totals')
+    pairs = doc['horizonComparisons']
+    check(len(pairs) >= 2 and pairs[0]['runs'] == doc['comparison671Captured']['runs']
+          and pairs[1]['runs'] == measured['runs'], 'unexpected counted comparisons')
+    seen = {}
+    for pair in pairs:
+        n = pair['repetitions']
+        low, high = pair['commonActiveRange']
+        check(n == 20 and len(pair['captures']) == len(pair['runs']) == 2
+              and 0 <= low == high and len(set(pair['runs'])) == 2, 'invalid horizon pair')
+        lengths = []
+        for i, capture in zip(pair['runs'], pair['captures'], strict=True):
+            check(type(i) is int and 0 <= i < len(runs) and seen.setdefault(i, capture) == capture,
+                  'inconsistent capture identity')
+            r = runs[i]
+            a, b = capture['groups']
+            x, y = capture['threadsPerGroup']
+            length, end = capture['countRange']
+            unused, last = capture['trailingNonzeroRange']
+            check(all(type(v) is int and v > 0 for v in (x, y, a, b))
+                  and x*y <= 1024 and length == end and 0 <= high <= length <= a*b
+                  and 0 <= unused == last and length + unused <= 3457440//12
+                  and capture['distinctPrefixes'] == n and capture['distinctTails'] == 1
+                  and capture['stablePrefixMultiset'] is True and r['readbackCapture']['skipped'] == 0,
+                  'invalid active record comparison')
+            lengths.append(length)
+            line = (f"| {i} | {r['elapsedSeconds']:,.3f} | {r['hostThreadNanoseconds']/1e9:,.3f} | "
+                    f"{r['gpuNanoseconds']/1e9:.3f} | {a} × {b} | {x} × {y} | {length} | {unused:,} |")
+            check(line in markdown, 'counted output table mismatch')
+        check(pair['identicalActive'] == (n if lengths == [high, high] else 0), 'wrong overlap')
+
+
 def verify_public(doc, markdown):
     check(doc['schema'] == 2 and doc['backend'] == 'Vulkan' and doc['guestNetwork'] is False
           and doc['score'] is None, 'wrong coverage summary mode')
@@ -235,6 +282,7 @@ def verify_public(doc, markdown):
         check(0 <= overrides <= run['linearTextures'] and (not overrides or run['inheritLinearStorage']),
               'invalid texture policy')
     verify_layouts(doc, markdown)
+    verify_counted_outputs(doc, markdown)
     verify_comparison(doc['comparison671'], runs, timed=False)
     verify_comparison(doc['comparison671Timed'], runs, timed=True)
     for name in ('comparison712Timed', 'comparison671Profile', 'comparison671Norm', 'comparison712Norm'):

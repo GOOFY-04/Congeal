@@ -386,6 +386,26 @@ To repeat this comparison, run the original 6.7.1 command twice, adding `--grid-
 python -I -B tests/geekbench_readbacks.py $app target/first.json target/first-private target/second.json target/second-private --engine $engineDll --native-bridge $bridgeDll
 ```
 
+### ARM64 data pages and counted outputs on 6.7.1
+
+Revision `021e2b0` ran the same eight workloads with the updated CPU engine. It took **218.985 seconds** end to end, 45.1% less than run 16. The emulation thread used 150.625 CPU seconds, down from 320.031. Both runs used the same Vulkan library, native import bridge, compute cache limit and readback capture settings. Host conditions, guest tuning decisions and other CPU engine changes can affect the difference. All timings include the offline result path, with no official score.
+
+| Run | Wall s | Worker CPU s | GPU s | Final Horizon groups | Threads per group | Candidate active lines | Nonzero tail records |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 15 | 401.672 | 320.375 | 15.574 | 429 × 2 | 32 × 16 | 40 | 15,200 |
+| 16 | 398.953 | 320.031 | 15.401 | 429 × 11 | 32 × 2 | 59 | 15,181 |
+| 17 | 218.985 | 150.625 | 14.713 | 215 × 21 | 64 × 1 | 50 | 15,190 |
+
+Runs 16 and 17 matched all 3,291 uploads and 6,066 function sequences. Grid shapes matched on 26,276 dispatches. A further 5,320 changed only group size and 2,954 changed both extent and group size. The strict check still fails. The raw match count was 560/660 across the eight workloads.
+
+The final Horizon reduction chooses a candidate per threadgroup and can append a 12-byte result through an atomic counter. The [counted output probe](../tests/horizon_readbacks.py) uses the preceding four-byte readback as a candidate count. The 15,240 nonzero slots in the full buffer include a nonzero tail beyond that count. Within each run, all 20 prefixes differed in order but agreed as multisets, and the tail stayed byte-identical. Runs 15 and 16 shared 40 candidate records. Runs 16 and 17 shared 43. Different threadgroup partitions can select different winners. This evidence cannot determine native Metal parity or the significance of unused bytes.
+
+To verify a pair of saved captures with different engines, pass both DLLs. The probe checks the hashes and the final 2D group geometry for all 20 repetitions. Use `--check-published` only for the exact recorded files in the listed order.
+
+```powershell
+python -I -B tests/horizon_readbacks.py $app target/first.json target/first-private target/second.json target/second-private --engine $engineDll --second-engine $otherEngineDll --native-bridge $bridgeDll
+```
+
 ### Worker CPU time on 7.1.2
 
 Revision `a1eed67` completed 347,183 dispatches in **6,678.891 seconds** with the native import bridge, performance-core preference, the 128-entry pipeline cache and one linear storage override. The worker thread used 6,321.8125 seconds of CPU time. Its 23,517 timed GPU batches totaled 111.959 seconds within 147.549 seconds of synchronous backend time. The trace covers all dispatches. It recorded 3,238 cache hits across 6,821 compute pipeline requests.
