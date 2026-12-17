@@ -111,12 +111,14 @@ def patch(root):
     ctx = read(context, 'c5ebcd1fb7c4749047ee9f327c9badf1190beddf8c1bcaa87c3c6801dd55ec18')
     ctx = ctx.replace('    TCGOp *insn_start;', '''    TCGOp *insn_start;
     TCGOp *congeal_data, *congeal_end, *congeal_sum_call;
+    TCGOp *congeal_pair, *congeal_pair_end;
     TCGOp *congeal_reduce_data, *congeal_reduce_tail;
     TCGOp *congeal_half_call;
     uint32_t congeal_half_code;
     uint32_t congeal_sum_code;''')
     t = insert(t, 'aarch64_tr_init_disas_context', '    dc->aarch64 = 1;', '''
     dc->congeal_data = dc->congeal_end = NULL;
+    dc->congeal_pair = dc->congeal_pair_end = NULL;
     dc->congeal_sum_call = NULL;
     dc->congeal_half_call = NULL;
     dc->congeal_reduce_data = dc->congeal_reduce_tail = NULL;''')
@@ -252,6 +254,39 @@ def patch(root):
                 return;
             }
         }''')
+    marker = 'static void disas_simd_indexed('
+    if t.count(marker) != 1:
+        raise SystemExit('unexpected indexed vector decoder')
+    t = t.replace(marker, '''/* A quartet retains four independent destinations and uses one common
+ * vector. Each field holds rd, rm, lane and the FMLS sign. The first
+ * call and its constant stay in the block. Only remove the second call
+ * after all four instructions have passed their normal access checks. */
+static bool congeal_join_index(DisasContext *s, TCGContext *tcg_ctx)
+{
+    uint64_t first = s->congeal_pair->args[1], second = s->congeal_data->args[1];
+    unsigned source = (first >> 5) & 31, maxsz = first >> 37;
+    uint32_t written = 0;
+    if (!maxsz || maxsz > 256 || (maxsz & 15) || maxsz != (second >> 37)) {
+        return false;
+    }
+    uint64_t packed = (UINT64_C(1) << 63) | ((uint64_t)source << 52)
+                      | ((uint64_t)(maxsz >> 4) << 57);
+    for (int i = 0; i < 4; i++) {
+        uint32_t item = ((i < 2 ? first : second) >> ((i & 1) * 18)) & 0x3ffff;
+        unsigned dest = item & 31, scalar = (item >> 10) & 31;
+        if (((item >> 5) & 31) != source ||
+            (written & ((1u << dest) | (1u << source) | (1u << scalar)))) {
+            return false;
+        }
+        written |= 1u << dest;
+        packed |= (uint64_t)(dest | ((item >> 10) << 5)) << (13 * i);
+    }
+    s->congeal_pair->args[1] = packed;
+    tcg_op_remove(tcg_ctx, s->congeal_end);
+    return true;
+}
+
+''' + marker)
     t = insert(t, 'disas_simd_indexed', '    if (is_fp) {\n        fpst = get_fpstatus_ptr', '''    if (!is_scalar && is_fp == 1 && size == MO_32 && !u && (opcode == 1 || opcode == 5)) {
         /* Two independent 4S indexed operations share a helper. Both have
          * already passed decode and FP access checks. Preserve both
@@ -265,17 +300,27 @@ def patch(root):
                 uint32_t prior = s->congeal_data->args[1] & 31;
                 if (prior != rd && prior != rn && prior != rm) {
                     s->congeal_data->args[1] |= (slot << 18) | (UINT64_C(1) << 36);
+                    if (s->congeal_pair && congeal_join_index(s, tcg_ctx)) {
+                        s->congeal_pair = NULL;
+                    } else {
+                        s->congeal_pair = s->congeal_data;
+                        s->congeal_pair_end = s->insn_start;
+                    }
                     s->congeal_data = NULL;
                     return;
                 }
+            }
+            if (QTAILQ_PREV(s->insn_start, link) != s->congeal_pair_end) {
+                s->congeal_pair = NULL;
             }
             uint64_t code = slot | ((uint64_t)vec_full_reg_size(s) << 37);
             TCGv_i64 info = tcg_const_i64(tcg_ctx, code);
             TCGOp *constant = tcg_last_op(tcg_ctx);
             gen_helper_congeal_index_s(tcg_ctx, tcg_ctx->cpu_env, info);
             tcg_temp_free_i64(tcg_ctx, info);
-            s->congeal_data = constant->opc == INDEX_op_movi_i64 ? constant : NULL;
             s->congeal_end = tcg_last_op(tcg_ctx);
+            s->congeal_data = constant->opc == INDEX_op_movi_i64 &&
+                              s->congeal_end->opc == INDEX_op_call ? constant : NULL;
             return;
         }
         TCGv_ptr st = get_fpstatus_ptr(tcg_ctx, false);

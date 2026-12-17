@@ -117,6 +117,26 @@ DUAL = struct.pack('<4I', *(indexed(dst, 10, 11, lane) for lane, dst in enumerat
 DUAL_PROGRAM = DUAL*4 + bytes.fromhex('000400f1 e1fdff54 c0035fd6')
 
 
+def quartet_loop():
+    # Four independent accumulators, one shared vector and four indexed
+    # operands. Then test a read across the two pairs and a repeated write.
+    words = [0xD51B4424, 0xACC10420, 0x3CC10422]
+    def move(dst, src):
+        words.append(0x4EA01C00 | src << 16 | src << 5 | dst)
+    for reg, src in ((31, 1), (3, 2), (4, 0), (5, 1), (6, 2)):
+        move(reg, src)
+    for group in (
+        ((3, 0, 1, 3), (4, 0, 2, 1, True), (5, 0, 31, 2), (6, 0, 0, 0, True)),
+        ((3, 1, 2, 1), (4, 1, 4, 2), (5, 1, 3, 0), (6, 1, 31, 3)),
+        ((3, 2, 1, 2), (4, 2, 0, 2), (5, 2, 1, 2), (4, 2, 0, 2, True)),
+    ):
+        words.extend(indexed(*args) for args in group)
+        words.extend((0xAC811043, 0xAC811845))  # stp q3,q4 and q5,q6
+    words.extend((0xD53B4423, 0xF8008443, 0xF1000400))
+    words.extend((0x54000001 | ((-len(words) & 0x7ffff) << 5), 0xD65F03C0))
+    return struct.pack(f'<{len(words)}I', *words)
+
+
 def half_mul(dst, a, b, lane=None):
     if lane is None:
         return 0x6E401C00 | (b << 16) | (a << 5) | dst
@@ -408,6 +428,7 @@ def check_host(directory, helper):
     uc.ctl_set_cpu_model(a.UC_CPU_ARM64_MAX)
     uc.mem_map(0x10000, 0x10000, 7)
     programs = [(0xd503201f,), (vector_add(3, 1, 2),), (square(4, 1),),
+                tuple(indexed(reg, 1, 2, reg-3, reg % 2 == 0) for reg in range(3, 7)),
                 (vector_add(3, 1, 2), square(4, 3)), norm2(3, 4, 1, 2), norm2(3, 4, 1, 2)[:3],
                 (indexed(3, 1, 2, 0), indexed(4, 1, 2, 1, True))]
     # Prime the separate half-precision exception state with an inexact
@@ -499,6 +520,7 @@ def exercise():
     arithmetic_seconds = sample(0, 16, h, f, 1000000, 0x1e000)
     order_seconds = sample(0, 0, h, f, 1000000, 0x1f000)
     uc.mem_write(0x11280, adjacent_loop())
+    uc.mem_write(0x12500, quartet_loop())
     uc.mem_write(0x11380, DUAL_PROGRAM)
     dual_seconds = sample(0, 16, h, f, 1000000, 0x11380)
     for register in (4, 5, 6):
@@ -595,7 +617,8 @@ def exercise():
                 (address, flags) for address in (0x14000, 0x15000, 0x18000, 0x19000) for flags in (0, 16)]
             if variant >= 4:
                 loops = ([] if variant == 8 else loops) + [
-                    (addr, flags) for addr in (0x1a000, 0x1c000, 0x11080, 0x11180, 0x11280, 0x11480, 0x11680)
+                    (addr, flags) for addr in (0x1a000, 0x1c000, 0x11080, 0x11180, 0x11280, 0x12500,
+                                               0x11480, 0x11680)
                     for flags in (0, 16)]
             if variant == 9:
                 loops = [(addr, flags) for addr in (0x11480, 0x11680) for flags in (0, 16)]
