@@ -39,6 +39,56 @@ void cubeFaces(Device *dev) {
     std::puts("PASS cube array views, face indexing and aliasing");
 }
 
+void copyMipChains(Device *dev, CommandQueue *queue) {
+    auto make = [dev](UInteger width, UInteger layers) {
+        auto td = TextureDescriptor::textureCubeDescriptor(PixelFormatR8Unorm, width, true);
+        if (td->textureType() != TextureTypeCube || td->width() != td->height() ||
+            td->sampleCount() != 1 || td->depth() != 1 || td->arrayLength() != 1)
+            throw std::runtime_error("Invalid cube descriptor");
+        td->setTextureType(layers == 1 ? TextureTypeCube : TextureTypeCubeArray);
+        td->setArrayLength(layers);
+        return NS::TransferPtr(dev->newTexture(td));
+    };
+    auto small = make(3, 1), large = make(7, 2), result = make(3, 1);
+    auto tail = NS::TransferPtr(large->newTextureView(PixelFormatR8Unorm, TextureTypeCube, {1, 2}, {6, 6}));
+    for (unsigned i = 0; i < 6; ++i) {
+        std::array<uint8_t, 9> pixels{};
+        for (unsigned j = 0; j < pixels.size(); ++j)
+            pixels[j] = static_cast<uint8_t>(i*16 + j);
+        small->replaceRegion({0,0,3,3}, 0, i, pixels.data(), 3, 9);
+        uint8_t value = static_cast<uint8_t>(128+i);
+        small->replaceRegion({0,0,1,1}, 1, i, &value, 1, 1);
+    }
+    auto cmd = queue->commandBuffer();
+    auto blit = cmd->blitCommandEncoder();
+    auto before = cmd->recordedCommandCount();
+    reject([&] { blit->copyFromTexture(small.get(), 0, 0, large.get(), 0, 0, 6, 1); });
+    reject([&] { blit->copyFromTexture(small.get(), 0, 0, large.get(), 0, 1, ~UInteger(0), 2); });
+    reject([&] { blit->copyFromTexture(large.get(), 5, 1, tail.get(), 0, 0, 6, 2); });
+    if (cmd->recordedCommandCount() != before)
+        throw std::runtime_error("Invalid range left partial copies");
+    blit->copyFromTexture(small.get(), large.get());
+    blit->copyFromTexture(large.get(), 0, 1, tail.get(), 0, 0, 6, 2);
+    blit->copyFromTexture(tail.get(), result.get());
+    if (cmd->recordedCommandCount() != before + 36)
+        throw std::runtime_error("Unexpected mip copy count");
+    blit->endEncoding();
+    cmd->commit();
+    cmd->waitUntilCompleted();
+    if (cmd->status() != CommandBufferStatusCompleted)
+        throw std::runtime_error("Cube copy failed");
+    for (unsigned i = 0; i < 6; ++i) {
+        std::array<uint8_t, 9> pixels{};
+        result->getBytes(pixels.data(), 3, 9, {0,0,3,3}, 0, i);
+        for (unsigned j = 0; j < pixels.size(); ++j)
+            if (pixels[j] != i*16+j) throw std::runtime_error("Cube data mismatch");
+        uint8_t value{};
+        result->getBytes(&value, 1, 1, {0,0,1,1}, 1, i);
+        if (value != 128+i) throw std::runtime_error("Cube mip tail mismatch");
+    }
+    std::puts("PASS 36 whole and ranged subresource copies over six cube faces");
+}
+
 void managedTexture(Device *dev, CommandQueue *queue) {
     // An odd row pitch also exercises offsets not divisible by four. The
     // final 1x1 level of the second face must not clobber another subresource.
@@ -233,6 +283,7 @@ int main(int argc, char **argv) {
         subresources(dev.get(), queue.get(), pipeline.get());
         cubeFaces(dev.get());
         managedTexture(dev.get(), queue.get());
+        copyMipChains(dev.get(), queue.get());
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "%s\n", e.what());

@@ -471,6 +471,14 @@ Each sample includes the class of the Windows processor running the emulation th
 
 The harness enables checkpoints. To inspect an existing profiled run, append `--hotspots` to the `tests/verify_geekbench.py` command with the matching local binaries. It checks the offsets against executable segments and aggregates the checkpoint deltas between the workload messages. The five most frequent entries per workload are lower bounds when a checkpoint had more than sixteen distinct offsets.
 
+### Copying texture levels and slices
+
+The ARM64 launcher implements [whole texture copies](https://developer.apple.com/documentation/metal/mtlblitcommandencoder/copy%28from%3Ato%3A%29?language=objc) and [slice and level ranges](https://developer.apple.com/documentation/metal/mtlblitcommandencoder/copy%28from%3Asourceslice%3Asourcelevel%3Ato%3Adestinationslice%3Adestinationlevel%3Aslicecount%3Alevelcount%3A%29). When base sizes differ, one chain must contain the other texture's base dimensions. The whole copy starts there and copies the shared levels and slices. Use an explicit range to select different starting slices or mip levels. View coordinates are relative to the view. Each cube contributes six face slices. Both forms check the entire range before recording any copy and reject overlapping subresources on the same root texture.
+
+Use the 2D or cube descriptor factory, or allocate a descriptor and set its dimensions. A descriptor copy is independent of the original. The buffer-to-texture and texture-to-buffer selectors with an `options:` argument accept zero. Nonzero options, multisampling and 3D transfers are unsupported.
+
+The ARM64 `TKMips` test copies two 13 × 9 RGBA8 slices through a private 6 × 4 array into slices 1 and 2 of a managed array. It checks all 1,776 readback bytes, including the untouched base level and slice 0. A round trip through a buffer also checks row padding. On the RTX 4060 Laptop GPU, this took one Metal submission and one timed Vulkan batch. The [C++ test](../tests/mrt.cpp) separately checked 36 subresource copies over six cube faces.
+
 ### Managed textures
 
 On the Windows Vulkan backend, a standalone managed color texture has a device image and a separate CPU copy. Both count against the launcher's texture memory budget. Views reference the same storage. CPU writes via `replaceRegion` upload the specified region. GPU writes become visible to `getBytes` after the corresponding [synchronization](https://developer.apple.com/documentation/metal/synchronizing-a-managed-resource-in-macos) completes.

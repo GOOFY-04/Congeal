@@ -230,6 +230,18 @@ __attribute__((objc_root_class))
 
 __attribute__((objc_root_class))
 @interface MTLTextureDescriptor
++ (signed char)respondsToSelector:(SEL)selector;
++ (id)new;
++ (id)textureCubeDescriptorWithPixelFormat:(Size)pixel size:(Size)width mipmapped:(signed char)mip;
+- (id)copy;
+- (Size)width;
+- (Size)height;
+- (Size)textureType;
+- (Size)arrayLength;
+- (Size)depth;
+- (Size)sampleCount;
+- (Size)mipmapLevelCount;
+- (signed char)allowGPUOptimizedContents;
 + (id)texture2DDescriptorWithPixelFormat:(Size)pixel width:(Size)w height:(Size)h mipmapped:(signed char)mip;
 - (void)setResourceOptions:(Size)options;
 - (void)setStorageMode:(Size)mode;
@@ -350,6 +362,16 @@ __attribute__((objc_root_class))
 - (void)synchronizeResource:(id)resource;
 - (void)fillBuffer:(id)buffer range:(Range)range value:(unsigned char)value;
 - (void)synchronizeTexture:(id)texture slice:(Size)slice level:(Size)level;
+- (void)copyFromTexture:(id)src toTexture:(id)dst;
+- (void)copyFromTexture:(id)src sourceSlice:(Size)sourceSlice sourceLevel:(Size)sourceLevel
+              toTexture:(id)dst destinationSlice:(Size)dstSlice destinationLevel:(Size)dstLevel
+             sliceCount:(Size)slices levelCount:(Size)levels;
+- (void)copyFromTexture:(id)src sourceSlice:(Size)sourceSlice sourceLevel:(Size)sourceLevel
+           sourceOrigin:(Grid)origin sourceSize:(Grid)size toBuffer:(id)buffer destinationOffset:(Size)offset
+ destinationBytesPerRow:(Size)pitch destinationBytesPerImage:(Size)image options:(Size)options;
+- (void)copyFromBuffer:(id)buffer sourceOffset:(Size)offset sourceBytesPerRow:(Size)pitch
+   sourceBytesPerImage:(Size)image sourceSize:(Grid)size toTexture:(id)texture
+      destinationSlice:(Size)slice destinationLevel:(Size)level destinationOrigin:(Grid)origin options:(Size)options;
 - (void)copyFromBuffer:(id)buffer sourceOffset:(Size)offset sourceBytesPerRow:(Size)pitch
    sourceBytesPerImage:(Size)image sourceSize:(Grid)size toTexture:(id)texture
       destinationSlice:(Size)slice destinationLevel:(Size)level destinationOrigin:(Grid)origin;
@@ -1099,6 +1121,100 @@ static void plane_copy(id blit, id src, Size off, id texture, Size slice) {
         destinationLevel:1 destinationOrigin:(Grid){0,0,0}];
 }
 
+static int mip_copies(id dev) {
+    if (![MTLTextureDescriptor respondsToSelector:@selector(textureCubeDescriptorWithPixelFormat:size:mipmapped:)])
+        return 196;
+    id cube = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:70 size:13 mipmapped:1];
+    if (![cube respondsToSelector:@selector(setArrayLength:)] || [cube textureType] != 5 ||
+        [cube mipmapLevelCount] != 4 || [cube sampleCount] != 1 || [cube depth] != 1 ||
+        [cube arrayLength] != 1 || [cube height] != 13 || [cube width] != 13) return 197;
+    id other = [cube copy];
+    [other setTextureType:6];
+    [other setArrayLength:2];
+    if (cube == other || [other arrayLength] != 2 || [cube arrayLength] != 1 || [cube textureType] != 5)
+        return 198;
+    [other release];
+    id base = [MTLTextureDescriptor new];
+    if ([base pixelFormat] != 70 || [base textureType] != 2 || [base sampleCount] != 1 ||
+        [base width] != 1 || ![base allowGPUOptimizedContents]) return 199;
+    [base release];
+    // The two arrays share 6x4, 3x2 and 1x1 levels. A full copy skips
+    // 13x9. The range copy then moves the two slices by one.
+    id desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:70 width:13 height:9 mipmapped:1];
+    [desc setTextureType:3];
+    [desc setArrayLength:2];
+    id src = [dev newTextureWithDescriptor:desc];
+    [desc setStorageMode:1];
+    [desc setArrayLength:3];
+    id dst = [dev newTextureWithDescriptor:desc];
+    desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:70 width:6 height:4 mipmapped:1];
+    [desc setStorageMode:2];
+    [desc setTextureType:3];
+    [desc setArrayLength:2];
+    id temp = [dev newTextureWithDescriptor:desc];
+    if (!src || !dst || !temp) return 191;
+    if (![src respondsToSelector:@selector(sampleCount)] || [src sampleCount] != 1 ||
+        [src depth] != 1 || [src arrayLength] != 2) return 200;
+    unsigned pixels[13*9];
+    const Size widths[] = {13,6,3,1}, heights[] = {9,4,2,1};
+    for (Size m = 0; m < 4; ++m) {
+        Size w = widths[m], h = heights[m];
+        Region r = {{0,0,0},{w,h,1}};
+        for (Size s = 0; s < 3; ++s) {
+            for (Size i = 0; i < w*h; ++i) pixels[i] = 0x11220000 + s*1024 + m*128 + i;
+            [dst replaceRegion:r mipmapLevel:m slice:s withBytes:pixels bytesPerRow:w*4 bytesPerImage:w*h*4];
+            if (s < 2) {
+                for (Size i = 0; i < w*h; ++i) pixels[i] = 0x33440000 + s*1024 + m*128 + i;
+                [src replaceRegion:r mipmapLevel:m slice:s withBytes:pixels bytesPerRow:w*4 bytesPerImage:w*h*4];
+            }
+        }
+    }
+    id buf = [dev newBufferWithLength:256 options:0];
+    unsigned *p = [buf contents];
+    for (unsigned i = 0; i < 64; ++i) p[i] = 0xf0000000 + i;
+    id q = [dev newCommandQueue];
+    id cmd = [q commandBuffer];
+    id blit = [cmd blitCommandEncoder];
+    if (![blit respondsToSelector:sel_registerName("copyFromTexture:toTexture:")] ||
+        ![blit respondsToSelector:sel_registerName(
+           "copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:")])
+        return 192;
+    [blit copyFromBuffer:buf sourceOffset:0 sourceBytesPerRow:32 sourceBytesPerImage:128
+              sourceSize:(Grid){6,4,1} toTexture:src destinationSlice:1
+        destinationLevel:1 destinationOrigin:(Grid){0,0,0} options:0];
+    [blit copyFromTexture:src toTexture:temp];
+    [blit copyFromTexture:temp sourceSlice:0 sourceLevel:0 toTexture:dst
+        destinationSlice:1 destinationLevel:1 sliceCount:2 levelCount:3];
+    [blit copyFromTexture:dst sourceSlice:2 sourceLevel:1 sourceOrigin:(Grid){0,0,0} sourceSize:(Grid){6,4,1}
+                 toBuffer:buf destinationOffset:128 destinationBytesPerRow:32 destinationBytesPerImage:128 options:0];
+    [blit synchronizeResource:dst];
+    [blit endEncoding];
+    [src release];
+    [temp release];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if ([cmd status] != 4) return 193;
+    for (unsigned i = 0; i < 64; ++i)
+        if (p[i] != 0xf0000000 + ((i >= 32 && i%8 < 6) ? i-32 : i)) return 194;
+    for (Size m = 0; m < 4; ++m) {
+        Size w = widths[m], h = heights[m];
+        for (Size s = 0; s < 3; ++s) {
+            [dst getBytes:pixels bytesPerRow:w*4 bytesPerImage:w*h*4
+               fromRegion:(Region){{0,0,0},{w,h,1}} mipmapLevel:m slice:s];
+            for (Size i = 0; i < w*h; ++i) {
+                unsigned expected = 0x11220000 + s*1024 + m*128 + i;
+                if (s && m) expected = 0x33440000 + (s-1)*1024 + m*128 + i;
+                if (m == 1 && s == 2) expected = 0xf0000000 + i/w*8 + i%w;
+                if (pixels[i] != expected) return 195;
+            }
+        }
+    }
+    [dst release];
+    [buf release];
+    [q release];
+    return 0;
+}
+
 static int managed_planes(id dev) {
     id desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:70 width:13 height:9 mipmapped:1];
     [desc setStorageMode:1];
@@ -1647,6 +1763,7 @@ int main(int argc, const char **argv) {
         if (argv[1][1] == 'Y') return apply_compute(dev);
         if (argv[1][1] == 'A') return managed_alias(dev);
         if (argv[1][1] == 'Z') return managed_planes(dev);
+        if (argv[1][1] == 'K') return mip_copies(dev);
         if (argv[1][1] == 'G') return threadgroups(dev);
         if (argv[1][1] == 'R') return reduction_order(dev);
         if (argv[1][1] == 'M') return macros(dev);

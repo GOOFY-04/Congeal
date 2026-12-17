@@ -26,6 +26,24 @@ BLOCK_BYTES={k:8 if k in (130,131,140,141) else 16 for k in
 FORMATS=PIXEL_BYTES | BLOCK_BYTES
 OPTION_FIELDS = {'cpuCacheMode': (0, 15), 'storageMode': (4, 15), 'hazardTrackingMode': (8, 3)}
 STORAGE_SOURCES = ('default', 'storageMode', 'resourceOptions')
+TEX_2D = 'texture2DDescriptorWithPixelFormat:width:height:mipmapped:'
+TEX_CUBE = 'textureCubeDescriptorWithPixelFormat:size:mipmapped:'
+TEXTURE_DEFAULTS = dict(pixelFormat=70, width=1, height=1, depth=1, mipmapLevelCount=1,
+                        sampleCount=1, arrayLength=1, textureType=2, storageMode=0, usage=1,
+                        cpuCacheMode=0, hazardTrackingMode=0, allowGPUOptimizedContents=1)
+TEXTURE_SETTERS = {
+    'setUsage:': ('usage', tuple(x for x in range(56) if not x & 8)),
+    'setStorageMode:': ('storageMode', (0, 1, 2)),
+    'setCpuCacheMode:': ('cpuCacheMode', (0, 1)),
+    'setHazardTrackingMode:': ('hazardTrackingMode', (0, 1, 2)),
+    'setSampleCount:': ('sampleCount', (1,)), 'setDepth:': ('depth', (1,)),
+    'setAllowGPUOptimizedContents:': ('allowGPUOptimizedContents', (1,)),
+    'setTextureType:': ('textureType', (2, 3, 5, 6)),
+    'setPixelFormat:': ('pixelFormat', FORMATS),
+    'setMipmapLevelCount:': ('mipmapLevelCount', range(1, 15)),
+    'setWidth:': ('width', range(1, 8193)), 'setHeight:': ('height', range(1, 8193)),
+    'setArrayLength:': ('arrayLength', range(1, 2049)),
+}
 
 
 def resource_options(desc):
@@ -69,6 +87,9 @@ def texture_size(desc, level=None):
 
 
 BLIT = 'MTLBlitCommandEncoder'
+COPY_ALL = 'copyFromTexture:toTexture:'
+COPY_RANGE = ('copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:'
+              'sliceCount:levelCount:')
 UPLOAD = ('copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:'
           'sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:')
 COPY_IMAGE = ('copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:'
@@ -758,6 +779,60 @@ class MetalABI:
             require(self.blit_status == 4, 'GPU download failed')
             return ct.string_at(vm.metal.checked(lib.rm_contents(dst)), n)
 
+    def _copy_textures(self, cmd, state, op, args):
+        vm = self.vm
+        src, dst = args[0], args[1 if op == COPY_ALL else 3]
+        require(src in self.textures and dst in self.textures, 'bad blit texture')
+        a, b = (vm.handle(t, 'MTLTexture') for t in (src, dst))
+        require(a['device'] == b['device'] == state['device'], 'wrong blit device')
+        require(a['pixelFormat'] == b['pixelFormat'] and a.get('sampleCount', 1) == b.get('sampleCount', 1),
+                'incompatible blit textures')
+
+        def extent(desc, level):
+            return max(1, desc['width'] >> level), max(1, desc['height'] >> level)
+
+        if op == COPY_ALL:
+            s = t = m = n = 0
+            # Only one chain can skip leading levels. A common 1x1
+            # tail alone does not make two base dimensions compatible.
+            if extent(a, 0) != extent(b, 0):
+                m = next((i for i in range(1, a['mipmapLevelCount']) if extent(a, i) == extent(b, 0)), 0)
+                if not m:
+                    n = next((i for i in range(1, b['mipmapLevelCount']) if extent(b, i) == extent(a, 0)), 0)
+            count = min(slices(a), slices(b))
+            levels = min(a['mipmapLevelCount']-m, b['mipmapLevelCount']-n)
+        else:
+            _, s, m, _, t, n = args[:6]
+            count, levels = struct.unpack('<QQ', vm.uc.mem_read(vm.uc.reg_read(SP), 16))
+        require(0 < count and 0 <= s <= slices(a)-count and 0 <= t <= slices(b)-count,
+                'bad blit slice range')
+        require(0 < levels and 0 <= m <= a['mipmapLevelCount']-levels and 0 <= n <= b['mipmapLevelCount']-levels,
+                'bad blit level range')
+        require(extent(a, m) == extent(b, n), 'incompatible blit mip dimensions')
+        require(len(state['records']) + count*levels < 65536, 'too many blit records')
+
+        def root(ptr, desc, layer, level):
+            while desc.get('parentTexture'):
+                layer += desc['parentRelativeSlice']
+                level += desc['parentRelativeLevel']
+                ptr = desc['parentTexture']
+                desc = vm.handle(ptr, 'MTLTexture')
+            return ptr, layer, level
+
+        ar, ar_layer, ar_level = root(src, a, s, m)
+        br, br_layer, br_level = root(dst, b, t, n)
+        require(ar != br or abs(ar_layer-br_layer) >= count or abs(ar_level-br_level) >= levels,
+                'overlapping blit subresources')
+        vm.encoder._hold(cmd, src)
+        vm.encoder._hold(cmd, dst)
+        for i in range(levels):
+            w, h = extent(a, m+i)
+            for j in range(count):
+                record = Record(op=7, a=self.textures[src], b=self.textures[dst])
+                record.args[:] = 0, 0, 0, m+i, s+j, 0, 0, 0, n+i, t+j, w, h
+                state['records'].append(record)
+        return 0
+
     def _blit(self, receiver, cmd, op, args):
         vm = self.vm
         state = vm.handle(cmd, 'MTLCommandBuffer')
@@ -851,6 +926,13 @@ class MetalABI:
             vm.encoder._hold(cmd,tex)
             records.append(Record(op=10,a=self.textures[tex]))
             return 0
+        if op in (COPY_ALL, COPY_RANGE):
+            return self._copy_textures(cmd, state, op, args)
+        if op in (UPLOAD+'options:', DOWNLOAD+'options:'):
+            # Both selectors put the final NSUInteger after three stack arguments.
+            require(not int.from_bytes(vm.uc.mem_read(vm.uc.reg_read(SP)+24, 8), 'little'),
+                    'unsupported texture blit options')
+            op = op[:-len('options:')]
         if op in (COPY_IMAGE, DOWNLOAD):
             tex, layer, level, origin, size, target = args[:6]
             tail = struct.unpack('<3Q', vm.uc.mem_read(vm.uc.reg_read(SP), 24))
@@ -1011,40 +1093,43 @@ class MetalABI:
             if op in value:
                 return value[op]
         if kind == 'Class' and value == 'MTLTextureDescriptor':
-            if op != 'texture2DDescriptorWithPixelFormat:width:height:mipmapped:':
+            if op in ('alloc', 'allocWithZone:', 'new'):
+                p = vm.objc.alloc_instance(receiver)
+                if op == 'new':
+                    vm.objects[p][1] = TEXTURE_DEFAULTS.copy()
+                return p
+            if op == TEX_CUBE:
+                pixel, w, mip = args[:3]
+                h = w
+            elif op == TEX_2D:
+                pixel, w, h, mip = args[:4]
+            else:
                 return NotImplemented
-            pixel, w, h, mip = args[:4]
             if pixel not in FORMATS:
                 return NotImplemented
             require(1 <= w <= 8192 and 1 <= h <= 8192, 'invalid texture size')
             levels = max(w, h).bit_length() if mip & 1 else 1
             p = vm.objc.alloc_instance(receiver)
-            vm.objects[p][1] = dict(pixelFormat=pixel, width=w, height=h,
-                                    mipmapLevelCount=levels, storageMode=0, usage=1)
+            vm.objects[p][1] = dict(TEXTURE_DEFAULTS, pixelFormat=pixel, width=w, height=h,
+                                    mipmapLevelCount=levels, textureType=5 if op == TEX_CUBE else 2)
             return vm.autorelease(p)
         if kind == 'MTLTextureDescriptor':
             if op == 'init':
                 require(value is None, 'descriptor already initialized')
-                obj[1] = dict(pixelFormat=70, width=1, height=1, mipmapLevelCount=1,
-                              textureType=2, arrayLength=1, storageMode=0, usage=1)
+                obj[1] = TEXTURE_DEFAULTS.copy()
                 return receiver
+            if op in ('copy', 'copyWithZone:'):
+                require(value is not None, 'uninitialized texture descriptor')
+                p = vm.objc.alloc_instance(vm.objc.cls(kind))
+                vm.objects[p][1] = value.copy()
+                return p
             if op == 'setResourceOptions:':
                 require(value is not None, 'uninitialized texture descriptor')
                 set_options(value, args[0])
                 value['_storageSource'] = 2
                 return 0
-            setters = {'setUsage:': ('usage', tuple(x for x in range(56) if not x&8)), 'setStorageMode:': ('storageMode', (0, 1, 2)),
-                       'setCpuCacheMode:': ('cpuCacheMode', (0, 1)),
-                       'setHazardTrackingMode:': ('hazardTrackingMode', (0, 1, 2)),
-                       'setSampleCount:': ('sampleCount', (1,)), 'setDepth:': ('depth',(1,)),
-                       'setAllowGPUOptimizedContents:': ('allowGPUOptimizedContents',(1,)),
-                       'setTextureType:': ('textureType', (2,3,5,6)),
-                       'setPixelFormat:': ('pixelFormat', FORMATS),
-                       'setMipmapLevelCount:': ('mipmapLevelCount',range(1,15)),
-                       'setWidth:': ('width', range(1, 8193)), 'setHeight:': ('height', range(1, 8193)),
-                       'setArrayLength:': ('arrayLength', range(1, 2049))}
-            if op in setters:
-                key, valid = setters[op]
+            if op in TEXTURE_SETTERS:
+                key, valid = TEXTURE_SETTERS[op]
                 require(value is not None and args[0] in valid, 'unsupported texture %s=%s'%(key,args[0]))
                 value[key] = args[0]
                 if key == 'storageMode':
@@ -1055,7 +1140,9 @@ class MetalABI:
         if kind in ('MTLTextureDescriptor', 'MTLTexture') and isinstance(value, dict):
             if op == 'resourceOptions':
                 return resource_options(value)
-            if op in OPTION_FIELDS or (kind == 'MTLTexture' and op in ('buffer', 'bufferOffset', 'bufferBytesPerRow')):
+            if op in TEXTURE_DEFAULTS:
+                return value.get(op, TEXTURE_DEFAULTS[op])
+            if kind == 'MTLTexture' and op in ('buffer', 'bufferOffset', 'bufferBytesPerRow'):
                 return value.get(op, 0)
             if op in value and op != '_storageSource':
                 return value[op]
@@ -1067,10 +1154,6 @@ class MetalABI:
                                           0, value['mipmapLevelCount'], 0, slices(value))
             if op in ('parentTexture', 'parentRelativeLevel', 'parentRelativeSlice'):
                 return 0  # View properties are returned by the descriptor lookup above.
-            if op == 'arrayLength':
-                return value.get(op, 1)
-            if op == 'textureType':
-                return value.get(op, 2)
             if op == 'replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:':
                 ptr, level, layer, source, pitch, image_pitch = args[:6]
                 region = struct.unpack('<6Q', vm.uc.mem_read(ptr, 48))

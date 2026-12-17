@@ -355,6 +355,9 @@ class ObjCRegistry:
             return int(name in ('alloc', 'new'))
         if kind == 'Class' and value == 'MTLRenderPassDescriptor':
             return int(name in ('alloc', 'new', 'renderPassDescriptor'))
+        if kind == 'Class' and value == 'MTLTextureDescriptor':
+            from metal_abi import TEX_2D, TEX_CUBE
+            return int(name in ('alloc', 'allocWithZone:', 'new', TEX_2D, TEX_CUBE))
         if kind == 'Class' and value == 'CAMetalLayer':
             return int(name in ('alloc', 'layer'))
         if kind == 'CAMetalLayer':

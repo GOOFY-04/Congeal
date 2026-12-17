@@ -94,6 +94,9 @@ class BlitCommandEncoder final : public CommandEncoder {
                          UInteger);
     void copyFromTexture(Texture *, UInteger, UInteger, Origin, Size, Texture *, UInteger, UInteger,
                          Origin);
+    void copyFromTexture(Texture *src, Texture *dst);
+    void copyFromTexture(Texture *src, UInteger srcSlice, UInteger srcLevel, Texture *dst,
+                         UInteger dstSlice, UInteger dstLevel, UInteger sliceCount, UInteger levelCount);
     void fillBuffer(Buffer *, NS::Range, uint8_t);
     void generateMipmaps(Texture *t) { emit(RMOp::GenerateMipmaps, t); }
     void synchronizeResource(Texture *);

@@ -117,7 +117,8 @@ def run(gpu, native=False, backend=None):
                 (['--cli'], 'THost', 0), ([], 'THost', 0),
                 (['--cli'], 'TNarrow', 0), ([], 'TNarrow', 0),
                 (['--cli'], 'TView', 0), ([], 'TView', 0),
-                (['--cli'], 'TZPlanes', 0), ([], 'TZPlanes', 0))):
+                (['--cli'], 'TZPlanes', 0), ([], 'TZPlanes', 0),
+                (['--cli'], 'TKMips', 0), ([], 'TKMips', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--profile-blocks'] if arg == 'TBundle' else []),
@@ -190,6 +191,13 @@ def run(gpu, native=False, backend=None):
                 continue
             check(worker['gpuTimedBatches'] == worker['backendBatches'] > 0
                   and worker['gpuNanoseconds'] > 0, 'missing Vulkan command timestamps')
+            if arg == 'TKMips':
+                for key, value in dict(managedTextures=1, synchronizedTextures=1, textureViews=0,
+                                       liveTextures=0, peakTextureStagingBytes=1776,
+                                       managedTextureReadbackBytes=1776, submissions=1,
+                                       backendBatches=1, linearTextures=0, dispatches=0, pipelineFailures=0).items():
+                    check(worker[key] == value, 'unexpected mip copy result ' + key)
+                continue
             if arg == 'TZPlanes':
                 for key, value in dict(managedTextures=1, synchronizedTextures=3, textureViews=2,
                                        liveTextures=0, peakTextureStagingBytes=1184,
@@ -380,7 +388,7 @@ def run(gpu, native=False, backend=None):
           'direct, indirect, macro variants, function descriptors, deferred compilation callbacks, '
           'Dispatch queues, groups, barriers, apply, Swift once, cache reuse and eviction, partial groups, reduction orders, '
           'GPU timestamps, fences, shared events, limited command queues, unretained buffers, '
-          'managed texture subresources, linear and sRGB drawables')
+          'managed texture subresources, whole and ranged texture blits, linear and sRGB drawables')
 
 
 if __name__ == '__main__':

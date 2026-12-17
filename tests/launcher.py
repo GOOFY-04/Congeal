@@ -13,7 +13,8 @@ from loader import initialization_order
 from dyld_info import fixups
 from encoder_abi import EncoderABI, command_interval, compute_batches
 from guest_exec import GuestProcess
-from metal_abi import MetalABI, Record, linear_storage, resource_options, set_options, texture_size
+from metal_abi import (COPY_ALL, COPY_RANGE, DOWNLOAD, UPLOAD, MetalABI, Record, linear_storage,
+                       resource_options, set_options, texture_size)
 from objc_registry import Method, ObjCRegistry
 from pipeline_abi import PipelineABI
 from verify_geekbench import check_compute_cache, check_linear_storage
@@ -273,6 +274,46 @@ class SelectorTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertEqual(tuple(vm.uc.reg_read_batch([PC, X0, X0 + 1, X0 + 2])),
                          (LEFT + 16, RIGHT, sel, LEFT))
+
+    def test_texture_factories_copy_and_getters(self):
+        from metal_abi import TEX_2D, TEX_CUBE, TEXTURE_DEFAULTS, TEXTURE_SETTERS
+        vm = self.vm
+        vm.objc.register()
+        api = MetalABI.__new__(MetalABI)
+        api.vm = vm
+        vm.autorelease = lambda p: p
+        cls = vm.objc.cls('MTLTextureDescriptor')
+        for name in ('new', 'alloc', 'allocWithZone:', TEX_2D, TEX_CUBE):
+            self.assertTrue(vm.objc.responds(cls, name))
+        self.assertFalse(vm.objc.responds(cls, 'setUsage:'))
+        fresh = api.send(cls, 'new', ())
+        blank = api.send(cls, 'alloc', ())
+        self.assertEqual(api.send(blank, 'init', ()), blank)
+        for key, default in TEXTURE_DEFAULTS.items():
+            self.assertTrue(vm.objc.responds(fresh, key))
+            self.assertEqual(api.send(fresh, key, ()), default)
+            self.assertEqual(api.send(blank, key, ()), default)
+        for key in TEXTURE_SETTERS:
+            self.assertTrue(vm.objc.responds(fresh, key))
+        for args in ((70, 0, 1), (70, 8193, 0)):
+            with self.assertRaisesRegex(ValueError, 'invalid texture size'):
+                api.send(cls, TEX_CUBE, args)
+        cube = api.send(cls, TEX_CUBE, (70, 13, 1))
+        self.assertEqual([api.send(cube, k, ()) for k in ('width', 'height', 'textureType', 'mipmapLevelCount')],
+                         [13, 13, 5, 4])
+        api.send(cube, 'setResourceOptions:', (17,))
+        for op in ('copy', 'copyWithZone:'):
+            duplicate = api.send(cube, op, (0,))
+            self.assertNotEqual(cube, duplicate)
+            self.assertEqual(api.send(duplicate, 'resourceOptions', ()), 17)
+            self.assertEqual(vm.objects[duplicate][1]['_storageSource'], 2)
+            api.send(duplicate, 'setStorageMode:', (0,))
+            self.assertEqual(api.send(cube, 'resourceOptions', ()), 17)
+            self.assertEqual(api.send(duplicate, 'resourceOptions', ()), 1)
+            self.assertEqual(vm.objects[cube][1]['_storageSource'], 2)
+        plane = api.send(cls, TEX_2D, (80, 8, 3, 0))
+        self.assertEqual([api.send(plane, k, ()) for k in ('arrayLength', 'textureType', 'mipmapLevelCount')],
+                         [1, 2, 1])
 
     def test_selector_availability_depends_on_receiver_backend_and_options(self):
         vm = self.vm
@@ -1883,6 +1924,62 @@ class EventTests(unittest.TestCase):
 
 
 class BufferTests(unittest.TestCase):
+    def test_copy_all_and_range_preflight(self):
+        # An odd mip chain, a shorter destination and a nested alias.
+        tex = dict(width=13, height=9, pixelFormat=70, textureType=3,
+                   mipmapLevelCount=4, arrayLength=3, device=3)
+        small = dict(tex, width=6, height=4, mipmapLevelCount=3, arrayLength=2)
+        view = dict(small, parentTexture=1, parentRelativeSlice=1, parentRelativeLevel=1)
+        leaf = dict(view, parentTexture=4, parentRelativeSlice=1, parentRelativeLevel=1,
+                    width=3, height=2, mipmapLevelCount=2, arrayLength=1)
+        state = dict(device=3, records=[], status=0, encoder=8)
+        held, stack = [], bytearray(32)
+        api = MetalABI.__new__(MetalABI)
+        api.textures = {1: 101, 3: 103, 4: 104, 5: 105}
+        objects = {1: tex, 2: state, 3: small, 4: view, 5: leaf}
+        api.vm = SimpleNamespace(handle=lambda ptr, kind: objects[ptr],
+            uc=SimpleNamespace(reg_read=lambda _: 400, mem_read=lambda p, n: stack[p-400:p-400+n]),
+            encoder=SimpleNamespace(_hold=lambda cmd, ptr: held.append((cmd, ptr))))
+        def copy(op, args, count=1, levels=1):
+            struct.pack_into('<QQ', stack, 0, count, levels)
+            return api._blit(8, 2, op, args)
+        for key, bad in (('width', 5), ('height', 3), ('pixelFormat', 80), ('sampleCount', 2), ('device', 4)):
+            objects[3] = dict(small, **{key: bad})
+            with self.assertRaises(ValueError):
+                copy(COPY_ALL, (1, 3))
+        objects[3] = small
+        for args, count, levels in (((1, 0, 1, 3, 0, 0), 0, 1), ((1, 0, 1, 3, 0, 0), 1, 0),
+                                    ((1, 0, 1, 3, 0, 0), 1 << 32, 1), ((1, 0, 1, 3, 0, 0), 1, 4),
+                                    ((1, 0, 0, 3, 0, 0), 1, 1), ((1, 0, 1, 3, 1, 0), 2, 1),
+                                    ((1, 2, 2, 5, 0, 0), 1, 2), ((1, 0, 0, 1, 1, 0), 2, 2)):
+            with self.assertRaises(ValueError):
+                copy(COPY_RANGE, args, count, levels)
+        stack[24] = 1
+        for op in (DOWNLOAD, UPLOAD):
+            with self.assertRaisesRegex(ValueError, 'unsupported texture blit options'):
+                copy(op+'options:', ())
+        self.assertEqual((held, state['records']), ([], []))
+        state['records'] = [None]*65530
+        with self.assertRaisesRegex(ValueError, 'too many blit'):
+            copy(COPY_ALL, (1, 3))
+        self.assertEqual((held, len(state['records'])), ([], 65530))
+        state['records'] = []
+        copy(COPY_ALL, (1, 3))
+        copy(COPY_RANGE, (3, 0, 0, 1, 1, 1), 2, 2)
+        copy(COPY_RANGE, (1, 0, 2, 5, 0, 0), 1, 2)
+        self.assertEqual(held, [(2, k) for k in (1, 3, 3, 1, 1, 5)])
+        self.assertEqual([r.op for r in state['records']], [7]*12)
+        expected = [[0, 0, 0, i+1, j, 0, 0, 0, i, j, w, h]
+                    for i, (w, h) in enumerate(((6, 4), (3, 2), (1, 1))) for j in range(2)]
+        self.assertEqual([r.args[:] for r in state['records'][:6]], expected)
+        self.assertEqual(state['records'][9].args[:], [0, 0, 0, 1, 1, 0, 0, 0, 2, 2, 3, 2])
+        state['records'] = []
+        small.update(textureType=5, width=4, height=4, arrayLength=1)
+        tex.update(textureType=6, width=8, height=8, arrayLength=2)
+        copy(COPY_ALL, (3, 1))
+        self.assertEqual(len(state['records']), 18)
+        self.assertEqual(state['records'][-1].args[:], [0, 0, 0, 2, 5, 0, 0, 0, 3, 5, 1, 1])
+
     def test_override_count_and_source_agree(self):
         sample = dict(inheritLinearStorage=True, linearStorageOverrides=1, linearTextures=2)
         check_linear_storage([sample])

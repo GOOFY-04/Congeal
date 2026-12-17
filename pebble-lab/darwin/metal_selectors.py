@@ -6,7 +6,8 @@ and the values of hardware capability queries. Never try a send as a probe.
 from encoder_abi import (BINDINGS, BINDING_RANGES, BUFFERS, BYTES, CMD, COMMAND_TIMES,
                          COMPUTE, DEBUG_GROUPS, ENC, ENCODER_MARKERS, INDEXED, INDEXED_INDIRECT,
                          INDIRECT, OFFSETS, PASS_FENCES, RENDER_FENCES, PASS, COLOR, DEPTH, STENCIL)
-from metal_abi import BLIT, COPY_IMAGE, DOWNLOAD, UPLOAD
+from metal_abi import (BLIT, COPY_ALL, COPY_IMAGE, COPY_RANGE, DOWNLOAD, UPLOAD,
+                       TEXTURE_DEFAULTS, TEXTURE_SETTERS)
 from metal_device import ZERO_QUERIES
 from pipeline_abi import ARRAYS, BOOL_FIELDS, DEFAULTS, PIPELINE
 import shared_event
@@ -18,6 +19,8 @@ FILE_LOADERS = frozenset("""
 """.split())
 
 METHODS = {
+    'MTLTextureDescriptor': {'init', 'resourceOptions', 'setResourceOptions:', 'copy', 'copyWithZone:',
+                             *TEXTURE_DEFAULTS, *TEXTURE_SETTERS},
     PASS: {'init', 'renderTargetArrayLength', 'setRenderTargetArrayLength:'},
     COLOR + 'Array': {'objectAtIndexedSubscript:'},
     'MTLDevice': ZERO_QUERIES.union("""
@@ -69,7 +72,8 @@ METHODS = {
     """.split()).union(BINDINGS, BUFFERS, BYTES, OFFSETS, {
         INDIRECT, INDEXED_INDIRECT, INDEXED, INDEXED + 'instanceCount:',
         INDEXED + 'instanceCount:baseVertex:baseInstance:'}),
-    BLIT: {UPLOAD, COPY_IMAGE, DOWNLOAD, 'device', 'endEncoding', 'synchronizeResource:',
+    BLIT: {UPLOAD, COPY_IMAGE, DOWNLOAD, COPY_ALL, COPY_RANGE, UPLOAD+'options:', DOWNLOAD+'options:',
+           'device', 'endEncoding', 'synchronizeResource:',
            'synchronizeTexture:slice:level:',
            'copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:',
            'fillBuffer:range:value:', 'generateMipmapsForTexture:'},
@@ -156,7 +160,6 @@ def supports(vm, kind, value, name):
         return all(hasattr(vm.metal.lib, fn) for fn in ('rm_reflect_function', 'rm_specialize_function'))
     if kind == 'MTLComputePipelineState':
         return name in value
-    if kind == 'MTLTexture' and name in ('device', 'pixelFormat', 'width', 'height', 'depth',
-                                         'mipmapLevelCount', 'sampleCount', 'usage'):
-        return name in value
+    if kind == 'MTLTexture':
+        return name in TEXTURE_DEFAULTS or (name == 'device' and bool(value and name in value))
     return False

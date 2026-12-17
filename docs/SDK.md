@@ -33,6 +33,15 @@ Match the front end to your compiler. MSVC builds require the x64 Visual C++ run
 
 The C++ front end supports 2D, 2D array, cube and cube array textures. Use `Texture::newTextureView` with a format alone to keep the existing ranges. The four-argument form selects a format, type, range of mip levels and range of slices. Both ranges are relative to the immediate parent. A cube contributes six face slices. Views retain their parents and share the same allocation.
 
+Use `TextureDescriptor::textureCubeDescriptor(format, size, mipmapped)` for a cube. The array length is one and each level contains six square faces. The C++ `BlitCommandEncoder::copyFromTexture(src, dst)` overload finds the matching base size and copies all common mip levels and slices. Its eight-argument overload copies explicit ranges. The texture formats and starting dimensions must match, and source and destination subresources must not overlap.
+
+```cpp
+blit->copyFromTexture(src, srcSlice, srcLevel, dst, dstSlice, dstLevel, sliceCount, levelCount);
+blit->synchronizeTexture(dst, dstSlice, dstLevel);  // For a managed destination
+```
+
+For managed textures, `synchronizeResource(texture)` makes all levels and slices of the texture or view visible to the CPU after the command finishes. The single-subresource form above synchronizes just the selected slice and level.
+
 Use `setLevel` and `setSlice` on a render pass color attachment to select the destination. For example, the following code renders into one mip of the second layer of a 2D array with render-target usage.
 
 ```cpp

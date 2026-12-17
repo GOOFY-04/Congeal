@@ -186,6 +186,13 @@ TextureDescriptor *TextureDescriptor::texture2DDescriptor(PixelFormat fmt, UInte
             ++d->mips_;
     return d;
 }
+TextureDescriptor *TextureDescriptor::textureCubeDescriptor(PixelFormat fmt, UInteger size, bool mipmapped) {
+    if (!size)
+        throw std::invalid_argument("empty cube texture");
+    auto d = texture2DDescriptor(fmt, size, size, mipmapped);
+    d->setTextureType(TextureTypeCube);
+    return d;
+}
 Texture *Device::newTexture(const TextureDescriptor *d) {
     if (!d)
         throw std::invalid_argument("missing texture descriptor");
@@ -488,6 +495,63 @@ void BlitCommandEncoder::copyFromTexture(Texture *src, UInteger slice, UInteger 
         throw std::invalid_argument("only 2D texture copies supported");
     args(emit(RMOp::CopyTexture, src, dst),
          {o.x, o.y, o.z, level, slice, d.x, d.y, d.z, otherLevel, otherSlice, size.width, size.height});
+}
+namespace {
+bool sameMipSize(Texture *a, UInteger i, Texture *b, UInteger j) {
+    return std::max<UInteger>(1, a->width() >> i) == std::max<UInteger>(1, b->width() >> j) &&
+           std::max<UInteger>(1, a->height() >> i) == std::max<UInteger>(1, b->height() >> j);
+}
+struct Subresource {
+    Texture *root;
+    UInteger slice, level;
+    Subresource(Texture *tex, UInteger s, UInteger m) : root(tex), slice(s), level(m) {
+        while (root->parentTexture()) {
+            slice += root->parentRelativeSlice();
+            level += root->parentRelativeLevel();
+            root = root->parentTexture();
+        }
+    }
+};
+}
+void BlitCommandEncoder::copyFromTexture(Texture *src, Texture *dst) {
+    if (!src || !dst)
+        throw std::invalid_argument("missing blit texture");
+    UInteger m = 0, n = 0;
+    if (!sameMipSize(src, 0, dst, 0)) {
+        while (++m < src->mipmapLevelCount() && !sameMipSize(src, m, dst, 0)) {}
+        if (m == src->mipmapLevelCount()) {
+            m = 0;
+            while (++n < dst->mipmapLevelCount() && !sameMipSize(src, 0, dst, n)) {}
+            if (n == dst->mipmapLevelCount())
+                throw std::invalid_argument("incompatible blit mip dimensions");
+        }
+    }
+    copyFromTexture(src, 0, m, dst, 0, n,
+                    std::min(src->arrayLength() * faces(src->textureType()),
+                             dst->arrayLength() * faces(dst->textureType())),
+                    std::min(src->mipmapLevelCount() - m, dst->mipmapLevelCount() - n));
+}
+void BlitCommandEncoder::copyFromTexture(Texture *src, UInteger srcSlice, UInteger srcLevel,
+                                         Texture *dst, UInteger dstSlice, UInteger dstLevel,
+                                         UInteger sliceCount, UInteger levelCount) {
+    if (!src || !dst || src->pixelFormat() != dst->pixelFormat())
+        throw std::invalid_argument("incompatible blit textures");
+    checkRange({srcLevel, levelCount}, src->mipmapLevelCount());
+    checkRange({dstLevel, levelCount}, dst->mipmapLevelCount());
+    checkRange({srcSlice, sliceCount}, src->arrayLength() * faces(src->textureType()));
+    checkRange({dstSlice, sliceCount}, dst->arrayLength() * faces(dst->textureType()));
+    if (!sameMipSize(src, srcLevel, dst, dstLevel))
+        throw std::invalid_argument("incompatible blit mip dimensions");
+    Subresource a(src, srcSlice, srcLevel), b(dst, dstSlice, dstLevel);
+    if (a.root == b.root && a.slice < b.slice + sliceCount && b.slice < a.slice + sliceCount &&
+        a.level < b.level + levelCount && b.level < a.level + levelCount)
+        throw std::invalid_argument("overlapping blit subresources");
+    for (UInteger i = 0; i < levelCount; ++i) {
+        Size extent{std::max<UInteger>(1, src->width() >> (srcLevel+i)),
+                    std::max<UInteger>(1, src->height() >> (srcLevel+i)), 1};
+        for (UInteger j = 0; j < sliceCount; ++j)
+            copyFromTexture(src, srcSlice+j, srcLevel+i, {}, extent, dst, dstSlice+j, dstLevel+i, {});
+    }
 }
 void BlitCommandEncoder::synchronizeResource(Texture *t) {
     if (!t || t->storageMode() != StorageModeManaged)

@@ -278,6 +278,7 @@ class TextureDescriptor final : public detail::Descriptor<TextureDescriptor> {
   public:
     static TextureDescriptor *texture2DDescriptor(PixelFormat format, UInteger w, UInteger h,
                                                   bool mipmapped);
+    static TextureDescriptor *textureCubeDescriptor(PixelFormat format, UInteger size, bool mipmapped);
     void setPixelFormat(PixelFormat p) { format_ = p; }
     void setTextureType(TextureType type) { type_ = type; }
     void setArrayLength(UInteger count) { layers_ = count; }
@@ -291,6 +292,8 @@ class TextureDescriptor final : public detail::Descriptor<TextureDescriptor> {
     UInteger arrayLength() const { return layers_; }
     UInteger width() const { return w_; }
     UInteger height() const { return h_; }
+    UInteger depth() const { return 1; }
+    UInteger sampleCount() const { return 1; }
     UInteger mipmapLevelCount() const { return mips_; }
     StorageMode storageMode() const { return mode_; }
     TextureUsage usage() const { return usage_; }
@@ -316,6 +319,7 @@ class Texture final : public ResourceObject {
     UInteger width() const { return w_; }
     UInteger height() const { return h_; }
     UInteger depth() const { return 1; }
+    UInteger sampleCount() const { return 1; }
     UInteger mipmapLevelCount() const { return levels_; }
     StorageMode storageMode() const { return mode_; }
     TextureUsage usage() const { return usage_; }
