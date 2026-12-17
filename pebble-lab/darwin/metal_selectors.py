@@ -65,6 +65,9 @@ METHODS = {
     ENC: set("""
         device endEncoding setRenderPipelineState: setDepthStencilState: setDepthBias:slopeScale:clamp:
         setTriangleFillMode: setDepthClipMode: setStencilReferenceValue: setViewport:
+        setStencilFrontReferenceValue:backReferenceValue: setBlendColorRed:green:blue:alpha:
+        memoryBarrierWithScope:afterStages:beforeStages:
+        memoryBarrierWithResources:count:afterStages:beforeStages:
         setViewports:count: setScissorRect: setScissorRects:count: setCullMode:
         setFrontFacingWinding: drawPrimitives:vertexStart:vertexCount:
         drawPrimitives:vertexStart:vertexCount:instanceCount:

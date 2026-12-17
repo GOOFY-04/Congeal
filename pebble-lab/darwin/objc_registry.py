@@ -54,7 +54,7 @@ class ObjCRegistry:
     # are imported. A class binding does not imply all its selectors work.
     bridged = frozenset("""
         NSObject _TtCs12_SwiftObject MTKView NSString NSData MTLRenderPipelineDescriptor
-        MTLDepthStencilDescriptor MTLSamplerDescriptor MTLVertexDescriptor
+        MTLDepthStencilDescriptor MTLStencilDescriptor MTLSamplerDescriptor MTLVertexDescriptor
         MTLRenderPassDescriptor MTLTextureDescriptor NSApplication NSMenu NSMenuItem NSWindow
         NSProcessInfo NSNotification NSLock NSBundle NSDictionary NSArray NSNumber
         NSSet NSMutableSet

@@ -32,7 +32,7 @@ class CommandBuffer final : public NS::Object {
     ~CommandBuffer() override;
     struct Impl;
     std::unique_ptr<Impl> p;
-    uint64_t begin(RMOp, ResourceObject *resource = nullptr);
+    uint64_t begin(RMOp, ResourceObject *resource = nullptr, ResourceObject *extra = nullptr);
     RMRecord &append(uint64_t token, RMOp op, ResourceObject *a = nullptr, ResourceObject *b = nullptr,
                      UInteger slot = 0);
     static void complete(void *) noexcept;
@@ -141,6 +141,34 @@ class RenderCommandEncoder final : public CommandEncoder {
     }
     void setFragmentSamplerState(SamplerState *s, UInteger i) {
         emit(RMOp::FragmentSampler, s, nullptr, i);
+    }
+    void setDepthStencilState(const DepthStencilState *);
+    void setDepthBias(float depthBias, float slopeScale, float clamp) {
+        auto &r = emit(RMOp::DepthBias);
+        r.floats[0] = depthBias;
+        r.floats[1] = slopeScale;
+        r.floats[2] = clamp;
+    }
+    void setBlendColorRed(float red, float green, float blue, float alpha) {
+        auto &r = emit(RMOp::BlendColor);
+        r.floats[0] = red;
+        r.floats[1] = green;
+        r.floats[2] = blue;
+        r.floats[3] = alpha;
+    }
+    void setTriangleFillMode(TriangleFillMode mode) { emit(RMOp::TriangleFill, nullptr, nullptr, mode); }
+    void setDepthClipMode(DepthClipMode mode) { emit(RMOp::DepthClip, nullptr, nullptr, mode); }
+    void setStencilReferenceValue(uint32_t value) { setStencilFrontReferenceValue(value, value); }
+    void setStencilFrontReferenceValue(uint32_t front, uint32_t back) {
+        auto &r = emit(RMOp::StencilReference);
+        r.args[0] = front;
+        r.args[1] = back;
+    }
+    void memoryBarrier(BarrierScope scope, RenderStages after, RenderStages before) {
+        auto &r = emit(RMOp::RenderBarrier);
+        r.args[0] = scope;
+        r.args[1] = after;
+        r.args[2] = before;
     }
     void setViewport(Viewport);
     void setScissorRect(ScissorRect);

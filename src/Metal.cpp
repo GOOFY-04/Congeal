@@ -70,6 +70,10 @@ uint64_t texelBytes(PixelFormat format) {
         throw std::invalid_argument("texture host layout unsupported");
     }
 }
+void checkTextureFormat(PixelFormat f) {
+    if (f != PixelFormatDepth32Float && f != PixelFormatDepth32Float_Stencil8)
+        texelBytes(f);
+}
 void args(RMRecord &r, std::initializer_list<uint64_t> values) {
     std::copy(values.begin(), values.end(), r.args);
 }
@@ -163,7 +167,7 @@ RenderPipelineState *Device::newRenderPipelineState(const RenderPipelineDescript
             }
         }
         return new RenderPipelineState(rm_pipeline_mrt(native(), raw(d->vs_.get()), raw(d->fs_.get()),
-                                                       &g, 0, 0, 1, 0, colors.data()));
+                                                       &g, d->depth_, d->stencil_, 1, 0, colors.data()));
     });
 }
 Buffer *Device::newBuffer(UInteger length, ResourceOptions opts) {
@@ -196,7 +200,7 @@ TextureDescriptor *TextureDescriptor::textureCubeDescriptor(PixelFormat fmt, UIn
 Texture *Device::newTexture(const TextureDescriptor *d) {
     if (!d)
         throw std::invalid_argument("missing texture descriptor");
-    texelBytes(d->pixelFormat());
+    checkTextureFormat(d->pixelFormat());
     checkShape(d->textureType(), d->arrayLength(), d->width(), d->height());
     return new Texture(rm_texture_typed(native(), d->pixelFormat(), detail::small(d->width()),
                                         detail::small(d->height()), d->usage(), d->storageMode(),
@@ -209,7 +213,7 @@ Texture *Texture::newTextureView(PixelFormat format) {
 }
 Texture *Texture::newTextureView(PixelFormat format, TextureType type, NS::Range levels,
                                  NS::Range slices) {
-    texelBytes(format);
+    checkTextureFormat(format);
     checkRange(levels, levels_);
     checkRange(slices, layers_ * faces(type_));
     if (levels.location >= 32)
@@ -318,9 +322,9 @@ RMRecord &CommandBuffer::append(uint64_t token, RMOp op, ResourceObject *a, Reso
         p->current = 0;
     return p->records.back();
 }
-uint64_t CommandBuffer::begin(RMOp op, ResourceObject *resource) {
+uint64_t CommandBuffer::begin(RMOp op, ResourceObject *resource, ResourceObject *extra) {
     p->idle();
-    append(0, op, resource);
+    append(0, op, resource, extra);
     return p->current = ++p->sequence;
 }
 BlitCommandEncoder *CommandBuffer::blitCommandEncoder() {
@@ -336,7 +340,7 @@ RenderCommandEncoder *CommandBuffer::renderCommandEncoder(RenderPassDescriptor *
     auto &colors = d->colorAttachments()->entries;
     // Validate the complete pass before appending any continuation records.
     UInteger width = 0, height = 0;
-    for (const auto &c : colors) {
+    auto validate = [&](const RenderPassAttachmentDescriptor &c) {
         if (const auto *t = c.texture()) {
             if (c.level() >= t->mipmapLevelCount() || c.level() >= 32 ||
                 c.slice() >= t->arrayLength() * faces(t->textureType()))
@@ -348,7 +352,21 @@ RenderCommandEncoder *CommandBuffer::renderCommandEncoder(RenderPassDescriptor *
             width = w;
             height = h;
         }
-    }
+    };
+    for (const auto &c : colors)
+        validate(c);
+    const auto &depth = *d->depthAttachment();
+    const auto &stencil = *d->stencilAttachment();
+    auto *z = depth.texture();
+    validate(depth);
+    if (z && (depth.level() > UINT16_MAX || depth.slice() > UINT16_MAX ||
+              (z->pixelFormat() != PixelFormatDepth32Float &&
+               z->pixelFormat() != PixelFormatDepth32Float_Stencil8)))
+        throw std::invalid_argument("unsupported depth attachment");
+    if (stencil.texture() && (stencil.texture() != z ||
+        z->pixelFormat() != PixelFormatDepth32Float_Stencil8 ||
+        stencil.slice() != depth.slice() || stencil.level() != depth.level()))
+        throw std::invalid_argument("stencil requires the same depth-stencil subresource");
     auto encode = [](RMRecord &r, const RenderPassColorAttachmentDescriptor &c) {
         args(r, {c.load_, c.store_, c.level_});
         r.args[11] = c.slice_;
@@ -364,10 +382,24 @@ RenderCommandEncoder *CommandBuffer::renderCommandEncoder(RenderPassDescriptor *
             found = true;
         }
     }
-    if (!found && !colors[0].texture_)
-        throw std::invalid_argument("missing color attachment");
-    auto token = begin(RMOp::Render, colors[0].texture_.get());
-    encode(p->records.back(), colors[0]);
+    if (!found && !colors[0].texture_ && !z)
+        throw std::invalid_argument("missing color or depth attachment");
+    auto token = begin(RMOp::Render, colors[0].texture_.get(), z);
+    auto &r = p->records.back();
+    encode(r, colors[0]);
+    if (z) {
+        r.slot = uint32_t(depth.level() | (depth.slice() << 16));
+        r.args[3] = depth.loadAction();
+        r.args[4] = depth.storeAction();
+        r.args[5] = CompareFunctionAlways;
+        r.floats[4] = depth.clearDepth();
+        if (stencil.texture()) {
+            r.args[7] = 1;
+            r.args[8] = stencil.loadAction();
+            r.args[9] = stencil.storeAction();
+            r.args[10] = stencil.clearStencil();
+        }
+    }
     return NS::autorelease(new RenderCommandEncoder(this, token));
 }
 void CommandBuffer::encodeWait(Event *e, uint64_t value) {
@@ -564,6 +596,33 @@ void BlitCommandEncoder::synchronizeTexture(Texture *t, UInteger slice, UInteger
     if (slice >= t->arrayLength() * faces(t->textureType()) || level >= t->mipmapLevelCount())
         throw std::out_of_range("managed texture slice or level");
     args(emit(RMOp::SynchronizeTexture, t), {slice, level});
+}
+DepthStencilState::DepthStencilState(Device *device, const DepthStencilDescriptor *d)
+    : device_(NS::RetainPtr(device)) {
+    if (!d || d->depthCompareFunction() > CompareFunctionAlways)
+        throw std::invalid_argument("invalid depth descriptor");
+    words_[0] = d->depthCompareFunction();
+    words_[1] = d->isDepthWriteEnabled();
+    auto face = [&](size_t at, const StencilDescriptor *s) {
+        auto f = s ? s->fields_ : StencilDescriptor::Fields{};
+        if (f.compare > CompareFunctionAlways || f.fail > StencilOperationDecrementWrap ||
+            f.depthFail > StencilOperationDecrementWrap || f.pass > StencilOperationDecrementWrap)
+            throw std::invalid_argument("invalid stencil compare or operation");
+        words_[at] = uint32_t(f.compare) | (uint32_t(f.fail) << 8) |
+                     (uint32_t(f.depthFail) << 16) | (uint32_t(f.pass) << 24);
+        words_[at + 1] = f.read;
+        words_[at + 2] = f.write;
+    };
+    face(2, d->frontFaceStencil());
+    face(5, d->backFaceStencil());
+}
+void RenderCommandEncoder::setDepthStencilState(const DepthStencilState *state) {
+    if (!state) {
+        args(emit(RMOp::DepthState), {CompareFunctionAlways, 0});
+        return;
+    }
+    auto &r = emit(RMOp::DepthStencil, state->device());
+    std::copy(state->words_.begin(), state->words_.end(), r.args);
 }
 void RenderCommandEncoder::setViewport(Viewport v) {
     auto &r = emit(RMOp::Viewport);

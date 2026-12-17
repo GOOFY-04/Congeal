@@ -187,6 +187,53 @@ __attribute__((objc_root_class))
 - (Size)pixelFormat;
 @end
 
+#include "raster_shared.h"
+typedef struct { double x, y, w, h, znear, zfar; } RasterViewport;
+typedef struct { Size x, y, width, height; } RasterScissor;
+
+__attribute__((objc_root_class))
+@interface MTLStencilDescriptor
++ (id)new;
+- (void)setStencilCompareFunction:(Size)compare;
+- (void)setDepthStencilPassOperation:(Size)op;
+- (void)setWriteMask:(unsigned)mask;
+- (void)setReadMask:(unsigned)mask;
+- (unsigned)readMask;
+@end
+
+__attribute__((objc_root_class))
+@interface MTLDepthStencilDescriptor
++ (id)new;
+- (void)setDepthWriteEnabled:(signed char)enabled;
+- (void)setDepthCompareFunction:(Size)func;
+- (void)setFrontFaceStencil:(id)descriptor;
+- (void)setBackFaceStencil:(id)descriptor;
+- (id)frontFaceStencil;
+- (id)backFaceStencil;
+- (id)newDepthStencilStateWithDescriptor:(id)descriptor;
+- (id)depthAttachment;
+- (id)stencilAttachment;
+- (void)setDepthAttachmentPixelFormat:(Size)format;
+- (void)setStencilAttachmentPixelFormat:(Size)format;
+- (void)setClearStencil:(unsigned)stencil;
+- (void)setClearDepth:(double)depth;
+- (void)setBlendingEnabled:(signed char)enabled;
+- (void)setSourceRGBBlendFactor:(Size)factor;
+- (void)setSourceAlphaBlendFactor:(Size)factor;
+- (void)setDepthStencilState:(id)state;
+- (void)setFrontFacingWinding:(Size)winding;
+- (void)setDepthClipMode:(Size)mode;
+- (void)setTriangleFillMode:(Size)mode;
+- (void)setViewport:(RasterViewport)vp;
+- (void)setScissorRect:(RasterScissor)scissor;
+- (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a;
+- (void)setStencilReferenceValue:(unsigned)value;
+- (void)setStencilFrontReferenceValue:(unsigned)front backReferenceValue:(unsigned)back;
+- (void)memoryBarrierWithScope:(Size)scope afterStages:(Size)after beforeStages:(Size)before;
+- (void)memoryBarrierWithResources:(const id *)resources count:(Size)count
+                      afterStages:(Size)after beforeStages:(Size)before;
+@end
+
 __attribute__((objc_root_class))
 @interface MTLRenderPassDescriptor
 + (id)renderPassDescriptor;
@@ -597,6 +644,97 @@ static int drawable_colors(id dev) {
     [old release];
     if ([dev retainCount] != before) return 234;
     return result;
+}
+
+static int raster_states(id dev) {
+    Size before = [dev retainCount];
+    @autoreleasepool {
+        id lib = [dev newLibraryWithSource:str(rasterSource) options:0 error:0];
+        if (!lib) return 201;
+        id vs = [lib newFunctionWithName:str("raster_pos")];
+        id fs = [lib newFunctionWithName:str("raster_white")];
+        id pd = [MTLRenderPipelineDescriptor new];
+        [pd setVertexFunction:vs]; [pd setFragmentFunction:fs];
+        [pd setDepthAttachmentPixelFormat:260]; [pd setStencilAttachmentPixelFormat:260];
+        id c = [[pd colorAttachments] objectAtIndexedSubscript:0];
+        [c setPixelFormat:70]; [c setBlendingEnabled:1];
+        [c setSourceRGBBlendFactor:11]; [c setSourceAlphaBlendFactor:13];
+        id pipeline = [dev newRenderPipelineStateWithDescriptor:pd error:0];
+        [vs release]; [fs release]; [lib release]; [pd release];
+        if (!pipeline) return 202;
+
+        id td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:70
+                          width:rasterWidth height:rasterHeight mipmapped:0];
+        [td setStorageMode:2]; [td setUsage:4];
+        id color = [dev newTextureWithDescriptor:td];
+        [td setPixelFormat:260];
+        id z = [dev newTextureWithDescriptor:td];
+        id result = [dev newBufferWithLength:rasterBytes options:0];
+        id queue = [dev newCommandQueue], cmd = [queue commandBuffer];
+        id pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        id out = [[pass colorAttachments] objectAtIndexedSubscript:0];
+        [out setTexture:color]; [out setLoadAction:2]; [out setStoreAction:1];
+        id depth = [pass depthAttachment], stencil = [pass stencilAttachment];
+        [depth setTexture:z]; [depth setLoadAction:2]; [depth setClearDepth:1.];
+        [stencil setTexture:z]; [stencil setLoadAction:2]; [stencil setClearStencil:0xa0];
+        id enc = [cmd renderCommandEncoderWithDescriptor:pass];
+        if (![enc respondsToSelector:@selector(setBlendColorRed:green:blue:alpha:)] ||
+            ![enc respondsToSelector:@selector(setStencilFrontReferenceValue:backReferenceValue:)] ||
+            ![enc respondsToSelector:@selector(memoryBarrierWithResources:count:afterStages:beforeStages:)])
+            return 203;
+        [enc setRenderPipelineState:pipeline];
+        [pipeline release];
+        id d = [MTLDepthStencilDescriptor new], f = [MTLStencilDescriptor new];
+        id states[4] = {0};
+        [d setDepthWriteEnabled:1]; [d setDepthCompareFunction:1];
+        states[writeDepth] = [dev newDepthStencilStateWithDescriptor:d];
+        [d setDepthWriteEnabled:0]; [d setDepthCompareFunction:7];
+        [f setDepthStencilPassOperation:2]; [f setWriteMask:15];
+        [d setFrontFaceStencil:f]; [d setBackFaceStencil:f];
+        [f setDepthStencilPassOperation:0]; [f setStencilCompareFunction:2];
+        if ([d frontFaceStencil] == f || [d frontFaceStencil] == [d backFaceStencil]) return 204;
+        states[writeStencil] = [dev newDepthStencilStateWithDescriptor:d];
+        [d setFrontFaceStencil:f];
+        [f setReadMask:15]; [d setBackFaceStencil:f];
+        if ([[d frontFaceStencil] readMask] != 0xffffffffu || [[d backFaceStencil] readMask] != 15)
+            return 205;
+        states[testStencil] = [dev newDepthStencilStateWithDescriptor:d];
+        [[d frontFaceStencil] setStencilCompareFunction:0]; [d setBackFaceStencil:0];
+        [d release]; [f release];
+        for (Size i=0; i < sizeof(rasterActions)/sizeof(*rasterActions); ++i) {
+            const RasterAction *a = &rasterActions[i];
+            unsigned x = a->at%4 * tile, y = a->at/4 * tile;
+            [enc setViewport:(RasterViewport){x,y,tile,tile,0,1}];
+            [enc setScissorRect:(RasterScissor){x,y,tile,tile}];
+            [enc setBlendColorRed:a->r green:a->g blue:a->b alpha:a->a];
+            [enc setTriangleFillMode:a->at == 2];
+            [enc setDepthClipMode:a->at == 1];
+            [enc setFrontFacingWinding:a->at != 6];
+            [enc setDepthStencilState:states[a->state]];
+            if (a->front == a->back) [enc setStencilReferenceValue:a->front];
+            else [enc setStencilFrontReferenceValue:a->front backReferenceValue:a->back];
+            [enc drawPrimitives:3 vertexStart:a->first vertexCount:3];
+            if (a->state == writeStencil && a->at == 5)
+                [enc memoryBarrierWithScope:4 afterStages:2 beforeStages:2];
+            if (a->state == writeStencil && a->at == 6)
+                [enc memoryBarrierWithResources:&z count:1 afterStages:2 beforeStages:2];
+        }
+        [enc endEncoding];
+        for (unsigned i = 1; i < 4; ++i) [states[i] release];
+        id blit = [cmd blitCommandEncoder];
+        [blit copyFromTexture:color sourceSlice:0 sourceLevel:0 sourceOrigin:(Grid){0,0,0}
+              sourceSize:(Grid){rasterWidth,rasterHeight,1} toBuffer:result destinationOffset:0
+              destinationBytesPerRow:rasterWidth*4 destinationBytesPerImage:0 options:0];
+        [blit endEncoding];
+        [depth setTexture:0]; [stencil setTexture:0]; [out setTexture:0];
+        [z release]; [color release];
+        [cmd commit]; [cmd waitUntilCompleted];
+        if ([cmd status] != 4) return 206;
+        int code = rasterCheck([result contents]);
+        [result release]; [queue release];
+        if (code) return code;
+    }
+    return [dev retainCount] == before ? 0 : 207;
 }
 
 static int callback_render(id dev, id done) {
@@ -1764,6 +1902,7 @@ int main(int argc, const char **argv) {
         if (argv[1][1] == 'A') return managed_alias(dev);
         if (argv[1][1] == 'Z') return managed_planes(dev);
         if (argv[1][1] == 'K') return mip_copies(dev);
+        if (argv[1][1] == 'U') return raster_states(dev);
         if (argv[1][1] == 'G') return threadgroups(dev);
         if (argv[1][1] == 'R') return reduction_order(dev);
         if (argv[1][1] == 'M') return macros(dev);

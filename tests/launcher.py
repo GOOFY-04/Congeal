@@ -1782,6 +1782,39 @@ class BindingRangeTests(unittest.TestCase):
         self.enc = EncoderABI(vm)
         self.enc.active[10] = set()
 
+    def test_render_barrier_validates_before_retaining_and_checks_guest_widths(self):
+        from metal_selectors import supports
+        self.state['status'] = 0
+        self.enc.vm.objects[20] = ('MTLRenderCommandEncoder', 10, 1)
+        send = self.enc.send
+        scoped = 'memoryBarrierWithScope:afterStages:beforeStages:'
+        listed = 'memoryBarrierWithResources:count:afterStages:beforeStages:'
+        both = 'setStencilFrontReferenceValue:backReferenceValue:'
+        bad = [(listed, (32, 3, 2, 1)), (listed, (0, 1, 1, 2)),
+               (listed, (32, 4097, 1, 2)), (listed, (32, 1, 0, 2)),
+               (scoped, (0, 1, 2)), (scoped, (8, 1, 2)), (scoped, (1, 4, 1)),
+               (scoped, (1, 1, 0)), ('setTriangleFillMode:', (2,)), ('setDepthClipMode:', (1<<32,))]
+        for selector, args in bad:
+            self.assertTrue(supports(self.enc.vm, 'MTLRenderCommandEncoder', 10, selector))
+            self.assertFalse(supports(self.enc.vm, 'MTLComputeCommandEncoder', 10, selector))
+            with self.assertRaises(ValueError):
+                send(20, selector, args)
+        self.data[48] = struct.pack('<2Q', 4, 5)
+        self.resources[5]['device'] = 2
+        with self.assertRaisesRegex(ValueError, 'resource'):
+            send(20, listed, (48, 2, 3, 2))
+        self.assertEqual((self.state['records'], self.refs), ([], []))
+        self.resources[5]['device'] = 1
+        send(20, listed, (48, 2, 3, 2))
+        send(20, scoped, (4, 2, 1))
+        send(20, both, (0x100000009, 0x100))
+        send(20, 'setStencilReferenceValue:', (0xffffffff,))
+        self.assertEqual([(r.op, list(r.args[:3])) for r in self.state['records']],
+                         [(53, [7,3,2]), (53, [4,2,1]), (54, [9,256,0]), (54, [0xffffffff]*2+[0])])
+        self.assertEqual(self.refs, [(4,1), (5,1)])
+        self.enc._cancel(10)
+        self.assertCountEqual(self.refs, [(4,1), (5,1), (4,-1), (5,-1)])
+
     def test_compute_and_render_fences_retain_until_completion(self):
         from metal_selectors import supports
         self.state['status'] = 0
@@ -1895,6 +1928,37 @@ class CommandQueueTests(unittest.TestCase):
                                   ref=lambda p, d: self.refs.append((p,d)) or p, extension=None,
                                   objc=SimpleNamespace(owned_arrays={}), metal_abi=SimpleNamespace(lib=None))
         self.enc = EncoderABI(self.vm)
+
+    def test_depth_stencil_copies_faces_and_rejects_invalid_ops(self):
+        from pipeline_abi import DEFAULTS, DEPTH, FACE
+        p = PipelineABI(self.vm)
+        self.vm.trace = []
+        d = self.vm.obj(DEPTH, DEFAULTS[DEPTH].copy())
+        f = self.vm.obj(FACE, DEFAULTS[FACE].copy())
+        self.assertEqual(p.depth_record(p._depth(1, d)), (7, 0))
+        p.send(f, 'setStencilFailureOperation:', (6,))
+        p.send(f, 'setDepthFailureOperation:', (7,))
+        p.send(f, 'setWriteMask:', (0x0000ff00,))
+        p.send(d, 'setFrontFaceStencil:', (f,))
+        p.send(f, 'setStencilCompareFunction:', (0,))
+        p.send(f, 'setDepthStencilPassOperation:', (4,))
+        p.send(d, 'setBackFaceStencil:', (f,))
+        s = p._depth(1, d)
+        front = p.send(d, 'frontFaceStencil', ())
+        back = p.send(d, 'backFaceStencil', ())
+        self.assertEqual(len({f, front, back}), 3)
+        for key in ('StencilCompareFunction', 'DepthStencilPassOperation',
+                    'StencilFailureOperation', 'DepthFailureOperation'):
+            old = self.objects[front][1].copy()
+            p.send(front, 'set' + key + ':', (8,))
+            with self.assertRaisesRegex(ValueError, 'stencil'):
+                p._depth(1, d)
+            self.objects[front][1] = old
+        p.send(d, 'setFrontFaceStencil:', (0,))
+        p.send(d, 'setBackFaceStencil:', (0,))
+        self.assertNotIn(d, p._owned)
+        self.assertEqual(p.depth_record(s), (7, 0, 0x00070607, 0xffffffff, 0xff00,
+                                            0x04070600, 0xffffffff, 0xff00))
 
     def test_unretained_resource_dies_before_commit(self):
         queue = self.enc.queues.create(1, 1)

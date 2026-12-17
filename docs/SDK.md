@@ -55,6 +55,33 @@ color->setSlice(1);
 
 The [C++ regression test](https://github.com/GOOFY-04/Congeal/blob/main/tests/mrt.cpp) verifies writes to multiple attachments, nested views and the contents of adjacent slices.
 
+## Raster state and depth tests
+
+Set the depth and stencil pixel formats on the pipeline before creating it. For stencil tests, bind the same private `PixelFormatDepth32Float_Stencil8` texture, mip and slice on both pass attachments. Depth alone can use `PixelFormatDepth32Float`. Configure clear, load and store actions on each attachment separately. Set the viewport before drawing.
+
+```cpp
+auto face = NS::TransferPtr(MTL::StencilDescriptor::alloc()->init());
+face->setStencilCompareFunction(MTL::CompareFunctionEqual);
+face->setReadMask(0x0f);
+auto desc = NS::TransferPtr(MTL::DepthStencilDescriptor::alloc()->init());
+desc->setFrontFaceStencil(face.get());
+desc->setBackFaceStencil(face.get());
+auto state = NS::TransferPtr(device->newDepthStencilState(desc.get()));
+encoder->setDepthStencilState(state.get());
+encoder->setStencilFrontReferenceValue(5, 9);
+encoder->setTriangleFillMode(MTL::TriangleFillModeLines);
+encoder->setDepthClipMode(MTL::DepthClipModeClamp);
+```
+
+The descriptor copies each face. A new state takes a snapshot, and the command buffer keeps the device and textures alive through submission. Passing `nullptr` to `setDepthStencilState` resets the tests. For a constant blend, set the pipeline's source RGB and alpha factors to `BlendFactorBlendColor` and `BlendFactorBlendAlpha`, enable blending and call `setBlendColorRed(r,g,b,a)` on the render encoder. The scope-based render barrier accepts buffers, textures and render targets for vertex and fragment stages and orders the whole encoder at that point.
+
+The [raster regression](https://github.com/GOOFY-04/Congeal/blob/main/tests/raster.cpp) compiles MSL at runtime. Build the MinGW SDK first and run from the repository root with the Metal compiler available.
+
+```powershell
+g++.exe -std=c++17 -O2 -Iinclude tests/raster.cpp dist/lib/libReverseMoltenCpp.a dist/lib/libreverse_molten.dll.a -static -o dist/bin/raster.exe
+./dist/bin/raster.exe 4060
+```
+
 ## CMake
 
 Set `ReverseMolten_DIR` to the SDK directory containing `ReverseMoltenConfig.cmake`. With an existing application target named `myApp`, link the front end and copy the runtime beside the executable.

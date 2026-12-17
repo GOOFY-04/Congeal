@@ -36,6 +36,10 @@ VERTEX = 'MTLVertexDescriptor'
 PIPELINE = 'MTLRenderPipelineDescriptor'
 COMPUTE = 'MTLComputePipelineDescriptor'
 DEPTH = 'MTLDepthStencilDescriptor'
+FACE = 'MTLStencilDescriptor'
+FACE_KEYS = ('frontFaceStencil', 'backFaceStencil')
+STENCIL_OPS = ('stencilCompareFunction', 'stencilFailureOperation',
+               'depthFailureOperation', 'depthStencilPassOperation')
 SAMPLER = 'MTLSamplerDescriptor'
 COLOR = 'MTLRenderPipelineColorAttachmentDescriptor'
 ATTR = 'MTLVertexAttributeDescriptor'
@@ -60,6 +64,8 @@ DEFAULTS = {
                    tessellationFactorStepFunction=0, tessellationOutputWindingOrder=0,
                    depthAttachmentPixelFormat=0, stencilAttachmentPixelFormat=0, label=0),
     DEPTH: dict(depthCompareFunction=7, depthWriteEnabled=0, frontFaceStencil=0, backFaceStencil=0, label=0),
+    FACE: dict(stencilCompareFunction=7, stencilFailureOperation=0, depthFailureOperation=0,
+               depthStencilPassOperation=0, readMask=0xffffffff, writeMask=0xffffffff),
     SAMPLER: dict(minFilter=0, magFilter=0, mipFilter=0, sAddressMode=0,
                   tAddressMode=0, rAddressMode=0, compareFunction=0, maxAnisotropy=1,
                   normalizedCoordinates=1, lodMinClamp=0., lodMaxClamp=3.402823466e38, borderColor=0, label=0),
@@ -447,8 +453,13 @@ class PipelineABI:
 
     def _depth(self, device, descriptor):
         state = self.vm.handle(descriptor, DEPTH).copy()
-        require(not state.get('frontFaceStencil') and not state.get('backFaceStencil'),
-                'non-default stencil tests unsupported')
+        # A state is immutable even if its descriptor or a returned face changes.
+        for key in FACE_KEYS:
+            ptr = state[key]
+            face = self.vm.handle(ptr, FACE) if ptr else DEFAULTS[FACE]
+            ops = [face[field] for field in STENCIL_OPS]
+            require(all(0 <= op < 8 for op in ops), 'invalid Metal stencil compare or operation')
+            state[key] = (int.from_bytes(bytes(ops), 'little'), face['readMask'], face['writeMask'])
         require(state['depthCompareFunction'] < 8, 'invalid Metal depth compare function')
         state['device'] = device
         ptr = self.vm.obj('MTLDepthStencilState', state)
@@ -456,6 +467,13 @@ class PipelineABI:
         self._retain(ptr, 'label', state['label'])
         self.vm.trace.append('Metal depth state compare=%d write=%d' % self.depth_args(ptr))
         return ptr
+
+    def depth_record(self, ptr):
+        state = self.vm.handle(ptr, 'MTLDepthStencilState')
+        front, back = (state[k] for k in FACE_KEYS)
+        # Retain the original record for depth-only draws and default stencil.
+        values = self.depth_args(ptr)
+        return values if front == back == (7, 0xffffffff, 0xffffffff) else values + front + back
 
     def depth_args(self, ptr):
         """ReverseMolten RMRecord.args[5:7] for a render pass with depth."""
@@ -568,6 +586,13 @@ class PipelineABI:
             if kind == COMPUTE and key == 'requiredThreadsPerThreadgroup':
                 new = struct.unpack('<3Q', vm.uc.mem_read(new, 24))
                 require(max(new) <= 0xffffffff, 'Metal threadgroup size overflow')
+            elif kind == DEPTH and key in FACE_KEYS:
+                # Both properties are @NSCopying, including when assigning one
+                # descriptor to both faces. Adopt the copy's initial reference.
+                if new:
+                    new = vm.obj(FACE, vm.handle(new, FACE).copy())
+                self._retain(p, key, new)
+                vm.ref(new, -1)
             elif key in REFERENCES:
                 if new:
                     vm.handle(new, REFERENCES[key])

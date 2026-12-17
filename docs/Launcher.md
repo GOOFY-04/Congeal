@@ -517,6 +517,12 @@ For each successful override, `linearStorageOverrideSources` counts the last exp
 
 ## Graphics through the same launcher
 
+### Raster state and depth tests
+
+The ARM64 bridge and [C++ SDK](SDK.md#raster-state-and-depth-tests) share a command format for constant blend colors, wireframe, depth clipping or clamping, depth bias and two-sided stencil. Each [front](https://developer.apple.com/documentation/metal/mtldepthstencildescriptor/frontfacestencil) or [back](https://developer.apple.com/documentation/metal/mtldepthstencildescriptor/backfacestencil) descriptor is copied independently. Each face has its own compare function, fail and pass operations, masks and reference. A missing face disables testing for that side. The two attachments must refer to the same depth32-float/stencil8 subresource. A [render memory barrier](https://developer.apple.com/documentation/metal/mtlrendercommandencoder/memorybarrier%28scope%3Aafter%3Abefore%3A%29) validates the stages and scope or resource array, then orders the whole encoder. Only vertex and fragment stages are supported.
+
+The ARM64 `TURaster` case in [guest_compute.m](../tests/guest_compute.m) and the [Windows C++ test](../tests/raster.cpp) share [MSL, draw inputs and pixel checks](../tests/raster_shared.h). One submission draws 14 triangles across eight tiles. The test checks all 32,768 pixels, tolerating one quantization step in a fractional blend and a bounded range of edge pixels for lines. It rejects a filled triangle in the line tile. Four tiles include a second draw that must fail clipping, depth or stencil tests. The test also mutates descriptors and releases resources before commit. It checks the final image and resource lifetime. It does not isolate the cost or minimum ordering of the barriers.
+
 ### Single-view AppKit applications
 
 Use `--mtk-frames N` to drive an offscreen application for 1 to 10,000 presentations. This mode expects the main executable to reach `NSApplication.run`, call its launch delegate and expose one visible window with an active MTKView as its content view. The launcher resolves the view through its Objective-C superclass chain. It invokes the guest's resize callback when available and calls `drawInMTKView:` with an autorelease pool on the main guest thread. The process deadline applies throughout.

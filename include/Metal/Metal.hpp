@@ -84,8 +84,12 @@ enum PixelFormat : uint32_t {
     PixelFormatBGRA8Unorm_sRGB = 81,
     PixelFormatRG32Float = 105,
     PixelFormatRGBA16Float = 115,
-    PixelFormatRGBA32Float = 125
+    PixelFormatRGBA32Float = 125,
+    PixelFormatDepth32Float = 252,
+    PixelFormatDepth32Float_Stencil8 = 260
 };
+using BarrierScope = UInteger;
+constexpr BarrierScope BarrierScopeBuffers = 1, BarrierScopeTextures = 2, BarrierScopeRenderTargets = 4;
 using RenderStages = UInteger;
 constexpr RenderStages RenderStageVertex = 1, RenderStageFragment = 2;
 enum PrimitiveType : uint32_t {
@@ -115,6 +119,16 @@ enum ColorWriteMask : uint32_t {
 constexpr ColorWriteMask operator|(ColorWriteMask a, ColorWriteMask b) {
     return ColorWriteMask(uint32_t(a) | uint32_t(b));
 }
+enum TriangleFillMode : uint32_t { TriangleFillModeFill, TriangleFillModeLines };
+enum DepthClipMode : uint32_t { DepthClipModeClip, DepthClipModeClamp };
+enum CompareFunction : uint32_t {
+    CompareFunctionNever, CompareFunctionLess, CompareFunctionEqual, CompareFunctionLessEqual,
+    CompareFunctionGreater, CompareFunctionNotEqual, CompareFunctionGreaterEqual, CompareFunctionAlways
+};
+enum StencilOperation : uint32_t {
+    StencilOperationKeep, StencilOperationZero, StencilOperationReplace, StencilOperationIncrementClamp,
+    StencilOperationDecrementClamp, StencilOperationInvert, StencilOperationIncrementWrap, StencilOperationDecrementWrap
+};
 enum CullMode : uint32_t { CullModeNone, CullModeFront, CullModeBack };
 enum Winding : uint32_t { WindingClockwise, WindingCounterClockwise };
 enum SamplerMinMagFilter : uint32_t { SamplerMinMagFilterNearest, SamplerMinMagFilterLinear };
@@ -141,7 +155,12 @@ enum BlendFactor : uint32_t {
     BlendFactorDestinationColor,
     BlendFactorOneMinusDestinationColor,
     BlendFactorDestinationAlpha,
-    BlendFactorOneMinusDestinationAlpha
+    BlendFactorOneMinusDestinationAlpha,
+    BlendFactorSourceAlphaSaturated,
+    BlendFactorBlendColor,
+    BlendFactorOneMinusBlendColor,
+    BlendFactorBlendAlpha,
+    BlendFactorOneMinusBlendAlpha
 };
 enum BlendOperation : uint32_t {
     BlendOperationAdd,
@@ -408,24 +427,83 @@ class RenderPipelineColorAttachmentDescriptor {
     void setRGBBlendOperation(BlendOperation v) { setRgbBlendOperation(v); }
     void setAlphaBlendOperation(BlendOperation v) { state_.opAlpha = v; }
 };
+class StencilDescriptor final : public detail::Descriptor<StencilDescriptor> {
+    friend class DepthStencilDescriptor;
+    friend class DepthStencilState;
+    struct Fields {
+        CompareFunction compare = CompareFunctionAlways;
+        StencilOperation fail{}, depthFail{}, pass{};
+        uint32_t read = UINT32_MAX, write = UINT32_MAX;
+    } fields_;
+
+  public:
+    void setStencilCompareFunction(CompareFunction f) { fields_.compare = f; }
+    CompareFunction stencilCompareFunction() const { return fields_.compare; }
+    void setStencilFailureOperation(StencilOperation op) { fields_.fail = op; }
+    StencilOperation stencilFailureOperation() const { return fields_.fail; }
+    void setDepthFailureOperation(StencilOperation op) { fields_.depthFail = op; }
+    StencilOperation depthFailureOperation() const { return fields_.depthFail; }
+    void setDepthStencilPassOperation(StencilOperation op) { fields_.pass = op; }
+    StencilOperation depthStencilPassOperation() const { return fields_.pass; }
+    void setReadMask(uint32_t mask) { fields_.read = mask; }
+    uint32_t readMask() const { return fields_.read; }
+    void setWriteMask(uint32_t mask) { fields_.write = mask; }
+    uint32_t writeMask() const { return fields_.write; }
+};
+class DepthStencilDescriptor final : public detail::Descriptor<DepthStencilDescriptor> {
+    NS::SharedPtr<StencilDescriptor> front_, back_;
+    CompareFunction compare_ = CompareFunctionAlways;
+    bool write_ = false;
+    static NS::SharedPtr<StencilDescriptor> copyFace(const StencilDescriptor *f) {
+        if (!f) return {};
+        auto result = NS::TransferPtr(new StencilDescriptor);
+        result->fields_ = f->fields_;
+        return result;
+    }
+
+  public:
+    void setDepthCompareFunction(CompareFunction f) { compare_ = f; }
+    CompareFunction depthCompareFunction() const { return compare_; }
+    void setDepthWriteEnabled(bool b) { write_ = b; }
+    bool isDepthWriteEnabled() const { return write_; }
+    void setFrontFaceStencil(const StencilDescriptor *f) { front_ = copyFace(f); }
+    void setBackFaceStencil(const StencilDescriptor *f) { back_ = copyFace(f); }
+    StencilDescriptor *frontFaceStencil() const { return front_.get(); }
+    StencilDescriptor *backFaceStencil() const { return back_.get(); }
+};
+class Device;
+class DepthStencilState final : public NS::Object {
+    friend class Device;
+    friend class RenderCommandEncoder;
+    NS::SharedPtr<Device> device_;
+    std::array<uint32_t, 8> words_{};
+    DepthStencilState(Device *, const DepthStencilDescriptor *);
+
+  public:
+    Device *device() const { return device_.get(); }
+};
 class RenderPipelineDescriptor final : public detail::Descriptor<RenderPipelineDescriptor> {
     friend class Device;
     NS::SharedPtr<Function> vs_, fs_;
+    PixelFormat depth_ = PixelFormatInvalid, stencil_ = PixelFormatInvalid;
     NS::SharedPtr<VertexDescriptor> vd_;
     detail::Table<RenderPipelineColorAttachmentDescriptor, 8> colors_;
 
   public:
+    void setDepthAttachmentPixelFormat(PixelFormat f) { depth_ = f; }
+    void setStencilAttachmentPixelFormat(PixelFormat f) { stencil_ = f; }
+    PixelFormat depthAttachmentPixelFormat() const { return depth_; }
+    PixelFormat stencilAttachmentPixelFormat() const { return stencil_; }
     void setVertexFunction(Function *f) { vs_ = NS::RetainPtr(f); }
     void setFragmentFunction(Function *f) { fs_ = NS::RetainPtr(f); }
     void setVertexDescriptor(VertexDescriptor *v) { vd_ = NS::RetainPtr(v); }
     auto *colorAttachments() { return &colors_; }
 };
-class RenderPassColorAttachmentDescriptor {
+class RenderPassAttachmentDescriptor {
     friend class CommandBuffer;
     NS::SharedPtr<Texture> texture_;
     LoadAction load_ = LoadActionDontCare;
     StoreAction store_ = StoreActionStore;
-    ClearColor clear_;
     UInteger level_{}, slice_{};
 
   public:
@@ -441,12 +519,39 @@ class RenderPassColorAttachmentDescriptor {
     UInteger depthPlane() const { return 0; }
     void setLoadAction(LoadAction a) { load_ = a; }
     void setStoreAction(StoreAction a) { store_ = a; }
+    LoadAction loadAction() const { return load_; }
+    StoreAction storeAction() const { return store_; }
+};
+class RenderPassColorAttachmentDescriptor : public RenderPassAttachmentDescriptor {
+    friend class CommandBuffer;
+    ClearColor clear_;
+
+  public:
     void setClearColor(ClearColor c) { clear_ = c; }
+    ClearColor clearColor() const { return clear_; }
+};
+class RenderPassDepthAttachmentDescriptor : public RenderPassAttachmentDescriptor {
+    double clear_ = 1.0;
+
+  public:
+    void setClearDepth(double value) { clear_ = value; }
+    double clearDepth() const { return clear_; }
+};
+class RenderPassStencilAttachmentDescriptor : public RenderPassAttachmentDescriptor {
+    uint32_t clear_{};
+
+  public:
+    void setClearStencil(uint32_t value) { clear_ = value; }
+    uint32_t clearStencil() const { return clear_; }
 };
 class RenderPassDescriptor final : public detail::Descriptor<RenderPassDescriptor> {
     detail::Table<RenderPassColorAttachmentDescriptor, 8> colors_;
+    RenderPassDepthAttachmentDescriptor depth_;
+    RenderPassStencilAttachmentDescriptor stencil_;
 
   public:
+    auto *depthAttachment() { return &depth_; }
+    auto *stencilAttachment() { return &stencil_; }
     static RenderPassDescriptor *renderPassDescriptor() {
         return NS::autorelease(new RenderPassDescriptor);
     }
@@ -473,6 +578,9 @@ class Device final : public ResourceObject {
     Buffer *newBuffer(const void *data, UInteger length, ResourceOptions opts);
     Texture *newTexture(const TextureDescriptor *);
     SamplerState *newSamplerState(const SamplerDescriptor *);
+    DepthStencilState *newDepthStencilState(const DepthStencilDescriptor *d) {
+        return new DepthStencilState(this, d);
+    }
     CommandQueue *newCommandQueue(UInteger maxCount = 64) {
         return new CommandQueue(rm_object(native(), 1, detail::small(maxCount)));
     }

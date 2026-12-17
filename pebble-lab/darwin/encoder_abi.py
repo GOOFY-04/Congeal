@@ -577,20 +577,46 @@ class EncoderABI:
             if ptr:
                 require(vm.handle(ptr,'MTLDepthStencilState')['device']==state['device'],'wrong depth device')
                 self._hold(cmd,ptr)
-            record = Record(op=43)
-            record.args[:2] = vm.pipeline.depth_args(ptr) if ptr else (7,0)
+            values = vm.pipeline.depth_record(ptr) if ptr else (7, 0)
+            record = Record(op=43 if len(values) == 2 else 55)
+            record.args[:len(values)] = values
             records.append(record)
-        elif op == 'setDepthBias:slopeScale:clamp:':
-            record = Record(op=44)
-            record.floats[:3] = struct.unpack('<3f',struct.pack('<3I',*(vm.uc.reg_read(S0+i) for i in range(3))))
+        elif op in ('setDepthBias:slopeScale:clamp:', 'setBlendColorRed:green:blue:alpha:'):
+            n = 3 if op.startswith('setDepth') else 4
+            record = Record(op=44 if n == 3 else 50)
+            bits = (vm.uc.reg_read(S0 + i) for i in range(n))
+            record.floats[:n] = struct.unpack(f'<{n}f', struct.pack(f'<{n}I', *bits))
             records.append(record)
-        elif op=='setTriangleFillMode:':
-            require(args[0]==0,'wireframe unavailable')
-        elif op=='setDepthClipMode:':
-            require(args[0]==0,'depth clamping unavailable')
-        elif op=='setStencilReferenceValue:':
-            # Rejected at pipeline creation if stencil comparison is enabled.
-            state['stencilReferenceValue']=args[0]&255
+        elif op in ('setTriangleFillMode:', 'setDepthClipMode:'):
+            require(args[0] in (0, 1), 'invalid render fill or clip mode')
+            records.append(Record(op=51 if op.startswith('setTriangle') else 52, slot=args[0]))
+        elif op in ('setStencilReferenceValue:', 'setStencilFrontReferenceValue:backReferenceValue:'):
+            record = Record(op=54)
+            back = args[0] if op == 'setStencilReferenceValue:' else args[1]
+            record.args[:2] = args[0] & 0xffffffff, back & 0xffffffff
+            records.append(record)
+        elif op in ('memoryBarrierWithScope:afterStages:beforeStages:',
+                    'memoryBarrierWithResources:count:afterStages:beforeStages:'):
+            listed = op.startswith('memoryBarrierWithResources:')
+            after, before = args[1 + listed:3 + listed]
+            require(0 < after <= 3 and 0 < before <= 3, 'invalid render barrier stages')
+            if listed:
+                address, count = args[:2]
+                require(address and 0 < count <= 4096, 'invalid render barrier list')
+                resources = self._array(address, count)
+                for ptr in resources:
+                    kind = vm.objects.get(ptr, (None,))[0]
+                    require(kind in ('MTLTexture', 'MTLBuffer') and
+                            vm.handle(ptr, kind)['device'] == state['device'], 'invalid render barrier resource')
+                for ptr in resources:
+                    self._hold(cmd, ptr)
+                scope = 7  # The backend's whole-encoder barrier covers the list.
+            else:
+                scope = args[0]
+                require(0 < scope <= 7, 'invalid render barrier scope')
+            record = Record(op=53)
+            record.args[:3] = scope, after, before
+            records.append(record)
         elif op in ('setViewport:','setViewports:count:'):
             require(op=='setViewport:' or args[1]==1,'multiple viewports unsupported')
             record=Record(op=33)

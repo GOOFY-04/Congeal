@@ -43,6 +43,19 @@ impl Record {
             bytes_per_image: self.args[2],
         }
     }
+    // Each face occupies three words. Keep the full 32-bit masks and validate
+    // the four enum bytes before constructing the backend descriptor.
+    fn stencil(&self, at: usize) -> Result<rt::StencilDescriptor> {
+        let [compare, fail, depth, pass] = self.n(at)?.to_le_bytes();
+        let mut d = rt::StencilDescriptor::default();
+        d.stencil_compare_function = u32::from(compare).try_into().map_err(describe)?;
+        d.stencil_failure_operation = u32::from(fail).try_into().map_err(describe)?;
+        d.depth_failure_operation = u32::from(depth).try_into().map_err(describe)?;
+        d.depth_stencil_pass_operation = u32::from(pass).try_into().map_err(describe)?;
+        d.read_mask = self.n(at + 1)?;
+        d.write_mask = self.n(at + 2)?;
+        Ok(d)
+    }
     fn bytes(&self) -> Result<&[u8]> {
         if self.data.is_null() || !(1..=4096).contains(&self.len) {
             return Err("invalid inline argument length".into());
@@ -309,12 +322,37 @@ fn record(
                     g.update_fence(fence)
                 }
             }
-            DepthState => {
+            DepthState | DepthStencil => {
+                if !r.a.is_null() && !matches!(q.peer(r.a)?, Object::Device) {
+                    return Err("invalid depth state device".into());
+                }
                 let mut desc = rt::DepthStencilDescriptor::default();
                 desc.depth_compare_function = r.n(0)?.try_into().map_err(describe)?;
                 desc.depth_write_enabled = a[1] != 0;
+                if matches!(op, DepthStencil) {
+                    desc.front_face_stencil = r.stencil(2)?;
+                    desc.back_face_stencil = r.stencil(5)?;
+                }
                 let state = q.ctx.dev.new_depth_stencil_state(&desc);
                 g.set_depth_stencil_state(Some(&state))
+            }
+            BlendColor => {
+                g.set_blend_color(f[0] as f32, f[1] as f32, f[2] as f32, f[3] as f32);
+                Ok(())
+            }
+            TriangleFill => g.set_triangle_fill_mode(i.try_into().map_err(describe)?),
+            DepthClip => g.set_depth_clip_mode(i.try_into().map_err(describe)?),
+            RenderBarrier => {
+                // The runtime synchronizes the entire render encoder, covering
+                // any subset of buffers, textures and render targets.
+                if !(1..=7).contains(&a[0]) || !(1..=3).contains(&a[1]) || !(1..=3).contains(&a[2]) {
+                    return Err("invalid render barrier scope or stages".into());
+                }
+                g.memory_barrier()
+            }
+            StencilReference => {
+                g.set_stencil_front_back_reference_value(r.n(0)?, r.n(1)?);
+                Ok(())
             }
             DepthBias => {
                 g.set_depth_bias(f[0] as f32, f[1] as f32, f[2] as f32);
