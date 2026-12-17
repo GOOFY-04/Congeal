@@ -100,11 +100,35 @@ def _install_scanners(vm, stubs):
         pc, original = GATE + 0x9600 + index*0x100, stubs[key]
         require(GATE <= original < GATE+0x8000 and pc < GATE+0xb000 and len(code) < 64,
                 'scanner stub collision')
-        # Both loops branch here without changing any input registers or LR.
+        # The loops branch here without changing any input registers or LR.
         delta = (original-pc)//4-len(code)
         words = [*code, 0x14000000 | (delta & 0x3ffffff)]
         vm.uc.mem_write(pc, struct.pack('<%dI' % len(words), *words))
         stubs[key] = pc
+
+    # Keep short strings on the translated CPU. Byte loads avoid reading
+    # past a terminator into the next page. Use x9..x11 as scratch, leaving
+    # x0..x2 unchanged when tail-calling the original checked service.
+    emit(11, '_strlen', [
+        0xD2800009, 0x3869680A, 0x340000AA,  # x9=0 / ldrb w10,[x0,x9] / cbz done
+        0x91000529, 0xF104013F, 0x54FFFF83,  # increment / cmp x9,256 / b.lo loop
+        0x14000003, 0xAA0903E0, 0xD65F03C0,  # fallback / return x9
+    ])
+    emit(12, '_memchr', [
+        0xF104005F, 0x540001C8, 0xB4000122,  # cmp x2,256 / b.hi fallback / cbz x2,none
+        0x53001C2A, 0xD2800009,              # uxtb w10,w1 / x9=0
+        0x3869680B, 0x6B0B015F, 0x540000C0,  # ldrb w11,[x0,x9] / cmp / b.eq found
+        0x91000529, 0xEB02013F, 0x54FFFF63,  # increment / cmp x9,x2 / b.lo loop
+        0xD2800000, 0xD65F03C0,              # none: return NULL
+        0x8B090000, 0xD65F03C0,              # found: return x0+x9
+    ])
+    emit(13, '_strcmp', [
+        0xD2800009, 0x3869680A, 0x3869682B,  # x9=0 / load unsigned bytes
+        0x6B0B015F, 0x540000C1, 0x340000AA,  # cmp / b.ne done / cbz w10,done
+        0x91000529, 0xF104013F, 0x54FFFF23,  # increment / cmp x9,256 / b.lo loop
+        0x14000005,                          # fallback
+        0xDA9F23E0, 0x9A9F97E9, 0xAA090000, 0xD65F03C0,  # return -1, 0 or 1
+    ])
 
     for index, name in enumerate(('_strcspn', '_strspn')):
         emit(index, name, [

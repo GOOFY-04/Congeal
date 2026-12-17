@@ -695,7 +695,7 @@ class Darwin:
         if name=='free':return 0 # Arena storage is reclaimed at VM teardown.
         if name=='strlen':return len(self.cstring(a))
         if name=='strcmp':
-            x,y=self.text(a),self.text(b)
+            x,y=self.cstring(a),self.cstring(b)
             return (x>y)-(x<y)
         if name in ('memcpy','memmove','memset'):
             if 0<c<=4096:

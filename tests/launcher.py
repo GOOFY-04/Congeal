@@ -802,11 +802,13 @@ class MemoryTests(unittest.TestCase):
 class ScanTests(unittest.TestCase):
     def setUp(self):
         names = ('strcspn', 'strspn', 'strtol', 'strtoll', 'strtoul', 'strtoull', 'strtoll_l',
-                 'strtoull_l', 'atoi', 'atol', 'atoll')
+                 'strtoull_l', 'atoi', 'atol', 'atoll', 'strlen', 'strcmp', 'memchr')
         self.fast, self.ref = [Guest(False, timed=True, symbols=names) for _ in range(2)]
         for vm in (self.fast, self.ref):
             vm.extension.threads = SimpleNamespace(current=SimpleNamespace(errno=RIGHT+32), slice_end=float('inf'))
             vm.extension.put = SwiftABI.put.__get__(vm)
+            vm.abi = vm.callbacks = SimpleNamespace(functions=set(), deallocators=[])
+            vm.audio = vm.foundation = None
         _install_scanners(self.fast, self.fast.stubs)
 
     def check(self, name, raw, charset=None, base=10, end=True):
@@ -827,6 +829,32 @@ class ScanTests(unittest.TestCase):
         result = call(self.fast)
         self.assertEqual(result, call(self.ref), (name, raw[:32], charset, base, end))
         return result[0]
+
+    def test_search_length_and_unsigned_comparison(self):
+        import random
+        rng = random.Random(901)
+        # Terminate each input in the final accessible byte of its page.
+        for size in (0, 1, 3, 64, 254, 255, 256, 257, 750, 4095):
+            raw = bytes(rng.randrange(1, 256) for _ in range(size))
+            self.assertEqual(self.check('strlen', raw), size)
+            self.assertEqual(self.check('strcmp', raw, raw), 0)
+            if size:
+                self.assertEqual(self.check('strcmp', raw, raw[:-1]), 1)
+                self.assertEqual(self.check('strcmp', raw[:-1], raw), (1 << 64)-1)
+            for needle in (0, 1, 0xff, 0xffffffffffffffff, 0xabcd000180):
+                for n in (size, size+1):
+                    at = LEFT + 4095 - size
+                    found = (raw + b'\0')[:n].find(bytes([needle & 255]))
+                    expected = at + found if found >= 0 else 0
+                    for vm in (self.fast, self.ref):
+                        vm.uc.mem_write(at, raw + b'\0')
+                        self.assertEqual(vm.compare('_memchr', at, needle, n), expected)
+        self.assertEqual(self.fast.compare('_memchr', 0, 11, 0), 0)
+        self.assertEqual(self.check('strcmp', b'\xff', b'\x7f'), 1)
+        self.assertEqual(self.check('strcmp', b'a'*260+b'\xfe', b'a'*260+b'\xff'), (1 << 64)-1)
+        for name in ('strlen', 'memchr', 'strcmp'):
+            self.assertGreater(self.fast.events[name], 0)
+            self.assertLess(self.fast.events[name], self.ref.events[name])
 
     def test_short_set_scans_and_fallback(self):
         import random
