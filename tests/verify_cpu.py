@@ -1,0 +1,71 @@
+"""Validate sanitized host CPU placement and guest execution samples."""
+from image import require as check
+
+
+def check_placement(runtime):
+    policy = runtime.get('cpuPlacement')
+    observed = [p['blockProfile'] for p in runtime['processes'] if 'blockProfile' in p]
+    if 'cpuPlacement' not in runtime:
+        check(not any('cpuSamples' in p for p in observed), 'CPU observations without placement information')
+        return
+    check(isinstance(policy, dict) and set(policy) == {'requested', 'selected', 'status'}
+          and type(policy['requested']) is bool and type(policy['selected']) is int
+          and 0 <= policy['selected'] <= 64 and policy['status'] in
+          (('selected', 'uniform', 'restricted', 'inherited', 'unavailable')
+           if policy['requested'] else ('observe', 'unavailable'))
+          and (policy['status'] == 'selected') == bool(policy['selected'])
+          and (policy['requested'] or observed)
+          and all('cpuSamples' in p for p in observed), 'invalid CPU placement')
+
+
+def check_profile(proc, images):
+    ranges = [[(s.address-im.base, s.address-im.base+s.size) for s in im.segments if s.prot & 4]
+              for im in images]
+    previous = dict(samples=0, dropped=0, unmapped=0)
+    cpu = dict(highest=0, other=0, unknown=0)
+    keys = {'samples', 'unmapped', 'dropped', 'intervalMilliseconds', 'hotspots'}
+    if 'cpuSamples' in proc['blockProfile']:
+        keys.add('cpuSamples')
+    for mark in [*proc.get('checkpoints', []), proc]:
+        profile = mark['blockProfile']
+        final = mark is proc
+        check(set(profile) == keys
+              and profile['intervalMilliseconds'] == 10
+              and all(type(profile[k]) is int and profile[k] >= 0 for k in previous)
+              and isinstance(profile['hotspots'], list) and len(profile['hotspots']) <= (32 if final else 16),
+              'bad profile shape')
+        if 'cpuSamples' in keys:
+            counts = profile['cpuSamples']
+            check(isinstance(counts, dict) and counts.keys() == cpu.keys()
+                  and all(type(v) is int and v >= 0 for v in counts.values())
+                  and sum(counts.values()) == profile['samples'], 'invalid CPU sample counts')
+            if final:
+                check(all(cpu[k] <= counts[k] for k in cpu), 'CPU checkpoint samples exceed total')
+            else:
+                for k in cpu:
+                    cpu[k] += counts[k]
+        seen = set()
+        hits, last = 0, profile['samples']
+        for item in profile['hotspots']:
+            check(set(item) == {'image', 'offset', 'samples'} and all(type(v) is int for v in item.values()),
+                  'bad profile entry')
+            i, off, n = item['image'], item['offset'], item['samples']
+            check(0 <= i < len(ranges) and 0 <= off and off % 4 == 0
+                  and any(lo <= off < hi for lo, hi in ranges[i]) and (i, off) not in seen
+                  and 0 < n <= last, 'invalid executable image offset or frequency')
+            seen.add((i, off))
+            last = n
+            hits += n
+        check(hits + profile['unmapped'] <= profile['samples']
+              and (len(seen) == (32 if final else 16) or hits + profile['unmapped'] == profile['samples']),
+              'inconsistent hotspot counts')
+        if final:
+            check(all(previous[k] <= profile[k] for k in previous)
+                  and previous['samples']-previous['unmapped'] <= profile['samples']-profile['unmapped'],
+                  'checkpoint profiles exceed whole-process totals')
+            previous = profile
+        else:
+            for k in previous:
+                previous[k] += profile[k]
+        check(previous['samples'] <= 524288 and (not previous['dropped'] or previous['samples'] == 524288)
+              and previous['samples']+previous['dropped'] <= mark['guestBlockVisits']//4096, 'bad sample total')

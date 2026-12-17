@@ -17,6 +17,7 @@ from gravitymark import (BENCHMARK_ARGV, EXPECTED, OUT, TIMES, ProgressLog, Scen
                          code_pages, deferred_light_status, hashes)
 from gravitymark_result import check, result_lines, verified_metrics
 from runner import BACKEND, main as launch
+from verify_cpu import check_placement, check_profile
 from bundle import Program
 
 
@@ -100,6 +101,8 @@ def command(opts, report):
             '--msl23', '--buffer-mib', '5120', '--texture-handles', '16384', '--quiet',
             '--timeout', str(opts.timeout), '--progress', str(opts.progress),
             *(['--native-imports'] if opts.native_imports else []),
+            *(['--prefer-performance-cores'] if opts.prefer_performance_cores else []),
+            *(['--profile-blocks'] if opts.profile_blocks else []),
             *(['--backend', str(opts.backend.resolve())] if opts.backend else []),
             '--report', str(report), str(opts.app), '--', *BENCHMARK_ARGV[1:]]
 
@@ -121,6 +124,11 @@ def verify_saved(opts):
     check([code_pages(obj.raw) for obj in [image, *(lib.image for lib in libraries)]]
           == summary['verifiedArm64CodePages'] == [130, 3140], 'unexpected ARM64 pages')
     worker, = execution['processes']
+    check_placement(execution)
+    if opts.profile_blocks:
+        check_profile(worker, [image, *(lib.image for lib in libraries)])
+    check(execution.get('cpuPlacement', {}).get('requested', False) is opts.prefer_performance_cores
+          and ('blockProfile' in worker) == opts.profile_blocks, 'CPU profile or preference mismatch')
     check(worker['arm64Sha256'] == hashlib.sha256(image.raw).hexdigest()
           and worker['linkedSha256'] == [EXPECTED['MacOS/libTellusim_arm64.dylib']]
           and worker['presents'] == summary['presented'] and worker['exitCode'] == 0
@@ -230,6 +238,8 @@ if __name__ == '__main__':
     parser.add_argument('--engine-dll', type=Path, help='verify the CPU engine digest after execution')
     parser.add_argument('--native-bridge', type=Path, help='verify the import helper digest after execution')
     parser.add_argument('--native-imports', action='store_true')
+    parser.add_argument('--prefer-performance-cores', action='store_true')
+    parser.add_argument('--profile-blocks', action='store_true')
     parser.add_argument('--timeout', type=int, default=3600)
     parser.add_argument('--progress', type=int, default=60)
     try:

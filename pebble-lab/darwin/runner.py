@@ -358,7 +358,7 @@ class Launcher:
             vm.pipeline.cache_capacity = options.compute_cache_size
             if options.profile_blocks:
                 from slice_clock import BlockProfile
-                system.threads.block_profile = BlockProfile(vm.image)
+                system.threads.block_profile = BlockProfile(vm.image, classes=self.cpu_classes)
             if vm.native_gate:
                 with Path(vm.native_gate.dll._name).open('rb') as binary:
                     digest = hashlib.file_digest(binary, 'sha256').hexdigest()
@@ -440,7 +440,12 @@ class Launcher:
 
     def execute(self, args):
         try:
-            code = self.run(self.program.entry, [self.program.entry, *args])
+            from host_cpu import placement
+            with placement(self.options.prefer_performance_cores, self.options.profile_blocks) as (policy, classes):
+                self.cpu_classes = classes
+                if policy is not None:
+                    self.report['cpuPlacement'] = policy
+                code = self.run(self.program.entry, [self.program.entry, *args])
             self.report['exitCode'] = code
             self.report['status'] = 'guest-exited'
             return code
@@ -467,6 +472,8 @@ def execution_options(command):
     backend_option(command)
     command.add_argument('--engine', type=Path, help='trusted directory containing an alternate unicorn.dll')
     command.add_argument('--gpu', default='', help='Vulkan index (0-15) or name substring, default prefers discrete GPU')
+    command.add_argument('--prefer-performance-cores', action='store_true',
+                         help='request the fastest Windows CPU class for the current guest execution thread')
 
 
 def backend_option(command):
@@ -542,7 +549,11 @@ def main(argv=None, *, observer=None):
             require(opts.backend.suffix.lower() == '.dll', 'expected a Vulkan backend DLL')
         if opts.command == 'doctor':
             from host_tools import probe
-            result = probe(lambda: load_engine(opts.engine), lambda: Metal(opts.backend), CXX, opts.gpu)
+            from host_cpu import placement
+            with placement(opts.prefer_performance_cores, False) as (policy, _):
+                result = probe(lambda: load_engine(opts.engine), lambda: Metal(opts.backend), CXX, opts.gpu)
+                if policy is not None:
+                    result['cpuPlacement'] = policy
             print(json.dumps(result, indent=2))
             return 0 if result['ready'] else 1
         if opts.command == 'devices':

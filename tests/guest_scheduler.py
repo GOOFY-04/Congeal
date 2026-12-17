@@ -230,18 +230,22 @@ class SchedulerTests(unittest.TestCase):
         def image(base):
             return SimpleNamespace(base=base, segments=[SimpleNamespace(address=base, size=256, prot=5),
                                    SimpleNamespace(address=base+256, size=256, prot=3)])
-        p = BlockProfile(SimpleNamespace(images=[image(CODE), image(0x710000)]), capacity=8)
+        p = BlockProfile(SimpleNamespace(images=[image(CODE), image(0x710000)]), capacity=8, classes={3: 1, 260: 0})
+        p.processors[:] = (3, 260, 3, 3, 0, 0, 260, 3)
         p.storage[:6] = (CODE+8, CODE+8, 0x710000, CODE+256, 0xffffffffff, CODE+1)
         p.state.count = 6
         first = p.snapshot()
+        self.assertEqual(first['cpuSamples'], dict(highest=3, other=1, unknown=2))
         self.assertEqual((first['samples'], first['unmapped'], first['hotspots']),
                          (6, 3, [dict(image=0, offset=8, samples=2), dict(image=1, offset=0, samples=1)]))
         self.assertEqual(p.snapshot()['samples'], 0)
         p.storage[6:] = [CODE, CODE+252]
         p.state.count, p.state.dropped = 8, 9
         second = p.snapshot()
+        self.assertEqual(second['cpuSamples'], dict(highest=1, other=1, unknown=0))
         self.assertEqual((second['samples'], second['dropped']), (2, 9))
         total = p.snapshot(final=True)
+        self.assertEqual(total['cpuSamples'], dict(highest=4, other=2, unknown=2))
         self.assertEqual((total['samples'], total['dropped'], total['unmapped']), (8, 9, 3))
         self.assertEqual(total, p.snapshot(final=True))
 
@@ -252,7 +256,8 @@ class SchedulerTests(unittest.TestCase):
             entry = CODE + 512
             vm.code(512, 0xF1000400, 0x54FFFFE1, 0xD65F03C0)
             profile = BlockProfile(SimpleNamespace(base=CODE, segments=[
-                SimpleNamespace(address=CODE, size=4096, prot=5)]), capacity=1)
+                SimpleNamespace(address=CODE, size=4096, prot=5)]), capacity=1, classes={})
+            profile.processors[0] = 0xffffffff
             clock = SliceClock(vm.uc, inline=inline, profile=profile)
             self.assertIs(vm.uc._congeal_clock.profile, profile)
             vm.uc.reg_write(X0, 9000)
@@ -265,7 +270,9 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(vm.uc.reg_read(X0), 810)
             clock.run(vm.uc, entry, RETURN, 1_000_000)
             self.assertEqual(vm.uc.reg_read(X0), 0)
+            self.assertLess(profile.processors[0], 1 << 24)
             self.assertEqual(profile.snapshot(final=True), dict(intervalMilliseconds=10, samples=1, dropped=1,
+                             cpuSamples=dict(highest=0, other=0, unknown=1),
                              unmapped=0, hotspots=[dict(image=0, offset=512, samples=1)]))
 
     def test_single_thread_progress_does_not_reset_deadline(self):

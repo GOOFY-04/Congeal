@@ -15,18 +15,24 @@ from host_tools import helper_path
 
 class BlockSamples(ct.Structure):
     _fields_ = [('pcs', ct.POINTER(ct.c_uint64)), ('count', ct.c_uint32), ('capacity', ct.c_uint32),
-                ('next', ct.c_int64), ('interval', ct.c_int64), ('dropped', ct.c_uint64)]
+                ('next', ct.c_int64), ('interval', ct.c_int64), ('dropped', ct.c_uint64),
+                ('processors', ct.POINTER(ct.c_uint32))]
 
 
 class BlockProfile:
     """Only export aligned offsets within executable guest images."""
-    def __init__(self, image, capacity=524288):
+    def __init__(self, image, capacity=524288, *, classes=None):
         require(0 < capacity <= 524288, 'invalid profile capacity')
         images = getattr(image, 'images', [image])
         self.ranges = [(s.address, s.address+s.size, index, im.base)
                        for index, im in enumerate(images) for s in im.segments if s.prot & 4]
         self.storage = (ct.c_uint64 * capacity)()
         self.state = BlockSamples(self.storage, 0, capacity)
+        self.classes = classes
+        if classes is not None:
+            self.processors = (ct.c_uint32 * capacity)()
+            self.state.processors = self.processors
+            self.class_totals = Counter()
         self.previous = self.dropped = 0
         self.total = Counter()
 
@@ -39,12 +45,19 @@ class BlockProfile:
                         if lo <= pc < hi and pc >= base and not (pc-base) % 4), None)
             entries[key] += 1
         self.total.update(entries)
+        cpu = {}
+        if self.classes is not None:
+            counts = Counter(self.classes.get(key) for key in self.processors[self.previous:end])
+            self.class_totals.update(counts)
+            if final:
+                counts = self.class_totals
+            cpu['cpuSamples'] = dict(highest=counts[1], other=counts[0], unknown=counts[None])
         dropped = self.state.dropped - self.dropped
         self.previous, self.dropped = end, self.state.dropped
         if final:
             entries, dropped = self.total.copy(), self.dropped
         unmapped = entries.pop(None, 0)
-        return dict(intervalMilliseconds=10, samples=entries.total()+unmapped, unmapped=unmapped,
+        return dict(intervalMilliseconds=10, samples=entries.total()+unmapped, unmapped=unmapped, **cpu,
                     dropped=dropped, hotspots=[dict(image=i, offset=off, samples=n)
                     for (i, off), n in entries.most_common(32 if final else 16)])
 

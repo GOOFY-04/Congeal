@@ -113,6 +113,7 @@ def run(gpu, native=False, backend=None):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--profile-blocks'] if arg == 'TBundle' else []),
+                       *(['--prefer-performance-cores'] if arg == 'TBundle' and entry else []),
                        *(['--compute-cache-size', '2'] if arg in ('TMacro', 'TGroups', 'TCache') and entry else []),
                        *(['--native-imports'] if native else []),
                        *(['--backend', str(backend.resolve())] if backend else []),
@@ -139,6 +140,12 @@ def run(gpu, native=False, backend=None):
                                                  'private label')),
                   'raw inputs or console text in report')
             processes = data['processes']
+            if arg == 'TBundle':
+                policy = data['cpuPlacement']
+                check(policy['requested'] is bool(entry) and (policy['status'] == 'selected')
+                      == (policy['selected'] > 0), 'invalid launch CPU preference')
+            else:
+                check('cpuPlacement' not in data, 'unexpected CPU preference')
             check(all(p['enteredMain'] and p['exitCode'] == code and not p['unboundImports']
                       for p in processes), 'process entry or import resolution failed')
             worker = processes[-1]
@@ -147,6 +154,7 @@ def run(gpu, native=False, backend=None):
                 if 'blockProfile' in proc:
                     profile = proc['blockProfile']
                     check(profile['intervalMilliseconds'] == 10 and not profile['dropped']
+                          and sum(profile['cpuSamples'].values()) == profile['samples']
                           and sum(row['blockProfile']['samples'] for row in proc.get('checkpoints', []))
                           <= profile['samples'] <= proc['guestBlockVisits']//4096, 'invalid guest profile')
             check(all(p['nativeImports'] is native for p in processes)

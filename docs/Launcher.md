@@ -334,11 +334,19 @@ Guest networking is disabled. Foundation synchronous requests return a disconnec
 - `managedUploadBytes` and `managedReadbackBytes` count explicit staging copies. A successful dispatch alone cannot establish numerical parity with native Metal. The synthetic test below checks the data directly.
 - `heapBytes` and `peakMappedBytes` describe the normal arena and mappings. For the separate large allocation pool, check `largestLargeRequestBytes`, `peakLargeAllocationBytes`, `largeAllocations` and `largeAllocationFailures`. A blocked guest can include a bridge operation and source line under `stop`. The report omits the exception message and traceback.
 
+### Windows CPU placement
+
+On a hybrid Windows host, pass `--prefer-performance-cores` to `doctor`, `run`, `tests/geekbench.py` or `tests/general_graphics.py` to request the highest [CPU Set efficiency class](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-system_cpu_set_information). Congeal asks Windows for [soft placement](https://learn.microsoft.com/en-us/windows/win32/procthread/cpu-sets) on the current emulation thread within its existing affinity mask and primary group. It leaves explicit process and thread CPU Sets in place and clears its own preference on return, including after a guest error. The default leaves scheduling unchanged. No additional guest CPU is enabled.
+
+The optional `cpuPlacement` report describes the request, its status and the number of logical processors selected. `selected` means Windows accepted the request. A host can also report `uniform` for one class, `inherited` for existing CPU Sets, `restricted` for an empty eligible set or `unavailable` for a failed query or selection. With profiling alone the usual status is `observe`. Actual placement can vary.
+
 ### Finding guest CPU hotspots
 
 Add `--profile-blocks` to `congeal run` or the Geekbench harness. This is off by default. It samples the current ARM64 block at existing synchronous clock checks, at most once per 10 ms. Each check occurs after 4,096 block visits in a slice. Short slices and host calls can leave long gaps. It takes no samples while the guest is outside the emulator, and never fills in missed intervals. The resulting counts indicate where to investigate. They cannot be converted into CPU seconds.
 
-The optional `blockProfile` lists up to 32 executable offsets for each process and up to 16 per checkpoint interval. Image zero is the executable, followed by guest libraries in load order. Each offset is relative to that image. Other addresses count as `unmapped` and are omitted. Each guest process retains at most 524,288 samples (4 MiB of address storage) and counts any additional observations as `dropped`. Neither the guest memory at these addresses nor host addresses are included in the report.
+The optional `blockProfile` lists up to 32 executable offsets for each process and up to 16 per checkpoint interval. Image zero is the executable, followed by guest libraries in load order. Each offset is relative to that image. Other addresses count as `unmapped` and are omitted. Each guest process retains at most 524,288 samples (4 MiB of addresses and 2 MiB of processor observations) and counts additional observations as `dropped`. The report omits guest memory, host addresses and processor identifiers.
+
+Each sample includes the class of the Windows processor running the emulation thread at that instant. The three `cpuSamples` counts are `highest`, `other` and `unknown`. On a uniform host, all recognized samples belong to the highest class. Use the same profiling and CPU preference flags when rechecking a saved graphics run.
 
 The harness enables checkpoints. To inspect an existing profiled run, append `--hotspots` to the `tests/verify_geekbench.py` command with the matching local binaries. It checks the offsets against executable segments and aggregates the checkpoint deltas between the workload messages. The five most frequent entries per workload are lower bounds when a checkpoint had more than sixteen distinct offsets.
 

@@ -12,6 +12,7 @@ typedef struct {
     int64_t next;
     int64_t interval;
     uint64_t dropped;
+    uint32_t *processors;
 } BlockSamples;
 
 typedef struct {
@@ -54,10 +55,16 @@ __declspec(dllexport) void check_slice(void *engine, uint64_t pc, uint32_t size,
     BlockSamples *samples = clock->samples;
     if (samples && now.QuadPart >= samples->next) {
         // One observation at most. Never backfill an interval spent in an import.
-        if (samples->count < samples->capacity)
+        if (samples->count < samples->capacity) {
+            if (samples->processors) {
+                PROCESSOR_NUMBER p;
+                GetCurrentProcessorNumberEx(&p);
+                samples->processors[samples->count] = ((uint32_t)p.Group << 8) | p.Number;
+            }
             samples->pcs[samples->count++] = pc;
-        else
+        } else {
             ++samples->dropped;
+        }
         samples->next = now.QuadPart + samples->interval;
     }
     if (now.QuadPart >= clock->deadline) {

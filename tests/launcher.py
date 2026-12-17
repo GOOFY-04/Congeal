@@ -18,6 +18,8 @@ from objc_registry import Method, ObjCRegistry
 from pipeline_abi import PipelineABI
 from verify_geekbench import check_compute_cache
 from runner import engine_digest, failure, diagnostic, record_lines
+from host_cpu import topology, placement
+from verify_cpu import check_placement
 from swift_abi import SwiftABI
 import math_abi
 import indirect_compute as icb
@@ -54,6 +56,55 @@ def fat(cpu, wide=False):
         struct.pack('>IIQQII', cpu, 0, 40, 32, 0, 0) if wide
         else struct.pack('>IIIII', cpu, 0, 40, 32, 0) + bytes(12)
     ) + thin(cpu)
+
+
+class PlacementTests(unittest.TestCase):
+    def test_cpu_topology_and_placement(self):
+        def entry(ident, group, n, grade, flags=0):
+            return struct.pack('<IIIHB3xBB12x', 32, 0, ident, group, n, grade, flags)
+        first = entry(45, 0, 2, 1, 1)
+        blob = (first + entry(23, 0, 4, 1, 2) + entry(12, 0, 3, 0) + struct.pack('<II', 8, 1)
+                + entry(70, 1, 0, 1) + entry(48, 0, 5, 1, 6) + entry(51, 0, 6, 1))
+        api = SimpleNamespace(read=lambda: topology(blob), allowed=lambda: (0, 63))
+        calls = []
+        api.apply = calls.append
+        with self.assertRaisesRegex(RuntimeError, 'guest error'):
+            with placement(True, True, lambda: api) as (report, classes):
+                self.assertEqual(report, dict(requested=True, status='selected', selected=2))
+                self.assertEqual(classes, {2: 1, 3: 0, 4: 1, 5: 1, 6: 1, 256: 1})
+                self.assertEqual(calls, [(45, 48)])
+                raise RuntimeError('guest error')
+        self.assertEqual(calls, [(45, 48), ()])
+        for data in (first[:-1], first*2, b'', b'1234', bytes(32), entry(1, 0, 64, 0)):
+            with self.assertRaises(ValueError):
+                topology(data)
+
+    def test_cpu_preference_preserves_inherited_limits(self):
+        items = {(0, 0): (8, 1, True), (0, 1): (9, 0, True)}
+        api = SimpleNamespace(read=lambda: items, allowed=lambda: None, apply=lambda _: self.fail())
+        def unavailable():
+            raise OSError('unavailable')
+        with placement(False, False, unavailable) as info:
+            self.assertEqual(info, (None, None))
+        for prefer, status, factory in [(False, 'observe', lambda: api), (True, 'inherited', lambda: api),
+                                        (True, 'unavailable', unavailable)]:
+            with placement(prefer, True, factory) as (policy, _):
+                self.assertEqual(policy['status'], status)
+                self.assertEqual(policy['selected'], 0)
+        api.allowed = lambda: (0, 2)
+        with placement(True, False, lambda: api) as (policy, _):
+            self.assertEqual(policy['status'], 'restricted')
+        del items[0, 0]
+        with placement(True, False, lambda: api) as (policy, _):
+            self.assertEqual(policy['status'], 'uniform')
+
+    def test_cpu_placement_report_validation(self):
+        good = dict(requested=True, status='selected', selected=2)
+        check_placement(dict(processes=[{}], cpuPlacement=good))
+        for error in [dict(selected=True), dict(selected=0), dict(selected=65),
+                      dict(status='observe'), dict(requested=False), dict(extra=1)]:
+            with self.assertRaises(ValueError):
+                check_placement(dict(processes=[{}], cpuPlacement=dict(good, **error)))
 
 
 class SelectorTests(unittest.TestCase):
@@ -862,6 +913,15 @@ class BenchmarkTests(unittest.TestCase):
                 check_profile(dict(proc, blockProfile=dict(profile(4), **error)), images)
         with self.assertRaises(ValueError):
             check_profile(dict(proc, blockProfile=profile(2)), images)
+        for mark in marks:
+            mark['blockProfile']['cpuSamples'] = dict(highest=1, other=0, unknown=0)
+        proc['blockProfile']['cpuSamples'] = dict(highest=3, other=1, unknown=0)
+        check_profile(proc, images)
+        self.assertEqual(workload_profiles(data)[0]['cpuSamples'], dict(highest=2, other=0, unknown=0))
+        for error in [dict(highest=2, other=2), dict(highest=4), dict(other=True), dict(cpu=9)]:
+            with self.assertRaises(ValueError):
+                check_profile(dict(proc, blockProfile=dict(profile(4), cpuSamples=dict(
+                    proc['blockProfile']['cpuSamples'], **error))), images)
 
     def test_import_bridge_report(self):
         check_imports(dict(processes=[{}, {}]))
