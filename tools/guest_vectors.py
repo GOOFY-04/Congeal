@@ -20,6 +20,74 @@ def insert(text, function, token, snippet):
     return text[:pos] + snippet + '\n' + text[pos:]
 
 
+def memory_exits(root):
+    """Check the asynchronous exit bit without an unconditional C call on every load/store."""
+    base = root/'qemu'
+    files = {
+        'include/tcg/tcg-opc.h': 'bb279765fac47c5bec4910aa7b4f0e5d4487e2dcbddc3a45ffa59bb1402917a1',
+        'tcg/tcg.c': 'a268c608c33d7f6072f5f1720e55fdaea83cc1111baee3a680894bcd51bd1f18',
+        'tcg/tcg-op.c': 'a1d19d5fc49e91a5e3dc8ca4c35542d2d208ebb7616b165fcf9c7eacd1501c15',
+        'tcg/i386/tcg-target.inc.c': '0da49fcaf7390b7843477987f603153851b94264fdf4b17c7b8cb2286854edd0',
+        'accel/tcg/tcg-runtime.c': '3e51962119f5b419e0b7de7c6f25e1a4dbda5bb4ad384084dab0f9df566d9f35',
+        'accel/tcg/tcg-runtime.h': '1146e6914c8be893d90876f27bfccc6d66b912f4432255cbff3f9ee736c2d4a1',
+    }
+    opc, tcg, ops, x86, impl, header = [read(base/name, digest) for name, digest in files.items()]
+    # Keep the access at its original program point. A side effect forces
+    # global CPU state into memory in case the slow path needs to unwind.
+    opc = opc.replace('DEF(mb, 0, 0, 1, 0)', '''DEF(mb, 0, 0, 1, 0)
+DEF(congeal_exit, 0, 0, 1, TCG_OPF_SIDE_EFFECTS)''')
+    tcg = tcg.replace('    case INDEX_op_mb:', '''    case INDEX_op_congeal_exit:
+    case INDEX_op_mb:''', 1)
+    anchor = '    TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);'
+    pos = ops.index(anchor, ops.index('void check_exit_request('))
+    ops = ops[:pos] + '''    if (!tcg_ctx->delay_slot_flag) {
+        tcg_gen_op1(tcg_ctx, INDEX_op_congeal_exit, (uintptr_t)HELPER(congeal_exit_request));
+        return;
+    }
+''' + ops[pos:]
+    # A TCG conditional branch would terminate the basic block while
+    # instruction-local temporaries are live. Test the bit in host code.
+    # On the common path no live GPR or vector register is touched. The
+    # conditional call can only exit via cpu_loop_exit[_restore].
+    x86 = x86.replace('    case INDEX_op_mb:', '''    case INDEX_op_congeal_exit: {
+        ptrdiff_t off = (ptrdiff_t)offsetof(ArchCPU, neg.icount_decr.u32)
+                      - (ptrdiff_t)offsetof(ArchCPU, env);
+        tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0, off);
+        tcg_out8(s, 0);
+        tcg_out8(s, OPC_JCC_short + JCC_JNS);
+        tcg_insn_unit *skip = s->code_ptr;
+        tcg_out8(s, 0);
+        tcg_out_movi(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], (uintptr_t)s->uc);
+        tcg_out_call(s, (tcg_insn_unit *)a0);
+        tcg_debug_assert(s->code_ptr - skip - 1 < 128);
+        tcg_patch8(skip, s->code_ptr - skip - 1);
+        break;
+    }
+    case INDEX_op_mb:''')
+    # Take GETPC at the generated call site in both wrappers. Share the
+    # pinned implementation of nested execution, PC restore and JIT unlock.
+    pos = impl.index('void HELPER(check_exit_request)(')
+    start = impl.index('        if (uc->nested_level == 1)', pos)
+    end = impl.index('\n    }\n}', start)
+    body = '\n'.join(line[4:] for line in impl[start:end].splitlines())
+    impl = impl[:pos] + '''static void QEMU_NORETURN congeal_unwind(uc_engine *uc, uintptr_t pc)
+{
+''' + body.replace('GETPC()', 'pc') + '''
+}
+
+void HELPER(congeal_exit_request)(void *p)
+{
+    congeal_unwind(p, GETPC());
+}
+
+''' + impl[pos:start] + '        congeal_unwind(uc, GETPC());' + impl[end:]
+    header += '\nDEF_HELPER_1(congeal_exit_request, noreturn, ptr)\n'
+    for name, text in zip(files, (opc, tcg, ops, x86, impl, header), strict=True):
+        if 'congeal_' not in text:
+            raise SystemExit('missing exit guard in ' + name)
+        (base/name).write_text(text, encoding='utf-8', newline='\n')
+
+
 def data_pages(root):
     """Let the existing JIT cache plain writable, non-executable RAM."""
     source = root/'qemu/accel/tcg/cputlb.c'
@@ -565,6 +633,7 @@ static bool congeal_join_index(DisasContext *s, TCGContext *tcg_ctx)
 
 
 if __name__ == '__main__':
+    memory_exits(Path(sys.argv[1]))
     data_pages(Path(sys.argv[1]))
     slice_clock(Path(sys.argv[1]))
     patch(Path(sys.argv[1])/'qemu/target/arm')

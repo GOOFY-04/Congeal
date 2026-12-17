@@ -262,6 +262,56 @@ def scalar(record):
         pc += 8
 
 
+def exit_positions(record):
+    # Stop on a scalar access after an arithmetic chain. Ensure live integer
+    # registers, flags, post-index writeback and resume PC match the wheel.
+    for load in (False, True):
+        for width in range(4):
+            for stop_at in (1, 2, 7, 12):
+                for redirect in (False, True):
+                    uc = machine()
+                    uc.mem_map(DATA, 1024, 3)
+                    uc.mem_write(DATA, pattern(256, 23))
+                    words = []
+                    # ADDS X3,X3,#1, ADD X4,X4,X3, LDR/STR [X11],#8
+                    access = (0x38408565 if load else 0x38008564) | (width << 30)
+                    for _ in range(12):
+                        words.extend((0xb1000463, 0x8b030084, access))
+                    words.append(0xd2800de6)  # mov x6,#111, must not execute on stop
+                    uc.mem_write(CODE, struct.pack(f'<{len(words)}I', *words))
+                    uc.reg_write(reg(11), DATA)
+                    uc.reg_write(reg(3), MASK - 3)
+                    uc.reg_write(reg(4), 3)
+                    uc.reg_write(reg(5), 91)
+                    events = []
+
+                    def state():
+                        regs = [a.UC_ARM64_REG_PC, a.UC_ARM64_REG_NZCV, *map(reg, (3, 4, 5, 6, 11))]
+                        return [uc.reg_read(n) for n in regs]
+
+                    def stop(vm, kind, addr, size, value, _):
+                        events.append([kind, addr, size, value & MASK, *state()])
+                        if len(events) == stop_at:
+                            if redirect:
+                                vm.reg_write(a.UC_ARM64_REG_PC, CODE + 0x200)
+                            vm.emu_stop()
+
+                    uc.hook_add(u.UC_HOOK_MEM_READ if load else u.UC_HOOK_MEM_WRITE, stop)
+                    status = run(uc, CODE, len(words))
+                    stopped = state()
+                    if status or len(events) != stop_at or stopped[5] or stopped[2] != (MASK-3+stop_at) & MASK:
+                        raise RuntimeError('lost exit or wrong live registers')
+                    if redirect and stopped[0] != CODE + 0x200:
+                        raise RuntimeError('lost explicit PC')
+                    # Resume at the instruction after the interrupted access.
+                    remaining = len(words) - 3 * stop_at
+                    status = run(uc, CODE + 12 * stop_at, remaining)
+                    if status or uc.reg_read(reg(6)) != 111:
+                        raise RuntimeError('failed to resume after access')
+                    record('scalar-stop', [load, width, stop_at, redirect, events, stopped, state(),
+                                           uc.mem_read(DATA, 128).hex()])
+
+
 def mixed_width(record):
     # Interleave GPR, D-register, Q-register and scalar SIMD memory operations.
     # First reduce a generated instruction stream to a byte-model state.
@@ -393,6 +443,7 @@ def exercise(local):
     for config in ((1024,), (4096,), (1024, True), (1024, False, True)):
         ordinary(record, *config)
     scalar(record)
+    exit_positions(record)
     mixed_width(record)
     for load in (True, False):
         for kind in ('unmapped', 'protected', 'map', 'permit', 'mmio', 'hooks', 'stop'):
