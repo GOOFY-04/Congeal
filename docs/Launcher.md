@@ -465,6 +465,8 @@ python -I -B tests/general_graphics.py --app '.\GravityMark_1.89.app' --gpu 4060
 
 The observer checks the input hashes and embedded ARM64 code pages. It requires a 1920 × 1080 Metal pass with temporal antialiasing, one million asteroids, compute work, indirect draws, depth and multiple color targets. It checks the guest's frame times against presentation timestamps and reads the result from the application's own completion message. `execution.json` is the launcher's report. A successful run also writes `summary.json` and a lossless `scene.png` from the first qualifying scene readback. A loading screen, a title over a black center or an incomplete pass cannot supply a score.
 
+The observer retains the first qualifying scene and up to six later varied frames at least 25 seconds apart. It encodes the PNGs after the process exits. For each retained image the verifier checks the BGRA digest and the central 1440 × 810 crop. The samples record the drawable pixel format, the sum of 8-bit luma values and counts at or above 250 and at 255. These statistics describe the stored image. Lighting, exposure and tone mapping can all affect the result. Earlier recordings retain only the first qualifying scene.
+
 The original 1.89 release reported the following results on the RTX 4060 Laptop GPU. Both runs used the optional vector engine and native imports. The second used the updated vector comparisons and Objective-C path. The loading column counts presents before the measured interval. Draws, dispatches and times in the last four columns cover the measured interval alone.
 
 | Revision | Points | FPS | Seconds | Loading | Scene frames | Draws | Dispatches | Backend (s) | GPU (s) |

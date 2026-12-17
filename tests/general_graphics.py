@@ -20,6 +20,54 @@ from runner import BACKEND, main as launch
 from verify_cpu import check_placement, check_profile
 from bundle import Program
 
+SAMPLE_LIMIT = 7
+SAMPLE_GAP = 25
+
+
+def image_stats(image):
+    """Measure stored RGB code values in the same interior used by SceneCapture."""
+    check(image.mode == 'RGBA' and image.size == (1920, 1080), 'wrong frame format')
+    middle = image.crop((240, 135, 1680, 945)).convert('RGB')
+    histogram = middle.convert('L').histogram()
+    return dict(interiorColors=len(middle.getcolors(4096) or ()) or 4097,
+                interiorLitPixels=sum(histogram[4:]), nearWhite=sum(histogram[250:]),
+                white=histogram[255], lumaSum=sum(i * n for i, n in enumerate(histogram)))
+
+
+def selected(scenes):
+    """Save at most six extra frames, separated by at least 25 seconds."""
+    previous = None
+    ordinals = []
+    for ordinal, item in enumerate(scenes, 1):
+        if not item['variedInterior']:
+            continue
+        if previous is None or item['elapsedSeconds'] >= previous + SAMPLE_GAP:
+            ordinals.append(ordinal)
+            previous = item['elapsedSeconds']
+            if len(ordinals) == SAMPLE_LIMIT:
+                break
+    return ordinals
+
+
+def inspect_series(dest, summary):
+    from PIL import Image
+    scenes = summary['scenePresentations']
+    first = summary['sceneOrdinal']
+    indexes = [first+i-1 for i in selected(scenes[first-1:])]
+    check(indexes and indexes[0] == first
+          and [row['ordinal'] for row in summary['frameSamples']] == indexes
+          and all(s['pixelFormat'] in (80, 81) for s in scenes), 'invalid frame sample sequence')
+    for item in summary['frameSamples']:
+        n = item['ordinal']
+        scene = scenes[n-1]
+        name = 'scene.png' if n == first else f'scene-{n}.png'
+        with Image.open(dest/name) as saved:
+            stats = image_stats(saved)
+            check(item == dict(ordinal=n, **stats)
+                  and hashlib.sha256(saved.tobytes('raw', 'BGRA')).hexdigest() == scene['bgraSha256']
+                  and all(stats[k] == scene[k] for k in ('interiorColors', 'interiorLitPixels')),
+                  'changed scene sample')
+
 
 class Evidence:
     def __init__(self):
@@ -28,6 +76,8 @@ class Evidence:
         self.times = None
         self.capture = None
         self.scene = None
+        self.samples = {}
+        self.next_sample = 0
 
     @staticmethod
     def counters(enc):
@@ -67,13 +117,19 @@ class Evidence:
         if not cap.started:
             return
         check((frame['width'], frame['height']) == (1920, 1080)
-              and frame['status'] == frame['blitStatus'] == 4, 'invalid scene frame')
+              and frame['status'] == frame['blitStatus'] == 4 and frame['pixelFormat'] in (80, 81),
+              'invalid scene frame')
         item = cap.candidates[-1]
+        item['pixelFormat'] = frame['pixelFormat']
         if (self.scene is None and item['variedInterior'] and item['indirectDraws']
                 and item['dispatches'] and item['mrtDraws'] and item['depthPasses']
                 and item['bgraSha256'] != cap.loading_hash):
             self.scene = bytes(raw)
             self.data['sceneOrdinal'] = len(cap.candidates)
+        if (self.scene is not None and item['variedInterior'] and len(self.samples) < SAMPLE_LIMIT
+                and item['elapsedSeconds'] >= self.next_sample):
+            self.samples[len(cap.candidates)] = bytes(raw)
+            self.next_sample = item['elapsedSeconds'] + SAMPLE_GAP
 
     def finished(self, vm, code):
         enc, cap = vm.encoder, self.capture
@@ -167,15 +223,15 @@ def verify_saved(opts):
           and chosen['mrtDraws'] and chosen['dispatches'] and chosen['depthPasses'] and chosen['indirectDraws']
           and chosen['bgraSha256'] != summary['lastLoadingBgraSha256'], 'missing qualifying scene')
     from PIL import Image
-    with Image.open(dest/'scene.png') as saved:
-        check(saved.mode == 'RGBA' and saved.size == (1920, 1080)
-              and hashlib.sha256(saved.tobytes('raw', 'BGRA')).hexdigest() == chosen['bgraSha256'],
-              'saved scene changed')
-        middle = saved.crop((240, 135, 1680, 945)).convert('RGB')
-        colors = len(middle.getcolors(4096) or ()) or 4097
-        lit = sum(middle.convert('L').histogram()[4:])
-        check(colors == chosen['interiorColors'] and lit == chosen['interiorLitPixels']
-              and colors >= 64 and lit >= 11664, 'wrong interior statistics')
+    if 'frameSamples' in summary or any('pixelFormat' in s for s in scenes):
+        inspect_series(dest, summary)
+    else:
+        with Image.open(dest/'scene.png') as saved:
+            stats = image_stats(saved)
+            check(hashlib.sha256(saved.tobytes('raw', 'BGRA')).hexdigest() == chosen['bgraSha256']
+                  and all(stats[k] == chosen[k] for k in ('interiorColors', 'interiorLitPixels')),
+                  'saved scene changed')
+    check(chosen['interiorColors'] >= 64 and chosen['interiorLitPixels'] >= 11664, 'wrong interior statistics')
     if opts.check_published:
         from graphics_summary import summarize, verify_public
         doc = json.loads((ROOT/'docs/GravityMark-Runs.json').read_bytes())
@@ -225,9 +281,12 @@ def run(opts):
     chosen = data['scenePresentations'][data['sceneOrdinal']-1]
     check(hashlib.sha256(observer.scene).hexdigest() == chosen['bgraSha256'], 'scene digest mismatch')
     from PIL import Image
-    Image.frombytes('RGBA', (1920, 1080), observer.scene, 'raw', 'BGRA').save(dest/'scene.png')
-    with Image.open(dest/'scene.png') as saved:
-        check(saved.tobytes('raw', 'BGRA') == observer.scene, 'saved scene changed')
+    data['frameSamples'] = []
+    for ordinal, raw in observer.samples.items():
+        frame = Image.frombytes('RGBA', (1920, 1080), raw, 'raw', 'BGRA')
+        name = 'scene.png' if ordinal == data['sceneOrdinal'] else f'scene-{ordinal}.png'
+        frame.save(dest/name)
+        data['frameSamples'].append(dict(ordinal=ordinal, **image_stats(frame)))
     (dest/'times.txt').write_bytes(observer.times)
     messages = result_lines(observer.log.decode(errors='replace'))
     (dest/'messages.txt').write_bytes(messages.encode('ascii'))

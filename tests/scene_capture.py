@@ -1,11 +1,13 @@
 """Check that benchmark scene capture rejects misleading startup evidence."""
 
+import hashlib
+import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from gravitymark import BENCHMARK_ARGV, HEAP, FrameCaptured, ProgressLog, SceneCapture, failed_record
-from general_graphics import Evidence, command
+from general_graphics import Evidence, command, image_stats, inspect_series, selected
 from metal_abi import Record
 from runner import parser
 
@@ -30,7 +32,7 @@ class SceneEvidence(unittest.TestCase):
         self.vm = SimpleNamespace(stdout=bytearray(), encoder=SimpleNamespace(
             frame=b'previous frame', presented=317))
         self.tracker = SceneCapture(self.vm)
-        self.frame = dict(width=1920, height=1080, status=4, blitStatus=4, presented=318)
+        self.frame = dict(width=1920, height=1080, status=4, blitStatus=4, presented=318, pixelFormat=80)
 
     def start(self):
         self.vm.stdout.extend(b'Starting 1920x1080 Metal Benchmark\n')
@@ -38,7 +40,8 @@ class SceneEvidence(unittest.TestCase):
     def test_general_launcher_uses_original_benchmark_arguments(self):
         for native in (False, True):
             opts = SimpleNamespace(app=Path('Demo.app'), gpu='4060', native_imports=native,
-                                   backend=Path('runtime.dll') if native else None, timeout=3000, progress=30)
+                                   backend=Path('runtime.dll') if native else None, timeout=3000, progress=30,
+                                   prefer_performance_cores=native, profile_blocks=native)
             cmd = command(opts, Path('run.json'))
             args = parser().parse_args(cmd[:cmd.index('--')])
             if opts.backend:
@@ -49,8 +52,44 @@ class SceneEvidence(unittest.TestCase):
             self.assertEqual((args.command, args.program, args.entry),
                              ('run', opts.app, 'MacOS/GravityMark'))
             self.assertEqual((args.gpu, args.native_imports, args.msl23), ('4060', native, True))
+            self.assertEqual((args.prefer_performance_cores, args.profile_blocks), (native, native))
             self.assertTrue(args.no_libcxx)
             self.assertEqual((args.buffer_mib, args.texture_handles), (5120, 16384))
+
+    def test_frame_selection_and_encoded_levels(self):
+        from PIL import Image
+        scenes = [dict(elapsedSeconds=x, variedInterior=x != 26) for x in (1, 25, 26, 27, 52, 77, 102, 127, 152, 177)]
+        self.assertEqual(selected(scenes), [1, 4, 5, 6, 7, 8, 9])
+        picture = Image.new('RGBA', (1920, 1080), (255, 255, 255, 0))
+        picture.paste((0, 0, 0, 255), (240, 135, 1680, 945))
+        for i, c in enumerate((3, 4, 249, 250, 255)):
+            picture.putpixel((240+i, 135), (c, c, c, 255))
+        self.assertEqual(image_stats(picture), dict(interiorColors=6, interiorLitPixels=4, nearWhite=2,
+                                                     white=1, lumaSum=761))
+
+    def test_recheck_sample_series(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory)
+            report = dict(sceneOrdinal=1, frameSamples=[], scenePresentations=[])
+            for ordinal, data in enumerate((self.varied, self.varied[::-1]), 1):
+                pic = Image.frombytes('RGBA', (1920, 1080), data, 'raw', 'BGRA')
+                pic.save(dest/('scene.png' if ordinal == 1 else 'scene-2.png'))
+                stats = image_stats(pic)
+                report['scenePresentations'].append(dict(elapsedSeconds=ordinal*25, pixelFormat=80,
+                    variedInterior=True, bgraSha256=hashlib.sha256(data).hexdigest(),
+                    interiorColors=stats['interiorColors'], interiorLitPixels=stats['interiorLitPixels']))
+                report['frameSamples'].append(dict(ordinal=ordinal, **stats))
+            inspect_series(dest, report)
+            with self.assertRaisesRegex(ValueError, 'sequence'):
+                inspect_series(dest, dict(report, frameSamples=report['frameSamples'][:1]))
+            report['frameSamples'][-1]['white'] += 1
+            with self.assertRaisesRegex(ValueError, 'changed scene'):
+                inspect_series(dest, report)
+            report['frameSamples'][-1]['white'] -= 1
+            report['scenePresentations'][-1]['bgraSha256'] = '0'*64
+            with self.assertRaisesRegex(ValueError, 'changed scene'):
+                inspect_series(dest, report)
 
     def test_observer_rejects_loading_frames_and_keeps_first_real_scene(self):
         obs = Evidence()
@@ -70,8 +109,12 @@ class SceneEvidence(unittest.TestCase):
         obs.capture.complete(scene())
         obs.present(self.frame, varied)
         self.assertEqual((obs.scene, obs.data['sceneOrdinal']), (varied, 2))
+        self.assertEqual(list(obs.samples), [2])
+        self.vm.stdout.start -= 26
         obs.capture.complete(scene())
-        obs.present(self.frame, self.varied[4:] + self.varied[:4])
+        obs.present(dict(self.frame, pixelFormat=81), self.varied[4:] + self.varied[:4])
+        self.assertEqual(list(obs.samples), [2, 3])
+        self.assertEqual(obs.capture.candidates[-1]['pixelFormat'], 81)
         self.assertEqual((obs.scene, obs.data['sceneOrdinal']), (varied, 2))
         for key, value in [('width', 1280), ('height', 720), ('status', 5), ('blitStatus', 5)]:
             obs.capture.complete(scene())
