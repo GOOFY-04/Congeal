@@ -85,6 +85,21 @@ def verify_comparison(comparison, runs, *, timed, cache=False, cross_revision=Fa
                   'invalid grid comparison')
         different = row.get('changedRecords', {})
         matched, total = row['readbacks']
+        window = row['intervals']
+        same, same_differ, changed_differ = (window[k] for k in
+                                            ('sameInputs', 'differentWithSameInputs', 'differentWithChangedInputs'))
+        no_inputs = window['noUploadsOrDispatches']
+        no_inputs_differ = window['differentWithoutUploadsOrDispatches']
+        fields = window['changedFields']
+        check(all(type(n) is int for n in (same, same_differ, changed_differ, no_inputs, no_inputs_differ))
+              and 0 <= no_inputs_differ <= no_inputs <= total
+              and 0 <= same_differ <= same <= total - no_inputs
+              and 0 <= changed_differ <= total - same - no_inputs
+              and same_differ + changed_differ + no_inputs_differ == total - matched
+              and fields.keys() <= {'dispatches', 'schedule', 'uploads', 'inline', 'grid', 'extents',
+                                   'groups', 'functions', 'constants', 'limits', 'threads', 'bindings'}
+              and all(type(n) is int and 0 < n <= changed_differ for n in fields.values())
+              and sum(fields.values()) >= changed_differ, 'invalid readback intervals')
         check(x['hashedBuffers'] == y['hashedBuffers'] == total and
               (sum(z['mismatches'] for z in different.values()) == total - matched
                if a['digestRecords'] else not different),

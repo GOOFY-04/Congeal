@@ -2715,6 +2715,14 @@
           "extentOnly": 0,
           "both": 1129,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -2737,6 +2745,14 @@
           "extentOnly": 0,
           "both": 521,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 40,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -2759,6 +2775,19 @@
           "extentOnly": 0,
           "both": 140,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 20,
+          "differentWithoutUploadsOrDispatches": 20,
+          "differentWithChangedInputs": 20,
+          "changedFields": {
+            "extents": 20,
+            "grid": 20,
+            "groups": 20,
+            "threads": 20
+          }
         },
         "changedRecords": {
           "4": {
@@ -2801,6 +2830,14 @@
           "extentOnly": 0,
           "both": 100,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -2823,6 +2860,14 @@
           "extentOnly": 0,
           "both": 0,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -2845,6 +2890,19 @@
           "extentOnly": 0,
           "both": 1485,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 60,
+          "changedFields": {
+            "extents": 60,
+            "grid": 60,
+            "groups": 60,
+            "threads": 60
+          }
         },
         "changedRecords": {
           "48000": {
@@ -2897,6 +2955,14 @@
           "extentOnly": 0,
           "both": 180,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -2919,6 +2985,21 @@
           "extentOnly": 0,
           "both": 4000,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 20,
+          "changedFields": {
+            "bindings": 20,
+            "constants": 20,
+            "grid": 20,
+            "groups": 20,
+            "limits": 20,
+            "threads": 20
+          }
         },
         "changedRecords": {
           "32768": {
@@ -2979,6 +3060,14 @@
           "extentOnly": 0,
           "both": 772,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -3001,6 +3090,14 @@
           "extentOnly": 0,
           "both": 415,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 40,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -3023,6 +3120,14 @@
           "extentOnly": 0,
           "both": 120,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 20,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 20,
+          "differentWithoutUploadsOrDispatches": 20,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -3045,6 +3150,14 @@
           "extentOnly": 0,
           "both": 40,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -3067,6 +3180,14 @@
           "extentOnly": 0,
           "both": 20,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -3089,6 +3210,19 @@
           "extentOnly": 0,
           "both": 1297,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 60,
+          "changedFields": {
+            "extents": 60,
+            "grid": 60,
+            "groups": 60,
+            "threads": 60
+          }
         }
       },
       {
@@ -3111,6 +3245,14 @@
           "extentOnly": 0,
           "both": 200,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -3133,6 +3275,21 @@
           "extentOnly": 0,
           "both": 4000,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 20,
+          "changedFields": {
+            "bindings": 20,
+            "constants": 20,
+            "grid": 20,
+            "groups": 20,
+            "limits": 20,
+            "threads": 20
+          }
         }
       }
     ]
@@ -3181,6 +3338,14 @@
           "extentOnly": 0,
           "both": 4033,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -3196,7 +3361,15 @@
         "constants": [2438, 2438],
         "limits": [2438, 2438],
         "threads": [1986, 2438],
-        "bindings": [2438, 2438]
+        "bindings": [2438, 2438],
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 20,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
+        }
       },
       {
         "workload": "Super Resolution",
@@ -3211,7 +3384,15 @@
         "constants": [3932, 3932],
         "limits": [3932, 3932],
         "threads": [2904, 3932],
-        "bindings": [3932, 3932]
+        "bindings": [3932, 3932],
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
+        }
       },
       {
         "workload": "Horizon Detection",
@@ -3226,7 +3407,22 @@
         "constants": [661, 661],
         "limits": [661, 661],
         "threads": [641, 661],
-        "bindings": [641, 661]
+        "bindings": [641, 661],
+        "intervals": {
+          "sameInputs": 20,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 20,
+          "differentWithoutUploadsOrDispatches": 20,
+          "differentWithChangedInputs": 20,
+          "changedFields": {
+            "bindings": 20,
+            "extents": 20,
+            "grid": 20,
+            "groups": 20,
+            "threads": 20,
+            "uploads": 20
+          }
+        }
       },
       {
         "workload": "Photo Filter",
@@ -3241,7 +3437,15 @@
         "constants": [604, 604],
         "limits": [604, 604],
         "threads": [584, 604],
-        "bindings": [604, 604]
+        "bindings": [604, 604],
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
+        }
       },
       {
         "workload": "Video Filter",
@@ -3256,7 +3460,15 @@
         "constants": [200, 200],
         "limits": [200, 200],
         "threads": [200, 200],
-        "bindings": [200, 200]
+        "bindings": [200, 200],
+        "intervals": {
+          "sameInputs": 800,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
+        }
       },
       {
         "workload": "RAW",
@@ -3271,7 +3483,15 @@
         "constants": [1001, 1001],
         "limits": [1001, 1001],
         "threads": [981, 1001],
-        "bindings": [1001, 1001]
+        "bindings": [1001, 1001],
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
+        }
       },
       {
         "workload": "Feature Matching",
@@ -3286,7 +3506,15 @@
         "constants": [2249, 2249],
         "limits": [2249, 2249],
         "threads": [1983, 2249],
-        "bindings": [2249, 2249]
+        "bindings": [2249, 2249],
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
+        }
       },
       {
         "workload": "Path Tracer",
@@ -3301,7 +3529,15 @@
         "constants": [303, 303],
         "limits": [303, 303],
         "threads": [276, 303],
-        "bindings": [303, 303]
+        "bindings": [303, 303],
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
+        }
       },
       {
         "workload": "Particle Physics",
@@ -3316,7 +3552,22 @@
         "constants": [61, 83],
         "limits": [61, 83],
         "threads": [61, 83],
-        "bindings": [61, 83]
+        "bindings": [61, 83],
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 20,
+          "changedFields": {
+            "bindings": 20,
+            "constants": 20,
+            "grid": 20,
+            "groups": 20,
+            "limits": 20,
+            "threads": 20
+          }
+        }
       },
       {
         "workload": "Fluid Simulation",
@@ -3331,7 +3582,15 @@
         "constants": [646, 646],
         "limits": [646, 646],
         "threads": [604, 646],
-        "bindings": [646, 646]
+        "bindings": [646, 646],
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
+        }
       }
     ],
     "gridDispatchesCompared": 39020
@@ -3380,6 +3639,14 @@
           "extentOnly": 0,
           "both": 163,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -3402,6 +3669,14 @@
           "extentOnly": 0,
           "both": 814,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 40,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -3424,6 +3699,14 @@
           "extentOnly": 0,
           "both": 80,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 20,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 20,
+          "differentWithoutUploadsOrDispatches": 20,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -3446,6 +3729,14 @@
           "extentOnly": 0,
           "both": 120,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -3468,6 +3759,14 @@
           "extentOnly": 0,
           "both": 40,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -3490,6 +3789,19 @@
           "extentOnly": 0,
           "both": 1926,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 60,
+          "changedFields": {
+            "extents": 60,
+            "grid": 60,
+            "groups": 60,
+            "threads": 60
+          }
         }
       },
       {
@@ -3512,6 +3824,14 @@
           "extentOnly": 0,
           "both": 200,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 0,
+          "changedFields": {}
         }
       },
       {
@@ -3534,6 +3854,21 @@
           "extentOnly": 0,
           "both": 4000,
           "indirect": 0
+        },
+        "intervals": {
+          "sameInputs": 0,
+          "differentWithSameInputs": 0,
+          "noUploadsOrDispatches": 0,
+          "differentWithoutUploadsOrDispatches": 0,
+          "differentWithChangedInputs": 20,
+          "changedFields": {
+            "bindings": 20,
+            "constants": 20,
+            "grid": 20,
+            "groups": 20,
+            "limits": 20,
+            "threads": 20
+          }
         }
       }
     ]

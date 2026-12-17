@@ -483,8 +483,8 @@ def transfer_comparison(first, second):
     return report
 
 
-def readback_repeats(data):
-    """Group adjacent readback intervals by the inputs visible in one worker.
+def readback_intervals(data):
+    """Partition a workload into nonoverlapping readback intervals.
 
     An interval ends at a submission with at least one readback. It can
     depend on unobserved state from earlier commands. Never infer correctness
@@ -496,9 +496,12 @@ def readback_repeats(data):
     if (worker.get('transferDigestsTruncated', True) or worker.get('dispatchDigestsTruncated', True)
             or not worker.get('transferDigests') or not worker.get('dispatchDigests')):
         return []
-    fields = ['count', 'directInvocations', 'gridSha256', 'inlineBindings', 'inlineSha256',
-              *DETAILS.values(), *LAYOUT.values()]
-    if not all(all(k in item for k in fields) for item in worker['dispatchDigests']):
+    fields = dict(dispatches=('count',), grid=('gridSha256',), inline=('inlineBindings', 'inlineSha256'),
+                  **{name: (key,) for name, key in (DETAILS | LAYOUT).items()})
+    fields['threads'] += ('directInvocations',)
+    required = {'unknownFunctions', 'indirectGridDispatches',
+                *(key for keys in fields.values() for key in keys)}
+    if not all(required.issubset(item) for item in worker['dispatchDigests']):
         return []
     inputs, outputs = defaultdict(list), defaultdict(list)
     for item in worker['transferDigests']:
@@ -513,25 +516,41 @@ def readback_repeats(data):
         changes = sorted(set(r['submission'] for r in launches) |
                          {s for s in inputs.keys() | outputs.keys() if begin < s <= end})
         by_submission = {r['submission']: r for r in launches}
-        buckets = defaultdict(list)
-        previous, signature, skipped, count = begin, [], 0, 0
+        intervals = []
+        previous, signature = begin, defaultdict(list)
         known = True
         for number in changes:
             launch = by_submission.get(number)
             if launch:
                 known &= not (launch['unknownFunctions'] or launch['indirectGridDispatches'])
-            signature.append((number - previous, tuple(sorted(inputs.get(number, ()))),
-                              tuple(launch[k] for k in fields) if launch else ()))
+                for name, keys in fields.items():
+                    signature[name].append(tuple(launch[k] for k in keys))
+            position = number - previous
+            if number in inputs:
+                signature['uploads'].append((position, tuple(sorted(inputs[number]))))
+            signature['schedule'].append((position, bool(launch)))
             if number not in outputs:
                 continue
             result = outputs[number]
+            key = tuple(sorted((k, tuple(v)) for k, v in signature.items())) if known else None
+            intervals.append((key, result))
+            previous, signature, known = number, defaultdict(list), True
+        rows.append((stage['workload'], intervals))
+    return rows
+
+
+def readback_repeats(data):
+    """Group intervals by the information captured in a single worker."""
+    rows = []
+    for workload, intervals in readback_intervals(data):
+        worker = data['execution']['processes'][1]
+        buckets, skipped, count = defaultdict(list), 0, 0
+        for signature, result in intervals:
             count += len(result)
-            if known:
-                key = tuple(signature), tuple(item['size'] for item in result)
-                buckets[key].append(result)
-            else:
+            if signature is None:
                 skipped += len(result)
-            previous, signature, known = number, [], True
+            else:
+                buckets[signature, tuple(item['size'] for item in result)].append(result)
         groups = []
         for (_, sizes), series in buckets.items():
             if len(series) < 2:
@@ -547,7 +566,60 @@ def readback_repeats(data):
                             if len({v['recordSha256'][str(n)] for v in values}) == 1]
                     variants.append(variation)
             groups.append(dict(repetitions=len(series), buffers=len(sizes), variable=variants))
-        rows.append(dict(workload=stage['workload'], readbacks=count, unavailable=skipped, groups=groups))
+        rows.append(dict(workload=workload, readbacks=count, unavailable=skipped, groups=groups))
+    return rows
+
+
+def compare_intervals(first, second):
+    """Count differing buffers by recorded input changes. Never expose raw values.
+
+    Pair readback groups in order only if their group and size boundaries
+    agree. A prior interval may still have written persistent device state.
+    """
+    comparable(first, second, require_counts=False)
+    a, b = readback_intervals(first), readback_intervals(second)
+    if not a or not b:
+        return []
+
+    def shape(intervals):
+        return [[(item['offset'], item['size']) for item in result] for _, result in intervals]
+
+    rows = []
+    for (name, left), (_, right), stage, other in zip(
+            a, b, first['check']['stages'], second['check']['stages'], strict=True):
+        row = dict(workload=name, aligned=stage['dispatches'] == other['dispatches'] and shape(left) == shape(right))
+        rows.append(row)
+        if not row['aligned']:
+            continue
+        differences = defaultdict(int)
+        readbacks = unavailable = same = same_differ = changed_differ = unknown_differ = 0
+        no_inputs = no_inputs_differ = 0
+        for (x, outputs), (y, other) in zip(left, right, strict=True):
+            n = len(outputs)
+            readbacks += n
+            unequal = sum(u['sha256'] != v['sha256'] for u, v in zip(outputs, other, strict=True))
+            if x is None or y is None:
+                unavailable += n
+                unknown_differ += unequal
+            elif all(not ({'dispatches', 'uploads'} & dict(z).keys()) for z in (x, y)):
+                # A separate synchronization may expose results from an
+                # earlier interval. Empty input sequences are no evidence
+                # that the producer received the same inputs.
+                no_inputs += n
+                no_inputs_differ += unequal
+            elif x == y:
+                same += n
+                same_differ += unequal
+            elif unequal:
+                changed_differ += unequal
+                u, v = dict(x), dict(y)
+                for category in sorted(u.keys() | v.keys()):
+                    if u.get(category) != v.get(category):
+                        differences[category] += unequal
+        row.update(readbacks=readbacks, unavailable=unavailable, sameInputs=same,
+                   noUploadsOrDispatches=no_inputs, differentWithoutUploadsOrDispatches=no_inputs_differ,
+                   differentWithSameInputs=same_differ, differentWithChangedInputs=changed_differ,
+                   differentWithUnknownInputs=unknown_differ, changedFields=dict(differences))
     return rows
 
 
@@ -809,6 +881,7 @@ def measured_comparison(first, second, indices):
     digests = transfer_comparison(first, second)
     check(digests, 'comparison requires complete transfer logs')
     records = record_comparison(first, second)
+    intervals = compare_intervals(first, second)
     rows = []
     keys = ('uploads', 'readbacks', 'grids', 'inline', *DETAILS, *LAYOUT)
     for i, (item, stage) in enumerate(zip(digests, first['check']['stages'], strict=True)):
@@ -822,6 +895,13 @@ def measured_comparison(first, second, indices):
             row[key] = [pair['matches'], pair['first']]
         if 'gridChanges' in item:
             row['gridChanges'] = item['gridChanges']
+        if intervals:
+            window = intervals[i]
+            check(window['aligned'] and not window['unavailable']
+                  and window['readbacks'] == row['readbacks'][1], 'incompatible readback intervals')
+            row['intervals'] = {k: window[k] for k in (
+                'sameInputs', 'differentWithSameInputs', 'noUploadsOrDispatches',
+                'differentWithoutUploadsOrDispatches', 'differentWithChangedInputs', 'changedFields')}
         if records:
             check(records[i]['aligned'], 'record traces do not align')
             if records[i]['bySize']:
@@ -922,6 +1002,13 @@ def main():
                    args.second_engine, args.second_native_bridge)
             if args.check_published:
                 print('Matched published comparison', check_published_pair(data, other, doc), flush=True)
+            for row in compare_intervals(data, other):
+                if not row['aligned']:
+                    print(row['workload'], 'readback intervals do not align', flush=True)
+                elif any(row[k] for k in ('differentWithSameInputs', 'differentWithChangedInputs',
+                                         'differentWithUnknownInputs', 'differentWithoutUploadsOrDispatches')):
+                    print(row['workload'], 'preceding intervals', *(f'{k}={v}' for k, v in row.items()
+                          if k not in ('workload', 'aligned')), flush=True)
             for stage in record_comparison(data, other):
                 if not stage['aligned']:
                     print(stage['workload'], 'readbacks do not align', flush=True)
