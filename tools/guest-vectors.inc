@@ -95,6 +95,64 @@ static inline __m128 congeal_read32(void *src, unsigned size)
     return _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)src));
 }
 
+/* Signed integer keys order -0 just below +0 for the extrema. Comparisons
+ * instead treat both zeros as equal. No dependence on the host FP mode. */
+static inline __m128i congeal_order_key(__m128i x)
+{
+    return _mm_xor_si128(x, _mm_srli_epi32(_mm_srai_epi32(x, 31), 1));
+}
+
+void HELPER(congeal_order_s)(void *vd, void *vn, void *vm, void *fp, uint32_t desc)
+{
+    unsigned size = simd_oprsz(desc);
+    unsigned op = simd_data(desc);
+    __m128 a = congeal_read32(vn, size), b = congeal_read32(vm, size);
+    if (_mm_movemask_epi8(_mm_or_si128(congeal_special32(a), congeal_special32(b)))) {
+        /* SoftFloat handles NaN order, signaling exceptions and input
+         * flushing. Only active lanes contribute to the guest FPSR. */
+        float32 *out = vd, *left = vn, *right = vm;
+        for (unsigned i = 0; i < size / 4; ++i) {
+            float32 x = left[i], y = right[i];
+            switch (op) {
+            case 0x1c: out[i] = -float32_eq_quiet(x, y, fp); break;
+            case 0x5c: out[i] = -float32_le(y, x, fp); break;
+            case 0x7c: out[i] = -float32_lt(y, x, fp); break;
+            case 0x5d: out[i] = -float32_le(float32_abs(y), float32_abs(x), fp); break;
+            case 0x7d: out[i] = -float32_lt(float32_abs(y), float32_abs(x), fp); break;
+            case 0x1e: out[i] = float32_max(x, y, fp); break;
+            case 0x3e: out[i] = float32_min(x, y, fp); break;
+            case 0x18: out[i] = float32_maxnum(x, y, fp); break;
+            case 0x38: out[i] = float32_minnum(x, y, fp); break;
+            default: g_assert_not_reached();
+            }
+        }
+    } else {
+        __m128i x = _mm_castps_si128(a), y = _mm_castps_si128(b);
+        __m128i mag = _mm_set1_epi32(0x7fffffff);
+        __m128i ax = _mm_and_si128(x, mag), ay = _mm_and_si128(y, mag);
+        __m128i zeros = _mm_cmpeq_epi32(_mm_or_si128(ax, ay), _mm_setzero_si128());
+        __m128i eq = _mm_or_si128(zeros, _mm_cmpeq_epi32(x, y));
+        __m128i gt = _mm_cmpgt_epi32(congeal_order_key(x), congeal_order_key(y));
+        __m128i result;
+        switch (op) {
+        case 0x1c: result = eq; break;
+        case 0x5c: result = _mm_or_si128(gt, eq); break;
+        case 0x7c: result = _mm_andnot_si128(zeros, gt); break;
+        case 0x5d: result = _mm_cmpeq_epi32(_mm_max_epi32(ax, ay), ax); break;
+        case 0x7d: result = _mm_cmpgt_epi32(ax, ay); break;
+        case 0x1e: case 0x18: result = _mm_blendv_epi8(y, x, gt); break;
+        case 0x3e: case 0x38: result = _mm_blendv_epi8(x, y, gt); break;
+        default: g_assert_not_reached();
+        }
+        if (size == 8) {
+            _mm_storel_epi64((__m128i *)vd, result);
+        } else {
+            _mm_storeu_si128((__m128i *)vd, result);
+        }
+    }
+    clear_tail(vd, size, simd_maxsz(desc));
+}
+
 static inline bool congeal_single(void *vd, void *vn, void *vm, void *va,
                                    float_status *fp, uint32_t desc, enum congeal_op op,
                                    bool indexed)

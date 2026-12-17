@@ -117,7 +117,16 @@ def patch(root):
     # The non-indexed multiply-add reads the old destination and each
     # corresponding lane of rm. Define an explicit four-register helper.
     h += '\nDEF_HELPER_FLAGS_6(congeal_fmla_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, ptr, i32)\n'
+    h += 'DEF_HELPER_FLAGS_5(congeal_order_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)\n'
     t = insert(t, 'disas_simd_3same_float', '        handle_3same_float(s, size, elements,', '''        if (size == 0) {
+            switch (fpopcode) {
+            case 0x1c: case 0x5c: case 0x7c: /* FCMEQ, FCMGE, FCMGT */
+            case 0x5d: case 0x7d:            /* FACGE, FACGT */
+            case 0x1e: case 0x3e:            /* FMAX, FMIN */
+            case 0x18: case 0x38:            /* FMAXNM, FMINNM */
+                gen_gvec_op3_fpst(s, is_q, rd, rn, rm, false, fpopcode, gen_helper_congeal_order_s);
+                return;
+            }
             if (fpopcode == 0x19 || fpopcode == 0x39) {
                 TCGv_ptr st = get_fpstatus_ptr(tcg_ctx, false);
                 int dest = vec_full_reg_offset(s, rd);

@@ -74,6 +74,15 @@ PAIR_PROGRAM = pairs(FULL_PROGRAM)
 PAIR_FULL = pairs(FULL_LOOP)
 PAIR_INDEX = pairs(INDEX_LOOP)
 
+# FCMEQ/GE/GT, FACGE/GT, FMAX/MIN and FMAXNM/MINNM. The last
+# two instructions overwrite their right and left inputs respectively.
+ORDER_LOOP = arithmetic_loop(
+    0x4E21E403, 0x6E21E404,
+    [0x6EA1E403, 0x6E21EC03, 0x6EA1EC03, 0x4E21F403, 0x4EA1F403, 0x4E21C403, 0x4EA1C403, 0x6EA2E423],
+    0x4EA1F401, 0x6E22E400)
+ORDER_PROGRAM = bytes.fromhex('49e5ab6e 49e52b6e 49f52b4e 49c5ab4e')*4 + bytes.fromhex(
+    '000400f1 e1fdff54 c0035fd6')
+
 
 def scalar_loop():
     # Start a fresh FPSR, load q0-2. Check scalar comparisons, raw W/X
@@ -162,6 +171,7 @@ def exercise():
     uc.mem_write(0x1c000, fp_loop())
     uc.mem_write(0x1d000, COMPARISONS)
     uc.mem_write(0x1e000, FLOAT_MATH)
+    uc.mem_write(0x1f000, ORDER_PROGRAM)
     uc.reg_write(a.UC_ARM64_REG_LR, 73728)
     digest = hashlib.sha256()
     rng = random.Random(1771)
@@ -197,6 +207,9 @@ def exercise():
     scalar_seconds = sample(0, 16, h, f, 100000, 0x1b000)
     compare_seconds = sample(0, 16, h, f, 1000000, 0x1d000)
     arithmetic_seconds = sample(0, 16, h, f, 1000000, 0x1e000)
+    order_seconds = sample(0, 0, h, f, 1000000, 0x1f000)
+    uc.mem_write(0x11080, ORDER_LOOP)
+    uc.mem_write(0x11180, pairs(ORDER_LOOP))
     uc.mem_write(0x11000, HALF_LOOP)
     uc.mem_write(0x13000, SINGLE_LOOP)
     uc.mem_write(0x14000, FULL_LOOP)
@@ -252,7 +265,7 @@ def exercise():
                 (address, flags) for address in (0x14000, 0x15000, 0x18000, 0x19000) for flags in (0, 16)]
             if variant >= 4:
                 loops = ([] if variant == 8 else loops) + [
-                    (addr, flags) for addr in (0x1a000, 0x1c000) for flags in (0, 16)]
+                    (addr, flags) for addr in (0x1a000, 0x1c000, 0x11080, 0x11180) for flags in (0, 16)]
             for entry, status in loops:
                 uc.reg_write(a.UC_ARM64_REG_FPSR, 0)
                 uc.reg_write(a.UC_ARM64_REG_X0, vectors)
@@ -270,7 +283,8 @@ def exercise():
     if inline != hasattr(uclib, 'congeal_slice_v1'):
         raise RuntimeError('clock registration failed')
     fallback = timed_branch(u, a, False)[1] if inline else branch
-    print(json.dumps(dict(samples=902+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+    print(json.dumps(dict(samples=903+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+                          orderSeconds=round(order_seconds, 4),
                           inlineClock=inline, branchSeconds=branch, callbackSeconds=fallback,
                           compareSeconds=round(compare_seconds, 4), arithmeticSeconds=round(arithmetic_seconds, 4),
                           scalarSeconds=round(scalar_seconds, 4),
@@ -299,6 +313,7 @@ def compare(path):
     print(f'ARM64 scalar loop seconds, wheel {ref["scalarSeconds"]}, local {local["scalarSeconds"]}')
     print(f'ARM64 FCMP loop seconds, wheel {ref["compareSeconds"]}, local {local["compareSeconds"]}')
     print(f'ARM64 FP math seconds, wheel {ref["arithmeticSeconds"]}, local {local["arithmeticSeconds"]}')
+    print(f'ARM64 vector comparisons and extrema, wheel {ref["orderSeconds"]}, local {local["orderSeconds"]}')
     print(f'ARM64 branch loop seconds, wheel {ref["branchSeconds"]}, local callback {local["callbackSeconds"]}, '
           f'local selected {local["branchSeconds"]}, inline={local["inlineClock"]}')
 
