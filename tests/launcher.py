@@ -2178,6 +2178,19 @@ class EventTests(unittest.TestCase):
 
 
 class BufferTests(unittest.TestCase):
+    def test_aspect_and_sample_layout(self):
+        from metal_abi import blit_layout, texture_size
+        desc = dict(pixelFormat=260, width=13, height=7, arrayLength=2,
+                    sampleCount=4, mipmapLevelCount=1, textureType=8)
+        self.assertEqual(texture_size(desc), 13*7*2*4*8)
+        self.assertEqual(blit_layout(desc, 13, 7, 2), (52, 7, 1, 1))
+        desc['sampleCount'] = 1
+        self.assertEqual(blit_layout(desc, 13, 7, 1), (52, 7, 1, 4))
+        self.assertEqual(blit_layout(desc, 13, 7, 2), (13, 7, 1, 1))
+        for fmt, option in ((260, 0), (260, 3), (70, 1), (70, 2), (252, 2)):
+            with self.assertRaisesRegex(ValueError, 'depth/stencil'):
+                blit_layout(dict(pixelFormat=fmt), 13, 7, option)
+
     def test_copy_all_and_range_preflight(self):
         # An odd mip chain, a shorter destination and a nested alias.
         tex = dict(width=13, height=9, pixelFormat=70, textureType=3,
@@ -2208,10 +2221,11 @@ class BufferTests(unittest.TestCase):
                                     ((1, 2, 2, 5, 0, 0), 1, 2), ((1, 0, 0, 1, 1, 0), 2, 2)):
             with self.assertRaises(ValueError):
                 copy(COPY_RANGE, args, count, levels)
-        stack[24] = 1
-        for op in (DOWNLOAD, UPLOAD):
-            with self.assertRaisesRegex(ValueError, 'unsupported texture blit options'):
-                copy(op+'options:', ())
+        for option in (3, 4, 1 << 32):
+            struct.pack_into('<Q', stack, 24, option)
+            for op in (DOWNLOAD, UPLOAD):
+                with self.assertRaisesRegex(ValueError, 'unsupported texture blit options'):
+                    copy(op+'options:', ())
         self.assertEqual((held, state['records']), ([], []))
         state['records'] = [None]*65530
         with self.assertRaisesRegex(ValueError, 'too many blit'):

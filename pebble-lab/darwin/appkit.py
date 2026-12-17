@@ -372,7 +372,15 @@ class AppKit:
             fx, fy, fw, fh = v['frame']
             require(fw and fh, 'zero-size GameView')
             return self._return_doubles(bx + (x-fx)*bw/fw, by + (y-fy)*bh/fh)
-        names = ('device', 'delegate', 'colorPixelFormat', 'depthStencilPixelFormat',
+        if op in ('clearColor', 'clearDepth'):
+            return self._return_doubles(*v['clearColor']) if op == 'clearColor' else self._return_doubles(v[op])
+        if op == 'setClearColor:':
+            v['clearColor'] = tuple(self._doubles(4))
+            return 0
+        if op == 'setClearDepth:':
+            v['clearDepth'] = self._doubles(1)[0]
+            return 0
+        names = ('device', 'delegate', 'colorPixelFormat', 'depthStencilPixelFormat', 'sampleCount', 'clearStencil',
                  'preferredFramesPerSecond', 'framebufferOnly', 'paused', 'enableSetNeedsDisplay')
         if op == 'isPaused':
             op = 'paused'
@@ -389,7 +397,9 @@ class AppKit:
                 self._set_object(v, field, a, 'MTLDevice')
                 return 0
             if field in names:
-                v[field] = a
+                if field == 'sampleCount':
+                    require(a in (1, 2, 4, 8, 16, 32, 64), 'invalid view sample count')
+                v[field] = a & 0xffffffff if field == 'clearStencil' else a
                 return 0
         return NotImplemented
 

@@ -261,11 +261,11 @@ class EncoderABI:
 
     def _discard(self, view):
         current = self.drawables.pop(view)
-        for name in ('drawable', 'rpd'):
-            self.vm.ref(current[name], -1)
+        for name in ('drawable', 'rpd', 'depthStencilTexture', 'multisampleColorTexture'):
+            self.vm.ref(current.get(name, 0), -1)
 
     def _current(self, view, info, op):
-        """A view owns one drawable at a time. Present is synchronous here."""
+        """A view owns one drawable and its optional auxiliary targets until reconfiguration."""
         vm = self.vm
         width, height = map(int, info['drawableSize'])
         if not width or not height or not info['device']:
@@ -273,33 +273,69 @@ class EncoderABI:
                 self._discard(view)
             return 0
         pixel = info['colorPixelFormat']
+        samples = info.get('sampleCount', 1)
+        depth_format = info.get('depthStencilPixelFormat', 0)
+        if (op == 'multisampleColorTexture' and (samples == 1 or not pixel)
+                or op == 'depthStencilTexture' and not depth_format):
+            return 0
         require(pixel in (80, 81), 'drawable requires BGRA8Unorm or BGRA8Unorm_sRGB')
-        key = info['device'], width, height, pixel
+        require(depth_format in (0, 252, 260), 'unsupported view depth/stencil format')
+        key = info['device'], width, height, pixel, samples, depth_format
         current = self.drawables.get(view)
         if current and current['key'] != key:
             self._discard(view)
             current = None
         if not current:
-            desc = vm.obj('MTLTextureDescriptor', dict(pixelFormat=pixel, width=width, height=height,
-                          usage=5, mipmapLevelCount=1, storageMode=0))
-            try:
-                target = vm.metal_abi.send(info['device'], 'newTextureWithDescriptor:', (desc,))
-            finally:
-                vm.ref(desc, -1)
-            color = vm.obj(COLOR, dict(texture=target, clearColor=(0., 0., 0., 1.),
-                                       loadAction=2, storeAction=1))
-            colors = vm.obj(COLOR + 'Array', [color])
-            rpd = vm.obj(PASS, dict(colorAttachments=colors))
-            drawable = vm.obj(DRAWABLE, dict(texture=target, view=view))
-            # Either the drawable or an attachment retained by the app can
-            # outlive the layer's cached pair after a size or format change.
-            vm.objc.owned_arrays[drawable] = (target,)
-            vm.objc.owned_arrays[rpd] = (colors,)
-            vm.objc.owned_arrays[colors] = (color,)
-            vm.objc.owned_arrays[color] = (vm.ref(target, 1),)
-            current = self.drawables[view] = dict(key=key, texture=target, color=color,
-                                                 colors=colors, rpd=rpd, drawable=drawable)
-        return current['drawable' if op == 'currentDrawable' else 'rpd']
+            def texture(fmt, count, private):
+                desc = vm.obj('MTLTextureDescriptor', dict(pixelFormat=fmt, width=width, height=height,
+                              usage=4 if private else 5, mipmapLevelCount=1, storageMode=2 if private else 0,
+                              textureType=4 if count > 1 else 2, sampleCount=count))
+                try:
+                    return vm.metal_abi.send(info['device'], 'newTextureWithDescriptor:', (desc,))
+                finally:
+                    vm.ref(desc, -1)
+
+            with ExitStack() as cleanup:
+                target = texture(pixel, 1, False)
+                drawable = vm.obj(DRAWABLE, dict(texture=target, view=view))
+                vm.objc.owned_arrays[drawable] = (target,)
+                cleanup.callback(vm.ref, drawable, -1)
+                ms = texture(pixel, samples, True) if samples > 1 else 0
+                if ms:
+                    cleanup.callback(vm.ref, ms, -1)
+                depth = texture(depth_format, samples, True) if depth_format else 0
+                if depth:
+                    cleanup.callback(vm.ref, depth, -1)
+                current = dict(key=key, texture=target, rpd=0, drawable=drawable,
+                               multisampleColorTexture=ms, depthStencilTexture=depth)
+                self.drawables[view] = current
+                cleanup.pop_all()
+        if op != 'currentRenderPassDescriptor':
+            return current['drawable' if op == 'currentDrawable' else op]
+        # A retained descriptor or child from a previous access must remain
+        # independent of later clears, target changes and drawable resizing.
+        previous = current['rpd']
+        current['rpd'] = self._pass(vm.obj(PASS))
+        if previous:
+            vm.ref(previous, -1)
+        desc = vm.handle(current['rpd'], PASS)
+        color = vm.handle(desc['colorAttachments'], COLOR+'Array')[0]
+        ms, depth = current['multisampleColorTexture'], current['depthStencilTexture']
+        self._view_attachment(color, ms or current['texture'], current['texture'] if ms else 0,
+                              2 if ms else 1, clearColor=info.get('clearColor', (0.,0.,0.,1.)))
+        self._view_attachment(desc['depthAttachment'], depth, 0, 0, clearDepth=info.get('clearDepth', 1.))
+        self._view_attachment(desc['stencilAttachment'], depth if depth_format == 260 else 0, 0, 0,
+                              clearStencil=info.get('clearStencil', 0))
+        if vm.pools:
+            vm.autorelease(vm.ref(current['rpd'], 1))
+        return current['rpd']
+
+    def _view_attachment(self, ptr, texture, resolve, store, **clear):
+        vm = self.vm
+        value = vm.objects[ptr][1]
+        value.update(texture=texture, resolveTexture=resolve, loadAction=2 if texture else 0,
+                     storeAction=store, **clear)
+        vm.objc.owned_arrays[ptr] = tuple(vm.ref(x, 1) for x in (texture, resolve) if x)
 
     def _hold(self, cmd, ptr):
         refs = self.active[cmd]
@@ -385,19 +421,50 @@ class EncoderABI:
             require(all(stencil.get(k, 0) == depth.get(k, 0) for k in ('level', 'slice')),
                     'depth and stencil subresources differ')
         require(any(targets) or z, 'missing render target')
-        dimensions = set()
-        for slot, ptr in enumerate([*targets, z]):
+        dimensions, samples = set(), set()
+        resolves, outputs = [], set()
+        attachments = [(i, value) for i, value in enumerate(colors)] + [(8, depth), (9, stencil)]
+        for slot, attachment in attachments:
+            ptr = attachment.get('texture', 0)
+            action = attachment.get('storeAction', 0)
+            require(action in (0, 1, 2, 3), 'unsupported attachment store action')
+            if action in (2, 3):
+                require(ptr, 'missing multisample attachment')
             if not ptr:continue
             tex = vm.handle(ptr, 'MTLTexture')
             require(tex['device'] == state['device'] and tex['usage'] & 4, 'invalid render target')
-            require((slot == len(targets)) == (tex['pixelFormat'] in (252,260)), 'wrong attachment format')
-            attachment = depth if slot == len(targets) else colors[slot]
+            require((slot >= 8) == (tex['pixelFormat'] in (252,260)), 'wrong attachment format')
+            samples.add(tex.get('sampleCount', 1))
             level, layer = attachment.get('level', 0), attachment.get('slice', 0)
             require(0 <= level < tex.get('mipmapLevelCount', 1), 'invalid attachment level')
             require(0 <= layer < slices(tex), 'invalid attachment slice')
-            self._hold(cmd, ptr)
-            dimensions.add((max(1, tex['width'] >> level), max(1, tex['height'] >> level)))
+            size = max(1, tex['width'] >> level), max(1, tex['height'] >> level)
+            dimensions.add(size)
+            if action not in (2, 3):
+                continue
+            destination = attachment.get('resolveTexture', 0)
+            require(destination and tex.get('sampleCount', 1) > 1, 'missing resolve texture or samples')
+            dst = vm.handle(destination, 'MTLTexture')
+            require(dst['device'] == state['device'] and dst.get('sampleCount', 1) == 1 and
+                    dst['pixelFormat'] == tex['pixelFormat'], 'invalid resolve target')
+            mip, layer = attachment.get('resolveLevel', 0), attachment.get('resolveSlice', 0)
+            require(0 <= mip < dst.get('mipmapLevelCount', 1) and 0 <= layer < slices(dst),
+                    'invalid resolve subresource')
+            require((max(1, dst['width'] >> mip), max(1, dst['height'] >> mip)) == size,
+                    'resolve dimensions differ')
+            rec = Record(op=57, slot=slot, a=vm.metal_abi.textures[destination])
+            rec.args[:3] = mip, layer, attachment.get('depthResolveFilter', 0)
+            resolves.append(rec)
+            outputs.add(destination)
         require(len(dimensions)==1, 'attachment dimensions differ')
+        require(len(samples)==1, 'attachment sample counts differ')
+        # Complete validation first. A failed descriptor must not leave prefix
+        # records or retained resources on a reusable command buffer.
+        for ptr in [*targets, z, *outputs]:
+            if ptr:
+                self._hold(cmd, ptr)
+        state['targets'].update(outputs)
+        state['records'].extend(resolves)
         start = Record(op=3, b=vm.metal_abi.textures.get(z))
         for slot, target in enumerate(targets):
             if not target:
@@ -1006,6 +1073,20 @@ class EncoderABI:
                         (len(records), len(state['draws'])))
         return vm.callbacks.handlers(cmd,state.pop('scheduled',[])+state.pop('completed',[]))
 
+    @staticmethod
+    def _target_clear(records, target):
+        # Only color resolves for this pass can supply the drawable.
+        resolved = set()
+        for r in records:
+            if r.op == 57 and r.a == target and r.slot < 8:
+                resolved.add(r.slot)
+            if r.op in (3, 47):
+                if r.a == target or (r.slot if r.op == 47 else 0) in resolved:
+                    return list(r.floats[:4])
+                if r.op == 3:
+                    resolved.clear()
+        return None
+
     def _present(self,drawable,state):
         vm=self.vm
         records=state['records']
@@ -1026,8 +1107,7 @@ class EncoderABI:
                          passes=[dict(color=bool(r.a or (i and records[i-1].op == 47)),depth=bool(r.b))
                                  for i, r in enumerate(records) if r.op==3],
                          blitStatus=vm.metal_abi.blit_status,
-                         clearColor=next((list(r.floats[:4]) for r in records
-                                          if r.op in (3, 47) and r.a == vm.metal_abi.textures[target]), None))
+                         clearColor=self._target_clear(records, vm.metal_abi.textures[target]))
         vm.trace.append('CAMetalDrawable presented %dx%d' % (desc['width'], desc['height']))
         if self.on_present:
             self.on_present(self.last, raw)
@@ -1058,7 +1138,12 @@ class EncoderABI:
         if kind=='CAMetalLayer' and op=='nextDrawable':
             if 'drawableSize' not in value:return 0
             return self._current(p,dict(value,colorPixelFormat=value.get('pixelFormat',80)),'currentDrawable')
-        if op in ('currentDrawable', 'currentRenderPassDescriptor') and self.vm.objc.inherits(kind, 'MTKView'):
+        if (op in ('currentDrawable', 'currentRenderPassDescriptor', 'multisampleColorTexture',
+                   'depthStencilTexture', 'releaseDrawables') and self.vm.objc.inherits(kind, 'MTKView')):
+            if op == 'releaseDrawables':
+                if p in self.drawables:
+                    self._discard(p)
+                return 0
             return self._current(p, value, op)
         if kind == DRAWABLE and op == 'texture':
             return value['texture']
@@ -1093,11 +1178,22 @@ class EncoderABI:
                 owned[p] = (*owned.get(p, ()), child)
             return value[args[0]]
         if kind in (COLOR,DEPTH,STENCIL):
-            if op in ('level', 'slice', 'depthPlane'):
+            if op in ('level', 'slice', 'depthPlane', 'resolveLevel', 'resolveSlice',
+                      'resolveDepthPlane', 'resolveTexture'):
                 return value.get(op, 0)
-            if op in ('setLevel:', 'setSlice:', 'setDepthPlane:'):
+            if kind == DEPTH and op in ('setDepthResolveFilter:', 'depthResolveFilter'):
+                if op == 'depthResolveFilter':
+                    return value.get(op, 0)
+                require(args[0] in (0, 1, 2), 'invalid depth resolve filter')
+                value['depthResolveFilter'] = args[0]
+                return 0
+            if kind == STENCIL and op in ('setStencilResolveFilter:', 'stencilResolveFilter'):
+                require(op == 'stencilResolveFilter' or not args[0], 'only sample zero stencil resolve is available')
+                return 0
+            if op in ('setLevel:', 'setSlice:', 'setDepthPlane:', 'setResolveLevel:',
+                      'setResolveSlice:', 'setResolveDepthPlane:'):
                 field = op[3].lower() + op[4:-1]
-                require(field != 'depthPlane' or args[0] == 0, '3D attachments unsupported')
+                require(field not in ('depthPlane', 'resolveDepthPlane') or args[0] == 0, '3D attachments unsupported')
                 value[field] = args[0]
                 return 0
             if kind==COLOR and op=='clearColor':return self.vm.kit._return_doubles(*value[op])
@@ -1106,13 +1202,17 @@ class EncoderABI:
             if kind==STENCIL and op=='setClearStencil:':
                 value['clearStencil']=args[0]&255
                 return 0
-            if op == 'setTexture:':
+            if op in ('setTexture:', 'setResolveTexture:'):
                 vm = self.vm
-                if args[0]:vm.handle(args[0], 'MTLTexture')
+                if args[0]:
+                    vm.handle(args[0], 'MTLTexture')
                 old = vm.objc.owned_arrays.pop(p, ())
-                if args[0]:vm.objc.owned_arrays[p] = (vm.ref(args[0],1),)
-                for child in old:vm.ref(child,-1)
-                value['texture'] = args[0]
+                value['texture' if op == 'setTexture:' else 'resolveTexture'] = args[0]
+                held = tuple(vm.ref(value[k], 1) for k in ('texture', 'resolveTexture') if value.get(k))
+                if held:
+                    vm.objc.owned_arrays[p] = held
+                for child in old:
+                    vm.ref(child, -1)
                 return 0
             if kind == DEPTH and op == 'setClearDepth:':
                 value['clearDepth'] = self.vm.kit._doubles(1)[0]

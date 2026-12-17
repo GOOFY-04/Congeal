@@ -347,9 +347,21 @@ class ObjCRegistry:
         kind, value, _ = self.vm.objects.get(receiver, (None, None, None))
         if name in ('class', 'retain', 'release', 'autorelease', 'retainCount', 'respondsToSelector:'):
             return int(kind is not None)
+        if (kind and isinstance(value, dict) and 'drawableSize' in value
+                and self.inherits(kind, 'MTKView')):
+            return int(name in (
+                'device', 'setDevice:', 'delegate', 'setDelegate:', 'colorPixelFormat', 'setColorPixelFormat:',
+                'depthStencilPixelFormat', 'setDepthStencilPixelFormat:', 'sampleCount', 'setSampleCount:',
+                'clearColor', 'setClearColor:', 'clearDepth', 'setClearDepth:', 'clearStencil', 'setClearStencil:',
+                'depthStencilTexture', 'multisampleColorTexture', 'currentRenderPassDescriptor', 'currentDrawable',
+                'releaseDrawables', 'drawableSize', 'setDrawableSize:', 'preferredFramesPerSecond',
+                'setPreferredFramesPerSecond:', 'isPaused', 'setPaused:', 'framebufferOnly', 'setFramebufferOnly:',
+                'enableSetNeedsDisplay', 'setEnableSetNeedsDisplay:', 'bounds', 'frame', 'window', 'convertPoint:fromView:'))
         if kind == 'Class' and value == 'NSCursor':
             return int(name in getattr(self.vm.kit, 'cursors', {})
                        or name in ('hide', 'unhide', 'arrowCursor'))
+        if kind == 'Class' and value == 'MTLHeapDescriptor':
+            return int(name in ('alloc', 'allocWithZone:', 'new'))
         if kind == 'Class' and value == 'MTLFunctionDescriptor':
             return int(name in ('functionDescriptor', 'new', 'alloc'))
         if kind == 'Class' and value == 'MTLVertexDescriptor':
@@ -445,6 +457,7 @@ class ObjCRegistry:
             self.vm.ref(device, 1)
         obj[1] = dict(frame=frame, bounds=(0., 0., width, height), drawableSize=(width, height),
                       device=device, delegate=0, colorPixelFormat=80, depthStencilPixelFormat=0,
+                      sampleCount=1, clearColor=(0., 0., 0., 1.), clearDepth=1., clearStencil=0,
                       preferredFramesPerSecond=60, framebufferOnly=1, paused=0, enableSetNeedsDisplay=0)
         return receiver
 

@@ -52,6 +52,7 @@ RMHandle *rm_device(int32_t);
 const char *rm_name(RMRef);
 // VkPhysicalDeviceType, e.g. 1 for integrated, 2 for discrete.
 uint32_t rm_device_type(RMRef);
+bool rm_supports_texture_sample_count(RMRef device, uint32_t count);
 // Workgroup size X, Y, Z, shared memory bytes, maximum invocations.
 uint32_t rm_device_compute_limit(RMRef, uint32_t);
 void rm_destroy(RMHandle *);
@@ -95,8 +96,12 @@ RMHandle *rm_pipeline_raster(RMRef, RMRef, RMRef, const RMGraphics *, uint32_t d
 // Metal color write mask for attachment zero. R=8, G=4, B=2, A=1.
 RMHandle *rm_pipeline_color_mask(RMRef, RMRef, RMRef, const RMGraphics *, uint32_t depthFormat,
                                  uint32_t stencilFormat, uint32_t samples, uint32_t flags, uint32_t mask);
+// Upload and Download use args[11] for the blit option (0 none, 1 depth, 2 stencil).
 // All eight color slots come from colors (pixel 0 means unused). RMGraphics supplies the vertex layout.
 // Precede Render with one RenderColor record per extra attachment, slot 1..7.
+// For each resolving store action (2 or 3), also precede Render with one RenderResolve.
+// Its slot is color 0..7, depth 8 or stencil 9. a is the single-sample destination.
+// args[0..2] are destination mip level, slice and depth/stencil filter (0 for color).
 // Both opcodes use a for texture, args[0..2] for load/store/level, args[11] for slice,
 // and floats[0..3] for clear RGBA. Render's color slot is always zero. For Render only,
 // b is depth/stencil, with level in slot bits 0..15 and slice in bits 16..31.
@@ -122,6 +127,16 @@ RMHandle *rm_buffer_texture(RMRef buffer, uint32_t pixel, uint32_t width, uint32
 RMHandle *rm_texture_view(RMRef texture, uint32_t pixel, uint32_t kind,
                           uint32_t base_level, uint32_t level_count,
                           uint32_t base_slice, uint32_t slice_count);
+// Existing entry points use one sample. Types 4 and 8 need explicit sample counts.
+RMHandle *rm_texture_with_samples(RMRef device, uint32_t pixel, uint32_t width, uint32_t height,
+                                  uint32_t usage, uint32_t storage, uint32_t levels,
+                                  uint32_t layers, uint32_t kind, uint32_t samples);
+RMHandle *rm_heap_texture_with_samples(RMRef heap, uint64_t offset, uint32_t pixel, uint32_t width,
+                                       uint32_t height, uint32_t usage, uint32_t levels,
+                                       uint32_t layers, uint32_t kind, uint32_t samples);
+bool rm_texture_requirements_with_samples(RMRef device, uint32_t pixel, uint32_t width, uint32_t height,
+                                         uint32_t usage, uint32_t storage, uint32_t levels,
+                                         uint32_t layers, uint32_t kind, uint32_t samples, uint64_t out[2]);
 bool rm_texture_requirements(RMRef, uint32_t pixel, uint32_t width, uint32_t height,
                              uint32_t usage, uint32_t storage, uint32_t levels,
                              uint32_t layers, uint32_t kind, uint64_t out[2]);

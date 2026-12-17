@@ -129,6 +129,7 @@ def run(gpu, native=False, backend=None):
                 (['--cli'], 'TKMips', 0), ([], 'TKMips', 0),
                 (['--cli'], 'TWConcurrent', 0), ([], 'TWConcurrent', 0),
                 (['--cli'], 'TJReflection', 0), ([], 'TJReflection', 0),
+                (['--cli'], 'T4Samples', 0), ([], 'T4Samples', 0),
                 (['--cli'], 'TURaster', 0), ([], 'TURaster', 0))):
             report = Path(td)/f'execution-{index}.json'
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
@@ -218,6 +219,11 @@ def run(gpu, native=False, backend=None):
                                        compilationCallbacks=1, pendingCompilationCallbacks=0,
                                        liveBlockCopies=0, liveBlockByrefs=0).items():
                     check(worker[key] == value, 'unexpected render reflection result ' + key)
+                continue
+            if arg == 'T4Samples':
+                for key, value in dict(draws=1, submissions=2, backendBatches=2, dispatches=0,
+                                       liveTextures=0, acceptedLibraries=1, pipelineFailures=0, presents=0).items():
+                    check(worker[key] == value, 'unexpected multisample result ' + key)
                 continue
             if arg == 'TURaster':
                 for key, value in dict(draws=14, submissions=1, backendBatches=1, dispatches=0,
@@ -433,7 +439,7 @@ def run(gpu, native=False, backend=None):
           'Dispatch queues, groups, barriers, apply, Swift once, cache reuse and eviction, partial groups, reduction orders, '
           'GPU timestamps, fences, shared events, limited command queues, unretained buffers, '
           'managed texture subresources, whole and ranged texture blits, depth/stencil and raster states, '
-          'linear and sRGB drawables')
+          '4x multisample resolve, linear and sRGB drawables')
 
 
 if __name__ == '__main__':

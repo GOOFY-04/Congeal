@@ -36,6 +36,14 @@ impl Record {
             slice: self.n(i + 4)?,
         })
     }
+    fn blit_option(&self) -> Result<rt::BlitOption> {
+        match self.args[11] {
+            0 => Ok(rt::BlitOption::None),
+            1 => Ok(rt::BlitOption::DepthFromDepthStencil),
+            2 => Ok(rt::BlitOption::StencilFromDepthStencil),
+            _ => Err("invalid depth/stencil blit option".into()),
+        }
+    }
     fn layout(&self) -> rt::BufferLayout {
         rt::BufferLayout {
             offset: self.args[0],
@@ -88,12 +96,25 @@ impl Active {
         Ok(())
     }
 }
+fn store_action(value: u64, has_target: bool) -> Result<rt::StoreAction> {
+    use rt::StoreAction::*;
+    match (value, has_target) {
+        (0, false) => Ok(DontCare),
+        (1, false) => Ok(Store),
+        (2, true) => Ok(MultisampleResolve),
+        (3, true) => Ok(StoreAndMultisampleResolve),
+        (0 | 1, true) => Err("unexpected resolve texture".into()),
+        (2 | 3, false) => Err("missing resolve texture".into()),
+        _ => Err("invalid store action".into()),
+    }
+}
+
 fn record(
     q: &Handle,
     cb: &rt::CommandBuffer,
     active: &mut Active,
     r: &Record,
-    extra_colors: &[Record],
+    attachments: &[Record],
 ) -> Result<()> {
     use Op::*;
     let op = opcode(r.op)?;
@@ -137,13 +158,21 @@ fn record(
         Render => {
             active.idle()?;
             let mut pass = rt::RenderPassDescriptor::default();
-            if r.a.is_null() && r.b.is_null() && extra_colors.is_empty() {
+            let mut resolves = [None; 10];
+            for item in attachments.iter().filter(|x| x.op == RenderResolve as u32) {
+                // rm_record range-checks the slot before accepting a prefix.
+                if resolves[item.slot as usize].replace(item).is_some() {
+                    return Err("duplicate resolve slot".into());
+                }
+            }
+            let extra_colors = attachments.iter().filter(|x| x.op == RenderColor as u32);
+            if r.a.is_null() && r.b.is_null() && extra_colors.clone().next().is_none() {
                 return Err("render pass requires a color or depth texture".into());
             }
             let first = (!r.a.is_null()).then_some((0, r));
             for (slot, color) in first
                 .into_iter()
-                .chain(extra_colors.iter().map(|c| (c.slot as usize, c)))
+                .chain(extra_colors.map(|c| (c.slot as usize, c)))
             {
                 let c = pass
                     .color_attachments
@@ -159,11 +188,16 @@ fn record(
                     2 => rt::LoadAction::Clear,
                     _ => return Err("invalid load action".into()),
                 };
-                c.store_action = match color.args[1] {
-                    0 => rt::StoreAction::DontCare,
-                    1 => rt::StoreAction::Store,
-                    _ => return Err("invalid store action".into()),
-                };
+                let target = resolves[slot].take();
+                c.store_action = store_action(color.args[1], target.is_some())?;
+                if let Some(into) = target {
+                    if into.args[2] != 0 {
+                        return Err("invalid color resolve filter".into());
+                    }
+                    c.resolve_texture = Some(resource!(Texture, into.a).clone());
+                    c.resolve_level = into.n(0)?;
+                    c.resolve_slice = into.n(1)?;
+                }
                 let rgba = color.floats;
                 c.clear_color = rt::ClearColor::new(rgba[0], rgba[1], rgba[2], rgba[3]);
                 c.level = color.n(2)?;
@@ -182,11 +216,19 @@ fn record(
                     2 => rt::LoadAction::Clear,
                     _ => return Err("invalid depth load action".into()),
                 };
-                z.store_action = match a[4] {
-                    0 => rt::StoreAction::DontCare,
-                    1 => rt::StoreAction::Store,
-                    _ => return Err("invalid depth store action".into()),
-                };
+                let target = resolves[8].take();
+                z.store_action = store_action(a[4], target.is_some())?;
+                if let Some(into) = target {
+                    z.resolve_texture = Some(resource!(Texture, into.a).clone());
+                    z.resolve_level = into.n(0)?;
+                    z.resolve_slice = into.n(1)?;
+                    z.depth_resolve_filter = match into.args[2] {
+                        0 => rt::MultisampleDepthResolveFilter::Sample0,
+                        1 => rt::MultisampleDepthResolveFilter::Min,
+                        2 => rt::MultisampleDepthResolveFilter::Max,
+                        _ => return Err("invalid depth resolve filter".into()),
+                    };
+                }
                 z.clear_depth = f[4];
                 if a[7] != 0 {
                     let stencil = &mut pass.stencil_attachment;
@@ -199,13 +241,21 @@ fn record(
                         2 => rt::LoadAction::Clear,
                         _ => return Err("invalid stencil load action".into()),
                     };
-                    stencil.store_action = match a[9] {
-                        0 => rt::StoreAction::DontCare,
-                        1 => rt::StoreAction::Store,
-                        _ => return Err("invalid stencil store action".into()),
-                    };
+                    let target = resolves[9].take();
+                    stencil.store_action = store_action(a[9], target.is_some())?;
+                    if let Some(into) = target {
+                        if into.args[2] != 0 {
+                            return Err("only sample zero stencil resolve is available".into());
+                        }
+                        stencil.resolve_texture = Some(resource!(Texture, into.a).clone());
+                        stencil.resolve_level = into.n(0)?;
+                        stencil.resolve_slice = into.n(1)?;
+                    }
                     stencil.clear_stencil = r.n(10)?;
                 }
+            }
+            if resolves.iter().any(Option::is_some) {
+                return Err("resolve without a matching attachment".into());
             }
             let mut encoder = cb.render_command_encoder(&pass).map_err(describe)?;
             if !r.b.is_null() {
@@ -258,19 +308,21 @@ fn record(
                 resource!(Texture, r.b),
                 r.place(5)?,
             ),
-            Upload => b.copy_from_buffer(
+            Upload => b.copy_from_buffer_with_options(
                 resource!(Buffer, r.a),
                 r.layout(),
                 r.triple(3)?,
                 resource!(Texture, r.b),
                 r.place(6)?,
+                r.blit_option()?,
             ),
-            Download => b.copy_from_texture_to_buffer(
+            Download => b.copy_from_texture_to_buffer_with_options(
                 resource!(Texture, r.a),
                 r.place(6)?,
                 r.triple(3)?,
                 resource!(Buffer, r.b),
                 r.layout(),
+                r.blit_option()?,
             ),
             GenerateMipmaps => b.generate_mipmaps(resource!(Texture, r.a)),
             SynchronizeResource | SynchronizeTexture => {
@@ -452,22 +504,30 @@ pub unsafe extern "C" fn rm_record(queue: H, records: *const Record, count: usiz
             let records = std::slice::from_raw_parts(records, count);
             let mut begin = 0;
             for (i, r) in records.iter().enumerate() {
+                // At most seven additional colors and ten resolve destinations.
+                if r.op == Op::RenderResolve as u32 {
+                    active.idle()?;
+                    if r.slot > 9 || r.a.is_null() || i - begin >= 17 {
+                        return Err(format!("command {i}: invalid resolve attachment"));
+                    }
+                    continue;
+                }
                 if r.op == Op::RenderColor as u32 {
                     active.idle()?;
-                    if !(1..=7).contains(&r.slot) || r.a.is_null() || i - begin >= 7 {
+                    if !(1..=7).contains(&r.slot) || r.a.is_null() || i - begin >= 17 {
                         return Err(format!("command {i}: invalid extra color attachment"));
                     }
                     continue;
                 }
                 if begin != i && r.op != Op::Render as u32 {
-                    return Err(format!("command {i}: expected Render after RenderColor"));
+                    return Err(format!("command {i}: expected Render after attachment records"));
                 }
                 record(q, &cb, &mut active, r, &records[begin..i])
                     .map_err(|e| format!("command {i} (opcode {}): {e}", r.op))?;
                 begin = i + 1;
             }
             if begin != records.len() {
-                return Err("missing Render after RenderColor".into());
+                return Err("missing Render after attachment records".into());
             }
         }
         active.idle()?;

@@ -32,7 +32,8 @@ def run(opts):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         for mode, count, expect in (('a', 0, 'AppKitEventLoop'), ('p', 1, 'ValueError'),
-                                    ('n', 1, 'ValueError'), ('a', 1, None), ('b', 2, None), ('a', 3, None)):
+                                    ('n', 1, 'ValueError'), ('a', 1, None), ('b', 2, None), ('a', 3, None),
+                                    ('m', 1, None), ('m', 2, None), ('m', 3, None)):
             report, frame = root/f'{mode}{count}.json', root/f'{mode}{count}.png'
             flags = ['--mtk-frames', str(count)] if count else []
             result = subprocess.run([*command, '--report', report, '--frame', frame, *flags, DEMO, '--', mode],
@@ -59,6 +60,8 @@ def run(opts):
                   width=width, height=32, pixelFormat=pixel), 'incorrect resize or presentation')
             check(process['submissions'] == process['presents'] == count and not process['pipelineFailures']
                   and not process['activeCommandBuffers'], 'incorrect frame work')
+            if mode == 'm':
+                check(process['liveTextures'] == (3 if count < 3 else 1), 'view textures outlived the resize')
             with Image.open(frame) as saved:
                 check(saved.mode == 'RGBA' and saved.size == (width, 32)
                       and hashlib.sha256(saved.tobytes('raw', 'BGRA')).hexdigest() == process['frameSha256']

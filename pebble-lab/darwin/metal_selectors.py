@@ -95,6 +95,14 @@ METHODS = {
         getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:
         replaceRegion:mipmapLevel:withBytes:bytesPerRow: getBytes:bytesPerRow:fromRegion:mipmapLevel:
     """.split()),
+    'MTLHeapDescriptor': set("""
+        init size setSize: storageMode setStorageMode: type setType: cpuCacheMode setCpuCacheMode:
+        hazardTrackingMode setHazardTrackingMode:
+    """.split()),
+    'MTLHeap': set("""
+        device size type cpuCacheMode storageMode hazardTrackingMode newTextureWithDescriptor:
+        newTextureWithDescriptor:offset: newBufferWithLength:options: newBufferWithLength:options:offset:
+    """.split()),
     'MTLRenderPipelineState': {'device'},
     'MTLDepthStencilState': {'device'},
     'MTLSamplerState': {'device'},
@@ -103,7 +111,11 @@ for kind, clear in ((COLOR, 'Color'), (DEPTH, 'Depth'), (STENCIL, 'Stencil')):
     METHODS[kind] = set("""
         level setLevel: slice setSlice: depthPlane setDepthPlane: texture setTexture:
         loadAction setLoadAction: storeAction setStoreAction:
+        resolveTexture setResolveTexture: resolveLevel setResolveLevel:
+        resolveSlice setResolveSlice: resolveDepthPlane setResolveDepthPlane:
     """.split()) | {'clear' + clear, 'setClear' + clear + ':'}
+METHODS[DEPTH].update(('depthResolveFilter', 'setDepthResolveFilter:'))
+METHODS[STENCIL].update(('stencilResolveFilter', 'setStencilResolveFilter:'))
 for selector, (_, _, _, compute) in BINDING_RANGES.items():
     METHODS[COMPUTE if compute else ENC].add(selector)
 METHODS[CMD].update(DEBUG_GROUPS)

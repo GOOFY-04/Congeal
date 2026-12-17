@@ -170,6 +170,10 @@ pub unsafe extern "C" fn rm_device_type(h: H) -> u32 {
     ffi(0, || Ok(get(h)?.ctx.device_type))
 }
 #[no_mangle]
+pub unsafe extern "C" fn rm_supports_texture_sample_count(h: H, count: u32) -> bool {
+    ffi(false, || Ok(get(h)?.ctx.dev.supports_texture_sample_count(count)))
+}
+#[no_mangle]
 pub unsafe extern "C" fn rm_device_compute_limit(h: H, which: u32) -> u32 {
     ffi(0, || {
         get(h)?.ctx.compute_limits.get(which as usize).copied()
@@ -583,7 +587,17 @@ pub unsafe extern "C" fn rm_texture(
 }
 fn texture_desc(
     pixel: u32, width: u32, height: u32, usage: u32, storage: u32, levels: u32, layers: u32, kind: u32,
+    samples: u32,
 ) -> Result<rt::TextureDescriptor> {
+    if matches!(kind, 4 | 8) {
+        if !matches!(samples, 2 | 4 | 8 | 16 | 32 | 64) || storage != 2 || levels != 1
+            || layers == 0 || (kind == 4 && layers != 1)
+        {
+            return Err("multisample textures require private storage, one mip and valid samples and layers".into());
+        }
+    } else if samples != 1 {
+        return Err("multiple samples require a multisample texture type".into());
+    }
     let mut desc = rt::TextureDescriptor::new(
         kind.try_into().map_err(describe)?,
         pixel.try_into().map_err(describe)?,
@@ -600,6 +614,7 @@ fn texture_desc(
         2 => rt::StorageMode::Private,
         _ => return Err("unsupported storage mode".into()),
     };
+    desc.sample_count = samples;
     desc.mipmap_level_count = levels;
     desc.array_length = layers.max(1);
     Ok(desc)
@@ -609,8 +624,15 @@ pub unsafe extern "C" fn rm_texture_requirements(
     h: H, pixel: u32, width: u32, height: u32, usage: u32, storage: u32, levels: u32, layers: u32,
     kind: u32, out: *mut [u64; 2],
 ) -> bool {
+    rm_texture_requirements_with_samples(h, pixel, width, height, usage, storage, levels, layers, kind, 1, out)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_texture_requirements_with_samples(
+    h: H, pixel: u32, width: u32, height: u32, usage: u32, storage: u32, levels: u32, layers: u32,
+    kind: u32, samples: u32, out: *mut [u64; 2],
+) -> bool {
     ffi(false, || {
-        let desc = texture_desc(pixel, width, height, usage, storage, levels, layers, kind)?;
+        let desc = texture_desc(pixel, width, height, usage, storage, levels, layers, kind, samples)?;
         let req = get(h)?.ctx.dev.heap_texture_size_and_align(&desc).map_err(describe)?;
         *out.as_mut().ok_or("missing size and alignment")? = [req.size, req.align];
         Ok(true)
@@ -667,10 +689,17 @@ pub unsafe extern "C" fn rm_heap_texture(
     h: H, offset: u64, pixel: u32, width: u32, height: u32, usage: u32, levels: u32, layers: u32,
     kind: u32,
 ) -> *mut Handle {
+    rm_heap_texture_with_samples(h, offset, pixel, width, height, usage, levels, layers, kind, 1)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_heap_texture_with_samples(
+    h: H, offset: u64, pixel: u32, width: u32, height: u32, usage: u32, levels: u32, layers: u32,
+    kind: u32, samples: u32,
+) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
         let (block, range) = private_range(h)?;
-        let desc = texture_desc(pixel, width, height, usage, 2, levels, layers, kind)?;
+        let desc = texture_desc(pixel, width, height, usage, 2, levels, layers, kind, samples)?;
         let lease = texture_lease(&h.ctx, desc.pixel_format, desc.usage)?;
         let index = lease.as_ref().map(|l| l.ids[0]);
         let t = h.ctx.dev.new_heap_texture(&desc, index, range, offset).map_err(describe)?;
@@ -691,9 +720,16 @@ pub unsafe extern "C" fn rm_texture_typed(
     h: H, pixel: u32, width: u32, height: u32, usage: u32, storage: u32, levels: u32, layers: u32,
     kind: u32,
 ) -> *mut Handle {
+    rm_texture_with_samples(h, pixel, width, height, usage, storage, levels, layers, kind, 1)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_texture_with_samples(
+    h: H, pixel: u32, width: u32, height: u32, usage: u32, storage: u32, levels: u32, layers: u32,
+    kind: u32, samples: u32,
+) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
-        let desc = texture_desc(pixel, width, height, usage, storage, levels, layers, kind)?;
+        let desc = texture_desc(pixel, width, height, usage, storage, levels, layers, kind, samples)?;
         let lease = texture_lease(&h.ctx, desc.pixel_format, desc.usage)?;
         let index = lease.as_ref().map(|l| l.ids[0]);
         let (t, managed) = if desc.storage_mode == rt::StorageMode::Managed {
@@ -723,7 +759,7 @@ pub unsafe extern "C" fn rm_buffer_texture(
         };
         // The runtime derives the storage class from the actual buffer and
         // handles linear images or an ordered copy when the pitch differs.
-        let desc = texture_desc(pixel, width, height, usage, 0, 1, 1, 2)?;
+        let desc = texture_desc(pixel, width, height, usage, 0, 1, 1, 2, 1)?;
         let lease = texture_lease(&h.ctx, desc.pixel_format, desc.usage)?;
         let index = lease.as_ref().map(|l| l.ids[0]);
         let t = buffer.new_texture(&desc, index, offset, pitch).map_err(describe)?;

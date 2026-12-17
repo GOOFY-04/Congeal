@@ -189,6 +189,7 @@ __attribute__((objc_root_class))
 
 #include "raster_shared.h"
 #include "reflection_shared.h"
+#include "multisample_shared.h"
 typedef struct { double x, y, w, h, znear, zfar; } RasterViewport;
 typedef struct { Size x, y, width, height; } RasterScissor;
 
@@ -218,6 +219,10 @@ __attribute__((objc_root_class))
 - (void)setStencilAttachmentPixelFormat:(Size)format;
 - (void)setClearStencil:(unsigned)stencil;
 - (void)setClearDepth:(double)depth;
+- (void)setDepthResolveFilter:(Size)mode;
+- (Size)depthResolveFilter;
+- (void)setStencilResolveFilter:(Size)mode;
+- (Size)stencilResolveFilter;
 - (void)setBlendingEnabled:(signed char)enabled;
 - (void)setSourceRGBBlendFactor:(Size)factor;
 - (void)setSourceAlphaBlendFactor:(Size)factor;
@@ -266,6 +271,18 @@ __attribute__((objc_root_class))
 - (id)texture;
 - (void)setLoadAction:(Size)action;
 - (void)setStoreAction:(Size)action;
+- (signed char)supportsTextureSampleCount:(Size)n;
+- (void)setSampleCount:(Size)n;
+- (void)setRasterSampleCount:(Size)n;
+- (Size)rasterSampleCount;
+- (void)setResolveTexture:(id)texture;
+- (id)resolveTexture;
+- (void)setResolveLevel:(Size)n;
+- (Size)resolveLevel;
+- (void)setResolveSlice:(Size)n;
+- (Size)resolveSlice;
+- (void)setResolveDepthPlane:(Size)n;
+- (Size)resolveDepthPlane;
 - (id)renderCommandEncoderWithDescriptor:(id)pass;
 - (void)setRenderPipelineState:(id)pipeline;
 - (void)drawPrimitives:(Size)primitive vertexStart:(Size)start vertexCount:(Size)count;
@@ -746,6 +763,111 @@ static int drawable_colors(id dev) {
     [old release];
     if ([dev retainCount] != before) return 234;
     return result;
+}
+
+static int depth_samples(id dev) {
+    id td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:260 width:msWidth
+                              height:msWidth mipmapped:0];
+    [td setStorageMode:2]; [td setUsage:4]; [td setTextureType:4]; [td setSampleCount:4];
+    id src = [dev newTextureWithDescriptor:td];
+    [td setTextureType:2]; [td setSampleCount:1];
+    id dst = [dev newTextureWithDescriptor:td];
+    id queue = [dev newCommandQueue], cmd = [queue commandBuffer];
+    id pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    id z = [pass depthAttachment], s = [pass stencilAttachment];
+    [z setTexture:src]; [z setResolveTexture:dst]; [z setLoadAction:2]; [z setStoreAction:2];
+    [s setTexture:src]; [s setResolveTexture:dst]; [s setLoadAction:2]; [s setStoreAction:2];
+    [z setClearDepth:.375]; [s setClearStencil:0x53];
+    [z setDepthResolveFilter:0]; [s setStencilResolveFilter:0];
+    if ([z depthResolveFilter] || [s stencilResolveFilter]) return 198;
+    [[cmd renderCommandEncoderWithDescriptor:pass] endEncoding];
+    id buf = [dev newBufferWithLength:msBytes*3 options:0];
+    unsigned char *bytes = [buf contents];
+    for (unsigned i = 0; i < msPixels; ++i)
+        bytes[2*msBytes + i] = (unsigned char)(i*13+7);
+    id blit = [cmd blitCommandEncoder];
+    for (unsigned i = 0; i < 3; ++i) {
+        if (i == 1)
+            [blit copyFromBuffer:buf sourceOffset:msBytes*2 sourceBytesPerRow:msWidth
+                   sourceBytesPerImage:0 sourceSize:(Grid){msWidth,msWidth,1} toTexture:dst
+                   destinationSlice:0 destinationLevel:0 destinationOrigin:(Grid){0,0,0} options:2];
+        [blit copyFromTexture:dst sourceSlice:0 sourceLevel:0 sourceOrigin:(Grid){0,0,0}
+              sourceSize:(Grid){msWidth,msWidth,1} toBuffer:buf
+              destinationOffset:i == 2 ? 0 : msBytes+i*msPixels
+              destinationBytesPerRow:i == 2 ? msWidth*4 : msWidth destinationBytesPerImage:0
+              options:i == 2 ? 1 : 2];
+    }
+    [blit endEncoding];
+    [src release]; [dst release];
+    [cmd commit]; [cmd waitUntilCompleted];
+    if ([cmd status] != 4) return 199;
+    for (unsigned i = 0; i < msPixels; ++i)
+        if (((float *)bytes)[i] != .375f || bytes[msBytes+i] != 0x53 ||
+            bytes[msBytes+msPixels+i] != (unsigned char)(i*13+7)) return 200;
+    [buf release]; [queue release];
+    return 0;
+}
+
+static int multisample(id dev) {
+    Size before = [dev retainCount];
+    @autoreleasepool {
+        if (![dev respondsToSelector:@selector(supportsTextureSampleCount:)] ||
+            ![dev supportsTextureSampleCount:1] || ![dev supportsTextureSampleCount:4] ||
+            [dev supportsTextureSampleCount:3] || [dev supportsTextureSampleCount:0x100000004ul]) return 185;
+        id lib = [dev newLibraryWithSource:str(msSource) options:0 error:0];
+        id vs = [lib newFunctionWithName:str("ms_pos")], fs = [lib newFunctionWithName:str("ms_white")];
+        id pd = [MTLRenderPipelineDescriptor new];
+        [pd setVertexFunction:vs]; [pd setFragmentFunction:fs];
+        [[[pd colorAttachments] objectAtIndexedSubscript:0] setPixelFormat:70];
+        [pd setSampleCount:2];
+        if ([pd rasterSampleCount] != 2) return 186;
+        [pd setRasterSampleCount:4];
+        if ([pd sampleCount] != 4) return 187;
+        id pipeline = [dev newRenderPipelineStateWithDescriptor:pd error:0];
+        [pd release]; [vs release]; [fs release]; [lib release];
+        if (!pipeline) return 188;
+        id td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:70 width:msWidth
+                                  height:msWidth mipmapped:0];
+        [td setStorageMode:2]; [td setUsage:4]; [td setTextureType:4]; [td setSampleCount:4];
+        id src = [dev newTextureWithDescriptor:td];
+        td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:70 width:2*msWidth
+                                height:2*msWidth mipmapped:1];
+        [td setStorageMode:2]; [td setUsage:4]; [td setTextureType:3]; [td setArrayLength:2];
+        id dst = [dev newTextureWithDescriptor:td];
+        if ([src sampleCount] != 4 || [src textureType] != 4 || [dst sampleCount] != 1) return 189;
+        id result = [dev newBufferWithLength:2*msBytes options:0];
+        id queue = [dev newCommandQueue], cmd = [queue commandBuffer];
+        id pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        id out = [[pass colorAttachments] objectAtIndexedSubscript:0];
+        if (![out respondsToSelector:@selector(setResolveTexture:)] || [out resolveTexture]) return 190;
+        [out setResolveTexture:dst]; [out setTexture:src];
+        [out setLoadAction:2]; [out setStoreAction:3];
+        [out setResolveLevel:1]; [out setResolveSlice:1]; [out setResolveDepthPlane:0];
+        if ([out resolveTexture] != dst || [out texture] != src || [out resolveLevel] != 1 ||
+            [out resolveSlice] != 1 || [out resolveDepthPlane]) return 191;
+        id enc = [cmd renderCommandEncoderWithDescriptor:pass];
+        [enc setRenderPipelineState:pipeline];
+        [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+        [enc endEncoding]; [pipeline release];
+        [out setLoadAction:1]; [out setStoreAction:2]; [out setResolveSlice:0];
+        [[cmd renderCommandEncoderWithDescriptor:pass] endEncoding];
+        id blit = [cmd blitCommandEncoder];
+        for (unsigned i = 0; i < 2; ++i)
+            [blit copyFromTexture:dst sourceSlice:1-i sourceLevel:1 sourceOrigin:(Grid){0,0,0}
+                  sourceSize:(Grid){msWidth,msWidth,1} toBuffer:result destinationOffset:i*msBytes
+                  destinationBytesPerRow:msWidth*4 destinationBytesPerImage:0 options:0];
+        [blit endEncoding];
+        [out setTexture:0]; [out setResolveTexture:0];
+        [src release]; [dst release];
+        [cmd commit]; [cmd waitUntilCompleted];
+        if ([cmd status] != 4) return 192;
+        int code = msCheck([result contents]);
+        [result release]; [queue release];
+        if (code) return code;
+        code = depth_samples(dev);
+        if (code) return code;
+    }
+    return [dev retainCount] == before ? 0 : 197;
 }
 
 static int raster_states(id dev) {
@@ -2085,6 +2207,7 @@ int main(int argc, const char **argv) {
         if (argv[1][1] == 'Z') return managed_planes(dev);
         if (argv[1][1] == 'K') return mip_copies(dev);
         if (argv[1][1] == 'U') return raster_states(dev);
+        if (argv[1][1] == '4') return multisample(dev);
         if (argv[1][1] == 'G') return threadgroups(dev);
         if (argv[1][1] == 'R') return reduction_order(dev);
         if (argv[1][1] == 'M') return macros(dev);

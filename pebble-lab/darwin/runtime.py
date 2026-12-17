@@ -388,7 +388,7 @@ class Darwin:
             if op=='registryID':return 0x100000000+self.metal.index+1
             if op in ZERO_QUERIES:return 0
             # Expose only the subset implemented by this Metal front end.
-            if op=='supportsTextureSampleCount:':return int(a==1)
+            if op=='supportsTextureSampleCount:':return int(self.metal_abi.supports_samples(value,a))
             if op=='maxBufferLength':return self.metal_abi.max_buffer
             if op=='recommendedMaxWorkingSetSize':return self.metal_abi.buffer_limit+self.metal_abi.texture_limit
             if op=='currentAllocatedSize':return self.metal_abi.buffer_bytes+self.metal_abi.texture_bytes

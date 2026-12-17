@@ -38,6 +38,16 @@ static UInt events;
 - (void)setDelegate:(id)delegate;
 - (void)setPaused:(signed char)value;
 - (void)setColorPixelFormat:(UInt)format;
+- (signed char)respondsToSelector:(SEL)selector;
+- (void)setSampleCount:(UInt)n;
+- (UInt)sampleCount;
+- (void)setDepthStencilPixelFormat:(UInt)format;
+- (void)setClearColor:(Color)color;
+- (void)setClearDepth:(double)depth;
+- (void)setClearStencil:(unsigned)stencil;
+- (id)depthStencilTexture;
+- (id)multisampleColorTexture;
+- (void)releaseDrawables;
 - (void)setDrawableSize:(Size)size;
 - (id)currentRenderPassDescriptor;
 - (id)currentDrawable;
@@ -74,6 +84,15 @@ static UInt events;
 - (id)commandBuffer;
 - (id)colorAttachments;
 - (id)objectAtIndexedSubscript:(UInt)index;
+- (id)texture;
+- (id)resolveTexture;
+- (id)depthAttachment;
+- (id)stencilAttachment;
+- (UInt)width;
+- (UInt)loadAction;
+- (UInt)storeAction;
+- (double)clearDepth;
+- (unsigned)clearStencil;
 - (void)setClearColor:(Color)color;
 - (id)renderCommandEncoderWithDescriptor:(id)pass;
 - (void)endEncoding;
@@ -99,6 +118,14 @@ static volatile UInt *canary;
     view = mode == 'b' ? [[MTKView alloc] initWithFrame:bounds device:gpu]
                        : [[ExampleView alloc] initWithFrame:bounds device:gpu];
     [view setDelegate:self];
+    if (mode == 'm') {
+        if (![view respondsToSelector:@selector(setSampleCount:)] || [view sampleCount] != 1 ||
+            [view multisampleColorTexture] || [view depthStencilTexture]) __builtin_trap();
+        [view setSampleCount:4];
+        [view setDepthStencilPixelFormat:260];
+        [view setClearDepth:.375];
+        [view setClearStencil:71];
+    }
     if (mode == 'p') [view setPaused:1];
     [window setContentView:view];
     [window makeKeyAndOrderFront:self];
@@ -111,9 +138,34 @@ static volatile UInt *canary;
 - (void)drawInMTKView:(id)sender {
     if (sender != view || !changes || (frames && changes != 2) || *canary != 0x1962) __builtin_trap();
     if (mode == 'n') return;
-    id pass = [view currentRenderPassDescriptor];
     Color color = frames ? (Color){.25, .5, .75, 1} : (Color){1, .25, 0, 1};
-    [[[pass colorAttachments] objectAtIndexedSubscript:0] setClearColor:color];
+    if (mode == 'm') {
+        if (frames == 2) {
+            [view releaseDrawables];
+            [view setSampleCount:1];
+            [view setDepthStencilPixelFormat:0];
+        }
+        [view setClearColor:color];
+    }
+    id pass = [view currentRenderPassDescriptor];
+    id attachment = [[pass colorAttachments] objectAtIndexedSubscript:0];
+    if (mode == 'm') {
+        id ms = [view multisampleColorTexture], z = [view depthStencilTexture];
+        id target = [[view currentDrawable] texture];
+        if ([attachment loadAction] != 2 || [target sampleCount] != 1) __builtin_trap();
+        if (frames < 2) {
+            if (!ms || !z || [ms sampleCount] != 4 || [z sampleCount] != 4 ||
+                [ms width] != (frames ? 64 : 48) || [attachment texture] != ms ||
+                [attachment resolveTexture] != target || [attachment storeAction] != 2 ||
+                [[pass depthAttachment] texture] != z || [[pass stencilAttachment] texture] != z ||
+                [[pass depthAttachment] clearDepth] != .375 || [[pass stencilAttachment] clearStencil] != 71)
+                __builtin_trap();
+        } else if (ms || z || [attachment texture] != target || [attachment resolveTexture] ||
+                   [attachment storeAction] != 1 || [[pass depthAttachment] texture] ||
+                   [[pass stencilAttachment] texture]) __builtin_trap();
+    } else {
+        [attachment setClearColor:color];
+    }
     id cmd = [queue commandBuffer];
     id enc = [cmd renderCommandEncoderWithDescriptor:pass];
     [enc endEncoding];

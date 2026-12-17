@@ -123,8 +123,12 @@ class BlitCommandEncoder final : public CommandEncoder {
     void copyFromBuffer(Buffer *, UInteger, Buffer *, UInteger, UInteger);
     void copyFromBuffer(Buffer *, UInteger, UInteger, UInteger, Size, Texture *, UInteger, UInteger,
                         Origin);
+    void copyFromBuffer(Buffer *, UInteger, UInteger, UInteger, Size, Texture *, UInteger, UInteger,
+                        Origin, BlitOption);
     void copyFromTexture(Texture *, UInteger, UInteger, Origin, Size, Buffer *, UInteger, UInteger,
                          UInteger);
+    void copyFromTexture(Texture *, UInteger, UInteger, Origin, Size, Buffer *, UInteger, UInteger,
+                         UInteger, BlitOption);
     void copyFromTexture(Texture *, UInteger, UInteger, Origin, Size, Texture *, UInteger, UInteger,
                          Origin);
     void copyFromTexture(Texture *src, Texture *dst);

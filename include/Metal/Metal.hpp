@@ -57,8 +57,10 @@ enum CommandBufferStatus : uint32_t {
 enum TextureType : uint32_t {
     TextureType2D = 2,
     TextureType2DArray = 3,
+    TextureType2DMultisample = 4,
     TextureTypeCube = 5,
-    TextureTypeCubeArray = 6
+    TextureTypeCubeArray = 6,
+    TextureType2DMultisampleArray = 8
 };
 enum TextureUsage : uint32_t {
     TextureUsageUnknown = 0,
@@ -111,8 +113,18 @@ struct DrawIndexedPrimitivesIndirectArguments {
 };
 static_assert(sizeof(DrawPrimitivesIndirectArguments) == 16);
 static_assert(sizeof(DrawIndexedPrimitivesIndirectArguments) == 20);
+enum BlitOption : uint32_t {
+    BlitOptionNone, BlitOptionDepthFromDepthStencil, BlitOptionStencilFromDepthStencil
+};
 enum LoadAction : uint32_t { LoadActionDontCare, LoadActionLoad, LoadActionClear };
-enum StoreAction : uint32_t { StoreActionDontCare, StoreActionStore };
+enum StoreAction : uint32_t {
+    StoreActionDontCare, StoreActionStore, StoreActionMultisampleResolve,
+    StoreActionStoreAndMultisampleResolve
+};
+enum MultisampleDepthResolveFilter : uint32_t {
+    MultisampleDepthResolveFilterSample0, MultisampleDepthResolveFilterMin, MultisampleDepthResolveFilterMax
+};
+enum MultisampleStencilResolveFilter : uint32_t { MultisampleStencilResolveFilterSample0 };
 enum ColorWriteMask : uint32_t {
     ColorWriteMaskNone = 0, ColorWriteMaskAlpha = 1, ColorWriteMaskBlue = 2,
     ColorWriteMaskGreen = 4, ColorWriteMaskRed = 8, ColorWriteMaskAll = 15
@@ -403,7 +415,7 @@ class Fence final : public ResourceObject {
 class TextureDescriptor final : public detail::Descriptor<TextureDescriptor> {
     PixelFormat format_ = PixelFormatRGBA8Unorm;
     TextureType type_ = TextureType2D;
-    UInteger w_ = 1, h_ = 1, mips_ = 1, layers_ = 1;
+    UInteger w_ = 1, h_ = 1, mips_ = 1, layers_ = 1, samples_ = 1;
     StorageMode mode_ = StorageModeShared;
     TextureUsage usage_ = TextureUsageShaderRead;
 
@@ -425,7 +437,8 @@ class TextureDescriptor final : public detail::Descriptor<TextureDescriptor> {
     UInteger width() const { return w_; }
     UInteger height() const { return h_; }
     UInteger depth() const { return 1; }
-    UInteger sampleCount() const { return 1; }
+    void setSampleCount(UInteger n) { samples_ = n; }
+    UInteger sampleCount() const { return samples_; }
     UInteger mipmapLevelCount() const { return mips_; }
     StorageMode storageMode() const { return mode_; }
     TextureUsage usage() const { return usage_; }
@@ -433,7 +446,7 @@ class TextureDescriptor final : public detail::Descriptor<TextureDescriptor> {
 class Texture final : public ResourceObject {
     PixelFormat format_;
     TextureType type_;
-    UInteger w_, h_, levels_, layers_;
+    UInteger w_, h_, levels_, layers_, samples_;
     StorageMode mode_;
     TextureUsage usage_;
     NS::SharedPtr<Texture> parent_;
@@ -444,14 +457,14 @@ class Texture final : public ResourceObject {
     Texture(RMHandle *h, const TextureDescriptor &d)
         : ResourceObject(h), format_(d.pixelFormat()), type_(d.textureType()), w_(d.width()),
           h_(d.height()), levels_(d.mipmapLevelCount()), layers_(d.arrayLength()),
-          mode_(d.storageMode()), usage_(d.usage()) {}
+          samples_(d.sampleCount()), mode_(d.storageMode()), usage_(d.usage()) {}
     PixelFormat pixelFormat() const { return format_; }
     TextureType textureType() const { return type_; }
     UInteger arrayLength() const { return layers_; }
     UInteger width() const { return w_; }
     UInteger height() const { return h_; }
     UInteger depth() const { return 1; }
-    UInteger sampleCount() const { return 1; }
+    UInteger sampleCount() const { return samples_; }
     UInteger mipmapLevelCount() const { return levels_; }
     StorageMode storageMode() const { return mode_; }
     TextureUsage usage() const { return usage_; }
@@ -600,9 +613,19 @@ class RenderPipelineDescriptor final : public detail::Descriptor<RenderPipelineD
     NS::SharedPtr<Function> vs_, fs_;
     PixelFormat depth_ = PixelFormatInvalid, stencil_ = PixelFormatInvalid;
     NS::SharedPtr<VertexDescriptor> vd_;
+    UInteger samples_ = 1;
+    bool alphaCoverage_{}, alphaOne_{};
     detail::Table<RenderPipelineColorAttachmentDescriptor, 8> colors_;
 
   public:
+    void setRasterSampleCount(UInteger n) { samples_ = n; }
+    UInteger rasterSampleCount() const { return samples_; }
+    void setSampleCount(UInteger n) { setRasterSampleCount(n); }
+    UInteger sampleCount() const { return rasterSampleCount(); }
+    void setAlphaToCoverageEnabled(bool value) { alphaCoverage_ = value; }
+    bool isAlphaToCoverageEnabled() const { return alphaCoverage_; }
+    void setAlphaToOneEnabled(bool value) { alphaOne_ = value; }
+    bool isAlphaToOneEnabled() const { return alphaOne_; }
     void setDepthAttachmentPixelFormat(PixelFormat f) { depth_ = f; }
     void setStencilAttachmentPixelFormat(PixelFormat f) { stencil_ = f; }
     PixelFormat depthAttachmentPixelFormat() const { return depth_; }
@@ -614,12 +637,23 @@ class RenderPipelineDescriptor final : public detail::Descriptor<RenderPipelineD
 };
 class RenderPassAttachmentDescriptor {
     friend class CommandBuffer;
-    NS::SharedPtr<Texture> texture_;
+    NS::SharedPtr<Texture> texture_, resolve_;
+    UInteger resolveLevel_{}, resolveSlice_{};
     LoadAction load_ = LoadActionDontCare;
     StoreAction store_ = StoreActionStore;
     UInteger level_{}, slice_{};
 
   public:
+    void setResolveTexture(Texture *t) { resolve_ = NS::RetainPtr(t); }
+    Texture *resolveTexture() const { return resolve_.get(); }
+    void setResolveLevel(UInteger value) { resolveLevel_ = value; }
+    UInteger resolveLevel() const { return resolveLevel_; }
+    void setResolveSlice(UInteger value) { resolveSlice_ = value; }
+    UInteger resolveSlice() const { return resolveSlice_; }
+    void setResolveDepthPlane(UInteger plane) {
+        if (plane) throw std::out_of_range("3D resolve attachments unsupported");
+    }
+    UInteger resolveDepthPlane() const { return 0; }
     void setTexture(Texture *t) { texture_ = NS::RetainPtr(t); }
     Texture *texture() const { return texture_.get(); }
     void setLevel(UInteger level) { level_ = level; }
@@ -645,8 +679,11 @@ class RenderPassColorAttachmentDescriptor : public RenderPassAttachmentDescripto
 };
 class RenderPassDepthAttachmentDescriptor : public RenderPassAttachmentDescriptor {
     double clear_ = 1.0;
+    MultisampleDepthResolveFilter filter_{};
 
   public:
+    void setDepthResolveFilter(MultisampleDepthResolveFilter mode) { filter_ = mode; }
+    MultisampleDepthResolveFilter depthResolveFilter() const { return filter_; }
     void setClearDepth(double value) { clear_ = value; }
     double clearDepth() const { return clear_; }
 };
@@ -654,6 +691,11 @@ class RenderPassStencilAttachmentDescriptor : public RenderPassAttachmentDescrip
     uint32_t clear_{};
 
   public:
+    void setStencilResolveFilter(MultisampleStencilResolveFilter mode) {
+        if (mode != MultisampleStencilResolveFilterSample0)
+            throw std::invalid_argument("only sample zero stencil resolve is available");
+    }
+    MultisampleStencilResolveFilter stencilResolveFilter() const { return MultisampleStencilResolveFilterSample0; }
     void setClearStencil(uint32_t value) { clear_ = value; }
     uint32_t clearStencil() const { return clear_; }
 };
@@ -682,6 +724,9 @@ class Device final : public ResourceObject {
   public:
     explicit Device(RMHandle *h) : ResourceObject(h), name_(new NS::String(rm_name(h))) {}
     NS::String *name() const { return name_.get(); }
+    bool supportsTextureSampleCount(UInteger count) const {
+        return count <= UINT32_MAX && rm_supports_texture_sample_count(native(), uint32_t(count));
+    }
     Library *newLibrary(const NS::String *path, NS::Error **error);
     Library *newLibrary(const NS::String *source, const CompileOptions *options, NS::Error **error);
     Library *newLibraryFromBytes(const void *data, size_t size, NS::Error **error);

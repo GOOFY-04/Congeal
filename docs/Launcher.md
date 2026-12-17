@@ -587,7 +587,7 @@ The harness enables checkpoints. To inspect an existing profiled run, append `--
 
 The ARM64 launcher implements [whole texture copies](https://developer.apple.com/documentation/metal/mtlblitcommandencoder/copy%28from%3Ato%3A%29?language=objc) and [slice and level ranges](https://developer.apple.com/documentation/metal/mtlblitcommandencoder/copy%28from%3Asourceslice%3Asourcelevel%3Ato%3Adestinationslice%3Adestinationlevel%3Aslicecount%3Alevelcount%3A%29). When base sizes differ, one chain must contain the other texture's base dimensions. The whole copy starts there and copies the shared levels and slices. Use an explicit range to select different starting slices or mip levels. View coordinates are relative to the view. Each cube contributes six face slices. Both forms check the entire range before recording any copy and reject overlapping subresources on the same root texture.
 
-Use the 2D or cube descriptor factory, or allocate a descriptor and set its dimensions. A descriptor copy is independent of the original. The buffer-to-texture and texture-to-buffer selectors with an `options:` argument accept zero. Nonzero options, multisampling and 3D transfers are unsupported.
+Use the 2D or cube descriptor factory, or allocate a descriptor and set its dimensions. A descriptor copy is independent of the original. The buffer-to-texture and texture-to-buffer selectors accept no option, a depth aspect or a stencil aspect. Select an explicit aspect for a combined depth/stencil texture. Copy resolved color data through a single-sample texture. 3D transfers and row-linear PVRTC are unsupported.
 
 The ARM64 `TKMips` test copies two 13 × 9 RGBA8 slices through a private 6 × 4 array into slices 1 and 2 of a managed array. It checks all 1,776 readback bytes, including the untouched base level and slice 0. A round trip through a buffer also checks row padding. On the RTX 4060 Laptop GPU, this took one Metal submission and one timed Vulkan batch. The [C++ test](../tests/mrt.cpp) separately checked 36 subresource copies over six cube faces.
 
@@ -614,6 +614,23 @@ The `THost` fixture tests CPU and GPU signals above 32 bits, a lower signal, an 
 For each successful override, `linearStorageOverrideSources` counts the last explicit descriptor setter (`storageMode` or `resourceOptions`) or `default` if neither was used. When creation fails, `lastLinearTexture.storageSource` uses 0, 1 and 2 for default, storage mode and resource options respectively. The default strict policy is unchanged.
 
 ## Graphics through the same launcher
+
+### Multisample rendering
+
+The launcher answers [sample count queries](https://developer.apple.com/documentation/metal/mtldevice/supportstexturesamplecount%28_%3A%29) from the selected Vulkan device. The Objective-C bridge and [C++ SDK](SDK.md#multisample-rendering) support private 2D multisample textures and arrays with one mip. A render pass can resolve each color attachment, depth and stencil into single-sample textures. The two resolving store actions accept a target mip and slice. A [view](https://developer.apple.com/documentation/metalkit/mtkview/currentrenderpassdescriptor) with `sampleCount` above one uses an intermediate color texture and resolves it into the drawable. Changing sample count, format or size rebuilds the targets on demand. A command buffer retains its original attachments.
+
+| Check on NVIDIA and Intel | Result |
+| --- | --- |
+| [ARM64 bundle](../tests/guest_compute.m) with `T4Samples` and [Windows C++](../tests/multisample.cpp) | 4× coverage on a diagonal, two 64 × 64 resolves into different slices of mip 1, all 8,192 RGBA8 pixels checked. The 128 diagonal pixels are half covered. Both paths also check 4,096 depth and stencil values before and after a stencil upload. |
+| [Objective-C bridge](../tests/multisample.py) | Heap size and allocation, array view, slots 0 and 7, 512 depth values and separate depth/stencil reads. Ten malformed raw command streams rejected before commit. |
+| [MTKView delegate](../tests/guest_mtk.py) | 4× BGRA8 and combined depth/stencil, resize to sRGB, then release and return to a single-sample drawable. The harness checks the captured PNG and number of live textures at each step. |
+
+The GPU tests used RTX 4060 Laptop and Intel integrated graphics. The C++ tests ran under MinGW and MSVC. The ARM64 checks ran through direct and CLI entry points. This covers hardware resolves. Programmable sample positions, memoryless storage, tile shaders, layered rendering and custom stencil filters are outside this subset. A multisample array view must preserve its type and full slice range. Select an individual layer on the attachment. Minimum and maximum depth resolve depend on driver support. The verified filter is sample zero.
+
+```powershell
+python -I -B tests/multisample.py --gpu 4060 --backend target/release/reverse_molten.dll
+python -I -B tests/guest_mtk.py --gpu 4060 --backend target/release/reverse_molten.dll
+```
 
 ### Raster state and depth tests
 

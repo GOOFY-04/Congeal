@@ -55,6 +55,34 @@ color->setSlice(1);
 
 The [C++ regression test](https://github.com/GOOFY-04/Congeal/blob/main/tests/mrt.cpp) verifies writes to multiple attachments, nested views and the contents of adjacent slices.
 
+## Multisample rendering
+
+Ask `device->supportsTextureSampleCount(4)` before allocating a 4× target. The backend checks the Vulkan device. A specific format or use can still fail at texture creation. Set the same sample count on the pipeline, color and depth attachments. The [Apple MSAA sample](https://developer.apple.com/documentation/metal/improving-edge-rendering-quality-with-multisample-antialiasing-msaa) describes the hardware resolve path.
+
+```cpp
+auto td = MTL::TextureDescriptor::texture2DDescriptor(output->pixelFormat(), width, height, false);
+td->setTextureType(MTL::TextureType2DMultisample);
+td->setSampleCount(4);
+td->setStorageMode(MTL::StorageModePrivate);
+td->setUsage(MTL::TextureUsageRenderTarget);
+auto samples = NS::TransferPtr(device->newTexture(td));
+pipelineDescriptor->setRasterSampleCount(4);
+auto color = pass->colorAttachments()->object(0);
+color->setTexture(samples.get());
+color->setLoadAction(MTL::LoadActionClear);
+color->setStoreAction(MTL::StoreActionMultisampleResolve);
+color->setResolveTexture(output);
+```
+
+The destination must be single-sampled. Match the format and dimensions at the selected `resolveLevel` and `resolveSlice`. Use `StoreActionStoreAndMultisampleResolve` to preserve the source for a later load. For `Depth32Float_Stencil8`, use `BlitOptionDepthFromDepthStencil` or `BlitOptionStencilFromDepthStencil` to copy the individual planes between the resolved texture and a buffer. A depth value occupies four bytes and a stencil value one. The default resolve filter selects sample zero.
+
+The [C++ test](https://github.com/GOOFY-04/Congeal/blob/main/tests/multisample.cpp) checks coverage along a triangle edge and compares both slices after a load. It also replaces the stencil values and verifies that all depth values are intact. Rebuild clients against the matching headers and library because the C++ descriptors have grown. Existing C texture allocation functions still request one sample.
+
+```powershell
+g++.exe -std=c++17 -O2 -Iinclude tests/multisample.cpp dist/lib/libReverseMoltenCpp.a dist/lib/libreverse_molten.dll.a -static -o dist/bin/multisample.exe
+./dist/bin/multisample.exe 4060
+```
+
 ## Raster state and depth tests
 
 Set the depth and stencil pixel formats on the pipeline before creating it. For stencil tests, bind the same private `PixelFormatDepth32Float_Stencil8` texture, mip and slice on both pass attachments. Depth alone can use `PixelFormatDepth32Float`. Configure clear, load and store actions on each attachment separately. Set the viewport before drawing.

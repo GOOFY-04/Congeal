@@ -26,6 +26,8 @@ UInteger faces(TextureType type) {
     switch (type) {
     case TextureType2D:
     case TextureType2DArray:
+    case TextureType2DMultisample:
+    case TextureType2DMultisampleArray:
         return 1;
     case TextureTypeCube:
     case TextureTypeCubeArray:
@@ -35,7 +37,8 @@ UInteger faces(TextureType type) {
     }
 }
 void checkShape(TextureType type, UInteger layers, UInteger width, UInteger height) {
-    if (!layers || ((type == TextureType2D || type == TextureTypeCube) && layers != 1))
+    if (!layers || ((type == TextureType2D || type == TextureType2DMultisample ||
+                     type == TextureTypeCube) && layers != 1))
         throw std::invalid_argument("invalid texture array length");
     if (faces(type) == 6 && width != height)
         throw std::invalid_argument("cube faces must be square");
@@ -224,7 +227,9 @@ RenderPipelineState *Device::newRenderPipelineState(const RenderPipelineDescript
         }
         auto vertex = raw(d->vs_.get()), fragment = raw(d->fs_.get());
         auto state = NS::TransferPtr(new RenderPipelineState(
-            rm_pipeline_mrt(native(), vertex, fragment, &g, d->depth_, d->stencil_, 1, 0, colors.data())));
+            rm_pipeline_mrt(native(), vertex, fragment, &g, d->depth_, d->stencil_,
+                            detail::small(d->samples_), (d->alphaCoverage_ ? 2u : 0u) |
+                            (d->alphaOne_ ? 4u : 0u), colors.data())));
         if (reflection && options) {
             std::vector<RMBinding> v(maxBindings), f(maxBindings);
             uint32_t m = 0;
@@ -269,10 +274,10 @@ Texture *Device::newTexture(const TextureDescriptor *d) {
         throw std::invalid_argument("missing texture descriptor");
     checkTextureFormat(d->pixelFormat());
     checkShape(d->textureType(), d->arrayLength(), d->width(), d->height());
-    return new Texture(rm_texture_typed(native(), d->pixelFormat(), detail::small(d->width()),
-                                        detail::small(d->height()), d->usage(), d->storageMode(),
-                                        detail::small(d->mipmapLevelCount()), detail::small(d->arrayLength()),
-                                        d->textureType()),
+    return new Texture(rm_texture_with_samples(native(), d->pixelFormat(), detail::small(d->width()),
+                                               detail::small(d->height()), d->usage(), d->storageMode(),
+                                               detail::small(d->mipmapLevelCount()), detail::small(d->arrayLength()),
+                                               d->textureType(), detail::small(d->sampleCount())),
                        *d);
 }
 Texture *Texture::newTextureView(PixelFormat format) {
@@ -291,7 +296,10 @@ Texture *Texture::newTextureView(PixelFormat format, TextureType type, NS::Range
     auto width = std::max<UInteger>(1, w_ >> levels.location);
     auto height = std::max<UInteger>(1, h_ >> levels.location);
     checkShape(type, layers, width, height);
+    if ((type == TextureType2DMultisample || type == TextureType2DMultisampleArray) != (samples_ > 1))
+        throw std::invalid_argument("texture view sample count must match its parent");
     TextureDescriptor desc;
+    desc.setSampleCount(samples_);
     desc.setPixelFormat(format);
     desc.setTextureType(type);
     desc.setArrayLength(layers);
@@ -417,9 +425,16 @@ RenderCommandEncoder *CommandBuffer::renderCommandEncoder(RenderPassDescriptor *
     p->idle();
     auto &colors = d->colorAttachments()->entries;
     // Validate the complete pass before appending any continuation records.
-    UInteger width = 0, height = 0;
+    UInteger width = 0, height = 0, samples = 0;
+    auto resolves = [](const RenderPassAttachmentDescriptor &c) {
+        return c.storeAction() == StoreActionMultisampleResolve ||
+               c.storeAction() == StoreActionStoreAndMultisampleResolve;
+    };
     auto validate = [&](const RenderPassAttachmentDescriptor &c) {
         if (const auto *t = c.texture()) {
+            if (samples && samples != t->sampleCount())
+                throw std::invalid_argument("render attachment sample counts differ");
+            samples = t->sampleCount();
             if (c.level() >= t->mipmapLevelCount() || c.level() >= 32 ||
                 c.slice() >= t->arrayLength() * faces(t->textureType()))
                 throw std::out_of_range("render attachment subresource");
@@ -429,6 +444,20 @@ RenderCommandEncoder *CommandBuffer::renderCommandEncoder(RenderPassDescriptor *
                 throw std::invalid_argument("render attachment dimensions differ");
             width = w;
             height = h;
+            if (resolves(c)) {
+                const auto *dst = c.resolveTexture();
+                if (!dst || samples <= 1 || dst->sampleCount() != 1 || dst->pixelFormat() != t->pixelFormat())
+                    throw std::invalid_argument("invalid multisample resolve target");
+                auto level = c.resolveLevel();
+                if (level >= dst->mipmapLevelCount() || level >= 32 ||
+                    c.resolveSlice() >= dst->arrayLength() * faces(dst->textureType()))
+                    throw std::out_of_range("resolve attachment subresource");
+                if (std::max<UInteger>(1, dst->width() >> level) != w ||
+                    std::max<UInteger>(1, dst->height() >> level) != h)
+                    throw std::invalid_argument("resolve dimensions differ");
+            }
+        } else if (resolves(c)) {
+            throw std::invalid_argument("missing multisample attachment");
         }
     };
     for (const auto &c : colors)
@@ -445,6 +474,7 @@ RenderCommandEncoder *CommandBuffer::renderCommandEncoder(RenderPassDescriptor *
         z->pixelFormat() != PixelFormatDepth32Float_Stencil8 ||
         stencil.slice() != depth.slice() || stencil.level() != depth.level()))
         throw std::invalid_argument("stencil requires the same depth-stencil subresource");
+    validate(stencil);
     auto encode = [](RMRecord &r, const RenderPassColorAttachmentDescriptor &c) {
         args(r, {c.load_, c.store_, c.level_});
         r.args[11] = c.slice_;
@@ -453,6 +483,15 @@ RenderCommandEncoder *CommandBuffer::renderCommandEncoder(RenderPassDescriptor *
         r.floats[2] = c.clear_.blue;
         r.floats[3] = c.clear_.alpha;
     };
+    auto resolve = [&](const RenderPassAttachmentDescriptor &c, UInteger slot, uint32_t filter) {
+        if (resolves(c))
+            args(append(0, RMOp::RenderResolve, c.resolveTexture(), nullptr, slot),
+                 {c.resolveLevel(), c.resolveSlice(), filter});
+    };
+    for (size_t i = 0; i < colors.size(); ++i)
+        resolve(colors[i], i, 0);
+    resolve(depth, 8, depth.depthResolveFilter());
+    resolve(stencil, 9, stencil.stencilResolveFilter());
     bool found = false;
     for (size_t i = 1; i < colors.size(); ++i) {
         if (auto *texture = colors[i].texture_.get()) {
@@ -589,14 +628,24 @@ void BlitCommandEncoder::fillBuffer(Buffer *dst, NS::Range r, uint8_t value) {
 void BlitCommandEncoder::copyFromBuffer(Buffer *src, UInteger off, UInteger row, UInteger image,
                                         Size size, Texture *dst, UInteger slice, UInteger level,
                                         Origin o) {
+    copyFromBuffer(src, off, row, image, size, dst, slice, level, o, BlitOptionNone);
+}
+void BlitCommandEncoder::copyFromBuffer(Buffer *src, UInteger off, UInteger row, UInteger image,
+                                        Size size, Texture *dst, UInteger slice, UInteger level,
+                                        Origin o, BlitOption option) {
     args(emit(RMOp::Upload, src, dst),
-         {off, row, image, size.width, size.height, size.depth, o.x, o.y, o.z, level, slice});
+         {off, row, image, size.width, size.height, size.depth, o.x, o.y, o.z, level, slice, option});
 }
 void BlitCommandEncoder::copyFromTexture(Texture *src, UInteger slice, UInteger level, Origin o,
                                          Size size, Buffer *dst, UInteger off, UInteger row,
                                          UInteger image) {
+    copyFromTexture(src, slice, level, o, size, dst, off, row, image, BlitOptionNone);
+}
+void BlitCommandEncoder::copyFromTexture(Texture *src, UInteger slice, UInteger level, Origin o,
+                                         Size size, Buffer *dst, UInteger off, UInteger row,
+                                         UInteger image, BlitOption option) {
     args(emit(RMOp::Download, src, dst),
-         {off, row, image, size.width, size.height, size.depth, o.x, o.y, o.z, level, slice});
+         {off, row, image, size.width, size.height, size.depth, o.x, o.y, o.z, level, slice, option});
 }
 void BlitCommandEncoder::copyFromTexture(Texture *src, UInteger slice, UInteger level, Origin o,
                                          Size size, Texture *dst, UInteger otherSlice,
