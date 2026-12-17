@@ -12,6 +12,7 @@ import time
 from bisect import bisect_left, insort
 from image import require
 from threads import Threads
+import clocks
 import posix_abi
 import corefoundation
 from unicorn.arm64_const import (
@@ -99,7 +100,7 @@ class LibSystem:
         open close mmap munmap read fdopen dlopen dlsym dlclose dlerror
         IOServiceMatching IOServiceGetMatchingServices IOIteratorNext IOObjectRelease
         IORegistryEntryFromPath IOMasterPort IOServiceGetMatchingService IORegistryEntryIDMatching
-        dispatch_semaphore_create dispatch_semaphore_signal dispatch_semaphore_wait
+        dispatch_time dispatch_walltime dispatch_semaphore_create dispatch_semaphore_signal dispatch_semaphore_wait
     """.split()
         )
         | Threads.functions
@@ -466,6 +467,15 @@ class LibSystem:
             return int(time.mktime((y + 1900, mon + 1, day, h, m, s, (wd + 6) % 7, yd + 1, dst)))
         if name == 'getuid':
             return 501
+        if name == 'dispatch_time':
+            return clocks.dispatch_time(a, b)
+        if name == 'dispatch_walltime':
+            when = None
+            if a:
+                sec, ns = struct.unpack('<qq', read(a, 16))
+                require(0 <= ns < 1_000_000_000, 'invalid timespec nanoseconds')
+                when = sec * 1_000_000_000 + ns
+            return clocks.dispatch_walltime(when, b)
         if name == 'dispatch_semaphore_create':
             if a >> 63:
                 return 0
@@ -473,17 +483,14 @@ class LibSystem:
         if name in ('dispatch_semaphore_signal', 'dispatch_semaphore_wait'):
             state = vm.handle(a, 'OS_dispatch_semaphore')
             if name == 'dispatch_semaphore_signal':
-                if self.threads.wake(('semaphore', a)):
+                if self.threads.signal_semaphore(a):
                     return 1
+                require(state['count'] < (1 << 63) - 1, 'unbalanced semaphore signal')
                 state['count'] += 1
             elif state['count']:
                 state['count'] -= 1
-            elif not b:
-                return 49
-            elif b == (1 << 64) - 1:
-                self.threads.pause('semaphore', a)
             else:
-                raise NotImplementedError('timed semaphore wait')
+                return self.threads.wait_semaphore(a, clocks.semaphore_expiry(b))
             return 0
         if name == 'dlerror':
             t = self.threads.current

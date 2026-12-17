@@ -31,6 +31,8 @@ extern id dispatch_semaphore_create(long);
 extern long dispatch_semaphore_wait(id, Size);
 extern long dispatch_semaphore_signal(id);
 extern Size pthread_self(void);
+extern Size dispatch_time(Size, long);
+extern Size dispatch_walltime(const void *, long);
 
 __attribute__((objc_root_class))
 @interface NSString
@@ -450,12 +452,13 @@ static int callback_compute(id dev) {
     [dev newLibraryWithSource:scale_source() options:0 completionHandler:^(id lib, id error) {
         if (pthread_self() == caller || !lib || error) ++failures;
         dispatch_semaphore_signal(start);
-        if (dispatch_semaphore_wait(go, ~0ul)) ++failures;
+        if (dispatch_semaphore_wait(go, dispatch_time(0, 5000000000l))) ++failures;
         loaded(lib);
         ++replies;
         dispatch_semaphore_signal(done);
     }];
-    if (dispatch_semaphore_wait(start, ~0ul) || library || !dispatch_semaphore_wait(done, 0)) return 142;
+    if (dispatch_semaphore_wait(start, dispatch_walltime(0, 5000000000l)) ||
+        library || dispatch_semaphore_wait(done, dispatch_time(0, 2000000)) != 49) return 142;
     dispatch_semaphore_signal(go);
     if (dispatch_semaphore_wait(done, ~0ul) || failures || !library || replies != 1) return 143;
     if ([witness retainCount] != 1) return 155;

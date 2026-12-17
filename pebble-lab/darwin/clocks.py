@@ -20,3 +20,49 @@ if os.name == 'nt':
         stamp = ct.c_uint64()
         _precise(ct.byref(stamp))
         return (stamp.value - 116444736000000000)*100
+
+
+# Dispatch time points use the same 1:1 Mach timebase as posix_abi. Wall
+# deadlines encode negative UTC nanoseconds. Continuous time sets bit 63.
+FOREVER = (1 << 64) - 1
+WALL_NOW = FOREVER - 1
+CONTINUOUS = 1 << 63
+MAX_TICKS = (1 << 62) - 1
+
+
+def signed64(value):
+    return (value & (CONTINUOUS - 1)) - (value & CONTINUOUS)
+
+
+def dispatch_walltime(epoch_ns, delta):
+    value = (realtime_ns() if epoch_ns is None else epoch_ns) + signed64(delta)
+    if value <= 1:
+        return WALL_NOW if signed64(delta) < 0 else FOREVER
+    return (-value) & FOREVER if value < MAX_TICKS else FOREVER
+
+
+def dispatch_time(point, delta):
+    if point == FOREVER:
+        return FOREVER
+    if point >> 62 == 3:
+        return dispatch_walltime(None if point == WALL_NOW else -signed64(point), delta)
+    value = point & (CONTINUOUS - 1)
+    if value > MAX_TICKS:
+        return FOREVER
+    value = (value or uptime_ns()) + signed64(delta)
+    if value >= MAX_TICKS:
+        return FOREVER
+    return (point & CONTINUOUS) | max(1, value)
+
+
+def semaphore_expiry(point):
+    """Convert once to uptime for a relative wait, preserving NOW and FOREVER."""
+    if point == FOREVER:
+        return None
+    if point == WALL_NOW:
+        return 0
+    if point >> 62 == 3:
+        value = -signed64(point)
+        return uptime_ns() + max(0, value - realtime_ns()) if value <= MAX_TICKS else None
+    value = point & (CONTINUOUS - 1)
+    return value if value <= MAX_TICKS else None

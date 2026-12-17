@@ -6,11 +6,13 @@ import struct
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from guest_compares import Guest, LEFT, RIGHT, RETURN, X0
 from unicorn.arm64_const import UC_ARM64_REG_X19 as X19, UC_ARM64_REG_LR as LR, UC_ARM64_REG_X16 as X16
 from unicorn.arm64_const import UC_ARM64_REG_SP as SP, UC_ARM64_REG_NZCV as NZCV
-from threads import Threads
+from threads import Thread, Threads
+import clocks
 
 CODE = 0x30000
 
@@ -23,6 +25,7 @@ class SchedulerGuest(Guest):
             'objc_msgSend', 'objc_msgSendSuper2', 'objc_retain', 'objc_release',
             'objc_autoreleaseReturnValue', 'objc_retainAutoreleasedReturnValue',
             'pthread_join', 'pthread_exit', 'pthread_cond_timedwait', 'pthread_cond_timedwait_relative_np',
+            'dispatch_time', 'dispatch_walltime', 'dispatch_semaphore_wait', 'dispatch_semaphore_signal',
         ))
         self.uc.mem_map(CODE, 4096, 5)
         self.pools = []
@@ -90,6 +93,66 @@ class SchedulerGuest(Guest):
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_dispatch_timebase_and_saturation(self):
+        vm = SchedulerGuest()
+        def invoke(name, a, b):
+            vm.uc.reg_write_batch([(X0, a), (X0+1, b & clocks.FOREVER), (LR, RETURN)])
+            vm.scheduler.run(vm.stubs['_' + name], RETURN, 1_000_000)
+            return vm.uc.reg_read(X0)
+        with patch.object(clocks, 'uptime_ns', return_value=700), patch.object(clocks, 'realtime_ns', return_value=900):
+            self.assertEqual(invoke('dispatch_time', 0, 7), 707)
+            self.assertEqual(invoke('dispatch_time', 701, -5), 696)
+            self.assertEqual(invoke('dispatch_time', clocks.CONTINUOUS, -32), clocks.CONTINUOUS + 668)
+            self.assertEqual(invoke('dispatch_time', clocks.WALL_NOW, 1), (1 << 64) - 901)
+            self.assertEqual(invoke('dispatch_time', (1 << 64) - 901, -7), (1 << 64) - 894)
+            self.assertEqual(invoke('dispatch_time', 5, -10), 1)
+            self.assertEqual(invoke('dispatch_time', 1, clocks.MAX_TICKS), clocks.FOREVER)
+            self.assertEqual(invoke('dispatch_time', clocks.FOREVER, -1), clocks.FOREVER)
+            self.assertEqual(invoke('dispatch_walltime', 0, -901), clocks.WALL_NOW)
+            vm.uc.mem_write(LEFT, struct.pack('<qq', 3, 192))
+            self.assertEqual(invoke('dispatch_walltime', LEFT, -61), (1 << 64)-3_000_000_131)
+            self.assertEqual(clocks.semaphore_expiry(invoke('dispatch_walltime', 0, 7)), 707)
+            self.assertEqual(clocks.semaphore_expiry(clocks.CONTINUOUS + 902), 902)
+            self.assertIsNone(clocks.semaphore_expiry(clocks.FOREVER))
+            self.assertEqual(clocks.semaphore_expiry(0), 0)
+
+    def test_semaphore_deadline_in_translated_wait(self):
+        for timed, native in ((False, False), (True, False), (True, True)):
+            vm = SchedulerGuest(timed, native=native)
+            vm.objects[97] = ['OS_dispatch_semaphore', dict(count=0), 1]
+            def invoke(name, deadline):
+                vm.uc.reg_write_batch([(X0, 97), (X0+1, deadline), (LR, RETURN)])
+                vm.scheduler.run(vm.stubs['_' + name], RETURN, 1_000_000)
+                self.assertEqual(vm.scheduler.main.wait, ())
+                self.assertFalse(vm.scheduler.semaphore_waiters)
+                return vm.uc.reg_read(X0)
+            for base in (0, clocks.WALL_NOW, clocks.CONTINUOUS):
+                before = clocks.uptime_ns()
+                deadline = clocks.dispatch_time(base, 2_000_000)
+                self.assertEqual(invoke('dispatch_semaphore_wait', deadline), 49)
+                self.assertGreaterEqual(clocks.uptime_ns() - before, 1_900_000)
+                self.assertEqual(invoke('dispatch_semaphore_signal', 0), 0)
+                self.assertEqual(invoke('dispatch_semaphore_wait', deadline), 0)
+                self.assertEqual(invoke('dispatch_semaphore_wait', 0), 49)
+
+    def test_semaphore_fifo_excludes_expired_signals(self):
+        s = SchedulerGuest().scheduler
+        # The first waiter has the largest thread number. A late signal
+        # must find the next live waiter without consuming the permit twice.
+        waiting = [Thread(i, 0, 0, 0) for i in (5, 3, 1)]
+        with patch.object(clocks, 'uptime_ns', return_value=100):
+            for thread, expiry in zip(waiting, (110, None, 300)):
+                s.current = thread
+                s.wait_semaphore(45, expiry)
+        with patch.object(clocks, 'uptime_ns', return_value=110):
+            self.assertFalse(s.signal_semaphore(44))
+            self.assertTrue(s.signal_semaphore(45))
+            self.assertEqual([t.ident for t in s.ready], [5, 3])
+            self.assertTrue(s.signal_semaphore(45))
+            self.assertFalse(s.signal_semaphore(45))
+        self.assertEqual([t.resume_value for t in s.ready], [49, 0, 0])
+        self.assertFalse(s.semaphore_waiters)
+
     def test_block_profile_filters_host_and_noncodable_ranges(self):
         from slice_clock import BlockProfile
         def image(base):

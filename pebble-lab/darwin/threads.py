@@ -8,6 +8,7 @@ from collections import deque
 from dataclasses import dataclass, field
 import struct
 import time
+import clocks
 from image import require
 from unicorn.arm64_const import (
     UC_ARM64_REG_X0 as X0,
@@ -80,6 +81,7 @@ class Threads:
         self.rwlocks = {}
         self.once = {}
         self.conditions = set()
+        self.semaphore_waiters = {}
         self.main = Thread(
             1,
             STACK,
@@ -117,6 +119,38 @@ class Threads:
                 t.wait = ()
                 self.ready.append(t)
                 return True
+        return False
+
+    def wait_semaphore(self, key, expiry):
+        if expiry is not None and expiry <= clocks.uptime_ns():
+            return 49  # KERN_OPERATION_TIMED_OUT
+        self.semaphore_waiters.setdefault(key, deque()).append(self.current)
+        self.pause('semaphore', key, expiry)
+        return 0
+
+    def _semaphore_done(self, waiter, status):
+        key = waiter.wait[1]
+        queue = self.semaphore_waiters[key]
+        queue.remove(waiter)
+        if not queue:
+            del self.semaphore_waiters[key]
+        waiter.resume_value = status
+        waiter.wait = ()
+        self.ready.append(waiter)
+
+    def signal_semaphore(self, key):
+        # A long host call may have crossed one or more deadlines since
+        # the last scheduler tick. Never give a late signal to a timed-out wait.
+        waiters = self.semaphore_waiters.get(key)
+        if not waiters:
+            return False
+        now = clocks.uptime_ns()
+        while waiters:
+            expiry = waiters[0].wait[2]
+            if expiry is None or expiry > now:
+                self._semaphore_done(waiters[0], 0)
+                return True
+            self._semaphore_done(waiters[0], 49)
         return False
 
     def unlock(self, p):
@@ -451,6 +485,12 @@ class Threads:
                 require(now < deadline, 'guest execution timeout')
                 sleeps = []
                 for item in self.threads.values():
+                    if item.wait[:1] == ('semaphore',) and item.wait[2] is not None:
+                        remaining_ns = item.wait[2] - clocks.uptime_ns()
+                        if remaining_ns <= 0:
+                            self._semaphore_done(item, 49)
+                        else:
+                            sleeps.append(now + remaining_ns / 1e9)
                     if item.wait[:1] == ('cond',) and len(item.wait) == 4 and item.wait[3] is not None:
                         if now >= item.wait[3]:
                             self._wake_condition(item, 60)  # Darwin ETIMEDOUT

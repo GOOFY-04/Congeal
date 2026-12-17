@@ -150,6 +150,8 @@ The Windows compiler and Vulkan pipeline creation still run synchronously. The l
 
 The scheduler runs one guest context at a time. It reuses up to four completion workers within the existing 32-thread limit and accepts at most 256 outstanding callbacks. A wait cycle that blocks all workers can still stall execution. No worker invokes guest code directly on a Windows driver thread. The process report counts delivered and pending callbacks, live block copies and live by-reference captures.
 
+The launcher implements [Dispatch deadlines](https://github.com/swiftlang/swift-corelibs-libdispatch/blob/main/dispatch/time.h) for semaphore waits. Use `dispatch_time` for relative deadlines and `dispatch_walltime` for UTC. A zero timeout polls, and `DISPATCH_TIME_FOREVER` has no semaphore deadline. The launcher's overall timeout still applies. A timed-out wait returns Darwin status 49. An arriving signal wakes the first unexpired waiter or leaves a permit for the next consumer. Wall deadlines are converted to a relative interval when the wait begins. Uptime and continuous time both use the host performance counter.
+
 The [ARM64 test](../tests/guest_compute.m) executes 55 callbacks. It blocks four workers, queues eight additional requests, checks missing-function errors, submits a nested compute pipeline, creates a render pipeline and verifies all 128 compute results. The [bundle harness](../tests/guest_bundle.py) checks the independent digest and requires no pending callbacks or captured block references at exit.
 
 ### Feature discovery
