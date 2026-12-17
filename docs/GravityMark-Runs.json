@@ -588,6 +588,138 @@
         "gpuNanoseconds": 17412911392,
         "backendSeconds": 19.481965
       }
+    },
+    {
+      "runtimeRevision": "c07419532ddd59c3f09051464a57d1dd33437b1d",
+      "elapsedSeconds": 312.969,
+      "sceneBgraSha256": "a80d8731cb52831d4d996decde4023231f7a0d8e1a0c97edb08ec21ec2309181",
+      "score": 268,
+      "fps": 1.6,
+      "benchmarkSeconds": 169.2,
+      "exitCode": 0,
+      "inputUnchanged": true,
+      "startupVerified": true,
+      "verifiedArm64CodePages": [
+        130,
+        3140
+      ],
+      "executionSha256": "31e1074133a86c37f48369951e0e02dabb786a5bf280f3745a115324816fe36f",
+      "timesSha256": "447bd2de7e9827d65235ee88fccc9c18f8f97c8c748701dae1333a1686594e6b",
+      "sceneOrdinal": 3,
+      "engineSha256": "8d451d963129e03d241b6ae6d3ef0f6255a18aecededcc1161d623626610b1bc",
+      "backendSha256": "401506404528d5073123823e766934c24571699386b7af13e874826d5e915418",
+      "nativeImportsSha256": "cb756afec34a848b9201a44be59d1fe757ee761c744dd14250a04072ea87cbba",
+      "presents": 568,
+      "nativeAllocatorCalls": 26531711,
+      "nativeObjCCalls": 8744424,
+      "computePipelines": 197,
+      "textureViews": 2857,
+      "pipelineFailures": 0,
+      "acceptedLibraries": 294,
+      "mslRequests": 294,
+      "mslVersions": {
+        "1.2": 4,
+        "2.3": 290
+      },
+      "versionFallbacks": 290,
+      "metricsSha256": "3e50f00a10cda46aab4dbe4fe810be4c14739d6fed4b87bad4438cccca8749ae",
+      "frameSamples": [
+        {
+          "ordinal": 3,
+          "interiorColors": 4097,
+          "interiorLitPixels": 898101,
+          "nearWhite": 11732,
+          "white": 0,
+          "lumaSum": 37692553,
+          "pixelFormat": 80,
+          "elapsedSeconds": 116.922
+        },
+        {
+          "ordinal": 54,
+          "interiorColors": 4097,
+          "interiorLitPixels": 242142,
+          "nearWhite": 13913,
+          "white": 7,
+          "lumaSum": 22973155,
+          "pixelFormat": 80,
+          "elapsedSeconds": 141.968
+        },
+        {
+          "ordinal": 99,
+          "interiorColors": 4097,
+          "interiorLitPixels": 1154067,
+          "nearWhite": 379,
+          "white": 0,
+          "lumaSum": 64979461,
+          "pixelFormat": 80,
+          "elapsedSeconds": 167.375
+        },
+        {
+          "ordinal": 159,
+          "interiorColors": 4097,
+          "interiorLitPixels": 561552,
+          "nearWhite": 11294,
+          "white": 0,
+          "lumaSum": 33314963,
+          "pixelFormat": 80,
+          "elapsedSeconds": 192.656
+        },
+        {
+          "ordinal": 205,
+          "interiorColors": 4097,
+          "interiorLitPixels": 998221,
+          "nearWhite": 49998,
+          "white": 33,
+          "lumaSum": 52342400,
+          "pixelFormat": 80,
+          "elapsedSeconds": 218.109
+        },
+        {
+          "ordinal": 250,
+          "interiorColors": 4097,
+          "interiorLitPixels": 848984,
+          "nearWhite": 0,
+          "white": 0,
+          "lumaSum": 108364928,
+          "pixelFormat": 80,
+          "elapsedSeconds": 243.234
+        }
+      ],
+      "timing": {
+        "timestamps": 269,
+        "intervals": 268,
+        "passIndices": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "deltaSum": 169.220191,
+        "measuredSpan": 169.211477,
+        "firstPresentSeconds": 30.636358,
+        "medianSeconds": 0.526104,
+        "maxSeconds": 30.636358
+      },
+      "measured": {
+        "submissions": 803,
+        "draws": 3537380,
+        "dispatches": 45914,
+        "indirectDraws": 3536304,
+        "mrtDraws": 1015188,
+        "computeBarriers": 44475,
+        "depthPasses": 1331,
+        "loadingPresents": 301,
+        "scenePresents": 267,
+        "distinctFrames": 267,
+        "variedFrames": 261,
+        "maxColors": 4,
+        "backendBatches": 803,
+        "gpuTimedBatches": 803,
+        "gpuNanoseconds": 24856644544,
+        "backendSeconds": 26.911935
+      }
     }
   ]
 }
