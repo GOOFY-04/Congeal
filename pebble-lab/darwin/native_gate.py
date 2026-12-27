@@ -317,7 +317,8 @@ class NativeGate:
         vm, gate, run = self.vm, self.state, self.draws
         if (vm.callbacks.deallocators or cmd in vm.encoder.borrowed
                 or not vm.objc.registered or vm.objc._selector_names.get(gate.args[1]) != op
-                or gate.args[0] != state['encoder']):
+                or gate.args[0] != state['encoder'] or gate.args[0] in vm.objc.records
+                or 'MTLRenderCommandEncoder' in vm.objc.classes):
             return
         # All arguments except the indirect offset are fixed by this send.
         # Use subtraction here so UINT64_MAX can never wrap past the bound.

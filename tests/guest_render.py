@@ -1011,6 +1011,14 @@ class RenderImports(unittest.TestCase):
             self.assertEqual(vm.events['msg.'+INDEXED_INDIRECT], 67)
             self.assertEqual(vm.native_gate.render_calls, 0)
 
+    def test_registered_encoder_keeps_indirect_lookup_even_without_override(self):
+        vm, state = fixture()
+        vm.objc.classes[ENC] = 500
+        self.assertEqual(invoke(vm, (DRAW,), 72, step=20), 0)
+        self.assertEqual(vm.native_gate.render_calls, 0)
+        self.assertEqual(vm.events['msg.'+INDEXED_INDIRECT], 72)
+        self.assertEqual(len(state['draws']), 72)
+
     def test_guest_implementation_has_precedence(self):
         vm, state = fixture()
         vm.objc.classes[ENC] = 500
