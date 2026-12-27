@@ -220,18 +220,23 @@ def jump_cache(root):
     return ((page ^ (page >> TB_JMP_PAGE_BITS)) << TB_JMP_PAGE_BITS) & TB_JMP_PAGE_MASK;
 }
 
-static inline unsigned int tb_jmp_cache_hash_func(struct uc_struct *uc, target_ulong pc)
+static inline unsigned int congeal_word_bucket(target_ulong pc)
 {
     target_ulong word = pc >> 2;
+    return (word ^ (word >> TB_JMP_PAGE_BITS)) & (TB_JMP_CACHE_SIZE - 1);
+}
+
+static inline unsigned int tb_jmp_cache_hash_func(struct uc_struct *uc, target_ulong pc)
+{
     /* For AArch64's default 1 KiB page, the high byte of the
      * folded word index is already the folded page index. */
 #if TB_JMP_CACHE_BITS == 16
     if (likely(TARGET_PAGE_BITS == 10)) {
-        return (word ^ (word >> 8)) & (TB_JMP_CACHE_SIZE - 1);
+        return congeal_word_bucket(pc);
     }
 #endif
     return tb_jmp_cache_hash_page(uc, pc) |
-           ((word ^ (word >> TB_JMP_PAGE_BITS)) & TB_JMP_ADDR_MASK);
+           (congeal_word_bucket(pc) & TB_JMP_ADDR_MASK);
 }
 
 ''' + t[stop:]
@@ -483,20 +488,35 @@ def patch(root):
             tcg_gen_lookup_and_goto_ptr(tcg_ctx);
 #endif''' + t[at+len(anchor):]
     h += '\nDEF_HELPER_FLAGS_2(congeal_fixed_target, TCG_CALL_NO_WG_SE, ptr, env, i32)\n'
+    # For a fixed 1 KiB page configuration, the word hash needs only the
+    # live target PC. Decide that configuration once when translating the
+    # branch. A key mismatch or uncommon CPU state uses the full lookup.
+    anchor = '        case DISAS_JUMP:\n            tcg_gen_lookup_and_goto_ptr(tcg_ctx);'
+    if t.count(anchor) != 1:
+        raise SystemExit('unexpected dynamic branch fallback')
+    t = t.replace(anchor, '''        case DISAS_JUMP:
+#if TCG_TARGET_HAS_goto_ptr && !defined(CONFIG_DEBUG_TCG) && TB_JMP_CACHE_BITS == 16
+            if (dc->uc->init_target_page->bits == 10) {
+                TCGv_ptr target = tcg_temp_new_ptr(tcg_ctx);
+                gen_helper_congeal_dynamic_target(tcg_ctx, target, tcg_ctx->cpu_env);
+                tcg_gen_op1i(tcg_ctx, INDEX_op_goto_ptr, tcgv_ptr_arg(tcg_ctx, target));
+                tcg_temp_free_ptr(tcg_ctx, target);
+                break;
+            }
+#endif
+            tcg_gen_lookup_and_goto_ptr(tcg_ctx);''')
+    h += 'DEF_HELPER_FLAGS_1(congeal_dynamic_target, TCG_CALL_NO_WG_SE, ptr, env)\n'
     op += '''
 #include <uc_priv.h>
 #include "exec/tb-lookup.h"
 
-void *HELPER(congeal_fixed_target)(CPUARMState *env, uint32_t bucket)
+static inline void *congeal_cached_target(CPUARMState *env, uint32_t bucket, uint32_t flags)
 {
     CPUState *cpu = env_cpu(env);
     TranslationBlock *tb = cpu->tb_jmp_cache[bucket];
-    uint32_t flags = env->hflags;
     if (likely(tb && tb->pc == env->pc && tb->cs_base == 0 &&
                FIELD_EX32(flags, TBFLAG_ANY, AARCH64_STATE) &&
-               !FIELD_EX32(flags, TBFLAG_ANY, SS_ACTIVE) &&
-               !FIELD_EX32(flags, TBFLAG_A64, BTYPE) && !env->btype &&
-               tb->flags == flags &&
+               !FIELD_EX32(flags, TBFLAG_ANY, SS_ACTIVE) && tb->flags == flags &&
                tb->trace_vcpu_dstate == *cpu->trace_dstate &&
                (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) ==
                  ((curr_cflags() & ~CF_CLUSTER_MASK) |
@@ -504,6 +524,25 @@ void *HELPER(congeal_fixed_target)(CPUARMState *env, uint32_t bucket)
         return tb->tc.ptr;
     }
     return HELPER(lookup_tb_ptr)(env);
+}
+
+void *HELPER(congeal_fixed_target)(CPUARMState *env, uint32_t bucket)
+{
+    uint32_t flags = env->hflags;
+    if (unlikely(env->btype || FIELD_EX32(flags, TBFLAG_A64, BTYPE))) {
+        return HELPER(lookup_tb_ptr)(env);
+    }
+    return congeal_cached_target(env, bucket, flags);
+}
+
+void *HELPER(congeal_dynamic_target)(CPUARMState *env)
+{
+    uint32_t flags = env->hflags;
+    if (unlikely(env->btype || FIELD_EX32(flags, TBFLAG_A64, BTYPE)) &&
+        cpu_isar_feature(aa64_bti, env_archcpu(env))) {
+        FIELD_DP32(flags, TBFLAG_A64, BTYPE, env->btype, flags);
+    }
+    return congeal_cached_target(env, congeal_word_bucket(env->pc), flags);
 }
 
 /* The synchronous import uses physical uc_mem_read/write. Resolve that

@@ -447,6 +447,37 @@ def branch_state(record):
                 record('branch-context', row)
 
 
+def dynamic_aliases(record):
+    """Different landing types and PC tags can share an indirect branch slot."""
+    for page in (1024, 4096):
+        for big in (False, True):
+            uc = machine(page, big)
+            # Bits 26 and above do not affect the default folded word index.
+            # Use two addresses with identical index bits but distinct code.
+            targets = (DATA, DATA+(1 << 26))
+            for j, p in enumerate(targets):
+                uc.mem_map(p, page, 5)
+                # bti jc / add x0,x0,#n / ret
+                uc.mem_write(p, struct.pack('<3I', 0xd50324df, 0x91000000 | (31+j)<<10, 0xd65f03c0))
+            # Same targets reached via BR, BLR and RET, changing the BTI
+            # state at the landing pad. Only BLR replaces the link register.
+            ops = (0xd61f0060, 0xd63f0060, 0xd65f0060)
+            for k, op in enumerate(ops):
+                uc.mem_write(CODE+16*k, struct.pack('<2I', op, 0x14000001))
+            for i in range(96):
+                k, j = i % 3, (i // 2) & 1
+                caller = CODE+16*k
+                link = caller+4 if k == 1 else CODE+128
+                uc.reg_write(reg(0), i)
+                uc.reg_write(reg(3), targets[j])
+                uc.reg_write(a.UC_ARM64_REG_LR, CODE+128)
+                uc.emu_start(caller, caller+8 if k == 1 else CODE+128)
+                result = [uc.reg_read(r) for r in (reg(0), a.UC_ARM64_REG_LR, reg(3), a.UC_ARM64_REG_PC)]
+                if result != [i+31+j, link, targets[j], caller+8 if k == 1 else CODE+128]:
+                    raise RuntimeError('wrong cached target or return address')
+                record('dynamic-alias', result)
+
+
 def fixed_targets(record):
     """A cross-page BL must notice target eviction, faults, stops and remaps."""
     for page in (1024, 4096):
@@ -650,6 +681,7 @@ def exercise(local):
     changing_stub_targets(record)
     fixed_targets(record)
     branch_state(record)
+    dynamic_aliases(record)
     exit_positions(record)
     mixed_width(record)
     for load in (True, False):
