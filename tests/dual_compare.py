@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import compare_metal as dual  # noqa: E402
+import compare_compute as compute  # noqa: E402
 
 
 def fixture(version):
@@ -83,6 +85,29 @@ class ReadbackTests(unittest.TestCase):
             (path / dual.XCODE_LIB).write_bytes(library + b"x")
             with self.assertRaises(RuntimeError):
                 dual.xcode_library(path, digest, source)
+
+
+class ComputeTests(unittest.TestCase):
+    def test_atomic_order_and_all_unused_bytes(self):
+        for width in (32, 64):
+            records = [(i, i*17+23, width) for i in range(13, 8192, width)]
+            prefix = struct.pack('<I', len(records)) + b'\xcc'*252
+            table = prefix + b''.join(struct.pack('<III', *t) for t in reversed(records))
+            table += b'\xcc'*(compute.TABLE-len(table))
+            self.assertEqual(len(compute.check_table(table, width)), len(records))
+            for pos in (0, 4, 255, 256, 260, 264, len(table)-1):
+                bad = bytearray(table)
+                bad[pos] ^= 1
+                with self.assertRaises(ValueError):
+                    compute.check_table(bad, width)
+            duplicate = table[:256] + table[268:280] + table[268:]
+            with self.assertRaises(ValueError):
+                compute.check_table(duplicate, width)
+
+    def test_equal_wrong_compute_results(self):
+        for size in (compute.SIZE, compute.SIZE-1, compute.SIZE+1):
+            with self.assertRaises(ValueError):
+                compute.evaluate(bytes(size), bytes(size))
 
 
 if __name__ == "__main__":

@@ -74,6 +74,8 @@ Use `-Benchmark -Msl23 -TimedSlices` with the [Windows runner](run-gravitymark.p
 
 The [differential test runner](docs/Differential.md) uses SSH to run native Metal on an Apple Silicon Mac and Vulkan on Windows. It compares GPU readbacks against each other and against independently computed values. On an Apple M3 and an RTX 4060 Laptop GPU all 83 source-based checks passed. Adding a shared Xcode-built MSL 3.0 library brought the total to 89. The million-instance images matched across all 2,073,600 pixels.
 
+The [ARM64 compute comparison](docs/Differential.md#one-arm64-program-on-both-hosts) runs the same macOS executable on Apple M3 and through Congeal on NVIDIA and Intel. All 17,472 deterministic output bytes matched on both Windows GPUs. The atomic append tests produced the expected records on all three GPUs with different ordering.
+
 We also [built Scion and tested the same application bundles](docs/Scion.md). The report identifies the exact source tags, prebuilt components and application stops. A [review of Machlator's Metal implementation](docs/Machlator.md) covers texture aliasing, resource lifetime, shader handling and game-specific compatibility settings.
 
 ## Run the Studio example
