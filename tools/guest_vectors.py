@@ -274,6 +274,25 @@ def slice_clock(root):
     h = read(header, '622e9eda4160f8f1c9d1b02730f11d8bcf352d3df0fc8b5732e353b31f43ab78')
     c = read(api, 'af8d8281594036b2d3e7d65940999b444761e4410d3b5801c998667f59331364')
     t = read(loop, '04dcdbb2877f29c97d05395f6d4896e3c996dbb12101634126d5421fb4458e4d')
+    # The cache API takes a guest address range. Adjacent guest mappings
+    # can have separate RAM blocks even if both are executable. A single
+    # physical invalidation starting in the first block can miss the next.
+    # Split the explicit request only, keeping Unicorn's existing translation
+    # and invalidation for each span. Do not iterate over unmapped pages.
+    invalidate = '                uc->uc_invalidate_tb(uc, addr, end - addr);'
+    if c.count(invalidate) != 1:
+        raise SystemExit('unexpected Unicorn cache control')
+    c = c.replace(invalidate, '''                while (addr < end) {
+                    MemoryRegion *mr = uc->memory_mapping(uc, addr);
+                    uint64_t len = mr ? memory_region_len(uc, mr, addr, end - addr) : 0;
+                    if (!len) {
+                        /* A gap or a virtual mapping needs the normal address resolver. */
+                        uc->uc_invalidate_tb(uc, addr, end - addr);
+                        break;
+                    }
+                    uc->uc_invalidate_tb(uc, addr, len);
+                    addr += len;
+                }''')
     # Updating a whole mapped region need not change its readonly bit.
     # Invalidate cached permissions even for RW -> RWX or RW -> W.
     c = c.replace('    // Now we know entire region is mapped, so change permissions',

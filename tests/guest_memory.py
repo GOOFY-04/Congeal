@@ -499,6 +499,35 @@ def fixed_targets(record):
             record('fixed-observer', [page, big, visits, uc.reg_read(reg(0))])
 
 
+def rewritten_mappings(record):
+    """One removal request must cover every separately backed code mapping."""
+    for page in (1024, 4096):
+        for big in (False, True):
+            for order in ((0, 1, 2), (2, 1, 0)):
+                uc = machine(page, big)
+                targets = [DATA + i*page + 32 + 4*i for i in range(3)]
+                # Allocate unrelated data in between to force noncontiguous
+                # backing, including on hosts with large RAM alignment.
+                for i in order:
+                    uc.mem_map(DATA + i*page, page, 5)
+                    uc.mem_map(DATA + (10 + 2*i)*page, page, 3)
+                uc.reg_write(a.UC_ARM64_REG_LR, CODE+128)
+                for generation in range(5):
+                    for i, pc in enumerate(targets):
+                        # mov x0,#imm / ret
+                        imm = 200 + generation*10 + i
+                        uc.mem_write(pc, struct.pack('<2I', 0xd2800000 | (imm << 5), 0xd65f03c0))
+                    if generation:
+                        uc.ctl_remove_cache(targets[0], targets[-1]+8)
+                    for i, pc in enumerate(targets):
+                        uc.reg_write(reg(0), 0)
+                        uc.emu_start(pc, CODE+128)
+                        result = uc.reg_read(reg(0))
+                        if result != 200 + generation*10 + i:
+                            raise RuntimeError('stale block after cross-mapping invalidation')
+                        record('rewritten-mappings', [page, big, generation, i, result])
+
+
 def changing_stub_targets(record):
     """Exercise a Mach-O style BL / LDR / BR x16 / RET across code pages."""
     for page in (1024, 4096):
@@ -634,6 +663,7 @@ def exercise(local):
                 if not oracle or local:
                     boundary(record if not oracle else check_only, load, kind, dist)
     if local:
+        rewritten_mappings(check_only)
         change_mapping(check_only)
         observer_changes(check_only)
     print(json.dumps([hashlib.sha256(dll.read_bytes()).hexdigest(), count, independent,
