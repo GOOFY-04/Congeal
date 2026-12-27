@@ -99,6 +99,54 @@ class ReplayChecks(unittest.TestCase):
                     computeReplays=[row])
         return dict(computeReplay=config, processes=[proc]), proc, row, buf
 
+    def test_replay_prefix_window(self):
+        from readback_data import replay_prefixes
+        for size, change in ((16, 12), (4 << 20 | 4, 17), (MAX_RECORD_WINDOW + 99, MAX_RECORD_WINDOW-1),
+                             (MAX_RECORD_WINDOW + 99, MAX_RECORD_WINDOW)):
+            with self.subTest(size=size, change=change), tempfile.TemporaryDirectory() as d:
+                data, _, row, buf = self.report()
+                path = Path(d)/'pairs'
+                data['computeReplay'].update(compareRecords=True, budgetMiB=512)
+                left = bytes(size)
+                right = left[:change]+b'x'+left[change+1:]
+                probe = Replay.__new__(Replay)
+                probe.records = True
+                probe.capture, probe.prefixes = None, ReadbackCapture(path)
+                probe.chunk = (size+3) & -4
+                payload = ct.create_string_buffer(left.ljust(probe.chunk, b'\0')+right)
+                probe.address = ct.addressof(payload)
+                probe.staging = 10
+                probe.mapping = {7: 12}
+                probe._submit = lambda *a, **k: None
+                obj = SimpleNamespace(size=size, allocation=probe.chunk, handle=7)
+                with unittest.mock.patch('compute_replay.copy_record', return_value=None):
+                    a, b, first, last = probe._compare(obj, output=buf)
+                self.assertEqual((first, last), (change, change))
+                buf.update(bytes=size, originalSha256=a, replaySha256=b, firstDifference=first, lastDifference=last)
+                row.update(allocationBytes=probe.chunk, status='different', differingBuffers=1)
+                data['replayPrefixCapture'] = probe.prefixes.summary()
+                verify_replays(data)
+                with self.assertRaises(ValueError):
+                    verify_replays(data, strict=True)
+                samples = replay_prefixes(data, path)
+                if last >= MAX_RECORD_WINDOW:
+                    self.assertEqual(samples, {})
+                    self.assertNotIn('replayPrefixSha256', buf)
+                    continue
+                n = min(size, change+64)
+                self.assertEqual(sorted(samples.values()), [left[:n], right[:n]])
+                with self.assertRaises(ValueError):
+                    verify_replays({k: v for k, v in data.items() if k != 'replayPrefixCapture'})
+                with self.assertRaises(ValueError):
+                    verify_replays(dict(data, replayPrefixCapture=dict(data['replayPrefixCapture'], files=0)))
+                buf['firstDifference'] -= 1
+                with self.assertRaises(ValueError):
+                    replay_prefixes(data, path)
+                buf['firstDifference'] += 1
+                (path/(buf['replayPrefixSha256']+'.readback')).write_bytes(bytes(n))
+                with self.assertRaises(ValueError):
+                    replay_prefixes(data, path)
+
     def test_changed_record_window(self):
         import random
         from readback import WIDTHS
@@ -249,7 +297,7 @@ class ReplayChecks(unittest.TestCase):
             path = Path(folder)/'outputs'
             writer = ReadbackCapture(path)
             probe = Replay.__new__(Replay)
-            probe.capture, probe.chunk, probe.records = writer, 16, True
+            probe.capture, probe.chunk, probe.records, probe.prefixes = writer, 16, True, None
             data['computeReplay'].update(budgetMiB=512, compareRecords=True)
             payload = ct.create_string_buffer(left+right)
             probe.address = ct.addressof(payload)

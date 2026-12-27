@@ -3,7 +3,7 @@ import math
 import re
 from collections import Counter
 
-from compute_replay import CHUNK, DEFAULT_MIB, MAX_BUFFERS, MAX_RECORD_WINDOW, budget, selectors
+from compute_replay import CHUNK, DEFAULT_MIB, MAX_BUFFERS, MAX_RECORD_WINDOW, budget, prefix_length, selectors
 from readback import WIDTHS
 from image import require
 
@@ -16,7 +16,7 @@ def _positive(value):
     return type(value) is int and value > 0
 
 
-def _check_buffer(row, records):
+def _check_buffer(row, records, prefixes):
     required = {'storage', 'bytes', 'inputSha256', 'originalSha256', 'replaySha256'}
     require(isinstance(row, dict) and required <= row.keys() and _positive(row['bytes'])
             and row['storage'] in ('shared', 'managed', 'private', 'staging')
@@ -32,6 +32,14 @@ def _check_buffer(row, records):
             required.add('permutationWidths')
             widths = row.get('permutationWidths')
             if last < MAX_RECORD_WINDOW:
+                if prefixes:
+                    names = ('originalPrefixSha256', 'replayPrefixSha256')
+                    required.update(names)
+                    require(all(_digest(row.get(k)) for k in names) and row[names[0]] != row[names[1]],
+                            'invalid prefix digests')
+                    if prefix_length(row['bytes'], last) == row['bytes']:
+                        require(row[names[0]] == row['originalSha256'] and row[names[1]] == row['replaySha256'],
+                                'inconsistent complete prefix')
                 valid = [w for w in WIDTHS if not row['bytes'] % w and first // w < last // w]
                 require(isinstance(widths, list) and all(type(w) is int and w in valid for w in widths)
                         and sorted(set(widths)) == widths, 'invalid replay permutation widths')
@@ -41,7 +49,7 @@ def _check_buffer(row, records):
     return int(changed)
 
 
-def _validate(row, launch, limit, records):
+def _validate(row, launch, limit, records, prefixes):
     fields = {'submission', 'selectors', 'status'}
     if row['status'] == 'skipped':
         require(row.keys() == fields | {'reason'} and row['reason'] in (
@@ -52,7 +60,7 @@ def _validate(row, launch, limit, records):
             'computeBatches', 'copyBatches', 'diagnosticSeconds'}, 'incomplete replay record')
     buffers = row['buffers']
     require(isinstance(buffers, list) and 0 < len(buffers) <= MAX_BUFFERS, 'invalid replay buffers')
-    differences = sum(_check_buffer(b, records) for b in buffers)
+    differences = sum(_check_buffer(b, records, prefixes) for b in buffers)
     require(type(row['differingBuffers']) is int and row['differingBuffers'] == differences
             and row['status'] == ('different' if differences else 'identical'), 'inconsistent replay comparison')
     seconds = row['diagnosticSeconds']
@@ -69,8 +77,10 @@ def _validate(row, launch, limit, records):
 def verify_replays(execution, *, strict=False):
     """Check each per-process selector independently, including empty parent processes."""
     processes = execution['processes']
+    prefixes = 'replayPrefixCapture' in execution
     if 'computeReplay' not in execution:
-        require(not strict and 'replayCapture' not in execution and all('computeReplays' not in p for p in processes),
+        require(not strict and not prefixes and 'replayCapture' not in execution
+                and all('computeReplays' not in p for p in processes),
                 'missing compute replay configuration')
         return
     config = execution['computeReplay']
@@ -79,6 +89,7 @@ def verify_replays(execution, *, strict=False):
         {'selectors', 'matches', 'budgetMiB', 'compareRecords'})
         and isinstance(config['selectors'], list) and config['selectors'], 'invalid replay configuration')
     records = 'compareRecords' in config
+    require(not prefixes or records, 'missing replay record mode')
     require(not records or config['compareRecords'] is True, 'invalid replay records setting')
     keys, matches = config['selectors'], config['matches']
     limit = budget(config.get('budgetMiB', DEFAULT_MIB))
@@ -102,12 +113,14 @@ def verify_replays(execution, *, strict=False):
         for (n, selected), row in zip(sorted(expected.items()), rows, strict=True):
             require(_positive(row['submission']) and row['submission'] == n and row['selectors'] == selected
                     and all(type(a) is type(b) for a, b in zip(row['selectors'], selected)), 'wrong replay selection')
-            _validate(row, launches.get(n), limit, records)
+            _validate(row, launches.get(n), limit, records, prefixes)
             totals.update(selected)
             require(not strict or row['status'] == 'identical', 'non-identical or skipped compute replay')
-    if 'replayCapture' in execution:
+    for field in ('replayCapture', 'replayPrefixCapture'):
+        if field not in execution:
+            continue
         from readback import CAPTURE_BYTES, CAPTURE_FILES, LIMIT
-        capture = execution['replayCapture']
+        capture = execution[field]
         require(isinstance(capture, dict) and capture.keys() == {'files', 'bytes', 'duplicates', 'oversized',
                 'skipped', 'maxBufferBytes', 'maxFiles', 'maxBytes'}
                 and all(type(v) is int and v >= 0 for v in capture.values())
@@ -116,11 +129,19 @@ def verify_replays(execution, *, strict=False):
                 and capture['maxBufferBytes'] == LIMIT, 'invalid replay capture counters')
         changed = [b for p in processes for row in p['computeReplays'] for b in row.get('buffers', ())
                    if 'firstDifference' in b]
-        require(capture['oversized'] == sum(b['bytes'] > LIMIT for b in changed)
-                and sum(capture[k] for k in ('files', 'duplicates', 'oversized', 'skipped')) == len(changed),
+        if field == 'replayPrefixCapture':
+            items = [(prefix_length(b['bytes'], b['lastDifference']), b[k])
+                     for b in changed if b['lastDifference'] < MAX_RECORD_WINDOW
+                     for k in ('originalPrefixSha256', 'replayPrefixSha256')]
+        else:
+            items = [(b['bytes'], b['replaySha256']) for b in changed]
+        require(capture['oversized'] == sum(size > LIMIT for size, _ in items)
+                and sum(capture[k] for k in ('files', 'duplicates', 'oversized', 'skipped')) == len(items),
                 'inconsistent replay capture counts')
         if capture['skipped'] == 0:
-            lengths = {b['replaySha256']: b['bytes'] for b in changed if b['bytes'] <= LIMIT}
+            lengths = {digest: size for size, digest in items if size <= LIMIT}
+            require(all(size > LIMIT or lengths[digest] == size for size, digest in items),
+                    'inconsistent replay digest lengths')
             require(capture['files'] == len(lengths) and capture['bytes'] == sum(lengths.values()),
                     'inconsistent replay file totals')
     require(not strict or all(totals[key] >= (matches if type(key) is str else 1) for key in keys),

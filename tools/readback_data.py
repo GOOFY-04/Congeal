@@ -45,6 +45,25 @@ def replay_buffers(execution, directory):
     return _capture(execution['replayCapture'], directory, changed)
 
 
+def replay_prefixes(execution, directory):
+    """Verify both sides of every saved mismatch and recheck all permutations."""
+    from compute_replay import MAX_RECORD_WINDOW, permutations, prefix_length
+    rows = [b for proc in execution['processes'] for sub in proc['computeReplays']
+            for b in sub.get('buffers', ()) if b.get('lastDifference', MAX_RECORD_WINDOW) < MAX_RECORD_WINDOW]
+    names = ('originalPrefixSha256', 'replayPrefixSha256')
+    items = ((prefix_length(b['bytes'], b['lastDifference']), b[k]) for b in rows for k in names)
+    saved = _capture(execution['replayPrefixCapture'], directory, items)
+    for b in rows:
+        left, right = (saved[b[k]] for k in names)
+        first, last = b['firstDifference'], b['lastDifference']
+        require(0 <= first <= last < len(left) and left[first] != right[first] and left[last] != right[last]
+                and left[:first] == right[:first] and left[last+1:] == right[last+1:],
+                'incorrect replay prefix bounds')
+        require(permutations(left, right, b['bytes'], first, last) == b['permutationWidths'],
+                'incorrect replay prefix permutations')
+    return saved
+
+
 def _capture(expected, directory, items):
     path = local_directory(str(Path(directory).absolute()), 'readback data').resolve(strict=True)
     require(path.is_dir(), 'expected capture directory')

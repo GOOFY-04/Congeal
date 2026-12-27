@@ -32,6 +32,11 @@ REFERENCES = {5: ('a', 'b'), 6: ('a',), 12: ('a',), 20: ('a',)}
 MAX_RECORD_WINDOW = 256 << 10
 
 
+def prefix_length(size, last):
+    """Keep the last differing byte plus at most 63 trailing bytes for a full record."""
+    return min(size, min(last+1, MAX_RECORD_WINDOW) + max(WIDTHS) - 1)
+
+
 def permutations(left, right, size, first, last):
     """Test whole-buffer, zero-origin record widths with exact multiplicity.
 
@@ -39,8 +44,8 @@ def permutations(left, right, size, first, last):
     the full logical buffer and supplies the inclusive first and last mismatch.
     A truncated final record or a change beyond the prefix is never accepted.
     """
-    require(len(left) == len(right) == min(MAX_RECORD_WINDOW + max(WIDTHS) - 1, size)
-            and 0 <= first <= last < size, 'invalid replay record range')
+    require(0 <= first <= last < size and prefix_length(size, last) <= len(left) == len(right)
+            <= min(MAX_RECORD_WINDOW + max(WIDTHS) - 1, size), 'invalid replay record range')
     if last >= MAX_RECORD_WINDOW:
         return None
     result = []
@@ -81,8 +86,9 @@ def selectors(values, matches):
 
 class Selection:
     """A function selector counts appearances per process, independent of output."""
-    def __init__(self, keys, matches, capture=None, mib=DEFAULT_MIB, *, records=False):
-        self.records = records
+    def __init__(self, keys, matches, capture=None, mib=DEFAULT_MIB, *, records=False, prefixes=None):
+        self.prefixes = prefixes
+        self.records = records or prefixes is not None
         self.limit = budget(mib)
         self.capture = capture
         self.remaining = {k: 1 if type(k) is int else matches for k in keys}
@@ -190,8 +196,9 @@ def bounds(left, right, offset):
 
 
 class Replay:
-    def __init__(self, vm, stack, device, queue, result, capture=None, *, records=False):
-        self.records = records
+    def __init__(self, vm, stack, device, queue, result, capture=None, *, records=False, prefixes=None):
+        self.prefixes = prefixes
+        self.records = records or prefixes is not None
         self.capture = capture
         self.vm, self.stack, self.device, self.queue = vm, stack, device, queue
         self.lib = vm.metal_abi.lib
@@ -247,6 +254,15 @@ class Replay:
         if output is not None and self.records and first is not None:
             output['permutationWidths'] = (permutations(*prefix, buf.size, first, last)
                                            if last < MAX_RECORD_WINDOW else None)
+            if self.prefixes is not None and last < MAX_RECORD_WINDOW:
+                # The first chunk has already been staged. Keep both sides only
+                # when the complete mismatch interval fits the diagnostic window.
+                n = prefix_length(buf.size, last)
+                for key, source in zip(('originalPrefixSha256', 'replayPrefixSha256'), prefix):
+                    part = source[:n]
+                    digest = hashlib.sha256(part).hexdigest()
+                    self.prefixes.add(digest, n, lambda: part)
+                    output[key] = digest
         if output is not None and self.capture is not None and first is not None:
             # A captured buffer fits in the first chunk. Only retain the
             # repeated result. Guest readbacks have a separate budget.

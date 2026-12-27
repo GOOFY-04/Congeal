@@ -348,6 +348,7 @@ class Launcher:
         self.msl_capture = None
         self.readback_capture = None
         self.replay_capture = None
+        self.replay_prefixes = None
         if options.metal_manifest is not None:
             from metal_manifest import load
             self.manifest_cache = load(options.metal_manifest, options.manifest_sha256)
@@ -361,6 +362,9 @@ class Launcher:
         if options.capture_replay is not None:
             from readback import ReadbackCapture
             self.replay_capture = ReadbackCapture(options.capture_replay)
+        if options.capture_replay_prefixes is not None:
+            from readback import ReadbackCapture
+            self.replay_prefixes = ReadbackCapture(options.capture_replay_prefixes)
         if options.replay_compute:
             self.report['computeReplay'] = dict(selectors=options.replay_compute, matches=options.replay_matches,
                                                 budgetMiB=options.replay_mib)
@@ -441,7 +445,7 @@ class Launcher:
                 from compute_replay import Selection
                 vm.encoder.compute_replay = Selection(options.replay_compute, options.replay_matches,
                                                       self.replay_capture, options.replay_mib,
-                                                      records=options.replay_records)
+                                                      records=options.replay_records, prefixes=self.replay_prefixes)
             if options.progress:
                 def progress():
                     enc = vm.encoder
@@ -546,6 +550,8 @@ class Launcher:
                 self.report['readbackCapture'] = self.readback_capture.summary()
             if self.replay_capture is not None:
                 self.report['replayCapture'] = self.replay_capture.summary()
+            if self.replay_prefixes is not None:
+                self.report['replayPrefixCapture'] = self.replay_prefixes.summary()
             if self.msl_capture is not None:
                 summary = self.report['metalCapture'] = self.msl_capture.finish()
                 if not self.options.quiet:
@@ -636,6 +642,8 @@ def parser():
                            help='compare a buffer-only submission on cloned GPU inputs by number or function SHA256')
             c.add_argument('--capture-replay', type=Path, metavar='NEW_DIR',
                            help='save differing replay outputs privately (4 MiB each, 128 MiB total)')
+            c.add_argument('--capture-replay-prefixes', type=Path, metavar='NEW_DIR',
+                           help='save both differing buffer prefixes locally (256 KiB + 63 bytes each, 128 MiB total)')
             c.add_argument('--replay-records', action='store_true',
                            help='test complete record permutations for bounded GPU replay differences')
             c.add_argument('--replay-mib', type=int, metavar='MiB',
@@ -723,6 +731,8 @@ def main(argv=None, *, observer=None):
         from compute_replay import DEFAULT_MIB, budget, selectors
         opts.replay_compute = selectors(opts.replay_compute, opts.replay_matches)
         require(opts.replay_compute or opts.capture_replay is None, 'replay capture needs --replay-compute')
+        if opts.capture_replay_prefixes is not None:
+            opts.replay_records = True
         require(opts.replay_compute or not opts.replay_records, 'replay records need --replay-compute')
         require(opts.replay_compute or opts.replay_mib is None, 'replay budget needs --replay-compute')
         if opts.replay_compute:
@@ -735,7 +745,7 @@ def main(argv=None, *, observer=None):
             opts.digest_transfers = True
             require(opts.report is not None, 'readback capture needs a JSON report')
         captures = []
-        for folder in (opts.capture_msl, opts.capture_readbacks, opts.capture_replay):
+        for folder in (opts.capture_msl, opts.capture_readbacks, opts.capture_replay, opts.capture_replay_prefixes):
             if folder is None:
                 continue
             from capture_directory import checked_directory
