@@ -1,0 +1,162 @@
+"""Run synthetic ARM64 render sends against the checked encoder, without a GPU."""
+from collections import deque
+from types import SimpleNamespace
+import unittest
+
+from guest_scheduler import CODE, LEFT, RETURN, SchedulerGuest, X0
+from encoder_abi import BUFFERS, CMD, ENC, INDEXED_INDIRECT, INDIRECT, OFFSETS, EncoderABI
+from objc_registry import ObjCRegistry
+
+RECEIVER, COMMAND, PIPELINE, VERTICES, INDICES, ARGUMENTS = range(100, 106)
+INDEXED, SIMPLE, BIND, FRAGMENT, OFFSET, FRAG_OFFSET, END = range(200, 207)
+SELECTORS = dict(zip(range(INDEXED, END + 1), (INDEXED_INDIRECT, INDIRECT, *BUFFERS, *OFFSETS, 'endEncoding')))
+
+
+def fixture(native=True, retained=True):
+    vm = SchedulerGuest(native=native)
+    vm._argument_batch()
+    vm.last_selectors = deque(maxlen=24)
+    vm.transitions = []
+    vm.abi.immortal = set()
+    vm.swift = {}
+    vm.objc = registry = ObjCRegistry.__new__(ObjCRegistry)
+    registry.vm, registry.registered, registry.records, registry.classes = vm, True, {}, {}
+    registry._selector_names, registry._implementations = SELECTORS.copy(), {}
+    vm.metal_functions = {7: 'vertex', 8: 'fragment'}
+    state = dict(device=1, encoder=RECEIVER, pipeline=PIPELINE, retainedReferences=int(retained),
+                 records=[], draws=[], uniforms={}, buffers={})
+    vm.objects.update({
+        RECEIVER: [ENC, COMMAND, 1], COMMAND: [CMD, state, 1],
+        PIPELINE: ['MTLRenderPipelineState', dict(device=1, topology=3, vertexFunction=7, fragmentFunction=8), 2],
+    })
+    vm.metal_abi = SimpleNamespace(buffers={})
+    for ptr in (VERTICES, INDICES, ARGUMENTS):
+        vm.objects[ptr] = ['MTLBuffer', dict(device=1, length=1 << 22), 1]
+        vm.metal_abi.buffers[ptr] = dict(handle=ptr + (1 << 34))
+    vm.encoder = EncoderABI(vm)
+    vm.encoder.active[COMMAND] = {PIPELINE}
+    if not retained:
+        vm.encoder.borrowed[COMMAND] = {}
+    return vm, state
+
+
+def invoke(vm, calls, count=1, step=0):
+    # mov x0,#receiver / mov x1,#selector / ... / blr x22
+    # Use x20 as the variable offset. Accumulate return codes in x21.
+    insns = []
+    for call in calls:
+        for i, arg in enumerate((RECEIVER, *call)):
+            if arg is None:
+                insns.append(0xAA1403E0 | i)
+            elif arg == LEFT:
+                insns.append(0xD2A00020 | i)  # mov xi, #0x10000
+            else:
+                assert 0 <= arg < 65536
+                insns.append(0xD2800000 | (arg << 5) | i)
+        insns.extend((0xD63F02C0, 0x8B0002B5))
+    insns.extend((0x91000294 | step << 10, 0xF10006F7))  # add x20, x20, #step / subs x23, x23, #1
+    insns.extend((0x54000001 | ((-len(insns) & 0x7FFFF) << 5), 0xD65F0300))  # b.ne loop / ret x24
+    vm.code(640, *insns)
+    vm.uc.reg_write_batch([(X0+20, 0), (X0+21, 0), (X0+22, vm.stubs['_objc_msgSend']),
+                           (X0+23, count), (X0+24, RETURN)])
+    vm.scheduler.run(CODE+640, RETURN, 60_000_000)
+    return vm.uc.reg_read(X0+21)
+
+
+DRAW = (INDEXED, 3, 1, INDICES, 4, ARGUMENTS, None)
+DRAW_SIMPLE = (SIMPLE, 3, ARGUMENTS, None)
+BIND_VERTEX = (BIND, VERTICES, None, 2)
+BIND_FRAGMENT = (FRAGMENT, VERTICES, None, 3)
+
+
+def snapshot(vm, state):
+    return (b''.join(bytes(r) for r in state['records']), state['draws'], state['buffers'], state['uniforms'],
+            vm.encoder.active[COMMAND], {k: v[2] for k, v in vm.objects.items()}, vm.events, vm.last_selectors)
+
+
+class RenderImports(unittest.TestCase):
+    def test_render_records(self):
+        for calls in ((DRAW,), (DRAW_SIMPLE,), (BIND_VERTEX, DRAW), (BIND_FRAGMENT, DRAW_SIMPLE),
+                      (BIND_VERTEX, BIND_FRAGMENT, (OFFSET, None, 2), (FRAG_OFFSET, None, 3), DRAW)):
+            with self.subTest(calls=calls):
+                expected = None
+                for native in (False, True):
+                    vm, state = fixture(native)
+                    self.assertEqual(invoke(vm, calls, 1025, step=20), 0)
+                    self.assertEqual(len(state['records']), len(calls)*1025)
+                    self.assertEqual([d['indirectOffset'] for d in state['draws']], list(range(0, 20500, 20)))
+                    if native:
+                        self.assertEqual(snapshot(vm, state), expected)
+                        self.assertEqual(vm.native_gate.objc_calls, len(calls)*1025)
+                    else:
+                        expected = snapshot(vm, state)
+
+    def test_bounds_are_checked_before_the_draw(self):
+        for call, length, error in ((DRAW, 99, 'invalid indirect arguments'),
+                                    (DRAW_SIMPLE, 95, 'invalid indirect arguments'),
+                                    (BIND_VERTEX, 80, 'invalid buffer device or offset')):
+            for native in (True, False):
+                vm, state = fixture(native)
+                buf = VERTICES if call == BIND_VERTEX else ARGUMENTS
+                vm.objects[buf][1]['length'] = length
+                with self.assertRaisesRegex(ValueError, error):
+                    invoke(vm, (call,), 8, step=20)
+                self.assertEqual(len(state['records']), 4)
+                self.assertEqual(vm.events['objc_msgSend'], 5)
+                self.assertEqual(vm.events['msg.'+SELECTORS[call[0]]], 4)
+
+    def test_mixed_selectors_and_alignment(self):
+        for invalid, error in (((INDEXED, 3, 1, INDICES, 2, ARGUMENTS, 0), 'invalid indirect index buffer'),
+                               ((INDEXED, 3, 1, INDICES, 0, ARGUMENTS, 1), 'invalid indirect arguments'),
+                               ((SIMPLE, 1, ARGUMENTS, 0), 'primitive topology mismatch'),
+                               ((OFFSET, 0, 1), 'invalid buffer offset'),
+                               ((BIND, VERTICES, 0, 31), 'invalid buffer slot')):
+            vm, state = fixture()
+            with self.assertRaisesRegex(ValueError, error):
+                invoke(vm, (DRAW, DRAW, invalid))
+            self.assertEqual(len(state['records']), 2)
+            self.assertEqual(len(state['draws']), 2)
+            self.assertEqual(vm.events['objc_msgSend'], 3)
+
+    def test_encoder_close(self):
+        vm, state = fixture()
+        with self.assertRaisesRegex(ValueError, 'encoder no longer active'):
+            invoke(vm, (DRAW, DRAW, (END,), DRAW))
+        self.assertEqual([r.op for r in state['records']], [46, 46, 4])
+        self.assertEqual(state['encoder'], 0)
+
+    def test_unretained_and_writable_selectors(self):
+        for retained in (True, False):
+            vm, state = fixture(retained=retained)
+            if retained:
+                vm.objc._selector_names.clear()
+                vm.uc.mem_write(LEFT, INDEXED_INDIRECT.encode()+b'\0')
+                call = (LEFT, *DRAW[1:])
+            else:
+                call = DRAW
+            self.assertEqual(invoke(vm, (call,), 67, step=4), 0)
+            self.assertEqual(vm.objects[INDICES][2], 2 if retained else 1)
+            self.assertEqual(len(state['draws']), 67)
+            self.assertEqual(vm.events['msg.'+INDEXED_INDIRECT], 67)
+            self.assertEqual(getattr(vm.native_gate, 'render_calls', 0), 0)
+
+    def test_guest_implementation_has_precedence(self):
+        vm, state = fixture()
+        vm.objc.classes[ENC] = 500
+        vm.objc._implementations[500, INDEXED_INDIRECT] = CODE+64
+        self.assertEqual(invoke(vm, (DRAW,), 72), 72*(RECEIVER+7))
+        self.assertEqual(vm.events['imp.'+INDEXED_INDIRECT], 72)
+        self.assertEqual(state['records'], [])
+
+    def test_record_limit(self):
+        vm, state = fixture()
+        state['records'].extend([None] * (65536-17))
+        with self.assertRaisesRegex(ValueError, 'too many render records'):
+            invoke(vm, (DRAW,), 20)
+        self.assertEqual(len(state['records']), 65536)
+        self.assertEqual(vm.events['objc_msgSend'], 18)
+        self.assertEqual(len(state['draws']), 17)
+
+
+if __name__ == '__main__':
+    unittest.main()
