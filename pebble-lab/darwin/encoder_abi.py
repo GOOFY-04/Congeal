@@ -688,24 +688,27 @@ class EncoderABI:
         state['textures' if kind == 'MTLTexture' else 'samplers'][code, slot] = ptr
         state['records'].append(Record(code, slot, native))
 
-    def retained_render_bindings(self, state, codes, items, selectors):
-        """Flush device-, slot- and offset-checked sends after acquiring all holds."""
+    def retained_render_bindings(self, state, rows, codes, tokens, selectors, items):
+        """Resolve only host handles after acquiring every resource in the batch."""
         vm = self.vm
-        for i, code in enumerate(codes):
+        append = state['records'].append
+        for i, (record, code, ptr) in enumerate(zip(rows, codes, tokens)):
             op = selectors[code]
-            pos = i*9
-            ptr, arg = items[pos+1], items[pos+2]
             if op in BUFFERS:
-                self.bind_render_buffer(state, op, ptr, arg, items[pos+3],
-                                        vm.metal_abi.buffers[ptr]['handle'])
+                record.a = vm.metal_abi.buffers[ptr]['handle']
+                state['buffers'][record.op, record.slot] = ptr
+                state['uniforms'].pop((record.op+1, record.slot), None)
             elif op in BINDINGS:
-                kind = BINDINGS[op][1]
-                native = vm.metal_abi.textures[ptr] if kind == 'MTLTexture' else vm.pipeline.native(ptr)
-                self.bind_render_image(state, op, ptr, arg, native)
+                tex = BINDINGS[op][1] == 'MTLTexture'
+                record.a = vm.metal_abi.textures[ptr] if tex else vm.pipeline.native(ptr)
+                state['textures' if tex else 'samplers'][record.op, record.slot] = ptr
             else:
                 stage, kind = EXTRA_STAGES[op]
-                require(kind == 'MTLBuffer', 'invalid retained stage resource')
-                state.setdefault('extraStages', {})[stage, kind, items[pos+3]] = (ptr, arg)
+                arg = items[i*9+2]
+                slot, offset = (items[i*9+3], arg) if kind == 'MTLBuffer' else (arg, 0)
+                state.setdefault('extraStages', {})[stage, kind, slot] = (ptr, offset)
+                continue
+            append(record)
 
     def _encode(self, cmd, state, op, args):
         vm = self.vm

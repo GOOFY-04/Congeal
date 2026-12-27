@@ -47,22 +47,23 @@ enum { MAX_BINDINGS = 64, SLOTS = 31, MAX_BARRIER = 32 };
 enum {
     BUFFER, OFFSET, PIPELINE, TEXTURE, SAMPLER, GROUPS, THREADS, INDIRECT, BARRIER, SCOPE,
     VERTEX_BUFFER, FRAGMENT_BUFFER, OBJECT_BUFFER, MESH_BUFFER,
-    VERTEX_TEXTURE, FRAGMENT_TEXTURE, VERTEX_SAMPLER, FRAGMENT_SAMPLER, OPS
+    VERTEX_TEXTURE, FRAGMENT_TEXTURE, VERTEX_SAMPLER, FRAGMENT_SAMPLER,
+    OBJECT_TEXTURE, MESH_TEXTURE, OBJECT_SAMPLER, MESH_SAMPLER, OPS
 };
 // Fixed-width scalar part of RMRecord. No pointer-valued field is ever
 // populated here. The host resolves handles after draining pending holds.
 typedef struct {
     uint32_t op, slot;
     uint64_t a, b, args[12], reserved[8];
-} ComputeRecord;
-_Static_assert(sizeof(ComputeRecord) == 184, "command record ABI mismatch");
+} BindingRecord;
+_Static_assert(sizeof(BindingRecord) == 184, "command record ABI mismatch");
 
 typedef struct {
     uint64_t receiver, epoch, selectors[OPS], buffers[SLOTS];
     uint64_t items[MAX_BINDINGS][9]; // operation, token, slot, offset or MTLSize values
     uint32_t used, limit, index, pipeline, valid_slots, render;
     uint64_t device, pending_count, pending[MAX_BINDINGS];
-    ComputeRecord records[MAX_BINDINGS];
+    BindingRecord records[MAX_BINDINGS];
 } BindingRun;
 
 typedef struct {
@@ -88,7 +89,7 @@ typedef struct {
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
-_Static_assert(sizeof(BindingRun) == 17344, "binding run ABI mismatch");
+_Static_assert(sizeof(BindingRun) == 17376, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(Gate) == 232 && sizeof(Entry) == 24, "native import ABI mismatch");
 
@@ -253,13 +254,20 @@ static int words(void *uc, Gate *gate, uint64_t address, uint64_t *out, unsigned
 
 // Construct only from the normalized arguments of a successful send.
 // A reused row must have zero padding and no payload from the old batch.
-static void compute_record(ComputeRecord *r, unsigned op, const uint64_t *item)
+static void binding_record(BindingRecord *r, unsigned op, const uint64_t *item)
 {
-    static const uint32_t codes[VERTEX_BUFFER] = {12, 14, 11, 15, 16, 19, 18, 20, 21, 21};
+    // Object and mesh bindings on a vertex pipeline affect state only.
+    static const uint32_t codes[OPS] = {12, 14, 11, 15, 16, 19, 18, 20, 21, 21,
+                                        23, 28, 0, 0, 26, 31, 27, 32, 0, 0, 0, 0};
     memset(r, 0, sizeof(*r));
     r->op = codes[op];
-    if (op == BUFFER || op == OFFSET || op == TEXTURE || op == SAMPLER)
+    if (op == VERTEX_BUFFER || op == FRAGMENT_BUFFER) {
+        r->slot = (uint32_t)item[3];
+        r->args[0] = item[2];
+    } else if (op == BUFFER || op == OFFSET || op == TEXTURE || op == SAMPLER ||
+               (op >= VERTEX_TEXTURE && op <= FRAGMENT_SAMPLER)) {
         r->slot = (uint32_t)item[2];
+    }
     if (op == BUFFER || op == OFFSET)
         r->args[0] = item[3];
     else if (op == GROUPS || op == THREADS)
@@ -353,8 +361,13 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     case VERTEX_TEXTURE:
     case FRAGMENT_TEXTURE:
     case VERTEX_SAMPLER:
-    case FRAGMENT_SAMPLER: {
-        unsigned kind = op <= FRAGMENT_TEXTURE ? TEXTURE : SAMPLER;
+    case FRAGMENT_SAMPLER:
+    case OBJECT_TEXTURE:
+    case MESH_TEXTURE:
+    case OBJECT_SAMPLER:
+    case MESH_SAMPLER: {
+        unsigned kind = (op <= FRAGMENT_TEXTURE || op == OBJECT_TEXTURE || op == MESH_TEXTURE)
+                            ? TEXTURE : SAMPLER;
         if (b >= (kind == TEXTURE ? 128 : 16) || !(binding = known(gate, a, kind)))
             return 0;
         item[1] = a;
@@ -376,8 +389,7 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         run->pending[run->pending_count++] = binding->token;
     }
     item[0] = op;
-    if (!run->render)
-        compute_record(run->records + run->used, op, item);
+    binding_record(run->records + run->used, op, item);
     ++run->used;
     if (access) {
         if (op == BARRIER)

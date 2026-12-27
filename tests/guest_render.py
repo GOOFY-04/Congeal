@@ -460,12 +460,30 @@ def stage_fixture(native=True, retained=True):
     vm, state = mixed_fixture(native, retained)
     vm.objects[RECEIVER][0] = ENC
     vm.objc._selector_names.update(dict(enumerate(RENDER_OPS, VBUF)))
-    vm.objc._selector_names[329] = 'drawPrimitives:vertexStart:vertexCount:'
+    vm.objc._selector_names[339] = 'drawPrimitives:vertexStart:vertexCount:'
     state.update(textures={}, samplers={}, uniforms={(24, 0): b'inline', (29, 1): b'inline'})
     return vm, state
 
 
 class RenderBindings(unittest.TestCase):
+    def test_inactive_stages_keep_bindings_without_extra_draw_commands(self):
+        from metal_abi import pack_records
+        snapshots = []
+        extra = ((329, TEX, 127), (330, TEX, 1), (331, SAMP, 15), (332, SAMP, 0))
+        for native in (False, True):
+            vm, state = stage_fixture(native)
+            invoke(vm, RENDER_BINDS + extra, 65, 4)
+            self.assertEqual(len(state['records']), 6*65)
+            self.assertEqual(state['extraStages']['Object', 'MTLTexture', 127], (TEX, 0))
+            self.assertEqual(state['extraStages']['Mesh', 'MTLSamplerState', 0], (SAMP, 0))
+            snapshots.append((snapshot(vm, state), state['extraStages'], bytes(pack_records(state['records']))))
+            if native:
+                self.assertGreater(vm.native_gate.render_bindings, 720)
+            for call in ((329, TEX, 128), (332, SAMP, 16)):
+                with self.assertRaisesRegex(ValueError, 'bad stage binding index'):
+                    invoke(vm, (RENDER_BINDS[0], call))
+        self.assertEqual(*snapshots)
+
     def test_random_stages_across_flush_boundaries(self):
         import random
         from native_gate import MAX_BINDINGS
@@ -518,7 +536,7 @@ class RenderBindings(unittest.TestCase):
         for retained in (True, False):
             vm, state = stage_fixture(retained=retained)
             ref, control = stage_fixture(False, retained)
-            calls = (*RENDER_BINDS, *RENDER_BINDS, *([DRAW]*32), (329, 3, 0, 3))
+            calls = (*RENDER_BINDS, *RENDER_BINDS, *([DRAW]*32), (339, 3, 0, 3))
             for n in (1, 17):
                 self.assertEqual(invoke(vm, calls, n, 20), invoke(ref, calls, n, 20))
                 self.assertEqual(snapshot(vm, state), snapshot(ref, control))

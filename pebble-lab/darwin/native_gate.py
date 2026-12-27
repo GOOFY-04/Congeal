@@ -67,7 +67,9 @@ COMPUTE_OPS = ('setBuffer:offset:atIndex:', 'setBufferOffset:atIndex:', 'setComp
 RENDER_OPS = ('setVertexBuffer:offset:atIndex:', 'setFragmentBuffer:offset:atIndex:',
               'setObjectBuffer:offset:atIndex:', 'setMeshBuffer:offset:atIndex:',
               'setVertexTexture:atIndex:', 'setFragmentTexture:atIndex:',
-              'setVertexSamplerState:atIndex:', 'setFragmentSamplerState:atIndex:')
+              'setVertexSamplerState:atIndex:', 'setFragmentSamplerState:atIndex:',
+              'setObjectTexture:atIndex:', 'setMeshTexture:atIndex:',
+              'setObjectSamplerState:atIndex:', 'setMeshSamplerState:atIndex:')
 ENCODER_OPS = COMPUTE_OPS + RENDER_OPS
 ENCODER_EVENTS = tuple('msg.'+name for name in ENCODER_OPS)
 RECENT_MESSAGES = tuple('msg '+name+' ' for name in ENCODER_OPS)
@@ -177,7 +179,7 @@ class NativeGate:
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
                 and ct.sizeof(Gate) == 232 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
-                and ct.sizeof(BindingRun) == 17344,
+                and ct.sizeof(BindingRun) == 17376,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
@@ -432,14 +434,17 @@ class NativeGate:
                 obj.slot.pending = 0
                 vm.encoder._hold(cmd, token)
             self.reused_bindings += len(pending)
+        # One independent snapshot per batch. C only supplies scalar
+        # fields, and host code resolves handles after all holds are live.
+        from metal_abi import Record
+        rows = list((Record * count).from_buffer_copy(run.records))
+        codes = run.items[:count*9:9]
+        tokens = run.items[1:count*9:9]
         if run.render:
-            items = run.items[:count*9]
-            codes = items[::9]
-            vm.encoder.retained_render_bindings(state, codes, items, ENCODER_OPS)
+            vm.encoder.retained_render_bindings(state, rows, codes, tokens, ENCODER_OPS, run.items)
             self.render_bindings += count
         else:
-            codes = run.items[:count*9:9]
-            self._compute_records(state, run, codes)
+            self._compute_records(state, rows, codes, tokens)
             dispatches = codes.count(GROUPS) + codes.count(THREADS) + codes.count(INDIRECT)
             barriers = codes.count(BARRIER) + codes.count(SCOPE)
             self.dispatch_calls += dispatches
@@ -457,17 +462,14 @@ class NativeGate:
             suffix = hex(state['encoder'])
             vm.recent.extend([RECENT_MESSAGES[c] + suffix for c in codes[-vm.recent.maxlen:]])
 
-    def _compute_records(self, state, run, codes):
+    def _compute_records(self, state, rows, codes, tokens):
         from metal_abi import Record
         vm = self.vm
         buffers = vm.metal_abi.buffers
         slots, bindings = state['buffers'], state['computeBindings']
-        # The gate owns this scratch array only until the next send. Take
-        # one independent snapshot and resolve handles here on the host.
         # Offsets update the slot's effective Buffer binding, never its
         # earlier command, which must keep the original offset.
-        rows = list((Record * len(codes)).from_buffer_copy(run.records))
-        for record, code, token in zip(rows, codes, run.items[1:len(codes)*9:9]):
+        for record, code, token in zip(rows, codes, tokens):
             if code == BUFFER:
                 record.a = buffers[token]['handle']
                 slots[12, record.slot] = token
