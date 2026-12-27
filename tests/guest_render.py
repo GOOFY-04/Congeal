@@ -177,8 +177,35 @@ class RenderImports(unittest.TestCase):
                           enc.completed_concurrent_encoders, enc.completed_compute_barriers,
                           enc.fence_waits, enc.fence_updates), (2, 28, 1, 1, 1, 1, 1))
 
+    def test_draw_history_owns_metadata_and_reused_offsets(self):
+        from array import array
+        from metal_abi import DrawHistory
+        template = dict(vertex='first', indirectOffset=0)
+        history = DrawHistory([template])
+        source = array('Q', range(20, 20 * 2049, 20))
+        history.indirect(template, memoryview(source))
+        expected = [template, *(dict(template, indirectOffset=x) for x in source)]
+        template['vertex'] = 'updated'
+        source[0], source[-1] = 7, 9
+        self.assertEqual(history[-1], expected[-1])
+        history.append(dict(vertex='next'))
+        history.indirect(history[-1], memoryview(source))
+        expected.extend([dict(vertex='next'), *(dict(vertex='next', indirectOffset=x) for x in source)])
+        self.assertEqual(history, expected)
+        self.assertEqual(expected, history)
+        for key in (0, 1, -1, -2, -len(expected), 2048, 2049, 2050, slice(-1, 32, -19)):
+            self.assertEqual(history[key], expected[key])
+        for key in (len(expected), -len(expected)-1):
+            with self.assertRaises(IndexError):
+                history[key]
+        with self.assertRaises(ValueError):
+            history.indirect(history[-1], memoryview(source))
+        history.append(template)
+        with self.assertRaises(ValueError):
+            history.indirect(template, memoryview(source * 32))
+
     def test_runs_near_threshold_and_across_binding_changes(self):
-        from metal_abi import DrawCommands, pack_records
+        from metal_abi import DrawCommands, DrawHistory, pack_records
         for count in (15, 16, 17, 18, 513):
             checked, control = fixture(False)
             vm, state = fixture()
@@ -187,6 +214,7 @@ class RenderImports(unittest.TestCase):
                 self.assertEqual(invoke(vm, (call,), n, step=20), invoke(checked, (call,), n, step=20))
             self.assertEqual(snapshot(vm, state), snapshot(checked, control))
             self.assertEqual(isinstance(state['records'], DrawCommands), count > 16)
+            self.assertEqual(isinstance(state['draws'], DrawHistory), count > 16)
             self.assertEqual(bytes(pack_records(state['records'])), bytes(pack_records(control['records'])))
 
     def test_nil_releases_drain_armed_draws(self):

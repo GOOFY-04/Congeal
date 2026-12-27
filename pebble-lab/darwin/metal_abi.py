@@ -5,8 +5,10 @@ pointers used by the C ABI always come from this process.
 """
 import ctypes as ct
 import hashlib
+import operator
 import posixpath
 import struct
+from collections.abc import Sequence
 from contextlib import ExitStack
 
 from unicorn import UC_QUERY_PAGE_SIZE, UC_PROT_READ, UC_PROT_WRITE
@@ -120,6 +122,67 @@ class Record(ct.Structure):
     """include/ReverseMolten/API.hpp RMRecord, 64-bit host ABI."""
     _fields_ = [('op', U), ('slot', U), ('a', P), ('b', P), ('args', Q*12),
                 ('floats', ct.c_double*6), ('data', P), ('length', ct.c_size_t)]
+
+
+class DrawHistory(Sequence):
+    """Diagnostic draws in order. Expand redundant metadata only when inspected."""
+
+    def __init__(self, draws):
+        self._parts = list(draws)
+        self._count = len(draws)
+
+    def append(self, draw):
+        self._parts.append(draw)
+        self._count += 1
+
+    def indirect(self, template, offsets):
+        # Both the native ring and the original dictionary can be reused.
+        require(self._parts and self._parts[-1] is template and type(template) is dict
+                and isinstance(offsets, memoryview) and offsets.ndim == 1
+                and offsets.format == 'Q' and 0 < len(offsets) <= 65536 - self._count,
+                'invalid diagnostic draw run')
+        self._parts.append((template.copy(), memoryview(offsets.tobytes()).cast('Q')))
+        self._count += len(offsets)
+
+    def __len__(self):
+        return self._count
+
+    def __iter__(self):
+        for part in self._parts:
+            if type(part) is dict:
+                yield part
+            else:
+                template, offsets = part
+                for offset in offsets:
+                    yield dict(template, indirectOffset=offset)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return list(self)[index]
+        index = operator.index(index)
+        if index < 0:
+            index += self._count
+        if not 0 <= index < self._count:
+            raise IndexError(index)
+        if index == self._count - 1:
+            part = self._parts[-1]
+            return part if type(part) is dict else dict(part[0], indirectOffset=part[1][-1])
+        for part in self._parts:
+            if type(part) is dict:
+                if not index:
+                    return part
+                index -= 1
+            else:
+                template, offsets = part
+                if index < len(offsets):
+                    return dict(template, indirectOffset=offsets[index])
+                index -= len(offsets)
+        raise IndexError(index)
+
+    def __eq__(self, other):
+        if not isinstance(other, (list, DrawHistory)):
+            return NotImplemented
+        return len(self) == len(other) and all(a == b for a, b in zip(self, other))
 
 
 class DrawCommands:
