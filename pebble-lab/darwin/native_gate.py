@@ -1,5 +1,7 @@
 """Synchronous native import bridge for trusted ARM64 guests on Windows."""
+from collections import Counter
 import ctypes as ct
+from functools import lru_cache
 from pathlib import Path
 import time
 
@@ -57,7 +59,7 @@ class DrawRun(ct.Structure):
                 ('previous', Q), ('dense', Q)]
 
 
-MAX_BINDINGS = 64
+MAX_BINDINGS = 256
 # Keep this order identical to the private enum in guest_gate.c.
 COMPUTE_OPS = ('setBuffer:offset:atIndex:', 'setBufferOffset:atIndex:', 'setComputePipelineState:',
                'setTexture:atIndex:', 'setSamplerState:atIndex:', 'dispatchThreadgroups:threadsPerThreadgroup:',
@@ -80,9 +82,20 @@ ENCODER_INDEX = {name: i for i, name in enumerate(ENCODER_OPS)}
 BUFFER, OFFSET, PIPELINE, TEXTURE, SAMPLER, GROUPS, THREADS, INDIRECT, BARRIER, SCOPE = range(10)
 
 
+@lru_cache(maxsize=256)
+def _binding_layout(codes):
+    """Cache only operation names and totals. Never cache a guest address or handle."""
+    events = Counter(map(ENCODER_EVENTS.__getitem__, codes))
+    selectors = tuple(map(ENCODER_OPS.__getitem__, codes))
+    dispatches = codes.count(GROUPS) + codes.count(THREADS) + codes.count(INDIRECT)
+    barriers = codes.count(BARRIER) + codes.count(SCOPE)
+    return selectors, events, dispatches, barriers
+
+
 class BindingRun(ct.Structure):
     _fields_ = [('receiver', Q), ('epoch', Q), ('selectors', Q * len(ENCODER_OPS)), ('buffers', Q * 31),
-                ('items', Q * (MAX_BINDINGS * 9)), ('used', U), ('limit', U), ('index', U),
+                ('codes', ct.c_ubyte * MAX_BINDINGS), ('tokens', Q * MAX_BINDINGS),
+                ('used', U), ('limit', U), ('index', U),
                 ('pipeline', U), ('valid_slots', U), ('render', U),
                 ('device', Q), ('pending_count', Q), ('pending', Q * MAX_BINDINGS),
                 ('records', ct.c_ubyte * (184 * MAX_BINDINGS))]
@@ -198,7 +211,7 @@ class NativeGate:
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
                 and ct.sizeof(Gate) == 240 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(AttachmentRun) == 360
-                and ct.sizeof(BindingRun) == 17440,
+                and ct.sizeof(BindingRun) == 52000,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
@@ -463,28 +476,27 @@ class NativeGate:
         # fields, and host code resolves handles after all holds are live.
         from metal_abi import Record
         rows = list((Record * count).from_buffer_copy(run.records))
-        codes = run.items[:count*9:9]
-        tokens = run.items[1:count*9:9]
+        codes = bytes(run.codes)[:count]
+        selectors, events, dispatches, barriers = _binding_layout(codes)
+        tokens = run.tokens[:count]
         if run.render:
-            states = vm.encoder.retained_render_bindings(state, rows, codes, tokens, ENCODER_OPS, run.items)
+            states = vm.encoder.retained_render_bindings(state, rows, selectors, tokens)
             self.render_bindings += count - states
             self.render_states += states
         else:
             self._compute_records(state, rows, codes, tokens)
-            dispatches = codes.count(GROUPS) + codes.count(THREADS) + codes.count(INDIRECT)
-            barriers = codes.count(BARRIER) + codes.count(SCOPE)
             self.dispatch_calls += dispatches
             self.barrier_calls += barriers
             self.binding_calls += count - dispatches - barriers
-        if count == 1 or codes.count(codes[0]) == count:
-            self._messages(state, ENCODER_OPS[codes[0]], count)
+        if len(events) == 1:
+            self._messages(state, selectors[0], count)
         else:
             # A mixed batch can be longer than either bounded history. Keep
             # the exact chronological tail and count even discarded events.
             self.objc_calls += count
             vm.events['objc_msgSend'] += count
-            vm.events.update(map(ENCODER_EVENTS.__getitem__, codes))
-            vm.last_selectors.extend(map(ENCODER_OPS.__getitem__, codes[-vm.last_selectors.maxlen:]))
+            vm.events.update(events)
+            vm.last_selectors.extend(selectors[-vm.last_selectors.maxlen:])
             suffix = hex(state['encoder'])
             vm.recent.extend([RECENT_MESSAGES[c] + suffix for c in codes[-vm.recent.maxlen:]])
 

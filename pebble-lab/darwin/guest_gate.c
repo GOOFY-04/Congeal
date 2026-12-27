@@ -43,7 +43,7 @@ typedef struct {
 // A run is armed after an ordinary checked send on a live, retained Metal
 // encoder. Selector addresses are frozen by the Objective-C registry. Unseen
 // selectors, new resources and any uncertain arguments return to the VM.
-enum { MAX_BINDINGS = 64, SLOTS = 31, MAX_BARRIER = 32 };
+enum { MAX_BINDINGS = 256, SLOTS = 31, MAX_BARRIER = 32 };
 enum {
     BUFFER, OFFSET, PIPELINE, TEXTURE, SAMPLER, GROUPS, THREADS, INDIRECT, BARRIER, SCOPE,
     VERTEX_BUFFER, FRAGMENT_BUFFER, OBJECT_BUFFER, MESH_BUFFER,
@@ -61,7 +61,8 @@ _Static_assert(sizeof(BindingRecord) == 184, "command record ABI mismatch");
 
 typedef struct {
     uint64_t receiver, epoch, selectors[OPS], buffers[SLOTS];
-    uint64_t items[MAX_BINDINGS][9]; // operation, token, slot, offset or MTLSize values
+    uint8_t codes[MAX_BINDINGS];
+    uint64_t tokens[MAX_BINDINGS];
     uint32_t used, limit, index, pipeline, valid_slots, render;
     uint64_t device, pending_count, pending[MAX_BINDINGS];
     BindingRecord records[MAX_BINDINGS];
@@ -100,7 +101,8 @@ typedef struct {
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
-_Static_assert(sizeof(BindingRun) == 17440, "binding run ABI mismatch");
+_Static_assert(OPS <= 256, "binding code overflow");
+_Static_assert(sizeof(BindingRun) == 52000, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(Gate) == 240 && sizeof(Entry) == 24, "native import ABI mismatch");
@@ -290,9 +292,11 @@ static int words(void *uc, Gate *gate, uint64_t address, uint64_t *out, unsigned
     return access ? access(uc, address, out, n, 0) : !s->load(uc, address, out, n * 8u);
 }
 
-// Construct only from the normalized arguments of a successful send.
-// A reused row must have zero padding and no payload from the old batch.
-static void binding_record(BindingRecord *r, unsigned op, const uint64_t *item)
+// Keep only the checked command, the operation ID and a resource token.
+// No argument row survives a send. Grid words are copied while the caller
+// still owns them, and a failed read never publishes a partial command.
+static void binding_record(BindingRecord *r, unsigned op, uint64_t a, uint64_t b,
+                           uint64_t c, const uint64_t *grid)
 {
     // Object and mesh bindings on a vertex pipeline affect state only.
     static const uint32_t codes[OPS] = {12, 14, 11, 15, 16, 19, 18, 20, 21, 21,
@@ -301,23 +305,24 @@ static void binding_record(BindingRecord *r, unsigned op, const uint64_t *item)
     memset(r, 0, sizeof(*r));
     r->op = codes[op];
     if (op >= TRIANGLE_FILL && op <= DEPTH_CLIP) {
-        r->slot = (uint32_t)item[1];
+        r->slot = (uint32_t)a;
     } else if (op == STENCIL_REF || op == STENCIL_REFS) {
-        r->args[0] = (uint32_t)item[1];
-        r->args[1] = (uint32_t)(op == STENCIL_REF ? item[1] : item[2]);
-    } else if (op == VERTEX_BUFFER || op == FRAGMENT_BUFFER) {
-        r->slot = (uint32_t)item[3];
-        r->args[0] = item[2];
-    } else if (op == BUFFER || op == OFFSET || op == TEXTURE || op == SAMPLER ||
-               (op >= VERTEX_TEXTURE && op <= FRAGMENT_SAMPLER)) {
-        r->slot = (uint32_t)item[2];
+        r->args[0] = (uint32_t)a;
+        r->args[1] = (uint32_t)(op == STENCIL_REF ? a : b);
+    } else if (op == BUFFER || (op >= VERTEX_BUFFER && op <= MESH_BUFFER)) {
+        r->slot = (uint32_t)c;
+        r->args[0] = b;
+    } else if (op == OFFSET) {
+        r->slot = (uint32_t)b;
+        r->args[0] = a;
+    } else if (op == TEXTURE || op == SAMPLER || (op >= VERTEX_TEXTURE && op <= MESH_SAMPLER)) {
+        r->slot = (uint32_t)b;
+    } else if (op == GROUPS || op == THREADS) {
+        memcpy(r->args, grid, 6 * sizeof(uint64_t));
+    } else if (op == INDIRECT) {
+        r->args[0] = b;
+        memcpy(r->args + 1, grid, 3 * sizeof(uint64_t));
     }
-    if (op == BUFFER || op == OFFSET)
-        r->args[0] = item[3];
-    else if (op == GROUPS || op == THREADS)
-        memcpy(r->args, item + 3, 6 * sizeof(uint64_t));
-    else if (op == INDIRECT)
-        memcpy(r->args, item + 3, 4 * sizeof(uint64_t));
 }
 
 static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *args, Transfer access)
@@ -332,7 +337,7 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         ++op;
     if (op == end || (access && op != GROUPS && op != THREADS && op != INDIRECT && op != BARRIER))
         return 0;
-    uint64_t *item = run->items[run->used], a = args[2], b = args[3], c = args[4];
+    uint64_t grid[6], a = args[2], b = args[3], c = args[4];
     Owner *buf, *binding = NULL;
     if (run->pending_count >= MAX_BINDINGS)
         return 0;
@@ -342,44 +347,35 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         if (!buf || c >= SLOTS || b >= buf->length)
             return 0;
         run->valid_slots |= 1u << c;
-        item[1] = run->buffers[c] = a;
-        item[2] = c;
-        item[3] = b;
+        run->buffers[c] = a;
         break;
     case OFFSET:
         if (b >= SLOTS || !(run->valid_slots & (1u << b)) ||
             !(buf = held(gate, run->buffers[b], BUFFER)) || a >= buf->length)
             return 0;
-        item[1] = buf->token;
-        item[2] = b;
-        item[3] = a;
+        binding = buf;
         break;
     case PIPELINE:
         if (!(binding = known(gate, a, PIPELINE)))
             return 0;
         run->pipeline = 1;
-        item[1] = a;
         break;
     case TEXTURE:
     case SAMPLER:
         if (b >= (op == TEXTURE ? 128 : 16) || !(binding = known(gate, a, op)))
             return 0;
-        item[1] = a;
-        item[2] = b;
         break;
     case GROUPS:
     case THREADS:
-        if (!run->pipeline || !words(uc, gate, a, item + 3, 3, access) ||
-            !words(uc, gate, b, item + 6, 3, access))
+        if (!run->pipeline || !words(uc, gate, a, grid, 3, access) ||
+            !words(uc, gate, b, grid + 3, 3, access))
             return 0;
         break;
     case INDIRECT:
         buf = binding = known(gate, a, BUFFER);
         if (!run->pipeline || !buf || (b & 3) || buf->length < 12 ||
-            b > buf->length - 12 || !words(uc, gate, c, item + 4, 3, access))
+            b > buf->length - 12 || !words(uc, gate, c, grid, 3, access))
             return 0;
-        item[1] = a;
-        item[3] = b;
         break;
     case BARRIER: {
         uint64_t tokens[MAX_BARRIER];
@@ -398,9 +394,6 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         buf = binding = known(gate, a, BUFFER);
         if (!buf || c >= SLOTS || b >= buf->length)
             return 0;
-        item[1] = a;
-        item[2] = b;
-        item[3] = c;
         break;
     case VERTEX_TEXTURE:
     case FRAGMENT_TEXTURE:
@@ -414,9 +407,6 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
                             ? TEXTURE : SAMPLER;
         if (b >= (kind == TEXTURE ? 128 : 16) || !(binding = known(gate, a, kind)))
             return 0;
-        item[1] = a;
-        item[2] = b;
-        item[3] = 0;
         break;
     }
     case RENDER_PIPELINE:
@@ -424,7 +414,6 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         // A nil depth state resets depth testing. A pipeline is mandatory.
         if ((op == RENDER_PIPELINE || a) && !(binding = known(gate, a, op)))
             return 0;
-        item[1] = a;
         break;
     case TRIANGLE_FILL:
     case CULL:
@@ -432,12 +421,9 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     case DEPTH_CLIP:
         if (a > (op == CULL ? 2u : 1u))
             return 0;
-        item[1] = a;
         break;
     case STENCIL_REF:
     case STENCIL_REFS:
-        item[1] = a;
-        item[2] = b;
         break;
     case SCOPE:
         if (!a || a > 3)
@@ -452,8 +438,9 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         binding->pending = 1;
         run->pending[run->pending_count++] = binding->token;
     }
-    item[0] = op;
-    binding_record(run->records + run->used, op, item);
+    run->codes[run->used] = (uint8_t)op;
+    run->tokens[run->used] = binding ? binding->token : 0;
+    binding_record(run->records + run->used, op, a, b, c, grid);
     ++run->used;
     if (access) {
         if (op == BARRIER)

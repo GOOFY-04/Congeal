@@ -61,7 +61,15 @@ def invoke(vm, calls, count=1, step=0, *, receivers=None):
     insns.extend((0x54000001 | ((-len(insns) & 0x7FFFF) << 5), 0xD65F0300))  # b.ne loop / ret x24
     # Rewriting a previously translated loop at the same PC must also
     # invalidate its cached blocks, especially when the new sequence shrinks.
-    vm.uc.ctl_remove_cache(CODE+640, CODE+4096)
+    capacity = getattr(vm, '_render_code_size', 4096)
+    required = (640 + 4*len(insns) + 4095) & ~4095
+    if required > capacity:
+        vm.uc.mem_map(CODE+capacity, required-capacity, 5)
+        capacity = vm._render_code_size = required
+    # Each newly appended mapping can have non-contiguous backing RAM.
+    # The stock engine translates only the start of a removal request.
+    for pos in range(0, capacity, 4096):
+        vm.uc.ctl_remove_cache(CODE+max(640, pos), CODE+pos+4096)
     vm.code(640, *insns)
     vm.uc.reg_write_batch([(X0+20, 0), (X0+21, 0), (X0+22, vm.stubs['_objc_msgSend']),
                            (X0+23, count), (X0+24, RETURN)])
@@ -275,6 +283,63 @@ class ComputeImports(unittest.TestCase):
         invoke(vm, ((SET_PIPE, PIPE_A), (GROUPS, LEFT, LANES)))
         self.assertEqual(vm.native_gate.dispatch_calls, before+2)
         self.assertEqual(state['records'][-1].args[:3], [12, 1, 1])
+
+    def test_new_command_holds_a_full_run_of_distinct_buffers(self):
+        from native_gate import MAX_BINDINGS
+        tokens = [0x2100 + 16*i for i in range(MAX_BINDINGS)]
+        calls = (SECOND, *((BIND_COMPUTE, token, i, i % 31) for i, token in enumerate(tokens)), SECOND)
+        results = []
+        for native in (False, True):
+            vm, state = compute_fixture(native)
+            for token in tokens:
+                vm.alloc = lambda n: token
+                vm.obj('MTLBuffer', dict(device=1, length=4096))
+                vm.metal_abi.buffers[token] = dict(handle=token + (1 << 34))
+            # Learn the buffer lengths in a separate command, then drop
+            # every command hold. No prior command can keep them alive.
+            invoke(vm, calls)
+            vm.encoder._cancel(COMMAND)
+            self.assertTrue(all(vm.objects[p][2] == 1 for p in tokens))
+            state = dict(state, records=[], buffers={}, computeBindings={})
+            state.pop('_bindingEpoch', None)
+            vm.objects[COMMAND][1] = state
+            vm.encoder.active[COMMAND] = set()
+            invoke(vm, calls)
+            self.assertEqual(len(state['records']), MAX_BINDINGS+2)
+            self.assertEqual(vm.encoder.active[COMMAND], {*tokens, BUF_B})
+            self.assertTrue(all(vm.objects[p][2] == 2 for p in tokens))
+            results.append(snapshot(vm, state))
+            if native:
+                self.assertEqual(vm.native_gate.bindings.pending_count, 0)
+                self.assertTrue(all(not vm.objects[p].slot.pending for p in tokens))
+                self.assertGreaterEqual(vm.native_gate.reused_bindings, MAX_BINDINGS-1)
+            vm.encoder._cancel(COMMAND)
+            self.assertTrue(all(vm.objects[p][2] == 1 for p in tokens))
+        self.assertEqual(*results)
+
+    def test_identical_selector_pattern_reads_fresh_values_and_history_limits(self):
+        from native_gate import _binding_layout
+        from metal_abi import pack_records
+        vm, state = mixed_fixture()
+        ref, control = mixed_fixture(False)
+        for guest in (vm, ref):
+            invoke(guest, MIXED)
+        hits = _binding_layout.cache_info().hits
+        for i in range(3):
+            # Reuse the exact same mixed selector sequence with different
+            # data, bindings, dispatch words and diagnostic capacities.
+            calls = (MIXED[0], (BIND_COMPUTE, (BUF_A, BUF_B, BUF_C)[i], 9+i, 3),
+                     (UPDATE_COMPUTE, 125+i, 3), MIXED[6], (SCOPE, 2))
+            for guest in (vm, ref):
+                guest.last_selectors = deque(maxlen=(1, 3, 8)[i])
+                guest.uc.mem_write(GRID, (0x100001234+i).to_bytes(8, 'little'))
+                invoke(guest, calls, 5)
+            self.assertEqual(snapshot(vm, state), snapshot(ref, control))
+            self.assertEqual(bytes(pack_records(state['records'])), bytes(pack_records(control['records'])))
+            self.assertEqual(state['records'][-2].args[0], 0x100001234+i)
+            self.assertEqual(state['computeBindings'][3].args[0], 125+i)
+            self.assertEqual(state['buffers'][12, 3], (BUF_A, BUF_B, BUF_C)[i])
+        self.assertGreater(_binding_layout.cache_info().hits, hits)
 
     def test_bindings_match_ordinary_imports_across_runs(self):
         def current(s):
@@ -581,7 +646,7 @@ class RenderBindings(unittest.TestCase):
         vm, state = stage_fixture()
         for guest in (ref, vm):
             guest.last_selectors = deque(maxlen=7)
-        for n in (1, 17, MAX_BINDINGS-1, MAX_BINDINGS, MAX_BINDINGS+1, 119):
+        for n in (1, 17, 63, 64, 65, MAX_BINDINGS-1, MAX_BINDINGS, MAX_BINDINGS+1, 119):
             calls = []
             for i in range(n):
                 op = rng.randrange(VBUF, FSAMP+1)
@@ -597,7 +662,10 @@ class RenderBindings(unittest.TestCase):
             self.assertEqual(snapshot(vm, state), snapshot(ref, control))
             self.assertEqual(bytes(pack_records(state['records'])), bytes(pack_records(control['records'])))
             if n > 1:
+                # Both controls can hit the same stale TB after a rewrite.
+                # Compare with the source stream independently as well.
                 tail = [ref.objc._selector_names[c[0]] for c in (calls*3)[-18:]]
+                self.assertEqual(list(vm.last_selectors), tail[-7:])
                 self.assertEqual(list(vm.recent), ['msg '+op+' '+hex(RECEIVER) for op in tail])
             for key in ('textures', 'samplers', 'extraStages'):
                 self.assertEqual(state.get(key), control.get(key))

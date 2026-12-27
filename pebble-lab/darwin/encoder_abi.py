@@ -695,13 +695,12 @@ class EncoderABI:
         state['textures' if kind == 'MTLTexture' else 'samplers'][code, slot] = ptr
         state['records'].append(Record(code, slot, native))
 
-    def retained_render_bindings(self, state, rows, codes, tokens, selectors, items):
+    def retained_render_bindings(self, state, rows, selectors, tokens):
         """Resolve only host handles after acquiring every resource in the batch."""
         vm = self.vm
         append = state['records'].append
         states = 0
-        for i, (record, code, ptr) in enumerate(zip(rows, codes, tokens)):
-            op = selectors[code]
+        for record, op, ptr in zip(rows, selectors, tokens):
             if op in BUFFERS:
                 record.a = vm.metal_abi.buffers[ptr]['handle']
                 state['buffers'][record.op, record.slot] = ptr
@@ -721,8 +720,7 @@ class EncoderABI:
                 states += 1
             else:
                 stage, kind = EXTRA_STAGES[op]
-                arg = items[i*9+2]
-                slot, offset = (items[i*9+3], arg) if kind == 'MTLBuffer' else (arg, 0)
+                slot, offset = record.slot, record.args[0]
                 state.setdefault('extraStages', {})[stage, kind, slot] = (ptr, offset)
                 continue
             append(record)
