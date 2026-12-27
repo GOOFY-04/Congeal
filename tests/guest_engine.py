@@ -500,6 +500,79 @@ def flag_loop(start):
     return struct.pack(f'<{len(words)}I', *words)
 
 
+def madd_pair(product=3, result=4, a=0, b=1, c=2, d=1, addend=None, sign=0):
+    addend = product if addend is None else addend
+    return [0x1E200800 | product | a << 5 | b << 16,
+            0x1F000000 | result | c << 5 | d << 16 | addend << 10 | sign]
+
+
+def madd_loop():
+    # Record both destinations per pair. Include source/destination overlap,
+    # an intervening read, an unrelated addend, a changed sign and a dependent
+    # multiplier. The last pair overwrites an input to each instruction.
+    pair = madd_pair()
+    words = [0xD51B4424, 0xACC10420, 0x3CC10422]
+    for ops in (pair, madd_pair(c=3), madd_pair(addend=0), madd_pair(sign=1 << 15),
+                [pair[0], 0x1E204064, madd_pair(c=4)[1]]):
+        words.extend([*ops, 0xAC811043])
+    words.extend([*madd_pair(1, 2, 0, 1, 2, 0), 0xAC810841, 0xD53B4423, 0xF8008443, 0xF1000400])
+    words.extend([0x54000001 | ((-len(words) & 0x7ffff) << 5), 0xD65F03C0])
+    return struct.pack(f'<{len(words)}I', *words)
+
+
+MADD_PROGRAM = struct.pack('<2I', *madd_pair(4, 5, 10, 9, 11, 9))*8 + bytes.fromhex(
+    '000400f1 e1fdff54 c0035fd6')
+
+
+def madd_limits(u, a, digest):
+    # Sample immediately inside and outside the finite fast path. Take a
+    # second product of the opposite sign for cancellation in the FMA.
+    uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+    uc.ctl_set_cpu_model(a.UC_CPU_ARM64_MAX)
+    uc.mem_map(0x10000, 0x1000, 5)
+    uc.mem_write(0x10000, struct.pack('<2I', *madd_pair(4, 5, 0, 1, 2, 3)))
+    edges = [0, 0x80000000, 0x2d7fffff, 0x2d800000, 0x2d800001,
+             0x5d7fffff, 0x5d800000, 0x5d800001, 0xdd800000]
+    for x in edges:
+        for y in edges:
+            for z in (x, x ^ 0x80000000, (x ^ 0x80000000) + 1):
+                uc.reg_write(a.UC_ARM64_REG_FPSR, 16)
+                for reg, value in enumerate((x, y, z, y)):
+                    uc.reg_write(a.UC_ARM64_REG_Q0+reg, value)
+                uc.emu_start(0x10000, 0x10008)
+                for reg in (a.UC_ARM64_REG_Q4, a.UC_ARM64_REG_Q5, a.UC_ARM64_REG_FPSR):
+                    digest.update(uc.reg_read(reg).to_bytes(16, 'little'))
+
+
+def madd_boundaries(u, a, digest):
+    for mode in ('stop', 'count', 'page', 'hook', 'normal'):
+        uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+        uc.ctl_set_cpu_model(a.UC_CPU_ARM64_MAX)
+        uc.mem_map(0x10000, 0x2000, 5)
+        base = 0x10ffc if mode == 'page' else 0x10000
+        uc.mem_write(base, MADD_PROGRAM[:8])
+        uc.reg_write(a.UC_ARM64_REG_FPSR, 16)
+        for reg, x in ((9, 2.), (10, 3.), (11, 5.)):
+            uc.reg_write(a.UC_ARM64_REG_Q0+reg, int.from_bytes(struct.pack('<4f', x, 1., 1., 1.), 'little'))
+
+        def snapshot(step):
+            expected = [(0, 0), (6, 0), (6, 16)][step]
+            for reg, value in zip((4, 5), expected, strict=True):
+                if uc.reg_read(a.UC_ARM64_REG_Q0+reg) != int.from_bytes(struct.pack('<f', value), 'little'):
+                    raise RuntimeError('invalid scalar multiply-add instruction boundary')
+            digest.update(bytes([step]))
+
+        if mode == 'hook':
+            uc.hook_add(u.UC_HOOK_CODE, lambda _, pc, size, data: snapshot((pc-base)//4))
+        if mode in ('stop', 'count'):
+            uc.emu_start(base, base+(4 if mode == 'stop' else 8), count=int(mode == 'count'))
+            snapshot(1)
+            uc.emu_start(base+4, base+8)
+        else:
+            uc.emu_start(base, base+8)
+        snapshot(2)
+
+
 def fp_loop():
     # FCMP/FCMPE (register and zero forms), followed by all four binary
     # and fused scalar arithmetic operations. Save every NZCV and Q result.
@@ -563,6 +636,8 @@ def check_host(directory, helper):
                 (vector_add(3, 1, 2), square(4, 3)), norm2(3, 4, 1, 2), norm2(3, 4, 1, 2)[:3],
                 (indexed(3, 1, 2, 0), indexed(4, 1, 2, 1, True))]
     programs.append(row_ops(1, 2, 1))
+    programs.append(tuple(madd_pair(3, 4, 1, 2, 2, 1)))
+    programs.append(tuple(madd_pair(3, 3, 1, 2, 1, 2)))
     programs.append((0x1E222020, 0x1E220430, 0x1E202028, 0x1E22042F))
     # Convert signed and unsigned W/X inputs with nonzero sticky host flags.
     programs.append((0x9280FFE5, 0x1EE200A3, 0x9EE200A3, 0xD2810005, 0x1EE300A3, 0x9EE300A3))
@@ -623,6 +698,8 @@ def exercise():
     for program in (DUAL, DISTANCE, HALF_PAIR):
         instruction_boundaries(u, a, digest, program)
     norm_boundaries(u, a, digest)
+    madd_boundaries(u, a, digest)
+    madd_limits(u, a, digest)
     row_boundaries(u, a, digest)
     half_edges(uc, a, digest)
     rng = random.Random(1771)
@@ -699,6 +776,9 @@ def exercise():
     uc.reg_write(a.UC_ARM64_REG_X10, -2048 & 0xffffffffffffffff)
     uc.reg_write(a.UC_ARM64_REG_X11, 255)
     half_conversion = sample(0, 0, h, f, 400000, 0x12900)
+    uc.mem_write(0x13200, madd_loop())
+    uc.mem_write(0x13300, MADD_PROGRAM)
+    madd_seconds = sample(0, 16, h, f, 1000000, 0x13300)
     uc.mem_write(0x12600, INT_SIMD_LOOP)
     uc.mem_write(0x12700, INT_SIMD_PROGRAM)
     small = [bytes(16), struct.pack('<4i', -12, 1, 16384, -2**24),
@@ -806,7 +886,7 @@ def exercise():
             if variant == 12:
                 loops = [(0x12800, flags) for flags in (0, 16)]
             if 4 <= variant <= 8:
-                loops.extend((addr, flags) for addr in (0x11b00, 0x11c00, 0x11e00, 0x12a00, 0x12c00, 0x12e00)
+                loops.extend((addr, flags) for addr in (0x11b00, 0x11c00, 0x11e00, 0x12a00, 0x12c00, 0x12e00, 0x13200)
                              for flags in (0, 16))
             for entry, status in loops:
                 uc.reg_write(a.UC_ARM64_REG_FPSR, 0)
@@ -828,6 +908,7 @@ def exercise():
     print(json.dumps(dict(samples=910+256+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
                           halfPairSeconds=round(half_pair_seconds, 4),
                           normSeconds=round(norm_seconds, 4),
+                          maddSeconds=round(madd_seconds, 4),
                           zeroSeconds=round(zero_seconds, 4),
                           distanceSeconds=round(distance_seconds, 4),
                           conversionSeconds=round(conversion_seconds, 4),
@@ -875,6 +956,7 @@ def compare(path):
     print(f'ARM64 integer to FP16, wheel {ref["halfConversionSeconds"]}, local {local["halfConversionSeconds"]}')
     print(f'ARM64 squared vectors, wheel {ref["distanceSeconds"]}, local {local["distanceSeconds"]}')
     print(f'ARM64 squared lengths, wheel {ref["normSeconds"]}, local {local["normSeconds"]}')
+    print(f'ARM64 FMUL/FMADD, wheel {ref["maddSeconds"]}, local {local["maddSeconds"]}')
     print(f'ARM64 branch loop seconds, wheel {ref["branchSeconds"]}, local callback {local["callbackSeconds"]}, '
           f'local selected {local["branchSeconds"]}, inline={local["inlineClock"]}')
 

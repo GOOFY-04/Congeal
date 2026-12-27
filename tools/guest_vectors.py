@@ -271,6 +271,9 @@ def patch(root):
     TCGOp *congeal_quad, *congeal_quad_end, *congeal_quad_call;
     TCGOp *congeal_reduce_data, *congeal_reduce_tail;
     TCGOp *congeal_half_call;
+    TCGOp *congeal_mul_start, *congeal_mul_end;
+    uint32_t congeal_mul_code;
+    target_ulong congeal_mul_pc;
     uint32_t congeal_half_code;
     uint32_t congeal_sum_code;''')
     t = insert(t, 'aarch64_tr_init_disas_context', '    dc->aarch64 = 1;', '''
@@ -279,6 +282,7 @@ def patch(root):
     dc->congeal_quad = dc->congeal_quad_end = dc->congeal_quad_call = NULL;
     dc->congeal_sum_call = NULL;
     dc->congeal_half_call = NULL;
+    dc->congeal_mul_start = dc->congeal_mul_end = NULL;
     dc->congeal_reduce_data = dc->congeal_reduce_tail = NULL;''')
     if ctx.count('congeal_end') != 1:
         raise SystemExit('unexpected translation context layout')
@@ -322,6 +326,7 @@ def patch(root):
     h += 'DEF_HELPER_FLAGS_3(congeal_rows_s, TCG_CALL_NO_RWG, void, env, i64, i64)\n'
     h += 'DEF_HELPER_FLAGS_2(congeal_sum_s, TCG_CALL_NO_RWG, void, env, i64)\n'
     h += 'DEF_HELPER_FLAGS_2(congeal_length_s, TCG_CALL_NO_RWG, void, env, i64)\n'
+    h += 'DEF_HELPER_FLAGS_2(congeal_madd_pair_s, TCG_CALL_NO_RWG, void, env, i64)\n'
     h += 'DEF_HELPER_FLAGS_3(congeal_frint_s, TCG_CALL_NO_RWG, f32, f32, ptr, i32)\n'
     h += 'DEF_HELPER_FLAGS_4(congeal_cvt_w_s, TCG_CALL_NO_RWG, i32, f32, ptr, i32, i32)\n'
     # FCVT with an explicit mode need not write the shared FPCR state.
@@ -573,8 +578,41 @@ static bool congeal_join_index(DisasContext *s, TCGContext *tcg_ctx)
             return;
         }
     }''')
+    # Keep the ordinary scalar multiply unless the next decoded instruction
+    # consumes it. No speculative instruction fetch, no hook or memory access
+    # between the retained instruction markers, no change to block lengths.
+    t = insert(t, 'disas_fp_2src', '        handle_fp_2src_single(s, opcode, rd, rn, rm);',
+               '''        TCGContext *tcg_ctx = s->uc->tcg_ctx;
+        if (!opcode && !s->base.singlestep_enabled && !s->ss_active &&
+            !HOOK_EXISTS(s->uc, UC_HOOK_CODE) && !HOOK_EXISTS(s->uc, UC_HOOK_TCG_OPCODE) &&
+            tcg_last_op(tcg_ctx) == s->insn_start) {
+            s->congeal_mul_start = s->insn_start;
+            s->congeal_mul_pc = s->pc_curr;
+            s->congeal_mul_code = rd | rn << 5 | rm << 10;
+            handle_fp_2src_single(s, opcode, rd, rn, rm);
+            s->congeal_mul_end = tcg_last_op(tcg_ctx);
+            return;
+        }''')
     t = insert(t, 'disas_fp_3src', '        handle_fp_3src_single(s, o0, o1, rd, rn, rm, ra);',
                '''        TCGContext *tcg_ctx = s->uc->tcg_ctx;
+        if (!o0 && !o1 && rn != ra && rm != ra && s->congeal_mul_start &&
+            s->pc_curr == s->congeal_mul_pc + 4 && (s->congeal_mul_code & 31) == ra &&
+            tcg_last_op(tcg_ctx) == s->insn_start &&
+            QTAILQ_PREV(s->insn_start, link) == s->congeal_mul_end) {
+            /* Only operations from the non-faulting scalar FMUL are here.
+             * Its instruction-local temporaries have already been freed. */
+            TCGOp *last;
+            while ((last = QTAILQ_PREV(s->insn_start, link)) != s->congeal_mul_start) {
+                tcg_op_remove(tcg_ctx, last);
+            }
+            s->congeal_mul_start = NULL;
+            uint64_t code = s->congeal_mul_code | (rd << 15) | (rn << 20) | (rm << 25) |
+                            ((uint64_t)vec_full_reg_size(s) << 30);
+            TCGv_i64 info = tcg_const_i64(tcg_ctx, code);
+            gen_helper_congeal_madd_pair_s(tcg_ctx, tcg_ctx->cpu_env, info);
+            tcg_temp_free_i64(tcg_ctx, info);
+            return;
+        }
         if (!o0 && !o1 && rd == ra && rn == rm && s->congeal_reduce_data &&
             tcg_last_op(tcg_ctx) == s->insn_start &&
             QTAILQ_PREV(s->insn_start, link) == s->congeal_reduce_tail) {
@@ -596,6 +634,7 @@ static bool congeal_join_index(DisasContext *s, TCGContext *tcg_ctx)
     v += '\n' + Path(__file__).with_name('guest-index.inc').read_text(encoding='utf-8')
     v += '\n' + Path(__file__).with_name('guest-half.inc').read_text(encoding='utf-8')
     v += '\n' + Path(__file__).with_name('guest-sum.inc').read_text(encoding='utf-8')
+    v += '\n' + Path(__file__).with_name('guest-madd.inc').read_text(encoding='utf-8')
     # Only replace the selected helpers. The original FP32-to-integer
     # function for an explicitly specified rounding mode is still needed.
     for name in ('min', 'max', 'minnum', 'maxnum'):
