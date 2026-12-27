@@ -246,6 +246,10 @@ def verify_saved(opts):
           and worker['pipelineFailures'] == 0 and worker['computePipelines'] and worker['textureViews'],
           'wrong Metal bridge or ARM64 program')
     check_shaders(opts, execution, worker)
+    if 'nativeNilArcCalls' in worker:
+        nil = worker['nativeNilArcCalls']
+        check(type(nil) is int and 0 <= nil <= worker['nativeObjCCalls']
+              and (worker['nativeImports'] or not nil), 'invalid native nil ARC count')
     if getattr(opts, 'engine', None):
         check(execution.get('engineSha256') == hashlib.sha256((opts.engine/'unicorn.dll').read_bytes()).hexdigest(),
               'engine directory does not match report')
@@ -274,7 +278,8 @@ def verify_saved(opts):
     if any('batchedIndirectDraws' in mark for mark in (start, finish, worker)):
         start_n, end_n, total = [mark.get('batchedIndirectDraws') for mark in (start, finish, worker)]
         check(all(type(n) is int for n in (start_n, end_n, total))
-              and 0 <= start_n <= end_n <= total <= min(worker['nativeObjCCalls'], worker['draws'])
+              and 0 <= start_n <= end_n <= total <= worker['draws']
+              and total + worker.get('nativeNilArcCalls', 0) <= worker['nativeObjCCalls']
               and start_n <= start['draws'] and end_n-start_n <= work['indirectDraws']
               and total-end_n <= worker['draws']-finish['draws']
               and (worker['nativeImports'] or not total), 'inconsistent indirect draw batches')

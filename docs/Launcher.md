@@ -864,7 +864,7 @@ python -I -B tests/general_graphics.py --app '.\GravityMark_1.89.app' --native-i
 
 ### GravityMark with the requested MSL versions
 
-These offscreen runs used the Apple M3 system compiler for preparation only. The first seven used the same pinned libraries, ARM64 engine, Vulkan backend and RTX 4060 Laptop GPU. The sixth and seventh used an updated native import bridge. Each completed all six benchmark passes and returned 0. The Windows compiler was disabled at run time. The launcher accepted the requested MSL versions with no fallback and created 197 compute pipelines without any pipeline failures. The Vulkan pipeline cache was enabled.
+These offscreen runs used the Apple M3 system compiler for preparation only. The first seven used the same pinned libraries, ARM64 engine, Vulkan backend and RTX 4060 Laptop GPU. The sixth and seventh used an updated native import bridge. All ten runs completed all six benchmark passes and returned 0. The Windows compiler was disabled at run time. The launcher accepted the requested MSL versions with no fallback and created 197 compute pipelines without any pipeline failures. The Vulkan pipeline cache was enabled.
 
 | Revision | Points | FPS | Seconds | Loading | Scene frames | Draws | Dispatches | Backend (s) | GPU (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -876,8 +876,10 @@ These offscreen runs used the Apple M3 system compiler for preparation only. The
 | `913058e` | 677 | 4.0 | 167.9 | 294 | 676 | 8,995,633 | 116,262 | 54.967 | 49.483 |
 | `1f0bae9` | 666 | 4.0 | 167.7 | 294 | 665 | 8,894,386 | 114,370 | 54.393 | 49.061 |
 | `5d1d7b3` | 655 | 3.9 | 167.8 | 294 | 654 | 8,758,198 | 112,478 | 53.628 | 48.376 |
+| `043b889` | 905 | 5.4 | 167.5 | 295 | 904 | 11,822,146 | 155,478 | 55.526 | 49.400 |
+| `043b889` | 831 | 5.0 | 167.7 | 293 | 830 | 10,812,180 | 142,750 | 55.714 | 49.641 |
 
-The first run used guest block sampling and overlapped a separate compute test. Treat it as a functional check. The following six ran individually with sampling disabled. All seven requested the highest performance class on the same 16 logical processors. The third, fifth, sixth and seventh requested `--high-qos` and recorded `selected`. The two `499e487` runs differed only in that option. Every measured Vulkan batch returned timestamps. Every scene readback within each run had a distinct digest.
+The first run used guest block sampling and overlapped a separate compute test. Treat it as a functional check. The following nine ran individually with sampling disabled. All ten requested the highest performance class on the same 16 logical processors. The third and all runs from the fifth onward requested `--high-qos` and recorded `selected`. The two `499e487` runs differed only in that option. Every measured Vulkan batch returned timestamps. All scene images in each of the first nine runs had distinct readback digests.
 
 | Revision | HighQoS | First scene present (s) | Median interval (s) | Whole process (s) |
 | --- | --- | ---: | ---: | ---: |
@@ -888,10 +890,14 @@ The first run used guest block sampling and overlapped a separate compute test. 
 | `913058e` | selected | 19.820 | 0.220 | 252.719 |
 | `1f0bae9` | selected | 20.711 | 0.223 | 253.094 |
 | `5d1d7b3` | selected | 21.387 | 0.224 | 257.937 |
+| `043b889` | selected | 19.843 | 0.162 | 253.062 |
+| `043b889` | selected | 21.820 | 0.175 | 261.328 |
 
 With `--native-imports`, the bridge can collect consecutive indirect offsets after a checked Objective-C send. The 677-point pass collected 8,984,482 of 8,992,914 indirect draws this way. The 666-point PowerShell repeat collected 8,883,399 of 8,891,713. Both kept every Metal draw in the command stream. Compared with the 423-point pass, the application scores increased by 60% and 57% while the time to the first scene stayed near 20 seconds. These scores include CPU emulation and synchronous readback. A [separate sparse pixel test](Differential.md) compares both indirect forms with the same program running on Apple Silicon.
 
 The eighth run used an updated vector engine and the backend with dynamic vertex stride support. It kept the same MSL manifest, bridge and thread preferences. All 654 scene images had distinct readback hashes. It batched 8,747,394 of 8,755,569 indirect draws. This run scored slightly below both previous batched runs, so it offers no evidence of a speedup from the engine update.
+
+Runs nine and ten kept the eighth run's engine, backend and thread preferences. The updated bridge handled 12,228,868 and 11,232,267 nil retain or release calls in registers over the whole process. During scoring it collected offsets for 11,807,431 and 10,798,697 indirect draws. The scores rose 38% and 27% relative to run eight. All 2,714 and 2,492 measured Vulkan batches returned timestamps. The repeat had 829 unique readback digests across 830 frames. Frames 210 and 372 had identical bytes and dark interiors at pass changes. These observations include all frames, including transitions.
 
 The first interval includes scene setup after the benchmark starts. The process time includes startup and teardown. The measured GPU time sums timestamps for different numbers of frames. The difference between the two CPU settings on this host can affect the benchmark score substantially. These runs cannot isolate an effect of the shader language version. Some highlights remain bright. Visual parity still needs a matching native Metal frame.
 

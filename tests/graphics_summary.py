@@ -47,8 +47,10 @@ def measured(row):
     check(0 < counts['indirectDraws'] <= counts['draws'] and 0 < counts['mrtDraws'] <= counts['draws']
           and 4 <= counts['maxColors'] <= 8 and min(counts['depthPasses'], counts['computeBarriers'],
                                                     counts['dispatches']) > 0, 'incomplete scene')
-    check(counts.get('batchedIndirectDraws', 0) <= min(counts['indirectDraws'], row.get('nativeObjCCalls', 0)),
-          'too many batched draws')
+    nil = row.get('nativeNilArcCalls', 0)
+    batched = counts.get('batchedIndirectDraws', 0)
+    check(type(nil) is int and nil >= 0 and batched <= counts['indirectDraws']
+          and nil + batched <= row.get('nativeObjCCalls', 0), 'inconsistent native Objective-C counts')
     timing = row['timing']
     check(timing['intervals'] == counts['scenePresents'] + 1
           and timing['timestamps'] == timing['intervals'] + 1 and timing['passIndices'] == list(range(6))
@@ -99,7 +101,7 @@ def summarize(summary, execution, work, description, revision):
         (summary, 'score fps benchmarkSeconds exitCode inputUnchanged startupVerified verifiedArm64CodePages '
                   'executionSha256 timesSha256 sceneOrdinal'),
         (execution, 'engineSha256 backendSha256 nativeImportsSha256 highQoS'),
-        (process, 'presents nativeAllocatorCalls nativeObjCCalls computePipelines textureViews '
+        (process, 'presents nativeAllocatorCalls nativeObjCCalls nativeNilArcCalls computePipelines textureViews '
                   'pipelineFailures acceptedLibraries mslRequests mslVersions versionFallbacks')):
         row.update({key: src[key] for key in fields.split() if key in src})
     row['mslCeiling'] = '2.3'
