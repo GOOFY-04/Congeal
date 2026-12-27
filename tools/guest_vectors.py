@@ -204,9 +204,8 @@ static inline unsigned int tb_jmp_cache_hash_func(struct uc_struct *uc, target_u
         raise SystemExit('unexpected jump cache layout')
     cpu.write_text(c, encoding='utf-8', newline='\n')
     index.write_text(t, encoding='utf-8', newline='\n')
-    # For ordinary AArch64 targets cpu_get_tb_cpu_state only returns pc,
-    # zero cs_base and cached hflags. Fall back for every dynamic addition,
-    # including branch types, software step and debugging configurations.
+    # Recreate the ordinary AArch64 key including BTI's dynamic BTYPE.
+    # Keep the upstream state builder for stepping, debugging and AArch32.
     # Keep the original hash and all flags, trace and invalidation checks.
     lookup = root/'qemu/include/exec/tb-lookup.h'
     read(root/'qemu/target/arm/helper.c', '32a143847f3ced51dbe88533910b3fcddbcbd5919a5a28e26a323d30e4f339c0')
@@ -216,11 +215,13 @@ static inline unsigned int tb_jmp_cache_hash_func(struct uc_struct *uc, target_u
         raise SystemExit('unexpected target key layout')
     tb = tb.replace(anchor, '''#if defined(TARGET_AARCH64) && !defined(CONFIG_DEBUG_TCG)
     if (likely(FIELD_EX32(env->hflags, TBFLAG_ANY, AARCH64_STATE) &&
-               !FIELD_EX32(env->hflags, TBFLAG_ANY, SS_ACTIVE) &&
-               !FIELD_EX32(env->hflags, TBFLAG_A64, BTYPE) && !env->btype)) {
+               !FIELD_EX32(env->hflags, TBFLAG_ANY, SS_ACTIVE))) {
         *pc = env->pc;
         *cs_base = 0;
         *flags = env->hflags;
+        if (cpu_isar_feature(aa64_bti, env_archcpu(env))) {
+            FIELD_DP32(*flags, TBFLAG_A64, BTYPE, env->btype, *flags);
+        }
     } else
 #endif
     {
@@ -396,8 +397,50 @@ def patch(root):
     # original exception machinery observes the same next PC and syndrome.
     op_helper = root/'op_helper.c'
     op = read(op_helper, '7034de6c7f50181b33604e91dbbb42b07a5de3169c70bc585c3250a34dc3219c')
+    # A direct cross-page branch has a constant destination. Cache only its
+    # bucket number. The table entry itself must be reloaded after every
+    # branch since a write, remap or eviction may have invalidated the TB.
+    t = t.replace('#include "exec/gen-icount.h"', '''#include "exec/gen-icount.h"
+#include "exec/tb-hash.h"''')
+    anchor = '            tcg_gen_lookup_and_goto_ptr(tcg_ctx);'
+    start = t.index('static inline void gen_goto_tb(')
+    stop = t.index('void unallocated_encoding', start)
+    if t.count(anchor, start, stop) != 1:
+        raise SystemExit('unexpected fixed branch fallback')
+    at = t.index(anchor, start, stop)
+    t = t[:at] + '''#if TCG_TARGET_HAS_goto_ptr && !defined(CONFIG_DEBUG_TCG)
+            TCGv_ptr target = tcg_temp_new_ptr(tcg_ctx);
+            TCGv_i32 bucket = tcg_const_i32(tcg_ctx, tb_jmp_cache_hash_func(s->uc, dest));
+            gen_helper_congeal_fixed_target(tcg_ctx, target, tcg_ctx->cpu_env, bucket);
+            tcg_gen_op1i(tcg_ctx, INDEX_op_goto_ptr, tcgv_ptr_arg(tcg_ctx, target));
+            tcg_temp_free_i32(tcg_ctx, bucket);
+            tcg_temp_free_ptr(tcg_ctx, target);
+#else
+            tcg_gen_lookup_and_goto_ptr(tcg_ctx);
+#endif''' + t[at+len(anchor):]
+    h += '\nDEF_HELPER_FLAGS_2(congeal_fixed_target, TCG_CALL_NO_WG_SE, ptr, env, i32)\n'
     op += '''
 #include <uc_priv.h>
+#include "exec/tb-lookup.h"
+
+void *HELPER(congeal_fixed_target)(CPUARMState *env, uint32_t bucket)
+{
+    CPUState *cpu = env_cpu(env);
+    TranslationBlock *tb = cpu->tb_jmp_cache[bucket];
+    uint32_t flags = env->hflags;
+    if (likely(tb && tb->pc == env->pc && tb->cs_base == 0 &&
+               FIELD_EX32(flags, TBFLAG_ANY, AARCH64_STATE) &&
+               !FIELD_EX32(flags, TBFLAG_ANY, SS_ACTIVE) &&
+               !FIELD_EX32(flags, TBFLAG_A64, BTYPE) && !env->btype &&
+               tb->flags == flags &&
+               tb->trace_vcpu_dstate == *cpu->trace_dstate &&
+               (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) ==
+                 ((curr_cflags() & ~CF_CLUSTER_MASK) |
+                  ((uint32_t)cpu->cluster_index << CF_CLUSTER_SHIFT)))) {
+        return tb->tc.ptr;
+    }
+    return HELPER(lookup_tb_ptr)(env);
+}
 
 void HELPER(congeal_import)(CPUARMState *env, uint32_t syndrome, uint32_t target_el)
 {

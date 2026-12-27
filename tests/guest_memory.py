@@ -447,6 +447,58 @@ def branch_state(record):
                 record('branch-context', row)
 
 
+def fixed_targets(record):
+    """A cross-page BL must notice target eviction, faults, stops and remaps."""
+    for page in (1024, 4096):
+        for big in (False, True):
+            uc = machine(page, big)
+            uc.mem_map(DATA, page, 5)
+            branch = 0x94000000 | ((DATA-CODE)//4)
+            uc.mem_write(CODE, struct.pack('<3I', branch, 0x91000400, 0x14000001))
+
+            def target(value):
+                uc.mem_write(DATA, struct.pack('<2I', 0x91000000 | (value<<10), 0xd65f03c0))
+
+            def execute(value):
+                uc.reg_write(reg(0), 10)
+                if run(uc, CODE, 3) or uc.reg_read(reg(0)) != value+11:
+                    raise RuntimeError('stale fixed call target')
+                record('fixed-target', [page, big, value, uc.reg_read(a.UC_ARM64_REG_LR)])
+
+            target(3)
+            for i in range(48):
+                if i % 4 == 0:
+                    target(i+4)
+                    uc.ctl_remove_cache(DATA, DATA+8)
+                execute((i//4)*4 + 4)
+            uc.mem_unmap(DATA, page)
+            if run(uc, CODE, 3) != u.UC_ERR_FETCH_UNMAPPED or uc.reg_read(a.UC_ARM64_REG_PC) != DATA:
+                raise RuntimeError('fixed call did not fault on unmapped page')
+            uc.mem_map(DATA, page, 5)
+            target(29)
+            execute(29)
+            visits = []
+
+            def observe(engine, pc, size, _):
+                visits.append(pc)
+                if pc == DATA:
+                    engine.emu_stop()
+
+            hook = uc.hook_add(u.UC_HOOK_CODE, observe)
+            uc.ctl_remove_cache(CODE, CODE+12)
+            uc.ctl_remove_cache(DATA, DATA+8)
+            uc.reg_write(reg(0), 100)
+            if run(uc, CODE, 3) or visits != [CODE, DATA] or uc.reg_read(reg(0)) != 100:
+                raise RuntimeError('missed stop before fixed target')
+            uc.hook_del(hook)
+            uc.ctl_remove_cache(CODE, CODE+12)
+            uc.ctl_remove_cache(DATA, DATA+8)
+            uc.emu_start(CODE, CODE+12, count=1)
+            if uc.reg_read(a.UC_ARM64_REG_PC) != DATA:
+                raise RuntimeError('wrong fixed branch single-step PC')
+            record('fixed-observer', [page, big, visits, uc.reg_read(reg(0))])
+
+
 def jump_targets(record):
     """Exercise indirect calls and returns with repeated low address bits."""
     for page in (1024, 4096):
@@ -514,6 +566,7 @@ def exercise(local):
         ordinary(record, *config)
     scalar(record)
     jump_targets(record)
+    fixed_targets(record)
     branch_state(record)
     exit_positions(record)
     mixed_width(record)
