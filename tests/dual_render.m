@@ -18,7 +18,48 @@ static const char vertexSource[] =
     "Out o; o.p = float4(v.xy.x * 0.5 - 0.5 + j, v.xy.y, 0, 1); "
     "o.flags = float2(float(__METAL_VERSION__ == 300), float(j)); return o; }\n";
 
-int main(void) {
+// One distinct pixel per command, including deliberate gaps. The first
+// half uses ordinary indirect draws, the second uses baseVertex, a
+// nonzero indexStart and a nonzero index buffer offset.
+static int pixelsIndirect(id<MTLDevice> device, id<MTLRenderCommandEncoder> enc) {
+    enum { count = 1024, pitch = 32 };
+    const uint16_t elements[] = {3, 2, 0, 1, 2, 3};
+    id<MTLBuffer> indices = [device newBufferWithBytes:elements length:sizeof elements
+                                               options:MTLResourceStorageModeShared];
+    id<MTLBuffer> vertices = [device newBufferWithLength:count*8*sizeof(float)
+                                                 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> commands = [device newBufferWithLength:(2*count+1)*pitch
+                                                 options:MTLResourceStorageModeShared];
+    if (!indices || !vertices || !commands) return 17;
+    float *xy = vertices.contents;
+    unsigned char *args = commands.contents;
+    for (unsigned i = 0; i < count; ++i) {
+        const float x = (int)(i & 31) / 16.f - 1.f;
+        const float y = 1.f - (int)(i >> 5) / 16.f;
+        const float quad[] = {x, y, x+1.f/16, y, x, y-1.f/16, x+1.f/16, y-1.f/16};
+        for (unsigned k = 0; k < 8; ++k) xy[8*i+k] = quad[k];
+        unsigned slot = (i*173u+97u) & (count-1);
+        MTLDrawPrimitivesIndirectArguments *left = (void *)(args + (1+slot)*pitch);
+        *left = (MTLDrawPrimitivesIndirectArguments){4, i%7 != 2, i*4, 0};
+        MTLDrawIndexedPrimitivesIndirectArguments *right = (void *)(args + (count+1+slot)*pitch);
+        *right = (MTLDrawIndexedPrimitivesIndirectArguments){4, i%11 != 3, 1, (int)(i*4), 1};
+    }
+    [enc setVertexBuffer:vertices offset:0 atIndex:1];
+    for (unsigned i = 0; i < count; ++i)
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip indirectBuffer:commands
+       indirectBufferOffset:(1+((i*37u+9u) & (count-1)))*pitch];
+    for (unsigned i = 0; i < count; ++i)
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangleStrip indexType:MTLIndexTypeUInt16
+                       indexBuffer:indices indexBufferOffset:2 indirectBuffer:commands
+              indirectBufferOffset:(count+1+((i*13u+81u) & (count-1)))*pitch];
+    [indices release];
+    [vertices release];
+    [commands release];
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const int indirect = argc == 2 && argv[1][0] == 'i';
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) return 10;
@@ -63,8 +104,13 @@ int main(void) {
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
         const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
         [enc setRenderPipelineState:state];
-        [enc setVertexBytes:quad length:sizeof quad atIndex:1];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:2];
+        if (indirect) {
+            int status = pixelsIndirect(device, enc);
+            if (status) return status;
+        } else {
+            [enc setVertexBytes:quad length:sizeof quad atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:2];
+        }
         [enc endEncoding];
         [cmd commit]; [cmd waitUntilCompleted];
         if (cmd.status != MTLCommandBufferStatusCompleted) return 15;

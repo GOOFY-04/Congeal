@@ -30,6 +30,18 @@ class RenderChecks(unittest.TestCase):
         self.assertEqual(current[1::4], (bytes(32)+bytes([255])*32)*32)
         self.assertEqual(current[3::4], bytes([255])*1024+bytes(1024))
 
+    def test_indexed_and_plain_gaps(self):
+        old, current = (render.reference(mode, True) for mode in (False, True))
+        left = set(range(2, 1024, 7))
+        right = set(range(3, 1024, 11))
+        for i in range(2048):
+            x, y = i % 64, i // 64
+            cleared = y*32 + x%32 in (left if x < 32 else right)
+            for dialect, pixels in ((0, old), (255, current)):
+                expected = (0, 255, 255, 255) if cleared else (dialect, 255*(x >= 32), dialect, 255*(y < 16))
+                self.assertEqual(tuple(pixels[i*4:i*4+4]), expected)
+        self.assertEqual(current[::4].count(0), len(left)+len(right))
+
     def test_pin_before_remote_compilation(self):
         from unittest.mock import patch
         from metal_requests import Capture

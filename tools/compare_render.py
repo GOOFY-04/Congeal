@@ -20,12 +20,20 @@ from metal_requests import read_requests  # noqa: E402
 PIN = 'cc5d820becd3d5b64ebba1e58b8ab2021b3bf9df70fefdb8c3511420a63047a6'
 
 
-def reference(msl3):
+def reference(msl3, indirect=False):
     # Blue and red independently check the fragment and vertex dialects.
     # The instance ID determines green. Fragment position determines alpha.
     flag = 255 if msl3 else 0
-    return b''.join(bytes((flag, 255*(x >= 32), flag, 255*(y < 16)))
-                    for y in range(32) for x in range(64))
+    pixels = bytearray()
+    for y in range(32):
+        for x in range(64):
+            index = 32*y + x % 32
+            skip = index % 7 == 2 if x < 32 else index % 11 == 3
+            if indirect and skip:
+                pixels.extend((0, 255, 255, 255))  # yellow BGRA clear
+            else:
+                pixels.extend((flag, 255*(x >= 32), flag, 255*(y < 16)))
+    return bytes(pixels)
 
 
 def validate_pair(index, meta):
@@ -60,7 +68,10 @@ def launch(directory, args, original, archive=None):
                         '--manifest-sha256', archive['sha256']])
     else:
         command.extend(['--msl23', '--capture-msl', str(directory/'requests')])
-    run = subprocess.run([*command, str(guest)], capture_output=True, timeout=args.timeout+20, env=env)
+    tail = [str(guest)]
+    if args.indirect:
+        tail.extend(('--', 'i'))
+    run = subprocess.run([*command, *tail], capture_output=True, timeout=args.timeout+20, env=env)
     require(run.returncode == 0 and guest.read_bytes() == original, 'guest exit or executable changed')
     info = json.loads(report.read_bytes())
     require(info['status'] == 'guest-exited' and info['exitCode'] == 0 and info['backend'] == 'Vulkan'
@@ -74,19 +85,23 @@ def launch(directory, args, original, archive=None):
             and proc['outputBytes'] == len(run.stdout) == 8192 and not proc['pipelineFailures']
             and proc['mslRequests'] == proc['acceptedLibraries'] == proc['distinctSources'] == 2
             and not proc['manifestMisses'] and not proc['diskCacheHits']
-            and proc['draws'] == proc['submissions'] == proc['backendBatches'] == 1,
+            and proc['draws'] == (2048 if args.indirect else 1)
+            and proc['submissions'] == proc['backendBatches'] == 1,
             'unexpected guest output or render setup')
     require(proc['mslVersions'] == {('3.0' if archive else '2.3'): 2}
             and proc['manifestHits'] == (2 if archive else 0) and proc['versionFallbacks'] == (0 if archive else 2)
             and info.get('metalManifestSha256') == (archive['sha256'] if archive else None),
             'wrong shader language or compiler')
-    require(run.stdout == reference(bool(archive)), 'incorrect BGRA pixels')
+    batches = proc['batchedIndirectDraws']
+    require(type(batches) is int and (0 < batches <= 2046 if args.indirect and args.native_imports else batches == 0),
+            'unexpected batched indirect draws')
+    require(run.stdout == reference(bool(archive), args.indirect), 'incorrect BGRA pixels')
     return info, run.stdout
 
 
 def run(args):
-    model, source_hash, binary, apple = native(args.host, args.timeout, render=True)
-    require(apple == reference(True), 'unexpected native pixels')
+    model, source_hash, binary, apple = native(args.host, args.timeout, render=True, indirect=args.indirect)
+    require(apple == reference(True, args.indirect), 'unexpected native pixels')
     with tempfile.TemporaryDirectory(dir=ROOT/'target') as tmp:
         root = Path(tmp)
         (root/'RenderProbe').write_bytes(binary)
@@ -103,7 +118,9 @@ def run(args):
             'different runtime or GPU')
     return dict(native=model, gpu=proc['device'], sourceSha256=source_hash, arm64Sha256=digest(binary),
                 engineSha256=second['engineSha256'], backendSha256=second['backendSha256'],
-                nativeImports=proc['nativeImports'], libraries=archive['libraries'], captureSha256=PIN,
+                nativeImports=proc['nativeImports'], nativeImportsSha256=second.get('nativeImportsSha256'),
+                draws=proc['draws'], batchedIndirectDraws=proc['batchedIndirectDraws'],
+                libraries=archive['libraries'], captureSha256=PIN,
                 archiveSha256=archive['sha256'], pixels=len(apple)//4, bgraSha256=digest(apple),
                 cappedBgraSha256=digest(capped), manifestHits=proc['manifestHits'],
                 versionFallbacks=proc['versionFallbacks'])
@@ -116,6 +133,7 @@ def main():
     p.add_argument('--engine', type=Path)
     p.add_argument('--backend', type=Path, default=ROOT/'target/release/reverse_molten.dll')
     p.add_argument('--native-imports', action='store_true')
+    p.add_argument('--indirect', action='store_true', help='encode 1024 draws of each indirect form')
     p.add_argument('--timeout', type=int, default=180)
     p.add_argument('--save', type=Path)
     args = p.parse_args()
@@ -128,7 +146,8 @@ def main():
         with args.save.open('x', encoding='utf8') as f:
             json.dump(result, f, indent=2)
             f.write('\n')
-    print('PASS', result['native'], 'and', result['gpu'], result['pixels'],
+    print('PASS', result['native'], 'and', result['gpu'], result['draws'], 'draws,',
+          result['batchedIndirectDraws'], 'batched,', result['pixels'],
           'identical pixels, two isolated MSL 3.0 libraries and a verified MSL 2.3 control')
 
 

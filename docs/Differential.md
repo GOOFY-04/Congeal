@@ -86,6 +86,12 @@ The compiler uses the observed pipeline pair to compile the fragment stage, then
 
 The BGRA8 target is 64 × 32. Blue and red encode the fragment and vertex MSL versions independently. Green distinguishes the two instances and alpha selects the upper half using fragment position. The test checks every pixel against a CPU reference, including the different 2.3 control. With the same ARM64 executable, the Apple M3, NVIDIA RTX 4060 Laptop GPU and Intel integrated graphics produced the same 8,192 bytes at MSL 3.0. The SHA-256 was `4de1c9b0066523af1597b0abb431eb6bb7c9dd61fc99378ef1ac0e12c3930bc4`. This covers two simple separate libraries and a specific vertex input layout.
 
+### Repeated indirect draws
+
+Add `--indirect` to the render commands to run 1,024 plain and 1,024 indexed indirect draws in one encoder. The fixture assigns each command a pixel and permutes argument offsets. Selected commands use zero instances so that the clear value must survive. The indexed half also uses an index buffer offset, a first index, a base vertex and a base instance. Both cases use the same shaders as the direct draw.
+
+The Apple M3, RTX 4060 Laptop GPU and Intel integrated graphics returned identical BGRA bytes for the same ARM64 program with MSL 3.0. The output SHA-256 was `c8dc0ceeb1ef37798c25fac01e68fd4466333c922104a3fadb8a3b8734bdb676`. With `--native-imports`, both Windows devices recorded 2,046 batched messages and two ordinary sends. The checker also requires the MSL 2.3 control to match its own expected pixels.
+
 ## Results
 
 On 2026-12-15 an Apple M3 and an NVIDIA GeForce RTX 4060 Laptop GPU passed 83 source-based checks. With the shared Xcode 16.4 MSL 3.0 library they passed all 89 checks. The shader returned 230 for MSL 2.3 and 300 for MSL 3.0. The 1920 × 1080 BGRA8 image SHA-256 was `fc2dd5f17c2c19387e8d5981b7a94eaed205aa3bbc073d39a0b4366cb7c1c6b1` on both devices in every run.
