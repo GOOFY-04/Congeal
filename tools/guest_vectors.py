@@ -204,6 +204,29 @@ static inline unsigned int tb_jmp_cache_hash_func(struct uc_struct *uc, target_u
         raise SystemExit('unexpected jump cache layout')
     cpu.write_text(c, encoding='utf-8', newline='\n')
     index.write_text(t, encoding='utf-8', newline='\n')
+    # For ordinary AArch64 targets cpu_get_tb_cpu_state only returns pc,
+    # zero cs_base and cached hflags. Fall back for every dynamic addition,
+    # including branch types, software step and debugging configurations.
+    # Keep the original hash and all flags, trace and invalidation checks.
+    lookup = root/'qemu/include/exec/tb-lookup.h'
+    read(root/'qemu/target/arm/helper.c', '32a143847f3ced51dbe88533910b3fcddbcbd5919a5a28e26a323d30e4f339c0')
+    tb = read(lookup, 'd42dbaf58b0a6e7618e5889a0819f1222914f1888143e7d91215569e8f8832e8')
+    anchor = '    cpu_get_tb_cpu_state(env, pc, cs_base, flags);'
+    if tb.count(anchor) != 1:
+        raise SystemExit('unexpected target key layout')
+    tb = tb.replace(anchor, '''#if defined(TARGET_AARCH64) && !defined(CONFIG_DEBUG_TCG)
+    if (likely(FIELD_EX32(env->hflags, TBFLAG_ANY, AARCH64_STATE) &&
+               !FIELD_EX32(env->hflags, TBFLAG_ANY, SS_ACTIVE) &&
+               !FIELD_EX32(env->hflags, TBFLAG_A64, BTYPE) && !env->btype)) {
+        *pc = env->pc;
+        *cs_base = 0;
+        *flags = env->hflags;
+    } else
+#endif
+    {
+        cpu_get_tb_cpu_state(env, pc, cs_base, flags);
+    }''')
+    lookup.write_text(tb, encoding='utf-8', newline='\n')
 
 
 def slice_clock(root):

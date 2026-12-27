@@ -416,6 +416,37 @@ def observer_changes(record):
         record('write-exec', [value])
 
 
+def branch_state(record):
+    """Cross-page BLR/RET with register changes and alternate CPU contexts."""
+    for page in (1024, 4096):
+        for big in (False, True):
+            uc = machine(page, big)
+            uc.mem_map(DATA, page*2, 5)
+            # BLR x3 / ADD x0, x0, x5 / B end. First instruction of
+            # each target is a BTI landing pad. Branch type need not be zero.
+            uc.mem_write(CODE, struct.pack('<3I', 0xD63F0060, 0x8B050000, 0x14000001))
+            for j in range(2):
+                uc.mem_write(DATA+j*page, struct.pack('<3I', 0xD503245F,
+                             0x91000000 | ((j+3) << 10), 0xD65F03C0))
+            contexts = []
+            for j in range(2):
+                uc.reg_write(reg(3), DATA+j*page)
+                uc.reg_write(reg(5), 31+j)
+                uc.reg_write(a.UC_ARM64_REG_NZCV, (3+j)<<28)
+                contexts.append(uc.context_save())
+            for k in range(96):
+                j = (k ^ k>>1) & 1
+                uc.context_restore(contexts[j])
+                uc.reg_write(reg(0), 400+k)
+                if run(uc, CODE, 3):
+                    raise RuntimeError('lost branch after context switch')
+                row = [uc.reg_read(r) for r in
+                       (reg(0), reg(5), a.UC_ARM64_REG_LR, a.UC_ARM64_REG_NZCV, a.UC_ARM64_REG_PC)]
+                if row != [434+k+2*j, 31+j, CODE+4, (3+j)<<28, CODE+12]:
+                    raise RuntimeError('wrong cached branch context')
+                record('branch-context', row)
+
+
 def jump_targets(record):
     """Exercise indirect calls and returns with repeated low address bits."""
     for page in (1024, 4096):
@@ -483,6 +514,7 @@ def exercise(local):
         ordinary(record, *config)
     scalar(record)
     jump_targets(record)
+    branch_state(record)
     exit_positions(record)
     mixed_width(record)
     for load in (True, False):
