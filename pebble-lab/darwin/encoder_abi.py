@@ -561,12 +561,15 @@ class EncoderABI:
                 self._hold(cmd,buf)
                 require(off<desc['length'],'compute buffer offset')
                 handle=vm.metal_abi.buffers[buf]['handle']
+            if gate := getattr(vm, 'native_gate', None):
+                # A range setter or nil unbind can bypass capture_encoder.
+                gate.bindings.valid_slots &= ~(1 << slot)
             state['buffers'][12,slot]=buf
             record=Record(op=12,slot=slot,a=handle)
             record.args[0]=off
             state['computeBindings'][slot]=record
             records.append(record)
-            if gate := getattr(vm, 'native_gate', None):
+            if gate:
                 gate.capture_encoder(cmd, state, op, buf, slot)
             return 0
         def resource(ptr,kind):
@@ -613,6 +616,8 @@ class EncoderABI:
             buf=ct.create_string_buffer(bytes(vm.uc.mem_read(p,n)))
             state['data'].append(buf)
             record=Record(op=13,slot=slot,data=ct.addressof(buf),length=n)
+            if gate := getattr(vm, 'native_gate', None):
+                gate.bindings.valid_slots &= ~(1 << slot)
             state['buffers'].pop((12,slot),None)
             state['computeBindings'][slot]=record
         elif op in ('setTexture:atIndex:','setSamplerState:atIndex:'):
@@ -1200,7 +1205,7 @@ class EncoderABI:
         obj = self.vm.objects.get(p)
         if not obj:
             return NotImplemented
-        kind, value, _ = obj
+        kind, value = obj[0], obj[1]
         if kind in (ENC,COMPUTE) and isinstance(value, int) and op not in (
                 'retain', 'release', 'autorelease', 'class', 'retainCount'):
             state = self.vm.handle(value, CMD)

@@ -167,6 +167,7 @@ def counters(vm):
         nativeStrongStores=vm.native_gate.ownership_counts()[2] if vm.native_gate else 0,
         batchedIndirectDraws=vm.native_gate.render_calls if vm.native_gate else 0,
         batchedRenderBindings=vm.native_gate.render_bindings if vm.native_gate else 0,
+        reusedBindingChecks=vm.native_gate.reused_bindings if vm.native_gate else 0,
         batchedComputeBindings=vm.native_gate.binding_calls if vm.native_gate else 0,
         batchedComputeDispatches=vm.native_gate.dispatch_calls if vm.native_gate else 0,
         batchedComputeBarriers=vm.native_gate.barrier_calls if vm.native_gate else 0,

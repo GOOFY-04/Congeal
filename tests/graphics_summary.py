@@ -80,6 +80,11 @@ def measured(row):
               and 2*(calls-first_calls) <= grouped-prefix
               and bool(first_calls) == bool(prefix) and bool(calls-first_calls) == bool(grouped-prefix),
               'invalid multi-draw totals')
+    if 'reusedBindingChecks' in counts or 'reusedBindingChecks' in row:
+        limit = sum(counts.get(k, 0) for k in
+                    ('batchedComputeBindings', 'batchedRenderBindings', 'batchedComputeDispatches'))
+        check(0 <= counts.get('firstFrameReusedBindingChecks', -1) <= counts.get('reusedBindingChecks', -1)
+              <= min(limit, row.get('reusedBindingChecks', -1)), 'invalid resource reuse count')
     if 'batchedRenderBindings' in counts or 'batchedRenderBindings' in row:
         check(0 <= counts.get('firstFrameBatchedRenderBindings', -1) <= counts.get('batchedRenderBindings', -1)
               <= row.get('batchedRenderBindings', -1), 'invalid render binding count')
@@ -143,7 +148,7 @@ def summarize(summary, execution, work, description, revision):
         (execution, 'engineSha256 backendSha256 nativeImportsSha256 highQoS'),
         (process, 'presents nativeAllocatorCalls nativeObjCCalls nativeNilArcCalls computePipelines textureViews '
                   'inlineImportCalls nativeResourceCalls nativeStrongStores batchedComputeBindings batchedRenderBindings '
-                  'batchedComputeDispatches batchedComputeBarriers directAllocatorCalls inlineAllocatorCalls '
+                  'batchedComputeDispatches batchedComputeBarriers reusedBindingChecks directAllocatorCalls inlineAllocatorCalls '
                   'pipelineFailures acceptedLibraries mslRequests mslVersions versionFallbacks')):
         row.update({key: src[key] for key in fields.split() if key in src})
     if 'inlineImportCalls' in process:

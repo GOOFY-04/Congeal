@@ -87,6 +87,20 @@ SECOND = (BIND_COMPUTE, BUF_B, 8, 3)
 THIRD = (BIND_COMPUTE, BUF_C, 151, 2)
 
 
+def bind_and_release(vm, calls):
+    # Keep the sends and a potential final release in the same translated slice.
+    code = []
+    for call in calls:
+        for reg, v in enumerate((RECEIVER, *call)):
+            code.append(0xD2800000 | ((v or 0) << 5) | reg)
+        code.append(0xD63F02C0)
+    code.extend((0xD2800000 | (BUF_A << 5), 0xD63F02E0, 0xD65F0300))
+    vm.code(2048, *code)
+    vm.uc.reg_write_batch([(X0+22, vm.stubs['_objc_msgSend']),
+                           (X0+23, vm.stubs['_objc_release']), (X0+24, RETURN)])
+    vm.scheduler.run(CODE+2048, RETURN, 60_000_000)
+
+
 def compute_fixture(native=True, retained=True):
     vm, state = fixture(native, retained, resources=True)
     vm.heap_size = 4096
@@ -260,7 +274,12 @@ class ComputeImports(unittest.TestCase):
         vm.objects[COMMAND][1] = new
         vm.encoder.active[COMMAND] = set()
         invoke(vm, (SECOND, FIRST))
-        self.assertEqual(vm.native_gate.binding_calls, 1)
+        # The checked first call arms the second. A new command still
+        # acquires a new reference for both previously validated objects.
+        self.assertEqual(vm.native_gate.binding_calls, 2)
+        self.assertEqual(vm.native_gate.reused_bindings, 1)
+        self.assertEqual(vm.native_gate.bindings.pending_count, 0)
+        self.assertFalse(vm.objects[BUF_A].slot.pending)
         self.assertEqual(vm.objects[BUF_A][2], 3)
         self.assertEqual(vm.encoder.active[COMMAND], {BUF_A, BUF_B})
         self.assertNotEqual(new['_bindingEpoch'], old['_bindingEpoch'])
@@ -270,6 +289,89 @@ class ComputeImports(unittest.TestCase):
         self.assertEqual(vm.objects[BUF_A].slot.binding_epoch, 0)
         with self.assertRaisesRegex(ValueError, 'compute buffer offset'):
             invoke(vm, (SECOND, (BIND_COMPUTE, BUF_A, 4, 0)))
+
+    def test_command_holds_precede_guest_release_and_survive_interleaving(self):
+        for native in (False, True):
+            vm, old = compute_fixture(native)
+            vm.abi.functions = set()
+            invoke(vm, (FIRST, SECOND))
+            new_cmd = COMMAND+0x3000
+            state = dict(old, records=[], buffers={}, computeBindings={})
+            state.pop('_bindingEpoch', None)
+            vm.objects[new_cmd] = [CMD, state, 1]
+            vm.objects[RECEIVER][1] = new_cmd
+            vm.encoder.active[new_cmd] = set()
+            bind_and_release(vm, (SECOND, FIRST, FIRST))
+            self.assertEqual(len(state['records']), 3)
+            self.assertEqual(vm.encoder.active[new_cmd], {BUF_A, BUF_B})
+            self.assertEqual((vm.objects[BUF_A][2], vm.objects[BUF_B][2]), (2, 3))
+            vm.objects[RECEIVER][1] = COMMAND
+            invoke(vm, (SECOND, FIRST))
+            self.assertEqual((vm.objects[BUF_A][2], vm.objects[BUF_B][2]), (2, 3))
+            vm.encoder._cancel(new_cmd)
+            self.assertEqual((vm.objects[BUF_A][2], vm.objects[BUF_B][2]), (1, 2))
+            if native:
+                self.assertGreaterEqual(vm.native_gate.reused_bindings, 1)
+                self.assertFalse(vm.objects[BUF_A].slot.pending)
+
+    def test_first_hold_is_visible_before_potential_last_release(self):
+        for native in (False, True):
+            vm, state = compute_fixture(native)
+            vm.abi.functions = set()
+            invoke(vm, (FIRST, SECOND))
+            vm.encoder._cancel(COMMAND)
+            self.assertEqual(vm.objects[BUF_A][2], 1)
+            state = dict(state, records=[], buffers={}, computeBindings={})
+            state.pop('_bindingEpoch', None)
+            vm.objects[COMMAND][1] = state
+            vm.encoder.active[COMMAND] = set()
+            bind_and_release(vm, (SECOND, FIRST))
+            self.assertEqual(len(state['records']), 2)
+            self.assertEqual(vm.objects[BUF_A][2], 1)
+            self.assertEqual(vm.encoder.active[COMMAND], {BUF_A, BUF_B})
+            if native:
+                self.assertEqual(vm.native_gate.reused_bindings, 1)
+                self.assertEqual(vm.native_gate.bindings.pending_count, 0)
+                self.assertFalse(vm.objects[BUF_A].slot.pending)
+
+    def test_previously_checked_token_cannot_cross_devices(self):
+        vm, old = compute_fixture()
+        invoke(vm, (FIRST,))
+        state = dict(old, device=2, records=[], buffers={}, computeBindings={})
+        state.pop('_bindingEpoch')
+        vm.objects[COMMAND][1] = state
+        vm.encoder.active[COMMAND] = set()
+        vm.objects[BUF_B][1]['device'] = 2
+        with self.assertRaisesRegex(ValueError, 'cross-device compute binding'):
+            invoke(vm, (SECOND, FIRST))
+        self.assertEqual(vm.encoder.active[COMMAND], {BUF_B})
+        self.assertEqual(len(state['records']), 1)
+        self.assertEqual(vm.native_gate.bindings.pending_count, 0)
+        self.assertEqual(vm.objects[BUF_A][2], 2)
+
+    def test_checked_offset_slots_do_not_survive_replacement(self):
+        for change in ('nil', 'inline', 'encoder', 'range'):
+            vm, state = mixed_fixture()
+            update = (UPDATE_COMPUTE, 16, 1)
+            invoke(vm, (FIRST, SECOND, update, (SET_PIPE, PIPE_A), update))
+            self.assertEqual(state['computeBindings'][1].args[0], 16)
+            self.assertGreater(vm.native_gate.binding_calls, 0)
+            if change == 'nil':
+                invoke(vm, ((BIND_COMPUTE, 0, 0, 1),))
+            elif change == 'inline':
+                vm.objc._selector_names[330] = 'setBytes:length:atIndex:'
+                state['data'] = []
+                invoke(vm, ((330, GRID, 8, 1),))
+            elif change == 'encoder':
+                state.update(computeBindings={}, buffers={})
+            else:
+                vm.objc._selector_names[330] = 'setBuffers:offsets:withRange:'
+                vm.uc.mem_write(GRID, bytes(16))
+                invoke(vm, ((330, GRID, GRID+8, 1, 1),))
+            n = len(state['records'])
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'compute buffer offset'):
+                invoke(vm, ((SET_PIPE, PIPE_A), update))
+            self.assertEqual(len(state['records']), n+1)
 
     def test_guest_overrides_borrowed_and_mutable_selectors(self):
         vm, state = compute_fixture()

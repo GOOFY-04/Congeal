@@ -29,7 +29,7 @@ typedef struct {
 // and clears slots. A hash collision never displaces a live object.
 enum { ARC_SLOTS = 16384 };
 typedef struct {
-    uint64_t token, refs, binding_epoch, length, binding_kind;
+    uint64_t token, refs, binding_epoch, length, binding_kind, device, pending;
 } Owner;
 typedef struct {
     Owner slots[ARC_SLOTS];
@@ -52,6 +52,7 @@ typedef struct {
     uint64_t receiver, epoch, selectors[OPS], buffers[SLOTS];
     uint64_t items[MAX_BINDINGS][9]; // operation, token, slot, offset or MTLSize values
     uint32_t used, limit, index, pipeline, valid_slots, render;
+    uint64_t device, pending_count, pending[MAX_BINDINGS];
 } BindingRun;
 
 typedef struct {
@@ -75,8 +76,8 @@ typedef struct {
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16464, "draw run ABI mismatch");
-_Static_assert(sizeof(BindingRun) == 5040, "binding run ABI mismatch");
-_Static_assert(sizeof(Ownership) == 655440, "Metal ownership ABI mismatch");
+_Static_assert(sizeof(BindingRun) == 5568, "binding run ABI mismatch");
+_Static_assert(sizeof(Ownership) == 917584, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(Gate) == 200 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128 };
@@ -103,7 +104,10 @@ static int count_arc(Gate *gate, Entry *entry, uint64_t *value)
     Owner *slot = owner(state, *value);
     if (!slot)
         return 0;
-    if ((entry->reg == 1 || entry->reg == 2) && slot->refs < UINT64_MAX) {
+    // While an encoder hold is pending, the logical count is either refs
+    // or refs+1. These operations commute with that hold in both cases:
+    // never overflow on a retain or cross the final decrement on release.
+    if ((entry->reg == 1 || entry->reg == 2) && slot->refs < UINT64_MAX - slot->pending) {
         ++slot->refs;
         if (entry->reg == 2)
             ++state->autoreleased;
@@ -133,7 +137,7 @@ static int store_strong(void *uc, Gate *gate)
         gate->read(uc, gate->x0 + 1, &token))
         return 0;
     Owner *next = owner(s, token);
-    if (!next || next->refs == UINT64_MAX || s->load(uc, address, &old, 8))
+    if (!next || next->refs >= UINT64_MAX - next->pending || s->load(uc, address, &old, 8))
         return 0;
     Owner *prev = owner(s, old);
     if (old && (!prev || (prev != next && prev->refs == 1)))
@@ -173,6 +177,19 @@ static Owner *held(Gate *gate, uint64_t token, unsigned kind)
     return s;
 }
 
+// A previous command may have validated the same immutable resource. Learn
+// only on a checked send, never from a token or descriptor supplied by a guest.
+// A new hold is pending until the next synchronous flush. An observable
+// reference-count read or a potentially final release always flushes it.
+static Owner *known(Gate *gate, uint64_t token, unsigned kind)
+{
+    Owner *s = owner(gate->ownership, token);
+    if (!s || !s->device || s->device != gate->bindings->device || s->binding_kind != kind ||
+        s->refs == UINT64_MAX)
+        return NULL;
+    return s;
+}
+
 // Read a short array only on an ordinary synchronous interrupt, never from
 // a translated block. The sender can reuse the storage after this message.
 static int words(void *uc, Gate *gate, uint64_t address, uint64_t *out, unsigned n)
@@ -199,10 +216,12 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     if (op == end)
         return 0;
     uint64_t *item = run->items[run->used], a = args[2], b = args[3], c = args[4];
-    Owner *buf;
+    Owner *buf, *binding = NULL;
+    if (run->pending_count >= MAX_BINDINGS)
+        return 0;
     switch (op) {
     case BUFFER:
-        buf = held(gate, a, BUFFER);
+        buf = binding = known(gate, a, BUFFER);
         if (!buf || c >= SLOTS || b >= buf->length)
             return 0;
         run->valid_slots |= 1u << c;
@@ -219,14 +238,14 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         item[3] = a;
         break;
     case PIPELINE:
-        if (!held(gate, a, PIPELINE))
+        if (!(binding = known(gate, a, PIPELINE)))
             return 0;
         run->pipeline = 1;
         item[1] = a;
         break;
     case TEXTURE:
     case SAMPLER:
-        if (b >= (op == TEXTURE ? 128 : 16) || !held(gate, a, op))
+        if (b >= (op == TEXTURE ? 128 : 16) || !(binding = known(gate, a, op)))
             return 0;
         item[1] = a;
         item[2] = b;
@@ -238,7 +257,7 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
             return 0;
         break;
     case INDIRECT:
-        buf = held(gate, a, BUFFER);
+        buf = binding = known(gate, a, BUFFER);
         if (!run->pipeline || !buf || (b & 3) || buf->length < 12 ||
             b > buf->length - 12 || !words(uc, gate, c, item + 4, 3))
             return 0;
@@ -259,7 +278,7 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     case FRAGMENT_BUFFER:
     case OBJECT_BUFFER:
     case MESH_BUFFER:
-        buf = held(gate, a, BUFFER);
+        buf = binding = known(gate, a, BUFFER);
         if (!buf || c >= SLOTS || b >= buf->length)
             return 0;
         item[1] = a;
@@ -271,7 +290,7 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     case VERTEX_SAMPLER:
     case FRAGMENT_SAMPLER: {
         unsigned kind = op <= FRAGMENT_TEXTURE ? TEXTURE : SAMPLER;
-        if (b >= (kind == TEXTURE ? 128 : 16) || !held(gate, a, kind))
+        if (b >= (kind == TEXTURE ? 128 : 16) || !(binding = known(gate, a, kind)))
             return 0;
         item[1] = a;
         item[2] = b;
@@ -284,6 +303,12 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         break;
     default:
         return 0;
+    }
+    // No changes to resource lifetime or epoch on a failed attempt.
+    if (binding && binding->binding_epoch != run->epoch) {
+        binding->binding_epoch = run->epoch;
+        binding->pending = 1;
+        run->pending[run->pending_count++] = binding->token;
     }
     item[0] = op;
     ++run->used;

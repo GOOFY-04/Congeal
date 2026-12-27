@@ -74,7 +74,8 @@ BUFFER, OFFSET, PIPELINE, TEXTURE, SAMPLER, GROUPS, THREADS, INDIRECT, BARRIER, 
 class BindingRun(ct.Structure):
     _fields_ = [('receiver', Q), ('epoch', Q), ('selectors', Q * len(ENCODER_OPS)), ('buffers', Q * 31),
                 ('items', Q * (MAX_BINDINGS * 9)), ('used', U), ('limit', U), ('index', U),
-                ('pipeline', U), ('valid_slots', U), ('render', U)]
+                ('pipeline', U), ('valid_slots', U), ('render', U),
+                ('device', Q), ('pending_count', Q), ('pending', Q * MAX_BINDINGS)]
 
 
 ARC_SLOTS = 16384
@@ -91,7 +92,8 @@ ARC_ONLY = 255
 
 
 class Owner(ct.Structure):
-    _fields_ = [('token', Q), ('refs', Q), ('binding_epoch', Q), ('length', Q), ('binding_kind', Q)]
+    _fields_ = [('token', Q), ('refs', Q), ('binding_epoch', Q), ('length', Q), ('binding_kind', Q),
+                ('device', Q), ('pending', Q)]
 
 
 class Ownership(ct.Structure):
@@ -143,6 +145,7 @@ class NativeResource:
         if self.slot is not None:
             self.detached = self.slot.refs
             self.slot.token = self.slot.refs = self.slot.binding_epoch = self.slot.length = 0
+            self.slot.device = self.slot.pending = 0
             self.slot = None
 
 
@@ -159,8 +162,8 @@ class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16464
-                and ct.sizeof(Gate) == 200 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 655440
-                and ct.sizeof(BindingRun) == 5040,
+                and ct.sizeof(Gate) == 200 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917584
+                and ct.sizeof(BindingRun) == 5568,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
@@ -174,7 +177,8 @@ class NativeGate:
         self.draw_context = self.message_index = None
         self.draws = DrawRun()
         self.bindings = BindingRun()
-        self.binding_context = None
+        self.binding_context = self.slot_owner = None
+        self.reused_bindings = 0
         self.binding_epoch = self.binding_calls = self.dispatch_calls = self.barrier_calls = 0
         self.services = {}
         self.handlers = {}
@@ -352,18 +356,23 @@ class NativeGate:
                 return
             self.binding_epoch += 1
             state['_bindingEpoch'] = epoch = self.binding_epoch
-        run.valid_slots = 0
+        bindings = None if render else state['computeBindings']
+        if self.slot_owner is not bindings or run.epoch != epoch or run.receiver != receiver:
+            self.slot_owner = bindings
+            run.valid_slots = 0
         if token:
             obj = vm.objects[token]
             if type(obj) is NativeResource and obj.slot is not None:
                 obj.slot.binding_epoch = epoch
+                obj.slot.device = state['device']
                 if obj.kind == 'MTLBuffer':
                     obj.slot.length = obj.data['length']
                     if code in (BUFFER, OFFSET) and slot < 31:
                         run.buffers[slot] = token
-                        run.valid_slots = 1 << slot
-        # Immutable selectors survive changes of command and encoder. The
-        # slot mask above covers only bindings checked during this run.
+                        run.valid_slots |= 1 << slot
+        # Slot identity belongs to this compute encoder, independent of
+        # command-wide holds. Any replacement invalidates its individual bit.
+        run.device = state['device']
         run.selectors[code] = selector
         run.receiver, run.index, run.epoch = receiver, index, epoch
         run.pipeline = int(bool(state['pipeline']))
@@ -381,6 +390,19 @@ class NativeGate:
             return
         from metal_abi import Record
         vm = self.vm
+        if run.pending_count:
+            # A synchronous service, a final release or the end of the slice
+            # drains new holds before observing the owner or its count.
+            pending = run.pending[:run.pending_count]
+            run.pending_count = 0
+            for token in pending:
+                obj = vm.objects[token]
+                require(type(obj) is NativeResource and obj.slot is not None and obj.slot.pending
+                        and obj.slot.binding_epoch == run.epoch and obj.data['device'] == state['device'],
+                        'stale retained binding')
+                obj.slot.pending = 0
+                vm.encoder._hold(cmd, token)
+            self.reused_bindings += len(pending)
         buffers = vm.metal_abi.buffers
         append = state['records'].append
         slots, bindings = state['buffers'], state.get('computeBindings')
