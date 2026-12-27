@@ -94,6 +94,26 @@ impl Context<'_> {
         None
     }
 
+    // Some AIR producers copy a pointer through a single i64 before using
+    // the resource. A second integer use would make its bit pattern visible.
+    fn handle_read(&self, load: InstId) -> Option<(InstId, TypeId)> {
+        let read = self.body.insts.get(load)?;
+        let output = if matches!(self.parts.types.get(read.ty)?, Type::Int(64)) {
+            let u = self.uses.get(load.index())?;
+            if u.count != 1 {
+                return None;
+            }
+            u.cast?
+        } else {
+            load
+        };
+        let ty = self.body.insts.get(output)?.ty;
+        let space = self.pointer(ty)?;
+        (matches!(space, AddrSpace::Device | AddrSpace::Constant)
+            && self.parts.data_layout.pointer(space.raw()).size_bits == 64)
+            .then_some((output, ty))
+    }
+
     fn choice(&self, load: InstId) -> Option<Choice> {
         let inst = |id| self.body.insts.get(id);
         let uses = |id: InstId| self.uses.get(id.index());
@@ -131,7 +151,7 @@ impl Context<'_> {
     fn selected(&self, load: InstId, select: InstId, projector: Option<InstId>) -> Option<Choice> {
         let inst = |id| self.body.insts.get(id);
         let uses = |id: InstId| self.uses.get(id.index());
-        let read = inst(load)?;
+        let (output, handle_ty) = self.handle_read(load)?;
         let K::Select { c, t, f, .. } = inst(select)?.kind else {
             return None;
         };
@@ -167,12 +187,7 @@ impl Context<'_> {
         let (class, 1, scalar_ty) = self.resource(handle)? else {
             return None;
         };
-        let space = self.pointer(ty)?;
-        if ty != scalar_ty
-            || space == AddrSpace::Thread
-            || class != self.array_class(array)?
-            || self.parts.data_layout.pointer(space.raw()).size_bits != 64
-        {
+        if ty != scalar_ty || ty != handle_ty || class != self.array_class(array)? {
             return None;
         }
         // The alloca and store must dominate the select. For an entry
@@ -184,20 +199,6 @@ impl Context<'_> {
         {
             return None;
         }
-        let output = if read.ty == ty {
-            load
-        } else {
-            // A modern frontend may copy the handle as a single word.
-            // Never reinterpret a word whose integer value can be observed.
-            if !matches!(self.parts.types.get(read.ty)?, Type::Int(64)) || uses(load)?.count != 1 {
-                return None;
-            }
-            let cast = uses(load)?.cast?;
-            if inst(cast)?.ty != ty {
-                return None;
-            }
-            cast
-        };
         Some(Choice {
             select,
             projector,

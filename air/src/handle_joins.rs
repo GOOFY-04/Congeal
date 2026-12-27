@@ -66,7 +66,7 @@ impl Context<'_> {
         (ty == scalar).then_some((class, val))
     }
 
-    fn join(&self, load: InstId) -> Option<(InstId, Option<InstId>, [Value; 2])> {
+    fn join(&self, load: InstId, ty: TypeId) -> Option<(InstId, Option<InstId>, [Value; 2])> {
         let inst = |i| self.body.insts.get(i);
         let read = inst(load)?;
         let K::Load {
@@ -80,12 +80,8 @@ impl Context<'_> {
         else {
             return None;
         };
-        let space = self.pointer(read.ty)?;
-        if !matches!(space, AddrSpace::Device | AddrSpace::Constant)
-            || self.parts.data_layout.pointer(space.raw()).size_bits != 64
-            || align?.bytes() < 8
-            || self.uses.get(addr.index())?.count != 1
-        {
+        let space = self.pointer(ty)?;
+        if align?.bytes() < 8 || self.uses.get(addr.index())?.count != 1 {
             return None;
         }
         let (phi, projector) = match &inst(addr)?.kind {
@@ -117,7 +113,7 @@ impl Context<'_> {
         let mut values = [Value::Inst(phi); 2];
         for ((v, pred), dst) in incoming.iter().zip(&mut values) {
             let Value::Inst(id) = *v else { return None };
-            let (kind, val) = if let Some(saved) = self.saved(id, *pred, read.ty) {
+            let (kind, val) = if let Some(saved) = self.saved(id, *pred, ty) {
                 saved
             } else {
                 // Only read a descriptor array on a dedicated incoming edge.
@@ -134,7 +130,12 @@ impl Context<'_> {
                 };
                 (resource, *v)
             };
-            if class.replace(kind).is_some_and(|old| old != kind) {
+            if !matches!(
+                (kind, space),
+                (AbiHandle::Texture(_), AddrSpace::Device)
+                    | (AbiHandle::Sampler, AddrSpace::Constant)
+            ) || class.replace(kind).is_some_and(|old| old != kind)
+            {
                 return None;
             }
             *dst = val;
@@ -184,7 +185,7 @@ fn promote_joins(
         // array bases before indexing. Only split a single-use projection
         // of identically sized by-value descriptor arrays. Both loads then
         // represent slot arithmetic, never speculative image reads.
-        let array_choice = |read: &Inst| {
+        let array_choice = |read: &Inst, ty_out: TypeId| {
             let K::Load {
                 ptr: Value::Inst(addr),
                 volatile: false,
@@ -230,7 +231,7 @@ fn promote_joins(
             {
                 return None;
             }
-            let space = cx.pointer(read.ty)?;
+            let space = cx.pointer(ty_out)?;
             if !matches!(
                 (class, space),
                 (AbiHandle::Texture(_), AddrSpace::Device)
@@ -246,11 +247,11 @@ fn promote_joins(
                 return None;
             }
             match indices.as_ref() {
-                [zero, _] if int(parts, *zero) == Some(0) && *elem == read.ty => {}
+                [zero, _] if int(parts, *zero) == Some(0) && *elem == ty_out => {}
                 [zero, _, field]
                     if int(parts, *zero) == Some(0)
                         && int(parts, *field) == Some(0)
-                        && matches!(parts.types.get(*elem)?,Type::Struct{fields,..} if fields.as_ref()==[read.ty]) =>
+                        && matches!(parts.types.get(*elem)?,Type::Struct{fields,..} if fields.as_ref()==[ty_out]) =>
                     {}
                 _ => return None,
             }
@@ -274,7 +275,13 @@ fn promote_joins(
             };
         for (load, read) in body.insts.iter() {
             m.tick(1)?;
-            if let Some((sel, addr, c, mut arms)) = array_choice(read) {
+            if !matches!(read.kind, K::Load { .. }) {
+                continue;
+            }
+            let Some((output, ty)) = cx.handle_read(load) else {
+                continue;
+            };
+            if let Some((sel, addr, c, mut arms)) = array_choice(read, ty) {
                 if edit.is_none() {
                     edit = Some(BodyEdit::keep_all(&body, m, held)?);
                 }
@@ -290,6 +297,7 @@ fn promote_joins(
                     }
                     let pointer = insert(load, gep, m, held)?;
                     let mut value = read.clone();
+                    value.ty = ty;
                     if let K::Load { ptr, .. } = &mut value.kind {
                         *ptr = pointer;
                     }
@@ -298,6 +306,10 @@ fn promote_joins(
                 let [t, f] = arms;
                 e.delete(sel);
                 e.delete(addr);
+                e.retype.insert(load, ty);
+                if output != load {
+                    e.replace(output, Value::Inst(load));
+                }
                 e.rewrite.insert(
                     load,
                     K::Select {
@@ -309,7 +321,7 @@ fn promote_joins(
                 );
                 continue;
             }
-            let Some((phi, projector, values)) = cx.join(load) else {
+            let Some((phi, projector, values)) = cx.join(load, ty) else {
                 continue;
             };
             if edit.is_none() {
@@ -331,6 +343,7 @@ fn promote_joins(
                     continue;
                 }
                 let mut new = read.clone();
+                new.ty = ty;
                 if let K::Load { ptr, .. } = &mut new.kind {
                     *ptr = v;
                 }
@@ -342,11 +355,14 @@ fn promote_joins(
                 *operand = insert(term, new, m, held)?;
             }
             e.rewrite.insert(phi, replacement);
-            e.retype.insert(phi, read.ty);
+            e.retype.insert(phi, ty);
             if let Some(p) = projector {
                 e.delete(p);
             }
-            e.replace(load, Value::Inst(phi));
+            if output != load {
+                e.delete(load);
+            }
+            e.replace(output, Value::Inst(phi));
         }
         let Some(edit) = edit else { return Ok(None) };
         let mut remap = filled(m, held, next, None)?;
