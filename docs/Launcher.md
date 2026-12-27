@@ -851,6 +851,28 @@ if ($LASTEXITCODE) { throw 'Benchmark failed' }
 python -I -B tests/general_graphics.py @common @replay --verify-only
 ```
 
+The [PowerShell runner](../run-gravitymark.ps1) also accepts the same manifest with the general launcher. From the repository root, after the private preparation above, use the trusted digest returned by the compiler. Use a fresh directory for each measurement. The optional engine directory must contain a tested Unicorn DLL. Omit `Engine` to use the default engine.
+
+```powershell
+$options = @{
+    App = '.\GravityMark_1.89.app'
+    Benchmark = $true
+    Save = 'target/gm-run'
+    Gpu = '4060'
+    MetalManifest = 'target/gm-libraries/manifest.json'
+    ManifestSha256 = $pin
+    NativeImports = $true
+    PreferPerformanceCores = $true
+    HighQoS = $true
+    Engine = 'target/guest-engine/vectors'
+}
+.\run-gravitymark.ps1 @options
+if ($LASTEXITCODE) { throw 'Benchmark failed' }
+.\run-gravitymark.ps1 @options -VerifyOnly
+```
+
+`-Save` selects the full benchmark harness. `-VerifyOnly` skips the build and checks the saved application, timestamps, images, manifest and engine without rerunning the guest. Add `-NativeBridge` with the exact DLL to check its digest too. To use the Windows compiler and gather requests privately, replace both manifest options with `-Msl23 -CaptureMsl NEW_DIRECTORY`. The script never sends shaders to a compiler host. Older invocations without the new flags keep their original output paths.
+
 ## Independent smoke test
 
 The event test signals a value above 32 bits, then submits a lower value on another queue and waits for the earlier value. The storage test independently checks the 1024 × 512 RGBA8Uint result with a 4096-byte pitch. This uses the same layout and storage mismatch observed in a 7.1.2 Path Tracer run.

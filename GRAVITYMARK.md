@@ -108,7 +108,9 @@ Mac 的系统 Metal 编译器提前编译 244 份不同源码。Windows 上的 C
 
 本机使用 x64 Python 3.11 或更高版本、Unicorn 2.1.4、Pillow、现有的 `pebble-lab` 运行环境、GNU Rust 工具链、MinGW-w64 和 Metal Developer Tools for Windows。可用 `RM_METAL_BIN` 指定包含 `metal.exe` 与 `metallib.exe` 的绝对目录。脚本默认在 `target/gravitymark/GravityMark Installer/GravityMark_1.89.app` 查找应用。其他位置通过 `-App` 传入。
 
-从仓库根目录执行。以下示例开启本地缓存。空目录首次执行时需要编译尚未缓存的库。
+要按应用请求的 MSL 版本运行，请先按[私有编译步骤](docs/Launcher.md#reproduce-with-a-trusted-compiler)准备清单并保留可信摘要。将清单和摘要分别传给 `-MetalManifest` 和 `-ManifestSha256`，同时使用 `-Benchmark -Save 新目录`。复核时增加 `-VerifyOnly`。脚本不会向远程主机发送着色器，编译和测试分开执行。可增加 `-NativeImports -PreferPerformanceCores -HighQoS`，再通过 `-Engine` 选择已验证的 ARM64 引擎目录。
+
+以下旧版 MSL 2.3 流程从仓库根目录执行，示例开启本地缓存。空目录首次执行时需要编译尚未缓存的库。
 
 ```powershell
 $env:RM_METALLIB_CACHE = [IO.Path]::GetFullPath('target/gravitymark/library-cache')

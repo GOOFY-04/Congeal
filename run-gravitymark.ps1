@@ -8,7 +8,21 @@ param(
     [switch]$TimedSlices,
     [switch]$SkipBuild,
     [ValidateRange(1,240)][int]$SceneLimit = 12,
-    [ValidateRange(1,86400)][int]$TimeoutSeconds
+    [ValidateRange(1,86400)][int]$TimeoutSeconds,
+    [string]$Save,
+    [string]$MetalManifest,
+    [string]$ManifestSha256,
+    [string]$CaptureMsl,
+    [string]$Gpu = '4060',
+    [string]$Engine,
+    [string]$Backend,
+    [string]$NativeBridge,
+    [switch]$NativeImports,
+    [switch]$HighQoS,
+    [switch]$PreferPerformanceCores,
+    [switch]$ProfileBlocks,
+    [switch]$VerifyOnly,
+    [switch]$CheckPublished
 )
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
@@ -18,6 +32,44 @@ try {
     }
     if (!(Test-Path -LiteralPath "$App/Contents/MacOS/GravityMark" -PathType Leaf)) {
         throw "Supply the extracted, original GravityMark 1.89 macOS bundle with -App. See GRAVITYMARK.md."
+    }
+    $general = $Save -or $MetalManifest -or $ManifestSha256 -or $CaptureMsl -or $VerifyOnly -or
+        $CheckPublished -or $NativeImports -or $HighQoS -or $PreferPerformanceCores -or $Engine -or
+        $Backend -or $NativeBridge -or $ProfileBlocks -or $PSBoundParameters.ContainsKey('Gpu')
+    if ($general) {
+        if (!$Benchmark -or !$Save -or $RetryOptimization -or $PSBoundParameters.ContainsKey('SceneLimit')) {
+            throw 'Use -Benchmark -Save DIR for the general launcher. Omit -RetryOptimization and -SceneLimit.'
+        }
+        if ($MetalManifest -or $ManifestSha256) {
+            if (!$MetalManifest -or $ManifestSha256 -notmatch '^[0-9a-fA-F]{64}$' -or $Msl23 -or $CaptureMsl) {
+                throw 'Exact replay requires -MetalManifest FILE and -ManifestSha256 DIGEST without -Msl23 or -CaptureMsl.'
+            }
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $MetalManifest).Hash
+            if ($actual -ne $ManifestSha256) { throw 'Metal manifest digest mismatch.' }
+        } elseif (!$Msl23) {
+            throw 'Choose a trusted Metal manifest or explicitly enable -Msl23.'
+        }
+        if ($CheckPublished -and !$VerifyOnly) { throw '-CheckPublished needs -VerifyOnly.' }
+        if ($NativeBridge -and !$NativeImports) { throw '-NativeBridge requires -NativeImports.' }
+        if (!$SkipBuild -and !$VerifyOnly -and !$Backend) {
+            & cargo +stable-x86_64-pc-windows-gnu build --release --locked
+            if ($LASTEXITCODE) { throw 'Vulkan backend build failed' }
+        }
+        $flags = @('-I', '-B', '-u', 'tests/general_graphics.py', '--app', $App, '--gpu', $Gpu, '--save', $Save)
+        if ($MetalManifest) { $flags += @('--metal-manifest', $MetalManifest, '--manifest-sha256', $ManifestSha256) }
+        if ($CaptureMsl) { $flags += @('--capture-msl', $CaptureMsl) }
+        if ($Engine) { $flags += @('--engine', $Engine) }
+        if ($Backend) { $flags += @('--backend', $Backend) }
+        if ($NativeBridge) { $flags += @('--native-bridge', $NativeBridge) }
+        if ($NativeImports) { $flags += '--native-imports' }
+        if ($HighQoS) { $flags += '--high-qos' }
+        if ($PreferPerformanceCores) { $flags += '--prefer-performance-cores' }
+        if ($ProfileBlocks) { $flags += '--profile-blocks' }
+        if ($VerifyOnly) { $flags += '--verify-only' }
+        if ($CheckPublished) { $flags += '--check-published' }
+        if ($PSBoundParameters.ContainsKey('TimeoutSeconds')) { $flags += @('--timeout', $TimeoutSeconds) }
+        & python.exe @flags
+        exit $LASTEXITCODE
     }
     if (!$SkipBuild) {
         cargo +stable-x86_64-pc-windows-gnu build --release --locked --target-dir target/depth-only-probe
@@ -33,7 +85,7 @@ try {
     if ($FirstFrame) { $flags += @('--first-frame', '--scene-limit', $SceneLimit) }
     if ($Benchmark) { $flags += '--benchmark' }
     if ($TimedSlices) { $flags += '--timed-slices' }
-    python -u @flags
+    & python.exe -u @flags
     $code = $LASTEXITCODE
 } finally {
     Pop-Location

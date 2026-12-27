@@ -1,0 +1,61 @@
+# Run the real launcher with a local stand-in for the Python process.
+# No GPU, guest files, network or shell-wide environment changes.
+$ErrorActionPreference = 'Stop'
+$scriptFile = Join-Path (Split-Path $PSScriptRoot) 'run-gravitymark.ps1'
+$root = Join-Path ([System.IO.Path]::GetTempPath()) ('congeal gravity ' + [guid]::NewGuid())
+$executable = Join-Path $root 'probe.app/Contents/MacOS/GravityMark'
+$manifest = Join-Path $root 'sample manifest.json'
+$probe = @{ Sent = @() }
+function python.exe {
+    $probe.Sent = $args
+    $global:LASTEXITCODE = 0
+}
+function Assert-GravityMarkFlag([bool]$Condition, [string]$Reason) {
+    if (!$Condition) { throw $Reason }
+}
+try {
+    New-Item -ItemType Directory -Path (Split-Path $executable) | Out-Null
+    New-Item -ItemType File -Path $executable | Out-Null
+    Set-Content -LiteralPath $manifest -Value '{}' -Encoding ascii
+    $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $manifest).Hash.ToLowerInvariant()
+    $base = @{ App = Join-Path $root 'probe.app'; SkipBuild = $true; Benchmark = $true }
+    $exact = @{ Save = 'run with spaces'; MetalManifest = $manifest; ManifestSha256 = $digest }
+    & $scriptFile @base @exact -VerifyOnly -CheckPublished -NativeImports -PreferPerformanceCores -HighQoS
+    $sent = $probe.Sent
+    foreach ($arg in ('tests/general_graphics.py', '--native-imports', '--high-qos', '--prefer-performance-cores',
+                      '--verify-only', '--check-published', '--metal-manifest', $manifest, $digest, $exact.Save)) {
+        Assert-GravityMarkFlag ($sent -ccontains $arg) "Missing argument $arg"
+    }
+    Assert-GravityMarkFlag ($sent -notcontains '--msl23' -and $sent -notcontains '--capture-msl') 'Changed shader mode'
+    $invalid = @(
+        @{ Save = 'a'; MetalManifest = $manifest },
+        @{ Save = 'a'; ManifestSha256 = $digest },
+        @{ Save = 'a'; ManifestSha256 = ('0' * 64); MetalManifest = $manifest },
+        @{ Save = 'a' },
+        @{ Save = 'a'; CheckPublished = $true; Msl23 = $true },
+        ($exact + @{ Msl23 = $true }),
+        ($exact + @{ RetryOptimization = $true }),
+        ($exact + @{ CaptureMsl = 'source' })
+    )
+    foreach ($bad in $invalid) {
+        $probe.Sent = @()
+        $failed = $false
+        try { & $scriptFile @base @bad } catch { $failed = $true }
+        Assert-GravityMarkFlag ($failed -and !$probe.Sent.Count) 'Unexpectedly accepted incorrect arguments'
+    }
+    & $scriptFile @base -Save 'run' -Msl23 -CaptureMsl 'source files'
+    Assert-GravityMarkFlag ($probe.Sent -ccontains '--capture-msl' -and
+        $probe.Sent -ccontains 'source files') 'Missing capture mode'
+    & $scriptFile @base -Msl23 -TimedSlices
+    Assert-GravityMarkFlag ($probe.Sent -ccontains 'tests/gravitymark.py' -and
+        $probe.Sent -ccontains '--msl23' -and $probe.Sent -ccontains '--timed-slices') 'Legacy flags changed'
+    Write-Output 'PASS GravityMark PowerShell launcher, exact replay, capture, legacy route and eight rejected combinations'
+} finally {
+    foreach ($file in ($manifest, $executable)) {
+        if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file }
+    }
+    foreach ($subdir in ('probe.app/Contents/MacOS', 'probe.app/Contents', 'probe.app', '.')) {
+        $path = [IO.Path]::GetFullPath((Join-Path $root $subdir))
+        if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path) }
+    }
+}
