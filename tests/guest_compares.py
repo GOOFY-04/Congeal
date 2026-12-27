@@ -20,8 +20,11 @@ LEFT, RIGHT = 0x10000, 0x20000
 class Guest(Darwin):
     """Use the normal import hook without an application bundle."""
 
-    def __init__(self, fast, *, timed=False, symbols=('strncmp', 'memcmp'), native=False, resources=False):
+    def __init__(self, fast, *, timed=False, symbols=('strncmp', 'memcmp'), native=False, resources=False,
+                 cpu_model=None):
         self.uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+        if cpu_model is not None:
+            self.uc.ctl_set_cpu_model(cpu_model)
         self.uc.mem_map(GATE, 65536, 5)
         self.uc.mem_write(RETURN, struct.pack('<I', 0xD503201F))
         for addr in (LEFT, RIGHT):

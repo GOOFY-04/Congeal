@@ -12,8 +12,8 @@ INDEXED, SIMPLE, BIND, FRAGMENT, OFFSET, FRAG_OFFSET, END = range(200, 207)
 SELECTORS = dict(zip(range(INDEXED, END + 1), (INDEXED_INDIRECT, INDIRECT, *BUFFERS, *OFFSETS, 'endEncoding')))
 
 
-def fixture(native=True, retained=True, resources=False):
-    vm = SchedulerGuest(native=native, resources=resources)
+def fixture(native=True, retained=True, resources=False, *, cpu_model=None):
+    vm = SchedulerGuest(native=native, resources=resources, cpu_model=cpu_model)
     vm._argument_batch()
     vm.last_selectors = deque(maxlen=24)
     vm.transitions = []
@@ -102,8 +102,8 @@ def bind_and_release(vm, calls):
     vm.scheduler.run(CODE+2048, RETURN, 60_000_000)
 
 
-def compute_fixture(native=True, retained=True):
-    vm, state = fixture(native, retained, resources=True)
+def compute_fixture(native=True, retained=True, *, cpu_model=None):
+    vm, state = fixture(native, retained, resources=True, cpu_model=cpu_model)
     vm.heap_size = 4096
     vm.objects[RECEIVER][0] = COMPUTE
     vm.objc._selector_names.update({BIND_COMPUTE: SET_BUFFER, UPDATE_COMPUTE: 'setBufferOffset:atIndex:'})
@@ -126,10 +126,10 @@ MIXED = ((SET_PIPE, PIPE_A), FIRST, SECOND, (UPDATE_COMPUTE, 16, 3),
          (SCOPE, 2), (THREADS, GRID, LANES))
 
 
-def mixed_fixture(native=True, retained=True):
+def mixed_fixture(native=True, retained=True, *, cpu_model=None):
     import struct
     from native_gate import COMPUTE_OPS
-    vm, state = compute_fixture(native, retained)
+    vm, state = compute_fixture(native, retained, cpu_model=cpu_model)
     vm.objc._selector_names.update(dict(enumerate(COMPUTE_OPS, BIND_COMPUTE)))
     vm.uc.mem_map(0x1000, 4096, 3)
     vm.uc.mem_write(GRID, struct.pack('<3Q', 2**34+1, 2, 1))
@@ -277,13 +277,15 @@ class ComputeImports(unittest.TestCase):
         self.assertEqual(state['records'][-1].args[:3], [12, 1, 1])
 
     def test_bindings_match_ordinary_imports_across_runs(self):
+        def current(s):
+            return {k: bytes(v) for k, v in s['computeBindings'].items()}
+
         vm, state = compute_fixture()
         checked, control = compute_fixture(False)
         for calls, count in (((FIRST, SECOND, THIRD), 201), ((FIRST, SECOND, (UPDATE_COMPUTE, 48, 3)), 31),
                              ((FIRST, SECOND, (BIND_COMPUTE, 0, 0, 2)), 8), ((FIRST, THIRD, (END,)), 1)):
             self.assertEqual(invoke(vm, calls, count, 8), invoke(checked, calls, count, 8))
             self.assertEqual(snapshot(vm, state), snapshot(checked, control))
-            current = lambda s: {k: bytes(v) for k, v in s['computeBindings'].items()}
             self.assertEqual(current(state), current(control))
             self.assertEqual(list(vm.recent), ['msg '+op+' '+hex(RECEIVER)
                                                for op in list(checked.last_selectors)[-18:]])
@@ -456,9 +458,9 @@ RENDER_BINDS = ((VBUF, BUF_B, None, 0), (FBUF, BUF_B, 4, 1), (OBUF, BUF_B, 8, 2)
                 (FTEX, TEX, 0), (FSAMP, SAMP, 0))
 
 
-def stage_fixture(native=True, retained=True):
+def stage_fixture(native=True, retained=True, *, cpu_model=None):
     from native_gate import RENDER_OPS
-    vm, state = mixed_fixture(native, retained)
+    vm, state = mixed_fixture(native, retained, cpu_model=cpu_model)
     vm.objects[RECEIVER][0] = ENC
     vm.objc._selector_names.update(dict(enumerate(RENDER_OPS, VBUF)))
     vm.objc._selector_names[339] = 'drawPrimitives:vertexStart:vertexCount:'
@@ -472,8 +474,8 @@ RASTER = ((RASTER_PIPE, RPIPE), (DEPTH_STATE, ZSTATE), (FILL, 1), (CULL, 2),
           (WIND, 0), (CLIP, 1), (REF, (1 << 64)-4), (REFS, 4, (1 << 64)-4))
 
 
-def raster_fixture(native=True, retained=True):
-    vm, state = stage_fixture(native, retained)
+def raster_fixture(native=True, retained=True, *, cpu_model=None):
+    vm, state = stage_fixture(native, retained, cpu_model=cpu_model)
     vm.objc._selector_names.update(dict(enumerate((
         'setRenderPipelineState:', 'setDepthStencilState:', 'setTriangleFillMode:', 'setCullMode:',
         'setFrontFacingWinding:', 'setDepthClipMode:', 'setStencilReferenceValue:',
@@ -683,9 +685,9 @@ ATTACHMENT_CALLS = (
     (C, LEVEL, 3), (C, SLICE, 2), (C, LOAD, 1), (C, STORE, 1))
 
 
-def attachment_fixture(native=True):
+def attachment_fixture(native=True, *, cpu_model=None):
     from encoder_abi import PASS, DEPTH, STENCIL, COLOR
-    vm, state = fixture(native, resources=True)
+    vm, state = fixture(native, resources=True, cpu_model=cpu_model)
     vm.heap_size = 0
     vm.objc.owned_arrays = {}
     vm.objc._selector_names.update(dict(enumerate((
