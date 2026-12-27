@@ -12,7 +12,7 @@ import re
 import time
 
 from image import require
-from readback import LIMIT
+from readback import LIMIT, WIDTHS
 
 DEFAULT_MIB = 512
 MAX_MIB = 1024
@@ -24,6 +24,37 @@ CHUNK = 16 << 20
 # Buffer-only blit and compute passes, including barriers and expanded ICBs.
 OPS = {1, 2, 4, 5, 6, 11, 12, 13, 14, 17, 18, 19, 20, 21, 56}
 REFERENCES = {5: ('a', 'b'), 6: ('a',), 12: ('a',), 20: ('a',)}
+
+
+# Compare every record that could differ. Bytes outside the tested range
+# already matched, including the entire tail of large working allocations.
+# Do not sort arbitrary-size buffers or include application bytes in reports.
+MAX_RECORD_WINDOW = 256 << 10
+
+
+def permutations(left, right, size, first, last):
+    """Test whole-buffer, zero-origin record widths with exact multiplicity.
+
+    left and right hold a bounded prefix. The caller has already compared
+    the full logical buffer and supplies the inclusive first and last mismatch.
+    A truncated final record or a change beyond the prefix is never accepted.
+    """
+    require(len(left) == len(right) == min(MAX_RECORD_WINDOW + max(WIDTHS) - 1, size)
+            and 0 <= first <= last < size, 'invalid replay record range')
+    if last >= MAX_RECORD_WINDOW:
+        return None
+    result = []
+    for width in WIDTHS:
+        if size % width or size < width*2:
+            continue
+        start = first // width * width
+        stop = (last // width + 1) * width
+        # Keep up to 63 bytes past the boundary to finish a partial record.
+        a, b = left[start:stop], right[start:stop]
+        if len(a) >= 2*width and sorted(a[i:i+width] for i in range(0, len(a), width)) == sorted(
+                b[i:i+width] for i in range(0, len(b), width)):
+            result.append(width)
+    return result
 
 
 def budget(mib):
@@ -50,7 +81,8 @@ def selectors(values, matches):
 
 class Selection:
     """A function selector counts appearances per process, independent of output."""
-    def __init__(self, keys, matches, capture=None, mib=DEFAULT_MIB):
+    def __init__(self, keys, matches, capture=None, mib=DEFAULT_MIB, *, records=False):
+        self.records = records
         self.limit = budget(mib)
         self.capture = capture
         self.remaining = {k: 1 if type(k) is int else matches for k in keys}
@@ -158,7 +190,8 @@ def bounds(left, right, offset):
 
 
 class Replay:
-    def __init__(self, vm, stack, device, queue, result, capture=None):
+    def __init__(self, vm, stack, device, queue, result, capture=None, *, records=False):
+        self.records = records
         self.capture = capture
         self.vm, self.stack, self.device, self.queue = vm, stack, device, queue
         self.lib = vm.metal_abi.lib
@@ -189,11 +222,12 @@ class Replay:
         else:
             self.work += 1
 
-    def _compare(self, buf, *, final=False):
+    def _compare(self, buf, *, output=None):
         """Hash and compare only logical bytes. The clones also preserve allocation padding."""
         left, right = hashlib.sha256(), hashlib.sha256()
         shadow = self.mapping[buf.handle]
         first = last = None
+        prefix = None
         for pos in range(0, buf.size, self.chunk):
             count = min(buf.allocation - pos, self.chunk)
             self._submit([copy_record(buf.handle, self.staging, count, pos),
@@ -204,10 +238,16 @@ class Replay:
             left.update(a)
             right.update(b)
             if a != b:
+                if output is not None and self.records and not pos:
+                    n = MAX_RECORD_WINDOW + max(WIDTHS) - 1
+                    prefix = a[:n], b[:n]
                 begin, last = bounds(a, b, pos)
                 if first is None:
                     first = begin
-        if final and self.capture is not None and first is not None:
+        if output is not None and self.records and first is not None:
+            output['permutationWidths'] = (permutations(*prefix, buf.size, first, last)
+                                           if last < MAX_RECORD_WINDOW else None)
+        if output is not None and self.capture is not None and first is not None:
             # A captured buffer fits in the first chunk. Only retain the
             # repeated result. Guest readbacks have a separate budget.
             require(buf.size > LIMIT or buf.size <= self.chunk, 'invalid replay capture size')
@@ -250,7 +290,7 @@ class Replay:
             self.uploads = []
         changed = 0
         for buf, row in zip(self.buffers, self.rows, strict=True):
-            original, repeated, first, last = self._compare(buf, final=True)
+            original, repeated, first, last = self._compare(buf, output=row)
             row.update(originalSha256=original, replaySha256=repeated)
             if first is not None:
                 row.update(firstDifference=first, lastDifference=last)

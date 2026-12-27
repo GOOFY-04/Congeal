@@ -361,6 +361,8 @@ class Launcher:
         if options.replay_compute:
             self.report['computeReplay'] = dict(selectors=options.replay_compute, matches=options.replay_matches,
                                                 budgetMiB=options.replay_mib)
+            if options.replay_records:
+                self.report['computeReplay']['compareRecords'] = True
         self.stop = None
 
     def libraries(self, path, image):
@@ -434,7 +436,8 @@ class Launcher:
             if options.replay_compute:
                 from compute_replay import Selection
                 vm.encoder.compute_replay = Selection(options.replay_compute, options.replay_matches,
-                                                      self.replay_capture, options.replay_mib)
+                                                      self.replay_capture, options.replay_mib,
+                                                      records=options.replay_records)
             if options.progress:
                 def progress():
                     enc = vm.encoder
@@ -627,6 +630,8 @@ def parser():
                            help='compare a buffer-only submission on cloned GPU inputs by number or function SHA256')
             c.add_argument('--capture-replay', type=Path, metavar='NEW_DIR',
                            help='save differing replay outputs privately (4 MiB each, 128 MiB total)')
+            c.add_argument('--replay-records', action='store_true',
+                           help='test complete record permutations for bounded GPU replay differences')
             c.add_argument('--replay-mib', type=int, metavar='MiB',
                            help='maximum cloned buffer storage per replay (1 to 1024 MiB, default 512)')
             c.add_argument('--replay-matches', type=int, default=1, metavar='N',
@@ -712,6 +717,7 @@ def main(argv=None, *, observer=None):
         from compute_replay import DEFAULT_MIB, budget, selectors
         opts.replay_compute = selectors(opts.replay_compute, opts.replay_matches)
         require(opts.replay_compute or opts.capture_replay is None, 'replay capture needs --replay-compute')
+        require(opts.replay_compute or not opts.replay_records, 'replay records need --replay-compute')
         require(opts.replay_compute or opts.replay_mib is None, 'replay budget needs --replay-compute')
         if opts.replay_compute:
             if opts.replay_mib is None:

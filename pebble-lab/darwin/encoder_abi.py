@@ -1013,7 +1013,8 @@ class EncoderABI:
                 result = self.compute_replay.select(number, launch)
                 if result is not None:
                     from compute_replay import Replay
-                    replay = Replay(vm, stack, device, queue, result, self.compute_replay.capture)
+                    replay = Replay(vm, stack, device, queue, result, self.compute_replay.capture,
+                                    records=self.compute_replay.records)
                     if not replay.prepare(records, uploads, self.compute_replay.limit):
                         replay = None
             for batch in compute_batches(records):

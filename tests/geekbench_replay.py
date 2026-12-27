@@ -36,6 +36,12 @@ def pair(transfer, replay, originals, outputs):
     last = n-1-next(i for i, (a, b) in enumerate(zip(reversed(before), reversed(after), strict=True)) if a != b)
     check(all((buf['firstDifference'], buf['lastDifference']) == (first, last) for buf in candidates),
           'recorded byte range differs from capture')
+    if any('permutationWidths' in buf for buf in candidates):
+        from compute_replay import MAX_RECORD_WINDOW, permutations
+        from readback import WIDTHS
+        length = MAX_RECORD_WINDOW+max(WIDTHS)-1
+        widths = permutations(before[:length], after[:length], n, first, last)
+        check(all(buf['permutationWidths'] == widths for buf in candidates), 'record permutation mismatch')
     return before, after
 
 

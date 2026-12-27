@@ -94,7 +94,7 @@ def translated(binary, args):
         guest.write_bytes(binary)
         cmd = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--gpu', args.gpu,
                '--backend', str(args.backend.resolve()), '--report', str(report), '--grid-runs',
-               '--timeout', str(args.timeout), '--replay-compute', '1', '--replay-compute', '2',
+               '--timeout', str(args.timeout), '--replay-records', '--replay-compute', '1', '--replay-compute', '2',
                '--replay-compute', '3', '--replay-compute', '4']
         if args.engine:
             cmd.extend(('--engine', str(args.engine.resolve())))
@@ -136,6 +136,10 @@ def translated(binary, args):
     require([len(r['buffers']) for r in rows] == [2, 2, 1, 1], 'replay lost an alias')
     for r, data in zip(rows, chunks(p.stdout)[:4], strict=True):
         require(r['buffers'][-1]['originalSha256'] == digest(data), 'original output differs from guest bytes')
+    # The 12-byte records begin at offset 256. The entire 3328-byte buffer
+    # must still be a permutation of 4-byte words when append order differs.
+    if rows[-1]['status'] == 'different':
+        require(4 in rows[-1]['buffers'][0]['permutationWidths'], 'changed atomic payload')
     meta = dict(gpu=proc['device'], nativeImports=proc['nativeImports'], backendSha256=info['backendSha256'],
                 engineSha256=info['engineSha256'], batches=proc['backendBatches'], dispatches=proc['dispatches'],
                 controlReplays=[r['status'] for r in rows])

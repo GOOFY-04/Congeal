@@ -3,7 +3,8 @@ import math
 import re
 from collections import Counter
 
-from compute_replay import CHUNK, DEFAULT_MIB, MAX_BUFFERS, budget, selectors
+from compute_replay import CHUNK, DEFAULT_MIB, MAX_BUFFERS, MAX_RECORD_WINDOW, budget, selectors
+from readback import WIDTHS
 from image import require
 
 
@@ -15,7 +16,7 @@ def _positive(value):
     return type(value) is int and value > 0
 
 
-def _check_buffer(row):
+def _check_buffer(row, records):
     required = {'storage', 'bytes', 'inputSha256', 'originalSha256', 'replaySha256'}
     require(isinstance(row, dict) and required <= row.keys() and _positive(row['bytes'])
             and row['storage'] in ('shared', 'managed', 'private', 'staging')
@@ -27,11 +28,20 @@ def _check_buffer(row):
         first, last = row.get('firstDifference'), row.get('lastDifference')
         require(type(first) is type(last) is int and 0 <= first <= last < row['bytes'],
                 'invalid changed replay range')
+        if records:
+            required.add('permutationWidths')
+            widths = row.get('permutationWidths')
+            if last < MAX_RECORD_WINDOW:
+                valid = [w for w in WIDTHS if not row['bytes'] % w and first // w < last // w]
+                require(isinstance(widths, list) and all(type(w) is int and w in valid for w in widths)
+                        and sorted(set(widths)) == widths, 'invalid replay permutation widths')
+            else:
+                require(widths is None, 'unchecked replay permutation')
     require(row.keys() == required, 'unexpected replay buffer field')
     return int(changed)
 
 
-def _validate(row, launch, limit):
+def _validate(row, launch, limit, records):
     fields = {'submission', 'selectors', 'status'}
     if row['status'] == 'skipped':
         require(row.keys() == fields | {'reason'} and row['reason'] in (
@@ -42,7 +52,7 @@ def _validate(row, launch, limit):
             'computeBatches', 'copyBatches', 'diagnosticSeconds'}, 'incomplete replay record')
     buffers = row['buffers']
     require(isinstance(buffers, list) and 0 < len(buffers) <= MAX_BUFFERS, 'invalid replay buffers')
-    differences = sum(_check_buffer(b) for b in buffers)
+    differences = sum(_check_buffer(b, records) for b in buffers)
     require(type(row['differingBuffers']) is int and row['differingBuffers'] == differences
             and row['status'] == ('different' if differences else 'identical'), 'inconsistent replay comparison')
     seconds = row['diagnosticSeconds']
@@ -64,8 +74,12 @@ def verify_replays(execution, *, strict=False):
                 'missing compute replay configuration')
         return
     config = execution['computeReplay']
-    require(isinstance(config, dict) and config.keys() in ({'selectors', 'matches'}, {'selectors', 'matches', 'budgetMiB'})
-            and isinstance(config['selectors'], list) and config['selectors'], 'invalid replay configuration')
+    require(isinstance(config, dict) and config.keys() in (
+        {'selectors', 'matches'}, {'selectors', 'matches', 'budgetMiB'},
+        {'selectors', 'matches', 'budgetMiB', 'compareRecords'})
+        and isinstance(config['selectors'], list) and config['selectors'], 'invalid replay configuration')
+    records = 'compareRecords' in config
+    require(not records or config['compareRecords'] is True, 'invalid replay records setting')
     keys, matches = config['selectors'], config['matches']
     limit = budget(config.get('budgetMiB', DEFAULT_MIB))
     require(selectors([str(value) for value in keys], matches) == keys, 'invalid replay selector types')
@@ -88,7 +102,7 @@ def verify_replays(execution, *, strict=False):
         for (n, selected), row in zip(sorted(expected.items()), rows, strict=True):
             require(_positive(row['submission']) and row['submission'] == n and row['selectors'] == selected
                     and all(type(a) is type(b) for a, b in zip(row['selectors'], selected)), 'wrong replay selection')
-            _validate(row, launches.get(n), limit)
+            _validate(row, launches.get(n), limit, records)
             totals.update(selected)
             require(not strict or row['status'] == 'identical', 'non-identical or skipped compute replay')
     if 'replayCapture' in execution:

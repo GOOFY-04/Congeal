@@ -211,6 +211,7 @@ def run(opts):
     check(0 <= opts.compute_cache_size <= 256, 'invalid compute cache size')
     check(not opts.replay_compute or (opts.benchmark and opts.save is not None),
           'compute replay requires --benchmark and --save')
+    check(opts.replay_compute or not opts.replay_records, 'replay records need --replay-compute')
     check(opts.replay_compute or not opts.capture_replay, 'replay capture requires --replay-compute')
     if opts.replay_mib is not None:
         check(opts.replay_compute and 1 <= opts.replay_mib <= 1024, 'invalid replay budget or missing selector')
@@ -246,6 +247,7 @@ def run(opts):
                 *(['--capture-readbacks', str(opts.capture_readbacks)] if opts.capture_readbacks else []),
                 *(arg for key in opts.replay_compute for arg in ('--replay-compute', key)),
                 '--replay-matches', str(opts.replay_matches),
+                *(['--replay-records'] if opts.replay_records else []),
                 *(['--replay-mib', str(opts.replay_mib)] if opts.replay_mib is not None else []),
                 *(['--capture-replay', str(opts.capture_replay)] if opts.capture_replay else []),
                 *(['--digest-records'] if opts.digest_records else []),
@@ -298,6 +300,7 @@ if __name__ == '__main__':
     p.add_argument('--replay-compute', action='append', default=[], metavar='N_OR_SHA256',
                    help='repeat a GPU submission on cloned inputs for local comparison')
     p.add_argument('--capture-replay', type=Path, metavar='NEW_DIR', help='save differing small replay outputs locally')
+    p.add_argument('--replay-records', action='store_true', help='test GPU replay differences for permutations')
     p.add_argument('--replay-mib', type=int, help='per-submission buffer clone limit, 1 to 1024 MiB')
     p.add_argument('--replay-matches', type=int, default=1, help='matches per function digest per process')
     p.add_argument('--digest-records', action='store_true', help='also hash sorted records in small readbacks')

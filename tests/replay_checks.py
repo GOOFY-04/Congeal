@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'tests'), str(ROOT/'pebble-lab/darwin'), str(ROOT/'tools')]
 from compute_replay import (CHUNK, DEFAULT_MIB, Replay, Selection, bounds, budget, resources, selectors,  # noqa: E402
                             substitute)
+from compute_replay import MAX_RECORD_WINDOW, permutations  # noqa: E402
 from geekbench_replay import pair  # noqa: E402
 from readback import ReadbackCapture  # noqa: E402
 from readback_data import replay_buffers  # noqa: E402
@@ -98,6 +99,50 @@ class ReplayChecks(unittest.TestCase):
                     computeReplays=[row])
         return dict(computeReplay=config, processes=[proc]), proc, row, buf
 
+    def test_changed_record_window(self):
+        import random
+        from readback import WIDTHS
+        rng = random.Random(129)
+        for n in (12, 16, 128, 240, 448, 960, 3648):
+            for width in WIDTHS:
+                if n % width or n < width*2:
+                    continue
+                records = [rng.randbytes(width) for _ in range(n//width)]
+                left = b''.join(records)
+                rng.shuffle(records)
+                right = b''.join(records)
+                if left == right:
+                    continue
+                expected = [w for w in WIDTHS if not n % w and
+                            sorted(left[i:i+w] for i in range(0, n, w)) ==
+                            sorted(right[i:i+w] for i in range(0, n, w))]
+                self.assertEqual(permutations(left, right, n, *bounds(left, right, 0)), expected)
+        # The last changed record extends beyond the scan limit.
+        n = MAX_RECORD_WINDOW + max(WIDTHS)-1
+        start = MAX_RECORD_WINDOW // 12 * 12
+        right = bytes(start) + b'x' + bytes(n-start-1)
+        left = bytes(start-12) + b'x' + bytes(n-start+11)
+        self.assertIn(12, permutations(left, right, 12 << 20, start-12, start))
+        self.assertIsNone(permutations(left, right, 12 << 20, 0, MAX_RECORD_WINDOW))
+        self.assertEqual(permutations(bytes(24), b'a'+bytes(23), 24, 0, 0), [])
+
+    def test_record_report_keeps_raw_mismatch(self):
+        data, _, row, buf = self.report()
+        data['computeReplay'].update(budgetMiB=512, compareRecords=True)
+        row.update(status='different', differingBuffers=1)
+        buf.update(replaySha256='b'*64, firstDifference=3, lastDifference=11, permutationWidths=[4, 8])
+        verify_replays(data)
+        with self.assertRaises(ValueError):
+            verify_replays(data, strict=True)
+        for bad in ([8, 4], [4, 4], [False], [12], [16], None, [8.]):
+            buf['permutationWidths'] = bad
+            with self.assertRaises(ValueError):
+                verify_replays(data)
+        buf['permutationWidths'] = []
+        data['computeReplay']['compareRecords'] = False
+        with self.assertRaises(ValueError):
+            verify_replays(data)
+
     def test_replay_aggregate(self):
         import copy
         from replay_summary import check_public, validate, HORIZON, FEATURES, PARTICLES
@@ -166,7 +211,8 @@ class ReplayChecks(unittest.TestCase):
             path = Path(folder)/'outputs'
             writer = ReadbackCapture(path)
             probe = Replay.__new__(Replay)
-            probe.capture, probe.chunk = writer, 16
+            probe.capture, probe.chunk, probe.records = writer, 16, True
+            data['computeReplay'].update(budgetMiB=512, compareRecords=True)
             payload = ct.create_string_buffer(left+right)
             probe.address = ct.addressof(payload)
             probe.staging = 10
@@ -174,7 +220,8 @@ class ReplayChecks(unittest.TestCase):
             probe._submit = lambda *a, **k: None
             obj = SimpleNamespace(size=16, allocation=16, handle=7)
             with unittest.mock.patch('compute_replay.copy_record', return_value=None):
-                a, b, first, last = probe._compare(obj, final=True)
+                a, b, first, last = probe._compare(obj, output=buf)
+            self.assertEqual(buf['permutationWidths'], [])
             self.assertEqual((a, b, first, last), (original, changed, 3, 5))
             data['replayCapture'] = writer.summary()
             buf.update(originalSha256=original, replaySha256=changed, firstDifference=3, lastDifference=5)
@@ -183,6 +230,10 @@ class ReplayChecks(unittest.TestCase):
             outputs = replay_buffers(data, path)
             self.assertEqual(outputs, {changed: right})
             self.assertEqual(pair(transfer, row, {original: left}, outputs), (left, right))
+            buf['permutationWidths'] = [4]
+            with self.assertRaises(ValueError):
+                pair(transfer, row, {original: left}, outputs)
+            buf['permutationWidths'] = []
             row['buffers'].append(dict(buf, replaySha256=original))
             with self.assertRaises(ValueError):
                 pair(transfer, row, {original: left}, outputs)
