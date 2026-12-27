@@ -23,6 +23,7 @@ enum { MAX_DRAWS = 2048 };
 typedef struct {
     uint64_t prefix[7], last, offsets[MAX_DRAWS];
     uint32_t used, limit, index, offset_reg;
+    uint64_t previous, dense;
 } DrawRun;
 
 // This is the sole live count for a tracked Metal object. The host creates
@@ -76,7 +77,7 @@ typedef struct {
     uint64_t *arc_return;
 } Gate;
 
-_Static_assert(sizeof(DrawRun) == 16464, "draw run ABI mismatch");
+_Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
 _Static_assert(sizeof(BindingRun) == 5568, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(Gate) == 208 && sizeof(Entry) == 24, "native import ABI mismatch");
@@ -190,6 +191,11 @@ static int append_draw(DrawRun *run, uint32_t index, const uint64_t *args)
     uint64_t offset = args[n];
     if ((offset & 3) || offset > run->last)
         return 0;
+    // Include the checked head in the comparison. Keep every offset for
+    // the scalar fallback, even after a hole, repeated value or rewind.
+    if (offset < run->previous || offset - run->previous != (n == 7 ? 20u : 16u))
+        run->dense = 0;
+    run->previous = offset;
     run->offsets[run->used++] = offset;
     return 1;
 }

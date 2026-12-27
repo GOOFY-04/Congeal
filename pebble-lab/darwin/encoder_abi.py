@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from unicorn.arm64_const import UC_ARM64_REG_D0 as D0, UC_ARM64_REG_X20 as SELF, UC_ARM64_REG_SP as SP
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0
 from image import require
-from metal_abi import DrawCommands, Record, _completed, pack_records, slices, state_records
+from metal_abi import DrawCommands, Record, _completed, pack_records, pack_runs, slices, state_records
 from readback import GRID_RUN_LIMIT, record_digests, record_widths
 import indirect_compute
 import command_queue
@@ -141,6 +141,7 @@ class EncoderABI:
         self.readback_ns = 0
         self.pack_ns = self.record_ns = self.commit_ns = self.wait_ns = 0
         self.multi_draws = self.multi_calls = 0
+        self.packed_draw_savings = 0
         self.gpu_nanoseconds = self.gpu_timed_batches = 0
         self.longest_batch_seconds=0.0
         self.completed_draws=0
@@ -1099,14 +1100,22 @@ class EncoderABI:
                         replay = None
             for batch in compute_batches(records):
                 packing = time.perf_counter_ns()
-                raw = pack_records(batch, uploads)
+                runs = getattr(vm.metal_abi, 'record_runs', None)
+                packed = pack_runs(batch, uploads) if runs is not None else None
+                if packed is None:
+                    raw = pack_records(batch, uploads)
+                    profile = getattr(vm.metal_abi, 'record_profiled', None)
+                    args = (queue, raw, len(raw))
+                else:
+                    raw, lengths = packed
+                    profile = runs
+                    args = (queue, raw, len(raw), lengths)
                 started = time.perf_counter_ns()
-                profile = getattr(vm.metal_abi, 'record_profiled', None)
                 if profile is not None:
                     grouped = (ct.c_uint64 * 2)()
-                    cb = vm.metal.checked(profile(queue, raw, len(raw), grouped))
+                    cb = vm.metal.checked(profile(*args, grouped))
                 else:
-                    cb = vm.metal.checked(lib.rm_record(queue, raw, len(raw)))
+                    cb = vm.metal.checked(lib.rm_record(*args))
                 try:
                     recorded = time.perf_counter_ns()
                     vm.metal.checked(lib.rm_commit(cb, _completed, None))
@@ -1123,6 +1132,8 @@ class EncoderABI:
                             self.gpu_timed_batches += 1
                 finally:
                     vm.metal.destroy(cb)
+                if packed is not None:
+                    self.packed_draw_savings += len(batch) + len(uploads) - len(raw)
                 if profile is not None:
                     self.multi_draws += grouped[0]
                     self.multi_calls += grouped[1]

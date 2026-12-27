@@ -698,6 +698,77 @@ class RenderImports(unittest.TestCase):
         del commands, expected, upload, payload, inline, head
         self.assertEqual(ct.string_at(packed[4].data, 6), b'inline')
 
+    def test_dense_heads_and_lengths_reconstruct_all_records(self):
+        import ctypes as ct
+        from metal_abi import Record, pack_records, pack_runs, state_records
+        from native_gate import MAX_DRAWS
+        for indexed in (True, False):
+            call, step, field = (DRAW, 20, 2) if indexed else (DRAW_SIMPLE, 16, 0)
+            vm, state = fixture()
+            count = MAX_DRAWS*2+79
+            invoke(vm, (call,), count, step)
+            records = state['records']
+            self.assertEqual(sum(n for _, n in records.groups()), count)
+            self.assertEqual([r.op for r in state_records(records)], [46 if indexed else 45]*3)
+            payload = ct.create_string_buffer(b'held')
+            upload = [Record(op=13, slot=1, data=ct.cast(payload, ct.c_void_p), length=4)]
+            raw, lengths = pack_runs(records, upload)
+            self.assertEqual(list(lengths), [1, MAX_DRAWS+1, MAX_DRAWS+1, 77])
+            self.assertEqual(sum(lengths), count+1)
+            expanded = []
+            for head, n in zip(raw, lengths):
+                for i in range(n):
+                    item = Record.from_buffer_copy(head)
+                    if n > 1:
+                        item.args[field] += i*step
+                    expanded.append(bytes(item))
+            self.assertEqual(b''.join(expanded), bytes(pack_records(records, upload)))
+            self.assertIsNone(pack_runs(records, upload))
+            records[-1].args[field] = 12
+            self.assertEqual(pack_records(records, upload)[-1].args[field], 12)
+            self.assertEqual(raw[-1].args[field], (count-77)*step)
+            del payload, upload, records
+            self.assertEqual(ct.string_at(raw[0].data, 4), b'held')
+
+    def test_dense_runs_never_infer_discontinuous_offsets(self):
+        from metal_abi import DrawCommands, Record, pack_records, pack_runs
+        for indexed in (False, True):
+            call, step, field = (DRAW, 20, 2) if indexed else (DRAW_SIMPLE, 16, 0)
+            for position in (0, 1, 8, 20):
+                vm, state = fixture()
+                offsets = [i*step for i in range(21)]
+                offsets[position] += step
+                invoke(vm, [(*call[:-1], n) for n in offsets])
+                self.assertIsNone(pack_runs(state['records']))
+                self.assertEqual([r.args[field] for r in pack_records(state['records'])], offsets)
+            r = Record(op=46 if indexed else 45)
+            r.args[field] = (1 << 34)+12
+            commands = DrawCommands([r])
+            with self.assertRaises(ValueError):
+                commands.dense(r, 4, r.args[field]+2*step)
+            with self.assertRaises(ValueError):
+                commands.dense(r, 65537, r.args[field]+65536*step)
+            commands.dense(r, 65536, r.args[field]+65535*step)
+            raw, lengths = pack_runs(commands)
+            self.assertEqual((raw[0].args[field], lengths[0]), ((1 << 34)+12, 65536))
+            self.assertIsNone(pack_runs(commands, [Record(op=1)]))
+            r.args[field] = 20
+            self.assertEqual(pack_runs(commands)[0][0].args[field], (1 << 34)+12)
+
+    def test_dense_before_and_after_binding_change(self):
+        from metal_abi import pack_records, pack_runs
+        vm, state = fixture()
+        ref, ordinary = fixture(False)
+        for guest in (vm, ref):
+            invoke(guest, (DRAW,), 21, step=20)
+            invoke(guest, (BIND_VERTEX,))
+            invoke(guest, (DRAW_SIMPLE,), 27, step=16)
+        raw, lengths = pack_runs(state['records'])
+        self.assertEqual([r.op for r in raw], [46, 23, 45])
+        self.assertEqual(list(lengths), [21, 1, 27])
+        self.assertEqual(bytes(pack_records(state['records'])), bytes(pack_records(ordinary['records'])))
+        self.assertEqual(state['draws'], ordinary['draws'])
+
     def test_compact_runs_validate_input_and_keep_compute_state(self):
         from array import array
         from metal_abi import DrawCommands, Record, pack_records

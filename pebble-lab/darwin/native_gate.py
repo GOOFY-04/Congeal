@@ -53,7 +53,8 @@ MAX_DRAWS = 2048
 
 class DrawRun(ct.Structure):
     _fields_ = [('prefix', Q * 7), ('last', Q), ('offsets', Q * MAX_DRAWS),
-                ('used', U), ('limit', U), ('index', U), ('offset_reg', U)]
+                ('used', U), ('limit', U), ('index', U), ('offset_reg', U),
+                ('previous', Q), ('dense', Q)]
 
 
 MAX_BINDINGS = 64
@@ -166,7 +167,7 @@ class Gate(ct.Structure):
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
-                and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16464
+                and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
                 and ct.sizeof(Gate) == 208 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(BindingRun) == 5568,
                 'native import ABI mismatch')
@@ -307,6 +308,7 @@ class NativeGate:
         run.index, run.offset_reg = index, n
         run.prefix[:n] = gate.args[:n]
         run.last = length - (20 if indexed else 16)
+        run.previous, run.dense = gate.args[n], 1
         self.draw_context = state, op
         run.limit = min(MAX_DRAWS, 65536 - len(state['records']))
 
@@ -330,7 +332,10 @@ class NativeGate:
             state['records'] = records = DrawCommands(records)
             state['draws'] = draws = DrawHistory(draws)
         if type(records) is DrawCommands:
-            records.indirect(record, offsets)
+            if run.dense and count >= 16:
+                records.dense(record, count+1, run.previous)
+            else:
+                records.indirect(record, offsets)
         else:
             field = 2 if draw['indexed'] else 0
             for offset in offsets:

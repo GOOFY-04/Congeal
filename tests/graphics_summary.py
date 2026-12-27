@@ -71,6 +71,11 @@ def measured(row):
               and counts['batchedComputeBindings'] <= row['batchedComputeBindings']
               and sum(counts[k] for k in ('recordNanoseconds', 'commitNanoseconds', 'waitNanoseconds'))
               <= counts['backendSeconds'] * 1e9 + 1500, 'invalid submission timing')
+    if 'compactIndirectRecordsSaved' in counts or 'firstFrameCompactIndirectRecordsSaved' in counts:
+        saved = counts.get('compactIndirectRecordsSaved')
+        first = counts.get('firstFrameCompactIndirectRecordsSaved')
+        check(type(saved) is int and type(first) is int and 0 <= first <= saved <= batched,
+              'invalid number of compact indirect draw records')
     if 'multiDrawIndirectDraws' in counts or 'multiDrawIndirectCalls' in counts:
         grouped = counts.get('multiDrawIndirectDraws', -1)
         calls = counts.get('multiDrawIndirectCalls', -1)

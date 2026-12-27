@@ -92,6 +92,8 @@ def phase_counts(summary, worker):
     extra = ('batchedComputeDispatches', 'batchedComputeBarriers')
     if any(k in mark for k in extra for mark in (start, first, end, worker)):
         keys += extra
+    if any('compactIndirectRecordsSaved' in mark for mark in (start, first, end, worker)):
+        keys += ('compactIndirectRecordsSaved',)
     multi = ('multiDrawIndirectDraws', 'multiDrawIndirectCalls')
     if any(k in mark for k in multi for mark in (start, first, end, worker)):
         keys += multi
@@ -101,6 +103,12 @@ def phase_counts(summary, worker):
               'invalid submission counter ' + k)
         result[k] = c - a
         result['firstFrame' + k[0].upper() + k[1:]] = b - a
+    if 'compactIndirectRecordsSaved' in result:
+        before = lost = 0
+        for mark in (start, first, end, worker):
+            total, packed = mark.get('batchedIndirectDraws'), mark['compactIndirectRecordsSaved']
+            check(type(total) is int and packed-lost <= total-before, 'invalid indirect compression totals')
+            before, lost = total, packed
     check(0 < result['hostThreadNanoseconds'] and
           result['batchedComputeBindings'] <= worker['nativeObjCCalls'], 'invalid CPU observation')
     return result

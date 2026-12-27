@@ -61,34 +61,83 @@ static void testRanges(MTL::Device *device, RMRef queue, RMRef pipeline, RMRef t
         profile[0] != 31 || profile[1] != 37)
         throw std::runtime_error("indirect record failure lost its ordinal: " + error);
 
-    std::vector<double> times;
-    using Clock = std::chrono::steady_clock;
-    for (int j = 0; j < 24; ++j) {
-        auto t = Clock::now();
-        std::unique_ptr<RMHandle, decltype(&rm_destroy)> cmd(
-            rm_record_profiled(queue, records.data(), records.size(), profile), rm_destroy);
-        double elapsed = std::chrono::duration<double, std::micro>(Clock::now() - t).count();
-        if (!cmd) throw std::runtime_error(rm_last_error());
-        if (j >= 3) times.push_back(elapsed);
-        if (!rm_commit(cmd.get(), [](void *) {}, nullptr) || !rm_wait(cmd.get(), false)
-            || rm_status(cmd.get()) != 4)
-            throw std::runtime_error("indirect submission failed");
-        if ((requireMultiDraw && !profile[1]) || (profile[1] == 0) != (profile[0] == 0) ||
-            profile[1]*2 > profile[0] || profile[0] > 2*n-4 ||
-            (profile[1] && profile[1] < 4))
-            throw std::runtime_error("wrong number of multi-draw commands");
-        auto pixels = static_cast<const uint32_t *>(rm_contents(result));
-        if (!pixels) throw std::runtime_error("missing range readback");
-        for (uint32_t i = 0; i < w*h; ++i) {
-            const uint32_t x = i%w - 460, y = i/w - 40;
-            const bool inside = x < 1000 && y < h && y*1000+x < 2*n;
-            if (pixels[i] != (inside ? 0xffffffffu : 0xff000000u))
-                throw std::runtime_error("range pixel mismatch at " + std::to_string(i));
-        }
+    // Describe the same private argument stream using a head and logical
+    // length for each dense region, including both sides of the state setter.
+    std::vector<RMRecord> heads;
+    std::vector<uint32_t> lengths;
+    for (size_t i = 0; i < records.size();) {
+        const auto &row = records[i];
+        uint32_t count = 1;
+        if (row.op == RMOp::DrawIndirect) count = n;
+        if (row.op == RMOp::DrawIndexedIndirect) count = i < 6 + n + n/2 ? n/4 : n/2;
+        heads.push_back(row);
+        lengths.push_back(count);
+        i += count;
     }
-    std::sort(times.begin(), times.end());
-    std::printf("Ranges: %u draws, %llu grouped into %llu commands, median record %.2f us, "
-                "24 identical readbacks, out-of-bounds rejected\n", 2*n,
-                static_cast<unsigned long long>(profile[0]),
-                static_cast<unsigned long long>(profile[1]), times[times.size()/2]);
+    if (heads.size() != 14 || lengths[5] != n || lengths[6] != n/4 || lengths[7] != 1 ||
+        lengths[8] != n/4 || lengths[9] != n/2)
+        throw std::runtime_error("invalid test ranges");
+    auto reject = [&](const uint32_t *runs, const std::string &reason) {
+        if (auto *bad = rm_record_runs(queue, heads.data(), heads.size(), runs, profile)) {
+            rm_destroy(bad);
+            throw std::runtime_error("invalid indirect run accepted");
+        }
+        auto message = std::string(rm_last_error());
+        if (profile[0] != 31 || profile[1] != 37 || message.find(reason) == std::string::npos)
+            throw std::runtime_error("wrong indirect run failure: " + message);
+    };
+    reject(nullptr, "missing run lengths");
+    auto altered = lengths;
+    altered[5] = 0;
+    reject(altered.data(), "command 5: invalid run length");
+    altered[5] = 65536;
+    reject(altered.data(), "command 5: invalid run length");
+    altered = lengths;
+    altered[7] = 2;
+    reject(altered.data(), "command " + std::to_string(5+n+n/4) + ": only indirect");
+    altered = lengths;
+    ++altered[9];
+    reject(altered.data(), "command " + std::to_string(end) + " (opcode 46)");
+    auto lastOffset = heads[9].args[2];
+    heads[9].args[2] = UINT64_MAX-20;
+    reject(lengths.data(), "command " + std::to_string(end-n/2+2) + ": indirect offset overflow");
+    heads[9].args[2] = lastOffset;
+    auto oldOp = heads[10].op;
+    heads[10].op = static_cast<RMOp>(0xffff);
+    reject(lengths.data(), "command " + std::to_string(end) + " (opcode ");
+    heads[10].op = oldOp;
+
+    for (bool packed : {false, true}) {
+        std::vector<double> times;
+        using Clock = std::chrono::steady_clock;
+        for (int j = 0; j < 24; ++j) {
+            auto t = Clock::now();
+            std::unique_ptr<RMHandle, decltype(&rm_destroy)> cmd(
+                packed ? rm_record_runs(queue, heads.data(), heads.size(), lengths.data(), profile)
+                       : rm_record_profiled(queue, records.data(), records.size(), profile), rm_destroy);
+            double elapsed = std::chrono::duration<double, std::micro>(Clock::now() - t).count();
+            if (!cmd) throw std::runtime_error(rm_last_error());
+            if (j >= 3) times.push_back(elapsed);
+            if (!rm_commit(cmd.get(), [](void *) {}, nullptr) || !rm_wait(cmd.get(), false)
+                || rm_status(cmd.get()) != 4)
+                throw std::runtime_error("indirect submission failed");
+            if ((requireMultiDraw && !profile[1]) || (profile[1] == 0) != (profile[0] == 0) ||
+                profile[1]*2 > profile[0] || profile[0] > 2*n-4 ||
+                (profile[1] && profile[1] < 4))
+                throw std::runtime_error("wrong number of multi-draw commands");
+            auto pixels = static_cast<const uint32_t *>(rm_contents(result));
+            if (!pixels) throw std::runtime_error("missing range readback");
+            for (uint32_t i = 0; i < w*h; ++i) {
+                const uint32_t x = i%w - 460, y = i/w - 40;
+                const bool inside = x < 1000 && y < h && y*1000+x < 2*n;
+                if (pixels[i] != (inside ? 0xffffffffu : 0xff000000u))
+                    throw std::runtime_error("range pixel mismatch at " + std::to_string(i));
+            }
+        }
+        std::sort(times.begin(), times.end());
+        std::printf("%s: %u draws, %llu grouped into %llu commands, median record %.2f us, "
+                    "24 identical readbacks, out-of-bounds rejected\n", packed ? "Packed ranges" : "Ranges", 2*n,
+                    static_cast<unsigned long long>(profile[0]),
+                    static_cast<unsigned long long>(profile[1]), times[times.size()/2]);
+    }
 }

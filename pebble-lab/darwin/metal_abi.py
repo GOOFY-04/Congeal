@@ -8,6 +8,7 @@ import hashlib
 import operator
 import posixpath
 import struct
+from array import array
 from collections.abc import Sequence
 from contextlib import ExitStack
 
@@ -185,6 +186,51 @@ class DrawHistory(Sequence):
         return len(self) == len(other) and all(a == b for a, b in zip(self, other))
 
 
+class _DenseDraws(Sequence):
+    """One checked indirect draw and a count, expanding on mutable inspection."""
+    __slots__ = ('head', 'count', '_block')
+
+    def __init__(self, head, count, last):
+        require(type(head) is Record and head.op in (45, 46) and not head.data and not head.length,
+                'invalid indirect run head')
+        field, step = (2, 20) if head.op == 46 else (0, 16)
+        require(2 <= count <= 65536 and 0 <= last < 1 << 64
+                and head.args[field] + (count-1)*step == last, 'invalid indirect run extent')
+        self.head = Record.from_buffer_copy(head)
+        self.count = count
+        self._block = None
+
+    def __len__(self):
+        return self.count
+
+    def representative(self):
+        # State walkers and counters do not need the full array.
+        return self._block[0] if self._block is not None else Record.from_buffer_copy(self.head)
+
+    def materialize(self):
+        if self._block is None:
+            field, step = (2, 20) if self.head.op == 46 else (0, 16)
+            first = self.head.args[field]
+            offsets = range(first, first + step*self.count, step)
+            self._block = _draw_block(self.head, memoryview(array('Q', offsets)))
+        return self._block
+
+    def __getitem__(self, index):
+        return self.materialize()[index]
+
+    def __iter__(self):
+        return iter(self.materialize())
+
+
+def _draw_block(source, offsets):
+    count = len(offsets)
+    block = (Record * count).from_buffer(bytearray(source) * count)
+    stride = ct.sizeof(Record) // ct.sizeof(Q)
+    field = Record.args.offset // ct.sizeof(Q) + (2 if source.op == 46 else 0)
+    memoryview(block).cast('B').cast('Q')[field::stride] = offsets
+    return block
+
+
 class DrawCommands:
     """Ordered host records with contiguous runs of checked indirect draws.
 
@@ -245,18 +291,24 @@ class DrawCommands:
                 'invalid indirect draw run')
         # The source is a scalar draw validated by the normal encoder.
         require(self._parts and self._parts[-1] is source, 'missing checked draw')
-        block = (Record * count).from_buffer(bytearray(source) * count)
-        stride = ct.sizeof(Record) // ct.sizeof(Q)
-        field = Record.args.offset // ct.sizeof(Q) + (2 if source.op == 46 else 0)
-        memoryview(block).cast('B').cast('Q')[field::stride] = offsets
-        self._parts.append(block)
+        self._parts.append(_draw_block(source, offsets))
         self.count += count
+
+    def dense(self, source, count, last):
+        """Called after the native gate has verified every intervening offset."""
+        require(self._parts and self._parts[-1] is source and type(count) is int
+                and count-1 <= 65536-self.count,
+                'missing or oversized checked draw run')
+        self._parts[-1] = _DenseDraws(source, count, last)
+        self.count += count-1
 
     def groups(self):
         """Expose a representative and its count for state and statistics only."""
         for item in self._parts:
             if type(item) is Record:
                 yield item, 1
+            elif type(item) is _DenseDraws:
+                yield item.representative(), len(item)
             else:
                 yield item[0], len(item)
 
@@ -264,8 +316,36 @@ class DrawCommands:
 def state_records(records):
     """Keep every state change, transfer and dispatch, plus each run's first draw."""
     if type(records) is DrawCommands:
-        return (item for item in records._parts if type(item) is Record)
+        return (item if type(item) is Record else item.representative()
+                for item in records._parts if type(item) in (Record, _DenseDraws))
     return records
+
+
+def pack_runs(records, uploads=()):
+    """Pack an all-dense command list for rm_record_runs, or request ordinary replay."""
+    if type(records) is not DrawCommands or len(records) + len(uploads) > 65536:
+        return None
+    require(all(type(r) is Record for r in uploads), 'invalid command upload')
+    heads = list(uploads)
+    lengths = [1]*len(uploads)
+    saved = 0
+    for item in records._parts:
+        if type(item) is Record:
+            heads.append(item)
+            lengths.append(1)
+        elif type(item) is _DenseDraws and item._block is None:
+            heads.append(item.head)
+            lengths.append(len(item))
+            saved += len(item)-1
+        else:
+            # Keep nonuniform offsets and any diagnostic modifications intact.
+            return None
+    if not saved:
+        return None
+    require(len(heads)+saved == len(records)+len(uploads), 'invalid logical record count')
+    raw = (Record * len(heads)).from_buffer(bytearray().join(heads))
+    raw._records = heads
+    return raw, (U * len(heads))(*lengths)
 
 
 def pack_records(records, uploads=()):
@@ -273,10 +353,12 @@ def pack_records(records, uploads=()):
     count = len(records)+len(uploads)
     array = Record * count
     if type(records) is DrawCommands:
-        parts = [*uploads, *records._parts] if uploads else records._parts
+        parts = [r.materialize() if type(r) is _DenseDraws else r for r in records._parts]
         require(all(type(r) is Record for r in uploads)
                 and all(type(r) is Record or (isinstance(r, ct.Array) and type(r)._type_ is Record and len(r))
-                        for r in records._parts), 'invalid command block')
+                        for r in parts), 'invalid command block')
+        if uploads:
+            parts = [*uploads, *parts]
         raw = bytearray().join(parts)
         require(len(raw) == ct.sizeof(array), 'invalid command span')
         packed = array.from_buffer(raw)
@@ -389,6 +471,10 @@ class MetalABI:
         if self.record_profiled is not None:
             self.record_profiled.restype = P
             self.record_profiled.argtypes = [*lib.rm_record.argtypes, ct.POINTER(Q)]
+        self.record_runs = getattr(lib, 'rm_record_runs', None)
+        if self.record_runs is not None:
+            self.record_runs.restype = P
+            self.record_runs.argtypes = [*lib.rm_record.argtypes, ct.POINTER(U), ct.POINTER(Q)]
         self.command_times = getattr(lib, 'rm_command_times', None)
         if self.command_times is not None:
             self.command_times.restype, self.command_times.argtypes = B, [P, ct.POINTER(Q)]

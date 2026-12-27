@@ -13,7 +13,7 @@ pub(super) struct Spans {
 /// normally, in particular even a redundant state setter is a boundary.
 fn dense_len(records: &[Record], indexed: bool) -> usize {
     let first = &records[0];
-    let (field, stride) = if indexed { (2, 20) } else { (0, 16) };
+    let (field, stride) = super::indirect_layout(indexed);
     let mut offset = first.args[field];
     for (i, r) in records.iter().enumerate().skip(1) {
         if r.op != first.op
@@ -38,48 +38,66 @@ impl Spans {
         records: &[Record],
         i: usize,
     ) -> Result<usize> {
-        let mut next = i + 1;
         if i < self.scalar_until {
-            return Ok(next);
+            return Ok(i + 1);
         }
         let indexed = records[i].op == Op::DrawIndexedIndirect as u32;
-        let end = i + dense_len(&records[i..], indexed);
+        let n = dense_len(&records[i..], indexed);
+        let done = self.after_head(q, active, &records[i], i, n)?;
+        // If the backend declined part of this run, skip rescanning it
+        // when processing the remaining draws one at a time.
+        self.scalar_until = i + n;
+        Ok(i + done)
+    }
+
+    /// Return the consumed prefix including the checked first draw.
+    /// Both packed ranges and ordinary arrays use identical Vulkan checks.
+    pub(super) fn after_head(
+        &mut self,
+        q: &Handle,
+        active: &mut Active,
+        r: &Record,
+        ordinal: usize,
+        n: usize,
+    ) -> Result<usize> {
+        let mut next = 1;
         let Active::R(encoder) = active else {
             return Ok(next);
         };
-        if end - next < 2 {
+        if n < 3 {
             return Ok(next);
         }
         let buffer = |h: H| match q.peer(h)? {
             Object::Buffer(b, ..) => Ok(b),
             _ => Err("expected Buffer".to_string()),
         };
-        let r = &records[i];
         let primitive = r.slot.try_into().map_err(describe)?;
-        let (indices, args, field) = if indexed {
+        let indexed = r.op == Op::DrawIndexedIndirect as u32;
+        let (indices, args) = if indexed {
             let indices = rt::IndexBuffer {
                 buffer: buffer(r.a)?,
                 offset: r.args[1],
                 index_type: r.n(0)?.try_into().map_err(describe)?,
             };
-            (Some(indices), buffer(r.b)?, 2)
+            (Some(indices), buffer(r.b)?)
         } else {
-            (None, buffer(r.a)?, 0)
+            (None, buffer(r.a)?)
         };
-        while end - next >= 2 {
+        let (field, step) = super::indirect_layout(indexed);
+        while n - next >= 2 {
+            // The ordinary scan and packed-run validator both checked
+            // every offset through the last element for overflow.
+            let offset = r.args[field] + step * next as u64;
             let count = encoder
                 .try_indirect_range(
                     primitive,
                     indices,
                     args,
-                    records[next].args[field],
-                    u32::try_from(end - next).unwrap_or(u32::MAX),
+                    offset,
+                    u32::try_from(n - next).unwrap_or(u32::MAX),
                 )
-                .map_err(|e| format!("command {next} (opcode {}): {e:?}", r.op))?;
+                .map_err(|e| format!("command {} (opcode {}): {e:?}", ordinal + next, r.op))?;
             if count == 0 {
-                // The scalar path will report the exact offending record on a
-                // bounds error. Do not rescan an unsupported run quadratically.
-                self.scalar_until = end;
                 break;
             }
             next += count as usize;

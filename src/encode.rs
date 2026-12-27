@@ -10,6 +10,7 @@ use std::{ffi::c_void, ptr};
 include!(concat!(env!("OUT_DIR"), "/ops.rs"));
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Record {
     op: u32,
     slot: u32,
@@ -508,6 +509,108 @@ pub unsafe extern "C" fn rm_record_profiled(
     count: usize,
     profile: *mut [u64; 2],
 ) -> *mut Handle {
+    record_impl(queue, records, count, ptr::null(), profile)
+}
+
+/// Each length includes its head record. Only ordinary indirect draws may
+/// repeat. The caller owns all handles, the record array and the parallel
+/// length array until this synchronous call returns.
+#[no_mangle]
+pub unsafe extern "C" fn rm_record_runs(
+    queue: H,
+    records: *const Record,
+    count: usize,
+    lengths: *const u32,
+    profile: *mut [u64; 2],
+) -> *mut Handle {
+    if count != 0 && lengths.is_null() {
+        return ffi(ptr::null_mut(), || Err("missing run lengths".into()));
+    }
+    record_impl(queue, records, count, lengths, profile)
+}
+
+fn indirect_layout(indexed: bool) -> (usize, u64) {
+    if indexed {
+        (2, 20)
+    } else {
+        (0, 16)
+    }
+}
+
+const MAX_RUN_RECORDS: usize = 65536;
+
+fn validate_runs(records: &[Record], lengths: &[u32]) -> Result<()> {
+    let mut ordinal = 0usize;
+    for (r, &n) in records.iter().zip(lengths) {
+        if n == 0 || n as usize > MAX_RUN_RECORDS - ordinal {
+            return Err(format!("command {ordinal}: invalid run length"));
+        }
+        if n > 1 {
+            let indexed = r.op == Op::DrawIndexedIndirect as u32;
+            if !indexed && r.op != Op::DrawIndirect as u32 {
+                return Err(format!("command {ordinal}: only indirect draws can repeat"));
+            }
+            let (field, step) = indirect_layout(indexed);
+            let first = r.args[field];
+            if first.checked_add(u64::from(n - 1) * step).is_none() {
+                let bad = ordinal + ((u64::MAX - first) / step + 1) as usize;
+                return Err(format!("command {bad}: indirect offset overflow"));
+            }
+        }
+        ordinal += n as usize;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+
+    fn row(op: Op) -> Record {
+        Record {
+            op: op as u32,
+            slot: 0,
+            a: ptr::null(),
+            b: ptr::null(),
+            args: [0; 12],
+            floats: [0.0; 6],
+            data: ptr::null(),
+            len: 0,
+        }
+    }
+
+    #[test]
+    fn limit_is_on_logical_commands_and_only_draws_repeat() {
+        let clear = row(Op::Render);
+        let draw = row(Op::DrawIndexedIndirect);
+        assert!(validate_runs(&[clear, draw], &[1, 65535]).is_ok());
+        for counts in [[1, 65536], [1, 0], [2, 1], [0, 7], [1, u32::MAX]] {
+            assert!(validate_runs(&[clear, draw], &counts).is_err());
+        }
+    }
+
+    #[test]
+    fn offset_overflow_identifies_first_bad_draw_in_the_full_stream() {
+        for (op, field, step) in [(Op::DrawIndirect, 0, 16), (Op::DrawIndexedIndirect, 2, 20)] {
+            let mut head = row(op);
+            head.args[field] = u64::MAX - 4 * step;
+            let records = [row(op), row(Op::End), head];
+            assert!(validate_runs(&records, &[100, 1, 5]).is_ok());
+            assert_eq!(
+                validate_runs(&records, &[100, 1, 6]).unwrap_err(),
+                "command 106: indirect offset overflow"
+            );
+        }
+    }
+}
+
+unsafe fn record_impl(
+    queue: H,
+    records: *const Record,
+    count: usize,
+    lengths: *const u32,
+    profile: *mut [u64; 2],
+) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         #[cfg(feature = "multi-draw")]
         let mut spans = ranges::Spans::default();
@@ -521,36 +624,70 @@ pub unsafe extern "C" fn rm_record_profiled(
             if records.is_null() || count > isize::MAX as usize / std::mem::size_of::<Record>() {
                 return Err("invalid record array".into());
             }
+            if !lengths.is_null() && count > MAX_RUN_RECORDS {
+                return Err("too many run records".into());
+            }
             let records = std::slice::from_raw_parts(records, count);
+            let runs = if lengths.is_null() {
+                None
+            } else {
+                let lengths = std::slice::from_raw_parts(lengths, count);
+                validate_runs(records, lengths)?;
+                Some(lengths)
+            };
+            let mut extra = 0;
             let mut begin = 0;
             let mut next = 0;
             while next < records.len() {
                 let i = next;
                 next += 1;
                 let r = &records[i];
+                let ordinal = i + extra;
+                let repeated = runs.map_or(1, |ns| ns[i] as usize);
                 // At most seven additional colors and ten resolve destinations.
                 if r.op == Op::RenderResolve as u32 {
                     active.idle()?;
                     if r.slot > 9 || r.a.is_null() || i - begin >= 17 {
-                        return Err(format!("command {i}: invalid resolve attachment"));
+                        return Err(format!("command {ordinal}: invalid resolve attachment"));
                     }
                     continue;
                 }
                 if r.op == Op::RenderColor as u32 {
                     active.idle()?;
                     if !(1..=7).contains(&r.slot) || r.a.is_null() || i - begin >= 17 {
-                        return Err(format!("command {i}: invalid extra color attachment"));
+                        return Err(format!("command {ordinal}: invalid extra color attachment"));
                     }
                     continue;
                 }
                 if begin != i && r.op != Op::Render as u32 {
-                    return Err(format!("command {i}: expected Render after attachment records"));
+                    return Err(format!(
+                        "command {ordinal}: expected Render after attachment records"
+                    ));
                 }
                 record(q, &cb, &mut active, r, &records[begin..i])
-                    .map_err(|e| format!("command {i} (opcode {}): {e}", r.op))?;
-                #[cfg(feature = "multi-draw")]
-                if r.op == Op::DrawIndexedIndirect as u32 || r.op == Op::DrawIndirect as u32 {
-                    next = spans.after_scalar(q, &mut active, records, i)?;
+                    .map_err(|e| format!("command {ordinal} (opcode {}): {e}", r.op))?;
+                if repeated > 1 {
+                    #[cfg(feature = "multi-draw")]
+                    let first = spans.after_head(q, &mut active, r, ordinal, repeated)?;
+                    #[cfg(not(feature = "multi-draw"))]
+                    let first = 1;
+                    let (field, step) = indirect_layout(r.op == Op::DrawIndexedIndirect as u32);
+                    let mut copy = *r;
+                    for j in first..repeated {
+                        copy.args[field] = r.args[field] + step * j as u64;
+                        record(q, &cb, &mut active, &copy, &[]).map_err(|e| {
+                            format!("command {} (opcode {}): {e}", ordinal + j, r.op)
+                        })?;
+                    }
+                    extra += repeated - 1;
+                } else {
+                    #[cfg(feature = "multi-draw")]
+                    if runs.is_none()
+                        && (r.op == Op::DrawIndexedIndirect as u32
+                            || r.op == Op::DrawIndirect as u32)
+                    {
+                        next = spans.after_scalar(q, &mut active, records, i)?;
+                    }
                 }
                 begin = next;
             }
@@ -612,8 +749,13 @@ pub unsafe extern "C" fn rm_command_times(h: H, out: *mut [u64; 4]) -> bool {
         let gpu_end = c.gpu_end_time();
         let gpu_start = if gpu_end == 0 { 0 } else { c.gpu_start_time() };
         let kernel_end = c.kernel_end_time();
-        let kernel_start = if kernel_end == 0 { 0 } else { c.kernel_start_time() };
-        *out.as_mut().ok_or("missing command times")? = [kernel_start, kernel_end, gpu_start, gpu_end];
+        let kernel_start = if kernel_end == 0 {
+            0
+        } else {
+            c.kernel_start_time()
+        };
+        *out.as_mut().ok_or("missing command times")? =
+            [kernel_start, kernel_end, gpu_start, gpu_end];
         Ok(true)
     })
 }

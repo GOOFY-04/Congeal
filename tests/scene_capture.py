@@ -59,6 +59,24 @@ class SceneEvidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 phase_counts(report, dict(worker, **{key: 11}))
 
+    def test_compact_draw_count_is_bounded_by_each_native_batch(self):
+        from general_graphics import PHASE_COUNTERS, phase_counts
+        worker = dict.fromkeys(PHASE_COUNTERS, 20)
+        worker['nativeObjCCalls'] = 30
+        report = dict(startCounters=dict.fromkeys(PHASE_COUNTERS, 2),
+                      firstFrameCounters=dict.fromkeys(PHASE_COUNTERS, 5),
+                      finishCounters=dict.fromkeys(PHASE_COUNTERS, 12))
+        for mark, total, packed in zip((*report.values(), worker), (5, 14, 45, 50), (0, 9, 39, 41)):
+            mark.update(batchedIndirectDraws=total, compactIndirectRecordsSaved=packed)
+        result = phase_counts(report, worker)
+        self.assertEqual(result['compactIndirectRecordsSaved'], 39)
+        self.assertEqual(result['firstFrameCompactIndirectRecordsSaved'], 9)
+        for key in ('batchedIndirectDraws', 'compactIndirectRecordsSaved'):
+            with self.assertRaises(ValueError):
+                phase_counts(report, dict(worker, **{key: True}))
+        with self.assertRaises(ValueError):
+            phase_counts(report, dict(worker, compactIndirectRecordsSaved=46))
+
     def test_launcher_can_select_cpu_engine_after_import(self):
         import subprocess
         import sys
