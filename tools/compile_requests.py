@@ -46,15 +46,21 @@ def build(index, expected, destination, reuse=None, reuse_digest=None):
     destination = checked_directory(destination)
     requests = read_requests(index, expected)
     require(bool(reuse) == bool(reuse_digest), 'supply both reuse manifest and digest')
-    available = load(reuse, reuse_digest) if reuse else {}
-    total = reused = 0
+    available = load(reuse, reuse_digest, allow_archive=False) if reuse else {}
+    binaries = (available[key] if key in available else compile_one(req, src)
+                for key, (req, src) in requests.items())
+    return publish(destination, requests, binaries, reused=len(requests.keys() & available.keys()))
+
+
+def publish(destination, requests, binaries, *, reused=0, archive_target=None):
+    total = 0
     rows, libraries = [], []
-    for key, (request, source) in requests.items():
-        data = available.get(key)
-        if data is None:
-            data = compile_one(request, source)
-        else:
-            reused += 1
+    # The system Python on the reference Mac can predate zip(strict=True).
+    binaries = iter(binaries)
+    for key in requests:
+        data = next(binaries, None)
+        require(data is not None, 'missing compiled library')
+        request, _ = requests[key]
         total += len(data)
         require(total <= MAX_BYTES, 'Metal library budget exceeded')
         filename = f'library-{len(rows):04d}.metallib'
@@ -64,13 +70,17 @@ def build(index, expected, destination, reuse=None, reuse_digest=None):
         if len(key) == 5:
             row['macroSha256'] = key[4]
         rows.append(row)
+    require(next(binaries, None) is None, 'unexpected compiled library')
     # A compiler error leaves no partial set. Publish the manifest last.
     out = new_directory(destination)
     for filename, data in libraries:
         with (out/filename).open('xb') as f:
             f.write(data)
     manifest = out/'manifest.json'
-    raw = (json.dumps(dict(schema=2, target=TARGET, libraries=rows), indent=2)+'\n').encode()
+    doc = dict(schema=2, target=TARGET, libraries=rows)
+    if archive_target:
+        doc.update(schema=3, kind='metal-binary-archive', target=archive_target)
+    raw = (json.dumps(doc, indent=2)+'\n').encode()
     with manifest.open('xb') as f:
         f.write(raw)
     digest = sha256(raw).hexdigest()

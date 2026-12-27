@@ -28,20 +28,27 @@ def check_library(data, version):
     require(data.count((TARGET + '.0').encode()) == count, 'AIR target mismatch')
 
 
-def load(path, expected):
+def load(path, expected, *, allow_archive=True):
     """Only the host selects the manifest and its digest.
 
     Source filenames in a manifest are informational and are never opened.
     Version 2 can also bind an exact set of preprocessor definitions.
+    Version 3 identifies the portable slice of a macOS pipeline archive.
+    It records the actual system compiler target, separate from offline builds.
     """
     path = Path(path).resolve(strict=True)
     require(path.is_file() and 0 < path.stat().st_size <= 2 << 20, 'invalid manifest size')
     raw = path.read_bytes()
     require(sha256(raw).hexdigest() == expected.lower(), 'Metal manifest digest mismatch')
     doc = json.loads(raw)
-    require(isinstance(doc, dict) and type(doc.get('schema')) is int and doc['schema'] in (1, 2)
-            and doc.get('target') == TARGET,
-            'unsupported Metal manifest')
+    require(isinstance(doc, dict) and type(doc.get('schema')) is int, 'invalid Metal manifest')
+    archived = doc['schema'] == 3
+    if archived:
+        from metal_archive import inspect_archive
+        require(allow_archive and doc.get('kind') == 'metal-binary-archive'
+                and doc.keys() == {'schema', 'target', 'kind', 'libraries'}, 'unsupported Metal archive manifest')
+    else:
+        require(doc['schema'] in (1, 2) and doc.get('target') == TARGET, 'unsupported Metal manifest')
     rows = doc.get('libraries')
     require(isinstance(rows, list) and 1 <= len(rows) <= 512, 'invalid Metal manifest entries')
     cache, total = {}, 0
@@ -56,7 +63,7 @@ def load(path, expected):
         major, minor = map(int, version.split('.'))
         key = (source, (major << 16) | minor, fast, None)
         if 'macroSha256' in row:
-            require(doc['schema'] == 2 and isinstance(row['macroSha256'], str)
+            require(doc['schema'] in (2, 3) and isinstance(row['macroSha256'], str)
                     and re.fullmatch('[a-f0-9]{64}', row['macroSha256']), 'invalid Metal macro digest')
             key += (row['macroSha256'],)
         require(key not in cache, 'duplicate Metal library key')
@@ -72,6 +79,10 @@ def load(path, expected):
         with file.open('rb') as f:
             data = f.read(size + 1)
         require(len(data) == size and sha256(data).hexdigest() == library, 'Metal library digest mismatch')
-        check_library(data, version)
+        if archived:
+            target, _ = inspect_archive(data, version, fast)
+            require(target == doc['target'], 'Metal archive AIR target mismatch')
+        else:
+            check_library(data, version)
         cache[key] = data
     return cache

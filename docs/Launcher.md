@@ -154,13 +154,13 @@ $set = 'target/macos-metal/reference'
 .\congeal.cmd run --gpu 4060 --metal-manifest "$set/manifest.json" --manifest-sha256 $env:TRUSTED_MANIFEST_SHA256 --report target/guest-msl3.json --frame target/guest-msl3.png "$set/MetalGuest" -- 3.0
 ```
 
-The launcher verifies the manifest, each library digest, MSL version and AIR target before starting the guest. It selects a library using the SHA-256 of the requested source, exact language version and fast-math flag. Schema 2 also supports `macroSha256`, the SHA-256 of the sorted UTF-8 definition arguments joined by one NUL byte. Schema 1 and entries without that field match only requests with no macros. Reports count `manifestHits` and `manifestMisses`. A miss stops execution without consulting the Windows compiler or disk cache. The launcher rejects `--msl23` and `--retry-optimization` in this mode. These checks rely on a trusted build to associate each source with the right binary.
+The launcher verifies the manifest, each library digest, MSL version and AIR target before starting the guest. It selects a library using the SHA-256 of the requested source, exact language version and fast-math flag. Schemas 2 and 3 also support `macroSha256`, the SHA-256 of the sorted UTF-8 definition arguments joined by one NUL byte. Schema 1 and entries without that field match only requests with no macros. Reports count `manifestHits` and `manifestMisses`. A miss stops execution without consulting the Windows compiler or disk cache. The launcher rejects `--msl23` and `--retry-optimization` in this mode. These checks rely on a trusted build to associate each source with the right binary.
 
 The tested Xcode 16.4 set produced the same 1920 × 1080 image with MSL 2.3 and 3.0 through this CLI. The [independent guest test](../tests/xcode_guest.py) checks the GPU version word and all pixels. The local Windows 1.2 tools could compile the 2.3 variant from source. This setup provides no general MSL 3.0 source compiler on Windows.
 
 ### Capturing and compiling runtime requests
 
-Enable `--capture-msl NEW_DIR` only for trusted code that you have permission to save and compile. **The capture directory contains the exact guest shader sources and macro values. Keep it private.** Capture is off by default. Use new local directories outside app bundles and keep reports and frames outside the capture. The tools add ignore rules and do not transfer any files. The ordinary report contains only counts, byte size and the SHA-256 of `requests.json` in `metalCapture`.
+Enable `--capture-msl NEW_DIR` only for trusted code that you have permission to save and compile. **The capture directory contains the exact guest shader sources and macro values. Keep it private.** Capture is off by default. Use new local directories outside app bundles and keep reports and frames outside the capture. The launcher adds ignore rules. It never sends the capture to another machine. The ordinary report contains only counts, byte size and the SHA-256 of `requests.json` in `metalCapture`.
 
 Build the [demo bundle](#independent-smoke-test) and run the following on Windows. This example captures three requests in the CLI child, compiles the two distinct variants, and launches the same worker directly with the resulting manifest.
 
@@ -187,6 +187,31 @@ The [integration test](../tests/guest_requests.py) uses the Xcode set above and 
 ```powershell
 python -I -B tests/guest_requests.py --manifest "$set/manifest.json" --manifest-sha256 $env:TRUSTED_MANIFEST_SHA256 --gpu 4060
 ```
+
+### Building with the system Metal compiler
+
+For supported shaders, [compile_archive.py](../tools/compile_archive.py) uses [Metal binary archives](https://developer.apple.com/documentation/metal/metal-binary-archives) on an Apple Silicon Mac with Command Line Tools. It requires a working Metal device and `xcrun clang`. The tested Mac had system Python 3.9.6 and no offline `metal` compiler. Windows can subsequently run the ARM64 executable with the resulting libraries while disconnected from the Mac.
+
+Start with the private capture above. Review the requests before using a remote host. **`--host` sends the validated shader text and macro values to that Mac**, together with the [compiler helper](../tools/archive_metal.m). Only use a trusted SSH alias with a verified host key, noninteractive sign-in and sources you can share. No guest executable, Windows path, readback or login secret is part of the compiler request. The helper builds in a private temporary directory. The tool never runs automatically.
+
+```powershell
+$built = python -I -B tools/compile_archive.py target/requests/requests.json --sha256 $capture.sha256 --host metal-reference --out target/archived
+if ($LASTEXITCODE) { throw 'Metal archive build failed' }
+$archive = $built | ConvertFrom-Json
+.\congeal.cmd run --gpu 4060 --metal-manifest target/archived/manifest.json --manifest-sha256 $archive.sha256 --report target/archive-run.json $app -- TMacro
+```
+
+Alternatively, run this in a trusted checkout on the Mac with the capture already present. Return the resulting directory and a trusted copy of the printed digest to Windows.
+
+```sh
+python3 -I -B tools/compile_archive.py private/requests.json --sha256 "$CAPTURE_SHA256" --local --out archived
+```
+
+The helper compiles the requested dialect, macros and math mode, and populates pipeline descriptors to obtain an archive. The [reader](../pebble-lab/darwin/metal_archive.py) selects the portable AIR slice, checks its function names and stages against Metal, verifies every module digest and records the observed target in a schema 3 manifest. The native Apple GPU image is discarded. The tested archive contained `air64_v28-apple-macosx26.5.0`. The offline builder targets macOS 13 and refuses to relabel these libraries via `--reuse`.
+
+This is experimental. A system update may change the archive layout. The reader rejects unknown formats, incomplete function sets, specialized constants and mismatched options. The compiler currently accepts compute kernels and a single BGRA8 vertex/fragment pair without vertex attributes. Keep the normal offline compiler for other sources. A manifest miss remains fatal. A shader dialect alone does not specify which API features an application needs.
+
+Add `--archive-host metal-reference` to the integration test to compile only the pinned in-tree fixtures. With local compilation disabled for replay, the RTX 4060 Laptop GPU and Intel integrated graphics matched seven buffer readbacks for macro variants, a reduction, a partial threadgroup and concurrent dispatches. The unchanged MetalGuest requested MSL 3.0 and drew one million instances in two draws. Both devices reproduced the Xcode frame and rejected a 2.3 request against the 3.0 manifest. The function constant test failed before publishing a library as expected.
 
 ### Libraries shipped with an application
 

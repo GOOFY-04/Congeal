@@ -10,7 +10,19 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tests'))
-from guest_bundle import APP, check, files, macro_digest, reference_digest
+from guest_bundle import (APP, check, concurrent_digest, files, macro_digest, reduction_digest,  # noqa: E402
+                          reference_digest, threadgroup_digest)
+
+# Allow only these exact in-tree guest fixtures to cross the network when
+# --archive-host is explicit. Each pin covers source digests and all options.
+ARCHIVE_REQUESTS = {
+    'TMacro': 'd8db04595f9cdade0ab590ac9f1f5aff4c2c0471e8ff42026156d4f51e02bacd',
+    'TReduce': '03ee20a75dee7f698d966d0ab9aa696e8b5474e425ce7d83ead89a4f29fe49b6',
+    'TBundle': 'cef5dcad595ec0aa8d22213ed99fe8ea44a886a6f575ef1427c0bcb1a93d6e3e',
+    'TGroups': '827561a93accc41241beae0009c850ebb708d196c10431fee6f365f8970a4e63',
+    'TWConcurrent': '05afa8ad3fd51513e382b169529f98961fd26f9ea085da66d5645c3b88a8d180',
+    'MSL3': 'd174260882ac27aeaf94eb636ea1df931f25a689385fad8751c20711cc5b78dd',
+}
 
 
 def run(opts, root):
@@ -39,7 +51,7 @@ def run(opts, root):
         check(('metalCapture' in result) == (not replay), 'unexpected capture status')
         return result, result['processes'][-1], proc.returncode
 
-    def compile_index(capture, result, count, reuse=False):
+    def compile_index(capture, result, count, reuse=False, *, archive=False, reject=False):
         meta = result['metalCapture']
         check(set(meta) == {'sources', 'requests', 'bytes', 'sha256'}
               and meta['sources'] == 1 and meta['requests'] == count, 'wrong capture metadata')
@@ -47,11 +59,21 @@ def run(opts, root):
         source, = capture.glob('*.metal')
         check(source.stat().st_size == meta['bytes'] and hashlib.sha256(index.read_bytes()).hexdigest()
               == meta['sha256'], 'capture index mismatch')
-        out = root/(capture.name+'-libs')
+        out = root/(capture.name+('-archive' if archive else '-libs'))
         flags = ['--reuse', opts.manifest, '--reuse-sha256', opts.manifest_sha256] if reuse else []
-        proc = subprocess.run([*command, ROOT/'tools/compile_requests.py', index, '--sha256', meta['sha256'],
+        tool = ROOT/'tools/compile_requests.py'
+        if archive:
+            check(opts.archive_host and not reuse and ARCHIVE_REQUESTS.get(capture.name) == meta['sha256'],
+                  'unrecognized archive fixture')
+            tool = ROOT/'tools/compile_archive.py'
+            flags = ['--host', opts.archive_host]
+        proc = subprocess.run([*command, tool, index, '--sha256', meta['sha256'],
                                '--out', out, *flags], cwd=ROOT, env=disabled if reuse else local,
                               capture_output=True, timeout=120)
+        if reject:
+            check(archive and proc.returncode == 1 and b'function constants' in proc.stderr
+                  and not out.exists(), 'expected function constant rejection before publication')
+            return None
         check(proc.returncode == 0, f'offline compilation failed for {capture.name}')
         info = json.loads(proc.stdout)
         check(info['libraries'] == count and info['reused'] == (count if reuse else 0), 'wrong library counts')
@@ -67,6 +89,8 @@ def run(opts, root):
         check(len(report['processes']) == 2 and not first['manifestHits'], 'expected real child compilation')
         if arg == 'TBundle':
             check(first['implicitStdlib'] == 1, 'missing implicit standard library')
+        else:
+            macro_report = report
         manifest = compile_index(capture, report, variants)
         _, second, _ = launch(APP, arg, replay=manifest)
         for worker in (first, second):
@@ -77,6 +101,26 @@ def run(opts, root):
                   f'wrong GPU result or counters for {arg}')
         check(second['manifestHits'] == calls, 'missing exact library')
         print(f'{arg} | {variants} variants | {calls} exact hits | {buffers} readbacks verified')
+        if opts.archive_host and arg == 'TBundle':
+            compile_index(capture, report, variants, archive=True, reject=True)
+            print('Function constants rejected before publishing a library')
+    if opts.archive_host:
+        for arg, variants, calls, buffers, digest in (
+                ('TMacro', 2, 3, 3, macro_digest()), ('TReduce', 1, 1, 2, reduction_digest()),
+                ('TGroups', 1, 1, 1, threadgroup_digest()), ('TWConcurrent', 1, 1, 1, concurrent_digest())):
+            capture = root/arg
+            if arg == 'TMacro':
+                report = macro_report
+            else:
+                report, first, _ = launch(APP, arg, '--cli', '--capture-msl', capture)
+                check(first['managedSha256'] == digest, 'unexpected initial Metal output')
+            manifest = compile_index(capture, report, variants, archive=True)
+            _, worker, _ = launch(APP, arg, '--native-imports', replay=manifest)
+            check(worker['mslRequests'] == worker['acceptedLibraries'] == worker['manifestHits'] == calls
+                  and worker['managedSha256'] == digest and worker['hashedBuffers'] == buffers
+                  and not worker['versionFallbacks'] and not worker['pipelineFailures'],
+                  'unexpected archive output for ' + arg)
+            print(f'{arg} | system Metal archive | {calls} exact hits | {buffers} readbacks verified')
     check(files() == original, 'guest bundle changed')
 
     # Even if an old frontend cannot handle 3.0, the original request survives.
@@ -98,6 +142,7 @@ def run(opts, root):
         check(attempt.returncode == 1 and b'failed for MSL 3.0' in attempt.stderr
               and not failed.exists() and root.name.encode() not in attempt.stderr,
               'failed compiler left partial output or an unfiltered diagnostic')
+    capture_report = report
     manifest = compile_index(capture, report, 1, reuse=True)
     _, worker, _ = launch(guest, '3.0', replay=manifest)
     check(worker['mslVersions'] == {'3.0': 1} and not worker['versionFallbacks']
@@ -108,6 +153,16 @@ def run(opts, root):
     check(report['stop'] and worker['manifestMisses'] == 1 and not worker['dispatches'],
           'replay did not reject a different language version')
     print(f'MetalGuest | Windows exit {code} | exact Xcode 3.0 replay | frame verified | 2.3 rejected')
+    if opts.archive_host:
+        manifest = compile_index(capture, capture_report, 1, archive=True)
+        _, worker, _ = launch(guest, '3.0', '--native-imports', replay=manifest)
+        check(worker['frameSha256'] == 'fc2dd5f17c2c19387e8d5981b7a94eaed205aa3bbc073d39a0b4366cb7c1c6b1'
+              and worker['manifestHits'] == worker['dispatches'] == worker['presents'] == 1
+              and worker['mslVersions'] == {'3.0': 1} and worker['draws'] == 2
+              and not worker['versionFallbacks'], 'wrong archived MSL 3.0 frame')
+        _, worker, _ = launch(guest, '2.3', replay=manifest, codes=(125,))
+        check(worker['manifestMisses'] == 1 and not worker['dispatches'], 'archive accepted the wrong dialect')
+        print('MetalGuest | system Metal 3.0 archive | frame verified | 2.3 rejected')
 
 
 if __name__ == '__main__':
@@ -117,5 +172,6 @@ if __name__ == '__main__':
     parser.add_argument('--engine', type=Path)
     parser.add_argument('--backend', type=Path)
     parser.add_argument('--gpu', default='')
+    parser.add_argument('--archive-host', help='compile the pinned test shaders on this trusted Mac over SSH')
     with tempfile.TemporaryDirectory() as folder:
         run(parser.parse_args(), Path(folder))
