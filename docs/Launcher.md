@@ -772,7 +772,7 @@ The observer checks the input hashes and embedded ARM64 code pages. It requires 
 
 The observer retains the first qualifying scene and up to six later varied frames at least 25 seconds apart. It encodes the PNGs after the process exits. For each retained image the verifier checks the BGRA digest and the central 1440 × 810 crop. The samples record the drawable pixel format, the sum of 8-bit luma values and counts at or above 250 and at 255. These statistics describe the stored image. Lighting, exposure and tone mapping can all affect the result. Earlier recordings retain only the first qualifying scene.
 
-The original 1.89 release reported the following results on the RTX 4060 Laptop GPU. All six runs used the optional vector engine and native imports. The second used the updated vector comparisons and Objective-C path. Runs three through five enabled CPU sampling and preferred performance cores. The sixth kept the CPU preference with sampling disabled. The loading column counts presents before the measured interval. Draws, dispatches and times in the last four columns cover the measured interval alone.
+The original 1.89 release reported the following results on the RTX 4060 Laptop GPU. All seven runs used the optional vector engine and native imports. The second used the updated vector comparisons and Objective-C path. Runs three through five enabled CPU sampling and preferred performance cores. The sixth kept the CPU preference with sampling disabled. The loading column counts presents before the measured interval. Draws, dispatches and times in the last four columns cover the measured interval alone.
 
 | Revision | Points | FPS | Seconds | Loading | Scene frames | Draws | Dispatches | Backend (s) | GPU (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -782,6 +782,7 @@ The original 1.89 release reported the following results on the RTX 4060 Laptop 
 | `67b1b52` | 134 | 0.5 | 251.9 | 316 | 133 | 1,870,156 | 22,866 | 20.106 | 18.018 |
 | `99687e3` | 195 | 0.9 | 209.7 | 313 | 194 | 2,678,476 | 33,358 | 19.482 | 17.413 |
 | `c074195` | 268 | 1.6 | 169.2 | 301 | 267 | 3,537,380 | 45,914 | 26.912 | 24.857 |
+| `1f0bae9` | 647 | 3.9 | 167.7 | 294 | 646 | 8,778,469 | 111,102 | 53.095 | 47.811 |
 
 All measured Vulkan batches had GPU timestamps. The second run took 512.547 seconds including setup and teardown. Its first scene present took 46.238 seconds after benchmark start, and the median of 267 guest intervals was 0.495 seconds. It issued 8,712,966 Objective-C calls via the optional bridge across the full run.
 
@@ -791,9 +792,11 @@ The fourth run took 843.985 seconds including setup and teardown. The emulation 
 
 The fifth run took 577.313 seconds including setup and teardown. Its emulation thread used 541.766 CPU seconds, with all 46,196 CPU samples in the highest performance class. The first scene present took 70.112 seconds and the median interval was 0.711 seconds. All 194 scene frames had distinct readback digests. This revision included faster integer-to-float vector conversions. Several components changed between runs, and the result does not isolate the effect of that optimization.
 
-The sixth run took 312.969 seconds end to end. The first scene present took 30.636 seconds and the median of 268 intervals was 0.526 seconds. All 267 scene frames had unique readback hashes. All 803 measured Vulkan batches had GPU timestamps. This run included the new ARM64 memory paths. No concurrent compute passes were requested. The two most recent runs differed in both CPU sampling and the software under test.
+The sixth run took 312.969 seconds end to end. The first scene present took 30.636 seconds and the median of 268 intervals was 0.526 seconds. All 267 scene frames had unique readback hashes. All 803 measured Vulkan batches had GPU timestamps. This run included the new ARM64 memory paths. No concurrent compute passes were requested. The fifth and sixth runs differed in both CPU sampling and the software under test.
 
-The last five runs each accepted all 294 library requests, including 290 under the explicit MSL 2.3 limit. All six runs exited successfully with unchanged application files. Six samples from each of the last four runs span multiple camera positions. Some sunlit objects look unusually bright. The readback checks establish frame variation. They leave native Metal image parity unverified.
+The seventh run used the PowerShell entry point with `-CaptureMsl`, native imports, performance core preference and HighQoS. Its first scene took 23.882 s. The median frame interval was 0.222 s. A fresh capture matched the original 244 sources and options byte for byte after resolving the request keys. The same 44 vertex and fragment pairs used the same attachment formats and sample counts. The order of requests differed, so the private file digests also differed. Each index must be checked against its own trusted digest before comparison.
+
+Runs two through seven accepted all 294 library requests, including 290 under the explicit MSL 2.3 limit. All seven exited successfully with unchanged application files. Six samples from each of runs three through six span multiple camera positions. Some sunlit objects look unusually bright. The readback checks establish frame variation. They leave native Metal image parity unverified.
 
 The [aggregate records](GravityMark-Runs.json) include binary digests, frame statistics and work within the measured interval. Run `python -I -B tests/graphics_summary.py` to check the totals and table without installing the benchmark. This tests internal consistency. It cannot authenticate the measurements or establish visual accuracy.
 
