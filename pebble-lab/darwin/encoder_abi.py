@@ -1014,7 +1014,7 @@ class EncoderABI:
                 if result is not None:
                     from compute_replay import Replay
                     replay = Replay(vm, stack, device, queue, result, self.compute_replay.capture)
-                    if not replay.prepare(records, uploads):
+                    if not replay.prepare(records, uploads, self.compute_replay.limit):
                         replay = None
             for batch in compute_batches(records):
                 commands = uploads + batch if uploads else batch

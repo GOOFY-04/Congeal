@@ -14,7 +14,8 @@ import time
 from image import require
 from readback import LIMIT
 
-MAX_BYTES = 512 << 20
+DEFAULT_MIB = 512
+MAX_MIB = 1024
 MAX_BUFFERS = 256
 MAX_SELECTORS = 16
 MAX_MATCHES = 20
@@ -23,6 +24,11 @@ CHUNK = 16 << 20
 # Buffer-only blit and compute passes, including barriers and expanded ICBs.
 OPS = {1, 2, 4, 5, 6, 11, 12, 13, 14, 17, 18, 19, 20, 21, 56}
 REFERENCES = {5: ('a', 'b'), 6: ('a',), 12: ('a',), 20: ('a',)}
+
+
+def budget(mib):
+    require(type(mib) is int and 1 <= mib <= MAX_MIB, 'invalid compute replay budget')
+    return mib << 20
 
 
 def selectors(values, matches):
@@ -44,7 +50,8 @@ def selectors(values, matches):
 
 class Selection:
     """A function selector counts appearances per process, independent of output."""
-    def __init__(self, keys, matches, capture=None):
+    def __init__(self, keys, matches, capture=None, mib=DEFAULT_MIB):
+        self.limit = budget(mib)
         self.capture = capture
         self.remaining = {k: 1 if type(k) is int else matches for k in keys}
         self.results = []
@@ -70,7 +77,7 @@ class Buffer:
     kind: str
 
 
-def resources(vm, commands):
+def resources(vm, commands, limit=DEFAULT_MIB << 20):
     """Use first-reference order and preserve aliasing in both directions of a copy."""
     handles = {}
     dispatch = False
@@ -107,7 +114,7 @@ def resources(vm, commands):
             total += allocation
     if None in handles.values():
         return 'unknown-buffer', ()
-    if total > MAX_BYTES:
+    if total > limit:
         return 'byte-limit', ()
     return None, tuple(handles.values())
 
@@ -207,9 +214,9 @@ class Replay:
             self.capture.add(right.hexdigest(), buf.size, lambda: b)
         return left.hexdigest(), right.hexdigest(), first, last
 
-    def prepare(self, records, uploads):
+    def prepare(self, records, uploads, limit):
         started = time.monotonic()
-        reason, self.buffers = resources(self.vm, [*uploads, *records])
+        reason, self.buffers = resources(self.vm, [*uploads, *records], limit)
         if reason:
             self.result.update(status='skipped', reason=reason)
             return False

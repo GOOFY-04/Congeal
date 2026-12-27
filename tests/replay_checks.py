@@ -10,7 +10,7 @@ import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'tests'), str(ROOT/'pebble-lab/darwin'), str(ROOT/'tools')]
-from compute_replay import (CHUNK, MAX_BYTES, Replay, Selection, bounds, resources, selectors,  # noqa: E402
+from compute_replay import (CHUNK, DEFAULT_MIB, Replay, Selection, bounds, budget, resources, selectors,  # noqa: E402
                             substitute)
 from geekbench_replay import pair  # noqa: E402
 from readback import ReadbackCapture  # noqa: E402
@@ -54,10 +54,29 @@ class ReplayChecks(unittest.TestCase):
         self.assertEqual(resources(vm, [FakeRecord(4)])[0], 'no-dispatch')
         self.assertEqual(resources(vm, [FakeRecord(19)])[0], 'no-buffers')
         self.assertEqual(resources(vm, [FakeRecord(20, 70)])[0], 'unknown-buffer')
-        api.buffers[1]['size'] = MAX_BYTES
+        api.buffers[1]['size'] = budget(DEFAULT_MIB)
         self.assertEqual(resources(vm, records)[0], 'byte-limit')
+        self.assertIsNone(resources(vm, records, budget(1024))[0])
+        api.buffers[1]['size'] += 4
+        self.assertEqual(resources(vm, records, budget(1024))[0], 'byte-limit')
         api.placements[1] = 1
         self.assertEqual(resources(vm, records)[0], 'heap-alias')
+
+    def test_budget(self):
+        data, _, row, _ = self.report()
+        self.assertEqual(Selection([1], 1).limit, 512 << 20)
+        row['allocationBytes'] = (512 << 20) + 4
+        with self.assertRaises(ValueError):
+            verify_replays(data)
+        data['computeReplay']['budgetMiB'] = 1024
+        verify_replays(data, strict=True)
+        for value in (1, 512, 1025, 0, -1, '1024', None, True, 1024.):
+            data['computeReplay']['budgetMiB'] = value
+            with self.assertRaises(ValueError):
+                verify_replays(data)
+        for value in (1025, 0, -1, True):
+            with self.assertRaises(ValueError):
+                Selection([1], 1, mib=value)
 
     def test_range(self):
         for n in range(1, 19):

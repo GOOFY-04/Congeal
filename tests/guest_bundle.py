@@ -146,6 +146,7 @@ def run(gpu, native=False, backend=None):
                        *(['--inherit-linear-storage'] if arg == 'TAlias' else []),
                        '--large-mib', '513',
                        *(v for number in replay for v in ('--replay-compute', str(number))),
+                       *(['--replay-mib', '1024'] if replay and arg == 'TReduce' else []),
                        *(['--grid-runs', '--capture-readbacks', str(Path(td)/'private-buffers')]
                          if arg == 'TReduce' else []),
                        *(['--digest-records'] if arg == 'TEvent' and entry else
@@ -180,6 +181,8 @@ def run(gpu, native=False, backend=None):
             verify_replays(data, strict=bool(replay) and arg != 'TAlias')
             check(('computeReplay' in data) == bool(replay), 'unexpected replay configuration')
             if replay:
+                check(data['computeReplay']['budgetMiB'] == (1024 if arg == 'TReduce' else 512),
+                      'unexpected compute replay budget')
                 results = worker['computeReplays']
                 check(tuple(row['submission'] for row in results) == replay, 'wrong submission replayed')
                 if arg == 'TAlias':

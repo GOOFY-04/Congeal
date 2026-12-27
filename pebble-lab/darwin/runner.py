@@ -359,7 +359,8 @@ class Launcher:
             from readback import ReadbackCapture
             self.replay_capture = ReadbackCapture(options.capture_replay)
         if options.replay_compute:
-            self.report['computeReplay'] = dict(selectors=options.replay_compute, matches=options.replay_matches)
+            self.report['computeReplay'] = dict(selectors=options.replay_compute, matches=options.replay_matches,
+                                                budgetMiB=options.replay_mib)
         self.stop = None
 
     def libraries(self, path, image):
@@ -432,7 +433,8 @@ class Launcher:
                 vm.trace_launches = True
             if options.replay_compute:
                 from compute_replay import Selection
-                vm.encoder.compute_replay = Selection(options.replay_compute, options.replay_matches, self.replay_capture)
+                vm.encoder.compute_replay = Selection(options.replay_compute, options.replay_matches,
+                                                      self.replay_capture, options.replay_mib)
             if options.progress:
                 def progress():
                     enc = vm.encoder
@@ -620,6 +622,8 @@ def parser():
                            help='compare a buffer-only submission on cloned GPU inputs by number or function SHA256')
             c.add_argument('--capture-replay', type=Path, metavar='NEW_DIR',
                            help='save differing replay outputs privately (4 MiB each, 128 MiB total)')
+            c.add_argument('--replay-mib', type=int, metavar='MiB',
+                           help='maximum cloned buffer storage per replay (1 to 1024 MiB, default 512)')
             c.add_argument('--replay-matches', type=int, default=1, metavar='N',
                            help='compare the first N occurrences per function digest per process (1 to 20)')
             c.add_argument('--digest-readbacks', action='store_true',
@@ -698,10 +702,14 @@ def main(argv=None, *, observer=None):
                 'supply --metal-manifest and --manifest-sha256 together')
         require(opts.metal_manifest is None or not (opts.msl23 or opts.retry_optimization),
                 'a Metal manifest requires the exact language and optimization settings')
-        from compute_replay import selectors
+        from compute_replay import DEFAULT_MIB, budget, selectors
         opts.replay_compute = selectors(opts.replay_compute, opts.replay_matches)
         require(opts.replay_compute or opts.capture_replay is None, 'replay capture needs --replay-compute')
+        require(opts.replay_compute or opts.replay_mib is None, 'replay budget needs --replay-compute')
         if opts.replay_compute:
+            if opts.replay_mib is None:
+                opts.replay_mib = DEFAULT_MIB
+            budget(opts.replay_mib)
             require(opts.report is not None, 'compute replay needs a JSON report')
             opts.digest_transfers = True
         if opts.capture_readbacks is not None:

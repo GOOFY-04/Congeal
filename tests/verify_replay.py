@@ -3,7 +3,7 @@ import math
 import re
 from collections import Counter
 
-from compute_replay import CHUNK, MAX_BUFFERS, MAX_BYTES, selectors
+from compute_replay import CHUNK, DEFAULT_MIB, MAX_BUFFERS, budget, selectors
 from image import require
 
 
@@ -31,7 +31,7 @@ def _check_buffer(row):
     return int(changed)
 
 
-def _validate(row, launch):
+def _validate(row, launch, limit):
     fields = {'submission', 'selectors', 'status'}
     if row['status'] == 'skipped':
         require(row.keys() == fields | {'reason'} and row['reason'] in (
@@ -48,7 +48,7 @@ def _validate(row, launch):
     seconds = row['diagnosticSeconds']
     require(type(seconds) in (int, float) and math.isfinite(seconds) and seconds >= 0
             and _positive(row['allocationBytes']) and sum(b['bytes'] for b in buffers)
-            <= row['allocationBytes'] <= MAX_BYTES and row['allocationBytes'] % 4 == 0,
+            <= row['allocationBytes'] <= limit and row['allocationBytes'] % 4 == 0,
             'invalid replay resources')
     chunks = sum((b['bytes'] + CHUNK - 1)//CHUNK for b in buffers)
     require(_positive(row['computeBatches']) and row['computeBatches'] <= launch['count']
@@ -64,9 +64,10 @@ def verify_replays(execution, *, strict=False):
                 'missing compute replay configuration')
         return
     config = execution['computeReplay']
-    require(isinstance(config, dict) and config.keys() == {'selectors', 'matches'}
+    require(isinstance(config, dict) and config.keys() in ({'selectors', 'matches'}, {'selectors', 'matches', 'budgetMiB'})
             and isinstance(config['selectors'], list) and config['selectors'], 'invalid replay configuration')
     keys, matches = config['selectors'], config['matches']
+    limit = budget(config.get('budgetMiB', DEFAULT_MIB))
     require(selectors([str(value) for value in keys], matches) == keys, 'invalid replay selector types')
     require(not strict or processes, 'missing replay processes')
     totals = Counter()
@@ -87,7 +88,7 @@ def verify_replays(execution, *, strict=False):
         for (n, selected), row in zip(sorted(expected.items()), rows, strict=True):
             require(_positive(row['submission']) and row['submission'] == n and row['selectors'] == selected
                     and all(type(a) is type(b) for a, b in zip(row['selectors'], selected)), 'wrong replay selection')
-            _validate(row, launches.get(n))
+            _validate(row, launches.get(n), limit)
             totals.update(selected)
             require(not strict or row['status'] == 'identical', 'non-identical or skipped compute replay')
     if 'replayCapture' in execution:
