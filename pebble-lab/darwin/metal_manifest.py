@@ -36,6 +36,15 @@ def load(path, expected, *, allow_archive=True):
     Version 3 identifies the portable slice of a macOS pipeline archive.
     It records the actual system compiler target, separate from offline builds.
     """
+    return _load(path, expected, allow_archive=allow_archive)[0]
+
+
+def load_archive(path, expected):
+    """Return a verified system-compiler archive cache and its AIR target."""
+    return _load(path, expected, allow_archive=True, archive_only=True)
+
+
+def _load(path, expected, *, allow_archive, archive_only=False):
     path = Path(path).resolve(strict=True)
     require(path.is_file() and 0 < path.stat().st_size <= 2 << 20, 'invalid manifest size')
     raw = path.read_bytes()
@@ -43,6 +52,7 @@ def load(path, expected, *, allow_archive=True):
     doc = json.loads(raw)
     require(isinstance(doc, dict) and type(doc.get('schema')) is int, 'invalid Metal manifest')
     archived = doc['schema'] == 3
+    require(archived or not archive_only, 'expected a system Metal archive manifest')
     if archived:
         from metal_archive import inspect_archive
         require(allow_archive and doc.get('kind') == 'metal-binary-archive'
@@ -85,4 +95,4 @@ def load(path, expected, *, allow_archive=True):
         else:
             check_library(data, version)
         cache[key] = data
-    return cache
+    return cache, doc['target']

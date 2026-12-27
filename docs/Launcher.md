@@ -272,7 +272,7 @@ python -I -B tools/compare_requests.py target/first/requests.json target/next/re
 
 [The comparison](../tools/compare_requests.py) verifies each source against its digest, resolves render-pair indices to source and compiler options, and compares unordered collections with multiplicities. Function identities, vertex and fragment roles, color attachment order, depth, stencil and sample counts must match. Exit 0 means the requests and recorded pairs match and any supplied manifest covers every current request. Exit 1 means a difference or missing coverage. Exit 2 means validation failed. The report contains only counts and a match flag. Coverage applies only to the observed requests. It does not establish pipeline creation or rendering correctness. Two independent GravityMark captures had different raw index digests but matched on all 244 variants and 44 render pairs, with all 244 libraries verified locally.
 
-Alternatively, run this in a trusted checkout on the Mac with the capture already present. Return the resulting directory and a trusted copy of the printed digest to Windows.
+To compile the full set locally on the Mac, run this in a trusted checkout with the capture already present. Return the resulting directory and a trusted copy of the printed digest to Windows.
 
 ```sh
 python3 -I -B tools/compile_archive.py private/requests.json --sha256 "$CAPTURE_SHA256" --local --out archived
@@ -285,6 +285,28 @@ This is experimental. A system update may change the archive layout. The reader 
 For a successful render pipeline with stages from separate runtime sources, the private capture also records the request indices, SHA-256 of each entry name, sample count and attachment formats. These pairs are included in the index digest (request schema 2). A pair uses the source and options recorded before an optional language ceiling. The builder compiles vertices first and uses a previously observed descriptor to archive a separate fragment. The temporary vertex layout is only for compilation. The application supplies the layout used for drawing. Windows keeps the fragment's original AIR and metadata, checking the removed vertex module against the standalone library by name and module digest. The compiler rejects mismatched dialects or math modes, unknown partners and incomplete entry sets. The output manifest retains the original request order.
 
 Add `--archive-host metal-reference` to the integration test to compile only the pinned in-tree fixtures. With local compilation disabled for replay, the RTX 4060 Laptop GPU and Intel integrated graphics matched seven buffer readbacks for macro variants, a reduction, a partial threadgroup and concurrent dispatches. The unchanged MetalGuest requested MSL 3.0 and drew one million instances in two draws. Both devices reproduced the Xcode frame and rejected a 2.3 request against the 3.0 manifest. The function constant test failed before publishing a library as expected. The integration test also verifies multisampling, raster state and a four-function reflection fixture that binds vertex attribute 2 to buffer 1 for drawing. The reflected draw produced 128 identical pixels across compilers on each GPU. Half intensity rounded to green code 127 on NVIDIA and 128 on Intel.
+
+### Updating a system archive
+
+Use the new capture's own digest and the trusted digest of the previous **system archive**. A preview validates the source files, settings and cached libraries locally. It reports exact matches, compilation requests, cached vertex dependencies and source bytes. The byte count excludes compiler settings, the helper and transport overhead.
+
+```powershell
+$update = @('target/next/requests.json', '--sha256', $current.sha256,
+            '--reuse', 'target/archived/manifest.json', '--reuse-sha256', $archive.sha256)
+python -I -B tools/compile_archive.py @update --plan-only
+```
+
+When `compileRequests` is zero, the existing manifest can serve the same requests directly. To write a fresh manifest in capture order, use `--offline --out target/reordered`. Offline mode fails before creating the directory if any library is missing. Even with `--host`, a complete cache skips the SSH process.
+
+For an incomplete cache, review the missing sources and their dependencies before explicitly selecting a compiler.
+
+```powershell
+python -I -B tools/compile_archive.py @update --host metal-reference --out target/updated
+```
+
+The helper receives missing variants and the vertex partners required for missing fragment functions. A cached vertex may have to be compiled again for pairing. Its AIR module digests must match the original before the original library can be reused. All reused and newly produced libraries must share the same AIR target. The tool creates a new directory and keeps the old one intact. Never mix offline compiler libraries with a system archive.
+
+Both GravityMark captures used the same 244 requests. Repacking the second capture needed no connection. In a separate test with two libraries omitted, the tool reused 242, sent three requests including one cached vertex partner (1,331 source bytes), and recovered all 244 libraries byte for byte. The new manifest digest matched the offline repack of the same capture.
 
 ### Libraries shipped with an application
 

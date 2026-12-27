@@ -1,8 +1,8 @@
 """Compile explicitly selected trusted Metal requests using an Apple Silicon GPU.
 
-With --host, the entire validated request set (including source text and macro
-values) and a small compiler helper are sent over SSH. The launcher never calls
-this tool. Use --local on a Mac to avoid a network transfer.
+With --host, missing requests and required vertex partners (including source
+text and macro values) and a small compiler helper are sent over SSH. Use
+--plan-only to check the transfer size offline. The launcher never calls this tool.
 """
 import argparse
 from hashlib import sha256
@@ -21,6 +21,7 @@ from image import require, span  # noqa: E402
 from metal_archive import (MAX_ARCHIVE, inspect_archive, portable_slice,  # noqa: E402
                            isolate_fragments, vertex_modules)
 from metal_requests import MAX_BYTES, read_requests  # noqa: E402
+from metal_manifest import load_archive  # noqa: E402
 
 HELPER = Path(__file__).with_name('archive_metal.m')
 FAILURES = {
@@ -71,9 +72,10 @@ def render_plan(requests, links):
 
 def arguments(requests, plan=None):
     """Never put guest strings or filenames in a shell command or argv."""
-    chunks = [struct.pack('<I', len(requests))]
+    selected = requests if plan is None else plan
+    chunks = [struct.pack('<I', len(selected))]
     pairs = []
-    for key in plan if plan is not None else requests:
+    for key in selected:
         request, source = requests[key]
         require(key[1] in (0x10001, 0x10002, 0x20000, 0x20001, 0x20002, 0x20003, 0x20004,
                            0x30000, 0x30001, 0x30002, 0x40000),
@@ -143,35 +145,75 @@ def decode(raw, pairs, plan=None):
     return targets.pop(), binaries
 
 
-def build(index, digest, destination, host, timeout):
-    require(1 <= timeout <= 3600, 'invalid compiler timeout')
-    destination = checked_directory(destination)
-    requests, links = read_requests(index, digest, include_links=True)
+def missing_plan(requests, links, cached):
+    """Preserve original capture indices for the helper's retained vertices."""
     plan = render_plan(requests, links)
-    chunks, pairs = arguments(requests, plan)
-    helper = HELPER.read_bytes()
-    run = subprocess.run(command(host, helper), input=b''.join([helper, *chunks]),
-                         capture_output=True, timeout=timeout)
-    # Never forward local paths or compiler diagnostics containing source code.
-    require(run.returncode == 0, FAILURES.get(run.returncode, 'connection or Metal archive build failed'))
-    target, binaries = decode(run.stdout, pairs, plan)
-    by_request = dict(zip(plan, binaries))
-    result = publish(destination, requests, (by_request[k] for k in requests), archive_target=target)
-    return dict(result, target=target)
+    needed = requests.keys() - cached.keys()
+    keys = list(requests)
+    partners = {keys[row['vertex']] for key in needed for row in plan[key].get('links', ())}
+    return {key: option for key, option in plan.items() if key in needed or key in partners}
+
+
+def build(index, digest, destination, host, timeout, *, reuse=None, reuse_digest=None,
+          offline=False, plan_only=False):
+    require(1 <= timeout <= 3600, 'invalid compiler timeout')
+    require((reuse is None) == (reuse_digest is None), 'supply both reuse manifest and digest')
+    require(not offline or (reuse is not None and not host), 'offline builds require a reuse manifest and no host')
+    if not plan_only:
+        destination = checked_directory(destination)
+    requests, links = read_requests(index, digest, include_links=True)
+    cached, target = load_archive(reuse, reuse_digest) if reuse is not None else ({}, None)
+    plan = missing_plan(requests, links, cached)
+    by_request = {k: cached[k] for k in requests if k in cached}
+    reused = len(by_request)
+    chunks, pairs = arguments(requests, plan) if plan else ([], [])
+    info = dict(libraries=len(requests), reused=reused, compileRequests=len(plan),
+                cachedVertexPartners=len(plan.keys() & cached.keys()),
+                sourceBytes=sum(len(requests[k][1]) for k in plan))
+    if plan_only:
+        return info
+    if plan:
+        require(not offline, 'archive cache incomplete')
+        helper = HELPER.read_bytes()
+        run = subprocess.run(command(host, helper), input=b''.join([helper, *chunks]),
+                             capture_output=True, timeout=timeout)
+        # Never forward local paths or compiler diagnostics containing source code.
+        require(run.returncode == 0, FAILURES.get(run.returncode, 'connection or Metal archive build failed'))
+        compiled_target, binaries = decode(run.stdout, pairs, plan)
+        require(not reused or compiled_target == target, 'cached and new Metal archive targets differ')
+        target = compiled_target
+        for key, binary in zip(plan, binaries):
+            if key in by_request:
+                # A cached vertex was needed to compile a missing fragment.
+                # The final manifest keeps the original validated library.
+                require(vertex_modules(binary) == vertex_modules(by_request[key]),
+                        'cached and recompiled vertex modules differ')
+            else:
+                by_request[key] = binary
+    result = publish(destination, requests, (by_request[k] for k in requests),
+                     archive_target=target, reused=reused)
+    return dict(info, **result, target=target)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('index', type=Path, help='trusted requests.json')
     p.add_argument('--sha256', required=True, help='trusted digest of the request index')
-    p.add_argument('--out', required=True, type=Path, help='new local library directory')
+    p.add_argument('--out', type=Path, help='new local library directory')
+    p.add_argument('--reuse', type=Path, help='reuse exact variants from a trusted system archive manifest')
+    p.add_argument('--reuse-sha256', help='trusted digest of the reuse manifest')
     mode = p.add_mutually_exclusive_group(required=True)
-    mode.add_argument('--host', help='send all validated source and macros to this trusted SSH host')
+    mode.add_argument('--host', help='send missing sources, vertex partners and macros to this trusted SSH host')
+    mode.add_argument('--plan-only', action='store_true', help='report counts and source bytes without compiling')
+    mode.add_argument('--offline', action='store_true', help='require a complete local archive cache')
     mode.add_argument('--local', action='store_true', help='build locally on Apple Silicon')
     p.add_argument('--timeout', type=int, default=180)
     args = p.parse_args()
     try:
-        result = build(args.index, args.sha256, args.out, args.host, args.timeout)
+        require((args.out is None) == args.plan_only, 'supply --out only for an archive build')
+        result = build(args.index, args.sha256, args.out, args.host, args.timeout,
+                       reuse=args.reuse, reuse_digest=args.reuse_sha256,
+                       offline=args.offline, plan_only=args.plan_only)
     except (ValueError, OSError, TypeError, subprocess.SubprocessError, RecursionError) as exc:
         print('FAIL', str(exc) if type(exc) is ValueError else type(exc).__name__, file=sys.stderr)
         return 1

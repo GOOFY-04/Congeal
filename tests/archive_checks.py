@@ -194,6 +194,72 @@ class ArchiveChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check()
 
+    def test_incremental_archive_build(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = b'already_cached_private_kernel'
+            cap = Capture(root/'in')
+            cap.add(source, '3.0', True, ['-DN=1'])
+            cap.add(b'missing', '3.0', True, [])
+            pin = cap.finish()['sha256']
+            path = root/'in/requests.json'
+            requests = read_requests(path, pin)
+            a, b = requests
+            target = 'air64_v28-apple-macosx26.5.0'
+            seed = tool.publish(root/'seed', {a: requests[a]}, [library()], archive_target=target)
+            reuse = dict(reuse=root/'seed/manifest.json', reuse_digest=seed['sha256'])
+            def build(destination='out', **extra):
+                return tool.build(path, pin, root/destination, None, 30, **{**reuse, **extra})
+            with patch.object(tool.subprocess, 'run') as run:
+                self.assertEqual(build(plan_only=True), dict(libraries=2, reused=1,
+                    compileRequests=1, cachedVertexPartners=0, sourceBytes=7))
+                self.assertFalse((root/'out').exists())
+                for bad in (dict(offline=True), dict(reuse_digest='a'*64), dict(reuse=None)):
+                    with self.assertRaises(ValueError):
+                        build(**bad)
+                run.assert_not_called()
+                chunks, pairs = tool.arguments(requests, {b: {}})
+                self.assertEqual(chunks[0], struct.pack('<I', 1))
+                self.assertNotIn(source, b''.join(chunks))
+                self.assertNotIn(b'"N":"1"', b''.join(chunks))
+                run.return_value.returncode = 0
+                run.return_value.stdout = packet(pairs[0][0], data=library(target=b'air64_v28-apple-macosx26.6.0'))
+                with self.assertRaisesRegex(ValueError, 'targets differ'):
+                    tool.build(path, pin, root/'out', 'metal-reference', 30, **reuse)
+                self.assertFalse((root/'out').exists())
+                run.return_value.stdout = packet(pairs[0][0], data=library(extra=b'new'))
+                result = tool.build(path, pin, root/'out', 'metal-reference', 30, **reuse)
+                self.assertEqual(run.call_args.kwargs['input'], tool.HELPER.read_bytes()+b''.join(chunks))
+                self.assertEqual(load(root/'out/manifest.json', result['sha256']),
+                                 {a: library(), b: library(extra=b'new')})
+                run.reset_mock()
+                reuse = dict(reuse=root/'out/manifest.json', reuse_digest=result['sha256'])
+                completed = build('complete', offline=True)
+                self.assertEqual(completed['sha256'], result['sha256'])
+                self.assertEqual((completed['reused'], completed['compileRequests'], completed['sourceBytes']),
+                                 (2, 0, 0))
+                self.assertEqual(tool.build(path, pin, root/'silent', 'metal-reference', 30, **reuse),
+                                 completed)
+                run.assert_not_called()
+                (root/'out/library-0000.metallib').write_bytes(b'bad')
+                with self.assertRaises(ValueError):
+                    build('tampered', offline=True)
+                self.assertFalse((root/'tampered').exists())
+
+    def test_incremental_vertex_dependencies(self):
+        v, f = sha256(b'point').hexdigest(), sha256(b'paint').hexdigest()
+        links = [dict(vertex=2, fragment=0, vertexSha256=v, fragmentSha256=f,
+                      colors=[80], samples=1, depth=0, stencil=0)]
+        fragment, kernel, vertex = [(letter*64, 0x30000, True, None) for letter in 'abc']
+        requests = dict.fromkeys((fragment, kernel, vertex))
+        plan = tool.missing_plan(requests, links, {kernel: 1, vertex: 2})
+        self.assertEqual(list(plan), [vertex, fragment])
+        self.assertEqual(plan[vertex], dict(retain=2))
+        self.assertEqual(plan[fragment], dict(links=links))
+        plan = tool.missing_plan(requests, links, {fragment: 1, vertex: 2})
+        self.assertEqual(plan, {kernel: {}})
+        self.assertEqual(tool.missing_plan(requests, links, requests), {})
+
     def test_build(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
