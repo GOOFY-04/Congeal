@@ -36,6 +36,8 @@ def summarize(data, checks, report_sha):
                guestReadbacks=worker['hashedBuffers'], budgetMiB=run['computeReplay']['budgetMiB'],
                inheritLinearStorage=worker['inheritLinearStorage'], linearStorageOverrides=worker['linearStorageOverrides'],
                strictIdentical=all(r['status'] == 'identical' for r in worker['computeReplays']), checks=checks)
+    if run['computeReplay'].get('compareRecords'):
+        row.update(compareRecords=True, highQoS=run.get('highQoS'))
     validate(row)
     return row
 
@@ -44,8 +46,36 @@ def bounded(v, low, high):
     return type(v) is int and low <= v <= high
 
 
+def check_records(groups, changed, oversized, capacity):
+    check(isinstance(groups, list) and len(groups) <= changed, 'invalid record comparison groups')
+    previous = None
+    total = large = 0
+    for group in groups:
+        check(type(group) is dict and set(group) == {'bytes', 'widths', 'buffers'}, 'unexpected record fields')
+        size, widths, count = group['bytes'], group['widths'], group['buffers']
+        check(bounded(size, 1, capacity) and bounded(count, 1, changed), 'invalid record dimensions')
+        if widths is None:
+            check(size > 256*1024, 'invalid unchecked size')
+        else:
+            check(isinstance(widths, list) and all(type(w) is int and w in (4, 8, 12, 16, 20, 24, 28, 32, 48, 64)
+                  and not size % w and size >= 2*w for w in widths)
+                  and widths == sorted(set(widths)), 'invalid record widths')
+        key = size, widths is None, widths or []
+        check(previous is None or previous < key, 'unordered or duplicate record group')
+        previous = key
+        total += count
+        if size > 4 << 20:
+            large += count
+    check((total, large) == (changed, oversized), 'record differences disagree with byte comparison')
+
+
 def validate(row):
-    check(set(row) == RUN and all(type(row[k]) is str and re.fullmatch('[a-f0-9]{64}', row[k]) for k in HASHES),
+    records = 'compareRecords' in row
+    if records:
+        check(row['compareRecords'] is True and row['highQoS'] in (
+            None, 'selected', 'inherited', 'unavailable', 'unconfirmed'), 'invalid diagnostic configuration')
+    required = RUN | ({'compareRecords', 'highQoS'} if records else set())
+    check(set(row) == required and all(type(row[k]) is str and re.fullmatch('[a-f0-9]{64}', row[k]) for k in HASHES),
           'unexpected field or digest')
     version = row['version']
     check(version in ('6.7.1', '7.1.2'), 'unsupported application release')
@@ -61,6 +91,8 @@ def validate(row):
     for name, stats in groups.items():
         feature, horizon = name == FEATURES, name == HORIZON
         fields = set() if feature else {'finalDimensions'}
+        if records:
+            fields.add('recordGroups')
         if feature or horizon:
             fields.update(['countRange', 'candidateLayout'])
         check(set(stats) == COUNT_KEYS | fields and all(bounded(stats[k], 0, 1 << 30) for k in COUNT_KEYS),
@@ -78,6 +110,8 @@ def validate(row):
         check(0 <= mismatches <= 20 and mismatches <= changed <= mismatches * buffers
               and stats['oversizedDifferences'] <= changed
               and (20-mismatches)*outputs <= stats['identicalReadbacks'] <= 20*outputs, 'inconsistent mismatches')
+        if records:
+            check_records(stats['recordGroups'], changed, stats['oversizedDifferences'], stats['peakAllocationBytes'])
         if not feature:
             dims = stats['finalDimensions']
             check(len(dims) == (6 if horizon else 1) and all(bounded(i, 1, 1024) for i in dims)
@@ -103,6 +137,14 @@ def lines(row):
         yield (f"| {row['version']} | {name} | {s['dispatches']:,} | {s['identicalReplays']}/20 | "
                f"{s['identicalBuffers']:,}/{s['buffers']:,} | {s['identicalReadbacks']}/{s['readbacks']} | "
                f"{s['oversizedDifferences']} |")
+
+
+def group_lines(row):
+    for name in (HORIZON, FEATURES, PARTICLES):
+        for group in row['checks'][name]['recordGroups']:
+            widths = group['widths']
+            label = 'outside window' if widths is None else ', '.join(map(str, widths)) or 'none'
+            yield f"| {row['version']} | {name} | {group['bytes']:,} | {group['buffers']} | {label} |"
 
 
 def verify_public(doc, text):

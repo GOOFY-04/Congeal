@@ -143,6 +143,29 @@ class ReplayChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_replays(data)
 
+    def test_bounded_permutation_aggregates(self):
+        from geekbench_replay import record_groups
+        from replay_summary import check_records
+        same = dict(bytes=64)
+        small = dict(bytes=96000, firstDifference=4, permutationWidths=[4, 8, 24])
+        different = dict(small, permutationWidths=[])
+        huge = dict(bytes=8 << 20, firstDifference=3 << 20, permutationWidths=None)
+        groups = record_groups([dict(buffers=[small, different, same]), dict(buffers=[huge, small])])
+        self.assertEqual(groups, [dict(bytes=96000, buffers=1, widths=[]),
+                                  dict(bytes=96000, buffers=2, widths=[4, 8, 24]),
+                                  dict(bytes=8 << 20, buffers=1, widths=None)])
+        check_records(groups, 4, 1, 8 << 20)
+        for bad in (groups[::-1], groups[:2], groups + [groups[-1]], [dict(groups[0], private=True), *groups[1:]],
+                    [groups[0], dict(groups[1], widths=None), groups[2]],
+                    [groups[0], dict(groups[1], widths=[8, 4]), groups[2]],
+                    [groups[0], dict(groups[1], widths=[28]), groups[2]],
+                    [groups[0], dict(groups[1], widths=[True]), groups[2]]):
+            with self.assertRaises(ValueError):
+                check_records(bad, 4, 1, 8 << 20)
+        for changed, large, budget in ((3, 1, 8), (4, 2, 8), (4, 1, 4)):
+            with self.assertRaises(ValueError):
+                check_records(groups, changed, large, budget << 20)
+
     def test_replay_aggregate(self):
         import copy
         from replay_summary import check_public, validate, HORIZON, FEATURES, PARTICLES

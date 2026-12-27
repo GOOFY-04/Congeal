@@ -32,8 +32,12 @@ def pair(transfer, replay, originals, outputs):
         return before, before
     after = outputs[other]
     check(len(after) == n, 'wrong replay length')
-    first = next(i for i, (a, b) in enumerate(zip(before, after, strict=True)) if a != b)
-    last = n-1-next(i for i, (a, b) in enumerate(zip(reversed(before), reversed(after), strict=True)) if a != b)
+    # Verify the saved interval against the entire capture independently of
+    # the launcher's binary search. Check both edges and unchanged tails.
+    first, last = candidates[0]['firstDifference'], candidates[0]['lastDifference']
+    check(0 <= first <= last < n and before[first] != after[first] and before[last] != after[last]
+          and before[:first] == after[:first] and before[last+1:] == after[last+1:],
+          'changed bytes outside reported interval')
     check(all((buf['firstDifference'], buf['lastDifference']) == (first, last) for buf in candidates),
           'recorded byte range differs from capture')
     if any('permutationWidths' in buf for buf in candidates):
@@ -43,6 +47,20 @@ def pair(transfer, replay, originals, outputs):
         widths = permutations(before[:length], after[:length], n, first, last)
         check(all(buf['permutationWidths'] == widths for buf in candidates), 'record permutation mismatch')
     return before, after
+
+
+def record_groups(rows):
+    """Count fixed-width multiset matches, including differences too large to retain."""
+    groups = defaultdict(int)
+    for row in rows:
+        for buf in row['buffers']:
+            if 'firstDifference' not in buf:
+                continue
+            widths = buf['permutationWidths']
+            groups[buf['bytes'], None if widths is None else tuple(widths)] += 1
+    return [dict(bytes=size, widths=None if widths is None else list(widths), buffers=count)
+            for (size, widths), count in sorted(groups.items(), key=lambda item: (
+                item[0][0], item[0][1] is None, item[0][1] or ()))]
 
 
 def inspect(data, guest_dir, replay_dir):
@@ -127,6 +145,8 @@ def inspect(data, guest_dir, replay_dir):
                 check((count, op, x, y, z, h, d) == (n, 19, 4096, 1, 1, 1, 1), 'unexpected particle dispatch')
                 shapes.add((width,))
         check(not expected and len(shapes) <= 1, 'unmatched readbacks or varying dimensions')
+        if runtime['computeReplay'].get('compareRecords'):
+            stats['recordGroups'] = record_groups(rows[s] for s in submissions)
         if shapes:
             stats['finalDimensions'] = list(shapes.pop())
         if layouts:
