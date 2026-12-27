@@ -566,7 +566,7 @@ class EncoderABI:
             state['computeBindings'][slot]=record
             records.append(record)
             if gate := getattr(vm, 'native_gate', None):
-                gate.capture_compute(cmd, state, op, buf, slot)
+                gate.capture_encoder(cmd, state, op, buf, slot)
             return 0
         def resource(ptr,kind):
             require(vm.handle(ptr,kind)['device']==state['device'],'cross-device compute binding')
@@ -662,7 +662,7 @@ class EncoderABI:
         else:return NotImplemented
         records.append(record)
         if gate := getattr(vm, 'native_gate', None):
-            gate.capture_compute(cmd, state, op, token, binding_slot)
+            gate.capture_encoder(cmd, state, op, token, binding_slot)
         return 0
 
     def _encode(self, cmd, state, op, args):
@@ -881,6 +881,9 @@ class EncoderABI:
             state['encoder'] = 0
         else:
             return NotImplemented
+        if (op in BUFFERS or op in BINDINGS or op in EXTRA_STAGES) and (gate := getattr(vm, 'native_gate', None)):
+            if gate.message_index is not None:
+                gate.capture_encoder(cmd, state, op, args[0], render=True)
         return 0
 
     def _digest_transfer(self, direction, address, size, offset=0, cumulative=None):

@@ -300,6 +300,79 @@ class ComputeImports(unittest.TestCase):
         self.assertEqual(state['computeBindings'][1].args[0], 64)
 
 
+VBUF, FBUF, OBUF, MBUF, VTEX, FTEX, VSAMP, FSAMP = range(321, 329)
+RENDER_BINDS = ((VBUF, BUF_B, None, 0), (FBUF, BUF_B, 4, 1), (OBUF, BUF_B, 8, 2),
+                (MBUF, BUF_B, 12, 3), (VTEX, TEX, 1), (VSAMP, SAMP, 2),
+                (FTEX, TEX, 0), (FSAMP, SAMP, 0))
+
+
+def stage_fixture(native=True, retained=True):
+    from native_gate import RENDER_OPS
+    vm, state = mixed_fixture(native, retained)
+    vm.objects[RECEIVER][0] = ENC
+    vm.objc._selector_names.update(dict(enumerate(RENDER_OPS, VBUF)))
+    vm.objc._selector_names[329] = 'drawPrimitives:vertexStart:vertexCount:'
+    state.update(textures={}, samplers={}, uniforms={(24, 0): b'inline', (29, 1): b'inline'})
+    return vm, state
+
+
+class RenderBindings(unittest.TestCase):
+    def test_mixed_render_stages_keep_records_and_diagnostics(self):
+        for retained in (True, False):
+            vm, state = stage_fixture(retained=retained)
+            ref, control = stage_fixture(False, retained)
+            calls = (*RENDER_BINDS, *RENDER_BINDS, *([DRAW]*32), (329, 3, 0, 3))
+            for n in (1, 17):
+                self.assertEqual(invoke(vm, calls, n, 20), invoke(ref, calls, n, 20))
+                self.assertEqual(snapshot(vm, state), snapshot(ref, control))
+                for k in ('textures', 'samplers', 'extraStages', 'uniforms'):
+                    self.assertEqual(state[k], control[k])
+                self.assertEqual(state['uniforms'], {})
+                self.assertEqual(state['draws'][-1]['vertexBuffer'], BUF_B)
+                self.assertEqual(state['draws'][-1]['texture'], TEX)
+                self.assertEqual(state['draws'][-1]['sampler'], SAMP)
+                self.assertEqual(list(vm.recent), ['msg '+op+' '+hex(RECEIVER)
+                                                   for op in list(ref.last_selectors)[-18:]])
+            gate = vm.native_gate
+            self.assertEqual(gate.binding_calls, 0)
+            self.assertEqual(gate.objc_calls, 18*len(calls))
+            if retained:
+                self.assertGreater(gate.render_bindings, 220)
+                self.assertGreater(gate.render_calls, 500)
+            else:
+                self.assertEqual((gate.render_bindings, gate.render_calls), (0, 0))
+
+    def test_mixed_render_rejects_invalid_inputs_and_preserves_prefix(self):
+        for call, msg in (((VBUF, BUF_B, 4096, 0), 'invalid buffer device or offset'),
+                          ((FBUF, BUF_B, 0, 31), 'invalid buffer slot'),
+                          ((VTEX, TEX, 128), 'bad render binding index'),
+                          ((MBUF, BUF_B, 4096, 3), 'invalid stage buffer offset'),
+                          ((FSAMP, SAMP, 16), 'bad render binding index'),
+                          ((FTEX, SAMP, 1), 'wrong receiver'),
+                          ((OBUF, TEX, 1, 0), 'wrong receiver')):
+            vm, state = stage_fixture()
+            with self.subTest(call=call), self.assertRaisesRegex(ValueError, msg):
+                invoke(vm, RENDER_BINDS*2+(call, DRAW))
+            self.assertEqual(len(state['records']), 12)
+            self.assertEqual(vm.events['objc_msgSend'], len(RENDER_BINDS)*2+1)
+            self.assertGreater(vm.native_gate.render_bindings, 0)
+            self.assertFalse(vm.native_gate.binding_context)
+
+    def test_mixed_render_rechecks_encoder_and_device(self):
+        vm, state = stage_fixture()
+        invoke(vm, RENDER_BINDS*2)
+        n = vm.native_gate.render_bindings
+        vm.objects[BUF_C][1]['device'] = 2
+        with self.assertRaisesRegex(ValueError, 'invalid buffer device or offset'):
+            invoke(vm, (RENDER_BINDS[0], (VBUF, BUF_C, 0, 0)))
+        self.assertEqual(vm.native_gate.render_bindings, n)
+        vm.objc.classes[ENC] = 500
+        vm.objc._implementations[500, 'setFragmentTexture:atIndex:'] = CODE+64
+        self.assertEqual(invoke(vm, (RENDER_BINDS[0], (FTEX, TEX, 1)), 4), 4*(RECEIVER+7))
+        self.assertEqual(vm.native_gate.render_bindings, n)
+        self.assertNotIn((31, 1), state['textures'])
+
+
 class ReadbackTests(unittest.TestCase):
     def test_readback_reuse_requires_completed_copy_and_same_device(self):
         import ctypes as ct

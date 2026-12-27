@@ -62,14 +62,19 @@ COMPUTE_OPS = ('setBuffer:offset:atIndex:', 'setBufferOffset:atIndex:', 'setComp
                'dispatchThreads:threadsPerThreadgroup:',
                'dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:',
                'memoryBarrierWithResources:count:', 'memoryBarrierWithScope:')
-COMPUTE_INDEX = {name: i for i, name in enumerate(COMPUTE_OPS)}
+RENDER_OPS = ('setVertexBuffer:offset:atIndex:', 'setFragmentBuffer:offset:atIndex:',
+              'setObjectBuffer:offset:atIndex:', 'setMeshBuffer:offset:atIndex:',
+              'setVertexTexture:atIndex:', 'setFragmentTexture:atIndex:',
+              'setVertexSamplerState:atIndex:', 'setFragmentSamplerState:atIndex:')
+ENCODER_OPS = COMPUTE_OPS + RENDER_OPS
+ENCODER_INDEX = {name: i for i, name in enumerate(ENCODER_OPS)}
 BUFFER, OFFSET, PIPELINE, TEXTURE, SAMPLER, GROUPS, THREADS, INDIRECT, BARRIER, SCOPE = range(10)
 
 
 class BindingRun(ct.Structure):
-    _fields_ = [('receiver', Q), ('epoch', Q), ('selectors', Q * len(COMPUTE_OPS)), ('buffers', Q * 31),
+    _fields_ = [('receiver', Q), ('epoch', Q), ('selectors', Q * len(ENCODER_OPS)), ('buffers', Q * 31),
                 ('items', Q * (MAX_BINDINGS * 9)), ('used', U), ('limit', U), ('index', U),
-                ('pipeline', U), ('valid_slots', U)]
+                ('pipeline', U), ('valid_slots', U), ('render', U)]
 
 
 ARC_SLOTS = 16384
@@ -155,7 +160,7 @@ class NativeGate:
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16464
                 and ct.sizeof(Gate) == 200 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 655440
-                and ct.sizeof(BindingRun) == 4976,
+                and ct.sizeof(BindingRun) == 5040,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
@@ -163,7 +168,7 @@ class NativeGate:
         self.arena = install(vm, self.dll)
         self.crt = ct.CDLL('ucrtbase.dll')
         self.math_calls = self.unary_calls = self.objc_calls = self.swift_calls = 0
-        self.render_calls = self.nil_arc_calls = 0
+        self.render_calls = self.render_bindings = self.nil_arc_calls = 0
         self.ownership = Ownership() if getattr(vm.extension, 'native_resource_refs', False) else None
         self.collected_arc = (0, 0, 0, 0)
         self.draw_context = self.message_index = None
@@ -325,19 +330,20 @@ class NativeGate:
         self.render_calls += count
         self._messages(state, op, count)
 
-    def capture_compute(self, cmd, state, op, token=0, slot=0):
+    def capture_encoder(self, cmd, state, op, token=0, slot=0, *, render=False):
         """Learn only from a checked send on a retained, host-owned encoder."""
-        index, code = self.message_index, COMPUTE_INDEX.get(op)
+        index, code = self.message_index, ENCODER_INDEX.get(op)
         if (index is None or code is None or self.ownership is None or
-                not state.get('retainedReferences')):
+                render != (code >= len(COMPUTE_OPS)) or not state.get('retainedReferences')):
             return
         vm, args, run = self.vm, self.state.args, self.bindings
         receiver, selector = args[:2]
+        kind = 'MTLRenderCommandEncoder' if render else 'MTLComputeCommandEncoder'
         # A registered guest class could implement just one of the selectors
         # we are about to combine. In that case resolve *every* send normally.
         if (cmd in vm.encoder.borrowed or vm.callbacks.deallocators or not vm.objc.registered
                 or receiver != state['encoder'] or receiver in vm.objc.records
-                or 'MTLComputeCommandEncoder' in vm.objc.classes
+                or kind in vm.objc.classes
                 or vm.objc._selector_names.get(selector) != op):
             return
         epoch = state.get('_bindingEpoch')
@@ -361,11 +367,12 @@ class NativeGate:
         run.selectors[code] = selector
         run.receiver, run.index, run.epoch = receiver, index, epoch
         run.pipeline = int(bool(state['pipeline']))
-        self.binding_context = state
+        run.render = render
+        self.binding_context = state, cmd
         run.limit = min(MAX_BINDINGS, 65536 - len(state['records']))
 
     def _flush_bindings(self):
-        state = self.binding_context
+        state, cmd = self.binding_context
         self.binding_context = None
         run = self.bindings
         count = run.used
@@ -376,13 +383,18 @@ class NativeGate:
         vm = self.vm
         buffers = vm.metal_abi.buffers
         append = state['records'].append
-        slots, bindings = state['buffers'], state['computeBindings']
+        slots, bindings = state['buffers'], state.get('computeBindings')
         # The host resolves tokens to handles. No guest address or raw pointer
         # is ever interpreted as a record. The encoder owns the resources.
         items = run.items[:count*9]
         codes = items[::9]
         for start, code in enumerate(codes):
             i = start*9
+            if run.render:
+                # The ordinary encoder owns all render state, including
+                # inactive object and mesh bindings and uniform replacement.
+                vm.encoder._encode(cmd, state, ENCODER_OPS[code], items[i+1:i+4])
+                continue
             token, slot = items[i+1], items[i+2]
             if code in (BUFFER, OFFSET):
                 binding = Record(op=12, slot=slot, a=buffers[token]['handle'])
@@ -417,16 +429,19 @@ class NativeGate:
         barriers = codes.count(BARRIER) + codes.count(SCOPE)
         self.dispatch_calls += dispatches
         self.barrier_calls += barriers
-        self.binding_calls += count - dispatches - barriers
+        if run.render:
+            self.render_bindings += count
+        else:
+            self.binding_calls += count - dispatches - barriers
         if count == 1 or codes.count(codes[0]) == count:
-            self._messages(state, COMPUTE_OPS[codes[0]], count)
+            self._messages(state, ENCODER_OPS[codes[0]], count)
         else:
             # Preserve selector and diagnostic order across mixed commands.
             self.objc_calls += count
             vm.events['objc_msgSend'] += count
             suffix = ' ' + hex(state['encoder'])
             for code in codes:
-                op = COMPUTE_OPS[code]
+                op = ENCODER_OPS[code]
                 vm.events['msg.' + op] += 1
                 vm.last_selectors.append(op)
                 vm.recent.append('msg ' + op + suffix)

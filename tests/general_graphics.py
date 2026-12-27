@@ -83,6 +83,8 @@ def phase_counts(summary, worker):
     first = summary.get('firstFrameCounters', {})
     result = {}
     keys = PHASE_COUNTERS
+    if any('batchedRenderBindings' in mark for mark in (start, first, end, worker)):
+        keys += ('batchedRenderBindings',)
     if any('drawableReadbackNanoseconds' in mark for mark in (start, first, end, worker)):
         keys += ('drawableReadbackNanoseconds',)
     extra = ('batchedComputeDispatches', 'batchedComputeBarriers')
@@ -136,6 +138,7 @@ class Evidence:
         vm, gate = enc.vm, enc.vm.native_gate
         return dict(hostThreadNanoseconds=host_counters(vm)['hostThreadNanoseconds'],
                     guestBlockVisits=vm.extension.threads.block_visits,
+                    batchedRenderBindings=gate.render_bindings if gate else 0,
                     batchedComputeBindings=gate.binding_calls if gate else 0,
                     batchedComputeDispatches=gate.dispatch_calls if gate else 0,
                     batchedComputeBarriers=gate.barrier_calls if gate else 0, **submission_times(enc),

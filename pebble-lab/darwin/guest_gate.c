@@ -39,15 +39,19 @@ typedef struct {
     int (*store)(void *, uint64_t, const void *, uint64_t);
 } Ownership;
 
-// A run is armed after an ordinary checked send on a live, retained compute
+// A run is armed after an ordinary checked send on a live, retained Metal
 // encoder. Selector addresses are frozen by the Objective-C registry. Unseen
 // selectors, new resources and any uncertain arguments return to the VM.
 enum { MAX_BINDINGS = 64, SLOTS = 31, MAX_BARRIER = 32 };
-enum { BUFFER, OFFSET, PIPELINE, TEXTURE, SAMPLER, GROUPS, THREADS, INDIRECT, BARRIER, SCOPE, OPS };
+enum {
+    BUFFER, OFFSET, PIPELINE, TEXTURE, SAMPLER, GROUPS, THREADS, INDIRECT, BARRIER, SCOPE,
+    VERTEX_BUFFER, FRAGMENT_BUFFER, OBJECT_BUFFER, MESH_BUFFER,
+    VERTEX_TEXTURE, FRAGMENT_TEXTURE, VERTEX_SAMPLER, FRAGMENT_SAMPLER, OPS
+};
 typedef struct {
     uint64_t receiver, epoch, selectors[OPS], buffers[SLOTS];
     uint64_t items[MAX_BINDINGS][9]; // operation, token, slot, offset or MTLSize values
-    uint32_t used, limit, index, pipeline, valid_slots;
+    uint32_t used, limit, index, pipeline, valid_slots, render;
 } BindingRun;
 
 typedef struct {
@@ -71,7 +75,7 @@ typedef struct {
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16464, "draw run ABI mismatch");
-_Static_assert(sizeof(BindingRun) == 4976, "binding run ABI mismatch");
+_Static_assert(sizeof(BindingRun) == 5040, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 655440, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(Gate) == 200 && sizeof(Entry) == 24, "native import ABI mismatch");
 
@@ -188,9 +192,12 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     if (!run || run->used >= run->limit || run->used >= MAX_BINDINGS ||
         index != run->index || args[0] != run->receiver || !args[1] || !run->epoch)
         return 0;
-    unsigned op = 0;
-    while (op < OPS && args[1] != run->selectors[op])
+    unsigned op = run->render ? VERTEX_BUFFER : 0;
+    unsigned end = run->render ? OPS : VERTEX_BUFFER;
+    while (op < end && args[1] != run->selectors[op])
         ++op;
+    if (op == end)
+        return 0;
     uint64_t *item = run->items[run->used], a = args[2], b = args[3], c = args[4];
     Owner *buf;
     switch (op) {
@@ -246,6 +253,29 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
             if (!held(gate, tokens[i], BUFFER) && !held(gate, tokens[i], TEXTURE))
                 return 0;
         }
+        break;
+    }
+    case VERTEX_BUFFER:
+    case FRAGMENT_BUFFER:
+    case OBJECT_BUFFER:
+    case MESH_BUFFER:
+        buf = held(gate, a, BUFFER);
+        if (!buf || c >= SLOTS || b >= buf->length)
+            return 0;
+        item[1] = a;
+        item[2] = b;
+        item[3] = c;
+        break;
+    case VERTEX_TEXTURE:
+    case FRAGMENT_TEXTURE:
+    case VERTEX_SAMPLER:
+    case FRAGMENT_SAMPLER: {
+        unsigned kind = op <= FRAGMENT_TEXTURE ? TEXTURE : SAMPLER;
+        if (b >= (kind == TEXTURE ? 128 : 16) || !held(gate, a, kind))
+            return 0;
+        item[1] = a;
+        item[2] = b;
+        item[3] = 0;
         break;
     }
     case SCOPE:

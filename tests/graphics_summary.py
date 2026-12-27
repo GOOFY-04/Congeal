@@ -71,6 +71,9 @@ def measured(row):
               and counts['batchedComputeBindings'] <= row['batchedComputeBindings']
               and sum(counts[k] for k in ('recordNanoseconds', 'commitNanoseconds', 'waitNanoseconds'))
               <= counts['backendSeconds'] * 1e9 + 1500, 'invalid submission timing')
+    if 'batchedRenderBindings' in counts or 'batchedRenderBindings' in row:
+        check(0 <= counts.get('firstFrameBatchedRenderBindings', -1) <= counts.get('batchedRenderBindings', -1)
+              <= row.get('batchedRenderBindings', -1), 'invalid render binding count')
     for key, total in (('batchedComputeDispatches', 'dispatches'), ('batchedComputeBarriers', 'computeBarriers')):
         if key in row or key in counts:
             check(0 <= counts.get('firstFrame' + key[0].upper() + key[1:], -1) <= counts.get(key, -1)
@@ -130,7 +133,7 @@ def summarize(summary, execution, work, description, revision):
                   'executionSha256 timesSha256 sceneOrdinal'),
         (execution, 'engineSha256 backendSha256 nativeImportsSha256 highQoS'),
         (process, 'presents nativeAllocatorCalls nativeObjCCalls nativeNilArcCalls computePipelines textureViews '
-                  'inlineImportCalls nativeResourceCalls nativeStrongStores batchedComputeBindings '
+                  'inlineImportCalls nativeResourceCalls nativeStrongStores batchedComputeBindings batchedRenderBindings '
                   'batchedComputeDispatches batchedComputeBarriers directAllocatorCalls inlineAllocatorCalls '
                   'pipelineFailures acceptedLibraries mslRequests mslVersions versionFallbacks')):
         row.update({key: src[key] for key in fields.split() if key in src})

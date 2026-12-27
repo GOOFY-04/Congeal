@@ -691,7 +691,8 @@ def check_imports(runtime, bridge=None):
     if any('nativeNilArcCalls' in p for p in processes):
         fields += ('nativeNilArcCalls',)
     for key in ('inlineImportCalls', 'nativeResourceCalls', 'nativeStrongStores', 'batchedComputeBindings',
-                'batchedComputeDispatches', 'batchedComputeBarriers', 'inlineAllocatorCalls', 'directAllocatorCalls'):
+                'batchedComputeDispatches', 'batchedComputeBarriers', 'batchedRenderBindings',
+                'inlineAllocatorCalls', 'directAllocatorCalls'):
         if any(key in p for p in processes):
             fields += (key,)
     if any('batchedIndirectDraws' in p for p in processes):
