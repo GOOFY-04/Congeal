@@ -138,6 +138,7 @@ class EncoderABI:
         self.submissions=0
         self.vulkan_submissions=0
         self.backend_seconds=0.0
+        self.pack_ns = self.record_ns = self.commit_ns = self.wait_ns = 0
         self.gpu_nanoseconds = self.gpu_timed_batches = 0
         self.longest_batch_seconds=0.0
         self.completed_draws=0
@@ -1051,12 +1052,16 @@ class EncoderABI:
                     if not replay.prepare(records, uploads, self.compute_replay.limit):
                         replay = None
             for batch in compute_batches(records):
+                packing = time.perf_counter_ns()
                 raw = pack_records(batch, uploads)
-                started = time.perf_counter()
+                started = time.perf_counter_ns()
                 cb = vm.metal.checked(lib.rm_record(queue, raw, len(raw)))
                 try:
+                    recorded = time.perf_counter_ns()
                     vm.metal.checked(lib.rm_commit(cb, _completed, None))
+                    committed = time.perf_counter_ns()
                     vm.metal.checked(lib.rm_wait(cb, False))
+                    completed = time.perf_counter_ns()
                     require(lib.rm_status(cb) == 4, 'GPU command did not complete')
                     if vm.metal_abi.command_times is not None:
                         times = (ct.c_uint64 * 4)()
@@ -1068,7 +1073,11 @@ class EncoderABI:
                 finally:
                     vm.metal.destroy(cb)
                 self.vulkan_submissions += 1
-                elapsed = time.perf_counter() - started
+                elapsed = (time.perf_counter_ns() - started) * 1e-9
+                self.pack_ns += started - packing
+                self.record_ns += recorded - started
+                self.commit_ns += committed - recorded
+                self.wait_ns += completed - committed
                 self.backend_seconds += elapsed
                 self.longest_batch_seconds = max(self.longest_batch_seconds, elapsed)
                 self._completed_batch(batch)

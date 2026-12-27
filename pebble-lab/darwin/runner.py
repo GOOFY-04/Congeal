@@ -109,6 +109,12 @@ def host_counters(vm):
                 nativeObjCCalls=gate.objc_calls+nil_arc+extra if gate else 0)
 
 
+def submission_times(enc):
+    """Synchronous wall times, separate from CPU thread and device timestamps."""
+    return dict(packNanoseconds=enc.pack_ns, recordNanoseconds=enc.record_ns,
+                commitNanoseconds=enc.commit_ns, waitNanoseconds=enc.wait_ns)
+
+
 def counters(vm):
     enc, metal, system = vm.encoder, vm.metal_abi, vm.extension
     versions = {}
@@ -157,7 +163,7 @@ def counters(vm):
         nativeStrongStores=vm.native_gate.ownership_counts()[2] if vm.native_gate else 0,
         batchedIndirectDraws=vm.native_gate.render_calls if vm.native_gate else 0,
         batchedComputeBindings=vm.native_gate.binding_calls if vm.native_gate else 0,
-        **host_counters(vm),
+        **host_counters(vm), **submission_times(enc),
         queryMPS=vm.events['MPSSupportsMTLDevice'],
         computeEncoders=sum(vm.events['msg.' + name] for name in (
             'computeCommandEncoder', 'computeCommandEncoderWithDispatchType:',

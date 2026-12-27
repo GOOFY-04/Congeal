@@ -24,6 +24,25 @@ def scene():
 
 
 class SceneEvidence(unittest.TestCase):
+    def test_phase_counts_bind_first_frame_to_execution(self):
+        from general_graphics import PHASE_COUNTERS, phase_counts
+        worker = dict.fromkeys(PHASE_COUNTERS, 20)
+        worker['nativeObjCCalls'] = 30
+        report = dict(startCounters=dict.fromkeys(PHASE_COUNTERS, 2),
+                      firstFrameCounters=dict.fromkeys(PHASE_COUNTERS, 5),
+                      finishCounters=dict.fromkeys(PHASE_COUNTERS, 12))
+        marks = phase_counts(report, worker)
+        self.assertEqual(marks['firstFrameHostThreadNanoseconds'], 3)
+        self.assertEqual(marks['waitNanoseconds'], 10)
+        self.assertEqual(phase_counts(dict(startCounters={}, finishCounters={}), worker), {})
+        for key in PHASE_COUNTERS:
+            for value in (-1, 1, 13, True, 3.5, None):
+                changed = dict(report, firstFrameCounters=dict(report['firstFrameCounters'], **{key: value}))
+                with self.assertRaises(ValueError):
+                    phase_counts(changed, worker)
+            with self.assertRaises(ValueError):
+                phase_counts(report, dict(worker, **{key: 11}))
+
     def test_launcher_can_select_cpu_engine_after_import(self):
         import subprocess
         import sys

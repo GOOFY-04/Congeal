@@ -55,6 +55,15 @@ def measured(row):
     check_fast_imports(row, draws=row.get('totalBatchedDraws', batched))
     check(batched <= counts['indirectDraws'] and batched <= row.get('totalBatchedDraws', batched),
           'inconsistent native Objective-C counts')
+    if 'batchedComputeBindings' in row or 'hostThreadNanoseconds' in counts:
+        for k in ('hostThreadNanoseconds', 'guestBlockVisits', 'batchedComputeBindings',
+                  'packNanoseconds', 'recordNanoseconds', 'commitNanoseconds', 'waitNanoseconds'):
+            check(0 <= counts.get('firstFrame' + k[0].upper() + k[1:], -1) <= counts.get(k, -1),
+                  'inconsistent first frame observation')
+        check(0 < counts['hostThreadNanoseconds'] <= (row['benchmarkSeconds'] + 1) * 1e9
+              and counts['batchedComputeBindings'] <= row['batchedComputeBindings']
+              and sum(counts[k] for k in ('recordNanoseconds', 'commitNanoseconds', 'waitNanoseconds'))
+              <= counts['backendSeconds'] * 1e9 + 1500, 'invalid submission timing')
     timing = row['timing']
     check(timing['intervals'] == counts['scenePresents'] + 1
           and timing['timestamps'] == timing['intervals'] + 1 and timing['passIndices'] == list(range(6))

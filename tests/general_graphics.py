@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT/'tests'))
 from gravitymark import (BENCHMARK_ARGV, EXPECTED, OUT, TIMES, ProgressLog, SceneCapture,
                          code_pages, deferred_light_status, hashes)
 from gravitymark_result import check, result_lines, scene_work, verified_metrics
-from runner import BACKEND, main as launch
+from runner import BACKEND, host_counters, main as launch, submission_times
 from import_counts import check_fast_imports
 from verify_cpu import check_placement, check_profile
 from bundle import Program
@@ -70,6 +70,28 @@ def inspect_series(dest, summary):
                   'changed scene sample')
 
 
+PHASE_COUNTERS = ('hostThreadNanoseconds', 'guestBlockVisits', 'batchedComputeBindings',
+                  'packNanoseconds', 'recordNanoseconds', 'commitNanoseconds', 'waitNanoseconds')
+
+
+def phase_counts(summary, worker):
+    """Separate first-present work from the rest of the measured scene."""
+    start, end = summary['startCounters'], summary['finishCounters']
+    if 'firstFrameCounters' not in summary and not any(k in start or k in end for k in PHASE_COUNTERS):
+        return {}
+    first = summary.get('firstFrameCounters', {})
+    result = {}
+    for k in PHASE_COUNTERS:
+        a, b, c, d = (mark.get(k) for mark in (start, first, end, worker))
+        check(all(type(v) is int for v in (a, b, c, d)) and 0 <= a <= b <= c <= d,
+              'invalid submission counter ' + k)
+        result[k] = c - a
+        result['firstFrame' + k[0].upper() + k[1:]] = b - a
+    check(0 < result['hostThreadNanoseconds'] and
+          result['batchedComputeBindings'] <= worker['nativeObjCCalls'], 'invalid CPU observation')
+    return result
+
+
 class Evidence:
     def __init__(self):
         self.log = ProgressLog()
@@ -82,7 +104,11 @@ class Evidence:
 
     @staticmethod
     def counters(enc):
-        return dict(batchedIndirectDraws=enc.vm.native_gate.render_calls if enc.vm.native_gate else 0,
+        vm, gate = enc.vm, enc.vm.native_gate
+        return dict(hostThreadNanoseconds=host_counters(vm)['hostThreadNanoseconds'],
+                    guestBlockVisits=vm.extension.threads.block_visits,
+                    batchedComputeBindings=gate.binding_calls if gate else 0, **submission_times(enc),
+                    batchedIndirectDraws=gate.render_calls if gate else 0,
                     submissions=enc.submissions, backendBatches=enc.vulkan_submissions,
                     gpuTimedBatches=enc.gpu_timed_batches, gpuNanoseconds=enc.gpu_nanoseconds,
                     backendSeconds=round(enc.backend_seconds, 6), draws=enc.completed_draws,
@@ -121,6 +147,8 @@ class Evidence:
         check((frame['width'], frame['height']) == (1920, 1080)
               and frame['status'] == frame['blitStatus'] == 4 and frame['pixelFormat'] in (80, 81),
               'invalid scene frame')
+        if len(cap.candidates) == 1 and 'startCounters' in self.data:
+            self.data['firstFrameCounters'] = self.counters(cap.vm.encoder)
         item = cap.candidates[-1]
         item['pixelFormat'] = frame['pixelFormat']
         if (self.scene is None and item['variedInterior'] and item['indirectDraws']
@@ -273,6 +301,7 @@ def verify_saved(opts):
               'inconsistent benchmark timestamps')
         prev = mark
     work = scene_work(summary)
+    work.update(phase_counts(summary, worker))
     if any('batchedIndirectDraws' in mark for mark in (start, finish, worker)):
         start_n, end_n, total = [mark.get('batchedIndirectDraws') for mark in (start, finish, worker)]
         check(all(type(n) is int for n in (start_n, end_n, total))
