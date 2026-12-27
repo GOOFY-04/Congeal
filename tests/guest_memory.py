@@ -499,6 +499,58 @@ def fixed_targets(record):
             record('fixed-observer', [page, big, visits, uc.reg_read(reg(0))])
 
 
+def changing_stub_targets(record):
+    """Exercise a Mach-O style BL / LDR / BR x16 / RET across code pages."""
+    for page in (1024, 4096):
+        for big in (False, True):
+            uc = machine(page, big)
+            stub = CODE + 4096
+            slot = DATA + page*3
+            uc.mem_map(DATA, page*3, 5)
+            uc.mem_map(slot, page, 3)
+            # bl stub / add x0,x0,#1 / b end. One indirect branch site
+            # sees both repeated and changing destinations loaded from RAM.
+            uc.mem_write(CODE, struct.pack('<3I', 0x94000000 | ((stub-CODE)//4),
+                                           0x91000400, 0x14000001))
+            uc.mem_write(stub, struct.pack('<2I', 0xF9400070, 0xD61F0200))  # ldr x16,[x3]; br x16
+            uc.reg_write(reg(3), slot)
+
+            def write_target(addr, add):
+                uc.mem_write(addr, struct.pack('<3I', 0xD503245F, 0x91000000 | (add<<10), 0xD65F03C0))
+
+            def execute(addr, add):
+                uc.mem_write(slot, addr.to_bytes(8, 'big' if big else 'little'))
+                uc.reg_write(reg(0), 11)
+                if run(uc, CODE, 3):
+                    raise RuntimeError('indirect trampoline failed')
+                observed = [uc.reg_read(reg(i)) for i in (0, 3, 16)] + [uc.reg_read(a.UC_ARM64_REG_LR)]
+                if observed != [12+add, slot, addr, CODE+4]:
+                    raise RuntimeError('stale indirect trampoline target')
+                record('stub-target', observed)
+
+            for i in range(3):
+                write_target(DATA+i*page, 4+i)
+            for i in (0, 0, 0, 1, 0, 2, 2, 1)*12:
+                execute(DATA+i*page, 4+i)
+            victim = DATA+page
+            write_target(victim, 31)
+            uc.ctl_remove_cache(victim, victim+12)
+            execute(victim, 31)
+            uc.mem_unmap(victim, page)
+            if run(uc, CODE, 3) != u.UC_ERR_FETCH_UNMAPPED or uc.reg_read(a.UC_ARM64_REG_PC) != victim:
+                raise RuntimeError('trampoline missed unmapped target')
+            uc.mem_map(victim, page, 5)
+            write_target(victim, 71)
+            execute(victim, 71)
+            uc.ctl_flush_tb()
+            execute(victim, 71)
+            # As with the fixed-target test, emit counted blocks afresh.
+            uc.ctl_flush_tb()
+            uc.emu_start(CODE, CODE+12, count=3)
+            if uc.reg_read(a.UC_ARM64_REG_PC) != victim:
+                raise RuntimeError('trampoline lost instruction boundary')
+
+
 def jump_targets(record):
     """Exercise indirect calls and returns with repeated low address bits."""
     for page in (1024, 4096):
@@ -566,6 +618,7 @@ def exercise(local):
         ordinary(record, *config)
     scalar(record)
     jump_targets(record)
+    changing_stub_targets(record)
     fixed_targets(record)
     branch_state(record)
     exit_positions(record)

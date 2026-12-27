@@ -195,6 +195,13 @@ def jump_cache(root):
 static inline unsigned int tb_jmp_cache_hash_func(struct uc_struct *uc, target_ulong pc)
 {
     target_ulong word = pc >> 2;
+    /* For AArch64's default 1 KiB page, the high byte of the
+     * folded word index is already the folded page index. */
+#if TB_JMP_CACHE_BITS == 16
+    if (likely(TARGET_PAGE_BITS == 10)) {
+        return (word ^ (word >> 8)) & (TB_JMP_CACHE_SIZE - 1);
+    }
+#endif
     return tb_jmp_cache_hash_page(uc, pc) |
            ((word ^ (word >> TB_JMP_PAGE_BITS)) & TB_JMP_ADDR_MASK);
 }
@@ -219,7 +226,8 @@ static inline unsigned int tb_jmp_cache_hash_func(struct uc_struct *uc, target_u
         *pc = env->pc;
         *cs_base = 0;
         *flags = env->hflags;
-        if (cpu_isar_feature(aa64_bti, env_archcpu(env))) {
+        if (unlikely(env->btype || FIELD_EX32(*flags, TBFLAG_A64, BTYPE)) &&
+            cpu_isar_feature(aa64_bti, env_archcpu(env))) {
             FIELD_DP32(*flags, TBFLAG_A64, BTYPE, env->btype, *flags);
         }
     } else
