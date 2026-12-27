@@ -100,6 +100,95 @@ class RenderImports(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'invalid command record'):
             pack_records([bytes(Record())]*16)
 
+    def test_compact_runs_copy_checked_records_and_uploads(self):
+        from array import array
+        import ctypes as ct
+        from metal_abi import DrawCommands, Record, pack_records
+        from encoder_abi import compute_batches
+        payload = ct.create_string_buffer(b'inline')
+        inline = Record(op=13, data=ct.cast(payload, ct.c_void_p), length=6)
+        upload = [Record(op=1), Record(op=5, a=123, b=456), Record(op=4)]
+        head = [Record(op=2), inline, Record(op=4), Record(op=3, a=2)]
+        commands = DrawCommands(head)
+        expected = head.copy()
+        for op, field in ((45, 0), (46, 2), (46, 2), (45, 0)):
+            base = Record(op=op, slot=3, a=7, b=11 if op == 46 else None)
+            base.args[:3] = 1, 44, 80
+            commands.append(base)
+            expected.append(base)
+            values = array('Q', [0, 40, 20, 40, (1 << 34)+4]*17)
+            commands.indirect(base, memoryview(values))
+            for offset in values:
+                copy = Record.from_buffer_copy(base)
+                copy.args[field] = offset
+                expected.append(copy)
+            values[0] = 100
+            self.assertEqual(bytes(commands[-1]), bytes(expected[-1]))
+        commands.extend([Record(op=4), Record(op=56), Record(op=21), Record(op=4)])
+        expected.extend([Record(op=4), Record(op=56), Record(op=21), Record(op=4)])
+        self.assertEqual(list(compute_batches(commands)), [commands])
+        self.assertEqual(len(commands), len(expected))
+        self.assertEqual([bytes(r) for r in commands], list(map(bytes, expected)))
+        for i in range(-len(expected), len(expected)):
+            self.assertEqual(bytes(commands[i]), bytes(expected[i]))
+        for i in (-len(commands)-1, len(commands)):
+            with self.assertRaises(IndexError):
+                commands[i]
+        self.assertEqual([bytes(r) for r in commands[2:-1:7]], list(map(bytes, expected[2:-1:7])))
+        before = bytes(pack_records(expected, upload))
+        packed = pack_records(commands, upload)
+        self.assertEqual(bytes(packed), before)
+        self.assertEqual(ct.addressof(packed) % ct.alignment(Record), 0)
+        commands[5].args[0] = 123
+        self.assertEqual(bytes(packed), before)
+        del commands, expected, upload, payload, inline, head
+        self.assertEqual(ct.string_at(packed[4].data, 6), b'inline')
+
+    def test_compact_runs_validate_input_and_keep_compute_state(self):
+        from array import array
+        from metal_abi import DrawCommands, Record, pack_records
+        for bad in (None, bytes(Record()), (Record * 1)()):
+            with self.assertRaises(ValueError):
+                DrawCommands([bad])
+        typed = memoryview(array('Q', [80, 120, 160]))
+        draw = Record(op=46, a=7, b=8)
+        commands = DrawCommands([Record(op=3, a=11), draw])
+        for invalid, source in ((typed, Record(op=4)), (typed, Record(op=46)), (typed[:0], draw),
+                                (typed.cast('B'), draw), (typed, Record(op=46, data=7))):
+            with self.assertRaises(ValueError):
+                commands.indirect(source, invalid)
+        commands.indirect(draw, typed)
+        with self.assertRaises(ValueError):
+            commands.indirect(draw, typed)
+        with self.assertRaises(ValueError):
+            commands.append(bytes(Record()))
+        with self.assertRaises(ValueError):
+            pack_records(commands, [bytes(Record())])
+        dispatch = Record(op=19)
+        dispatch.args[:6] = 7, 2, 1, 1, 2, 1
+        commands.extend([Record(op=4), Record(op=56), dispatch, Record(op=21),
+                         Record(op=20), Record(op=4), Record(op=39), Record(op=40)])
+        enc = EncoderABI(None)
+        enc._digest_launches(commands)
+        enc._digest_launches(list(commands))
+        self.assertEqual(enc.dispatch_log[0], enc.dispatch_log[1])
+        enc._completed_batch(commands)
+        self.assertEqual((enc.completed_dispatches, enc.direct_invocations, enc.indirect_grids,
+                          enc.completed_concurrent_encoders, enc.completed_compute_barriers,
+                          enc.fence_waits, enc.fence_updates), (2, 28, 1, 1, 1, 1, 1))
+
+    def test_runs_near_threshold_and_across_binding_changes(self):
+        from metal_abi import DrawCommands, pack_records
+        for count in (15, 16, 17, 18, 513):
+            checked, control = fixture(False)
+            vm, state = fixture()
+            for call in (DRAW, BIND_VERTEX, DRAW_SIMPLE, DRAW):
+                n = 1 if call == BIND_VERTEX else count
+                self.assertEqual(invoke(vm, (call,), n, step=20), invoke(checked, (call,), n, step=20))
+            self.assertEqual(snapshot(vm, state), snapshot(checked, control))
+            self.assertEqual(isinstance(state['records'], DrawCommands), count > 16)
+            self.assertEqual(bytes(pack_records(state['records'])), bytes(pack_records(control['records'])))
+
     def test_nil_releases_drain_armed_draws(self):
         vm, state = fixture(True)
         vm.abi.functions = set()
@@ -252,7 +341,8 @@ class RenderImports(unittest.TestCase):
 
     def test_record_limit(self):
         vm, state = fixture()
-        state['records'].extend([None] * (65536-17))
+        from metal_abi import Record
+        state['records'].extend([Record(op=4)] * (65536-17))
         with self.assertRaisesRegex(ValueError, 'too many render records'):
             invoke(vm, (DRAW,), 20)
         self.assertEqual(len(state['records']), 65536)

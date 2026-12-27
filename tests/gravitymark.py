@@ -196,7 +196,9 @@ class SceneCapture:
         s = self.stats
         s['submissions'] += 1
         colors = extra = 0
-        for r in state['records']:
+        records = state['records']
+        groups = records.groups() if hasattr(records, 'groups') else ((r, 1) for r in records)
+        for r, count in groups:
             if r.op == 47:
                 extra += int(bool(r.a))
             elif r.op == 3:
@@ -204,9 +206,11 @@ class SceneCapture:
                 s['maxColors'] = max(s['maxColors'], colors)
                 s['depthPasses'] += int(bool(r.b))
             elif r.op in (37, 38, 45, 46):
-                s['draws'] += 1
-                s['indirectDraws'] += int(r.op in (45, 46))
-                s['mrtDraws'] += int(colors > 1)
+                s['draws'] += count
+                if r.op in (45, 46):
+                    s['indirectDraws'] += count
+                if colors > 1:
+                    s['mrtDraws'] += count
             elif r.op in (18, 19, 20):
                 s['dispatches'] += 1
             elif r.op == 21:

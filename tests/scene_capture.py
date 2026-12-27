@@ -247,6 +247,24 @@ class SceneEvidence(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'presentation limit'):
             self.tracker.present(self.frame, b'truncated')
 
+    def test_indirect_groups_preserve_every_draw_and_attachment_transition(self):
+        from array import array
+        from metal_abi import DrawCommands
+        self.start()
+        records = DrawCommands(scene()['records'][:-1])
+        offsets = memoryview(array('Q', [0, 20, 40]*101))
+        records.indirect(records[-1], offsets)
+        records.extend([Record(op=4), Record(op=3, a=1), Record(op=45)])
+        records.indirect(records[-1], offsets)
+        records.extend([Record(op=37), Record(op=4)])
+        reference = SceneCapture(self.vm)
+        reference.complete(state(*records))
+        self.tracker.complete(dict(records=records))
+        self.assertEqual(self.tracker.stats, reference.stats)
+        self.assertEqual(self.tracker.stats['mrtDraws'], 304)
+        self.assertEqual(self.tracker.stats['indirectDraws'], 608)
+        self.assertEqual(self.tracker.stats['draws'], 609)
+
     def test_preceding_presentation_cannot_supply_compute(self):
         self.start()
         self.tracker.complete(state(Record(op=2), Record(op=19), Record(op=4)))

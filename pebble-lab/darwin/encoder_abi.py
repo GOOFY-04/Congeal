@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from unicorn.arm64_const import UC_ARM64_REG_D0 as D0, UC_ARM64_REG_X20 as SELF, UC_ARM64_REG_SP as SP
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0
 from image import require
-from metal_abi import Record, _completed, pack_records, slices
+from metal_abi import DrawCommands, Record, _completed, pack_records, slices, state_records
 from readback import GRID_RUN_LIMIT, record_digests, record_widths
 import indirect_compute
 import command_queue
@@ -87,7 +87,8 @@ def compute_batches(records, limit=32 << 20):
     Keep pipeline/binding state and barriers intact. A single large encoder
     stays whole. Never rewrite the grid, split a pass, or move an event.
     """
-    if not records or any(r.op not in (2, 4, 56) and not 11 <= r.op <= 21 for r in records):
+    if (type(records) is DrawCommands or not records
+            or any(r.op not in (2, 4, 56) and not 11 <= r.op <= 21 for r in records)):
         yield records
         return
     start = encoder = used = work = 0
@@ -914,7 +915,7 @@ class EncoderABI:
         pipeline = None
         count = inline = invocations = unknown = indirect = 0
         runs = [] if self.grid_runs else None
-        for record in records:
+        for record in state_records(records):
             op = record.op
             if op in (2, 21, 56):
                 bindings.update(bytes((op,)))
@@ -990,7 +991,7 @@ class EncoderABI:
         CPU-expanded ICBs have an explicit grid. A GPU-selected grid has
         no host-visible extent without an extra synchronization.
         """
-        for record in batch:
+        for record in state_records(batch):
             op = record.op
             if op in (18, 19):
                 self.direct_invocations += direct_invocations(op, record.args)
@@ -1042,8 +1043,7 @@ class EncoderABI:
                     if not replay.prepare(records, uploads, self.compute_replay.limit):
                         replay = None
             for batch in compute_batches(records):
-                commands = uploads + batch if uploads else batch
-                raw = pack_records(commands)
+                raw = pack_records(batch, uploads)
                 started = time.perf_counter()
                 cb = vm.metal.checked(lib.rm_record(queue, raw, len(raw)))
                 try:
@@ -1117,7 +1117,7 @@ class EncoderABI:
     def _target_clear(records, target):
         # Only color resolves for this pass can supply the drawable.
         resolved = set()
-        for r in records:
+        for r in state_records(records):
             if r.op == 57 and r.a == target and r.slot < 8:
                 resolved.add(r.slot)
             if r.op in (3, 47):
@@ -1141,11 +1141,16 @@ class EncoderABI:
         self.frame = raw
         self.presented += 1
         self.last_view = display.get('view', 0)
+        passes = []
+        previous = None
+        for r in state_records(records):
+            if r.op == 3:
+                passes.append(dict(color=bool(r.a or previous == 47), depth=bool(r.b)))
+            previous = r.op
         self.last = dict(width=desc['width'], height=desc['height'], pixelFormat=desc['pixelFormat'],
                          draws=state['draws'],
                          records=len(records), status=state['status'], presented=self.presented,
-                         passes=[dict(color=bool(r.a or (i and records[i-1].op == 47)),depth=bool(r.b))
-                                 for i, r in enumerate(records) if r.op==3],
+                         passes=passes,
                          blitStatus=vm.metal_abi.blit_status,
                          clearColor=self._target_clear(records, vm.metal_abi.textures[target]))
         vm.trace.append('CAMetalDrawable presented %dx%d' % (desc['width'], desc['height']))

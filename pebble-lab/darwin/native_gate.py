@@ -159,13 +159,20 @@ class NativeGate:
         vm = self.vm
         records, draws = state['records'], state['draws']
         record, draw = records[-1], draws[-1]
-        record_type = type(record)
-        batch = (record_type * count).from_buffer_copy(bytes(record) * count)
+        from metal_abi import DrawCommands
         offsets = memoryview(run.offsets).cast('B').cast('Q')[:count]
-        stride = ct.sizeof(record_type) // ct.sizeof(Q)
-        field = record_type.args.offset // ct.sizeof(Q) + (2 if draw['indexed'] else 0)
-        memoryview(batch).cast('B').cast('Q')[field::stride] = offsets
-        records.extend(batch)
+        # A compact run only owns copies of the checked host record and
+        # validated offsets. Keep the ordinary list for very short sequences.
+        if count >= 16 and type(records) is list:
+            state['records'] = records = DrawCommands(records)
+        if type(records) is DrawCommands:
+            records.indirect(record, offsets)
+        else:
+            field = 2 if draw['indexed'] else 0
+            for offset in offsets:
+                item = type(record).from_buffer_copy(record)
+                item.args[field] = offset
+                records.append(item)
         draws.extend(dict(draw, indirectOffset=offset) for offset in offsets)
         vm.events['objc_msgSend'] += count
         vm.events['msg.' + op] += count

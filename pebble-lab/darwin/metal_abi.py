@@ -122,10 +122,105 @@ class Record(ct.Structure):
                 ('floats', ct.c_double*6), ('data', P), ('length', ct.c_size_t)]
 
 
-def pack_records(records):
+class DrawCommands:
+    """Ordered host records with contiguous runs of checked indirect draws.
+
+    Only the native import gate creates a run. Guest data may supply checked
+    offsets, never command bytes or host pointers. Indexing and iteration still
+    expose all logical commands for diagnostics and indirect compute expansion.
+    """
+    def __init__(self, records):
+        self._parts = list(records)
+        require(all(type(r) is Record for r in self._parts), 'invalid command record')
+        self.count = len(self._parts)
+
+    def __len__(self):
+        return self.count
+
+    def __iter__(self):
+        for item in self._parts:
+            if type(item) is Record:
+                yield item
+            else:
+                yield from item
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return list(self)[index]
+        if index == -1:
+            item = self._parts[-1]
+            return item if type(item) is Record else item[-1]
+        if index < 0:
+            index += self.count
+        if not 0 <= index < self.count:
+            raise IndexError(index)
+        for item in self._parts:
+            if type(item) is Record:
+                if not index:
+                    return item
+                index -= 1
+            else:
+                if index < len(item):
+                    return item[index]
+                index -= len(item)
+        raise IndexError(index)
+
+    def append(self, record):
+        require(type(record) is Record, 'invalid command record')
+        self._parts.append(record)
+        self.count += 1
+
+    def extend(self, records):
+        for r in records:
+            self.append(r)
+
+    def indirect(self, source, offsets):
+        count = len(offsets)
+        require(type(source) is Record and source.op in (45, 46) and not source.data
+                and not source.length and 0 < count <= 65536-self.count
+                and isinstance(offsets, memoryview) and offsets.format == 'Q' and offsets.ndim == 1,
+                'invalid indirect draw run')
+        # The source is a scalar draw validated by the normal encoder.
+        require(self._parts and self._parts[-1] is source, 'missing checked draw')
+        block = (Record * count).from_buffer(bytearray(source) * count)
+        stride = ct.sizeof(Record) // ct.sizeof(Q)
+        field = Record.args.offset // ct.sizeof(Q) + (2 if source.op == 46 else 0)
+        memoryview(block).cast('B').cast('Q')[field::stride] = offsets
+        self._parts.append(block)
+        self.count += count
+
+    def groups(self):
+        """Expose a representative and its count for state and statistics only."""
+        for item in self._parts:
+            if type(item) is Record:
+                yield item, 1
+            else:
+                yield item[0], len(item)
+
+
+def state_records(records):
+    """Keep every state change, transfer and dispatch, plus each run's first draw."""
+    if type(records) is DrawCommands:
+        return (item for item in records._parts if type(item) is Record)
+    return records
+
+
+def pack_records(records, uploads=()):
     """Copy a batch of checked host commands into the synchronous C ABI."""
-    count = len(records)
+    count = len(records)+len(uploads)
     array = Record * count
+    if type(records) is DrawCommands:
+        parts = [*uploads, *records._parts] if uploads else records._parts
+        require(all(type(r) is Record for r in uploads)
+                and all(type(r) is Record or (isinstance(r, ct.Array) and type(r)._type_ is Record and len(r))
+                        for r in records._parts), 'invalid command block')
+        raw = bytearray().join(parts)
+        require(len(raw) == ct.sizeof(array), 'invalid command span')
+        packed = array.from_buffer(raw)
+        packed._records = records, uploads
+        return packed
+    if uploads:
+        records = [*uploads, *records]
     if count < 16:
         return array(*records)
     # A Record exports the complete fixed-width ABI including any padding.
