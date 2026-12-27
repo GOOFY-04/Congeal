@@ -44,6 +44,16 @@ python tools/compare_metal.py --xcode-3 target/macos-metal/reference --manifest-
 
 The tool verifies the manifest digest, `tests/indirect.metal` digest, library metadata and library digest before sending `indirect-3.0-fast.metallib`. Both GPUs load the same binary and independently produce another image and version word. If omitted, the digest defaults to the pinned Xcode 16.4 artifact also used in [xcode_guest.py](../tests/xcode_guest.py). This test exercises precompiled MSL 3.0 input on Windows. It does not enable MSL 3.0 source compilation there.
 
+## System Metal archives
+
+[compare_archive.py](../tools/compare_archive.py) sends three in-tree shaders through the [system archive builder](Launcher.md#building-with-the-system-metal-compiler), then runs the native reference with the same dialect and math mode as each archived library. The Windows probe loads the AIR directly and renders on the selected Vulkan device. The default compares MSL 2.3 and 3.0. `--extended` adds 2.4, 3.1, 3.2 and 4.0 and requires a Mac that supports them.
+
+```powershell
+python -I -B tools/compare_archive.py --host metal-reference --gpu 4060 --extended --save target/differential/archives.json
+```
+
+On 2026-12-27 the extended test passed on an Apple M3 paired separately with an RTX 4060 Laptop GPU and Intel integrated graphics. Each comparison used 36 libraries and 612 checks. These comprise 17 outputs × 6 dialects × 2 math modes × 3 comparisons (Metal to CPU, Vulkan to CPU, Vulkan to Metal). All six dialect markers came from the GPU. Every 1080p draw produced the same pixels. This measures the selected fixtures only. In particular, the resource test exercises two-array and nested choices that an earlier AIR pass rejected when the compiler represented the handle as a single-use 64-bit integer.
+
 ## One ARM64 program on both hosts
 
 [compare_compute.py](../tools/compare_compute.py) sends just [dual_compute.m](../tests/dual_compute.m) to a trusted Apple Silicon Mac. Clang builds a standalone ARM64 macOS 13 executable there. The Mac verifies its signature, runs it on Metal and returns the binary, native readbacks and three file digests over SSH. The local tool checks all digests and passes the unchanged Mach-O to the normal Congeal launcher. Both platforms compile the same MSL 2.3 source at runtime. The report checks the loaded ARM64 image, 19 submissions, 20 dispatches, exact grids and 133,379 requested threads. Neither host receives a commercial application or its shaders. Both temporary directories are removed after the test.
@@ -54,7 +64,9 @@ python -I -B tools/compare_compute.py --gpu 4060 --native-imports --save target/
 python -I -B tools/compare_compute.py --gpu Intel --save target/differential/intel.json
 ```
 
-On an Apple M3, an RTX 4060 Laptop GPU with native imports and Intel integrated graphics with Python imports, the two 8,192-byte tree reductions and 1,088-byte threadgroup test agreed byte for byte with independent CPU calculations. These controls check intermediate rounding, synchronization, the last group of three lanes and 52 untouched bytes. The 32-lane reduction returns 16 when summed and the 64-lane reduction returns zero for the same input.
+Add `--archive-3` for a matched MSL 3.0 run. The controller also sends the shader literal from the same in-tree file to the system archive builder. Windows runs the unchanged ARM64 binary with the manifest, an empty disk cache and the local compiler disabled. Each atomic record includes a GPU-generated language marker. The test rejects a marker from the wrong dialect even when all other fields agree.
+
+On an Apple M3, an RTX 4060 Laptop GPU with native imports and Intel integrated graphics with Python imports, both the local MSL 2.3 and archived MSL 3.0 runs matched. The two 8,192-byte tree reductions and 1,088-byte threadgroup test agreed byte for byte with independent CPU calculations. These controls check intermediate rounding, synchronization, the last group of three lanes and 52 untouched bytes. The 32-lane reduction returns 16 when summed and the 64-lane reduction returns zero for the same input.
 
 A separate kernel appends one 12-byte record per group via an atomic counter. It binds the counter and table to different offsets of the same shared buffer. Each host ran eight trials each at 32 and 64 threads per group. All 16 trials per GPU had the expected count, record values, multiplicities and untouched bytes. All 16 paired raw tables differed on each Windows GPU. Ordering varied even on the native Mac. The report keeps raw equality separate from the order-independent check. This control illustrates why the two checks can disagree. It does not validate an application's private buffer layout.
 

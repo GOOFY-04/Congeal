@@ -26,7 +26,7 @@ static const char source[] =
     "uint lane [[thread_index_in_threadgroup]], uint n [[threads_per_threadgroup]]) { "
     "if (lane != shift % n) return; "
     "uint j = atomic_fetch_add_explicit(count, 1u, memory_order_relaxed); "
-    "if (j < 256) { out[3*j] = i; out[3*j+1] = i*17u+23u; out[3*j+2] = n; } }\n";
+    "if (j < 256) { out[3*j] = i; out[3*j+1] = i*17u+23u; out[3*j+2] = n + __METAL_VERSION__*1000u; } }\n";
 
 static id<MTLComputePipelineState> pipeline(id<MTLDevice> device, id<MTLLibrary> lib, const char *name) {
     id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
@@ -51,13 +51,14 @@ static BOOL finish(id<MTLCommandBuffer> cmd, id<MTLBuffer> out) {
     return YES;
 }
 
-int main(void) {
+int main(int argc, const char *argv[]) {
+    if (argc != 1 && (argc != 2 || argv[1][0] != '3' || argv[1][1])) return 9;
     @autoreleasepool {
         id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
         if (!gpu) return 10;
         id<MTLCommandQueue> queue = [gpu newCommandQueue];
         MTLCompileOptions *options = [MTLCompileOptions new];
-        options.languageVersion = MTLLanguageVersion2_3;
+        options.languageVersion = argc == 2 ? MTLLanguageVersion3_0 : MTLLanguageVersion2_3;
         options.fastMathEnabled = NO;
         id<MTLLibrary> lib = [gpu newLibraryWithSource:[NSString stringWithUTF8String:source]
                                               options:options error:NULL];

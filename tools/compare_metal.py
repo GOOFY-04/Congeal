@@ -59,6 +59,8 @@ def xcode_library(directory, manifest_sha, source):
 
 
 def native(host, files, mode, timeout):
+    if mode not in ("core", "all", "paired", "extended") or set(files) - {*FILES, XCODE_LIB}:
+        raise RuntimeError("Unknown native probe configuration")
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w") as tar:
         for name, content in files.items():
@@ -100,7 +102,7 @@ def native(host, files, mode, timeout):
     return match[1].decode(), p.stdout
 
 
-def vulkan(dll, gpu, files, mode, timeout):
+def vulkan(dll, gpu, files, mode, timeout, *, archived=False):
     # Build and load a copy so concurrent SDK updates never contend with the loader.
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as folder:
         tmp = Path(folder)
@@ -129,7 +131,9 @@ def vulkan(dll, gpu, files, mode, timeout):
         if p.returncode:
             raise RuntimeError("MinGW build failed. Check headers and DLL exports match the selected tests.")
         cmd = [str(tmp / "probe.exe"), gpu]
-        if XCODE_LIB in files:
+        if archived:
+            cmd.append("--archive")
+        elif XCODE_LIB in files:
             cmd.append(XCODE_LIB)
         p = subprocess.run(cmd, cwd=tmp, capture_output=True, timeout=timeout)
         if p.returncode:

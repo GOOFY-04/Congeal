@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import compare_metal as dual  # noqa: E402
+import compare_archive as archive  # noqa: E402
 import compare_compute as compute  # noqa: E402
 
 
@@ -55,6 +56,21 @@ class ReadbackTests(unittest.TestCase):
         failures = self.failures(self.windows * 2, self.windows)
         self.assertEqual(set(failures), {"mac.300.indirect.msl"})
 
+    def test_archived_dialect_and_math_mode(self):
+        # Two identical-looking draws can still use the wrong language.
+        wrong = bytearray(self.windows)
+        wrong[0] ^= 1
+        native, blocks = archive.reference(self.windows + wrong, {'2.3': 230})
+        self.assertEqual([r['check'] for r in native if r['mismatches']], ['metal.230.precise.nested.nearest'])
+        rows = archive.evaluate(blocks, self.windows, 230, False)
+        self.assertEqual([r['check'] for r in rows if r['mismatches']],
+                         ['vulkan-metal.230.precise.nested.nearest'])
+        rows = archive.evaluate(blocks, fixture(300), 230, True)
+        self.assertEqual([r['check'] for r in rows if r['mismatches']],
+                         ['vulkan.230.fast.indirect.msl', 'vulkan-metal.230.fast.indirect.msl'])
+        with self.assertRaises(RuntimeError):
+            archive.reference(self.windows, {'2.3': 230})
+
     def test_truncated_and_extra_bytes(self):
         for mac in (self.mac[:-1], self.mac + b"\0"):
             with self.assertRaises(RuntimeError):
@@ -90,11 +106,13 @@ class ReadbackTests(unittest.TestCase):
 class ComputeTests(unittest.TestCase):
     def test_atomic_order_and_all_unused_bytes(self):
         for width in (32, 64):
-            records = [(i, i*17+23, width) for i in range(13, 8192, width)]
+            records = [(i, i*17+23, width + 230000) for i in range(13, 8192, width)]
             prefix = struct.pack('<I', len(records)) + b'\xcc'*252
             table = prefix + b''.join(struct.pack('<III', *t) for t in reversed(records))
             table += b'\xcc'*(compute.TABLE-len(table))
             self.assertEqual(len(compute.check_table(table, width)), len(records))
+            with self.assertRaises(ValueError):
+                compute.check_table(table, width, 300)
             for pos in (0, 4, 255, 256, 260, 264, len(table)-1):
                 bad = bytearray(table)
                 bad[pos] ^= 1

@@ -10,11 +10,12 @@ static void check(BOOL ok, const char *stage) {
     }
 }
 
-static id<MTLLibrary> library(id<MTLDevice> gpu, NSString *path, MTLLanguageVersion version) {
+static id<MTLLibrary> library(id<MTLDevice> gpu, NSString *path, MTLLanguageVersion version, BOOL fast) {
     NSString *src = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
     check(src != nil, "source");
     MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.languageVersion = version;
+    opts.fastMathEnabled = fast;
     id<MTLLibrary> lib = [gpu newLibraryWithSource:src options:opts error:NULL];
     check(lib != nil, "native-compiler");
     return lib;
@@ -246,12 +247,22 @@ int main(int argc, const char *argv[]) {
         id<MTLCommandQueue> queue = [gpu newCommandQueue];
         check(queue != nil, "device");
         fprintf(stderr, "GPU %s\n", gpu.name.UTF8String);
-        const MTLLanguageVersion versions[] = {MTLLanguageVersion2_3, MTLLanguageVersion3_0};
-        for (unsigned i = 0; i < 2; ++i) @autoreleasepool {
-            handles(queue, library(gpu, @"handle_joins.metal", versions[i]));
-            indirect(queue, library(gpu, @"indirect.metal", versions[i]));
-            if (!strcmp(argv[1], "all")) {
-                id<MTLLibrary> lib = library(gpu, @"dual_views.metal", versions[i]);
+        BOOL extended = !strcmp(argv[1], "extended");
+        BOOL paired = extended || !strcmp(argv[1], "paired");
+        BOOL core = !strcmp(argv[1], "core");
+        check(paired || core || !strcmp(argv[1], "all"), "arguments");
+        // Keep the order in sync with compare_archive.py. Use numeric values
+        // for newer dialects to allow a base run with older SDKs.
+        const MTLLanguageVersion versions[] = {MTLLanguageVersion2_3, MTLLanguageVersion3_0,
+                                               0x20004, 0x30001, 0x30002, 0x40000};
+        unsigned modes = paired ? 2 : 1;
+        for (unsigned i = 0; i < (extended ? 6 : 2)*modes; ++i) @autoreleasepool {
+            MTLLanguageVersion version = versions[i/modes];
+            BOOL fast = i % modes == 0;
+            handles(queue, library(gpu, @"handle_joins.metal", version, fast));
+            indirect(queue, library(gpu, @"indirect.metal", version, fast));
+            if (!core) {
+                id<MTLLibrary> lib = library(gpu, @"dual_views.metal", version, fast);
                 views(queue, lib);
                 heap_view(queue, lib);
             }

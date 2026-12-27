@@ -26,7 +26,7 @@ static Ref library(RMRef device, const char *path, bool binary = false) {
     std::string source((std::istreambuf_iterator<char>(in)), {});
     check(!source.empty(), "source");
     return own(rm_library(device, source.data(), source.size(), binary ? 0 : 1),
-               binary ? "xcode-library" : "windows-compiler");
+               binary ? "binary-library" : "windows-compiler");
 }
 
 static Ref kernel(RMRef device, RMRef lib, const char *entry) {
@@ -185,13 +185,14 @@ int main(int argc, char **argv) {
     check(gpu != nullptr, "device");
     fprintf(stderr, "GPU %s\n", rm_name(gpu.get()));
     auto queue = own(rm_object(gpu.get(), 1, 8), "queue");
-    handles(gpu.get(), queue.get(), library(gpu.get(), "handle_joins.metal").get());
-    indirect(gpu.get(), queue.get(), library(gpu.get(), "indirect.metal").get());
+    const bool archived = argc == 3 && !strcmp(argv[2], "--archive");
+    handles(gpu.get(), queue.get(), library(gpu.get(), archived ? "joins.metallib" : "handle_joins.metal", archived).get());
+    indirect(gpu.get(), queue.get(), library(gpu.get(), archived ? "draw.metallib" : "indirect.metal", archived).get());
 #ifndef CORE_ONLY
-    auto lib = library(gpu.get(), "dual_views.metal");
+    auto lib = library(gpu.get(), archived ? "views.metallib" : "dual_views.metal", archived);
     views(gpu.get(), queue.get(), lib.get());
     heap_view(gpu.get(), queue.get(), lib.get());
 #endif
-    if (argc == 3) indirect(gpu.get(), queue.get(), library(gpu.get(), argv[2], true).get());
+    if (!archived && argc == 3) indirect(gpu.get(), queue.get(), library(gpu.get(), argv[2], true).get());
     return fflush(stdout) == 0 ? 0 : 23;
 }

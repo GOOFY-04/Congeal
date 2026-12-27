@@ -42,7 +42,7 @@ macOS ARM64 .app                         Windows C++17 application
 
 1. **Load the application.** The [Mach-O loader](pebble-lab/darwin/image.py) maps segments, applies supported fixups and resolves imports. [Unicorn](https://www.unicorn-engine.org/) dynamically translates guest ARM64 instructions on the x64 host. The [runtime](pebble-lab/darwin/runtime.py) implements the Darwin, Objective-C and Swift calls needed by the tested paths. A native C++ program enters through [Metal.hpp](include/Metal/Metal.hpp) and skips guest execution.
 2. **Record commands.** The [Objective-C Metal bridge](pebble-lab/darwin/metal_abi.py) and [C++ front end](src/Metal.cpp) encode resource bindings, render passes, compute dispatches and copies for the [C ABI](include/ReverseMolten/API.hpp).
-3. **Translate shaders.** The compiler marked `*` is optional for supported precompiled libraries. For source input, Apple's Windows tools compile Metal Shading Language (MSL) to Apple Intermediate Representation (AIR) and package it as a `.metallib`. The [AIR patch](air/src/handle_select.rs) normalizes selected texture and sampler operations. [metal2vulkan](https://github.com/steelbrain/metal2vulkan/tree/be289d6d80ebe0f837402283ef1805ba4ab09677) translates the shaders to SPIR-V for Vulkan.
+3. **Translate shaders.** The compiler marked `*` is optional for supported precompiled libraries. For source input, Apple's Windows tools compile Metal Shading Language (MSL) to Apple Intermediate Representation (AIR) and package it as a `.metallib`. For supported runtime requests, the [system Metal compiler on a Mac](docs/Launcher.md#building-with-the-system-metal-compiler) can also prepare exact libraries in advance. The [AIR patch](air/src/handle_select.rs) normalizes selected texture and sampler operations. [metal2vulkan](https://github.com/steelbrain/metal2vulkan/tree/be289d6d80ebe0f837402283ef1805ba4ab09677) translates the shaders to SPIR-V for Vulkan.
 4. **Execute and present.** The [Rust backend](src/encode.rs) submits work through the Vulkan runtime. Studio reads pixels back into a BMP. The Pebble test can capture GPU output directly or display it in a Win32 window via synchronous readback and GDI.
 
 ## Compatibility progress
@@ -73,6 +73,8 @@ Use `-Benchmark -Msl23 -TimedSlices` with the [Windows runner](run-gravitymark.p
 ### Cross-platform validation
 
 The [differential test runner](docs/Differential.md) uses SSH to run native Metal on an Apple Silicon Mac and Vulkan on Windows. It compares GPU readbacks against each other and against independently computed values. On an Apple M3 and an RTX 4060 Laptop GPU all 83 source-based checks passed. Adding a shared Xcode-built MSL 3.0 library brought the total to 89. The million-instance images matched across all 2,073,600 pixels.
+
+The [archive comparison](docs/Differential.md#system-metal-archives) checked MSL 2.3, 2.4, 3.0, 3.1, 3.2 and 4.0 in both math modes against native Metal and independent expected values. NVIDIA and Intel each passed 612 checks with the M3 reference. This covers specific shaders and operations in those language modes.
 
 The [ARM64 compute comparison](docs/Differential.md#one-arm64-program-on-both-hosts) runs the same macOS executable on Apple M3 and through Congeal on NVIDIA and Intel. All 17,472 deterministic output bytes matched on both Windows GPUs. The atomic append tests produced the expected records on all three GPUs with different ordering.
 

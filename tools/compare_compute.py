@@ -1,5 +1,6 @@
 """Build a trusted ARM64 Metal test once and compare native and translated execution."""
 import argparse
+import ast
 from collections import Counter
 import hashlib
 import json
@@ -13,7 +14,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT/'tests'), str(ROOT/'pebble-lab/darwin')]
+sys.path[:0] = [str(ROOT/'tools'), str(ROOT/'tests'), str(ROOT/'pebble-lab/darwin')]
 from guest_bundle import reduction_digest, threadgroup_digest  # noqa: E402
 from image import Image, require  # noqa: E402
 from verify_replay import verify_replays  # noqa: E402
@@ -33,7 +34,7 @@ cat >dual_compute.m
 xcrun clang -arch arm64 -O2 -mmacosx-version-min=13.0 -fno-objc-arc -framework Foundation -framework Metal \
     dual_compute.m -o ComputeProbe || { echo 'FAIL compiler' >&2; exit 1; }
 codesign --verify --strict ComputeProbe
-./ComputeProbe > results || { echo "FAIL guest-$?" >&2; exit 1; }
+./ComputeProbe "$@" > results || { echo "FAIL guest-$?" >&2; exit 1; }
 sysctl -n machdep.cpu.brand_string
 shasum -a 256 dual_compute.m ComputeProbe results
 cat ComputeProbe results
@@ -44,11 +45,11 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def native(host, timeout):
+def native(host, timeout, msl3=False):
     source = SOURCE.read_bytes()
     cmd = ['ssh', '-T', '-C', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
            '-o', 'ConnectTimeout=15', '-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no',
-           '--', host, 'bash -c ' + shlex.quote(REMOTE)]
+           '--', host, 'bash -c ' + shlex.quote(REMOTE) + ' congeal' + (' 3' if msl3 else '')]
     proc = subprocess.run(cmd, input=source, capture_output=True, timeout=timeout)
     if proc.returncode:
         stage = re.search(rb'(?m)^FAIL (compiler|guest-\d+)$', proc.stderr)
@@ -66,6 +67,22 @@ def native(host, timeout):
     return model.decode(), digest(source), binary, raw
 
 
+def fixture_source():
+    """Read only the in-tree probe. Never forward guest captures to a host."""
+    body = SOURCE.read_text(encoding='utf8').split('static const char source[] =\n', 1)[1]
+    literals = body.split('";\n', 1)[0] + '"'
+    return ast.literal_eval('(' + literals + ')').encode()
+
+
+def archive_fixture(root, args):
+    from compile_archive import build
+    from metal_requests import Capture
+    capture = Capture(root/'requests')
+    capture.add(fixture_source(), '3.0', False, [])
+    meta = capture.finish()
+    return build(root/'requests/requests.json', meta['sha256'], root/'libraries', args.host, args.timeout)
+
+
 def translated(binary, args):
     with tempfile.TemporaryDirectory(dir=ROOT/'target') as d:
         guest, report = Path(d)/'ComputeProbe', Path(d)/'result.json'
@@ -78,7 +95,16 @@ def translated(binary, args):
             cmd.extend(('--engine', str(args.engine.resolve())))
         if args.native_imports:
             cmd.append('--native-imports')
-        p = subprocess.run([*cmd, str(guest)], capture_output=True, timeout=args.timeout + 20)
+        env = dict(os.environ, RM_METALLIB_CACHE='')
+        tail = [str(guest)]
+        version = '3.0' if args.archive_3 else '2.3'
+        if args.archive_3:
+            archive = archive_fixture(Path(d), args)
+            cmd.extend(('--metal-manifest', str(Path(d)/'libraries/manifest.json'),
+                        '--manifest-sha256', archive['sha256']))
+            tail.extend(('--', '3'))
+            env['RM_METAL_BIN'] = 'disabled'
+        p = subprocess.run([*cmd, *tail], env=env, capture_output=True, timeout=args.timeout + 20)
         require(not p.returncode and report.is_file(), 'Windows guest failed')
         info = json.loads(report.read_bytes())
     require(info['status'] == 'guest-exited' and info['exitCode'] == 0 and info['backend'] == 'Vulkan'
@@ -86,7 +112,8 @@ def translated(binary, args):
     proc, = info['processes']
     require(proc['architecture'] == 'arm64' and proc['enteredMain'] and proc['arm64Sha256'] == digest(binary)
             and proc['device'] and proc['nativeImports'] is args.native_imports and not proc['unboundImports']
-            and not proc['pipelineFailures'] and proc['mslVersions'] == {'2.3': 1}
+            and not proc['pipelineFailures'] and proc['mslVersions'] == {version: 1}
+            and proc['manifestHits'] == int(args.archive_3) and not proc['manifestMisses']
             and proc['acceptedLibraries'] == 1 and proc['versionFallbacks'] == 0 and proc['computePipelines'] == 3,
             'unexpected guest or Metal setup')
     require(proc['submissions'] == proc['backendBatches'] == 19 and proc['dispatches'] == 20
@@ -107,6 +134,9 @@ def translated(binary, args):
     meta = dict(gpu=proc['device'], nativeImports=proc['nativeImports'], backendSha256=info['backendSha256'],
                 engineSha256=info['engineSha256'], batches=proc['backendBatches'], dispatches=proc['dispatches'],
                 controlReplays=[r['status'] for r in rows])
+    meta['mslVersion'] = version
+    if args.archive_3:
+        meta['archive'] = archive
     return meta, p.stdout
 
 
@@ -116,19 +146,19 @@ def chunks(data):
             *(data[i:i+TABLE] for i in range(17472, SIZE, TABLE))]
 
 
-def check_table(raw, width):
+def check_table(raw, width, marker=230):
     """Validate all bytes, preserving duplicates and all unused regions."""
     count = 8192//width
     require(len(raw) == TABLE and struct.unpack_from('<I', raw)[0] == count, 'wrong atomic count')
     require(raw[4:256] == b'\xcc'*252 and raw[256+count*12:] == b'\xcc'*(256-count)*12,
             'atomic write outside the counted prefix')
     records = Counter(struct.iter_unpack('<III', raw[256:256+count*12]))
-    expected = Counter((i, i*17+23, width) for i in range(13, 8192, width))
+    expected = Counter((i, i*17+23, width + marker*1000) for i in range(13, 8192, width))
     require(records == expected, 'wrong atomic record, value or multiplicity')
     return records
 
 
-def evaluate(mac, windows):
+def evaluate(mac, windows, marker=230):
     a, b = chunks(mac), chunks(windows)
     for data in (a, b):
         reduced = b''.join(struct.pack('<Q', len(block))+block for block in data[:2])
@@ -139,7 +169,7 @@ def evaluate(mac, windows):
     for width, i in ((32, 3), (64, 11)):
         left, right = a[i:i+8], b[i:i+8]
         for x, y in zip(left, right, strict=True):
-            require(check_table(x, width) == check_table(y, width), 'different winner sets')
+            require(check_table(x, width, marker) == check_table(y, width, marker), 'different winner sets')
         summary['atomicAppend'].append(dict(width=width, records=8192//width, trials=len(left),
             nativeDistinctOrders=len(set(left)), translatedDistinctOrders=len(set(right)),
             byteMatches=sum(x == y for x, y in zip(left, right, strict=True)), matchingMultisets=len(left)))
@@ -151,6 +181,7 @@ def main():
     p.add_argument('--host', default=os.getenv('CONGEAL_MAC'), help='trusted Apple Silicon SSH host')
     p.add_argument('--backend', type=Path, default=ROOT/'target/release/reverse_molten.dll')
     p.add_argument('--engine', type=Path)
+    p.add_argument('--archive-3', action='store_true', help='compare MSL 3.0 via the Mac system compiler')
     p.add_argument('--native-imports', action='store_true')
     p.add_argument('--gpu', default='4060')
     p.add_argument('--timeout', type=int, default=180)
@@ -161,9 +192,9 @@ def main():
     require(args.gpu and 1 <= args.timeout <= 3600, 'expected a GPU filter and timeout from 1 to 3600')
     if args.save:
         require(args.save.suffix == '.json' and not args.save.exists(), 'expected a new local JSON report')
-    model, sha, binary, mac = native(args.host, args.timeout)
+    model, sha, binary, mac = native(args.host, args.timeout, args.archive_3)
     meta, windows = translated(binary, args)
-    comparison = evaluate(mac, windows)
+    comparison = evaluate(mac, windows, 300 if args.archive_3 else 230)
     result = dict(native=model, translated=meta, sourceSha256=sha, arm64Sha256=digest(binary),
                   comparison=comparison)
     if args.save:
