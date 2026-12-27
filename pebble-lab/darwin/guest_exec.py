@@ -18,6 +18,7 @@ from libsystem import LibSystem
 
 class GuestProcess(LibSystem):
     fast_memory = True
+    native_resource_refs = True
     track_edges = False
     process_files = True
     functions = (LibSystem.functions | dispatch_data.FUNCTIONS | CompletionQueue.functions | DispatchQueues.functions

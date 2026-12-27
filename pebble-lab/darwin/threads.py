@@ -520,7 +520,7 @@ class Threads:
                 # already changed. Stop synchronously before a translated block.
                 gate = getattr(self.vm, 'native_gate', None)
                 if gate:
-                    gate.refresh()
+                    gate.begin_slice()
                 try:
                     self.clock.run(uc, pc, stop, min(remaining, duration))
                 finally:

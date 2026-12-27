@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Optional fast path for the launcher's synchronous ARM64 import traps.
-// This code only handles scalar registers. Guest addresses are never
-// dereferenced. The table and every function pointer come from the host.
+// Guest addresses are never host pointers. All guest memory transfers
+// go through Unicorn. The table and every callback come from the host.
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
@@ -24,6 +24,20 @@ typedef struct {
     uint32_t used, limit, index, offset_reg;
 } DrawRun;
 
+// This is the sole live count for a tracked Metal object. The host creates
+// and clears slots. A hash collision never displaces a live object.
+enum { ARC_SLOTS = 16384 };
+typedef struct {
+    uint64_t token, refs;
+} Owner;
+typedef struct {
+    Owner slots[ARC_SLOTS];
+    uint64_t retains, releases, stores;
+    uint64_t heap, heap_size, stack, stack_size;
+    int (*load)(void *, uint64_t, void *, uint64_t);
+    int (*store)(void *, uint64_t, const void *, uint64_t);
+} Ownership;
+
 typedef struct {
     int (*read)(void *, int, void *);
     int (*write)(void *, int, const void *);
@@ -39,12 +53,81 @@ typedef struct {
     int write_result;
     DrawRun *draws;
     uint64_t inline_calls;
+    Ownership *ownership;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16464, "draw run ABI mismatch");
-_Static_assert(sizeof(Gate) == 176 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Ownership) == 262216, "Metal ownership ABI mismatch");
+_Static_assert(sizeof(Gate) == 184 && sizeof(Entry) == 24, "native import ABI mismatch");
 
-enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64 };
+enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128 };
+
+static Owner *owner(Ownership *state, uint64_t token)
+{
+    if (!state || !token)
+        return NULL;
+    Owner *slot = state->slots + ((token >> 4) & (ARC_SLOTS - 1));
+    return slot->token == token && slot->refs ? slot : NULL;
+}
+
+// The import result is the original pointer for retain, zero for release.
+// Every final release (including borrowed buffers) goes back to Darwin.ref.
+static int count_arc(Gate *gate, Entry *entry, uint64_t *value)
+{
+    if (!gate->draws || gate->draws->limit)
+        return 0;
+    if (!*value) {
+        ++entry->calls;
+        return 1;
+    }
+    Ownership *state = gate->ownership;
+    Owner *slot = owner(state, *value);
+    if (!slot)
+        return 0;
+    if (entry->reg == 1 && slot->refs < UINT64_MAX) {
+        ++slot->refs;
+        ++state->retains;
+    } else if (entry->reg == -1 && slot->refs > 1) {
+        --slot->refs;
+        ++state->releases;
+        *value = 0;
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+// Only use the API at a normal, synchronous interrupt. Restrict the
+// destination to a single aligned word in the guest arena or current stack.
+// The two memory transfers use Unicorn, never a cast from a guest address.
+static int store_strong(void *uc, Gate *gate)
+{
+    Ownership *s = gate->ownership;
+    uint64_t address, token, old, zero = 0;
+    if (!s || !gate->draws || gate->draws->limit ||
+        gate->read(uc, gate->x0, &address) || (address & 7) ||
+        !((s->stack_size >= 8 && address - s->stack <= s->stack_size - 8) ||
+          (s->heap_size >= 8 && address - s->heap <= s->heap_size - 8)) ||
+        gate->read(uc, gate->x0 + 1, &token))
+        return 0;
+    Owner *next = owner(s, token);
+    if (!next || next->refs == UINT64_MAX || s->load(uc, address, &old, 8))
+        return 0;
+    Owner *prev = owner(s, old);
+    if (old && (!prev || (prev != next && prev->refs == 1)))
+        return 0;
+    ++next->refs;
+    if (s->store(uc, address, &token, 8)) {
+        --next->refs;
+        return 0;
+    }
+    if (prev)
+        --prev->refs;
+    ++s->stores;
+    if (gate->write(uc, gate->x0, &zero))
+        gate->fallback(uc, UINT32_MAX);
+    return 1;
+}
 
 static int append_draw(DrawRun *run, uint32_t index, const uint64_t *args)
 {
@@ -69,11 +152,9 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     if (!gate->enabled || index >= gate->count || !gate->draws)
         return 0;
     Entry *entry = gate->entries + index;
-    if (entry->kind == NIL_ARC && !gate->draws->limit && !x[0]) {
-        ++entry->calls;
-    } else if (entry->kind == SERVICE && append_draw(gate->draws, index, x)) {
+    if (entry->kind == SERVICE && append_draw(gate->draws, index, x)) {
         x[0] = 0;
-    } else {
+    } else if (entry->kind != NIL_ARC || !count_arc(gate, entry, x)) {
         return 0;
     }
     ++gate->inline_calls;
@@ -178,13 +259,15 @@ __declspec(dllexport) void import_trap(void *uc, uint32_t number, Gate *gate)
         uint64_t index = offset >> 3;
         if (!(offset & 7) && index < gate->count) {
             Entry *entry = gate->entries + index;
-            // objc_retain(nil) returns nil and objc_release(nil) leaves the
-            // bridge's zero result in x0. No address is read or written.
-            // Keep non-nil ownership and the draw flush on the checked path.
-            if (entry->kind == NIL_ARC && gate->draws && !gate->draws->limit &&
-                !gate->read(uc, gate->x0, &arg) && !arg) {
-                ++entry->calls;
+            if (entry->kind == STORE && store_strong(uc, gate))
                 return;
+            if (entry->kind == NIL_ARC && !gate->read(uc, gate->x0, &arg)) {
+                uint64_t value = arg;
+                if (count_arc(gate, entry, &value)) {
+                    if (value != arg && gate->write(uc, gate->x0, &value))
+                        gate->fallback(uc, UINT32_MAX);
+                    return;
+                }
             }
             if ((entry->kind == SERVICE || entry->kind == NIL_ARC) &&
                 service_import(uc, gate, (uint32_t)index))

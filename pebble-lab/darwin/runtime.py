@@ -300,7 +300,8 @@ class Darwin:
         return self.cstring(ptr,limit).decode('utf-8')
     def obj(self,kind,data=None,auto=False):
         v=self.alloc(32)
-        self.objects[v]=[kind,data,1]
+        gate=getattr(self,'native_gate',None)
+        self.objects[v]=gate.object(v,kind,data) if gate else [kind,data,1]
         if auto:self.autorelease(v)
         return v
     def autorelease(self,p):

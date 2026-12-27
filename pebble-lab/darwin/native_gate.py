@@ -1,4 +1,4 @@
-"""Register-only acceleration for trusted ARM64 command-line guests on Windows."""
+"""Synchronous native import bridge for trusted ARM64 guests on Windows."""
 import ctypes as ct
 from pathlib import Path
 import time
@@ -13,7 +13,7 @@ from math_abi import parameters
 from slice_clock import build
 
 P, Q, U, I = ct.c_void_p, ct.c_uint64, ct.c_uint32, ct.c_int
-SINGLE, BINARY, MATH, UNARY, SERVICE, HASH, NIL_ARC = 1, 2, 4, 8, 16, 32, 64
+SINGLE, BINARY, MATH, UNARY, SERVICE, HASH, NIL_ARC, STORE = 1, 2, 4, 8, 16, 32, 64, 128
 # Restrict direct Swift exports to scalar arguments. The raw-buffer
 # overload and all calls with guest object references stay in the VM.
 HASH_ARITY = {
@@ -55,25 +55,87 @@ class DrawRun(ct.Structure):
                 ('used', U), ('limit', U), ('index', U), ('offset_reg', U)]
 
 
+ARC_SLOTS = 16384
+RESOURCE_KINDS = frozenset(('MTLBuffer', 'MTLTexture', 'MTLSamplerState'))
+
+
+class Owner(ct.Structure):
+    _fields_ = [('token', Q), ('refs', Q)]
+
+
+class Ownership(ct.Structure):
+    _fields_ = [('slots', Owner * ARC_SLOTS), ('retains', Q), ('releases', Q), ('stores', Q),
+                ('heap', Q), ('heap_size', Q), ('stack', Q), ('stack_size', Q), ('load', P), ('store', P)]
+
+    def bind(self, ptr, kind, data):
+        slot = self.slots[(ptr >> 4) & (ARC_SLOTS-1)]
+        if slot.token:
+            return [kind, data, 1]
+        slot.token, slot.refs = ptr, 1
+        return NativeResource(kind, data, slot)
+
+
+class NativeResource:
+    """Share a count with the native bridge without exposing guest or host pointers."""
+    __slots__ = ('kind', 'data', 'slot', 'detached')
+
+    def __init__(self, kind, data, slot):
+        self.kind, self.data, self.slot = kind, data, slot
+
+    def __getitem__(self, i):
+        if i == 0:
+            return self.kind
+        if i == 1:
+            return self.data
+        if i == 2:
+            return self.slot.refs if self.slot is not None else self.detached
+        return (self.kind, self.data, self[2])[i]
+
+    def __iter__(self):
+        return iter((self.kind, self.data, self[2]))
+
+    def __setitem__(self, i, value):
+        if i == 1:
+            self.data = value
+            return
+        require(i == 2, 'unexpected Metal object mutation')
+        if self.slot is not None and not 0 < value < 1 << 64:
+            self.detach()
+        if self.slot is None:
+            self.detached = value
+        else:
+            self.slot.refs = value
+
+    def detach(self):
+        # A previous borrowed command may still reference this Python
+        # object when the native slot is reused for an unrelated resource.
+        if self.slot is not None:
+            self.detached = self.slot.refs
+            self.slot.token = self.slot.refs = 0
+            self.slot = None
+
+
 class Gate(ct.Structure):
     _fields_ = [('read', P), ('write', P), ('fallback', P), ('unary', P),
                 ('entries', ct.POINTER(Entry)), ('gate', Q), ('result', Q),
                 ('count', U), ('pc', I), ('x0', I), ('enabled', I),
                 ('batch', P), ('service', P), ('args', Q * 8), ('write_result', I),
-                ('draws', ct.POINTER(DrawRun)), ('inline_calls', Q)]
+                ('draws', ct.POINTER(DrawRun)), ('inline_calls', Q), ('ownership', ct.POINTER(Ownership))]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16464
-                and ct.sizeof(Gate) == 176 and ct.sizeof(Entry) == 24,
+                and ct.sizeof(Gate) == 184 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 262216,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
         self.crt = ct.CDLL('ucrtbase.dll')
         self.math_calls = self.unary_calls = self.objc_calls = self.swift_calls = 0
         self.render_calls = self.nil_arc_calls = 0
+        self.ownership = Ownership() if getattr(vm.extension, 'native_resource_refs', False) else None
+        self.collected_arc = (0, 0, 0)
         self.draw_context = self.message_index = None
         self.draws = DrawRun()
         self.services = {}
@@ -85,6 +147,9 @@ class NativeGate:
             index, rest = divmod(address - base, 8)
             require(not rest and 0 <= index < count, 'non-contiguous import stubs')
             name = symbol[1:]
+            if self.ownership is not None and name == 'objc_storeStrong' and name in vm.extension.functions:
+                table[index].kind = STORE
+                continue
             if name in vm.unary_imports:
                 table[index].kind = UNARY
                 self.handlers[index] = vm.unary_imports[name]
@@ -96,6 +161,7 @@ class NativeGate:
                 self.services[index] = name, name in SWIFT_CALLS
                 if name in ('objc_retain', 'objc_release'):
                     table[index].kind = NIL_ARC
+                    table[index].reg = 1 if name == 'objc_retain' else -1
                 else:
                     table[index].kind = SERVICE
                     continue  # Always counted in _service, before the checked call.
@@ -120,6 +186,12 @@ class NativeGate:
                           ct.cast(self.fallback, P), ct.cast(self.unary, P), table, base, 0,
                           count, PC, X0, 0, ct.cast(uclib.uc_reg_read_batch, P), ct.cast(self.service, P))
         self.state.draws = ct.pointer(self.draws)
+        if self.ownership is not None:
+            from runtime import HEAP
+            self.ownership.heap = HEAP
+            self.ownership.load = ct.cast(uclib.uc_mem_read, P)
+            self.ownership.store = ct.cast(uclib.uc_mem_write, P)
+            self.state.ownership = ct.pointer(self.ownership)
         hook = ct.c_size_t()
         err = uclib.uc_hook_add(vm.uc._uch, ct.byref(hook), u.UC_HOOK_INTR,
                                ct.cast(self.dll.import_trap, P), ct.byref(self.state), 1, 0)
@@ -132,6 +204,22 @@ class NativeGate:
             register.argtypes = [P, ct.c_size_t, Q, U, P]
             register.restype = I
             self.inline = bool(register(vm.uc._uch, hook, base, count, ct.cast(self.dll.try_import, P)))
+
+    def forget(self, ptr):
+        obj = self.vm.objects.get(ptr)
+        if type(obj) is NativeResource:
+            obj.detach()
+
+    def object(self, ptr, kind, data):
+        if (self.ownership is not None and kind in RESOURCE_KINDS and ptr and isinstance(data, dict)
+                and ptr not in self.vm.swift and ptr not in self.vm.abi.immortal
+                and ptr not in self.vm.objc.records):
+            return self.ownership.bind(ptr, kind, data)
+        return [kind, data, 1]
+
+    def ownership_counts(self):
+        state = self.ownership
+        return (state.retains, state.releases, state.stores) if state is not None else (0, 0, 0)
 
     def capture_draw(self, cmd, state, op, length, indexed):
         """Arm only from a successful checked indirect send, after guest IMP lookup."""
@@ -187,6 +275,15 @@ class NativeGate:
         vm.last_selectors.extend([op] * min(count, vm.last_selectors.maxlen))
         recent = 'msg ' + op + ' ' + hex(state['encoder'])
         vm.recent.extend([recent] * min(count, vm.recent.maxlen))
+
+    def begin_slice(self):
+        # A stale upper bound after heap growth merely sends a store to
+        # LibSystem. Re-evaluate both bounds on every context switch.
+        if self.ownership is not None:
+            thread = self.vm.extension.threads.current
+            self.ownership.stack, self.ownership.stack_size = thread.stack, thread.size
+            self.ownership.heap_size = self.vm.heap_size
+        self.refresh()
 
     def refresh(self):
         # A fork child must exec immediately. ARC can claim a pending value
@@ -280,6 +377,14 @@ class NativeGate:
         self.state.enabled = 0
         if self.draw_context:
             self._flush_draws()
+        if self.ownership is not None:
+            totals = self.ownership_counts()
+            for name, n, old in zip(('objc_retain', 'objc_release', 'objc_storeStrong'),
+                                    totals, self.collected_arc, strict=True):
+                if n != old:
+                    self.vm.events[name] += n - old
+                    self.objc_calls += n - old
+            self.collected_arc = totals
         for name, entry in self.slots:
             if entry.calls:
                 self.vm.events[name] += entry.calls

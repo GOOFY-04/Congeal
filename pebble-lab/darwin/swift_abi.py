@@ -708,6 +708,8 @@ class SwiftABI:
         if name=='swift_getObjectType':
             return vm.objc.class_of(a) or self.get(a)
         if name=='swift_allocObject':return self.allocate(a,b,c)
+        if name in ('swift_initStackObject', 'swift_initStaticObject') and (gate:=getattr(vm,'native_gate',None)):
+            gate.forget(b)
         if name=='swift_initStackObject':
             self.put(b,'QQ',a,3)
             self.stack_objects.add(b)

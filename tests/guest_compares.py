@@ -20,7 +20,7 @@ LEFT, RIGHT = 0x10000, 0x20000
 class Guest(Darwin):
     """Use the normal import hook without an application bundle."""
 
-    def __init__(self, fast, *, timed=False, symbols=('strncmp', 'memcmp'), native=False):
+    def __init__(self, fast, *, timed=False, symbols=('strncmp', 'memcmp'), native=False, resources=False):
         self.uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
         self.uc.mem_map(GATE, 65536, 5)
         self.uc.mem_write(RETURN, struct.pack('<I', 0xD503201F))
@@ -35,6 +35,7 @@ class Guest(Darwin):
         self._batch = None
         self.extension = LibSystem(fast_compares=fast, timed_slices=timed)
         self.extension.native_imports = native
+        self.extension.native_resource_refs = resources
         self.extension.vm = self
         self.extension.get = SwiftABI.get.__get__(self)
         # Only the import entries are under test. Ignore data bindings.

@@ -98,6 +98,7 @@ def dependencies(image, libraries):
 def host_counters(vm):
     system, gate = vm.extension, vm.native_gate
     math, allocations, swift, nil_arc = gate.pending_calls() if gate else (0, 0, 0, 0)
+    extra = sum(gate.ownership_counts())-sum(gate.collected_arc) if gate else 0
     return dict(hostThreadNanoseconds=time.thread_time_ns()-system.thread_start_ns,
                 allocatorImports=sum(vm.events[name] for name in system.unary_imports)+allocations,
                 reusedAllocationBytes=system.reused_bytes,
@@ -105,7 +106,7 @@ def host_counters(vm):
                 nativeAllocatorCalls=gate.unary_calls+allocations if gate else 0,
                 nativeSwiftCalls=gate.swift_calls+swift if gate else 0,
                 nativeNilArcCalls=gate.nil_arc_calls+nil_arc if gate else 0,
-                nativeObjCCalls=gate.objc_calls+nil_arc if gate else 0)
+                nativeObjCCalls=gate.objc_calls+nil_arc+extra if gate else 0)
 
 
 def counters(vm):
@@ -152,6 +153,8 @@ def counters(vm):
                                               'gettimeofday', 'CACurrentMediaTime')),
         nativeImports=bool(vm.native_gate),
         inlineImportCalls=vm.native_gate.state.inline_calls if vm.native_gate else 0,
+        nativeResourceCalls=sum(vm.native_gate.ownership_counts()) if vm.native_gate else 0,
+        nativeStrongStores=vm.native_gate.ownership_counts()[2] if vm.native_gate else 0,
         batchedIndirectDraws=vm.native_gate.render_calls if vm.native_gate else 0,
         **host_counters(vm),
         queryMPS=vm.events['MPSSupportsMTLDevice'],

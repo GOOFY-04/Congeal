@@ -25,11 +25,11 @@ STRING_COMPARE = '$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_
 
 
 class SchedulerGuest(Guest):
-    def __init__(self, timed=True, fast=True, native=False):
-        super().__init__(fast, timed=timed, native=native, symbols=(
+    def __init__(self, timed=True, fast=True, native=False, resources=False):
+        super().__init__(fast, timed=timed, native=native, resources=resources, symbols=(
             'probe', 'usleep', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
             '_Znwm', '_Znam', '_ZdlPv', '_ZdaPv',
-            'objc_msgSend', 'objc_msgSendSuper2', 'objc_retain', 'objc_release',
+            'objc_msgSend', 'objc_msgSendSuper2', 'objc_retain', 'objc_release', 'objc_storeStrong',
             'objc_autoreleaseReturnValue', 'objc_retainAutoreleasedReturnValue',
             'swift_bridgeObjectRetain', 'swift_bridgeObjectRelease', 'swift_beginAccess', 'swift_endAccess',
             DATA_INDEX, STRING_COMPARE, *HASH_ARITY,
