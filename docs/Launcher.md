@@ -921,7 +921,7 @@ python -I -B tests/general_graphics.py --app '.\GravityMark_1.89.app' --native-i
 
 ### GravityMark with the requested MSL versions
 
-These offscreen runs used the Apple M3 system compiler for preparation only. The first seven used the same pinned libraries, ARM64 engine, Vulkan backend and RTX 4060 Laptop GPU. The sixth and seventh used an updated native import bridge. All thirteen runs completed all six benchmark passes and returned 0. The Windows compiler was disabled at run time. The launcher accepted the requested MSL versions with no fallback and created 197 compute pipelines without any pipeline failures. The Vulkan pipeline cache was enabled.
+These offscreen runs used the Apple M3 system compiler for preparation only. The first seven used the same pinned libraries, ARM64 engine, Vulkan backend and RTX 4060 Laptop GPU. The sixth and seventh used an updated native import bridge. All runs in this table completed all six benchmark passes and returned 0. The Windows compiler was disabled at run time. The launcher accepted the requested MSL versions with no fallback and created 197 compute pipelines without any pipeline failures. The Vulkan pipeline cache was enabled.
 
 | Revision | Points | FPS | Seconds | Loading | Scene frames | Draws | Dispatches | Backend (s) | GPU (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -938,8 +938,18 @@ These offscreen runs used the Apple M3 system compiler for preparation only. The
 | `04c8f3f` | 939 | 5.6 | 167.5 | 296 | 938 | 12,232,202 | 161,326 | 56.142 | 50.011 |
 | `595eb3c` | 1038 | 6.2 | 167.4 | 295 | 1037 | 13,696,156 | 178,354 | 56.134 | 49.808 |
 | `595eb3c` | 954 | 5.7 | 167.5 | 294 | 953 | 12,616,529 | 163,906 | 55.378 | 48.976 |
+| `4b76305` | 1010 | 6.0 | 167.3 | 296 | 1009 | 13,293,757 | 173,538 | 47.505 | 42.422 |
+| `bd85a04` | 1466 | 8.8 | 167.3 | 296 | 1465 | 18,933,043 | 251,970 | 56.046 | 49.386 |
+| `64504bd` | 1419 | 8.5 | 167.4 | 299 | 1418 | 18,507,447 | 243,886 | 55.250 | 48.024 |
+| `2282976` | 1806 | 10.8 | 167.3 | 183 | 1805 | 22,842,098 | 310,450 | 64.565 | 56.282 |
+| `2282976` | 1652 | 9.9 | 167.4 | 185 | 1651 | 21,088,169 | 283,962 | 62.354 | 54.187 |
+| `5b0a2cd` | 1675 | 10.0 | 167.3 | 181 | 1674 | 21,383,930 | 287,918 | 62.357 | 54.134 |
+| `97f9c88` | 1693 | 10.1 | 167.3 | 184 | 1692 | 21,601,210 | 291,014 | 62.869 | 54.663 |
+| `c0ce419` | 1941 | 11.6 | 167.3 | 188 | 1940 | 24,419,632 | 333,670 | 68.142 | 58.733 |
+| `b2f54df` | 2267 | 13.6 | 167.2 | 181 | 2266 | 28,160,371 | 389,742 | 76.383 | 66.691 |
+| `ab3c35a` | 1801 | 10.8 | 167.3 | 205 | 1800 | 22,847,131 | 309,590 | 64.821 | 56.135 |
 
-The first run used guest block sampling and overlapped a separate compute test. Treat it as a functional check. The following twelve ran individually with sampling disabled. All thirteen requested the highest performance class on the same 16 logical processors. The third and all runs from the fifth onward requested `--high-qos` and recorded `selected`. The two `499e487` runs differed only in that option. Every measured Vulkan batch returned timestamps. All scene images in each of the first nine runs had distinct readback digests.
+The first run used guest block sampling and overlapped a separate compute test. Treat it as a functional check. Subsequent measurements ran individually with sampling disabled. All runs requested the highest performance class on the same 16 logical processors. The third and all runs from the fifth onward requested `--high-qos` and recorded `selected`. The two `499e487` runs differed only in that option. Every measured Vulkan batch returned timestamps. All scene images in each of the first nine runs had distinct readback digests.
 
 | Revision | HighQoS | First scene present (s) | Median interval (s) | Whole process (s) |
 | --- | --- | ---: | ---: | ---: |
@@ -955,6 +965,16 @@ The first run used guest block sampling and overlapped a separate compute test. 
 | `04c8f3f` | selected | 19.021 | 0.158 | 253.953 |
 | `595eb3c` | selected | 19.401 | 0.142 | 254.328 |
 | `595eb3c` | selected | 21.860 | 0.152 | 260.781 |
+| `4b76305` | selected | 20.123 | 0.145 | 260.609 |
+| `bd85a04` | selected | 20.693 | 0.099 | 263.734 |
+| `64504bd` | selected | 25.295 | 0.099 | 277.531 |
+| `2282976` | selected | 5.694 | 0.088 | 195.781 |
+| `2282976` | selected | 6.390 | 0.097 | 198.843 |
+| `5b0a2cd` | selected | 6.254 | 0.095 | 197.938 |
+| `97f9c88` | selected | 6.516 | 0.094 | 197.500 |
+| `c0ce419` | selected | 6.465 | 0.082 | 198.672 |
+| `b2f54df` | selected | 5.889 | 0.070 | 194.750 |
+| `ab3c35a` | selected | 6.317 | 0.087 | 197.094 |
 
 With `--native-imports`, the bridge can collect consecutive indirect offsets after a checked Objective-C send. The 677-point pass collected 8,984,482 of 8,992,914 indirect draws this way. The 666-point PowerShell repeat collected 8,883,399 of 8,891,713. Both kept every Metal draw in the command stream. Compared with the 423-point pass, the application scores increased by 60% and 57% while the time to the first scene stayed near 20 seconds. These scores include CPU emulation and synchronous readback. A [separate sparse pixel test](Differential.md) compares both indirect forms with the same program running on Apple Silicon.
 
@@ -967,6 +987,10 @@ The eleventh run used the [incrementally rebuilt archive](#updating-a-system-arc
 Runs twelve and thirteen kept the eleventh run's shader archive, CPU engine, backend, import helper and thread settings. The host kept runs of checked indirect draws in contiguous arrays until submission. The first call still went through the normal encoder, and every offset produced one backend record in the original order. The observer counted the commands in a run together. No Metal draw was dropped or merged into a different draw.
 
 The two runs had 1,037 and 953 distinct scene readbacks. All 3,113 and 2,861 measured Vulkan batches returned timestamps. Median frame intervals were 142 and 152 ms, compared with 158 ms for run eleven. Scores varied by 84 points with identical settings. These are application-reported scores on this host, including CPU emulation and readback.
+
+Run 14 repeated the original settings at 1,010 points. Run 15 added the translated import hook and shared resource counts. Run 16 added compact draw history, retained buffer bindings and first-frame counter snapshots. Runs 17 and 18 used the native small-allocation arena. Time from benchmark start to first scene fell from 20.123 s in run 14 to 5.7–6.4 s in those two runs. The two arena runs differed by 154 points. Runs 19 and 20 added the larger indirect target cache and bounded staging-buffer reuse, respectively. Their scores fall inside that variation.
+
+Runs 21 and 22 used the optional native pixel statistics helper, identified by `pixelStatsSha256` in the aggregate. Run 22 also batched 382,922 of 389,742 compute dispatches and 371,438 of 378,308 barriers. Run 23 added a shorter ARM64 target lookup and returned to the original Pillow observer. It scored 1,801 points at 10.8 FPS. Both observers hash every full BGRA readback. Treat the observer choice as part of the benchmark configuration.
 
 The first interval includes scene setup after the benchmark starts. The process time includes startup and teardown. The measured GPU time sums timestamps for different numbers of frames. The difference between the two CPU settings on this host can affect the benchmark score substantially. These runs cannot isolate an effect of the shader language version. Some highlights remain bright. Visual parity still needs a matching native Metal frame.
 
@@ -994,6 +1018,8 @@ python -I -B tests/general_graphics.py @common @replay
 if ($LASTEXITCODE) { throw 'Benchmark failed' }
 python -I -B tests/general_graphics.py @common @replay --verify-only
 ```
+
+The default observer uses Pillow. To opt into the equivalent native statistics pass, add `--native-pixel-stats` to the Python benchmark or `-NativePixelStats` to the PowerShell benchmark. It needs MinGW GCC for the first build. The helper processes every pixel in the same 1440 × 810 interior, counts RGB colors up to the same 4,097 sentinel and uses the same rounded luma threshold. Full-frame readback and SHA-256 remain synchronous. Saved PNG samples are independently rechecked with Pillow after the run. Passing this switch to verification also checks the current helper DLL digest. Omit it to inspect an older result without loading or rebuilding a helper.
 
 The [PowerShell runner](../run-gravitymark.ps1) also accepts the same manifest with the general launcher. From the repository root, after the private preparation above, use the trusted digest returned by the compiler. Use a fresh directory for each measurement. The optional engine directory must contain a tested Unicorn DLL. Omit `Engine` to use the default engine.
 
@@ -1069,7 +1095,13 @@ A second pass checks three CPU-encoded [indirect compute commands](https://devel
 
 For `objc_retain(nil)` and `objc_release(nil)`, a zero 64-bit x0 already holds the expected result. The bridge can return directly without reading guest memory or invoking a host object service. Nonzero references keep their usual lifetime checks. A pending ARC claim, queued deallocator, fork transition or active indirect draw run prevents this shortcut. `nativeNilArcCalls` counts these calls as a subset of `nativeObjCCalls`. The [scheduler tests](../tests/guest_scheduler.py) exercise those lifetime transitions and check in-flight counters before and after each collection.
 
+The [native guest arena](../pebble-lab/darwin/guest_arena.h) tracks requested sizes, live allocations and free ranges outside guest memory. It indexes reusable ranges by size and then address. Mapped capacity, minimum alignment and allocation limits come from the guest heap. Only the normal service can grow the mapping. Large allocations, custom allocators and ambiguous frees retain their existing checks. `directAllocatorCalls` includes `inlineAllocatorCalls` and is a subset of `nativeAllocatorCalls`.
+
+The bridge shares a bounded table of reference counts with host-created Metal objects. Guest class records, untracked objects, collisions, the final release and pending autorelease claims still use ordinary services. An aligned strong store can use Unicorn's memory API within the current stack or heap after both reference transitions have been checked. `nativeStrongStores` is included in `nativeResourceCalls`.
+
 For repeated indirect draws, the first message always goes through guest method resolution, resource retention and the normal encoder checks. The bridge can then collect up to 2,048 offsets for the same receiver, immutable selector, primitive and buffers. For indexed draws the index type and start must also match. Every offset must be aligned and fit the argument buffer. Unretained command buffers and writable selector names remain on the ordinary path. The bridge restores the original ordered records before another host service or a thread switch. Each call still produces one Metal draw. `batchedIndirectDraws` counts calls that took this route, including them in `nativeObjCCalls`. The [ARM64 tests](../tests/guest_render.py) compare command bytes, resource references, metadata and errors without a GPU.
+
+For an active retained encoder, a checked send can start a run of up to 64 additional operations using immutable selectors and resources held by that command. Compute runs support buffer and offset updates, pipelines, samplers, textures, direct and indirect grids, and validated barriers. A grid or resource list is read synchronously at the call site. Resource lists longer than 32 take the ordinary path. Render runs replay checked bindings through the original encoder, including independent state for object and mesh stages. This does not add mesh drawing support. A miss, callback or thread switch drains queued commands in order. `batchedComputeBindings`, `batchedComputeDispatches`, `batchedComputeBarriers` and `batchedRenderBindings` are disjoint counts. Each contributes to `nativeObjCCalls`.
 
 The two Swift Hasher functions taking a seed and an integer (with or without a byte count) use the same Windows Swift runtime as the ordinary import path. After the first checked call, the bridge forwards the two or three integer registers directly. Byte counts above eight fall back to validation. The buffer overload and object references stay on the checked path. The optional [microbenchmark](../tests/guest_gate.py) compares the final CPU state after 30,000 chained calls of each form when the Swift runtime is available.
 
@@ -1139,7 +1171,13 @@ The x86-64 build tests the Unicorn exit bit in generated code after memory opera
 
 The optional build can also emit the slice countdown directly in translated blocks. The clock reads the host timer every 4,096 visits, as on the stock wheel. The per-block exit check still handles an explicit stop from a guest import. The `inlineSliceClock` field records whether the engine accepted this optimization. Ordinary block hooks keep their original callback path. The build tests compare the two paths on a short branch loop. Run `python.exe -B tests/guest_scheduler.py` with the selected engine to exercise exact preemption boundaries, dependent loads, context restoration and additional hooks.
 
+The optional build recognizes SVC #0x81 only at aligned, registered import stubs. A successful allocation, reference update or encoder operation can return directly to the translated RET. The two instructions retain separate program counters and block boundaries. A miss uses the original exception machinery. `inlineImportCalls` counts eligible Objective-C calls already included in the bridge totals. It excludes allocation calls. Ordinary instruction observers, extra interrupt hooks, single stepping and explicit stops keep their original paths.
+
+The optional AArch64 build uses 65,536 jump cache slots indexed by page and instruction word. For a normal AArch64 state, the lookup uses the current PC and cached flags directly. It still checks the complete target key and invalidation flags. Single stepping and branch types requiring dynamic state use the full lookup. The memory suite compares calls and returns across page sizes, remapping, rewritten code, context switches and byte orders.
+
 ## Command timing
+
+In the graphics observer, subtract the corresponding `firstFrame…` values from the measured counters and divide by `scenePresents - 1` for the interval after first presentation. `hostThreadNanoseconds` measures thread CPU time. Packing, recording, commit, wait, drawable readback and scene validation are wall-clock intervals. The device timestamps and host intervals can overlap. Do not add them together. A completed drawable copy may reuse a staging buffer of the same size up to 16 MiB on the same device. Each frame still returns independent bytes.
 
 The bridge tracks [command-buffer groups](https://developer.apple.com/documentation/metal/mtlcommandbuffer/pushdebuggroup%28_%3A%29) separately from [encoder groups](https://developer.apple.com/documentation/metal/mtlcommandencoder/pushdebuggroup%28_%3A%29) and accepts encoder signposts. It checks nesting up to 256 levels and reports counts and peak depth. The marker strings stay out of the diagnostic report. The bridge does not forward them to Vulkan debugging tools.
 
