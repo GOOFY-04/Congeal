@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 
 from guest_scheduler import CODE, LEFT, RETURN, X0, SchedulerGuest
-from native_gate import ARC_SLOTS, NativeResource
+from native_gate import ARC_PROBES, ARC_SLOTS, NativeResource
 from runner import host_counters
 from runtime import HEAP, LR, STACK, u
 from swift_abi import SwiftABI
@@ -96,14 +96,19 @@ class ResourceCases(unittest.TestCase):
         vm = resources()
         a = vm.objects[BUF]
         self.assertIsInstance(a, NativeResource)
-        other = BUF + (ARC_SLOTS << 4)
-        vm.next_id = other
-        vm.obj('MTLSamplerState', {})
-        self.assertIs(type(vm.objects[other]), list)
+        stride = ARC_SLOTS << 4
+        for i in range(1, ARC_PROBES+1):
+            vm.next_id = BUF + i * stride
+            other = vm.obj('MTLSamplerState', {})
+            self.assertIsInstance(vm.objects[other], list if i == ARC_PROBES else NativeResource)
         invoke(vm, 'retain', other)
         self.assertEqual((a[2], vm.objects[other][2]), (1, 2))
         vm.ref(BUF, -1)
-        vm.next_id += ARC_SLOTS << 4
+        # An empty primary slot must not hide any surviving alias.
+        for i in range(1, ARC_PROBES):
+            invoke(vm, 'retain', BUF + i * stride)
+            self.assertEqual(vm.objects[BUF + i * stride][2], 2)
+        vm.next_id += stride
         token = vm.obj('MTLBuffer', {})
         self.assertIsInstance(vm.objects[token], NativeResource)
         self.assertEqual(a[2], 0)
@@ -112,7 +117,24 @@ class ResourceCases(unittest.TestCase):
         invoke(vm, 'release', token)
         self.assertEqual(tuple(vm.objects[token]), ('MTLBuffer', {}, 1))
         self.assertEqual(a[2], 0)
-        self.assertEqual(vm.native_gate.ownership_counts(), (1, 0, 0))
+        self.assertEqual(vm.native_gate.ownership_counts(), (ARC_PROBES, 0, 0))
+
+    def test_probe_wrap_and_reuse(self):
+        vm = resources()
+        stride = ARC_SLOTS << 4
+        start = (HEAP & ~(stride-1)) + stride-16
+        for i in range(ARC_PROBES):
+            vm.next_id = start + i * stride
+            token = vm.obj('MTLBuffer', {})
+            self.assertIsInstance(vm.objects[token], NativeResource)
+        vm.ref(start, -1)
+        vm.next_id = start
+        vm.obj('MTLTexture', {})
+        for i in reversed(range(ARC_PROBES)):
+            invoke(vm, 'retain', start + i * stride)
+        for i in range(ARC_PROBES):
+            self.assertEqual(vm.objects[start + i * stride][2], 2)
+        self.assertEqual(vm.native_gate.ownership_counts(), (ARC_PROBES, 0, 0))
 
     def test_bounds_unknown_and_pending_state(self):
         vm = resources()
@@ -258,8 +280,9 @@ class ResourceCases(unittest.TestCase):
             self.assertEqual(vm.pools.pop(), (123, [BUF]))
             vm.ref(BUF, -1)
             # A same-slot collision must not claim a different object.
-            vm.next_id = BUF + (ARC_SLOTS << 4)
-            other = vm.obj('MTLTexture', {})
+            for i in range(1, ARC_PROBES+1):
+                vm.next_id = BUF + i * (ARC_SLOTS << 4)
+                other = vm.obj('MTLTexture', {})
             invoke(vm, offer, BUF)
             invoke(vm, claim, other)
             self.assertEqual((thread.pending_return, vm.objects[other][2]), (0, 2))

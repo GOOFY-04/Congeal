@@ -28,7 +28,7 @@ typedef struct {
 
 // This is the sole live count for a tracked Metal object. The host creates
 // and clears slots. A hash collision never displaces a live object.
-enum { ARC_SLOTS = 16384 };
+enum { ARC_SLOTS = 16384, ARC_PROBES = 4 };
 typedef struct {
     uint64_t token, refs, binding_epoch, length, binding_kind, device, pending;
 } Owner;
@@ -89,8 +89,14 @@ static Owner *owner(Ownership *state, uint64_t token)
 {
     if (!state || !token)
         return NULL;
-    Owner *slot = state->slots + ((token >> 4) & (ARC_SLOTS - 1));
-    return slot->token == token && slot->refs ? slot : NULL;
+    // Deleting a token leaves a hole. Always check the entire window on
+    // a miss, including the wrapped portion of the table.
+    for (unsigned i = 0; i < ARC_PROBES; i++) {
+        Owner *slot = state->slots + (((token >> 4) + i) & (ARC_SLOTS - 1));
+        if (slot->token == token)
+            return slot->refs ? slot : NULL;
+    }
+    return NULL;
 }
 
 // In CLI code without a pool, a +1 result can pass to the caller unchanged.

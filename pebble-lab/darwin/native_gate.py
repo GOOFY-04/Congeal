@@ -83,6 +83,7 @@ class BindingRun(ct.Structure):
 
 
 ARC_SLOTS = 16384
+ARC_PROBES = 4
 RESOURCE_KINDS = {'MTLBuffer': BUFFER, 'MTLTexture': TEXTURE, 'MTLSamplerState': SAMPLER,
                   'MTLComputePipelineState': PIPELINE}
 # Out-of-line host objects only. The final decrement still runs the normal
@@ -107,8 +108,13 @@ class Ownership(ct.Structure):
                 ('heap', Q), ('heap_size', Q), ('stack', Q), ('stack_size', Q), ('load', P), ('store', P)]
 
     def bind(self, ptr, kind, data):
-        slot = self.slots[(ptr >> 4) & (ARC_SLOTS-1)]
-        if slot.token:
+        # The allocator supplies a fresh token for each live object. Keep
+        # the table stationary so references to existing slots stay valid.
+        for i in range(ARC_PROBES):
+            slot = self.slots[((ptr >> 4) + i) & (ARC_SLOTS-1)]
+            if not slot.token:
+                break
+        else:
             return [kind, data, 1]
         slot.token, slot.refs, slot.binding_kind = ptr, 1, RESOURCE_KINDS.get(kind, ARC_ONLY)
         return NativeResource(kind, data, slot)
