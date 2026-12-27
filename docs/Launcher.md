@@ -109,7 +109,7 @@ Add `--replay-records` to check for record permutations even on buffers too larg
 
 ### Same-input checks on Geekbench Metal
 
-The two [offline runs](Compute-Replay.json) used the same ARM64 engine, native imports and Vulkan backend on an RTX 4060 Laptop GPU. All eight workloads in 6.7.1 and eleven in 7.1.2 reached their results stage. The guest upload was denied and each program exited with 255 without a score. Version 7.1.2 needed one linear storage override. The clone limit was 1,024 MiB per submission. All 120 selected submissions ran. For the largest one, copying the backing buffers required 911,347,712 bytes.
+The first two [offline runs](Compute-Replay.json) used the same ARM64 engine, native imports and Vulkan backend on an RTX 4060 Laptop GPU. All eight workloads in 6.7.1 and eleven in 7.1.2 reached their results stage. The guest upload was denied and each program exited with 255 without a score. Version 7.1.2 needed one linear storage override. The clone limit was 1,024 MiB per submission. All 120 selected submissions ran. For the largest one, copying the backing buffers required 911,347,712 bytes.
 
 The three match columns report **byte equality**. A submission only matches if all of its buffers match, including intermediate storage. The readback column covers only the synchronized outputs associated with these submissions. The last column counts differing buffers over 4 MiB, which were compared in full but have no saved copy. Neither run passed the strict replay test.
 
@@ -127,6 +127,38 @@ The three match columns report **byte equality**. A submission only matches if a
 - Both Particle Physics runs used 64 threads per group. All 40 submissions matched at that width. A clone keeps the original geometry. This does not test other group widths or prove agreement with native Metal.
 
 For a private reproduction, use the three function sequence hashes from a complete `--grid-runs` report. Select the 10-dispatch Horizon command, the 129- or 299-dispatch Feature command and the 200- or 1,000-dispatch Particle command. Add `--replay-compute` once per digest, `--replay-matches 20 --replay-mib 1024` and separate new directories for `--capture-readbacks` and `--capture-replay` to the offline benchmark. Run `python -I -B tests/geekbench_replay.py APP REPORT READBACKS REPLAYS --engine ENGINE_DLL --native-bridge BRIDGE_DLL --backend VULKAN_DLL` with the original inputs. Add `--check-published` to match one of the retained reports and all its counters. Use `python -I -B tests/replay_summary.py` for a consistency check of the aggregate data alone.
+
+### Checking differences by record width
+
+The next two [offline runs](Compute-Replay.json) added `--replay-records --high-qos` and repeated all 120 comparisons. They used the same CPU engine, Vulkan DLL and GPU as the first two. The 6.7.1 repeat used the newer native import bridge. Both runs selected HighQoS. All workloads reached results, with 34,550 and 347,263 guest dispatches respectively. Both guests exited with 255 after the network request was denied. Neither produced a score.
+
+| Version | Workload | Replayed dispatches | Submissions | Buffers | Readbacks | Oversized differences |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 6.7.1 | Horizon Detection | 200 | 0/20 | 240/260 | 20/40 | 0 |
+| 6.7.1 | Feature Matching | 2,580 | 0/20 | 860/1,000 | 380/440 | 20 |
+| 6.7.1 | Particle Physics | 4,000 | 20/20 | 80/80 | 20/20 | 0 |
+| 7.1.2 | Horizon Detection | 200 | 0/20 | 240/260 | 20/40 | 0 |
+| 7.1.2 | Feature Matching | 5,980 | 0/20 | 1,200/1,240 | 100/100 | 40 |
+| 7.1.2 | Particle Physics | 20,000 | 20/20 | 80/80 | 20/20 | 0 |
+
+The totals above count only byte-identical results as matches. The next table groups every differing buffer from these two repeats by size and the record widths that preserved all values and their multiplicities. Each test assumes an array starting at byte zero. Smaller divisors can match incidentally.
+
+| Version | Workload | Buffer bytes | Differing buffers | Matching record widths in bytes |
+| --- | --- | ---: | ---: | --- |
+| 6.7.1 | Horizon Detection | 3,457,440 | 20 | 4, 12 |
+| 6.7.1 | Feature Matching | 48,000 | 20 | none |
+| 6.7.1 | Feature Matching | 96,000 | 20 | none |
+| 6.7.1 | Feature Matching | 96,000 | 40 | 4, 8, 12, 24 |
+| 6.7.1 | Feature Matching | 128,000 | 40 | 4, 8, 16, 32 |
+| 6.7.1 | Feature Matching | 23,939,040 | 20 | none |
+| 7.1.2 | Horizon Detection | 3,457,440 | 20 | 4, 12 |
+| 7.1.2 | Feature Matching | 29,906,160 | 20 | none |
+| 7.1.2 | Feature Matching | 47,810,328 | 20 | none |
+
+- Horizon Detection returned 38 candidates per check on 6.7.1 and 59 on 7.1.2. Counts, active 12-byte records and unused tails matched across all 40 submissions. Record order differed in every case.
+- On 6.7.1, four Feature Matching buffers per submission admitted permutations of 24- or 32-byte records. The three other buffers did not match any tested width. Resolving the candidate indices still yielded the same 637 pairs in each comparison.
+- On 7.1.2, all 100 Feature Matching readbacks in this repeat matched, including 170 resolved pairs per check. The two larger intermediate allocations differed in every comparison. No tested zero-based record width explained either difference. For the larger and smaller buffers respectively, the last differing byte was at most 44,997 and 39,758 (zero-based).
+- Particle Physics again matched all 40 submissions. Strict full-buffer equality failed in both launches. Matching synchronized readbacks alone cannot establish agreement with native Metal.
 
 ### Command queues and resource lifetime
 

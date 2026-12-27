@@ -186,6 +186,21 @@ class ReplayChecks(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     validate(changed)
 
+    def test_diagnostic_tables_do_not_mask_duplicate_or_missing_rows(self):
+        from replay_summary import ROOT, check_public, verify_public, group_lines, lines
+        doc = check_public()
+        md = (ROOT/'docs/Launcher.md').read_text(encoding='utf8')
+        for line in (next(lines(doc['runs'][0])), next(group_lines(doc['runs'][2]))):
+            for replacement in ('', line+'\n'+line, line.replace('6.7.1', '7.1.2')):
+                with self.assertRaises(ValueError):
+                    verify_public(doc, md.replace(line, replacement, 1))
+        for key, value in [('highQoS', 'unconfirmed'), ('compareRecords', False),
+                           ('engineSha256', '0'*64), ('reportSha256', doc['runs'][0]['reportSha256'])]:
+            runs = doc['runs'].copy()
+            runs[2] = dict(runs[2], **{key: value})
+            with self.assertRaises(ValueError):
+                verify_public(dict(doc, runs=runs), md)
+
     def test_report(self):
         data, proc, row, buf = self.report()
         verify_replays(data, strict=True)

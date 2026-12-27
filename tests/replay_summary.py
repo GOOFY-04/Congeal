@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-MODE = dict(schema=1, api='Metal', backend='Vulkan', architecture='arm64', guestNetwork=False,
+MODE = dict(schema=2, api='Metal', backend='Vulkan', architecture='arm64', guestNetwork=False,
             device='NVIDIA GeForce RTX 4060 Laptop GPU')
 HORIZON, FEATURES, PARTICLES = 'Horizon Detection', 'Feature Matching', 'Particle Physics'
 COUNT_KEYS = set('replays identicalReplays dispatches computeBatches buffers identicalBuffers readbacks '
@@ -149,13 +149,29 @@ def group_lines(row):
 
 def verify_public(doc, text):
     check(set(doc) == set(MODE) | {'runs'} and all(type(doc[k]) is type(v) and doc[k] == v for k, v in MODE.items())
-          and len(doc['runs']) == 2 and [r['version'] for r in doc['runs']] == ['6.7.1', '7.1.2'],
+          and len(doc['runs']) == 4 and [r['version'] for r in doc['runs']] == ['6.7.1', '7.1.2']*2,
           'wrong replay document')
-    check(len({r['reportSha256'] for r in doc['runs']}) == 2, 'duplicate run')
-    table = text.splitlines()
-    for row in doc['runs']:
-        validate(row)
-        check(all(table.count(line) == 1 for line in lines(row)), 'missing or inconsistent replay row')
+    runs = doc['runs']
+    check(len({r['reportSha256'] for r in runs}) == len(runs), 'duplicate run')
+    check(all(len({r[k] for r in runs}) == 1 for k in ('engineSha256', 'backendSha256'))
+          and all(r['budgetMiB'] == 1024 for r in runs), 'run configuration changed')
+    section = text.split('### Same-input checks on Geekbench Metal\n')
+    check(len(section) == 2, 'missing replay section')
+    tables = section[1].split('### Command queues and resource lifetime\n')[0].split(
+        '### Checking differences by record width\n')
+    check(len(tables) == 2, 'missing replay diagnostic table')
+    for index, part in enumerate(tables):
+        expected = []
+        for row in runs[2*index:2*index+2]:
+            validate(row)
+            check(('compareRecords' in row) == bool(index) and (not index or row['highQoS'] == 'selected'),
+                  'wrong replay comparison settings')
+            expected.extend(lines(row))
+        if index:
+            for row in runs[2:]:
+                expected.extend(group_lines(row))
+        actual = [line for line in part.splitlines() if line.startswith(('| 6.7.1 |', '| 7.1.2 |'))]
+        check(actual == expected, 'missing or inconsistent replay row')
 
 
 def check_public():
@@ -166,4 +182,5 @@ def check_public():
 
 if __name__ == '__main__':
     doc = check_public()
-    print('PASS', len(doc['runs']), 'offline reports and 120 same-input replay checks')
+    checks = sum(g['replays'] for row in doc['runs'] for g in row['checks'].values())
+    print('PASS', len(doc['runs']), 'offline reports and', checks, 'same-input replay checks')
