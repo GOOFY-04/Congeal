@@ -619,6 +619,37 @@ python -I -B tests/particle_readbacks.py $app `
   --run $reportB $backendB $engineB $bridgeB
 ```
 
+### Matching feature records across buffers
+
+Two further [offline reports](Replay-Prefixes.json) cover 120 cloned submissions on the same RTX 4060 Laptop GPU. Both use the updated vector engine, dynamic-stride backend, native import bridge with nil ARC handling and HighQoS. The 6.7.1 guest completed 8 workloads and 34,550 dispatches. The 7.1.2 guest completed 11 workloads and 347,263 dispatches with one opt-in linear storage override. Both reached result handling and exited with 255 after the upload was denied. Neither produced a score.
+
+These are **strict byte comparisons**. The last column counts changed buffers too large for a complete saved copy. All differences were within the prefix window.
+
+| Version | Workload | Replayed dispatches | Identical submissions | Identical buffers | Identical readbacks | Oversized differences |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 6.7.1 | Horizon Detection | 200 | 0/20 | 240/260 | 20/40 | 0 |
+| 6.7.1 | Feature Matching | 2,580 | 0/20 | 860/1,000 | 380/440 | 20 |
+| 6.7.1 | Particle Physics | 4,000 | 20/20 | 80/80 | 20/20 | 0 |
+| 7.1.2 | Horizon Detection | 200 | 0/20 | 240/260 | 20/40 | 0 |
+| 7.1.2 | Feature Matching | 5,980 | 0/20 | 1,200/1,240 | 100/100 | 40 |
+| 7.1.2 | Particle Physics | 20,000 | 20/20 | 80/80 | 20/20 | 0 |
+
+The [feature probe](../tests/feature_prefixes.py) tests a layout hypothesis against both sides of each replay. For each array, it finds the longest prefix with the same records in any order, counting duplicates and zeros. **Unmatched** counts the excess records on one side through the last changed row after cancelling all identical records. Ranges cover 20 comparisons per release.
+
+| Version | Matched coordinate prefix | Unmatched coordinates | Matched candidate prefix | Unmatched candidates | Selected features |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 6.7.1 | 2,535 | 248–322 | 746 | 343–507 | 242 |
+| 7.1.2 | 2,108 | 378–445 | 390 | 773–878 | 242 |
+
+- In each version the 8-byte coordinate prefix length matched a separate four-byte count on both sides. Every candidate began with one of these coordinate records. The 20-byte candidate prefix length in 7.1.2 also matched a separate count. The 24-byte layout in 6.7.1 lacks an independent count for its 746-row prefix.
+- Sorting these candidate prefixes by a little-endian float at byte offset 8 gave an unambiguous cutoff. The highest 242 entries reproduced the entire final 242-row suffix of the right feature table as a multiset in all 80 original and cloned outputs. The 6.7.1 guest read a count of 242. In 7.1.2 the intersection implied a suffix beginning at row 3,751 of 3,993, consistent with a separate four-byte value.
+- In 6.7.1, pairing each 24-byte feature with its 32-byte descriptor by row preserved both columns together on the left and right. Resolving the match indices preserved all 637 pairs. In 7.1.2 all 170 resolved pairs and 3,823 unmatched rows agreed.
+- Horizon Detection had 24 and 29 active 12-byte records respectively. All counts, active multisets and tails agreed. Particle Physics used groups of 256 and 128 threads respectively. A clone repeats one launch geometry.
+
+The remaining differences may reflect reuse of scratch space, but the captures do not establish which bytes a later kernel consumes. Both reports still fail strict comparison. The checks establish reproducibility of selected output relationships on Vulkan. They cannot establish agreement with Apple hardware.
+
+For a private reproduction, follow the [same-input procedure](#same-input-checks-on-geekbench-metal) and add `--high-qos --capture-replay-prefixes NEW_DIR` to the guest run. Supply `--prefixes NEW_DIR` to `tests/geekbench_replay.py` along with the other two capture directories. Add `--check-published` to check a retained report and every aggregate against the document. The reader matched all 440 prefix files to their reported digests and checked overlapping bytes against the full captures when available. Keep all three directories private. Use `python -I -B tests/prefix_summary.py` for aggregate consistency checks without those files.
+
 ### Run the original command-line app
 
 Obtain your own macOS build from Primate Labs ([Geekbench 6](https://www.geekbench.com/legacy/), [Geekbench 7](https://www.geekbench.com/download/mac/)). Extract the complete bundle with its Resources directory. The example assumes it is in the working directory. Set `$app` to your copy of either version.

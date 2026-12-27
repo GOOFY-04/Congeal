@@ -249,6 +249,30 @@ class ReplayChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify_public(dict(doc, runs=runs), md)
 
+    def test_prefix_summary_rejects_incomplete_captures_and_inconsistent_tables(self):
+        from prefix_summary import ROOT, check_public, validate_run, verify_public, feature_line
+        doc = check_public()
+        md = (ROOT/'docs/Launcher.md').read_text(encoding='utf8')
+        for entry in doc['runs']:
+            cap = entry['capture']
+            for change in (dict(files=cap['files']-1), dict(bytes=True), dict(duplicates=1+cap['duplicates']),
+                           dict(bytes=1 << 30), dict(filename='private')):
+                with self.assertRaises(ValueError):
+                    validate_run(dict(entry, capture=dict(cap, **change)))
+            for change in (dict(selected=[0, 0]), dict(candidates=[10, 11]), dict(selected=[4001, 4001]),
+                           dict(coordinateExcess=[40, 3]), dict(candidates=[1, 1]), dict(extra=[1, 1])):
+                with self.assertRaises(ValueError):
+                    validate_run(dict(entry, featureRanges=dict(entry['featureRanges'], **change)))
+            line = feature_line(entry)
+            for replacement in ('', line+'\n'+line, line+' extra'):
+                with self.assertRaises(ValueError):
+                    verify_public(doc, md.replace(line, replacement))
+        a, b = doc['runs']
+        for change in (dict(nativeImportsSha256='a'*64), dict(reportSha256=b['summary']['reportSha256']),
+                       dict(strictIdentical=True), dict(score=1)):
+            with self.assertRaises(ValueError):
+                verify_public(dict(doc, runs=[dict(a, summary=dict(a['summary'], **change)), b]), md)
+
     def test_report(self):
         data, proc, row, buf = self.report()
         verify_replays(data, strict=True)

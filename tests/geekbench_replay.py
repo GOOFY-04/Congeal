@@ -64,12 +64,15 @@ def record_groups(rows):
 
 
 def inspect(data, guest_dir, replay_dir):
+    runtime = data['execution']
+    return inspect_captures(data, capture_buffers(runtime, guest_dir), replay_buffers(runtime, replay_dir))
+
+
+def inspect_captures(data, originals, outputs, *, on_features=None):
     version = data['check']['version']
     decode = {'6.7.1': features, '7.1.2': features712}.get(version)
     check(decode is not None, 'unrecognized version')
     runtime = data['execution']
-    originals = capture_buffers(runtime, guest_dir)
-    outputs = replay_buffers(runtime, replay_dir)
     worker = runtime['processes'][1]
     check(not worker['transferDigestsTruncated'] and not worker['dispatchDigestsTruncated'],
           'incomplete transfer or dispatch report')
@@ -134,6 +137,8 @@ def inspect(data, guest_dir, replay_dir):
             elif name == 'Feature Matching':
                 check(launch['count'] == (129 if version == '6.7.1' else 299), 'wrong feature dispatches')
                 left, right = decode(original), decode(repeated)
+                if on_features is not None:
+                    on_features(row['buffers'], original, repeated)
                 counts.append(sum(left[2].values()))
                 names = ['equalLeftFeatures', 'equalRightFeatures', 'equalResolvedPairs', 'equalUnmatched']
                 layouts.append({names[i]: a == b for i, (a, b) in enumerate(zip(left, right, strict=True))})
@@ -156,6 +161,41 @@ def inspect(data, guest_dir, replay_dir):
     return result
 
 
+def inspect_prefixes(data, guest_dir, replay_dir, prefix_dir, digest):
+    from feature_prefixes import compare
+    from readback_data import replay_prefixes
+    from replay_summary import summarize
+
+    runtime = data['execution']
+    originals = capture_buffers(runtime, guest_dir)
+    outputs = replay_buffers(runtime, replay_dir)
+    saved = replay_prefixes(runtime, prefix_dir)
+    for proc in runtime['processes']:
+        for replay in proc['computeReplays']:
+            for buf in replay.get('buffers', ()):
+                if 'firstDifference' not in buf:
+                    continue
+                for side, complete in (('original', originals), ('replay', outputs)):
+                    key = side+'PrefixSha256'
+                    check(key in buf, 'a mismatch extends beyond the prefix window')
+                    full = complete.get(buf[side+'Sha256'])
+                    if full is not None:
+                        check(len(full) == buf['bytes'] and full.startswith(saved[buf[key]]),
+                              'prefix differs from full capture')
+    rows = []
+
+    def record(buffers, left, right):
+        rows.append(compare(data['check']['version'], buffers, saved, left, right))
+
+    checks = inspect_captures(data, originals, outputs, on_features=record)
+    check(len(rows) == 20 and all(r.keys() == rows[0].keys() for r in rows), 'missing feature checks')
+    capture = runtime['replayPrefixCapture']
+    check(not any(capture[k] for k in ('oversized', 'skipped')), 'incomplete prefix capture')
+    return dict(summary=summarize(data, checks, digest),
+                capture={k: capture[k] for k in ('files', 'bytes', 'duplicates')},
+                featureRanges={k: [min(r[k] for r in rows), max(r[k] for r in rows)] for k in rows[0]})
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('app', type=Path)
@@ -165,18 +205,24 @@ def main():
     p.add_argument('--backend', type=Path, required=True)
     p.add_argument('--engine', type=Path, required=True)
     p.add_argument('--native-bridge', type=Path, required=True)
+    p.add_argument('--prefixes', type=Path, help='also verify prefixes and test the feature scratch layouts')
     p.add_argument('--check-published', action='store_true', help='match this run to a checked public aggregate')
     p.add_argument('--library', type=Path, default=ROOT/'pebble-lab/build/libc++.1.dylib')
     args = p.parse_args()
     raw = args.report.read_bytes()
     data = json.loads(raw)
     verify(data, args.app, args.backend, args.library, args.engine, args.native_bridge)
-    result = inspect(data, args.readbacks, args.replays)
-    if args.check_published:
-        from replay_summary import check_public, summarize
-        published = check_public()
-        row = summarize(data, result, hashlib.sha256(raw).hexdigest())
-        check(row in published['runs'], 'no matching published replay')
+    digest = hashlib.sha256(raw).hexdigest()
+    if args.prefixes:
+        result = inspect_prefixes(data, args.readbacks, args.replays, args.prefixes, digest)
+        if args.check_published:
+            from prefix_summary import check_public
+            check(result in check_public()['runs'], 'no matching published prefix check')
+    else:
+        result = inspect(data, args.readbacks, args.replays)
+        if args.check_published:
+            from replay_summary import check_public, summarize
+            check(summarize(data, result, digest) in check_public()['runs'], 'no matching published replay')
     print(json.dumps(result, indent=2))
 
 

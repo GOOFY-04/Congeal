@@ -125,6 +125,40 @@ class ReadbackChecks(unittest.TestCase):
         self.assertEqual(result['stable'], [True, False])
         self.assertEqual(result['same'], 1)
 
+    def test_coupled_descriptors_preserve_feature_associations(self):
+        from feature_prefixes import coupled
+        features = b'a'*24 + b'b'*24
+        data = b'x'*32 + b'y'*32
+        self.assertEqual(coupled(features, data, 2), coupled(features[::-1], data[::-1], 2))
+        self.assertNotEqual(coupled(features, data, 2), coupled(features, data[::-1], 2))
+        self.assertEqual(len(coupled(bytes(48), bytes(64), 2)), 1)
+        self.assertEqual(sum(coupled(bytes(48), bytes(64), 2).values()), 2)
+        for short in (data[:-1], b''):
+            with self.assertRaises(ValueError):
+                coupled(features, short, 2)
+
+    def test_ranked_candidate_checks(self):
+        from feature_prefixes import top_candidates, counted
+        coords = [bytes([i])*8 for i in range(4)]
+        def item(i, rank):
+            return coords[i]+struct.pack('<f', rank)+b'a'*12
+
+        candidates = [item(3, 1), item(2, -1), item(0, 3)]
+        self.assertEqual(top_candidates(coords, candidates, 2), Counter([item(0, 3), item(3, 1)]))
+        for bad in [item(1, float('nan')), item(1, float('inf')), item(1, 1), item(0, 2),
+                    b'?'*24, candidates[0][:-1]]:
+            with self.assertRaises(ValueError):
+                top_candidates(coords, candidates+[bad], 2)
+        for k in (0, 3, -2):
+            with self.assertRaises(ValueError):
+                top_candidates(coords, candidates, k)
+        digest = hashlib.sha256(struct.pack('<I', 3)).hexdigest()
+        buf = dict(bytes=4, originalSha256=digest, replaySha256=digest)
+        self.assertTrue(counted(buf, 3))
+        self.assertFalse(counted(buf, 2))
+        self.assertFalse(counted(dict(buf, bytes=8), 3))
+        self.assertFalse(counted(dict(buf, replaySha256='0'*64), 3))
+
     def test_pair_resolution_checks_counts_indices_and_payload(self):
         def pack(values, index, payload=7):
             left, right = [x*24 for x in values]
