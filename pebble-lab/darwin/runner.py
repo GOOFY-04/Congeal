@@ -506,8 +506,11 @@ class Launcher:
 
     def execute(self, args):
         try:
-            from host_cpu import placement
-            with placement(self.options.prefer_performance_cores, self.options.profile_blocks) as (policy, classes):
+            from host_cpu import high_qos, placement
+            with (placement(self.options.prefer_performance_cores, self.options.profile_blocks) as (policy, classes),
+                  high_qos(self.options.high_qos) as qos):
+                if qos is not None:
+                    self.report['highQoS'] = qos
                 self.cpu_classes = classes
                 if policy is not None:
                     self.report['cpuPlacement'] = policy
@@ -558,6 +561,8 @@ def execution_options(command):
     backend_option(command)
     command.add_argument('--engine', type=Path, help='trusted directory containing an alternate unicorn.dll')
     command.add_argument('--gpu', default='', help='Vulkan index (0-15) or name substring, default prefers discrete GPU')
+    command.add_argument('--high-qos', action='store_true',
+                         help='request Windows HighQoS on the emulation thread for this run only')
     command.add_argument('--prefer-performance-cores', action='store_true',
                          help='request the fastest Windows CPU class for the current guest execution thread')
 
@@ -653,9 +658,11 @@ def main(argv=None, *, observer=None):
             require(opts.backend.suffix.lower() == '.dll', 'expected a Vulkan backend DLL')
         if opts.command == 'doctor':
             from host_tools import probe
-            from host_cpu import placement
-            with placement(opts.prefer_performance_cores, False) as (policy, _):
+            from host_cpu import high_qos, placement
+            with placement(opts.prefer_performance_cores, False) as (policy, _), high_qos(opts.high_qos) as qos:
                 result = probe(lambda: load_engine(opts.engine), lambda: Metal(opts.backend), CXX, opts.gpu)
+                if qos is not None:
+                    result['highQoS'] = qos
                 if policy is not None:
                     result['cpuPlacement'] = policy
             print(json.dumps(result, indent=2))

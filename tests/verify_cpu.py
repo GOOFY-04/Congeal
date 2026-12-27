@@ -3,6 +3,8 @@ from image import require as check
 
 
 def check_placement(runtime):
+    if 'highQoS' in runtime:
+        check(runtime['highQoS'] in ('selected', 'inherited', 'unavailable', 'unconfirmed'), 'invalid CPU QoS')
     policy = runtime.get('cpuPlacement')
     observed = [p['blockProfile'] for p in runtime['processes'] if 'blockProfile' in p]
     if 'cpuPlacement' not in runtime:

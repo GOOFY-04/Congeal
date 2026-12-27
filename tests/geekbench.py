@@ -238,6 +238,7 @@ def run(opts):
                 *(['--backend', str(opts.backend.resolve())] if opts.backend else []),
                 *(['--native-imports'] if opts.native_imports else []),
                 *(['--profile-blocks'] if opts.profile_blocks else []),
+                *(['--high-qos'] if opts.high_qos else []),
                 *(['--prefer-performance-cores'] if opts.prefer_performance_cores else []),
                 *(['--inherit-linear-storage'] if opts.inherit_linear_storage else []),
                 *(['--digest-readbacks'] if opts.digest_readbacks else []),
@@ -257,6 +258,7 @@ def run(opts):
         data = json.loads(report.read_text(encoding='utf-8'))
     verify_inputs(root, version)
     details = summarize(version, data, output, opts.benchmark)
+    check(('highQoS' in data) == opts.high_qos, 'inconsistent CPU QoS preference')
     check(data.get('cpuPlacement', {}).get('requested', False) is opts.prefer_performance_cores,
           'inconsistent CPU preference')
     check(all(p.get('nativeImports') is opts.native_imports for p in data['processes']
@@ -302,6 +304,7 @@ if __name__ == '__main__':
     p.add_argument('--grid-runs', action='store_true', help='also record bounded compute grid dimensions')
     p.add_argument('--native-imports', action='store_true', help='use the optional native import bridge')
     p.add_argument('--profile-blocks', action='store_true', help='sample guest ARM64 block offsets')
+    p.add_argument('--high-qos', action='store_true', help='request Windows HighQoS during emulation')
     p.add_argument('--prefer-performance-cores', action='store_true', help='prefer high-performance CPUs on Windows')
     p.add_argument('--compute-cache-size', type=int, default=0, help='idle pipeline capacity per guest (0 to 256)')
     p.add_argument('--inherit-linear-storage', action='store_true',

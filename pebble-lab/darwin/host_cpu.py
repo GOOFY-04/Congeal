@@ -113,3 +113,61 @@ def placement(prefer, profile, api_factory=WindowsCPU):
     finally:
         if selected:
             api.apply(())  # No previous explicit selection was present.
+
+
+class WindowsQoS:
+    """Only change the current thread's EXECUTION_SPEED preference."""
+    def __init__(self):
+        k = ct.WinDLL('kernel32', use_last_error=True)
+        self.state = ct.c_uint32 * 3  # Version, ControlMask, StateMask
+        def bind(name):
+            fn = getattr(k, name)
+            fn.argtypes = ct.c_void_p, ct.c_int, ct.POINTER(self.state), ct.c_uint32
+            fn.restype = ct.c_int
+            return fn
+        self.get_thread = bind('GetThreadInformation')
+        self.get_process = bind('GetProcessInformation')
+        self.set_thread = bind('SetThreadInformation')
+        self.thread, self.process = k.GetCurrentThread, k.GetCurrentProcess
+        for fn in (self.thread, self.process):
+            fn.argtypes, fn.restype = (), ct.c_void_p
+
+    def read(self, process=False):
+        # ThreadPowerThrottling = 3, ProcessPowerThrottling = 4.
+        get, handle, kind = (self.get_process, self.process(), 4) if process else (self.get_thread, self.thread(), 3)
+        state = self.state(1, 0, 0)
+        if not get(handle, kind, ct.byref(state), ct.sizeof(state)) or state[0] != 1:
+            raise OSError('power preference unavailable')
+        return state[1], state[2]
+
+    def apply(self, values):
+        state = self.state(1, *values)
+        if not self.set_thread(self.thread(), 3, ct.byref(state), ct.sizeof(state)):
+            raise OSError('thread power preference failed')
+
+
+@contextmanager
+def high_qos(requested, api_factory=WindowsQoS):
+    """Keep explicit caller policy, including EcoQoS. No global power changes."""
+    if not requested:
+        yield None
+        return
+    changed = False
+    try:
+        try:
+            api = api_factory()
+            before = api.read()
+            if before[0] & 1 or api.read(process=True)[0] & 1:
+                status = 'inherited'
+            else:
+                # Preserve any other controls. Do not change process state.
+                api.apply((before[0] | 1, before[1] & ~1))
+                changed = True
+                control, state = api.read()
+                status = 'selected' if control & 1 and not state & 1 else 'unconfirmed'
+        except (AttributeError, OSError):
+            status = 'unconfirmed' if changed else 'unavailable'
+        yield status
+    finally:
+        if changed:
+            api.apply(before)

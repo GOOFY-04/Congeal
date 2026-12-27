@@ -41,7 +41,7 @@ class SceneEvidence(unittest.TestCase):
         for native in (False, True):
             opts = SimpleNamespace(app=Path('Demo.app'), gpu='4060', native_imports=native,
                                    backend=Path('runtime.dll') if native else None, timeout=3000, progress=30,
-                                   prefer_performance_cores=native, profile_blocks=native)
+                                   prefer_performance_cores=native, profile_blocks=native, high_qos=native)
             cmd = command(opts, Path('run.json'))
             args = parser().parse_args(cmd[:cmd.index('--')])
             if opts.backend:
@@ -54,6 +54,7 @@ class SceneEvidence(unittest.TestCase):
             self.assertEqual((args.gpu, args.native_imports, args.msl23), ('4060', native, True))
             self.assertEqual((args.prefer_performance_cores, args.profile_blocks), (native, native))
             self.assertTrue(args.no_libcxx)
+            self.assertIs(args.high_qos, native)
             self.assertEqual((args.buffer_mib, args.texture_handles), (5120, 16384))
 
     def test_render_capture_keeps_requested_versions(self):

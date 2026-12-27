@@ -19,7 +19,7 @@ from objc_registry import Method, ObjCRegistry
 from pipeline_abi import PipelineABI
 from verify_geekbench import check_compute_cache, check_linear_storage
 from runner import engine_digest, failure, diagnostic, record_lines
-from host_cpu import topology, placement
+from host_cpu import high_qos, topology, placement
 from verify_cpu import check_placement
 from swift_abi import SwiftABI
 import math_abi
@@ -99,6 +99,42 @@ class PlacementTests(unittest.TestCase):
         del items[0, 0]
         with placement(True, False, lambda: api) as (policy, _):
             self.assertEqual(policy['status'], 'uniform')
+
+    def test_thread_qos_restores_only_its_own_preference(self):
+        def unavailable():
+            raise OSError('no power information')
+        with high_qos(False, lambda: self.fail()) as state:
+            self.assertIsNone(state)
+        with high_qos(True, unavailable) as state:
+            self.assertEqual(state, 'unavailable')
+        for thread, process in [((1, 1), (0, 0)), ((0, 0), (1, 1)), ((1, 0), (0, 0))]:
+            api = SimpleNamespace(read=lambda process=False, p=process: p if process else thread,
+                                  apply=lambda _: self.fail())
+            with high_qos(True, lambda: api) as state:
+                self.assertEqual(state, 'inherited')
+        calls = [(2, 2)]
+        api = SimpleNamespace(read=lambda process=False: (0, 0) if process else calls[-1], apply=calls.append)
+        with self.assertRaisesRegex(RuntimeError, 'guest error'):
+            with high_qos(True, lambda: api) as state:
+                self.assertEqual(state, 'selected')
+                with high_qos(True, lambda: api) as nested:
+                    self.assertEqual(nested, 'inherited')
+                raise RuntimeError('guest error')
+        self.assertEqual(calls, [(2, 2), (3, 2), (2, 2)])
+        for s in ('selected', 'inherited', 'unavailable', 'unconfirmed'):
+            check_placement(dict(processes=[], highQoS=s))
+        with self.assertRaises(ValueError):
+            check_placement(dict(processes=[], highQoS='invalid'))
+
+    def test_qos_query_failure_after_set(self):
+        calls = []
+        def read(process=False):
+            if calls:
+                raise OSError('readback unavailable')
+            return 0, 0
+        with high_qos(True, lambda: SimpleNamespace(read=read, apply=calls.append)) as state:
+            self.assertEqual(state, 'unconfirmed')
+        self.assertEqual(calls, [(1, 0), (0, 0)])
 
     def test_cpu_placement_report_validation(self):
         good = dict(requested=True, status='selected', selected=2)

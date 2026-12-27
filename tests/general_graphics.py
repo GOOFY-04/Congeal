@@ -205,6 +205,7 @@ def command(opts, report):
             '--timeout', str(opts.timeout), '--progress', str(opts.progress),
             *(['--native-imports'] if opts.native_imports else []),
             *(['--engine', str(engine.resolve())] if engine else []),
+            *(['--high-qos'] if getattr(opts, 'high_qos', False) else []),
             *(['--prefer-performance-cores'] if opts.prefer_performance_cores else []),
             *(['--profile-blocks'] if opts.profile_blocks else []),
             *(['--backend', str(opts.backend.resolve())] if opts.backend else []),
@@ -231,6 +232,7 @@ def verify_saved(opts):
     if opts.gpu and not opts.gpu.isdecimal():
         check(opts.gpu.casefold() in worker['device'].casefold(), 'unexpected Vulkan device')
     check_placement(execution)
+    check(('highQoS' in execution) == getattr(opts, 'high_qos', False), 'CPU QoS preference mismatch')
     if opts.profile_blocks:
         check_profile(worker, [image, *(lib.image for lib in libraries)])
     check(execution.get('cpuPlacement', {}).get('requested', False) is opts.prefer_performance_cores
@@ -363,6 +365,7 @@ if __name__ == '__main__':
     parser.add_argument('--engine-dll', type=Path, help='verify the CPU engine digest after execution')
     parser.add_argument('--native-bridge', type=Path, help='verify the import helper digest after execution')
     parser.add_argument('--native-imports', action='store_true')
+    parser.add_argument('--high-qos', action='store_true', help='request Windows HighQoS during emulation')
     parser.add_argument('--prefer-performance-cores', action='store_true')
     parser.add_argument('--profile-blocks', action='store_true')
     parser.add_argument('--timeout', type=int, default=3600)

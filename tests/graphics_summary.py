@@ -58,6 +58,8 @@ def measured(row):
     # binds it to the three measured lines retained in the local evidence.
     check(type(row['score']) is int and row['score'] >= 0
           and row['metricsSha256'] == metrics_digest(row), 'changed application result')
+    if 'highQoS' in row:
+        check(row['highQoS'] in ('selected', 'inherited', 'unavailable', 'unconfirmed'), 'invalid CPU QoS')
     if 'frameSamples' in row:
         samples = row['frameSamples']
         check(1 <= len(samples) <= 7 and samples[0]['ordinal'] == row['sceneOrdinal'],
@@ -94,7 +96,7 @@ def summarize(summary, execution, work, description, revision):
     for src, fields in (
         (summary, 'score fps benchmarkSeconds exitCode inputUnchanged startupVerified verifiedArm64CodePages '
                   'executionSha256 timesSha256 sceneOrdinal'),
-        (execution, 'engineSha256 backendSha256 nativeImportsSha256'),
+        (execution, 'engineSha256 backendSha256 nativeImportsSha256 highQoS'),
         (process, 'presents nativeAllocatorCalls nativeObjCCalls computePipelines textureViews '
                   'pipelineFailures acceptedLibraries mslRequests mslVersions versionFallbacks')):
         row.update({key: src[key] for key in fields.split() if key in src})
