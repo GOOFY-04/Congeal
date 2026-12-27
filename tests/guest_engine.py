@@ -524,6 +524,79 @@ MADD_PROGRAM = struct.pack('<2I', *madd_pair(4, 5, 10, 9, 11, 9))*8 + bytes.from
     '000400f1 e1fdff54 c0035fd6')
 
 
+def widen_checks(u, a, digest):
+    # Each 16-bit value and both byte lanes are converted with and without
+    # destination aliasing. Verify all 128 bits against an integer oracle.
+    words = [0x7d400023, 0x7e21d864, 0x7d400023, 0x5e21d863, 0xac811043,
+             0x3d400023, 0x7e21d864, 0x3d400423, 0x5e21d863, 0xac811043,
+             0x91000821, 0xf1000400]
+    words.append(0x54000001 | ((-len(words) & 0x7ffff) << 5))
+    uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+    uc.ctl_set_cpu_model(a.UC_CPU_ARM64_MAX)
+    uc.mem_map(0x10000, 0x1000, 5)
+    uc.mem_map(0x20000, 0x20000, 1)
+    uc.mem_map(0x100000, 0x400000, 3)
+    uc.mem_write(0x10000, struct.pack(f'<{len(words)}I', *words))
+    uc.mem_write(0x20000, struct.pack('<65536H', *range(65536)))
+    expected = b''.join(struct.pack('<f12xf12xf12xf12x', i, i, i >> 8, i & 255) for i in range(65536))
+    for mode in (0, 1 << 22, 2 << 22, 3 << 22):
+        for initial in (0, 16):
+            uc.reg_write(a.UC_ARM64_REG_FPCR, mode)
+            uc.reg_write(a.UC_ARM64_REG_FPSR, initial)
+            uc.reg_write(a.UC_ARM64_REG_X0, 65536)
+            uc.reg_write(a.UC_ARM64_REG_X1, 0x20000)
+            uc.reg_write(a.UC_ARM64_REG_X2, 0x100000)
+            uc.emu_start(0x10000, 0x10000+len(words)*4)
+            if (uc.reg_read(a.UC_ARM64_REG_X2) != 0x500000 or uc.reg_read(a.UC_ARM64_REG_FPSR) != initial
+                    or uc.mem_read(0x100000, len(expected)) != expected):
+                raise RuntimeError('narrow load conversion mismatch')
+    digest.update(expected)
+    # Let a debugger change the loaded value before UCVTF. The replacement
+    # can exceed INT32_MAX and must be converted as an unsigned word.
+    def override(engine, pc, size, data):
+        if engine.reg_read(a.UC_ARM64_REG_Q3) != 65535:
+            raise RuntimeError('load hidden from observer')
+        engine.reg_write(a.UC_ARM64_REG_Q3, 0xffffffff)
+
+    for mode in ('count', 'end', 'hook', 'page', 'alias', 'fault'):
+        test = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+        test.ctl_set_cpu_model(a.UC_CPU_ARM64_MAX)
+        test.mem_map(0x10000, 0x2000, 5)
+        addr = 0x10ffc if mode == 'page' else 0x10000
+        ops = [0x7c402423, 0x7e21d864]
+        if mode == 'alias':
+            ops.insert(1, 0xbd400023)
+        test.mem_write(addr, struct.pack(f'<{len(ops)}I', *ops))
+        test.reg_write(a.UC_ARM64_REG_X1, 0x20000)
+        if mode == 'fault':
+            try:
+                test.emu_start(addr, addr+8)
+            except u.UcError as exc:
+                if exc.errno != u.UC_ERR_READ_UNMAPPED:
+                    raise
+            else:
+                raise RuntimeError('narrow load did not fault')
+            if (test.reg_read(a.UC_ARM64_REG_PC) != addr or test.reg_read(a.UC_ARM64_REG_X1) != 0x20000
+                    or test.reg_read(a.UC_ARM64_REG_Q4)):
+                raise RuntimeError('narrow load failed imprecisely')
+        test.mem_map(0x20000, 0x1000, 1)
+        test.mem_write(0x20000, bytes([255])*6)
+        if mode == 'hook':
+            test.hook_add(u.UC_HOOK_CODE, override, begin=addr+4, end=addr+4)
+        if mode in ('count', 'end'):
+            test.emu_start(addr, addr+(8 if mode == 'count' else 4), count=int(mode == 'count'))
+            override(test, addr+4, 4, None)
+            test.emu_start(addr+4, addr+8)
+        else:
+            test.emu_start(addr, addr+4*len(ops))
+        value = 65535 if mode in ('page', 'fault') else 2**32
+        if (test.reg_read(a.UC_ARM64_REG_Q4) != int.from_bytes(struct.pack('<f', value), 'little')
+                or test.reg_read(a.UC_ARM64_REG_X1) != 0x20002
+                or test.reg_read(a.UC_ARM64_REG_FPSR) != (0 if value == 65535 else 16)):
+            raise RuntimeError('conversion crossed an instruction boundary')
+    return 65536*8
+
+
 def madd_limits(u, a, digest):
     # Sample immediately inside and outside the finite fast path. Take a
     # second product of the opposite sign for cancellation in the FMA.
@@ -641,6 +714,9 @@ def check_host(directory, helper):
     programs.append((0x1E222020, 0x1E220430, 0x1E202028, 0x1E22042F))
     # Convert signed and unsigned W/X inputs with nonzero sticky host flags.
     programs.append((0x9280FFE5, 0x1EE200A3, 0x9EE200A3, 0xD2810005, 0x1EE300A3, 0x9EE300A3))
+    uc.mem_write(0x1f000, b'\xff\xff')
+    uc.reg_write(a.UC_ARM64_REG_X1, 0x1f000)
+    programs.append((0x7d400023, 0x7e21d864, 0x3d400023, 0x5e21d863))
     int_simd = len(programs)
     programs.append((0x5E21D823, 0x7E21D844, 0x4E21D825, 0x6E21D846))
     # Prime the separate half-precision exception state with an inexact
@@ -700,6 +776,7 @@ def exercise():
     norm_boundaries(u, a, digest)
     madd_boundaries(u, a, digest)
     madd_limits(u, a, digest)
+    widen_rows = widen_checks(u, a, digest)
     row_boundaries(u, a, digest)
     half_edges(uc, a, digest)
     rng = random.Random(1771)
@@ -798,7 +875,7 @@ def exercise():
     # Cover all 65,536 bit patterns with boundary and random partners.
     # Also use long finite runs that do not quickly saturate FPSR flags.
     vectors = 8192
-    rows = 0
+    rows = widen_rows
     nonfinite = [0, 0x80000000, 1, 0x7fffff, 0x800000, 0x7f7fffff, 0xff800000, 0x7f800000,
                  0x7f800001, 0x7fc00000, 0x3f800000]
     finite = [0., -0., 1., -1., 2.**-126, -2.**-126, 2.**-100, 2.**-25,

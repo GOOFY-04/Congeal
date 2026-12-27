@@ -32,6 +32,25 @@ def memory_exits(root):
         'accel/tcg/tcg-runtime.h': '1146e6914c8be893d90876f27bfccc6d66b912f4432255cbff3f9ee736c2d4a1',
     }
     opc, tcg, ops, x86, impl, header = [read(base/name, digest) for name, digest in files.items()]
+    # Zero the upper vector lanes and convert a known 0..65535 input to
+    # single precision exactly. Both registers are allocated by TCG.
+    opc = opc.replace('DEF(dup_vec, 1, 1, 0, IMPLVEC)',
+                      'DEF(congeal_widen_vec, 1, 1, 0, IMPLVEC)\nDEF(dup_vec, 1, 1, 0, IMPLVEC)')
+    tcg = tcg.replace('    case INDEX_op_mov_vec:', '''    case INDEX_op_congeal_widen_vec:
+        return TCG_TARGET_HAS_v128;
+    case INDEX_op_mov_vec:''', 1)
+    x86 = x86.replace('    case INDEX_op_ld_vec:', '''    case INDEX_op_congeal_widen_vec:
+        tcg_debug_assert(type == TCG_TYPE_V128 && vece == MO_32);
+        tcg_out_vex_modrm(s, OPC_PXOR, a0, a0, a0);
+        tcg_out_vex_modrm(s, 0x2a | P_EXT | P_SIMDF3, a0, a0, a1); /* VCVTSI2SS */
+        break;
+    case INDEX_op_ld_vec:''', 1)
+    x86 = x86.replace('    case INDEX_op_goto_ptr:\n        return &r;', '''    case INDEX_op_congeal_widen_vec:
+        return &x_r;
+    case INDEX_op_goto_ptr:
+        return &r;''')
+    if [s.count('congeal_widen_vec') for s in (opc, tcg, x86)] != [1, 1, 2]:
+        raise SystemExit('unexpected vector opcode layout')
     # Keep the access at its original program point. A side effect forces
     # global CPU state into memory in case the slow path needs to unwind.
     opc = opc.replace('DEF(mb, 0, 0, 1, 0)', '''DEF(mb, 0, 0, 1, 0)
@@ -274,6 +293,8 @@ def patch(root):
     TCGOp *congeal_mul_start, *congeal_mul_end;
     uint32_t congeal_mul_code;
     target_ulong congeal_mul_pc;
+    target_ulong congeal_widen_pc;
+    int congeal_widen_reg;
     uint32_t congeal_half_code;
     uint32_t congeal_sum_code;''')
     t = insert(t, 'aarch64_tr_init_disas_context', '    dc->aarch64 = 1;', '''
@@ -283,9 +304,35 @@ def patch(root):
     dc->congeal_sum_call = NULL;
     dc->congeal_half_call = NULL;
     dc->congeal_mul_start = dc->congeal_mul_end = NULL;
+    dc->congeal_widen_reg = -1;
     dc->congeal_reduce_data = dc->congeal_reduce_tail = NULL;''')
     if ctx.count('congeal_end') != 1:
         raise SystemExit('unexpected translation context layout')
+
+    # LDR B/H writes a zero-extended value. Keep the memory operation,
+    # permission checks, writeback and instruction boundary intact.
+    t = insert(t, 'do_fp_ld', '    clear_vec_high(s, true, destidx);', '''
+    if (size <= MO_16 && s->be_data == MO_LE && !s->base.singlestep_enabled &&
+        !s->ss_active && !HOOK_EXISTS(s->uc, UC_HOOK_CODE) &&
+        !HOOK_EXISTS(s->uc, UC_HOOK_TCG_OPCODE) && !tcg_uc_has_hookmem(tcg_ctx) &&
+        !HOOK_EXISTS(s->uc, UC_HOOK_TLB_FILL)) {
+        s->congeal_widen_pc = s->pc_curr;
+        s->congeal_widen_reg = destidx;
+    }''')
+    t = insert(t, 'handle_simd_intfp_conv', '    TCGv_ptr tcg_fpst = get_fpstatus_ptr(tcg_ctx, size == MO_16);',
+               '''    if (elements == 1 && size == MO_32 && !fracbits &&
+        rn == s->congeal_widen_reg && s->pc_curr == s->congeal_widen_pc + 4 &&
+        tcg_last_op(tcg_ctx) == s->insn_start && tcg_op_supported(INDEX_op_congeal_widen_vec)) {
+        TCGv_i32 input = read_fp_sreg(s, rn);
+        TCGv_vec output = tcg_temp_new_vec(tcg_ctx, TCG_TYPE_V128);
+        vec_gen_2(tcg_ctx, INDEX_op_congeal_widen_vec, TCG_TYPE_V128, MO_32,
+                  tcgv_vec_arg(tcg_ctx, output), tcgv_i32_arg(tcg_ctx, input));
+        tcg_gen_st_vec(tcg_ctx, output, tcg_ctx->cpu_env, fp_reg_offset(s, rd, MO_64));
+        tcg_temp_free_vec(tcg_ctx, output);
+        tcg_temp_free_i32(tcg_ctx, input);
+        clear_vec_high(s, true, rd);
+        return;
+    }''')
 
     # Add the fast paths after the original feature, decode and FP access checks.
     t = insert(t, 'disas_simd_three_reg_same_fp16', '    switch (fpopcode)', '''    if (is_q && (fpopcode == 2 || fpopcode == 0x13)) {
