@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
 import compile_archive as tool  # noqa: E402
+from compare_requests import compare  # noqa: E402
 from metal_archive import inspect_archive, portable_slice, vertex_modules, isolate_fragments  # noqa: E402
 from metal_manifest import load  # noqa: E402
 from metal_requests import Capture, read_requests  # noqa: E402
@@ -136,6 +137,62 @@ class ArchiveChecks(unittest.TestCase):
             tool.render_plan({fragment: (), ('b'*64, 0x20003, True, None): ()}, links)
         with self.assertRaises(ValueError):
             tool.render_plan({fragment: (), vertex: ()}, links+[dict(links[0], vertex=0, fragment=1)])
+
+    def test_compare_captures(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cap = Capture(root/'in')
+            cap.add(b'v', '3.0', True, [])
+            cap.add(b'v', '3.0', True, ['-DN=1'])
+            cap.add(b'f', '3.0', True, [])
+            pair = dict(vertex=0, fragment=2, vertexSha256='a'*64, fragmentSha256='b'*64,
+                        colors=[80, 70], depth=252, stencil=0, samples=1)
+            cap.links = {0: pair, 1: dict(pair, vertex=1, samples=4)}
+            pin = cap.finish()['sha256']
+            reference, new = root/'in/requests.json', root/'in/other.json'
+            original = json.loads(reference.read_bytes())
+            a, b, c = original['requests']
+            links = [dict(pair, vertex=2, fragment=0, samples=4), dict(pair, vertex=1, fragment=0)]
+
+            def check(rows=(c, a, b), pairs=links, *args):
+                raw = json.dumps(dict(original, requests=rows, renderPairs=pairs)).encode()
+                new.write_bytes(raw)
+                return compare(reference, pin, new, sha256(raw).hexdigest(), *args)
+
+            self.assertEqual(check(), dict(same=True, requests=dict(shared=3, removed=0, added=0),
+                                           renderPairs=dict(shared=2, removed=0, added=0)))
+            for field, value in [('fastMath', False), ('version', '2.3'), ('definitions', ['-DN=2'])]:
+                result = check([c, a, dict(b, **{field: value})])
+                self.assertFalse(result['same'])
+                self.assertEqual(result['requests'], dict(shared=2, removed=1, added=1))
+                self.assertEqual(result['renderPairs']['shared'], 1)
+            for field, value in [('vertex', 1), ('fragment', 1), ('colors', [70, 80]), ('depth', 0),
+                                 ('stencil', 253), ('samples', 2), ('vertexSha256', 'c'*64),
+                                 ('fragmentSha256', 'd'*64)]:
+                result = check(pairs=[dict(links[0], **{field: value}), links[1]])
+                self.assertFalse(result['same'])
+                self.assertEqual(result['renderPairs'], dict(shared=1, removed=1, added=1))
+            self.assertFalse(check(pairs=links*2)['same'])
+            with self.assertRaises(ValueError):
+                check(pairs=[dict(pair, vertex=3)])
+            with self.assertRaises(ValueError):
+                compare(reference, pin, reference, 'a'*64)
+            with self.assertRaises(ValueError):
+                compare(reference, pin, reference, pin, reference)
+            # Only one of three variants available, even though two share source bytes.
+            subset = Capture(root/'subset')
+            subset.add(b'v', '3.0', True, [])
+            manifest = root/'compiled/manifest.json'
+            requests = read_requests(root/'subset/requests.json', subset.finish()['sha256'])
+            info = tool.publish(manifest.parent, requests, iter([library()]),
+                                archive_target='air64_v28-apple-macosx26.5.0')
+            result = check([c, a, b], links, manifest, info['sha256'])
+            self.assertEqual(result['libraries'], dict(covered=1, missing=2, unused=0))
+            with self.assertRaises(ValueError):
+                check([c, a, b], links, manifest, '0'*64)
+            (reference.parent/(a['sha256']+'.metal')).write_bytes(b'x')
+            with self.assertRaises(ValueError):
+                check()
 
     def test_build(self):
         with tempfile.TemporaryDirectory() as temp:

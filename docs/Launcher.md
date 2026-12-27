@@ -260,6 +260,18 @@ $archive = $built | ConvertFrom-Json
 .\congeal.cmd run --gpu 4060 --metal-manifest target/archived/manifest.json --manifest-sha256 $archive.sha256 --report target/archive-run.json $app -- TMacro
 ```
 
+To check a later run against an earlier private capture, compare both indexes locally with their independently recorded digests. The optional manifest check opens and verifies every library and counts exact variants available for the new requests. No compiler, GPU or network connection is involved.
+
+```powershell
+$previous = (Get-Content -Raw target/first-run.json | ConvertFrom-Json).metalCapture
+$current = (Get-Content -Raw target/next-run.json | ConvertFrom-Json).metalCapture
+python -I -B tools/compare_requests.py target/first/requests.json target/next/requests.json `
+    --reference-sha256 $previous.sha256 --sha256 $current.sha256 `
+    --manifest target/archived/manifest.json --manifest-sha256 $archive.sha256
+```
+
+[The comparison](../tools/compare_requests.py) verifies each source against its digest, resolves render-pair indices to source and compiler options, and compares unordered collections with multiplicities. Function identities, vertex and fragment roles, color attachment order, depth, stencil and sample counts must match. Exit 0 means the requests and recorded pairs match and any supplied manifest covers every current request. Exit 1 means a difference or missing coverage. Exit 2 means validation failed. The report contains only counts and a match flag. Coverage applies only to the observed requests. It does not establish pipeline creation or rendering correctness. Two independent GravityMark captures had different raw index digests but matched on all 244 variants and 44 render pairs, with all 244 libraries verified locally.
+
 Alternatively, run this in a trusted checkout on the Mac with the capture already present. Return the resulting directory and a trusted copy of the printed digest to Windows.
 
 ```sh
