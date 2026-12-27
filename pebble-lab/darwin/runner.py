@@ -111,7 +111,8 @@ def host_counters(vm):
 
 def submission_times(enc):
     """Synchronous wall times, separate from CPU thread and device timestamps."""
-    return dict(packNanoseconds=enc.pack_ns, recordNanoseconds=enc.record_ns,
+    return dict(drawableReadbackNanoseconds=enc.readback_ns,
+                packNanoseconds=enc.pack_ns, recordNanoseconds=enc.record_ns,
                 commitNanoseconds=enc.commit_ns, waitNanoseconds=enc.wait_ns)
 
 

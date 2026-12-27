@@ -187,6 +187,63 @@ class ComputeImports(unittest.TestCase):
         self.assertEqual(state['computeBindings'][1].args[0], 64)
 
 
+class ReadbackTests(unittest.TestCase):
+    def test_readback_reuse_requires_completed_copy_and_same_device(self):
+        import ctypes as ct
+        from metal_abi import MetalABI
+        abi = MetalABI.__new__(MetalABI)
+        handles, destroyed, recorded = [], [], []
+
+        def make(*args):
+            result = len(handles) + 1
+            handles.append(result)
+            return result
+
+        def record(queue, records, n):
+            self.assertEqual([r.op for r in records], [1, 9, 4])
+            recorded.append((queue, records[1].b))
+            return make()
+
+        def encode(row, dst):
+            row.op, row.b = 9, dst
+
+        memory = ct.create_string_buffer(512)
+        abi._readback = None
+        abi.vm = SimpleNamespace(metal=SimpleNamespace(checked=lambda h: h, destroy=destroyed.append))
+        abi.lib = SimpleNamespace(rm_object=make, rm_buffer=make, rm_record=record,
+                                  rm_commit=lambda *args: True, rm_wait=lambda *args: True,
+                                  rm_status=lambda cmd: 4, rm_contents=lambda buffer: ct.addressof(memory))
+        def copy(device=70, n=64, token=1):
+            return abi._download(device, n, encode, drawable=token)
+        first = copy()
+        memory[0] = 1
+        for i in range(2048):
+            self.assertEqual(copy(), bytes([1])+bytes(63))
+        self.assertEqual(first, bytes(64))
+        self.assertEqual(set(recorded), {(1, 2)})
+        self.assertEqual(destroyed, handles[2:])
+        for args in ((70, 128, 1), (71, 128, 1), (71, 128, 2)):
+            prev = recorded[-1]
+            copy(*args)
+            self.assertNotEqual(prev, recorded[-1])
+            self.assertEqual(destroyed[-3:-1], list(reversed(prev)))
+        cache = recorded[-1]
+        copy(token=None)
+        self.assertNotEqual(recorded[-1], cache)
+        self.assertEqual(destroyed[-2:], list(reversed(recorded[-1])))
+        abi.lib.rm_status = lambda cmd: 5
+        with self.assertRaisesRegex(ValueError, 'GPU download failed'):
+            copy(71, 128, 2)
+        self.assertEqual(cache, recorded[-1])
+        self.assertIsNone(abi._readback)
+        self.assertCountEqual(destroyed, handles)
+        abi.lib.rm_status = lambda cmd: 4
+        copy()
+        abi._release_readback()
+        abi._release_readback()
+        self.assertCountEqual(destroyed, handles)
+
+
 class RenderImports(unittest.TestCase):
     def test_command_packing_matches_ctypes(self):
         import ctypes as ct

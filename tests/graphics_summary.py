@@ -64,6 +64,10 @@ def measured(row):
               and counts['batchedComputeBindings'] <= row['batchedComputeBindings']
               and sum(counts[k] for k in ('recordNanoseconds', 'commitNanoseconds', 'waitNanoseconds'))
               <= counts['backendSeconds'] * 1e9 + 1500, 'invalid submission timing')
+    if 'drawableReadbackNanoseconds' in counts or 'firstFrameDrawableReadbackNanoseconds' in counts:
+        check(0 < counts.get('firstFrameDrawableReadbackNanoseconds', 0) <=
+              counts.get('drawableReadbackNanoseconds', 0) < (row['benchmarkSeconds']+1)*1e9,
+              'invalid drawable readback timing')
     timing = row['timing']
     check(timing['intervals'] == counts['scenePresents'] + 1
           and timing['timestamps'] == timing['intervals'] + 1 and timing['passIndices'] == list(range(6))

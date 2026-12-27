@@ -81,7 +81,10 @@ def phase_counts(summary, worker):
         return {}
     first = summary.get('firstFrameCounters', {})
     result = {}
-    for k in PHASE_COUNTERS:
+    keys = PHASE_COUNTERS
+    if any('drawableReadbackNanoseconds' in mark for mark in (start, first, end, worker)):
+        keys += ('drawableReadbackNanoseconds',)
+    for k in keys:
         a, b, c, d = (mark.get(k) for mark in (start, first, end, worker))
         check(all(type(v) is int for v in (a, b, c, d)) and 0 <= a <= b <= c <= d,
               'invalid submission counter ' + k)

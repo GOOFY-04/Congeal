@@ -138,6 +138,7 @@ class EncoderABI:
         self.submissions=0
         self.vulkan_submissions=0
         self.backend_seconds=0.0
+        self.readback_ns = 0
         self.pack_ns = self.record_ns = self.commit_ns = self.wait_ns = 0
         self.gpu_nanoseconds = self.gpu_timed_batches = 0
         self.longest_batch_seconds=0.0
@@ -1153,7 +1154,9 @@ class EncoderABI:
                 'drawable is not a completed target')
         state['displayed']=True
         desc = vm.handle(target, 'MTLTexture')
-        raw = vm.metal_abi.blit_readback(target)
+        start = time.perf_counter_ns()
+        raw = vm.metal_abi.blit_readback(target, reuse=True)
+        self.readback_ns += time.perf_counter_ns() - start
         require(len(raw) == desc['width'] * desc['height'] * 4, 'incomplete drawable')
         self.frame = raw
         self.presented += 1

@@ -354,6 +354,7 @@ class MetalABI:
         self.command_times = None
         self.uploads = []
         self.blit_status = None
+        self._readback = None
 
     def _bind(self):
         if self.lib is not None:
@@ -420,6 +421,7 @@ class MetalABI:
             fn.restype, fn.argtypes = result, args
 
     def close(self):
+        self._release_readback()
         # Release views before their parent textures, including nested views.
         for ptr in reversed(tuple(self.textures)):
             self.release_texture(ptr)
@@ -945,7 +947,7 @@ class MetalABI:
         row,_,_=layout(desc['pixelFormat'],w,h)
         return self._region(texture, (0, 0, 0, w, h, 1), 0, 0, row, False, layer)
 
-    def blit_readback(self, texture, layer=0):
+    def blit_readback(self, texture, layer=0, *, reuse=False):
         """A host verification transfer, independent of the guest's replaceRegion."""
         vm = self.vm
         desc = vm.handle(texture, 'MTLTexture')
@@ -961,7 +963,7 @@ class MetalABI:
             r.args[:6] = (0, pitch, n, w, h, 1)
             r.args[10] = layer
 
-        raw = self._download(device, n, encode)
+        raw = self._download(device, n, encode, drawable=desc['device'] if reuse else None)
         vm.trace.append('GPU texture download completed %dx%d' % (w, h))
         return raw if pitch == row else b''.join(raw[i:i+row] for i in range(0, n, pitch))
 
@@ -978,27 +980,50 @@ class MetalABI:
 
         return self._download(self.vm.handle(desc['device'], 'MTLDevice'), size, encode)
 
-    def _download(self, device, n, encode):
+    def _release_readback(self):
+        current, self._readback = self._readback, None
+        if current is not None:
+            current[-1].close()
+
+    def _download(self, device, n, encode, *, drawable=None):
         vm, lib = self.vm, self.lib
         self.blit_status = None
-        with ExitStack() as cleanup:
-            def own(handle):
-                vm.metal.checked(handle)
-                cleanup.callback(vm.metal.destroy, handle)
-                return handle
-
-            queue = own(lib.rm_object(device, 1, 64))
-            dst = own(lib.rm_buffer(device, n, 0, None))
-            # Ops.inc: Blit, Download or CopyBuffer, End.
+        # Keep one same-size host transfer slot for regularly presented
+        # drawables. The queue and destination own their device context.
+        # Key by the guest token too, in case a device address is recycled.
+        cache = drawable is not None and 0 < n <= 16 << 20
+        key = drawable, device, n
+        if cache and self._readback is not None and self._readback[0] != key:
+            self._release_readback()
+        reuse = cache and self._readback is not None
+        if reuse:
+            _, queue, dst, resources = self._readback
+            self._readback = None
+        else:
+            resources = ExitStack()
+        with resources as cleanup:
+            if not reuse:
+                queue = vm.metal.checked(lib.rm_object(device, 1, 64))
+                cleanup.callback(vm.metal.destroy, queue)
+                dst = vm.metal.checked(lib.rm_buffer(device, n, 0, None))
+                cleanup.callback(vm.metal.destroy, dst)
+            # Guest command buffers cannot reference this private staging
+            # buffer. Wait and copy into immutable bytes before reusing it.
             records = (Record * 3)()
             records[0].op, records[2].op = 1, 4
             encode(records[1], dst)
-            cmd = own(lib.rm_record(queue, records, len(records)))
-            vm.metal.checked(lib.rm_commit(cmd, _completed, None))
-            vm.metal.checked(lib.rm_wait(cmd, False))
-            self.blit_status = lib.rm_status(cmd)
-            require(self.blit_status == 4, 'GPU download failed')
-            return ct.string_at(vm.metal.checked(lib.rm_contents(dst)), n)
+            cmd = vm.metal.checked(lib.rm_record(queue, records, len(records)))
+            try:
+                vm.metal.checked(lib.rm_commit(cmd, _completed, None))
+                vm.metal.checked(lib.rm_wait(cmd, False))
+                self.blit_status = lib.rm_status(cmd)
+                require(self.blit_status == 4, 'GPU download failed')
+                raw = ct.string_at(vm.metal.checked(lib.rm_contents(dst)), n)
+            finally:
+                vm.metal.destroy(cmd)
+            if cache:
+                self._readback = key, queue, dst, cleanup.pop_all()
+            return raw
 
     def _copy_textures(self, cmd, state, op, args):
         vm = self.vm
