@@ -86,6 +86,12 @@ The compiler uses the observed pipeline pair to compile the fragment stage, then
 
 The BGRA8 target is 64 × 32. Blue and red encode the fragment and vertex MSL versions independently. Green distinguishes the two instances and alpha selects the upper half using fragment position. The test checks every pixel against a CPU reference, including the different 2.3 control. With the same ARM64 executable, the Apple M3, NVIDIA RTX 4060 Laptop GPU and Intel integrated graphics produced the same 8,192 bytes at MSL 3.0. The SHA-256 was `4de1c9b0066523af1597b0abb431eb6bb7c9dd61fc99378ef1ac0e12c3930bc4`. This covers two simple separate libraries and a specific vertex input layout.
 
+### Dynamic vertex strides
+
+Use `python -I -B tools/compare_render.py --strided --native-imports --gpu 4060` with the SSH alias and SDK configured above. This mode requests `--guest-macos 14.0` for the guest availability check. The same ARM64 executable on the default 13.0 profile took its unsupported branch and returned 19 before any draw. The normal and indirect fixtures still use 13.0.
+
+Four successive draws supply strides of 12, 16, 20 and 24 bytes using [four vertex binding commands](https://developer.apple.com/documentation/metal/vertex-shader-resource-preparation-commands). They cover an initial offset, moving that offset, copying inline vertices and an array with a static slot. Each draw covers six rows. Two clear rows follow each strip. The test checks all 2,048 pixels, including the 512 untouched pixels. The MSL 3.0 program on an Apple M3, an RTX 4060 Laptop GPU and Intel integrated graphics yielded the same SHA-256 of `0c503387b4cd45ea56c5f2ff5e7481e180140e6015c7d5fb7338a107aaca7764`. The RTX 4060 also passed with native imports disabled. Each Windows launch checked a separate MSL 2.3 control.
+
 ### Repeated indirect draws
 
 Add `--indirect` to the render commands to run 1,024 plain and 1,024 indexed indirect draws in one encoder. The fixture assigns each command a pixel and permutes argument offsets. Selected commands use zero instances so that the clear value must survive. The indexed half also uses an index buffer offset, a first index, a base vertex and a base instance. Both cases use the same shaders as the direct draw.

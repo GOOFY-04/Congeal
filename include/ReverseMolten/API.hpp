@@ -37,6 +37,7 @@ struct RMRecord {
 };
 struct RMGraphics {
     uint32_t pixel{}, blend{}, srcRGB{1}, dstRGB{}, opRGB{}, srcAlpha{1}, dstAlpha{}, opAlpha{};
+    // layouts[i][0] uses UINT32_MAX for Metal's dynamic vertex stride.
     uint32_t attributes[31][3]{}, layouts[31][3]{};
 };
 struct RMColorAttachment {

@@ -64,6 +64,7 @@ class CommandEncoder : public NS::Object {
         return owner_->append(token_, op, a, b, slot);
     }
     void bytes(RMOp, const void *, UInteger length, UInteger slot);
+    void bytes(RMOp, const void *, UInteger length, UInteger slot, UInteger stride);
 
   public:
     void endEncoding() { emit(RMOp::End); }
@@ -156,17 +157,32 @@ class RenderCommandEncoder final : public CommandEncoder {
     void setVertexBuffer(Buffer *b, UInteger off, UInteger i) {
         emit(RMOp::VertexBuffer, b, nullptr, i).args[0] = off;
     }
+    void setVertexBuffer(Buffer *b, UInteger off, UInteger stride, UInteger i) {
+        auto &r = emit(RMOp::VertexBufferStride, b, nullptr, i);
+        r.args[0] = off;
+        r.args[1] = stride;
+    }
+    void setVertexBuffers(Buffer *const *buffers, const UInteger *offsets, const UInteger *strides,
+                          NS::Range range);
     void setFragmentBuffer(Buffer *b, UInteger off, UInteger i) {
         emit(RMOp::FragmentBuffer, b, nullptr, i).args[0] = off;
     }
     void setVertexBufferOffset(UInteger off, UInteger i) {
         emit(RMOp::VertexOffset, nullptr, nullptr, i).args[0] = off;
     }
+    void setVertexBufferOffset(UInteger off, UInteger stride, UInteger i) {
+        auto &r = emit(RMOp::VertexOffsetStride, nullptr, nullptr, i);
+        r.args[0] = off;
+        r.args[1] = stride;
+    }
     void setFragmentBufferOffset(UInteger off, UInteger i) {
         emit(RMOp::FragmentOffset, nullptr, nullptr, i).args[0] = off;
     }
     void setVertexBytes(const void *src, UInteger n, UInteger i) {
         bytes(RMOp::VertexBytes, src, n, i);
+    }
+    void setVertexBytes(const void *src, UInteger n, UInteger stride, UInteger i) {
+        bytes(RMOp::VertexBytesStride, src, n, i, stride);
     }
     void setFragmentBytes(const void *src, UInteger n, UInteger i) {
         bytes(RMOp::FragmentBytes, src, n, i);

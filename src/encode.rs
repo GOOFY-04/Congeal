@@ -414,6 +414,11 @@ fn record(
             }
             UseRender => g.set_render_pipeline_state(resource!(Render, r.a)),
             VertexBuffer => g.set_vertex_buffer(maybe!(Buffer), a[0], i),
+            VertexBufferStride => {
+                g.set_vertex_buffer_with_attribute_stride(maybe!(Buffer), a[0], a[1], i)
+            }
+            VertexOffsetStride => g.set_vertex_buffer_offset_with_attribute_stride(a[0], a[1], i),
+            VertexBytesStride => g.set_vertex_bytes_with_attribute_stride(r.bytes()?, a[1], i),
             FragmentBuffer => g.set_fragment_buffer(maybe!(Buffer), a[0], i),
             VertexOffset => g.set_vertex_buffer_offset(a[0], i),
             FragmentOffset => g.set_fragment_buffer_offset(a[0], i),

@@ -681,6 +681,12 @@ For each successful override, `linearStorageOverrideSources` counts the last exp
 
 ## Graphics through the same launcher
 
+### Dynamic vertex strides
+
+A vertex descriptor can carry `MTLBufferLayoutStrideDynamic` at a buffer index. The Objective-C bridge accepts the `attributeStride:` forms of `setVertexBuffer`, `setVertexBufferOffset` and `setVertexBytes` and the `attributeStrides:` form of `setVertexBuffers`. The array form takes an `NSRange` and accepts `MTLAttributeStrideStatic` for ordinary slots. Congeal reads and validates every array before it changes the bindings. Inline data uses the existing 4,096-byte copy limit.
+
+[The cross-host comparison](Differential.md#dynamic-vertex-strides) tests multiple strides on a single pipeline. Select `--guest-macos 14.0` for an application that gates these selectors on macOS 14. Use the matching backend build. The three additional record types preserve the 64-bit bind stride. The existing 32-bit pipeline descriptor reserves its maximum stride word for a dynamic layout. Device alignment and vertex input limits still apply.
+
 ### Multisample rendering
 
 The launcher answers [sample count queries](https://developer.apple.com/documentation/metal/mtldevice/supportstexturesamplecount%28_%3A%29) from the selected Vulkan device. The Objective-C bridge and [C++ SDK](SDK.md#multisample-rendering) support private 2D multisample textures and arrays with one mip. A render pass can resolve each color attachment, depth and stencil into single-sample textures. The two resolving store actions accept a target mip and slice. A [view](https://developer.apple.com/documentation/metalkit/mtkview/currentrenderpassdescriptor) with `sampleCount` above one uses an intermediate color texture and resolves it into the drawable. Changing sample count, format or size rebuilds the targets on demand. A command buffer retains its original attachments.

@@ -279,7 +279,10 @@ class PipelineABI:
             for i, a in self._entries(vertex, 'attributes', ATTR).items():
                 g.attributes[i][:] = a['format'], a['offset'], a['bufferIndex']
             for i, layout in self._entries(vertex, 'layouts', LAYOUT).items():
-                g.layouts[i][:] = layout['stride'], layout['stepFunction'], layout['stepRate']
+                # The 64-bit dynamic sentinel has a reserved word in RMGraphics.
+                stride = layout['stride']
+                g.layouts[i][:] = (0xffffffff if stride == (1 << 64)-1 else stride,
+                                   layout['stepFunction'], layout['stepRate'])
         return g, first[-1], mrt
 
     def _compile(self, state):
@@ -615,7 +618,9 @@ class PipelineABI:
             if key not in DEFAULTS[kind]:
                 return NotImplemented
             new = args[0]
-            if kind == 'MTLComputePassDescriptor' and key == 'dispatchType':
+            if kind == LAYOUT and key == 'stride':
+                require(0 <= new < 0xffffffff or new == (1 << 64)-1, 'invalid vertex stride')
+            elif kind == 'MTLComputePassDescriptor' and key == 'dispatchType':
                 require(new in (0, 1), 'invalid compute dispatch type')
             elif kind == COMPUTE and key == 'requiredThreadsPerThreadgroup':
                 new = struct.unpack('<3Q', vm.uc.mem_read(new, 24))

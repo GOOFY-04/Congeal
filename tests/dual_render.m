@@ -58,8 +58,45 @@ static int pixelsIndirect(id<MTLDevice> device, id<MTLRenderCommandEncoder> enc)
     return 0;
 }
 
+// Four strips, six rows each with two untouched rows between them. Poison
+// the padding so the stride, bind offset and index all affect the image.
+static void strip(float *xy, unsigned step, unsigned index) {
+    const float top = 1.f - (float)index * 0.5f;
+    for (unsigned i = 0; i < 4; ++i) {
+        xy[i*step] = i & 1 ? 1.f : -1.f;
+        xy[i*step+1] = top - (i & 2 ? 0.375f : 0);
+    }
+}
+
+static int pixelsStrided(id<MTLDevice> device, id<MTLRenderCommandEncoder> enc) API_AVAILABLE(macos(14.0)) {
+    float table[64], inlineXY[20];
+    for (int i = 0; i < 64; ++i) table[i] = 9.f;
+    for (int i = 0; i < 20; ++i) inlineXY[i] = 9.f;
+    strip(table+4, 3, 0);
+    strip(table+16, 4, 1);
+    strip(inlineXY, 5, 2);
+    strip(table+32, 6, 3);
+    id<MTLBuffer> buffer = [device newBufferWithBytes:table length:sizeof table
+                                              options:MTLResourceStorageModeShared];
+    if (!buffer) return 18;
+    [enc setVertexBuffer:buffer offset:16 attributeStride:12 atIndex:1];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:2];
+    [enc setVertexBufferOffset:64 attributeStride:16 atIndex:1];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:2];
+    [enc setVertexBytes:inlineXY length:sizeof inlineXY attributeStride:20 atIndex:1];
+    for (int i = 0; i < 20; ++i) inlineXY[i] = -7.f;
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:2];
+    id<MTLBuffer> buffers[] = {nil, buffer};
+    const NSUInteger offsets[] = {0, 128}, strides[] = {MTLAttributeStrideStatic, 24};
+    [enc setVertexBuffers:buffers offsets:offsets attributeStrides:strides withRange:NSMakeRange(0, 2)];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:2];
+    [buffer release];
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const int indirect = argc == 2 && argv[1][0] == 'i';
+    const int strided = argc == 2 && argv[1][0] == 's';
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) return 10;
@@ -79,7 +116,7 @@ int main(int argc, char **argv) {
         MTLVertexDescriptor *layout = [MTLVertexDescriptor vertexDescriptor];
         layout.attributes[2].format = MTLVertexFormatFloat2;
         layout.attributes[2].bufferIndex = 1;
-        layout.layouts[1].stride = 8;
+        layout.layouts[1].stride = strided ? MTLBufferLayoutStrideDynamic : 8;
         MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
         desc.vertexFunction = vertex;
         desc.fragmentFunction = fragment;
@@ -104,7 +141,12 @@ int main(int argc, char **argv) {
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
         const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
         [enc setRenderPipelineState:state];
-        if (indirect) {
+        if (strided) {
+            if (@available(macOS 14.0, *)) {
+                int status = pixelsStrided(device, enc);
+                if (status) return status;
+            } else return 19;
+        } else if (indirect) {
             int status = pixelsIndirect(device, enc);
             if (status) return status;
         } else {

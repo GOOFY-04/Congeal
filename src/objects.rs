@@ -394,7 +394,8 @@ impl Graphics {
         }
         for (i, &[stride, step, rate]) in self.layout.iter().enumerate() {
             if stride != 0 {
-                let mut l = pipe::VertexBufferLayoutDescriptor::new(Some(stride));
+                let mut l =
+                    pipe::VertexBufferLayoutDescriptor::new((stride != u32::MAX).then_some(stride));
                 l.step_function = step.try_into().map_err(describe)?;
                 l.step_rate = rate;
                 v.layouts.insert(i as u32, l);

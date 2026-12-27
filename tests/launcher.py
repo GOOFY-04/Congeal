@@ -2100,6 +2100,43 @@ class BindingRangeTests(unittest.TestCase):
         self.assertFalse(self.state['uniforms'])
         self.enc.send(20, 'setVertexBufferOffset:atIndex:', (12, 7))
 
+    def test_dynamic_strides_use_vertex_slots_and_validate_whole_range(self):
+        from encoder_abi import STRIDED_RANGE, STRIDED
+        from metal_selectors import supports
+        self.enc.vm.objects[20] = ('MTLRenderCommandEncoder', 10, 1)
+        send = self.enc.send
+        for op in (*STRIDED, STRIDED_RANGE):
+            self.assertTrue(supports(self.enc.vm, 'MTLRenderCommandEncoder', 10, op))
+            self.assertFalse(supports(self.enc.vm, 'MTLComputeCommandEncoder', 10, op))
+        self.assertEqual(send(20, STRIDED_RANGE, (0, 0, 0, 31, 0)), 0)
+        sentinel = (1 << 64)-1
+        self.data[96] = struct.pack('<3Q', 20, sentinel, 24)
+        for args in [(32, 64, 0, 2, 3), (32, 64, sentinel, 2, 3), (32, 64, 96, 29, 3)]:
+            with self.assertRaises(ValueError):
+                send(20, STRIDED_RANGE, args)
+        self.resources[5]['length'] = 32
+        with self.assertRaisesRegex(ValueError, 'offset'):
+            send(20, STRIDED_RANGE, (32, 64, 96, 5, 3))
+        self.assertEqual((self.state['records'], self.refs), ([], []))
+        self.resources[5]['length'] = 64
+        send(20, STRIDED_RANGE, (32, 64, 96, 5, 3))
+        send(20, 'setVertexBufferOffset:attributeStride:atIndex:', (8, 16, 7))
+        self.assertEqual([(r.op, r.slot, r.a, r.args[0], r.args[1]) for r in self.state['records']],
+                         [(58, 5, 104, 16, 20), (23, 6, None, 0, 0), (58, 7, 105, 32, 24),
+                          (60, 7, None, 8, 16)])
+        self.assertEqual(self.refs, [(4, 1), (5, 1)])
+        send(20, 'setVertexBytes:length:attributeStride:atIndex:', (64, 8, 12, 7))
+        self.data[64] = bytes(8)
+        self.assertEqual(self.state['uniforms'][(24, 7)], struct.pack('<Q', 16))
+        r = self.state['records'][-1]
+        self.assertEqual((r.op, r.slot, r.args[1], r.length), (59, 7, 12, 8))
+        with self.assertRaisesRegex(ValueError, 'offset'):
+            send(20, 'setVertexBufferOffset:attributeStride:atIndex:', (0, 8, 7))
+        send(20, 'setVertexBuffer:offset:attributeStride:atIndex:', (5, 0, 0, 7))
+        self.assertEqual(self.state['uniforms'], {})
+        self.assertEqual(self.state['records'][-1].args[1], 0)
+        self.assertEqual(self.refs, [(4, 1), (5, 1)])
+
     def test_invalid_range_fails_before_binding(self):
         buffers = 'setBuffers:offsets:withRange:'
         self.assertEqual(self.enc.send(20, buffers, (0, 0, 31, 0)), 0)
@@ -2133,6 +2170,22 @@ class CommandQueueTests(unittest.TestCase):
                                   ref=lambda p, d: self.refs.append((p,d)) or p, extension=None,
                                   objc=SimpleNamespace(owned_arrays={}), metal_abi=SimpleNamespace(lib=None))
         self.enc = EncoderABI(self.vm)
+
+    def test_dynamic_vertex_stride_uses_64_bit_guest_sentinel(self):
+        from pipeline_abi import DEFAULTS, VERTEX
+        p = PipelineABI(self.vm)
+        vertex = self.vm.obj(VERTEX, DEFAULTS[VERTEX].copy())
+        array = p.send(vertex, 'layouts', ())
+        layout = p.send(array, 'objectAtIndexedSubscript:', (4,))
+        for stride in (8, (1 << 64)-1, 12):
+            p.send(layout, 'setStride:', (stride,))
+            self.assertEqual(p.send(layout, 'stride', ()), stride)
+            g, _, _ = p._graphics(dict(vertexDescriptor=vertex))
+            self.assertEqual(g.layouts[4][:], [stride & 0xffffffff, 1, 1])
+        for bad in (0xffffffff, 1 << 32, (1 << 64)-2):
+            with self.assertRaisesRegex(ValueError, 'stride'):
+                p.send(layout, 'setStride:', (bad,))
+        self.assertEqual(p.send(layout, 'stride', ()), 12)
 
     def test_compute_dispatch_type_lifetime_and_barriers(self):
         from metal_selectors import METHODS

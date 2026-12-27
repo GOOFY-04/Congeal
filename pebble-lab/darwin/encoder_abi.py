@@ -50,6 +50,12 @@ BINDINGS = {
 BYTES = {'setVertexBytes:length:atIndex:': 24, 'setFragmentBytes:length:atIndex:': 29}
 BUFFERS = {'setVertexBuffer:offset:atIndex:': 23, 'setFragmentBuffer:offset:atIndex:': 28}
 OFFSETS = {'setVertexBufferOffset:atIndex:': 25, 'setFragmentBufferOffset:atIndex:': 30}
+STRIDED = {
+    'setVertexBuffer:offset:attributeStride:atIndex:': ('setVertexBuffer:offset:atIndex:', 58),
+    'setVertexBytes:length:attributeStride:atIndex:': ('setVertexBytes:length:atIndex:', 59),
+    'setVertexBufferOffset:attributeStride:atIndex:': ('setVertexBufferOffset:atIndex:', 60),
+}
+STRIDED_RANGE = 'setVertexBuffers:offsets:attributeStrides:withRange:'
 BINDING_RANGES = {
     f'set{stage}{plural}': (f'set{stage}{individual}', kind, limit, stage == '')
     for stage in ('', 'Vertex', 'Fragment')
@@ -59,6 +65,7 @@ BINDING_RANGES = {
         ('SamplerStates:withRange:', 'SamplerState:atIndex:', 'MTLSamplerState', 16),
     )
 }
+BINDING_RANGES[STRIDED_RANGE] = ('setVertexBuffer:offset:atIndex:', 'MTLBuffer', 31, False)
 EXTRA_STAGES = {
     f'set{stage}{binding}': (stage, kind)
     for stage in ('Object', 'Mesh')
@@ -510,13 +517,16 @@ class EncoderABI:
         if kernel != compute:
             return NotImplemented
         buffer = kind == 'MTLBuffer'
-        start, count = args[2:4] if buffer else args[1:3]
+        strided = op == STRIDED_RANGE
+        at = 3 if strided else 2 if buffer else 1
+        start, count = args[at:at+2]
         require(start <= limit and count <= limit-start and len(state['records'])+count <= 65536,
                 'invalid binding range')
         if not count:
             return 0
         pointers = self._array(args[0], count)
         offsets = self._array(args[1], count) if buffer else (0,)*count
+        strides = self._array(args[2], count) if strided else None
         # Validate and copy the entire guest array before retaining anything.
         for ptr, offset in zip(pointers, offsets):
             if ptr:
@@ -526,7 +536,11 @@ class EncoderABI:
         encode = self._compute if compute else self._encode
         for slot, (ptr, offset) in enumerate(zip(pointers, offsets), start):
             values = (ptr, offset if ptr else 0, slot) if buffer else (ptr, slot)
-            encode(cmd, state, single, values)
+            if strides is not None and strides[slot-start] != (1 << 64)-1:
+                encode(cmd, state, 'setVertexBuffer:offset:attributeStride:atIndex:',
+                       (*values[:2], strides[slot-start], slot))
+            else:
+                encode(cmd, state, single, values)
         return 0
 
     def _compute(self,cmd,state,op,args):
@@ -707,6 +721,14 @@ class EncoderABI:
             cull = op == 'setCullMode:'
             require(args[0] <= (2 if cull else 1), 'invalid raster state')
             records.append(Record(op=35 if cull else 36, slot=args[0]))
+        elif op in STRIDED:
+            # Preserve the regular slot, lifetime and copy checks. Only the
+            # emitted command and its stride differ from an ordinary bind.
+            basic, code = STRIDED[op]
+            n = 1 if basic in OFFSETS else 2
+            self._encode(cmd, state, basic, (*args[:n], args[n+1]))
+            records[-1].op = code
+            records[-1].args[1] = args[n]
         elif op in BYTES:
             src, n, slot = args[:3]
             require(src and 0 < n <= 4096 and slot < 31, 'invalid inline shader arguments')

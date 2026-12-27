@@ -602,13 +602,31 @@ void CommandBuffer::waitUntilScheduled() {
     if (!rm_wait(p->cmd.get(), true))
         throw std::runtime_error(rm_last_error());
 }
+void RenderCommandEncoder::setVertexBuffers(Buffer *const *buffers, const UInteger *offsets,
+                                            const UInteger *strides, NS::Range range) {
+    if (range.location > 31 || range.length > 31 - range.location ||
+        (range.length && (!buffers || !offsets || !strides)))
+        throw std::invalid_argument("invalid vertex buffer range");
+    for (UInteger j = 0; j < range.length; ++j) {
+        const UInteger i = range.location + j;
+        const UInteger offset = buffers[j] ? offsets[j] : 0;
+        if (strides[j] == AttributeStrideStatic)
+            setVertexBuffer(buffers[j], offset, i);
+        else
+            setVertexBuffer(buffers[j], offset, strides[j], i);
+    }
+}
 void CommandEncoder::bytes(RMOp op, const void *src, UInteger n, UInteger slot) {
+    bytes(op, src, n, slot, 0);
+}
+void CommandEncoder::bytes(RMOp op, const void *src, UInteger n, UInteger slot, UInteger stride) {
     if (!src || !n || n > 4096)
         throw std::invalid_argument("setBytes accepts 1..4096 bytes");
     auto copy = std::make_unique<uint8_t[]>(n);
     std::memcpy(copy.get(), src, n);
     owner_->p->inlineData.push_back(std::move(copy));
     auto &r = emit(op, nullptr, nullptr, slot);
+    r.args[1] = stride;
     r.data = owner_->p->inlineData.back().get();
     r.len = n;
 }

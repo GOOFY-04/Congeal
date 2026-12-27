@@ -83,6 +83,24 @@ g++.exe -std=c++17 -O2 -Iinclude tests/multisample.cpp dist/lib/libReverseMolten
 ./dist/bin/multisample.exe 4060
 ```
 
+## Dynamic vertex strides
+
+Call `layout->setStride(MTL::BufferLayoutStrideDynamic)` before building the pipeline. Supply the stride in bytes when binding vertex data. The extra argument precedes the slot number. An array may include `MTL::AttributeStrideStatic` for a slot without a dynamic layout.
+
+```cpp
+encoder->setVertexBuffer(vertices, 16, 12, 1);
+encoder->drawPrimitives(MTL::PrimitiveTypeTriangleStrip, 0, 4);
+encoder->setVertexBufferOffset(64, 16, 1);
+encoder->drawPrimitives(MTL::PrimitiveTypeTriangleStrip, 0, 4);
+```
+
+The [C++ test](https://github.com/GOOFY-04/Congeal/blob/main/tests/vertex_strides.cpp) also uses the stride overloads of `setVertexBytes` and `setVertexBuffers`. It checks descriptor lifetime, copied bytes, rejected ranges and 2,048 pixels. Both MinGW and MSVC passed on NVIDIA and Intel.
+
+```powershell
+g++.exe -std=c++17 -O2 -Idist/include tests/vertex_strides.cpp dist/lib/libReverseMoltenCpp.a dist/lib/libreverse_molten.dll.a -static -o dist/bin/vertex_strides.exe
+./dist/bin/vertex_strides.exe 4060
+```
+
 ## Raster state and depth tests
 
 Set the depth and stencil pixel formats on the pipeline before creating it. For stencil tests, bind the same private `PixelFormatDepth32Float_Stencil8` texture, mip and slice on both pass attachments. Depth alone can use `PixelFormatDepth32Float`. Configure clear, load and store actions on each attachment separately. Set the viewport before drawing.

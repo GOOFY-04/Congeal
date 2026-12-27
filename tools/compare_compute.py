@@ -45,8 +45,9 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def native(host, timeout, msl3=False, *, render=False, indirect=False):
-    require(not indirect or (render and not msl3), 'unexpected indirect fixture')
+def native(host, timeout, msl3=False, *, render=False, indirect=False, strided=False):
+    require(not (indirect or strided) or (render and not msl3 and not (indirect and strided)),
+            'unexpected render fixture')
     require(isinstance(host, str) and re.fullmatch(
         r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,126}(@[A-Za-z0-9][A-Za-z0-9_.-]{0,252})?', host),
         'use a trusted SSH alias or user@host')
@@ -55,7 +56,7 @@ def native(host, timeout, msl3=False, *, render=False, indirect=False):
     # Use one fixed remote file name and command for both in-tree probes.
     cmd = ['ssh', '-T', '-C', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
            '-o', 'ConnectTimeout=15', '-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no',
-           '--', host, 'bash -c ' + shlex.quote(REMOTE) + ' congeal' + (' i' if indirect else ' 3' if msl3 else '')]
+           '--', host, 'bash -c ' + shlex.quote(REMOTE) + ' congeal' + (' i' if indirect else ' s' if strided else ' 3' if msl3 else '')]
     proc = subprocess.run(cmd, input=source, capture_output=True, timeout=timeout)
     if proc.returncode:
         stage = re.search(rb'(?m)^FAIL (compiler|guest-\d+)$', proc.stderr)

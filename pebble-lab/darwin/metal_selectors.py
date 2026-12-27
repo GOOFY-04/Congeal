@@ -5,7 +5,7 @@ and the values of hardware capability queries. Never try a send as a probe.
 """
 from encoder_abi import (BINDINGS, BINDING_RANGES, BUFFERS, BYTES, CMD, COMMAND_TIMES,
                          COMPUTE, DEBUG_GROUPS, ENC, ENCODER_MARKERS, INDEXED, INDEXED_INDIRECT,
-                         INDIRECT, OFFSETS, PASS_FENCES, RENDER_FENCES, PASS, COLOR, DEPTH, STENCIL)
+                         INDIRECT, OFFSETS, PASS_FENCES, RENDER_FENCES, PASS, COLOR, DEPTH, STENCIL, STRIDED)
 from metal_abi import (BLIT, COPY_ALL, COPY_IMAGE, COPY_RANGE, DOWNLOAD, UPLOAD,
                        TEXTURE_DEFAULTS, TEXTURE_SETTERS)
 from metal_device import ZERO_QUERIES
@@ -75,7 +75,7 @@ METHODS = {
         setFrontFacingWinding: drawPrimitives:vertexStart:vertexCount:
         drawPrimitives:vertexStart:vertexCount:instanceCount:
         drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:
-    """.split()).union(BINDINGS, BUFFERS, BYTES, OFFSETS, {
+    """.split()).union(BINDINGS, BUFFERS, BYTES, OFFSETS, STRIDED, {
         INDIRECT, INDEXED_INDIRECT, INDEXED, INDEXED + 'instanceCount:',
         INDEXED + 'instanceCount:baseVertex:baseInstance:'}),
     BLIT: {UPLOAD, COPY_IMAGE, DOWNLOAD, COPY_ALL, COPY_RANGE, UPLOAD+'options:', DOWNLOAD+'options:',

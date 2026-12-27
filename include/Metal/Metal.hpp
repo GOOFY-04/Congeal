@@ -518,12 +518,19 @@ class VertexAttributeDescriptor {
     void setOffset(UInteger v) { off_ = detail::small(v); }
     void setBufferIndex(UInteger v) { binding_ = detail::small(v); }
 };
+inline constexpr UInteger BufferLayoutStrideDynamic = std::numeric_limits<UInteger>::max();
+inline constexpr UInteger AttributeStrideStatic = std::numeric_limits<UInteger>::max();
 class VertexBufferLayoutDescriptor {
     friend class Device;
     uint32_t stride_{}, step_{1}, rate_{1};
 
   public:
-    void setStride(UInteger v) { stride_ = detail::small(v); }
+    void setStride(UInteger v) {
+        if (v == UINT32_MAX)
+            throw std::out_of_range("reserved vertex stride");
+        stride_ = v == BufferLayoutStrideDynamic ? UINT32_MAX : detail::small(v);
+    }
+    UInteger stride() const { return stride_ == UINT32_MAX ? BufferLayoutStrideDynamic : stride_; }
     void setStepFunction(VertexStepFunction v) { step_ = v; }
     void setStepRate(UInteger v) { rate_ = detail::small(v); }
 };

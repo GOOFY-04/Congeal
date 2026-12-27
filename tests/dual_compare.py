@@ -30,6 +30,19 @@ class RenderChecks(unittest.TestCase):
         self.assertEqual(current[1::4], (bytes(32)+bytes([255])*32)*32)
         self.assertEqual(current[3::4], bytes([255])*1024+bytes(1024))
 
+    def test_dynamic_vertex_strips(self):
+        for version in (False, True):
+            image = render.reference(version, strided=True)
+            regular = render.reference(version)
+            for i in range(4):
+                region = image[i*2048:(i+1)*2048]
+                self.assertEqual(region[:1536], regular[i*2048:i*2048+1536])
+                self.assertEqual(region[1536:], bytes((0, 255, 255, 255))*128)
+        with self.assertRaises(ValueError):
+            compute.native('local', 1, strided=True)
+        with self.assertRaises(ValueError):
+            compute.native('local', 1, render=True, strided=True, indirect=True)
+
     def test_indexed_and_plain_gaps(self):
         old, current = (render.reference(mode, True) for mode in (False, True))
         left = set(range(2, 1024, 7))
