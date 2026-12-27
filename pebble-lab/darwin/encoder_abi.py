@@ -565,19 +565,20 @@ class EncoderABI:
             record.args[0]=off
             state['computeBindings'][slot]=record
             records.append(record)
-            if buf and (gate := getattr(vm, 'native_gate', None)):
-                gate.capture_binding(cmd, state, op, buf, desc['length'])
+            if gate := getattr(vm, 'native_gate', None):
+                gate.capture_compute(cmd, state, op, buf, slot)
             return 0
         def resource(ptr,kind):
             require(vm.handle(ptr,kind)['device']==state['device'],'cross-device compute binding')
             self._hold(cmd,ptr)
             return ptr
+        token = binding_slot = 0
         def triple(p):return struct.unpack('<3Q',vm.uc.mem_read(p,24))
         if op=='endEncoding':
             record=Record(op=4)
             state['encoder']=0
         elif op=='setComputePipelineState:':
-            state['pipeline']=resource(args[0],'MTLComputePipelineState')
+            token=state['pipeline']=resource(args[0],'MTLComputePipelineState')
             record=Record(op=11,a=vm.pipeline.compute[args[0]])
         elif op in ('useResource:usage:', 'useResources:count:usage:'):
             if op == 'useResource:usage:':
@@ -604,6 +605,7 @@ class EncoderABI:
             updated=Record(op=12,slot=slot,a=vm.metal_abi.buffers[buf]['handle'])
             updated.args[0]=off
             state['computeBindings'][slot]=updated
+            token, binding_slot = buf, slot
         elif op=='setBytes:length:atIndex:':
             p,n,slot=args[:3]
             require(p and 0<n<=4096 and slot<31,'inline compute data')
@@ -622,6 +624,7 @@ class EncoderABI:
                 resource(ptr,'MTLTexture' if tex else 'MTLSamplerState')
                 native=vm.metal_abi.textures[ptr] if tex else vm.pipeline.native(ptr)
             record=Record(op=15 if tex else 16,slot=slot,a=native)
+            token = ptr
         elif op=='setThreadgroupMemoryLength:atIndex:':
             state['indirectUnsupportedBindings']=True
             require(args[1]<31,'threadgroup memory slot')
@@ -637,6 +640,7 @@ class EncoderABI:
             resource(buf,'MTLBuffer')
             require(state['pipeline'] and off%4==0 and off+12<=vm.objects[buf][1]['length'],
                     'invalid indirect compute arguments')
+            token = buf
             record=Record(op=20,a=vm.metal_abi.buffers[buf]['handle'])
             record.args[0]=off
             record.args[1:4]=triple(threads)
@@ -657,6 +661,8 @@ class EncoderABI:
             record = Record(op=21)
         else:return NotImplemented
         records.append(record)
+        if gate := getattr(vm, 'native_gate', None):
+            gate.capture_compute(cmd, state, op, token, binding_slot)
         return 0
 
     def _encode(self, cmd, state, op, args):

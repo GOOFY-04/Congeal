@@ -166,6 +166,8 @@ def counters(vm):
         nativeStrongStores=vm.native_gate.ownership_counts()[2] if vm.native_gate else 0,
         batchedIndirectDraws=vm.native_gate.render_calls if vm.native_gate else 0,
         batchedComputeBindings=vm.native_gate.binding_calls if vm.native_gate else 0,
+        batchedComputeDispatches=vm.native_gate.dispatch_calls if vm.native_gate else 0,
+        batchedComputeBarriers=vm.native_gate.barrier_calls if vm.native_gate else 0,
         **host_counters(vm), **submission_times(enc),
         queryMPS=vm.events['MPSSupportsMTLDevice'],
         computeEncoders=sum(vm.events['msg.' + name] for name in (

@@ -21,7 +21,7 @@ def fixture(native=True, retained=True, resources=False):
     vm.swift = {}
     vm.objc = registry = ObjCRegistry.__new__(ObjCRegistry)
     registry.vm, registry.registered, registry.records, registry.classes = vm, True, {}, {}
-    registry._selector_names, registry._implementations = SELECTORS.copy(), {}
+    registry._selector_names, registry._implementations, registry.selectors = SELECTORS.copy(), {}, {}
     vm.metal_functions = {7: 'vertex', 8: 'fragment'}
     state = dict(device=1, encoder=RECEIVER, pipeline=PIPELINE, retainedReferences=int(retained),
                  records=[], draws=[], uniforms={}, buffers={})
@@ -100,7 +100,120 @@ def compute_fixture(native=True, retained=True):
     return vm, state
 
 
+# Exercise the same SVC path with combinations of operations. The synthetic
+# inputs include full 64-bit MTLSize values, reused offsets and multiple holds.
+PIPE_A, PIPE_B, TEX, SAMP = 0x1100, 0x1120, 0x1140, 0x1160
+GRID, LANES, LIST = 0x1200, 0x1220, 0x1240
+SET_PIPE, SET_TEX, SET_SAMP, GROUPS, THREADS, INDIRECT_GRID, BARRIER, SCOPE = range(303, 311)
+MIXED = ((SET_PIPE, PIPE_A), FIRST, SECOND, (UPDATE_COMPUTE, 16, 3),
+         (SET_TEX, TEX, 4), (SET_SAMP, SAMP, 3), (GROUPS, GRID, LANES),
+         (BARRIER, LIST, 3), (SET_PIPE, PIPE_B), (INDIRECT_GRID, BUF_A, 8, LANES),
+         (SCOPE, 2), (THREADS, GRID, LANES))
+
+
+def mixed_fixture(native=True, retained=True):
+    import struct
+    from native_gate import COMPUTE_OPS
+    vm, state = compute_fixture(native, retained)
+    vm.objc._selector_names.update(dict(enumerate(COMPUTE_OPS, BIND_COMPUTE)))
+    vm.uc.mem_map(0x1000, 4096, 3)
+    vm.uc.mem_write(GRID, struct.pack('<3Q', 2**34+1, 2, 1))
+    vm.uc.mem_write(LANES, struct.pack('<3Q', 4, 2, 1))
+    vm.uc.mem_write(LIST, struct.pack('<4Q', BUF_A, BUF_B, TEX, SAMP))
+    vm.scheduler.current.stack = 0x1000
+    vm.scheduler.current.size = 4096
+    vm.metal_abi.textures = {TEX: 0x11110000}
+    vm.pipeline = SimpleNamespace(compute={PIPE_A: 0x11112222, PIPE_B: 0x22223333}, native=lambda ptr: ptr+500)
+    for token, kind in ((PIPE_A, 'MTLComputePipelineState'), (PIPE_B, 'MTLComputePipelineState'),
+                        (TEX, 'MTLTexture'), (SAMP, 'MTLSamplerState')):
+        vm.alloc = lambda n: token
+        vm.obj(kind, dict(device=1))
+    return vm, state
+
+
 class ComputeImports(unittest.TestCase):
+    def test_mixed_compute_runs_match_ordinary_messages(self):
+        for retained in (True, False):
+            vm, state = mixed_fixture(retained=retained)
+            checked, control = mixed_fixture(False, retained=retained)
+            for n in (1, 2, 95):
+                self.assertEqual(invoke(vm, MIXED, n, step=4), invoke(checked, MIXED, n, step=4))
+                self.assertEqual(snapshot(vm, state), snapshot(checked, control))
+                self.assertEqual(state['pipeline'], PIPE_B)
+                self.assertTrue(state['indirectUnsupportedBindings'])
+                self.assertEqual(state['records'][-1].args[:6], [2**34+1, 2, 1, 4, 2, 1])
+                self.assertEqual(list(vm.recent), ['msg '+op+' '+hex(RECEIVER)
+                                                   for op in list(checked.last_selectors)[-18:]])
+                self.assertEqual(bytes(state['computeBindings'][3]), bytes(control['computeBindings'][3]))
+            gate = vm.native_gate
+            self.assertIsNone(gate.binding_context)
+            self.assertEqual(gate.objc_calls, len(MIXED)*98)
+            if retained:
+                self.assertGreater(gate.binding_calls, 540)
+                self.assertGreater(gate.dispatch_calls, 230)
+                self.assertGreater(gate.barrier_calls, 160)
+                self.assertLessEqual(gate.state.inline_calls, gate.binding_calls + gate.barrier_calls)
+            else:
+                self.assertEqual((gate.binding_calls, gate.dispatch_calls, gate.barrier_calls), (0, 0, 0))
+
+    def test_mixed_compute_stops_exactly_at_invalid_call(self):
+        for bad, msg in (((INDIRECT_GRID, BUF_A, 2, LANES), 'invalid indirect compute'),
+                         ((INDIRECT_GRID, BUF_A, (1 << 64)-4, LANES), 'invalid indirect compute'),
+                         ((SET_TEX, TEX, 128), 'compute binding index'),
+                         ((SET_SAMP, SAMP, 16), 'compute binding index'),
+                         ((SET_TEX, SAMP, 0), 'wrong receiver'),
+                         ((SET_PIPE, TEX), 'wrong receiver'),
+                         ((BARRIER, LIST, 4), 'invalid compute barrier resource'),
+                         ((BARRIER, LIST, 0), 'invalid compute barrier list'),
+                         ((SCOPE, 4), 'invalid compute barrier scope'),
+                         ((UPDATE_COMPUTE, 4096, 3), 'compute buffer offset')):
+            vm, state = mixed_fixture()
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, msg):
+                invoke(vm, MIXED*2+(bad, FIRST))
+            self.assertEqual(len(state['records']), len(MIXED)*2)
+            self.assertEqual(vm.events['objc_msgSend'], len(MIXED)*2+1)
+            self.assertIsNone(vm.native_gate.binding_context)
+            self.assertGreater(vm.native_gate.dispatch_calls, 0)
+
+    def test_mixed_compute_never_reuses_overwritten_slot_or_stale_pipeline(self):
+        vm, state = mixed_fixture()
+        invoke(vm, MIXED)
+        with self.assertRaisesRegex(ValueError, 'compute buffer offset'):
+            invoke(vm, ((BIND_COMPUTE, 0, 0, 3), FIRST, (UPDATE_COMPUTE, 8, 3)))
+        state['pipeline'] = 0
+        with self.assertRaisesRegex(ValueError, 'missing compute pipeline'):
+            invoke(vm, (FIRST, (GROUPS, GRID, LANES)))
+        vm.objc.classes[COMPUTE] = 501
+        vm.objc._implementations[501, 'setComputePipelineState:'] = CODE+64
+        self.assertEqual(invoke(vm, (FIRST, (SET_PIPE, PIPE_A)), 5), 5*(RECEIVER+7))
+        self.assertEqual(state['pipeline'], 0)
+
+    def test_mixed_dispatch_copies_before_guest_reuses_memory(self):
+        import struct
+        vm, state = mixed_fixture()
+        invoke(vm, MIXED)
+        before = vm.native_gate.dispatch_calls
+        # Set a pipeline, dispatch, overwrite grid.width, then dispatch again
+        # in the same slice. A deferred read would see only the second size.
+        words = []
+        def send(*args):
+            words.extend(0xD2800000 | (v << 5) | i for i, v in enumerate((RECEIVER, *args)))
+            words.append(0xD63F02C0)
+        send(SET_PIPE, PIPE_A)
+        send(GROUPS, GRID, LANES)
+        words.extend((0xD2800008 | (GRID << 5), 0xD2800009 | (17 << 5), 0xF9000109))
+        send(GROUPS, GRID, LANES)
+        vm.code(2048, *words, 0xD65F0300)
+        vm.uc.reg_write_batch([(X0+22, vm.stubs['_objc_msgSend']), (X0+24, RETURN)])
+        vm.scheduler.run(CODE+2048, RETURN, 60_000_000)
+        self.assertEqual(vm.native_gate.dispatch_calls, before+2)
+        self.assertEqual([r.args[0] for r in state['records'][-2:]], [2**34+1, 17])
+        # An array outside the stack must go through the regular VM.
+        vm.uc.mem_write(LEFT, struct.pack('<3Q', 12, 1, 1))
+        invoke(vm, ((SET_PIPE, PIPE_A), (GROUPS, LEFT, LANES)))
+        self.assertEqual(vm.native_gate.dispatch_calls, before+2)
+        self.assertEqual(state['records'][-1].args[:3], [12, 1, 1])
+
     def test_bindings_match_ordinary_imports_across_runs(self):
         vm, state = compute_fixture()
         checked, control = compute_fixture(False)

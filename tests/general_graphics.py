@@ -85,6 +85,9 @@ def phase_counts(summary, worker):
     keys = PHASE_COUNTERS
     if any('drawableReadbackNanoseconds' in mark for mark in (start, first, end, worker)):
         keys += ('drawableReadbackNanoseconds',)
+    extra = ('batchedComputeDispatches', 'batchedComputeBarriers')
+    if any(k in mark for k in extra for mark in (start, first, end, worker)):
+        keys += extra
     for k in keys:
         a, b, c, d = (mark.get(k) for mark in (start, first, end, worker))
         check(all(type(v) is int for v in (a, b, c, d)) and 0 <= a <= b <= c <= d,
@@ -133,7 +136,9 @@ class Evidence:
         vm, gate = enc.vm, enc.vm.native_gate
         return dict(hostThreadNanoseconds=host_counters(vm)['hostThreadNanoseconds'],
                     guestBlockVisits=vm.extension.threads.block_visits,
-                    batchedComputeBindings=gate.binding_calls if gate else 0, **submission_times(enc),
+                    batchedComputeBindings=gate.binding_calls if gate else 0,
+                    batchedComputeDispatches=gate.dispatch_calls if gate else 0,
+                    batchedComputeBarriers=gate.barrier_calls if gate else 0, **submission_times(enc),
                     batchedIndirectDraws=gate.render_calls if gate else 0,
                     submissions=enc.submissions, backendBatches=enc.vulkan_submissions,
                     gpuTimedBatches=enc.gpu_timed_batches, gpuNanoseconds=enc.gpu_nanoseconds,
@@ -338,6 +343,8 @@ def verify_saved(opts):
         prev = mark
     work = scene_work(summary)
     work.update(phase_counts(summary, worker))
+    check(work.get('batchedComputeBarriers', 0) <= work['computeBarriers']
+          and work.get('batchedComputeDispatches', 0) <= work['dispatches'], 'inconsistent compute batches')
     work.update(validation_counts(summary, getattr(opts, 'native_pixel_stats', False)))
     if any('batchedIndirectDraws' in mark for mark in (start, finish, worker)):
         start_n, end_n, total = [mark.get('batchedIndirectDraws') for mark in (start, finish, worker)]

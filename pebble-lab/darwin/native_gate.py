@@ -56,19 +56,29 @@ class DrawRun(ct.Structure):
 
 
 MAX_BINDINGS = 64
+# Keep this order identical to the private enum in guest_gate.c.
+COMPUTE_OPS = ('setBuffer:offset:atIndex:', 'setBufferOffset:atIndex:', 'setComputePipelineState:',
+               'setTexture:atIndex:', 'setSamplerState:atIndex:', 'dispatchThreadgroups:threadsPerThreadgroup:',
+               'dispatchThreads:threadsPerThreadgroup:',
+               'dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:',
+               'memoryBarrierWithResources:count:', 'memoryBarrierWithScope:')
+COMPUTE_INDEX = {name: i for i, name in enumerate(COMPUTE_OPS)}
+BUFFER, OFFSET, PIPELINE, TEXTURE, SAMPLER, GROUPS, THREADS, INDIRECT, BARRIER, SCOPE = range(10)
 
 
 class BindingRun(ct.Structure):
-    _fields_ = [('receiver', Q), ('selector', Q), ('epoch', Q), ('items', Q * (MAX_BINDINGS * 3)),
-                ('used', U), ('limit', U), ('index', U)]
+    _fields_ = [('receiver', Q), ('epoch', Q), ('selectors', Q * len(COMPUTE_OPS)), ('buffers', Q * 31),
+                ('items', Q * (MAX_BINDINGS * 9)), ('used', U), ('limit', U), ('index', U),
+                ('pipeline', U), ('valid_slots', U)]
 
 
 ARC_SLOTS = 16384
-RESOURCE_KINDS = frozenset(('MTLBuffer', 'MTLTexture', 'MTLSamplerState'))
+RESOURCE_KINDS = {'MTLBuffer': BUFFER, 'MTLTexture': TEXTURE, 'MTLSamplerState': SAMPLER,
+                  'MTLComputePipelineState': PIPELINE}
 
 
 class Owner(ct.Structure):
-    _fields_ = [('token', Q), ('refs', Q), ('binding_epoch', Q), ('length', Q)]
+    _fields_ = [('token', Q), ('refs', Q), ('binding_epoch', Q), ('length', Q), ('binding_kind', Q)]
 
 
 class Ownership(ct.Structure):
@@ -79,7 +89,7 @@ class Ownership(ct.Structure):
         slot = self.slots[(ptr >> 4) & (ARC_SLOTS-1)]
         if slot.token:
             return [kind, data, 1]
-        slot.token, slot.refs = ptr, 1
+        slot.token, slot.refs, slot.binding_kind = ptr, 1, RESOURCE_KINDS[kind]
         return NativeResource(kind, data, slot)
 
 
@@ -136,8 +146,8 @@ class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16464
-                and ct.sizeof(Gate) == 200 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 524360
-                and ct.sizeof(BindingRun) == 1576,
+                and ct.sizeof(Gate) == 200 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 655432
+                and ct.sizeof(BindingRun) == 4976,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
@@ -152,7 +162,7 @@ class NativeGate:
         self.draws = DrawRun()
         self.bindings = BindingRun()
         self.binding_context = None
-        self.binding_epoch = self.binding_calls = 0
+        self.binding_epoch = self.binding_calls = self.dispatch_calls = self.barrier_calls = 0
         self.services = {}
         self.handlers = {}
         self.slots = []
@@ -300,18 +310,20 @@ class NativeGate:
         self.render_calls += count
         self._messages(state, op, count)
 
-    def capture_binding(self, cmd, state, op, buf, length):
-        """Arm a run after the normal send has checked and retained a buffer."""
-        index = self.message_index
-        if index is None or self.ownership is None or not state.get('retainedReferences'):
+    def capture_compute(self, cmd, state, op, token=0, slot=0):
+        """Learn only from a checked send on a retained, host-owned encoder."""
+        index, code = self.message_index, COMPUTE_INDEX.get(op)
+        if (index is None or code is None or self.ownership is None or
+                not state.get('retainedReferences')):
             return
         vm, args, run = self.vm, self.state.args, self.bindings
-        if (cmd in vm.encoder.borrowed or vm.callbacks.deallocators
-                or not vm.objc.registered or vm.objc._selector_names.get(args[1]) != op
-                or args[0] != state['encoder'] or args[2] != buf):
-            return
-        obj = vm.objects[buf]
-        if type(obj) is not NativeResource or obj.slot is None:
+        receiver, selector = args[:2]
+        # A registered guest class could implement just one of the selectors
+        # we are about to combine. In that case resolve *every* send normally.
+        if (cmd in vm.encoder.borrowed or vm.callbacks.deallocators or not vm.objc.registered
+                or receiver != state['encoder'] or receiver in vm.objc.records
+                or 'MTLComputeCommandEncoder' in vm.objc.classes
+                or vm.objc._selector_names.get(selector) != op):
             return
         epoch = state.get('_bindingEpoch')
         if epoch is None:
@@ -319,37 +331,90 @@ class NativeGate:
                 return
             self.binding_epoch += 1
             state['_bindingEpoch'] = epoch = self.binding_epoch
-        # A slot is invalidated on final release. A later command (including
-        # a recycled address) must prove ownership again with a new epoch.
-        obj.slot.binding_epoch, obj.slot.length = epoch, length
-        run.receiver, run.selector, run.index, run.epoch = args[0], args[1], index, epoch
-        self.binding_context = state, op
+        run.valid_slots = 0
+        if token:
+            obj = vm.objects[token]
+            if type(obj) is NativeResource and obj.slot is not None:
+                obj.slot.binding_epoch = epoch
+                if obj.kind == 'MTLBuffer':
+                    obj.slot.length = obj.data['length']
+                    if code in (BUFFER, OFFSET) and slot < 31:
+                        run.buffers[slot] = token
+                        run.valid_slots = 1 << slot
+        # Immutable selectors survive changes of command and encoder. The
+        # slot mask above covers only bindings checked during this run.
+        run.selectors[code] = selector
+        run.receiver, run.index, run.epoch = receiver, index, epoch
+        run.pipeline = int(bool(state['pipeline']))
+        self.binding_context = state
         run.limit = min(MAX_BINDINGS, 65536 - len(state['records']))
 
     def _flush_bindings(self):
-        state, op = self.binding_context
+        state = self.binding_context
         self.binding_context = None
         run = self.bindings
         count = run.used
         run.used = run.limit = 0
         if not count:
             return
-        # Only recorded guest tokens and scalar offsets cross this boundary.
-        # The command holds every resource until completion. Reconstruct the
-        # ordered records and the last binding for offsets and indirect work.
         from metal_abi import Record
-        buffers = self.vm.metal_abi.buffers
+        vm = self.vm
+        buffers = vm.metal_abi.buffers
         append = state['records'].append
         slots, bindings = state['buffers'], state['computeBindings']
-        items = iter(run.items[:count*3])
-        for buf, off, slot in zip(items, items, items):
-            record = Record(op=12, slot=slot, a=buffers[buf]['handle'])
-            record.args[0] = off
-            slots[12, slot] = buf
-            bindings[slot] = record
+        # The host resolves tokens to handles. No guest address or raw pointer
+        # is ever interpreted as a record. The encoder owns the resources.
+        items = run.items[:count*9]
+        codes = items[::9]
+        for start, code in enumerate(codes):
+            i = start*9
+            token, slot = items[i+1], items[i+2]
+            if code in (BUFFER, OFFSET):
+                binding = Record(op=12, slot=slot, a=buffers[token]['handle'])
+                binding.args[0] = items[i+3]
+                bindings[slot] = binding
+                if code == BUFFER:
+                    slots[12, slot] = token
+                    record = binding
+                else:
+                    record = Record(op=14, slot=slot)
+                    record.args[0] = items[i+3]
+            elif code == PIPELINE:
+                state['pipeline'] = token
+                record = Record(op=11, a=vm.pipeline.compute[token])
+            elif code in (TEXTURE, SAMPLER):
+                state['indirectUnsupportedBindings'] = True
+                if code == TEXTURE:
+                    record = Record(op=15, slot=slot, a=vm.metal_abi.textures[token])
+                else:
+                    record = Record(op=16, slot=slot, a=vm.pipeline.native(token))
+            elif code in (GROUPS, THREADS):
+                record = Record(op=19 if code == GROUPS else 18)
+                record.args[:6] = items[i+3:i+9]
+            elif code == INDIRECT:
+                record = Record(op=20, a=buffers[token]['handle'])
+                record.args[:4] = items[i+3:i+7]
+            else:
+                require(code in (BARRIER, SCOPE), 'invalid compute operation')
+                record = Record(op=21)
             append(record)
-        self.binding_calls += count
-        self._messages(state, op, count)
+        dispatches = codes.count(GROUPS) + codes.count(THREADS) + codes.count(INDIRECT)
+        barriers = codes.count(BARRIER) + codes.count(SCOPE)
+        self.dispatch_calls += dispatches
+        self.barrier_calls += barriers
+        self.binding_calls += count - dispatches - barriers
+        if count == 1 or codes.count(codes[0]) == count:
+            self._messages(state, COMPUTE_OPS[codes[0]], count)
+        else:
+            # Preserve selector and diagnostic order across mixed commands.
+            self.objc_calls += count
+            vm.events['objc_msgSend'] += count
+            suffix = ' ' + hex(state['encoder'])
+            for code in codes:
+                op = COMPUTE_OPS[code]
+                vm.events['msg.' + op] += 1
+                vm.last_selectors.append(op)
+                vm.recent.append('msg ' + op + suffix)
 
     def _messages(self, state, op, count):
         vm = self.vm

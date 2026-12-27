@@ -29,7 +29,7 @@ typedef struct {
 // and clears slots. A hash collision never displaces a live object.
 enum { ARC_SLOTS = 16384 };
 typedef struct {
-    uint64_t token, refs, binding_epoch, length;
+    uint64_t token, refs, binding_epoch, length, binding_kind;
 } Owner;
 typedef struct {
     Owner slots[ARC_SLOTS];
@@ -39,14 +39,15 @@ typedef struct {
     int (*store)(void *, uint64_t, const void *, uint64_t);
 } Ownership;
 
-// A binding may reuse an already retained buffer in this command only.
-// Never store a native resource pointer here. Python resolves the token
-// against the command's checked bindings when the run drains.
-enum { MAX_BINDINGS = 64 };
+// A run is armed after an ordinary checked send on a live, retained compute
+// encoder. Selector addresses are frozen by the Objective-C registry. Unseen
+// selectors, new resources and any uncertain arguments return to the VM.
+enum { MAX_BINDINGS = 64, SLOTS = 31, MAX_BARRIER = 32 };
+enum { BUFFER, OFFSET, PIPELINE, TEXTURE, SAMPLER, GROUPS, THREADS, INDIRECT, BARRIER, SCOPE, OPS };
 typedef struct {
-    uint64_t receiver, selector, epoch;
-    uint64_t items[MAX_BINDINGS][3];
-    uint32_t used, limit, index;
+    uint64_t receiver, epoch, selectors[OPS], buffers[SLOTS];
+    uint64_t items[MAX_BINDINGS][9]; // operation, token, slot, offset or MTLSize values
+    uint32_t used, limit, index, pipeline, valid_slots;
 } BindingRun;
 
 typedef struct {
@@ -70,8 +71,8 @@ typedef struct {
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16464, "draw run ABI mismatch");
-_Static_assert(sizeof(BindingRun) == 1576, "binding run ABI mismatch");
-_Static_assert(sizeof(Ownership) == 524360, "Metal ownership ABI mismatch");
+_Static_assert(sizeof(BindingRun) == 4976, "binding run ABI mismatch");
+_Static_assert(sizeof(Ownership) == 655432, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(Gate) == 200 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128 };
@@ -157,17 +158,102 @@ static int append_draw(DrawRun *run, uint32_t index, const uint64_t *args)
     return 1;
 }
 
-static int append_binding(Gate *gate, uint32_t index, const uint64_t *args)
+static Owner *held(Gate *gate, uint64_t token, unsigned kind)
+{
+    Owner *s = owner(gate->ownership, token);
+    if (!s || s->binding_epoch != gate->bindings->epoch || s->binding_kind != kind)
+        return NULL;
+    return s;
+}
+
+// Read a short array only on an ordinary synchronous interrupt, never from
+// a translated block. The sender can reuse the storage after this message.
+static int words(void *uc, Gate *gate, uint64_t address, uint64_t *out, unsigned n)
+{
+    Ownership *s = gate->ownership;
+    uint64_t bytes = n * 8;
+    if (!uc || !s || (address & 7) ||
+        !((s->stack_size >= bytes && address - s->stack <= s->stack_size - bytes) ||
+          (s->heap_size >= bytes && address - s->heap <= s->heap_size - bytes)))
+        return 0;
+    return !s->load(uc, address, out, bytes);
+}
+
+static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *args)
 {
     BindingRun *run = gate->bindings;
     if (!run || run->used >= run->limit || run->used >= MAX_BINDINGS ||
-        index != run->index || args[0] != run->receiver || args[1] != run->selector ||
-        args[4] >= 31 || !run->epoch)
+        index != run->index || args[0] != run->receiver || !args[1] || !run->epoch)
         return 0;
-    Owner *buf = owner(gate->ownership, args[2]);
-    if (!buf || buf->binding_epoch != run->epoch || args[3] >= buf->length)
+    unsigned op = 0;
+    while (op < OPS && args[1] != run->selectors[op])
+        ++op;
+    uint64_t *item = run->items[run->used], a = args[2], b = args[3], c = args[4];
+    Owner *buf;
+    switch (op) {
+    case BUFFER:
+        buf = held(gate, a, BUFFER);
+        if (!buf || c >= SLOTS || b >= buf->length)
+            return 0;
+        run->valid_slots |= 1u << c;
+        item[1] = run->buffers[c] = a;
+        item[2] = c;
+        item[3] = b;
+        break;
+    case OFFSET:
+        if (b >= SLOTS || !(run->valid_slots & (1u << b)) ||
+            !(buf = held(gate, run->buffers[b], BUFFER)) || a >= buf->length)
+            return 0;
+        item[1] = buf->token;
+        item[2] = b;
+        item[3] = a;
+        break;
+    case PIPELINE:
+        if (!held(gate, a, PIPELINE))
+            return 0;
+        run->pipeline = 1;
+        item[1] = a;
+        break;
+    case TEXTURE:
+    case SAMPLER:
+        if (b >= (op == TEXTURE ? 128 : 16) || !held(gate, a, op))
+            return 0;
+        item[1] = a;
+        item[2] = b;
+        break;
+    case GROUPS:
+    case THREADS:
+        if (!run->pipeline || !words(uc, gate, a, item + 3, 3) ||
+            !words(uc, gate, b, item + 6, 3))
+            return 0;
+        break;
+    case INDIRECT:
+        buf = held(gate, a, BUFFER);
+        if (!run->pipeline || !buf || (b & 3) || buf->length < 12 ||
+            b > buf->length - 12 || !words(uc, gate, c, item + 4, 3))
+            return 0;
+        item[1] = a;
+        item[3] = b;
+        break;
+    case BARRIER: {
+        uint64_t tokens[MAX_BARRIER];
+        if (!b || b > MAX_BARRIER || !words(uc, gate, a, tokens, (unsigned)b))
+            return 0;
+        for (unsigned i = 0; i < b; ++i) {
+            if (!held(gate, tokens[i], BUFFER) && !held(gate, tokens[i], TEXTURE))
+                return 0;
+        }
+        break;
+    }
+    case SCOPE:
+        if (!a || a > 3)
+            return 0;
+        break;
+    default:
         return 0;
-    memcpy(run->items[run->used++], args + 2, 3 * sizeof(uint64_t));
+    }
+    item[0] = op;
+    ++run->used;
     return 1;
 }
 
@@ -206,7 +292,7 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
         ++gate->arena->inlined;
         return 1;
     }
-    if (entry->kind == SERVICE && (append_draw(gate->draws, index, x) || append_binding(gate, index, x))) {
+    if (entry->kind == SERVICE && (append_draw(gate->draws, index, x) || append_binding(NULL, gate, index, x))) {
         x[0] = 0;
     } else if (entry->kind != NIL_ARC || !count_arc(gate, entry, x)) {
         return 0;
@@ -225,7 +311,7 @@ static int service_import(void *uc, Gate *gate, uint32_t index)
     }
     if (gate->batch(uc, ids, values, 8))
         return 0;
-    if (append_draw(gate->draws, index, gate->args) || append_binding(gate, index, gate->args)) {
+    if (append_draw(gate->draws, index, gate->args) || append_binding(uc, gate, index, gate->args)) {
         uint64_t zero = 0;
         if (gate->write(uc, gate->x0, &zero))
             gate->fallback(uc, UINT32_MAX);

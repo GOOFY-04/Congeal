@@ -13,14 +13,18 @@ def check_fast_imports(row, *, draws=None):
             or not 0 <= jit <= direct <= native or (not row.get('nativeImports', True) and native)):
         raise ValueError('inconsistent allocator import totals')
     bindings = row.get('batchedComputeBindings', 0)
+    dispatches = row.get('batchedComputeDispatches', 0)
+    barriers = row.get('batchedComputeBarriers', 0)
     nil = row.get('nativeNilArcCalls', 0)
     refs = row.get('nativeResourceCalls', 0)
     stores = row.get('nativeStrongStores', 0)
     inline = row.get('inlineImportCalls', 0)
     total = row.get('nativeObjCCalls', 0)
     if (('nativeResourceCalls' in row) != ('nativeStrongStores' in row)
-            or not all(type(v) is int and v >= 0 for v in (nil, refs, stores, inline, draws, bindings, total))
-            or stores > refs or nil + refs + draws + bindings > total
-            or inline > nil + refs - stores + draws + bindings
+            or ('batchedComputeDispatches' in row) != ('batchedComputeBarriers' in row)
+            or not all(type(v) is int and v >= 0 for v in
+                       (nil, refs, stores, inline, draws, bindings, total, dispatches, barriers))
+            or stores > refs or nil + refs + draws + bindings + dispatches + barriers > total
+            or inline > nil + refs - stores + draws + bindings + barriers
             or (not row.get('nativeImports', True) and total)):
         raise ValueError('inconsistent native import totals')
