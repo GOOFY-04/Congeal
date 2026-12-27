@@ -152,9 +152,37 @@ class Evidence:
         self.capture = None
 
 
+def shader_args(opts):
+    manifest = getattr(opts, 'metal_manifest', None)
+    digest = getattr(opts, 'manifest_sha256', None)
+    check(bool(manifest) == bool(digest), 'provide a Metal manifest and SHA-256 together')
+    if manifest:
+        return ['--metal-manifest', str(manifest.resolve()), '--manifest-sha256', digest.lower()]
+    return ['--msl23']
+
+
+def check_shaders(opts, execution, worker):
+    """Reject a silent downgrade or accidental cache hit in a strict run."""
+    flags = shader_args(opts)
+    if flags == ['--msl23']:
+        check('metalManifestSha256' not in execution and not worker.get('manifestHits')
+              and worker['versionFallbacks'] == worker['mslVersions'].get('2.3', 0) > 0,
+              'expected explicit MSL 2.3 compatibility mode')
+        return
+    check(execution.get('metalManifestSha256') == flags[-1] and not worker['versionFallbacks']
+          and worker['manifestHits'] == worker['acceptedLibraries'] == worker['mslRequests']
+          and worker['manifestMisses'] == worker['diskCacheHits'] == 0
+          and worker['mslVersions'] == {'1.2': 4, '3.0': 290}
+          and sum(worker['mslVersions'].values()) == worker['mslRequests'],
+          'wrong Metal language or manifest coverage')
+    from metal_manifest import load
+    cache = load(opts.metal_manifest, flags[-1])
+    check(len(cache) == worker['distinctSources'] == 244, 'unexpected manifest size')
+
+
 def command(opts, report):
     return ['run', '--entry', 'MacOS/GravityMark', '--no-libcxx', '--gpu', opts.gpu,
-            '--msl23', '--buffer-mib', '5120', '--texture-handles', '16384', '--quiet',
+            *shader_args(opts), '--buffer-mib', '5120', '--texture-handles', '16384', '--quiet',
             '--timeout', str(opts.timeout), '--progress', str(opts.progress),
             *(['--native-imports'] if opts.native_imports else []),
             *(['--prefer-performance-cores'] if opts.prefer_performance_cores else []),
@@ -192,9 +220,9 @@ def verify_saved(opts):
           and worker['presents'] == summary['presented'] and worker['exitCode'] == 0
           and worker['nativeImports'] is opts.native_imports and worker['enteredMain']
           and worker['acceptedLibraries'] == worker['mslRequests'] > 0
-          and worker['versionFallbacks'] == worker['mslVersions'].get('2.3', 0) > 0
           and worker['pipelineFailures'] == 0 and worker['computePipelines'] and worker['textureViews'],
           'wrong Metal bridge or ARM64 program')
+    check_shaders(opts, execution, worker)
     for key, path in (('backendSha256', opts.backend or BACKEND),
                       ('engineSha256', opts.engine_dll), ('nativeImportsSha256', opts.native_bridge)):
         if path is not None:
@@ -272,8 +300,8 @@ def run(opts):
           and worker['device'] and worker['enteredMain'] and worker['draws'] and worker['dispatches']
           and worker['computePipelines'] and worker['presents'] == observer.data['presented']
           and worker['acceptedLibraries'] == worker['mslRequests'] > 0
-          and worker['versionFallbacks'] == worker['mslVersions'].get('2.3', 0) > 0
           and not worker['pipelineFailures'], 'wrong guest or pipeline')
+    check_shaders(opts, execution, worker)
     data = observer.data
     data.update(inputUnchanged=hashes(contents) == EXPECTED)
     metrics = verified_metrics(data, observer.log.decode(errors='replace'), observer.times)
@@ -302,6 +330,8 @@ if __name__ == '__main__':
     parser.add_argument('--app', type=Path, default=OUT/'GravityMark Installer/GravityMark_1.89.app')
     parser.add_argument('--save', type=Path, required=True)
     parser.add_argument('--gpu', default='4060')
+    parser.add_argument('--metal-manifest', type=Path, help='use exact guest MSL versions via trusted libraries')
+    parser.add_argument('--manifest-sha256')
     parser.add_argument('--backend', type=Path, help='trusted Congeal Vulkan DLL')
     parser.add_argument('--verify-only', action='store_true', help='check a saved run without starting a guest')
     parser.add_argument('--check-published', action='store_true', help='also match the published aggregate for this run')
@@ -314,6 +344,7 @@ if __name__ == '__main__':
     parser.add_argument('--progress', type=int, default=60)
     try:
         opts = parser.parse_args()
+        shader_args(opts)
         if opts.check_published and not opts.verify_only:
             parser.error('--check-published requires --verify-only')
         (verify_saved if opts.verify_only else run)(opts)

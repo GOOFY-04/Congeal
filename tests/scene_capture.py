@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from gravitymark import BENCHMARK_ARGV, HEAP, FrameCaptured, ProgressLog, SceneCapture, failed_record
-from general_graphics import Evidence, command, image_stats, inspect_series, selected
+from general_graphics import Evidence, check_shaders, command, image_stats, inspect_series, selected
 from metal_abi import Record
 from runner import parser
 
@@ -55,6 +55,37 @@ class SceneEvidence(unittest.TestCase):
             self.assertEqual((args.prefer_performance_cores, args.profile_blocks), (native, native))
             self.assertTrue(args.no_libcxx)
             self.assertEqual((args.buffer_mib, args.texture_handles), (5120, 16384))
+
+    def test_exact_render_manifest(self):
+        from unittest.mock import patch
+        opts = SimpleNamespace(app=Path('Demo.app'), gpu='4060', native_imports=True, backend=None,
+                               timeout=3000, progress=30, prefer_performance_cores=True, profile_blocks=False,
+                               metal_manifest=Path('trusted/manifest.json'), manifest_sha256='C'*64)
+        cmd = command(opts, Path('run.json'))
+        self.assertNotIn('--msl23', cmd)
+        self.assertEqual(cmd[cmd.index('--') + 1:], BENCHMARK_ARGV[1:])
+        args = parser().parse_args(cmd[:cmd.index('--')])
+        self.assertEqual(args.manifest_sha256, 'c'*64)
+        self.assertEqual(args.metal_manifest, opts.metal_manifest.resolve())
+        execution = dict(metalManifestSha256=args.manifest_sha256)
+        worker = dict(acceptedLibraries=294, mslRequests=294, distinctSources=244,
+                      manifestHits=294, diskCacheHits=0, manifestMisses=0,
+                      mslVersions={'1.2': 4, '3.0': 290}, versionFallbacks=0)
+        with patch('metal_manifest.load', return_value=range(244)):
+            check_shaders(opts, execution, worker)
+            for k, v in [('manifestHits', 293), ('manifestMisses', 1), ('versionFallbacks', 1),
+                         ('diskCacheHits', 1), ('distinctSources', 243), ('acceptedLibraries', 293),
+                         ('mslVersions', {'2.3': 290, '1.2': 4}), ('mslVersions', {'3.0': 290})]:
+                with self.assertRaises(ValueError):
+                    check_shaders(opts, execution, dict(worker, **{k: v}))
+            with self.assertRaises(ValueError):
+                check_shaders(opts, {}, worker)
+        opts.manifest_sha256 = None
+        with self.assertRaises(ValueError):
+            command(opts, Path('run.json'))
+        opts.metal_manifest = None
+        with self.assertRaises(ValueError):
+            check_shaders(opts, execution, worker)
 
     def test_frame_selection_and_encoded_levels(self):
         from PIL import Image

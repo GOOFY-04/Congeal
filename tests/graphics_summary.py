@@ -6,9 +6,9 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-MODE = dict(schema=1, app='GravityMark 1.89 macOS arm64', api='Metal', backend='Vulkan',
+MODE = dict(schema=2, app='GravityMark 1.89 macOS arm64', api='Metal', backend='Vulkan',
             width=1920, height=1080, asteroids=1000000, antialiasing='Temporal',
-            presentation='offscreen', mslCeiling='2.3', guestNetwork=False)
+            presentation='offscreen', guestNetwork=False)
 
 
 def check(condition, message):
@@ -20,8 +20,16 @@ def measured(row):
     counts = row['measured']
     check(row['exitCode'] == 0 and row['inputUnchanged'] is True and row['startupVerified'] is True
           and row['verifiedArm64CodePages'] == [130, 3140] and row['pipelineFailures'] == 0
-          and row['acceptedLibraries'] == row['mslRequests'] == sum(row['mslVersions'].values())
-          and row['versionFallbacks'] == row['mslVersions']['2.3'] > 0, 'invalid GPU coverage')
+          and row['acceptedLibraries'] == row['mslRequests'] == sum(row['mslVersions'].values()) == 294,
+          'invalid GPU coverage')
+    if row['mslCeiling'] == '2.3':
+        check(row['mslVersions'] == {'1.2': 4, '2.3': 290} and row['versionFallbacks'] == 290
+              and 'metalManifestSha256' not in row and not row.get('manifestHits'), 'wrong language ceiling')
+    else:
+        check(row['mslCeiling'] is None and row['mslVersions'] == {'1.2': 4, '3.0': 290}
+              and row['manifestHits'] == 294 and row['distinctSources'] == 244
+              and row['manifestMisses'] == row['diskCacheHits'] == row['versionFallbacks'] == 0
+              and re.fullmatch('[0-9a-f]{64}', row['metalManifestSha256']), 'wrong exact libraries')
     for k in ('engineSha256', 'backendSha256', 'nativeImportsSha256', 'sceneBgraSha256',
               'executionSha256', 'timesSha256', 'metricsSha256'):
         check(re.fullmatch('[0-9a-f]{64}', row[k]), 'missing content digest')
@@ -90,6 +98,10 @@ def summarize(summary, execution, work, description, revision):
         (process, 'presents nativeAllocatorCalls nativeObjCCalls computePipelines textureViews '
                   'pipelineFailures acceptedLibraries mslRequests mslVersions versionFallbacks')):
         row.update({key: src[key] for key in fields.split() if key in src})
+    row['mslCeiling'] = '2.3'
+    if 'metalManifestSha256' in execution:
+        row.update(mslCeiling=None, metalManifestSha256=execution['metalManifestSha256'])
+        row.update({k: process[k] for k in ('manifestHits', 'manifestMisses', 'diskCacheHits', 'distinctSources')})
     metrics = ''.join(line for line in description.splitlines(keepends=True)
                       if line.startswith(('Score: ', 'Time: ', 'FPS: ')))
     row['metricsSha256'] = hashlib.sha256(metrics.encode('ascii')).hexdigest()
@@ -124,7 +136,10 @@ def verify_public(doc, markdown):
         line = (f"| `{r['runtimeRevision'][:7]}` | {r['score']} | {r['fps']:.1f} | {r['benchmarkSeconds']:.1f} | "
                 f"{w['loadingPresents']} | {w['scenePresents']} | {w['draws']:,} | {w['dispatches']:,} | "
                 f"{w['backendSeconds']:.3f} | {w['gpuNanoseconds']/1e9:.3f} |")
-        check(line in lines, 'GravityMark table differs from the checked summary')
+        exact = '### GravityMark with the requested MSL versions'
+        cut = lines.index(exact) if exact in lines else len(lines)
+        group = lines[:cut] if r['mslCeiling'] == '2.3' else lines[cut:]
+        check(line in group, 'GravityMark table differs from the checked summary')
 
 
 if __name__ == '__main__':

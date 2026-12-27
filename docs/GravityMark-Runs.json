@@ -1,5 +1,5 @@
 {
-  "schema": 1,
+  "schema": 2,
   "app": "GravityMark 1.89 macOS arm64",
   "api": "Metal",
   "backend": "Vulkan",
@@ -8,7 +8,6 @@
   "asteroids": 1000000,
   "antialiasing": "Temporal",
   "presentation": "offscreen",
-  "mslCeiling": "2.3",
   "guestNetwork": false,
   "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
   "runs": [
@@ -79,7 +78,8 @@
         "gpuTimedBatches": 371,
         "gpuNanoseconds": 15723494624,
         "backendSeconds": 16.794135
-      }
+      },
+      "mslCeiling": "2.3"
     },
     {
       "runtimeRevision": "f5cd2348977f76ec5846f03507fdb60736757183",
@@ -149,7 +149,8 @@
         "gpuTimedBatches": 800,
         "gpuNanoseconds": 23914516864,
         "backendSeconds": 25.937761
-      }
+      },
+      "mslCeiling": "2.3"
     },
     {
       "runtimeRevision": "2a3a252b35fff6e7d6969411030c9778df86cdf5",
@@ -295,7 +296,8 @@
         "gpuTimedBatches": 398,
         "gpuNanoseconds": 19840255808,
         "backendSeconds": 22.025244
-      }
+      },
+      "mslCeiling": "2.3"
     },
     {
       "runtimeRevision": "67b1b52778417724c53fbe70718366222f85f9aa",
@@ -441,7 +443,8 @@
         "gpuTimedBatches": 401,
         "gpuNanoseconds": 18017699840,
         "backendSeconds": 20.106457
-      }
+      },
+      "mslCeiling": "2.3"
     },
     {
       "runtimeRevision": "99687e3e8e537fcfd23aa707040abf912f098db2",
@@ -587,7 +590,8 @@
         "gpuTimedBatches": 584,
         "gpuNanoseconds": 17412911392,
         "backendSeconds": 19.481965
-      }
+      },
+      "mslCeiling": "2.3"
     },
     {
       "runtimeRevision": "c07419532ddd59c3f09051464a57d1dd33437b1d",
@@ -719,7 +723,8 @@
         "gpuTimedBatches": 803,
         "gpuNanoseconds": 24856644544,
         "backendSeconds": 26.911935
-      }
+      },
+      "mslCeiling": "2.3"
     }
   ]
 }
