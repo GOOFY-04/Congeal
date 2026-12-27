@@ -13,6 +13,7 @@ import compare_metal as dual  # noqa: E402
 import compare_archive as archive  # noqa: E402
 import compare_compute as compute  # noqa: E402
 import compare_render as render  # noqa: E402
+import deferred_readback as deferred  # noqa: E402
 
 
 def fixture(version):
@@ -81,6 +82,82 @@ class RenderChecks(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         compute.native(host, 1, render=True)
                 call.assert_not_called()
+
+
+class DeferredChecks(unittest.TestCase):
+    @staticmethod
+    def fixture(version, earlier=False):
+        # Fill the whole target with the clear values, then fill the scissor.
+        b = bytearray(55296)
+        for i in range(512):
+            struct.pack_into('<f', b, 12288+i*4, .5)
+            struct.pack_into('<4f', b, 14336+i*80+64, .5, 0, 0, version)
+        u16 = [0, 16384, 32767 if earlier else 32768, 49151, 65535]
+        u10 = [0, 256, 511 if earlier else 512, 767, 1023]
+        for y in range(1, 7):
+            for x in range(7, 57):
+                i, j = y*64+x, x%8
+                red, green = u16[min(j, 4)], u10[min(j, 4)]
+                hdr = (.25*j-.5, y+2, 4*j, int(version == 300))
+                values = (16384, 49151, red, 65535, 1023, green, 256, 2, 191, 64, 0, 255)
+                struct.pack_into('<4e', b, i*8, *hdr)
+                struct.pack_into('<4H', b, 4096+i*8, *values[:4])
+                struct.pack_into('<I', b, 8192+i*4, 0x900003ff+(green << 10))
+                struct.pack_into('<4B', b, 10240+i*4, *values[-4:])
+                struct.pack_into('<f', b, 12288+i*4, .25)
+                struct.pack_into('<20f', b, 14336+i*80, *hdr, *values, .25,
+                                 sum(hdr[:3]), (4*j)/(4*j+1), version)
+        return b
+
+    def test_ties_and_dependent_reads(self):
+        original, other, cap = self.fixture(300), self.fixture(300, True), self.fixture(230)
+        self.assertTrue(deferred.compare(original, original, cap)['byteIdentical'])
+        info = deferred.compare(original, other, cap)
+        self.assertFalse(info['byteIdentical'])
+        self.assertEqual(list(info['attachmentDifferences'].values()), [0, 36, 36, 0, 0])
+        # An inconsistent texture read is never accepted, even for a halfway code.
+        i = 64+10
+        other[8*i+4096+4:8*i+4096+6] = original[8*i+4096+4:8*i+4096+6]
+        with self.assertRaisesRegex(ValueError, 'incorrect texture read'):
+            deferred.compare(original, other, cap)
+
+    def test_curve_bounds_and_independent_controls(self):
+        b, cap = self.fixture(300), self.fixture(230)
+        j = 14336 + 80*(64+11) + 72
+        for delta in (-1, 1):
+            nearby = b.copy()
+            nearby[j] += delta
+            info = deferred.compare(b, nearby, cap)
+            self.assertEqual((info['curveDifferences'], info['maxCurveDistanceUlp']), (1, 1))
+        for pos in (0, 4096, 8192, 10240, 12288, 14336, j-4, j, j+4, len(b)-1):
+            wrong = b.copy()
+            wrong[pos] ^= 4
+            with self.assertRaises(ValueError, msg=str(pos)):
+                deferred.compare(wrong, wrong, cap)
+        for wrong in (b[:-1], b+b'x', cap):
+            with self.assertRaises(ValueError):
+                deferred.validate(wrong, 300)
+        with self.assertRaises(ValueError):
+            deferred.compare(b, b, b)
+
+    def test_rebuild_deferred_pin(self):
+        import ast
+        from metal_requests import Capture
+        text = (render.ROOT/'tests/dual_gbuffer.m').read_text(encoding='utf8')
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)/'capture'
+            capture = Capture(root)
+            for key in ('fragmentSource', 'vertexSource', 'computeSource'):
+                body = text.split(f'static const char {key}[] =\n', 1)[1].split('";\n', 1)[0] + '"'
+                capture.add(ast.literal_eval('('+body+')').encode(), '3.0', False, [])
+            capture.links['pair'] = dict(vertex=1, fragment=0, vertexSha256=render.digest(b'cover'),
+                fragmentSha256=render.digest(b'shade'), colors=[115, 110, 90, 70], samples=1, depth=252, stencil=0)
+            meta = capture.finish()
+            self.assertEqual(len(render.validate_pair(root/'requests.json', meta, True)), 3)
+            with self.assertRaises(ValueError):
+                render.validate_pair(root/'requests.json', meta)
+            with self.assertRaises(ValueError):
+                compute.native('local', 1, render=True, gbuffer=True)
 
 
 class ReadbackTests(unittest.TestCase):

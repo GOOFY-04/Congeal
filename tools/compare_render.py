@@ -10,13 +10,15 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tools'))
 from compare_compute import digest, native  # noqa: E402
+import deferred_readback as deferred  # noqa: E402
 from compile_archive import build  # noqa: E402
 from image import require  # noqa: E402
 from metal_archive import inspect_archive  # noqa: E402
 from metal_manifest import load  # noqa: E402
 from metal_requests import read_requests  # noqa: E402
 
-# Only forward the two fixed shader literals and the exact descriptor in dual_render.m.
+# Only forward requests matching the exact in-tree shader literals and descriptor.
+DEFERRED_PIN = 'e2a27708ab2079030d65201ad2c86bd407f887c0a4631ce6cb88cd33f7130c14'
 PIN = 'cc5d820becd3d5b64ebba1e58b8ab2021b3bf9df70fefdb8c3511420a63047a6'
 
 
@@ -36,20 +38,23 @@ def reference(msl3, indirect=False, strided=False):
     return bytes(pixels)
 
 
-def validate_pair(index, meta):
-    require(meta == dict(requests=2, sources=2, bytes=593, sha256=PIN), 'unrecognized render capture')
-    requests, links = read_requests(index, PIN, include_links=True)
-    require([key[1:] for key in requests] == [(0x30000, False, None)]*2 and links == [
-        dict(vertex=1, fragment=0, vertexSha256=digest(b'tile'), fragmentSha256=digest(b'shade'),
-             colors=[80], depth=0, stencil=0, samples=1)], 'wrong request order or render pair')
+def validate_pair(index, meta, gbuffer=False):
+    count, size, pin = (3, 1361, DEFERRED_PIN) if gbuffer else (2, 593, PIN)
+    require(meta == dict(requests=count, sources=count, bytes=size, sha256=pin), 'unrecognized render capture')
+    requests, links = read_requests(index, pin, include_links=True)
+    require([key[1:] for key in requests] == [(0x30000, False, None)]*count and links == [
+        dict(vertex=1, fragment=0, vertexSha256=digest(b'cover' if gbuffer else b'tile'),
+             fragmentSha256=digest(b'shade'), colors=[115, 110, 90, 70] if gbuffer else [80],
+             depth=252 if gbuffer else 0, stencil=0, samples=1)], 'wrong request order or render pair')
     return requests
 
 
-def verify_libraries(index, pin, requests):
+def verify_libraries(index, pin, requests, gbuffer=False):
     libs = load(index, pin)
     require(list(libs) == list(requests), 'library order differs from request order')
     tables = [inspect_archive(data, '3.0', False)[1] for data in libs.values()]
-    require(tables == [{'shade': 1}, {'tile': 0}], 'unexpected extra stages in a render library')
+    expected = [{'shade': 1}, {'cover': 0}, {'readSurface': 2}] if gbuffer else [{'shade': 1}, {'tile': 0}]
+    require(tables == expected, 'unexpected extra stages in a render library')
 
 
 def launch(directory, args, original, archive=None):
@@ -83,51 +88,64 @@ def launch(directory, args, original, archive=None):
     if args.engine:
         require(info['engineSha256'] == digest((args.engine/'unicorn.dll').read_bytes()), 'changed CPU engine')
     proc, = info['processes']
+    count, size = (3, deferred.SIZE) if args.gbuffer else (2, 8192)
     require(proc['architecture'] == 'arm64' and proc['enteredMain'] and proc['arm64Sha256'] == digest(original)
             and proc['device'] and proc['nativeImports'] is args.native_imports and not proc['unboundImports']
-            and proc['outputBytes'] == len(run.stdout) == 8192 and not proc['pipelineFailures']
-            and proc['mslRequests'] == proc['acceptedLibraries'] == proc['distinctSources'] == 2
+            and proc['outputBytes'] == len(run.stdout) == size and not proc['pipelineFailures']
+            and proc['mslRequests'] == proc['acceptedLibraries'] == proc['distinctSources'] == count
             and not proc['manifestMisses'] and not proc['diskCacheHits']
-            and proc['draws'] == (2048 if args.indirect else 4 if args.strided else 1)
+            and proc['draws'] == (2048 if args.indirect else 4 if args.strided else 2 if args.gbuffer else 1)
+            and proc['dispatches'] == proc['computePipelines'] == int(args.gbuffer)
             and proc['submissions'] == proc['backendBatches'] == 1,
             'unexpected guest output or render setup')
-    require(proc['mslVersions'] == {('3.0' if archive else '2.3'): 2}
-            and proc['manifestHits'] == (2 if archive else 0) and proc['versionFallbacks'] == (0 if archive else 2)
+    require(proc['mslVersions'] == {('3.0' if archive else '2.3'): count}
+            and proc['manifestHits'] == (count if archive else 0) and proc['versionFallbacks'] == (0 if archive else count)
             and info.get('metalManifestSha256') == (archive['sha256'] if archive else None),
             'wrong shader language or compiler')
     batches = proc['batchedIndirectDraws']
     require(type(batches) is int and (0 < batches <= 2046 if args.indirect and args.native_imports else batches == 0),
             'unexpected batched indirect draws')
-    require(run.stdout == reference(bool(archive), args.indirect, args.strided), 'incorrect BGRA pixels')
+    if args.gbuffer:
+        deferred.validate(run.stdout, 300 if archive else 230)
+    else:
+        require(run.stdout == reference(bool(archive), args.indirect, args.strided), 'incorrect BGRA pixels')
     return info, run.stdout
 
 
 def run(args):
-    model, source_hash, binary, apple = native(args.host, args.timeout, render=True, indirect=args.indirect,
-                                              strided=args.strided)
-    require(apple == reference(True, args.indirect, args.strided), 'unexpected native pixels')
+    pin = DEFERRED_PIN if args.gbuffer else PIN
+    model, source_hash, binary, apple = native(args.host, args.timeout, render=not args.gbuffer,
+                                              indirect=args.indirect, strided=args.strided, gbuffer=args.gbuffer)
+    if args.gbuffer:
+        deferred.validate(apple, 300)
+    else:
+        require(apple == reference(True, args.indirect, args.strided), 'unexpected native pixels')
     with tempfile.TemporaryDirectory(dir=ROOT/'target') as tmp:
         root = Path(tmp)
         (root/'RenderProbe').write_bytes(binary)
         first, capped = launch(root, args, binary)
         index = root/'requests/requests.json'
-        requests = validate_pair(index, first['metalCapture'])
-        archive = build(index, PIN, root/'libraries', args.host, args.timeout)
-        verify_libraries(root/'libraries/manifest.json', archive['sha256'], requests)
+        requests = validate_pair(index, first['metalCapture'], args.gbuffer)
+        archive = build(index, pin, root/'libraries', args.host, args.timeout)
+        verify_libraries(root/'libraries/manifest.json', archive['sha256'], requests, args.gbuffer)
         second, translated = launch(root, args, binary, archive)
-    require(apple == translated and capped != translated, 'unexpected differential')
+    require((args.gbuffer or apple == translated) and capped != translated, 'unexpected differential')
     proc = second['processes'][0]
     require(first['processes'][0]['device'] == proc['device']
             and all(first.get(k) == second.get(k) for k in ('engineSha256', 'backendSha256', 'nativeImportsSha256')),
             'different runtime or GPU')
-    return dict(native=model, gpu=proc['device'], sourceSha256=source_hash, arm64Sha256=digest(binary),
+    result = dict(native=model, gpu=proc['device'], sourceSha256=source_hash, arm64Sha256=digest(binary),
                 engineSha256=second['engineSha256'], backendSha256=second['backendSha256'],
                 nativeImports=proc['nativeImports'], nativeImportsSha256=second.get('nativeImportsSha256'),
                 draws=proc['draws'], dynamicStride=args.strided, batchedIndirectDraws=proc['batchedIndirectDraws'],
-                libraries=archive['libraries'], captureSha256=PIN,
-                archiveSha256=archive['sha256'], pixels=len(apple)//4, bgraSha256=digest(apple),
-                cappedBgraSha256=digest(capped), manifestHits=proc['manifestHits'],
-                versionFallbacks=proc['versionFallbacks'])
+                libraries=archive['libraries'], captureSha256=pin, archiveSha256=archive['sha256'],
+                manifestHits=proc['manifestHits'], versionFallbacks=proc['versionFallbacks'])
+    if args.gbuffer:
+        result.update(deferred=deferred.compare(apple, translated, capped), nativeSha256=digest(apple),
+                      translatedSha256=digest(translated), cappedSha256=digest(capped))
+    else:
+        result.update(pixels=len(apple)//4, bgraSha256=digest(apple), cappedBgraSha256=digest(capped))
+    return result
 
 
 def main():
@@ -139,6 +157,7 @@ def main():
     p.add_argument('--native-imports', action='store_true')
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--indirect', action='store_true', help='encode 1024 draws of each indirect form')
+    mode.add_argument('--gbuffer', action='store_true', help='check four color targets, depth and a compute read')
     mode.add_argument('--strided', action='store_true', help='verify four dynamic vertex stride setters')
     p.add_argument('--timeout', type=int, default=180)
     p.add_argument('--save', type=Path)
@@ -152,6 +171,12 @@ def main():
         with args.save.open('x', encoding='utf8') as f:
             json.dump(result, f, indent=2)
             f.write('\n')
+    if args.gbuffer:
+        report = result['deferred']
+        print('PASS bounded comparison', result['native'], 'and', result['gpu'], report['pixels'], 'pixels,',
+              report['differingBytes'], 'different bytes,', report['attachmentDifferences'],
+              'max curve distance', report['maxCurveDistanceUlp'], 'ULP')
+        return
     print('PASS', result['native'], 'and', result['gpu'], result['draws'], 'draws,',
           result['batchedIndirectDraws'], 'batched,', result['pixels'],
           'identical pixels, two isolated MSL 3.0 libraries and a verified MSL 2.3 control')

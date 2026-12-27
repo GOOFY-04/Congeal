@@ -45,15 +45,17 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def native(host, timeout, msl3=False, *, render=False, indirect=False, strided=False):
+def native(host, timeout, msl3=False, *, render=False, indirect=False, strided=False, gbuffer=False):
+    require(not gbuffer or not (render or msl3 or indirect or strided), 'unexpected deferred pass option')
     require(not (indirect or strided) or (render and not msl3 and not (indirect and strided)),
             'unexpected render fixture')
     require(isinstance(host, str) and re.fullmatch(
         r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,126}(@[A-Za-z0-9][A-Za-z0-9_.-]{0,252})?', host),
         'use a trusted SSH alias or user@host')
-    source = (SOURCE.with_name('dual_render.m') if render else SOURCE).read_bytes()
-    size = 64*32*4 if render else SIZE
-    # Use one fixed remote file name and command for both in-tree probes.
+    source = (SOURCE.with_name('dual_gbuffer.m') if gbuffer else
+              SOURCE.with_name('dual_render.m') if render else SOURCE).read_bytes()
+    size = 64*8*108 if gbuffer else 64*32*4 if render else SIZE
+    # Use one fixed remote file name and command for the in-tree probes.
     cmd = ['ssh', '-T', '-C', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
            '-o', 'ConnectTimeout=15', '-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no',
            '--', host, 'bash -c ' + shlex.quote(REMOTE) + ' congeal' + (' i' if indirect else ' s' if strided else ' 3' if msl3 else '')]

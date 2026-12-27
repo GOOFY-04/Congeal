@@ -98,6 +98,26 @@ Add `--indirect` to the render commands to run 1,024 plain and 1,024 indexed ind
 
 The Apple M3, RTX 4060 Laptop GPU and Intel integrated graphics returned identical BGRA bytes for the same ARM64 program with MSL 3.0. The output SHA-256 was `c8dc0ceeb1ef37798c25fac01e68fd4466333c922104a3fadb8a3b8734bdb676`. With `--native-imports`, both Windows devices recorded 2,046 batched messages and two ordinary sends. The checker also requires the MSL 2.3 control to match its own expected pixels.
 
+## Four color attachments and depth
+
+[dual_gbuffer.m](../tests/dual_gbuffer.m) uses three separate MSL libraries, a scissored triangle at depth 0.25 and a second triangle behind the clear depth. The five formats match a four-target pipeline observed in GravityMark. The probe uses original test code and no application assets. A compute kernel reads all attachments before a blit saves their stored bytes. The 64 × 8 frame has 300 covered pixels and 212 cleared pixels.
+
+```powershell
+python -I -B tools/compare_render.py --gbuffer --gpu 4060 --native-imports
+python -I -B tools/compare_render.py --gbuffer --gpu Intel --native-imports
+```
+
+[The CPU reference](../tools/deferred_readback.py) checks all 14,336 attachment bytes and 40,960 compute bytes for each device. HDR data includes negative values and highlights up to 28. The reference accepts both adjacent integer codes only at the exact halfway input 0.5 in two normalized channels. The shader read must recover the actual stored code. A nonzero `x / (x + 1)` result may differ by one unit in the last place (ULP) from the correctly rounded value. The test requires exact values elsewhere and records all byte differences separately. It checks the shader language marker in both the fragment and compute stages, including the MSL 2.3 control.
+
+On 2026-12-27 the same ARM64 executable ran on an Apple M3 and two Windows GPUs with MSL 3.0. Each cell counts pixels with different raw values relative to the M3, except for the final column.
+
+| GPU | RGBA16Float | RGBA16Unorm | RGB10A2Unorm | RGBA8Unorm | Depth32Float | Curve | Total different bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| RTX 4060 Laptop GPU | 0 | 36 | 36 | 0 | 0 | 36 | 396 |
+| Intel integrated graphics | 0 | 0 | 0 | 0 | 0 | 36 | 36 |
+
+NVIDIA stored 32767 and 511 at the halfway inputs where Apple and Intel stored 32768 and 512. Both Windows GPUs differed from the M3 by one ULP at 36 curve samples. The NVIDIA result repeated with the Python import path. These are bounded comparisons. Neither Windows result was byte-identical to the entire native output. The probe verifies a format combination, leaving full scene lighting and native benchmark parity open.
+
 ## Results
 
 On 2026-12-15 an Apple M3 and an NVIDIA GeForce RTX 4060 Laptop GPU passed 83 source-based checks. With the shared Xcode 16.4 MSL 3.0 library they passed all 89 checks. The shader returned 230 for MSL 2.3 and 300 for MSL 3.0. The 1920 × 1080 BGRA8 image SHA-256 was `fc2dd5f17c2c19387e8d5981b7a94eaed205aa3bbc073d39a0b4366cb7c1c6b1` on both devices in every run.
