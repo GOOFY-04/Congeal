@@ -72,6 +72,20 @@ A separate kernel appends one 12-byte record per group via an atomic counter. It
 
 The launcher also [replays](Launcher.md#replaying-compute-on-identical-inputs) the first four submissions on separate buffers. The three deterministic commands must match exactly. The first atomic append can change order. Local input names and guest bytes stay out of the JSON report.
 
+## Split render libraries in the same ARM64 application
+
+[compare_render.py](../tools/compare_render.py) builds [one small Objective-C program](../tests/dual_render.m) on an Apple Silicon host. It uses the same SSH and temporary-file protocol as the compute test. Only this in-tree fixture and its two pinned shader requests are eligible for remote compilation. The first Windows launch runs with the MSL 2.3 ceiling to capture the original 3.0 requests. The fragment library arrives before the vertex library. The program sets up a float2 attribute at index 2 in buffer 1 and draws two instances of a triangle strip.
+
+```powershell
+$env:CONGEAL_MAC = 'metal-reference'
+python -I -B tools/compare_render.py --gpu 4060 --native-imports --save target/differential/render-nvidia.json
+python -I -B tools/compare_render.py --gpu Intel --save target/differential/render-intel.json
+```
+
+The compiler uses the observed pipeline pair to compile the fragment stage, then removes the extra vertex entry after verifying its identity. Each resulting library exposes just the original entry. The final Windows launch disables the local compiler and checks both manifest hits and the ARM64 image digest.
+
+The BGRA8 target is 64 × 32. Blue and red encode the fragment and vertex MSL versions independently. Green distinguishes the two instances and alpha selects the upper half using fragment position. The test checks every pixel against a CPU reference, including the different 2.3 control. With the same ARM64 executable, the Apple M3, NVIDIA RTX 4060 Laptop GPU and Intel integrated graphics produced the same 8,192 bytes at MSL 3.0. The SHA-256 was `4de1c9b0066523af1597b0abb431eb6bb7c9dd61fc99378ef1ac0e12c3930bc4`. This covers two simple separate libraries and a specific vertex input layout.
+
 ## Results
 
 On 2026-12-15 an Apple M3 and an NVIDIA GeForce RTX 4060 Laptop GPU passed 83 source-based checks. With the shared Xcode 16.4 MSL 3.0 library they passed all 89 checks. The shader returned 230 for MSL 2.3 and 300 for MSL 3.0. The 1920 × 1080 BGRA8 image SHA-256 was `fc2dd5f17c2c19387e8d5981b7a94eaed205aa3bbc073d39a0b4366cb7c1c6b1` on both devices in every run.

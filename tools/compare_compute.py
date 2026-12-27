@@ -45,8 +45,13 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def native(host, timeout, msl3=False):
-    source = SOURCE.read_bytes()
+def native(host, timeout, msl3=False, *, render=False):
+    require(isinstance(host, str) and re.fullmatch(
+        r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,126}(@[A-Za-z0-9][A-Za-z0-9_.-]{0,252})?', host),
+        'use a trusted SSH alias or user@host')
+    source = (SOURCE.with_name('dual_render.m') if render else SOURCE).read_bytes()
+    size = 64*32*4 if render else SIZE
+    # Use one fixed remote file name and command for both in-tree probes.
     cmd = ['ssh', '-T', '-C', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
            '-o', 'ConnectTimeout=15', '-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no',
            '--', host, 'bash -c ' + shlex.quote(REMOTE) + ' congeal' + (' 3' if msl3 else '')]
@@ -57,8 +62,8 @@ def native(host, timeout, msl3=False):
         raise ValueError(f'native {reason} failed')
     model, src, exe, output, payload = proc.stdout.split(b'\n', 4)
     require(re.fullmatch(rb'Apple M[0-9]+(?: (?:Max|Pro|Ultra))?', model), 'expected Apple Silicon')
-    require(SIZE < len(payload) <= SIZE + (4 << 20), 'wrong native payload length')
-    binary, raw = payload[:-SIZE], payload[-SIZE:]
+    require(size < len(payload) <= size + (4 << 20), 'wrong native payload length')
+    binary, raw = payload[:-size], payload[-size:]
     for line, name, expected in ((src, 'dual_compute.m', source), (exe, 'ComputeProbe', binary),
                                  (output, 'results', raw)):
         require(line == f'{digest(expected)}  {name}'.encode(), 'native output digest mismatch')

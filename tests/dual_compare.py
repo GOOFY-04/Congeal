@@ -12,10 +12,50 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import compare_metal as dual  # noqa: E402
 import compare_archive as archive  # noqa: E402
 import compare_compute as compute  # noqa: E402
+import compare_render as render  # noqa: E402
 
 
 def fixture(version):
     return b"".join(data for _, _, data in dual.expected(version, "all"))
+
+
+class RenderChecks(unittest.TestCase):
+    def test_isolated_pixel_markers(self):
+        old, current = render.reference(False), render.reference(True)
+        self.assertEqual(len(old), 8192)
+        self.assertEqual(len(current), 8192)
+        self.assertEqual(old[1::2], current[1::2])
+        self.assertEqual(old[::2], bytes(4096))
+        self.assertEqual(current[::2], bytes([255])*4096)
+        self.assertEqual(current[1::4], (bytes(32)+bytes([255])*32)*32)
+        self.assertEqual(current[3::4], bytes([255])*1024+bytes(1024))
+
+    def test_pin_before_remote_compilation(self):
+        from unittest.mock import patch
+        from metal_requests import Capture
+        import ast
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)/'requests'
+            capture = Capture(root)
+            text = (render.ROOT/'tests/dual_render.m').read_text(encoding='utf8')
+            for key in ('fragmentSource', 'vertexSource'):
+                body = text.split(f'static const char {key}[] =\n', 1)[1].split('";\n', 1)[0] + '"'
+                capture.add(ast.literal_eval('('+body+')').encode(), '3.0', False, [])
+            capture.links['pair'] = dict(vertex=1, fragment=0, vertexSha256=render.digest(b'tile'),
+                fragmentSha256=render.digest(b'shade'), colors=[80], samples=1, depth=0, stencil=0)
+            meta = capture.finish()
+            index = root/'requests.json'
+            self.assertEqual(len(render.validate_pair(index, meta)), 2)
+            with self.assertRaises(ValueError):
+                render.validate_pair(index, dict(meta, sha256='0'*64))
+            index.write_bytes(index.read_bytes().replace(b'3.0', b'2.3'))
+            with self.assertRaises(ValueError):
+                render.validate_pair(index, meta)
+            with patch.object(compute.subprocess, 'run') as call:
+                for host in ('-V', 'untrusted host', None):
+                    with self.assertRaises(ValueError):
+                        compute.native(host, 1, render=True)
+                call.assert_not_called()
 
 
 class ReadbackTests(unittest.TestCase):
