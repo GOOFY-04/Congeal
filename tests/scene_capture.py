@@ -24,6 +24,22 @@ def scene():
 
 
 class SceneEvidence(unittest.TestCase):
+    def test_validation_counts(self):
+        from general_graphics import validation_counts
+        counts = dict(firstFrameValidationNanoseconds=7, validationNanoseconds=14)
+        valid = dict(counts, benchmarkSeconds=1.0)
+        self.assertEqual(validation_counts({}), {})
+        self.assertEqual(validation_counts(valid), counts)
+        self.assertEqual(validation_counts(dict(valid, pixelStatsSha256='7'*64)), counts)
+        for change in (dict(firstFrameValidationNanoseconds=True), dict(validationNanoseconds=0),
+                       dict(validationNanoseconds=1.5), dict(firstFrameValidationNanoseconds=15),
+                       dict(validationNanoseconds=2_000_000_000), dict(pixelStatsSha256='0'*63),
+                       dict(pixelStatsSha256='g'*64), dict(pixelStatsSha256=None)):
+            with self.assertRaises(ValueError):
+                validation_counts(dict(valid, **change))
+        with self.assertRaises(ValueError):
+            validation_counts(valid, require_native=True)
+
     def test_phase_counts_bind_first_frame_to_execution(self):
         from general_graphics import PHASE_COUNTERS, phase_counts
         worker = dict.fromkeys(PHASE_COUNTERS, 20)

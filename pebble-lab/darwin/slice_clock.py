@@ -3,14 +3,12 @@
 import ctypes as ct
 from collections import Counter
 from pathlib import Path
-import subprocess
-import tempfile
 
 import unicorn as u
 from unicorn.arm64_const import UC_ARM64_REG_PC as PC
 
 from image import require
-from host_tools import helper_path
+from host_tools import build_helper
 
 
 class BlockSamples(ct.Structure):
@@ -75,20 +73,7 @@ class State(ct.Structure):
 
 def build(source=None):
     source = source or Path(__file__).resolve().with_suffix('.c')
-    path = helper_path(source)
-    directory = path.parent
-    if not path.is_file():
-        directory.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=directory) as td:
-            out = Path(td) / path.name
-            subprocess.run(['gcc.exe', '-std=c11', '-O3', '-Wall', '-Wextra', '-shared',
-                            str(source), '-o', str(out)], check=True, timeout=60,
-                           creationflags=subprocess.CREATE_NO_WINDOW)
-            try:
-                out.rename(path)
-            except FileExistsError:
-                pass
-    return path
+    return build_helper(source)
 
 
 class SliceClock:

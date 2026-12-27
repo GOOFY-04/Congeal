@@ -1,10 +1,12 @@
-"""Check for host tools without starting a guest or building helper DLLs."""
+"""Probe host tools without side effects and build requested helpers on demand."""
 import hashlib
 import importlib.util
 from pathlib import Path
 import platform
 import shutil
 import sys
+import subprocess
+import tempfile
 
 from msl import compiler_directory
 
@@ -15,6 +17,23 @@ def helper_path(source):
         digest.update(source.with_name('guest_arena.h').read_bytes())
     key = digest.hexdigest()[:16]
     return source.parents[1] / 'build' / f'{source.stem.replace("_", "-")}-{key}.dll'
+
+
+def build_helper(source):
+    path = helper_path(source)
+    directory = path.parent
+    if not path.is_file():
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=directory) as td:
+            out = Path(td) / path.name
+            subprocess.run(['gcc.exe', '-std=c11', '-O3', '-Wall', '-Wextra', '-shared',
+                            str(source), '-o', str(out)], check=True, timeout=60,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+            try:
+                out.rename(path)
+            except FileExistsError:
+                pass
+    return path
 
 
 def helper_status(name):

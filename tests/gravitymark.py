@@ -171,7 +171,8 @@ class ProgressLog(bytearray):
 
 
 class SceneCapture:
-    def __init__(self, vm, limit=12, benchmark=False, *, verbose=True):
+    def __init__(self, vm, limit=12, benchmark=False, *, verbose=True, pixel_stats=None):
+        self.pixel_stats = pixel_stats
         self.vm = vm
         self.verbose = verbose
         self.limit = limit
@@ -225,12 +226,15 @@ class SceneCapture:
         ncolors = 0
         active = 0
         if len(raw) == 1920 * 1080 * 4:
-            area = Image.frombytes('RGBA', (1920, 1080), raw, 'raw', 'BGRA').crop(
-                (240, 135, 1680, 945)).convert('RGB')
-            colors = area.getcolors(4096)
-            ncolors = len(colors) if colors else 4097
-            active = sum(area.convert('L').histogram()[4:])
-            interior = ncolors >= 64 and active >= area.width * area.height // 100
+            box = (240, 135, 1680, 945)
+            if self.pixel_stats:
+                ncolors, active = self.pixel_stats(raw, (1920, 1080), box)
+            else:
+                area = Image.frombytes('RGBA', (1920, 1080), raw, 'raw', 'BGRA').crop(box).convert('RGB')
+                colors = area.getcolors(4096)
+                ncolors = len(colors) if colors else 4097
+                active = sum(area.convert('L').histogram()[4:])
+            interior = ncolors >= 64 and active >= 1440 * 810 // 100
         stats = dict(self.stats, presented=frame['presented'],
                      variedInterior=interior, interiorColors=min(ncolors, 4097), interiorLitPixels=active,
                      bgraSha256=hashlib.sha256(raw).hexdigest())

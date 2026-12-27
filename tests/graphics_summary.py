@@ -38,6 +38,13 @@ def measured(row):
               'executionSha256', 'timesSha256', 'metricsSha256'):
         check(re.fullmatch('[0-9a-f]{64}', row[k]), 'missing content digest')
     check(re.fullmatch('[0-9a-f]{40}', row['runtimeRevision']), 'invalid revision')
+    if 'pixelStatsSha256' in row:
+        check(isinstance(row['pixelStatsSha256'], str) and re.fullmatch('[0-9a-f]{64}', row['pixelStatsSha256']),
+              'invalid pixel statistics digest')
+    if ('pixelStatsSha256' in row or 'validationNanoseconds' in counts or
+            'firstFrameValidationNanoseconds' in counts):
+        check(0 < counts.get('firstFrameValidationNanoseconds', 0) <= counts.get('validationNanoseconds', 0)
+              < (row['benchmarkSeconds']+1)*1e9, 'invalid validation time')
     check(all((type(v) is int and v >= 0) if k != 'backendSeconds'
               else (type(v) is float and math.isfinite(v) and v >= 0)
               for k, v in counts.items()), 'invalid measured counter')
@@ -147,6 +154,8 @@ def summarize(summary, execution, work, description, revision):
         'timestamps', 'intervals', 'passIndices', 'deltaSum', 'measuredSpan',
         'firstPresentSeconds', 'medianSeconds', 'maxSeconds')}
     row['measured'] = work.copy()
+    if 'pixelStatsSha256' in summary:
+        row['pixelStatsSha256'] = summary['pixelStatsSha256']
     for key in ('backendBatches', 'gpuTimedBatches', 'gpuNanoseconds', 'backendSeconds'):
         row['measured'][key] = round(summary['finishCounters'][key]-summary['startCounters'][key], 6)
     measured(row)

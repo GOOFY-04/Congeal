@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
@@ -95,8 +96,30 @@ def phase_counts(summary, worker):
     return result
 
 
+def validation_counts(summary, require_native=False):
+    """Validate observer time separately from translation, readback and GPU timing."""
+    names = ('firstFrameValidationNanoseconds', 'validationNanoseconds')
+    if require_native or 'pixelStatsSha256' in summary:
+        digest = summary.get('pixelStatsSha256')
+        check(isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest),
+              'wrong pixel statistics helper digest')
+        if require_native:
+            from host_tools import helper_path
+            path = helper_path(ROOT/'pebble-lab/darwin/pixel_stats.c')
+            check(path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest,
+                  'pixel statistics helper does not match report')
+    elif not any(k in summary for k in names):
+        return {}
+    a, b = (summary.get(k) for k in names)
+    check(type(a) is int and type(b) is int and 0 < a <= b < (summary['benchmarkSeconds']+1)*1e9,
+          'invalid validation times')
+    return dict(zip(names, (a, b)))
+
+
 class Evidence:
-    def __init__(self):
+    def __init__(self, native_pixels=False):
+        self.native_pixels = native_pixels
+        self.observer_ns = 0
         self.log = ProgressLog()
         self.data = {}
         self.times = None
@@ -138,15 +161,24 @@ class Evidence:
         vm.stdout.on_write = observe
         vm.stdout.start = self.log.start
         vm.trace_launches = True
-        self.capture = SceneCapture(vm, benchmark=True, verbose=False)
+        stats = None
+        if self.native_pixels:
+            from pixel_stats import BgraStats
+            stats = BgraStats()
+            self.data['pixelStatsSha256'] = stats.sha256
+        self.capture = SceneCapture(vm, benchmark=True, verbose=False, pixel_stats=stats)
         vm.encoder.on_complete = self.capture.complete
         vm.encoder.on_present = self.present
 
     def present(self, frame, raw):
         cap = self.capture
+        begin = time.perf_counter_ns()
         cap.present(frame, raw)
         if not cap.started:
             return
+        self.observer_ns += time.perf_counter_ns() - begin
+        if len(cap.candidates) == 1:
+            self.data['firstFrameValidationNanoseconds'] = self.observer_ns
         check((frame['width'], frame['height']) == (1920, 1080)
               and frame['status'] == frame['blitStatus'] == 4 and frame['pixelFormat'] in (80, 81),
               'invalid scene frame')
@@ -169,6 +201,7 @@ class Evidence:
         check(vm is cap.vm and self.log == vm.stdout, 'inconsistent observation')
         self.times = vm.extension.files.get(TIMES)
         self.data.update(
+            validationNanoseconds=self.observer_ns,
             exitCode=code, status='incomplete', elapsedSeconds=round(time.monotonic()-self.log.start, 3),
             startupVerified=bool(vm.entered_main and vm.initialized == len(vm.image.initializers)
                                  and enc.presented and enc.completed_draws and self.scene
@@ -305,6 +338,7 @@ def verify_saved(opts):
         prev = mark
     work = scene_work(summary)
     work.update(phase_counts(summary, worker))
+    work.update(validation_counts(summary, getattr(opts, 'native_pixel_stats', False)))
     if any('batchedIndirectDraws' in mark for mark in (start, finish, worker)):
         start_n, end_n, total = [mark.get('batchedIndirectDraws') for mark in (start, finish, worker)]
         check(all(type(n) is int for n in (start_n, end_n, total))
@@ -350,7 +384,7 @@ def run(opts):
     check(not dest.exists() and not any(p.suffix.lower() == '.app' for p in [dest, *dest.parents]),
           'choose a new output directory outside application bundles')
     dest.mkdir(parents=True)
-    observer = Evidence()
+    observer = Evidence(getattr(opts, 'native_pixel_stats', False))
     with tempfile.TemporaryDirectory() as temp:
         report = Path(temp)/'run.json'
         status = launch(command(opts, report), observer=observer)
@@ -409,6 +443,7 @@ if __name__ == '__main__':
     parser.add_argument('--engine-dll', type=Path, help='verify the CPU engine digest after execution')
     parser.add_argument('--native-bridge', type=Path, help='verify the import helper digest after execution')
     parser.add_argument('--native-imports', action='store_true')
+    parser.add_argument('--native-pixel-stats', action='store_true', help='use the synchronous C observer')
     parser.add_argument('--high-qos', action='store_true', help='request Windows HighQoS during emulation')
     parser.add_argument('--prefer-performance-cores', action='store_true')
     parser.add_argument('--profile-blocks', action='store_true')
