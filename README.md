@@ -123,6 +123,6 @@ The repository includes source, tests and the demo recording. Supply the applica
 
 Congeal builds on [metal2vulkan](https://github.com/steelbrain/metal2vulkan) and [Unicorn](https://www.unicorn-engine.org/).
 
-- Congeal's original code is available under the [MIT License](LICENSE), except for the AIR patch.
-- The local modifications in [air/](air) are licensed under [LGPL-3.0-or-later](licenses/LICENSE-LGPL-3.0).
+- Congeal's original code is available under the [MIT License](LICENSE), except for the AIR and runtime patches.
+- The local modifications in [air/](air), [runtime/](runtime) and their [shared extractor](pinned.rs) are licensed under [LGPL-3.0-or-later](licenses/LICENSE-LGPL-3.0).
 - Third-party code, dependencies and artwork remain under their respective terms. See [third-party notices](THIRD_PARTY.md) before redistributing the SDK or demo.

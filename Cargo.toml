@@ -16,6 +16,10 @@ translator = { package = "metal2vulkan", git = "https://github.com/steelbrain/me
 
 [patch."https://github.com/steelbrain/metal2vulkan.git"]
 metal2vulkan-air = { path = "air" }
+metal2vulkan-runtime = { path = "runtime" }
+
+[features]
+multi-draw = []
 
 [profile.release]
 opt-level = 2

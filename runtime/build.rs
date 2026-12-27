@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// Changes to metal2vulkan-runtime at the revision in ../pinned.rs.
+use std::fs;
+
+#[path = "../pinned.rs"]
+mod pinned;
+
+const TREE: &str = "a60b16bed5eb87ded9752a2851508cce4faedf70";
+
+fn replace(source: &mut String, from: &str, to: &str) {
+    assert_eq!(source.matches(from).count(), 1, "runtime anchor {from}");
+    *source = source.replace(from, to);
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/range.rs");
+    let src = pinned::extract("metal2vulkan-runtime", TREE);
+    let lib = src.join("lib.rs");
+    let raw = fs::read_to_string(&lib).unwrap();
+    fs::write(lib, &raw[raw.find("mod alias;").expect("crate header")..]).unwrap();
+
+    let device = src.join("device.rs");
+    let mut raw = fs::read_to_string(&device).unwrap().replace("\r\n", "\n");
+    replace(
+        &mut raw,
+        "    pub(crate) max_allocations: u32,",
+        "    pub(crate) max_allocations: u32,\n    pub(crate) indirect_limit: u32,",
+    );
+    let prop =
+        "        let max_allocations = properties.properties.limits.max_memory_allocation_count;";
+    replace(&mut raw, prop, &format!("{prop}\n        let indirect_limit = if capabilities.features.core.multi_draw_indirect == vk::TRUE {{
+            properties.properties.limits.max_draw_indirect_count
+        }} else {{
+            1
+        }};"));
+    replace(
+        &mut raw,
+        "\n            max_allocations,\n",
+        "\n            max_allocations,\n            indirect_limit,\n",
+    );
+    fs::write(device, raw).unwrap();
+
+    let encoder = src.join("render_encoder.rs");
+    let mut raw = fs::read_to_string(&encoder).unwrap().replace("\r\n", "\n");
+    replace(
+        &mut raw,
+        "    Indirect {\n        arguments: &'a Buffer,",
+        "    Indirect {\n        count: u32,\n        arguments: &'a Buffer,",
+    );
+    replace(
+        &mut raw,
+        "        Ok(Call::Indirect {\n            arguments,",
+        "        Ok(Call::Indirect {\n            count: 1,\n            arguments,",
+    );
+    replace(
+        &mut raw,
+        "Call::Indirect {\n                            arguments, offset, ..",
+        "Call::Indirect {\n                            count, arguments, offset, ..",
+    );
+    replace(&mut raw, "at + offset,\n                                    1,\n                                    stride,",
+        "at + offset,\n                                    count,\n                                    stride,");
+    replace(
+        &mut raw,
+        "device.cmd_draw_indirect(command, reached, at + offset, 1, stride)",
+        "device.cmd_draw_indirect(command, reached, at + offset, count, stride)",
+    );
+    raw.push('\n');
+    raw.push_str(&fs::read_to_string("src/range.rs").unwrap());
+    fs::write(encoder, raw).unwrap();
+}

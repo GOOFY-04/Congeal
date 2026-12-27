@@ -385,6 +385,10 @@ class MetalABI:
             fn.restype = result
             fn.argtypes = args
         # Keep older lab builds usable without fabricating host timestamps.
+        self.record_profiled = getattr(lib, 'rm_record_profiled', None)
+        if self.record_profiled is not None:
+            self.record_profiled.restype = P
+            self.record_profiled.argtypes = [*lib.rm_record.argtypes, ct.POINTER(Q)]
         self.command_times = getattr(lib, 'rm_command_times', None)
         if self.command_times is not None:
             self.command_times.restype, self.command_times.argtypes = B, [P, ct.POINTER(Q)]

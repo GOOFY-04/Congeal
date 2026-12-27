@@ -151,6 +151,8 @@ RMHandle *rm_sampler_ex(RMRef, uint32_t min, uint32_t mag, uint32_t mip, uint32_
                         uint32_t t, uint32_t r, uint32_t compare, uint32_t anisotropy,
                         uint32_t normalized, float lodMin, float lodMax, uint32_t border);
 RMHandle *rm_record(RMRef, const RMRecord *, size_t);
+// Optional per-recording counts on success: draws in multi-draw calls, then those calls.
+RMHandle *rm_record_profiled(RMRef, const RMRecord *, size_t, uint64_t out[2]);
 bool rm_commit(RMRef, void (*)(void *), void *);
 uint32_t rm_status(RMRef);
 // Nanoseconds on the host clock. Kernel start/end, then GPU start/end.

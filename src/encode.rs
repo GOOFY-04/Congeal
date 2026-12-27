@@ -493,9 +493,24 @@ fn record(
     .map_err(describe)
 }
 
+#[cfg(feature = "multi-draw")]
+mod ranges;
+
 #[no_mangle]
 pub unsafe extern "C" fn rm_record(queue: H, records: *const Record, count: usize) -> *mut Handle {
+    rm_record_profiled(queue, records, count, ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rm_record_profiled(
+    queue: H,
+    records: *const Record,
+    count: usize,
+    profile: *mut [u64; 2],
+) -> *mut Handle {
     ffi(ptr::null_mut(), || {
+        #[cfg(feature = "multi-draw")]
+        let mut spans = ranges::Spans::default();
         let q = get(queue)?;
         let Object::Queue(queue) = &q.obj else {
             return Err("queue required".into());
@@ -508,7 +523,11 @@ pub unsafe extern "C" fn rm_record(queue: H, records: *const Record, count: usiz
             }
             let records = std::slice::from_raw_parts(records, count);
             let mut begin = 0;
-            for (i, r) in records.iter().enumerate() {
+            let mut next = 0;
+            while next < records.len() {
+                let i = next;
+                next += 1;
+                let r = &records[i];
                 // At most seven additional colors and ten resolve destinations.
                 if r.op == Op::RenderResolve as u32 {
                     active.idle()?;
@@ -529,13 +548,24 @@ pub unsafe extern "C" fn rm_record(queue: H, records: *const Record, count: usiz
                 }
                 record(q, &cb, &mut active, r, &records[begin..i])
                     .map_err(|e| format!("command {i} (opcode {}): {e}", r.op))?;
-                begin = i + 1;
+                #[cfg(feature = "multi-draw")]
+                if r.op == Op::DrawIndexedIndirect as u32 || r.op == Op::DrawIndirect as u32 {
+                    next = spans.after_scalar(q, &mut active, records, i)?;
+                }
+                begin = next;
             }
             if begin != records.len() {
                 return Err("missing Render after attachment records".into());
             }
         }
         active.idle()?;
+        if !profile.is_null() {
+            #[cfg(feature = "multi-draw")]
+            let result = [spans.draws, spans.calls];
+            #[cfg(not(feature = "multi-draw"))]
+            let result = [0; 2];
+            profile.write(result);
+        }
         Ok(pack(&q.ctx, Object::Command(cb)))
     })
 }

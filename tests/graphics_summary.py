@@ -71,6 +71,15 @@ def measured(row):
               and counts['batchedComputeBindings'] <= row['batchedComputeBindings']
               and sum(counts[k] for k in ('recordNanoseconds', 'commitNanoseconds', 'waitNanoseconds'))
               <= counts['backendSeconds'] * 1e9 + 1500, 'invalid submission timing')
+    if 'multiDrawIndirectDraws' in counts or 'multiDrawIndirectCalls' in counts:
+        grouped = counts.get('multiDrawIndirectDraws', -1)
+        calls = counts.get('multiDrawIndirectCalls', -1)
+        prefix = counts.get('firstFrameMultiDrawIndirectDraws', -1)
+        first_calls = counts.get('firstFrameMultiDrawIndirectCalls', -1)
+        check(0 <= first_calls <= calls and 2*first_calls <= prefix <= grouped <= counts['indirectDraws']
+              and 2*(calls-first_calls) <= grouped-prefix
+              and bool(first_calls) == bool(prefix) and bool(calls-first_calls) == bool(grouped-prefix),
+              'invalid multi-draw totals')
     if 'batchedRenderBindings' in counts or 'batchedRenderBindings' in row:
         check(0 <= counts.get('firstFrameBatchedRenderBindings', -1) <= counts.get('batchedRenderBindings', -1)
               <= row.get('batchedRenderBindings', -1), 'invalid render binding count')

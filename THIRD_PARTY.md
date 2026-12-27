@@ -1,12 +1,12 @@
 # Third-party notices
 
-Congeal was previously called ReverseMolten. The [MIT License](LICENSE) covers its original code except for the [local AIR patch](https://github.com/GOOFY-04/Congeal/tree/main/air), which uses LGPL-3.0-or-later. Third-party code, libraries and artwork retain their own terms.
+Congeal was previously called ReverseMolten. The [MIT License](LICENSE) covers its original code except for the local AIR and runtime patches, which use LGPL-3.0-or-later. Third-party code, libraries and artwork retain their own terms.
 
 ## GPU backend and shader translation
 
 Congeal uses [steelbrain/metal2vulkan at be289d6](https://github.com/steelbrain/metal2vulkan/tree/be289d6d80ebe0f837402283ef1805ba4ab09677) for AIR translation and Vulkan execution. The upstream license offers GPL-2.0-or-later or LGPL-3.0-or-later. See the [upstream notice](licenses/LICENSE) and the [GPL 2.0](licenses/LICENSE-GPL-2.0), [GPL 3.0](licenses/LICENSE-GPL-3.0) and [LGPL 3.0](licenses/LICENSE-LGPL-3.0) texts.
 
-Congeal's `reverse_molten.dll` includes the upstream translator and runtime under the LGPL option. The [Cargo patch](https://github.com/GOOFY-04/Congeal/blob/main/Cargo.toml) replaces `metal2vulkan-air`. Its [build script](https://github.com/GOOFY-04/Congeal/blob/main/air/build.rs) verifies the pinned AIR source tree from Cargo's Git database, extracts it into the build output directory and applies the [resource-handle changes](https://github.com/GOOFY-04/Congeal/tree/main/air/src). It leaves the shared checkout intact. The local AIR modifications are licensed under LGPL-3.0-or-later.
+Congeal's `reverse_molten.dll` includes the upstream translator and runtime under the LGPL option. The [Cargo patch](https://github.com/GOOFY-04/Congeal/blob/main/Cargo.toml) replaces `metal2vulkan-air` and `metal2vulkan-runtime`. The [shared build helper](https://github.com/GOOFY-04/Congeal/blob/main/pinned.rs) verifies both pinned source trees from Cargo's Git database and extracts them into the build output directories. The [AIR patch](https://github.com/GOOFY-04/Congeal/tree/main/air) handles resource selection and local tables. The [runtime patch](https://github.com/GOOFY-04/Congeal/tree/main/runtime) adds a checked indirect draw range to the render encoder. Both leave the shared checkout intact. The helper and the local changes to these crates are licensed under LGPL-3.0-or-later.
 
 [Cargo.lock](Cargo.lock) identifies the Rust dependencies and revisions. The [licenses directory](licenses) contains upstream and dependency notices. Those notices cover the corresponding components only. See [preparing a release](docs/SDK.md#preparing-a-release) for source and binary packaging.
 

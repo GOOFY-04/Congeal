@@ -90,6 +90,9 @@ def phase_counts(summary, worker):
     extra = ('batchedComputeDispatches', 'batchedComputeBarriers')
     if any(k in mark for k in extra for mark in (start, first, end, worker)):
         keys += extra
+    multi = ('multiDrawIndirectDraws', 'multiDrawIndirectCalls')
+    if any(k in mark for k in multi for mark in (start, first, end, worker)):
+        keys += multi
     for k in keys:
         a, b, c, d = (mark.get(k) for mark in (start, first, end, worker))
         check(all(type(v) is int for v in (a, b, c, d)) and 0 <= a <= b <= c <= d,

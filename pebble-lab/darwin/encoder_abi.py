@@ -140,6 +140,7 @@ class EncoderABI:
         self.backend_seconds=0.0
         self.readback_ns = 0
         self.pack_ns = self.record_ns = self.commit_ns = self.wait_ns = 0
+        self.multi_draws = self.multi_calls = 0
         self.gpu_nanoseconds = self.gpu_timed_batches = 0
         self.longest_batch_seconds=0.0
         self.completed_draws=0
@@ -1065,7 +1066,12 @@ class EncoderABI:
                 packing = time.perf_counter_ns()
                 raw = pack_records(batch, uploads)
                 started = time.perf_counter_ns()
-                cb = vm.metal.checked(lib.rm_record(queue, raw, len(raw)))
+                profile = getattr(vm.metal_abi, 'record_profiled', None)
+                if profile is not None:
+                    grouped = (ct.c_uint64 * 2)()
+                    cb = vm.metal.checked(profile(queue, raw, len(raw), grouped))
+                else:
+                    cb = vm.metal.checked(lib.rm_record(queue, raw, len(raw)))
                 try:
                     recorded = time.perf_counter_ns()
                     vm.metal.checked(lib.rm_commit(cb, _completed, None))
@@ -1082,6 +1088,9 @@ class EncoderABI:
                             self.gpu_timed_batches += 1
                 finally:
                     vm.metal.destroy(cb)
+                if profile is not None:
+                    self.multi_draws += grouped[0]
+                    self.multi_calls += grouped[1]
                 self.vulkan_submissions += 1
                 elapsed = (time.perf_counter_ns() - started) * 1e-9
                 self.pack_ns += started - packing

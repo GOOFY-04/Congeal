@@ -214,6 +214,10 @@ The first argument selects the shader library and the second selects the output 
 
 ## Recording and lifetime rules
 
+The optional Cargo feature `multi-draw` combines adjacent indirect draws in the Rust backend. The first draw uses the full scalar path. Matching primitive and index state, the same argument buffer, and tightly packed 16-byte or 20-byte arguments are required. The backend checks the enabled Vulkan feature and device count limit. Cases involving attachment feedback, unbound reads, shader writes or draw-dependent viewports stay scalar. Arguments remain on the GPU. `rm_record_profiled` returns the number of draws in grouped calls and the number of such Vulkan calls, both per recording. `rm_record` keeps its existing ABI.
+
+Build a separate DLL with `cargo +stable-x86_64-pc-windows-gnu build --locked --release --features multi-draw --target-dir target/multi-draw`. To check the feature, run `.\tests\indirect.ps1 -TargetDir target/multi-draw -Ranges -GPU 'RTX 4060'` in the source checkout. Use `-RequireMultiDraw` for a device known to enable it or `-Scalar` for the control build. Each case exercises a private argument buffer, state and stride boundaries, an invalid final offset and 24 full image readbacks.
+
 Record a command buffer on one thread with one encoder open at a time. Call `endEncoding()` before opening the next encoder. The C++ front end retains bound resources, copies 1–4096 bytes passed to `setBytes` immediately and snapshots attachments when the render encoder is created. At `commit()`, the backend processes the encoders in order and handles Vulkan dependencies and barriers. Events may require separate GPU submissions.
 
 Create a fence with `device->newFence()` to order passes on the same device. Compute and blit encoders expose `updateFence(fence)` and `waitForFence(fence)`. On render encoders, pass a second argument selecting `RenderStageVertex`, `RenderStageFragment` or their bitwise union. The runtime conservatively orders the entire pass and rejects other stage masks.
@@ -242,7 +246,7 @@ Create an `NS::AutoreleasePool` on each calling thread and drain nested pools in
 
 ## Preparing a release
 
-The [MIT License](../LICENSE) covers original Congeal code except for the AIR patch. The Rust backend incorporates metal2vulkan and the modified AIR translator under [LGPL-3.0-or-later](../licenses/LICENSE-LGPL-3.0). That code is linked into `reverse_molten.dll`. The [third-party notices](../THIRD_PARTY.md) describe separate terms for dependencies and demo assets.
+The [MIT License](../LICENSE) covers original Congeal code except for the AIR and runtime patches. The Rust backend incorporates metal2vulkan with both modifications under [LGPL-3.0-or-later](../licenses/LICENSE-LGPL-3.0). That code is linked into `reverse_molten.dll`. The [third-party notices](../THIRD_PARTY.md) describe separate terms for dependencies and demo assets.
 
 Run `python tests/sdk_docs.py` from the source checkout to check the SDK's local links and compare packaged notices with the originals. This uses a temporary directory and requires PowerShell. It leaves existing SDK builds untouched.
 

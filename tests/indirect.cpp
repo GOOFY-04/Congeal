@@ -15,6 +15,10 @@ template <class T> NS::SharedPtr<T> own(T *v, NS::Error **e = nullptr) {
     return NS::TransferPtr(v);
 }
 
+#ifdef RM_TEST_RANGES
+#include "indirect_ranges.hpp"
+#endif
+
 int main(int argc, char **argv) {
     try {
         if (argc != 3) throw std::runtime_error("usage: indirect.exe <file.metallib> <GPU substring>");
@@ -138,6 +142,10 @@ int main(int argc, char **argv) {
         }
         std::printf("%s, 1920x1080, 2 x 500000 indirect instances, white=%u, mismatches=%u\n",
                     device->name()->utf8String(), white, errors);
+#ifdef RM_TEST_RANGES
+        testRanges(device.get(), queue->native(), pipeline->native(), target->native(), result->native(),
+                   indices->native(), RM_TEST_RANGES == 2);
+#endif
         return errors || white != 1000000;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "%s\n", e.what());
