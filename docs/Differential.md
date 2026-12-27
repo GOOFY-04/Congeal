@@ -98,6 +98,23 @@ Add `--indirect` to the render commands to run 1,024 plain and 1,024 indexed ind
 
 The Apple M3, RTX 4060 Laptop GPU and Intel integrated graphics returned identical BGRA bytes for the same ARM64 program with MSL 3.0. The output SHA-256 was `c8dc0ceeb1ef37798c25fac01e68fd4466333c922104a3fadb8a3b8734bdb676`. With `--native-imports`, both Windows devices recorded 2,046 batched messages and two ordinary sends. The checker also requires the MSL 2.3 control to match its own expected pixels.
 
+### Repeat an Apple reference offline
+
+Use `--save-reference NEW_DIR` with a live run of [compare_render.py](../tools/compare_render.py) to retain the trusted ARM64 test executable, original Metal pixels, exact MSL 3.0 libraries and their manifests locally. The directory includes a Git ignore rule. Save the printed SHA-256 separately. Only use bundles you built on a trusted Mac. A checksum binds the files to that result but cannot authenticate the person who supplied the checksum.
+
+```powershell
+$folder = 'target/differential/my-indirect'
+$report = 'target/differential/my-indirect-live.json'
+python -I -B tools/compare_render.py --host metal-reference --indirect --gpu 4060 --native-imports --save-reference $folder --save $report
+if ($LASTEXITCODE) { throw 'Reference comparison failed' }
+$pin = (Get-Content -Raw -LiteralPath $report | ConvertFrom-Json).referenceSha256
+python -I -B tools/compare_render.py --reuse-reference $folder --reference-sha256 $pin --indirect --gpu Intel --native-imports
+```
+
+Repeat with the same mode on another device or with a different backend. Each mode needs its own reference. The offline path checks the local test source, mode, executable, Apple readback, library manifest and libraries, then copies the executable to a temporary directory. It ignores `CONGEAL_MAC`, rejects an explicit host and stops on a missing or changed file. The Windows MSL 2.3 control still needs the local compiler. The MSL 3.0 pass disables compilation and requires every original request to hit the validated archive. A report with `offlineReference: true` compares against saved native results.
+
+With the contiguous draw path at `595eb3c`, the indirect test used a single M3 reference for four offline comparisons. Both the RTX 4060 Laptop GPU and Intel integrated graphics matched all 2,048 pixels with and without native imports. The native path grouped 2,046 of 2,048 sends on both devices. Both paths passed all logical draws to the backend. Direct draws and dynamic strides also matched exactly. The four-attachment checks below retain separate error counts.
+
 ## Four color attachments and depth
 
 [dual_gbuffer.m](../tests/dual_gbuffer.m) uses three separate MSL libraries, a scissored triangle at depth 0.25 and a second triangle behind the clear depth. The five formats match a four-target pipeline observed in GravityMark. The probe uses original test code and no application assets. A compute kernel reads all attachments before a blit saves their stored bytes. The 64 × 8 frame has 300 covered pixels and 212 cleared pixels.

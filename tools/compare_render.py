@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tools'))
 from compare_compute import digest, native  # noqa: E402
 import deferred_readback as deferred  # noqa: E402
+import render_reference as saved  # noqa: E402
 from compile_archive import build  # noqa: E402
 from image import require  # noqa: E402
 from metal_archive import inspect_archive  # noqa: E402
@@ -114,8 +115,15 @@ def launch(directory, args, original, archive=None):
 
 def run(args):
     pin = DEFERRED_PIN if args.gbuffer else PIN
-    model, source_hash, binary, apple = native(args.host, args.timeout, render=not args.gbuffer,
-                                              indirect=args.indirect, strided=args.strided, gbuffer=args.gbuffer)
+    saved.options(args)
+    offline = bool(args.reuse_reference)
+    reference_pin = args.reference_sha256
+    if offline:
+        (model, source_hash, binary, apple), manifest, manifest_pin = saved.restore(args)
+    else:
+        args.host = args.host or os.getenv('CONGEAL_MAC')
+        model, source_hash, binary, apple = native(args.host, args.timeout, render=not args.gbuffer,
+                                                  indirect=args.indirect, strided=args.strided, gbuffer=args.gbuffer)
     if args.gbuffer:
         deferred.validate(apple, 300)
     else:
@@ -126,22 +134,35 @@ def run(args):
         first, capped = launch(root, args, binary)
         index = root/'requests/requests.json'
         requests = validate_pair(index, first['metalCapture'], args.gbuffer)
-        archive = build(index, pin, root/'libraries', args.host, args.timeout)
+        if offline:
+            archive = build(index, pin, root/'libraries', None, args.timeout, offline=True,
+                            reuse=manifest, reuse_digest=manifest_pin)
+            require(archive['sha256'] == manifest_pin and not archive['compileRequests']
+                    and archive['reused'] == len(requests), 'reference did not replay exactly')
+        else:
+            archive = build(index, pin, root/'libraries', args.host, args.timeout)
         verify_libraries(root/'libraries/manifest.json', archive['sha256'], requests, args.gbuffer)
         second, translated = launch(root, args, binary, archive)
-    require((args.gbuffer or apple == translated) and capped != translated, 'unexpected differential')
-    proc = second['processes'][0]
-    require(first['processes'][0]['device'] == proc['device']
-            and all(first.get(k) == second.get(k) for k in ('engineSha256', 'backendSha256', 'nativeImportsSha256')),
-            'different runtime or GPU')
+        require((args.gbuffer or apple == translated) and capped != translated, 'unexpected differential')
+        proc = second['processes'][0]
+        require(first['processes'][0]['device'] == proc['device']
+                and all(first.get(k) == second.get(k)
+                        for k in ('engineSha256', 'backendSha256', 'nativeImportsSha256')),
+                'different runtime or GPU')
+        if args.gbuffer:
+            comparison = deferred.compare(apple, translated, capped)
+        if args.save_reference:
+            reference_pin = saved.save(args, model, source_hash, binary, apple, archive, root/'libraries')
     result = dict(native=model, gpu=proc['device'], sourceSha256=source_hash, arm64Sha256=digest(binary),
                 engineSha256=second['engineSha256'], backendSha256=second['backendSha256'],
                 nativeImports=proc['nativeImports'], nativeImportsSha256=second.get('nativeImportsSha256'),
                 draws=proc['draws'], dynamicStride=args.strided, batchedIndirectDraws=proc['batchedIndirectDraws'],
                 libraries=archive['libraries'], captureSha256=pin, archiveSha256=archive['sha256'],
                 manifestHits=proc['manifestHits'], versionFallbacks=proc['versionFallbacks'])
+    if reference_pin:
+        result.update(referenceSha256=reference_pin, offlineReference=offline)
     if args.gbuffer:
-        result.update(deferred=deferred.compare(apple, translated, capped), nativeSha256=digest(apple),
+        result.update(deferred=comparison, nativeSha256=digest(apple),
                       translatedSha256=digest(translated), cappedSha256=digest(capped))
     else:
         result.update(pixels=len(apple)//4, bgraSha256=digest(apple), cappedBgraSha256=digest(capped))
@@ -150,7 +171,11 @@ def run(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--host', default=os.getenv('CONGEAL_MAC'), help='trusted Apple Silicon SSH host')
+    p.add_argument('--host', help='trusted Apple Silicon SSH host (default CONGEAL_MAC for live comparisons)')
+    choice = p.add_mutually_exclusive_group()
+    choice.add_argument('--save-reference', type=Path, help='save verified probe and native pixels in a new directory')
+    choice.add_argument('--reuse-reference', type=Path, help='replay a trusted local reference with no SSH')
+    p.add_argument('--reference-sha256', help='trusted reference.json digest for --reuse-reference')
     p.add_argument('--gpu', default='4060')
     p.add_argument('--engine', type=Path)
     p.add_argument('--backend', type=Path, default=ROOT/'target/release/reverse_molten.dll')
@@ -171,13 +196,16 @@ def main():
         with args.save.open('x', encoding='utf8') as f:
             json.dump(result, f, indent=2)
             f.write('\n')
+    if args.save_reference:
+        print('Reference SHA256', result['referenceSha256'])
+    label = ('stored ' if result.get('offlineReference') else '') + result['native']
     if args.gbuffer:
         report = result['deferred']
-        print('PASS bounded comparison', result['native'], 'and', result['gpu'], report['pixels'], 'pixels,',
+        print('PASS bounded comparison', label, 'and', result['gpu'], report['pixels'], 'pixels,',
               report['differingBytes'], 'different bytes,', report['attachmentDifferences'],
               'max curve distance', report['maxCurveDistanceUlp'], 'ULP')
         return
-    print('PASS', result['native'], 'and', result['gpu'], result['draws'], 'draws,',
+    print('PASS', label, 'and', result['gpu'], result['draws'], 'draw,' if result['draws'] == 1 else 'draws,',
           result['batchedIndirectDraws'], 'batched,', result['pixels'],
           'identical pixels, two isolated MSL 3.0 libraries and a verified MSL 2.3 control')
 

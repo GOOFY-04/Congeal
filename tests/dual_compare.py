@@ -84,6 +84,113 @@ class RenderChecks(unittest.TestCase):
                 call.assert_not_called()
 
 
+class SavedRenderChecks(unittest.TestCase):
+    @staticmethod
+    def options(path, **changes):
+        from types import SimpleNamespace
+        opts = dict(host=None, save_reference=None, reuse_reference=path,
+                    reference_sha256='1'*64, indirect=True, strided=False, gbuffer=False)
+        return SimpleNamespace(**dict(opts, **changes))
+
+    def test_reject_unpinned_and_mixed_inputs_before_running(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d, patch.object(render, 'native') as mac, \
+                patch.object(render, 'launch') as windows, patch.object(render, 'build') as compiler:
+            root = Path(d)
+            for args in [dict(host='some-host'), dict(save_reference=root/'out'),
+                         dict(reuse_reference=None), dict(reference_sha256=None),
+                         dict(reference_sha256='x'*64), dict(reference_sha256='1'*63)]:
+                with self.assertRaises(ValueError):
+                    render.run(self.options(root, **args))
+            (root/'reference.json').write_text('{}', encoding='ascii')
+            with self.assertRaises(ValueError):
+                render.run(self.options(root))
+            mac.assert_not_called()
+            windows.assert_not_called()
+            compiler.assert_not_called()
+
+    def test_round_trip_and_reject_modified_files(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from render_reference import options, restore, save, source_hash
+        with tempfile.TemporaryDirectory() as d, patch('render_reference.Image') as image, \
+                patch('render_reference.load_archive') as library:
+            root = Path(d).resolve()
+            dest = root/'results'
+            binary, pixels = b'fixture', render.reference(True, True)
+            image.return_value = SimpleNamespace(raw=binary)
+            libs = {'a': b'fragment', 'b': b'vertex'}
+            library.return_value = libs, 'test'
+            items = [dict(file=f'library-{i:04d}.metallib', librarySha256=render.digest(data))
+                     for i, data in enumerate(libs.values())]
+            raw = json.dumps(dict(libraries=items)).encode()
+            (root/'manifest.json').write_bytes(raw)
+            live = self.options(None, save_reference=dest, reference_sha256=None)
+            options(live)
+            source = source_hash(live)
+            pin = save(live, 'Apple M3', source, binary, pixels, dict(sha256=render.digest(raw)), root)
+            with self.assertRaises(ValueError):
+                options(live)
+            replay = self.options(dest, reference_sha256=pin)
+            options(replay)
+            expected = 'Apple M3', source, binary, pixels
+            self.assertEqual(restore(replay), (expected, dest/'manifest.json', render.digest(raw)))
+            self.assertEqual((dest/'.gitignore').read_text(encoding='ascii'), '*\n')
+            for file in (dest/'RenderProbe', dest/'reference.bin', dest/'reference.json',
+                         dest/'library-0000.metallib', dest/'library-0001.metallib', dest/'manifest.json'):
+                content = file.read_bytes()
+                file.write_bytes(content[:-1]+bytes([content[-1]^1]))
+                with self.assertRaises(ValueError):
+                    restore(replay)
+                file.write_bytes(content)
+            with self.assertRaises(ValueError):
+                restore(self.options(dest, reference_sha256=pin, indirect=False))
+            with self.assertRaises(ValueError):
+                restore(self.options(dest, reference_sha256=pin, gbuffer=True))
+            with patch('render_reference.source_hash', return_value='0'*64):
+                with self.assertRaises(ValueError):
+                    restore(replay)
+            with patch('render_reference.Image', return_value=SimpleNamespace(raw=b'wrong')):
+                with self.assertRaises(ValueError):
+                    restore(replay)
+            with self.assertRaises(ValueError):
+                save(live, 'Apple M3', source, binary, pixels, dict(sha256=render.digest(raw)), root)
+
+    def test_offline_paths_ignore_ambient_host_and_never_fall_back(self):
+        from unittest.mock import patch
+        from render_reference import source_hash
+        import os
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, CONGEAL_MAC='unused'), \
+                patch.object(render, 'native') as mac, patch.object(render.saved, 'restore') as restore, \
+                patch.object(render, 'launch') as launch, patch.object(render, 'validate_pair') as pair, \
+                patch.object(render, 'verify_libraries'), patch.object(render, 'build') as build:
+            opts = self.options(Path(d), timeout=30)
+            restored = ('Apple M3', source_hash(opts), b'fixture', render.reference(True, True))
+            manifest, pin = Path(d)/'manifest.json', '2'*64
+            restore.return_value = restored, manifest, pin
+            pair.return_value = {0: None, 1: None}
+            run = dict(engineSha256='a'*64, backendSha256='b'*64, metalCapture={},
+                       processes=[dict(device='test', draws=2048, batchedIndirectDraws=0,
+                                       nativeImports=False, manifestHits=2, versionFallbacks=0)])
+            cold, warm = (run, render.reference(False, True)), (run, restored[-1])
+            def prepare(changes):
+                launch.side_effect = [cold, warm]
+                build.return_value = dict(dict(sha256=pin, libraries=2, compileRequests=0, reused=2), **changes)
+            prepare({})
+            with patch.object(render, 'ROOT', Path(d)):
+                (Path(d)/'target').mkdir()
+                row = render.run(opts)
+                self.assertIs(row['offlineReference'], True)
+                self.assertEqual(row['referenceSha256'], opts.reference_sha256)
+                self.assertIsNone(build.call_args.args[3])
+                self.assertEqual(build.call_args.kwargs, dict(offline=True, reuse=manifest, reuse_digest=pin))
+                for changes in (dict(compileRequests=1), dict(reused=1), dict(sha256='0'*64)):
+                    prepare(changes)
+                    with self.assertRaises(ValueError):
+                        render.run(opts)
+            mac.assert_not_called()
+
+
 class DeferredChecks(unittest.TestCase):
     @staticmethod
     def fixture(version, earlier=False):
