@@ -75,12 +75,13 @@ typedef struct {
     BindingRun *bindings;
     Arena *arena;
     uint64_t *arc_return;
+    uint64_t inline_stores, inline_dispatches, inline_barriers;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
 _Static_assert(sizeof(BindingRun) == 5568, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
-_Static_assert(sizeof(Gate) == 208 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 232 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256 };
@@ -155,35 +156,40 @@ static int count_arc(Gate *gate, Entry *entry, uint64_t *value)
     return 1;
 }
 
-// Only use the API at a normal, synchronous interrupt. Restrict the
-// destination to a single aligned word in the guest arena or current stack.
-// The two memory transfers use Unicorn, never a cast from a guest address.
-static int store_strong(void *uc, Gate *gate)
+// The private translator supplies a single-page copy for owned RW RAM.
+// An ordinary synchronous interrupt uses the stock Unicorn functions.
+// Neither interface exposes guest memory as a pointer to the bridge.
+typedef int (*Transfer)(void *, uint64_t, uint64_t *, uint32_t, int);
+
+static int data_range(Ownership *s, uint64_t address, unsigned n)
+{
+    uint64_t bytes = n * 8u;
+    return s && !(address & 7) &&
+           ((s->stack_size >= bytes && address - s->stack <= s->stack_size - bytes) ||
+            (s->heap_size >= bytes && address - s->heap <= s->heap_size - bytes));
+}
+
+static int store_strong(void *uc, Gate *gate, uint64_t address, uint64_t token, Transfer access)
 {
     Ownership *s = gate->ownership;
-    uint64_t address, token, old, zero = 0;
-    if (!s || !gate->draws || gate->draws->limit ||
-        gate->read(uc, gate->x0, &address) || (address & 7) ||
-        !((s->stack_size >= 8 && address - s->stack <= s->stack_size - 8) ||
-          (s->heap_size >= 8 && address - s->heap <= s->heap_size - 8)) ||
-        gate->read(uc, gate->x0 + 1, &token))
+    uint64_t old;
+    if (!gate->draws || gate->draws->limit || !data_range(s, address, 1))
         return 0;
     Owner *next = owner(s, token);
-    if (!next || next->refs >= UINT64_MAX - next->pending || s->load(uc, address, &old, 8))
+    if (!next || next->refs >= UINT64_MAX - next->pending ||
+        (access ? !access(uc, address, &old, 1, 0) : s->load(uc, address, &old, 8)))
         return 0;
     Owner *prev = owner(s, old);
     if (old && (!prev || (prev != next && prev->refs == 1)))
         return 0;
     ++next->refs;
-    if (s->store(uc, address, &token, 8)) {
+    if (access ? !access(uc, address, &token, 1, 1) : s->store(uc, address, &token, 8)) {
         --next->refs;
         return 0;
     }
     if (prev)
         --prev->refs;
     ++s->stores;
-    if (gate->write(uc, gate->x0, &zero))
-        gate->fallback(uc, UINT32_MAX);
     return 1;
 }
 
@@ -227,20 +233,16 @@ static Owner *known(Gate *gate, uint64_t token, unsigned kind)
     return s;
 }
 
-// Read a short array only on an ordinary synchronous interrupt, never from
-// a translated block. The sender can reuse the storage after this message.
-static int words(void *uc, Gate *gate, uint64_t address, uint64_t *out, unsigned n)
+// The sender can reuse the storage as soon as this message returns.
+static int words(void *uc, Gate *gate, uint64_t address, uint64_t *out, unsigned n, Transfer access)
 {
     Ownership *s = gate->ownership;
-    uint64_t bytes = n * 8;
-    if (!uc || !s || (address & 7) ||
-        !((s->stack_size >= bytes && address - s->stack <= s->stack_size - bytes) ||
-          (s->heap_size >= bytes && address - s->heap <= s->heap_size - bytes)))
+    if (!uc || !data_range(s, address, n))
         return 0;
-    return !s->load(uc, address, out, bytes);
+    return access ? access(uc, address, out, n, 0) : !s->load(uc, address, out, n * 8u);
 }
 
-static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *args)
+static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *args, Transfer access)
 {
     BindingRun *run = gate->bindings;
     if (!run || run->used >= run->limit || run->used >= MAX_BINDINGS ||
@@ -250,7 +252,7 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     unsigned end = run->render ? OPS : VERTEX_BUFFER;
     while (op < end && args[1] != run->selectors[op])
         ++op;
-    if (op == end)
+    if (op == end || (access && op != GROUPS && op != THREADS && op != INDIRECT && op != BARRIER))
         return 0;
     uint64_t *item = run->items[run->used], a = args[2], b = args[3], c = args[4];
     Owner *buf, *binding = NULL;
@@ -289,21 +291,21 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         break;
     case GROUPS:
     case THREADS:
-        if (!run->pipeline || !words(uc, gate, a, item + 3, 3) ||
-            !words(uc, gate, b, item + 6, 3))
+        if (!run->pipeline || !words(uc, gate, a, item + 3, 3, access) ||
+            !words(uc, gate, b, item + 6, 3, access))
             return 0;
         break;
     case INDIRECT:
         buf = binding = known(gate, a, BUFFER);
         if (!run->pipeline || !buf || (b & 3) || buf->length < 12 ||
-            b > buf->length - 12 || !words(uc, gate, c, item + 4, 3))
+            b > buf->length - 12 || !words(uc, gate, c, item + 4, 3, access))
             return 0;
         item[1] = a;
         item[3] = b;
         break;
     case BARRIER: {
         uint64_t tokens[MAX_BARRIER];
-        if (!b || b > MAX_BARRIER || !words(uc, gate, a, tokens, (unsigned)b))
+        if (!b || b > MAX_BARRIER || !words(uc, gate, a, tokens, (unsigned)b, access))
             return 0;
         for (unsigned i = 0; i < b; ++i) {
             if (!held(gate, tokens[i], BUFFER) && !held(gate, tokens[i], TEXTURE))
@@ -349,6 +351,12 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     }
     item[0] = op;
     ++run->used;
+    if (access) {
+        if (op == BARRIER)
+            ++gate->inline_barriers;
+        else
+            ++gate->inline_dispatches;
+    }
     return 1;
 }
 
@@ -393,12 +401,29 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
         ++gate->arena->inlined;
         return 1;
     }
-    if (entry->kind == SERVICE && (append_draw(gate->draws, index, x) || append_binding(NULL, gate, index, x))) {
+    if (entry->kind == SERVICE && (append_draw(gate->draws, index, x) || append_binding(NULL, gate, index, x, NULL))) {
         x[0] = 0;
     } else if (entry->kind != NIL_ARC || !count_arc(gate, entry, x)) {
         return 0;
     }
     ++gate->inline_calls;
+    return 1;
+}
+
+// A second, optional predicate may use checked copies only. The engine
+// retains control of the address space and all ordinary memory hooks.
+__declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, void *uc, Transfer access)
+{
+    Gate *gate = opaque;
+    if (!gate->enabled || index >= gate->count || !gate->ownership || !access ||
+        (gate->arc_return && *gate->arc_return))
+        return 0;
+    Entry *entry = gate->entries + index;
+    if (entry->kind == STORE && store_strong(uc, gate, x[0], x[1], access))
+        ++gate->inline_stores;
+    else if (entry->kind != SERVICE || !append_binding(uc, gate, index, x, access))
+        return 0;
+    x[0] = 0;
     return 1;
 }
 
@@ -412,7 +437,7 @@ static int service_import(void *uc, Gate *gate, uint32_t index)
     }
     if (gate->batch(uc, ids, values, 8))
         return 0;
-    if (append_draw(gate->draws, index, gate->args) || append_binding(uc, gate, index, gate->args)) {
+    if (append_draw(gate->draws, index, gate->args) || append_binding(uc, gate, index, gate->args, NULL)) {
         uint64_t zero = 0;
         if (gate->write(uc, gate->x0, &zero))
             gate->fallback(uc, UINT32_MAX);
@@ -508,8 +533,15 @@ __declspec(dllexport) void import_trap(void *uc, uint32_t number, Gate *gate)
                     return;
                 }
             }
-            if (entry->kind == STORE && store_strong(uc, gate))
-                return;
+            if (entry->kind == STORE) {
+                uint64_t token, zero = 0;
+                if (!gate->read(uc, gate->x0, &arg) && !gate->read(uc, gate->x0 + 1, &token) &&
+                    store_strong(uc, gate, arg, token, NULL)) {
+                    if (gate->write(uc, gate->x0, &zero))
+                        gate->fallback(uc, UINT32_MAX);
+                    return;
+                }
+            }
             if (entry->kind == NIL_ARC && !gate->read(uc, gate->x0, &arg)) {
                 uint64_t value = arg;
                 if (count_arc(gate, entry, &value)) {

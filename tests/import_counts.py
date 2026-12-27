@@ -20,6 +20,11 @@ def check_fast_imports(row, *, draws=None):
     nil = row.get('nativeNilArcCalls', 0)
     refs = row.get('nativeResourceCalls', 0)
     stores = row.get('nativeStrongStores', 0)
+    data = ('inlineStrongStores', 'inlineComputeDispatches', 'inlineComputeBarriers')
+    if any(key in row for key in data):
+        for key, count in zip(data, (stores, dispatches, barriers)):
+            if type(row.get(key)) is not int or type(count) is not int or not 0 <= row[key] <= count:
+                raise ValueError('inconsistent inline data totals')
     inline = row.get('inlineImportCalls', 0)
     total = row.get('nativeObjCCalls', 0)
     if (('nativeResourceCalls' in row) != ('nativeStrongStores' in row)
@@ -28,6 +33,6 @@ def check_fast_imports(row, *, draws=None):
                        (nil, refs, stores, inline, draws, bindings, render, total, dispatches, barriers, reuse))
             or reuse > bindings + render + dispatches
             or stores > refs or nil + refs + draws + bindings + render + dispatches + barriers > total
-            or inline > nil + refs - stores + draws + bindings + render + barriers
+            or inline > nil + refs - stores + draws + bindings + render + barriers - row.get('inlineComputeBarriers', 0)
             or (not row.get('nativeImports', True) and total)):
         raise ValueError('inconsistent native import totals')

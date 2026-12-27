@@ -284,6 +284,8 @@ int congeal_slice_v1(uc_engine *uc, uc_hook hh, uint32_t *blocks)
     # recover the ordinary path, including already translated code.
     h = h.replace('    uint32_t *congeal_blocks;', '''    uint32_t *congeal_blocks;
     int (*congeal_import)(void *, uint32_t, uint64_t *);
+    int (*congeal_data)(void *, uint32_t, uint64_t *, void *,
+                         int (*)(void *, uint64_t, uint64_t *, uint32_t, int));
     uint64_t congeal_base;
     uint32_t congeal_count;''')
     c += '''
@@ -305,6 +307,24 @@ int congeal_imports_v1(uc_engine *uc, uc_hook hh, uint64_t base, uint32_t count,
     hk->congeal_base = base;
     hk->congeal_count = count;
     hk->congeal_import = attempt;
+    return 1;
+}
+
+UNICORN_EXPORT
+int congeal_import_data_v1(uc_engine *uc, uc_hook hh,
+    int (*attempt)(void *, uint32_t, uint64_t *, void *,
+                   int (*)(void *, uint64_t, uint64_t *, uint32_t, int)))
+{
+    struct list_item *item = uc->hook[UC_HOOK_INTR_IDX].head;
+    if (uc->arch != UC_ARCH_ARM64 || uc->nested_level || !item || item->next ||
+        (uc_hook)item->data != hh || !attempt) {
+        return 0;
+    }
+    struct hook *hk = item->data;
+    if (!hk->congeal_import || hk->to_delete || hk->congeal_data) {
+        return 0;
+    }
+    hk->congeal_data = attempt;
     return 1;
 }
 '''
@@ -442,6 +462,42 @@ void *HELPER(congeal_fixed_target)(CPUARMState *env, uint32_t bucket)
     return HELPER(lookup_tb_ptr)(env);
 }
 
+/* The synchronous import uses physical uc_mem_read/write. Resolve that
+ * same address space anew for every transfer. Do not fill a guest TLB,
+ * trigger an I/O callback, or expose a pointer to the mapped RAM. */
+static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
+                          uint32_t count, int write)
+{
+    struct uc_struct *uc = opaque;
+    hwaddr offset = 0, bytes = 8u * count, len = bytes;
+    if (!count || count > 32 || (write && count != 1) || (addr & 7) ||
+        (addr & uc->target_page_align) + bytes > uc->target_page_size ||
+        uc->snapshot_level || uc->no_exit_request ||
+        HOOK_EXISTS(uc, UC_HOOK_TLB_FILL) || HOOK_EXISTS(uc, UC_HOOK_MEM_READ) ||
+        HOOK_EXISTS(uc, UC_HOOK_MEM_WRITE) || HOOK_EXISTS(uc, UC_HOOK_MEM_READ_AFTER)) {
+        return 0;
+    }
+    MemoryRegion *mr = address_space_translate(&uc->address_space_memory,
+        addr, &offset, &len, write != 0, MEMTXATTRS_UNSPECIFIED);
+    if (!mr || len < bytes || !mr->ram || !mr->enabled || mr->subpage ||
+        mr->readonly || mr->is_iommu || mr->container != uc->system_memory ||
+        mr->perms != (UC_PROT_READ | UC_PROT_WRITE) ||
+        addr < mr->addr || addr - mr->addr != offset) {
+        return 0;
+    }
+    RAMBlock *ram = mr->ram_block;
+    if (!ram || !ram->host || ram->mr != mr || (ram->flags & RAM_PREALLOC) ||
+        offset >= ram->used_length || bytes > ram->used_length - offset) {
+        return 0;
+    }
+    if (write) {
+        memcpy(ram->host + offset, words, bytes);
+    } else {
+        memcpy(words, ram->host + offset, bytes);
+    }
+    return 1;
+}
+
 void HELPER(congeal_import)(CPUARMState *env, uint32_t syndrome, uint32_t target_el)
 {
     struct uc_struct *uc = env->uc;
@@ -454,7 +510,10 @@ void HELPER(congeal_import)(CPUARMState *env, uint32_t syndrome, uint32_t target
         !HOOK_EXISTS(uc, UC_HOOK_TCG_OPCODE)) {
         uint64_t offset = env->pc - 4 - hk->congeal_base;
         if (!(offset & 7) && (offset >> 3) < hk->congeal_count &&
-            hk->congeal_import(hk->user_data, (uint32_t)(offset >> 3), env->xregs)) {
+            (hk->congeal_import(hk->user_data, (uint32_t)(offset >> 3), env->xregs) ||
+             (hk->congeal_data &&
+              hk->congeal_data(hk->user_data, (uint32_t)(offset >> 3), env->xregs,
+                                uc, congeal_access)))) {
             cpu->exception_index = -1;
             return;
         }

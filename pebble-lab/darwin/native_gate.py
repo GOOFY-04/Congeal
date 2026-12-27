@@ -167,14 +167,15 @@ class Gate(ct.Structure):
                 ('count', U), ('pc', I), ('x0', I), ('enabled', I),
                 ('batch', P), ('service', P), ('args', Q * 8), ('write_result', I),
                 ('draws', ct.POINTER(DrawRun)), ('inline_calls', Q), ('ownership', ct.POINTER(Ownership)),
-                ('bindings', ct.POINTER(BindingRun)), ('arena', P), ('arc_return', ct.POINTER(Q))]
+                ('bindings', ct.POINTER(BindingRun)), ('arena', P), ('arc_return', ct.POINTER(Q)),
+                ('inline_stores', Q), ('inline_dispatches', Q), ('inline_barriers', Q)]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(Gate) == 208 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
+                and ct.sizeof(Gate) == 232 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(BindingRun) == 5568,
                 'native import ABI mismatch')
         self.vm = vm
@@ -275,6 +276,13 @@ class NativeGate:
             register.argtypes = [P, ct.c_size_t, Q, U, P]
             register.restype = I
             self.inline = bool(register(vm.uc._uch, hook, base, count, ct.cast(self.dll.try_import, P)))
+
+        self.inline_data = False
+        data = getattr(uclib, 'congeal_import_data_v1', None)
+        if self.inline and self.ownership is not None and data:
+            data.argtypes = [P, ct.c_size_t, P]
+            data.restype = I
+            self.inline_data = bool(data(vm.uc._uch, hook, ct.cast(self.dll.try_data, P)))
 
     def forget(self, ptr):
         obj = self.vm.objects.get(ptr)

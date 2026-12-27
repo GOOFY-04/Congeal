@@ -166,9 +166,32 @@ class ComputeImports(unittest.TestCase):
                 self.assertGreater(gate.binding_calls, 540)
                 self.assertGreater(gate.dispatch_calls, 230)
                 self.assertGreater(gate.barrier_calls, 160)
-                self.assertLessEqual(gate.state.inline_calls, gate.binding_calls + gate.barrier_calls)
+                self.assertLessEqual(gate.state.inline_calls + gate.state.inline_barriers,
+                                     gate.binding_calls + gate.barrier_calls)
+                self.assertEqual(bool(gate.state.inline_dispatches), gate.inline_data)
+                self.assertEqual(bool(gate.state.inline_barriers), gate.inline_data)
+                self.assertLessEqual(gate.state.inline_dispatches, gate.dispatch_calls)
+                self.assertLessEqual(gate.state.inline_barriers, gate.barrier_calls)
             else:
                 self.assertEqual((gate.binding_calls, gate.dispatch_calls, gate.barrier_calls), (0, 0, 0))
+
+    def test_mixed_compute_cross_page_copies_fall_back(self):
+        for pointer in (0x1fe8, 0x1ff0, 0x1ff8):
+            states = []
+            for native in (False, True):
+                vm, state = mixed_fixture(native)
+                vm.uc.mem_map(0x2000, 4096, 3)
+                vm.scheduler.current.size += 4096
+                vm.uc.mem_write(pointer, bytes(vm.uc.mem_read(LANES, 24)))
+                invoke(vm, ((SET_PIPE, PIPE_A), FIRST, (GROUPS, GRID, pointer),
+                            (THREADS, pointer, GRID)), count=8)
+                states.append(snapshot(vm, state))
+                if native:
+                    gate = vm.native_gate
+                    self.assertGreater(gate.dispatch_calls, 0)
+                    self.assertEqual(bool(gate.state.inline_dispatches),
+                                     gate.inline_data and pointer == 0x1fe8)
+            self.assertEqual(*states)
 
     def test_mixed_compute_stops_exactly_at_invalid_call(self):
         for bad, msg in (((INDIRECT_GRID, BUF_A, 2, LANES), 'invalid indirect compute'),

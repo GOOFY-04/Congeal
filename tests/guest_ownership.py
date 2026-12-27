@@ -1,4 +1,5 @@
 """Exercise Metal lifetime imports through real ARM64 call stubs without a GPU."""
+import ctypes as ct
 import random
 import time
 from types import SimpleNamespace
@@ -91,6 +92,84 @@ class ResourceCases(unittest.TestCase):
             self.assertEqual(vm.events['objc_storeStrong'], 10)
             if native:
                 self.assertEqual(vm.native_gate.ownership_counts(), (0, 1, 7))
+                gate = vm.native_gate
+                self.assertEqual(gate.state.inline_stores, 7 if gate.inline_data else 0)
+
+    def test_data_transfer_rechecks_page_and_instrumentation(self):
+        vm = resources()
+        uc, gate = vm.uc, vm.native_gate
+
+        def store(inline):
+            before = gate.state.inline_stores
+            invoke(vm, 'storeStrong', SLOT, BUF)
+            self.assertEqual(vm.extension.get(SLOT), BUF)
+            self.assertEqual(gate.state.inline_stores - before, int(gate.inline_data and inline))
+
+        store(True)
+        for perms in (1, 7, 3):
+            uc.mem_protect(STACK, 4096, perms)
+            store(perms == 3)
+        for typ in (u.UC_HOOK_MEM_READ, u.UC_HOOK_MEM_WRITE, u.UC_HOOK_CODE, u.UC_HOOK_TLB_FILL):
+            handle = uc.hook_add(typ, lambda *args: False)
+            store(False)
+            uc.hook_del(handle)
+            invoke(vm, 'release', 0)  # Unicorn drains deferred hook removals at slice exit.
+            store(True)
+        # The Python wrapper lacks READ_AFTER support. Register through
+        # the same 2.1.4 C ABI used by the launcher's slice counter.
+        from unicorn.unicorn_py3.unicorn import uclib
+        handle = ct.c_size_t()
+        after = ct.CFUNCTYPE(None, ct.c_void_p, ct.c_int, ct.c_uint64, ct.c_int,
+                             ct.c_int64, ct.c_void_p)(lambda *args: None)
+        self.assertEqual(uclib.uc_hook_add(uc._uch, ct.byref(handle), u.UC_HOOK_MEM_READ_AFTER,
+                                           ct.cast(after, ct.c_void_p), None, 1, 0), 0)
+        try:
+            store(False)
+        finally:
+            self.assertEqual(uclib.uc_hook_del(uc._uch, handle), 0)
+        invoke(vm, 'release', 0)
+        store(True)
+        # A reused address cannot retain the old page's host storage.
+        uc.mem_unmap(STACK, 4096)
+        external = (ct.c_ubyte * 4096)()
+        uc.mem_map_ptr(STACK, 4096, 3, ct.addressof(external))
+        store(False)
+        uc.mem_unmap(STACK, 4096)
+        uc.mem_map(STACK, 4096, 3)
+        store(True)
+        self.assertEqual(vm.objects[BUF][2], 4)
+        self.assertEqual(bytes(external[32:40]), BUF.to_bytes(8, 'little'))
+
+    def test_data_transfer_preserves_snapshot(self):
+        vm = resources()
+        uc = vm.uc
+        # This stub makes no stack probes. Don't publish bounds to the
+        # synthetic chkstk helper page after it has been snapshotted.
+        vm.stack_bounds_address = None
+        uc.ctl(u.UC_CTL_CONTEXT_MODE, u.UC_CTL_IO_WRITE,
+               ct.c_int(u.UC_CTL_CONTEXT_CPU | u.UC_CTL_CONTEXT_MEMORY))
+        snapshot = uc.context_save()
+        invoke(vm, 'storeStrong', SLOT, BUF)
+        self.assertEqual(vm.native_gate.state.inline_stores, 0)
+        self.assertEqual(vm.extension.get(SLOT), BUF)
+        uc.context_restore(snapshot)
+        self.assertEqual(vm.extension.get(SLOT), 0)
+
+    def test_data_transfer_keeps_mmio_on_interrupt(self):
+        vm = resources()
+        uc = vm.uc
+        uc.mem_unmap(STACK, 4096)
+        writes = []
+
+        def write(_, offset, size, value, data):
+            writes.append((offset, value.to_bytes(size, 'little')))
+
+        uc.mmio_map(STACK, 4096, lambda *args: 0, None, write, None)
+        invoke(vm, 'storeStrong', SLOT, BUF)
+        self.assertEqual(vm.native_gate.state.inline_stores, 0)
+        self.assertEqual(vm.objects[BUF][2], 2)
+        self.assertEqual(writes[0][0], SLOT-STACK)
+        self.assertEqual(b''.join(chunk for _, chunk in writes), BUF.to_bytes(8, 'little'))
 
     def test_collision_and_detach(self):
         vm = resources()

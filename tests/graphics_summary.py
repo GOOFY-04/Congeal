@@ -152,6 +152,7 @@ def summarize(summary, execution, work, description, revision):
                   'executionSha256 timesSha256 sceneOrdinal'),
         (execution, 'engineSha256 backendSha256 nativeImportsSha256 highQoS'),
         (process, 'presents nativeAllocatorCalls nativeObjCCalls nativeNilArcCalls computePipelines textureViews '
+                  'inlineStrongStores inlineComputeDispatches inlineComputeBarriers '
                   'inlineImportCalls nativeResourceCalls nativeStrongStores batchedComputeBindings batchedRenderBindings '
                   'batchedComputeDispatches batchedComputeBarriers reusedBindingChecks directAllocatorCalls inlineAllocatorCalls '
                   'pipelineFailures acceptedLibraries mslRequests mslVersions versionFallbacks')):
