@@ -140,10 +140,10 @@ def receive(channel):
 
 
 @contextmanager
-def child(engine, core):
+def child(engine, core, *, target=worker, args=()):
     ctx = mp.get_context('spawn')
     parent, client = ctx.Pipe()
-    proc = ctx.Process(target=worker, args=(client, engine, core))
+    proc = ctx.Process(target=target, args=(client, engine, core, *args))
     proc.start()
     client.close()
     try:
