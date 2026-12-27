@@ -16,6 +16,41 @@ template <typename Fn> void reject(Fn fn) {
     throw std::runtime_error("Invalid subresource accepted");
 }
 
+template <typename T> void normalizedAttachment(Device *dev, CommandQueue *queue, PixelFormat format, T expected) {
+    constexpr uint32_t w = 13, h = 7, stride = 16;
+    auto td = TextureDescriptor::texture2DDescriptor(format, w, h, false);
+    td->setUsage(TextureUsageRenderTarget | TextureUsageShaderRead);
+    td->setStorageMode(StorageModeShared);
+    auto tex = NS::TransferPtr(dev->newTexture(td));
+    auto view = NS::TransferPtr(tex->newTextureView(format));
+    if (!view || view->pixelFormat() != format) throw std::runtime_error("Normalized texture view");
+    std::array<T, stride*h> input{}, readback{};
+    for (unsigned y = 0; y < h; ++y)
+        for (unsigned x = 0; x < w; ++x)
+            input[y*stride+x] = T(0xd33fb65ac41972b1ULL + (y*stride+x)*0x81200001ULL);
+    constexpr unsigned pitch = stride*sizeof(T);
+    view->replaceRegion({0,0,w,h}, 0, input.data(), pitch);
+    tex->getBytes(readback.data(), pitch, {0,0,w,h}, 0);
+    if (input != readback) throw std::runtime_error("Normalized row data or padding changed");
+    reject([&] { tex->getBytes(readback.data(), w*sizeof(T)-1, {0,0,w,h}, 0); });
+    auto pass = RenderPassDescriptor::renderPassDescriptor();
+    auto color = pass->colorAttachments()->object(0);
+    color->setTexture(view.get());
+    color->setLoadAction(LoadActionClear);
+    color->setClearColor({1, 0.25, 0.75, 1});
+    color->setStoreAction(StoreActionStore);
+    auto cmd = queue->commandBuffer();
+    cmd->renderCommandEncoder(pass)->endEncoding();
+    cmd->commit();
+    cmd->waitUntilCompleted();
+    if (cmd->status() != CommandBufferStatusCompleted) throw std::runtime_error("Normalized clear failed");
+    tex->getBytes(readback.data(), pitch, {0,0,w,h}, 0);
+    for (unsigned y = 0; y < h; ++y)
+        for (unsigned x = 0; x < stride; ++x)
+            if (readback[y*stride+x] != (x < w ? expected : 0))
+                throw std::runtime_error("Normalized clear conversion or row padding");
+}
+
 void cubeFaces(Device *dev) {
     constexpr auto format = PixelFormatRGBA8Unorm;
     auto td = TextureDescriptor::texture2DDescriptor(format, 8, 8, true);
@@ -281,6 +316,10 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("MRT clear/mask readback mismatch at pixel " + std::to_string(i));
         std::printf("%s PASS C++ MRT, 2 x %u BGRA pixels\n", dev->name()->utf8String(), n*n);
         subresources(dev.get(), queue.get(), pipeline.get());
+        normalizedAttachment<uint32_t>(dev.get(), queue.get(), PixelFormatRGB10A2Unorm,
+                                       1023u | (256u << 10) | (767u << 20) | (3u << 30));
+        normalizedAttachment<uint64_t>(dev.get(), queue.get(), PixelFormatRGBA16Unorm, 0xffffbfff4000ffffULL);
+        std::puts("PASS RGB10A2Unorm and RGBA16Unorm packed uploads, views, clears and padded readback");
         cubeFaces(dev.get());
         managedTexture(dev.get(), queue.get());
         copyMipChains(dev.get(), queue.get());

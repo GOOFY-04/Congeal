@@ -63,8 +63,10 @@ uint64_t texelBytes(PixelFormat format) {
     case PixelFormatRGBA8Unorm_sRGB:
     case PixelFormatBGRA8Unorm:
     case PixelFormatBGRA8Unorm_sRGB:
+    case PixelFormatRGB10A2Unorm:
         return 4;
     case PixelFormatRG32Float:
+    case PixelFormatRGBA16Unorm:
     case PixelFormatRGBA16Float:
         return 8;
     case PixelFormatRGBA32Float:
