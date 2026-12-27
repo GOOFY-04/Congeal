@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 
 from guest_scheduler import CODE, LEFT, RETURN, SchedulerGuest, X0
-from encoder_abi import BUFFERS, CMD, ENC, INDEXED_INDIRECT, INDIRECT, OFFSETS, EncoderABI
+from encoder_abi import BUFFERS, CMD, COMPUTE, ENC, INDEXED_INDIRECT, INDIRECT, OFFSETS, EncoderABI
 from objc_registry import ObjCRegistry
 
 RECEIVER, COMMAND, PIPELINE, VERTICES, INDICES, ARGUMENTS = range(100, 106)
@@ -12,8 +12,8 @@ INDEXED, SIMPLE, BIND, FRAGMENT, OFFSET, FRAG_OFFSET, END = range(200, 207)
 SELECTORS = dict(zip(range(INDEXED, END + 1), (INDEXED_INDIRECT, INDIRECT, *BUFFERS, *OFFSETS, 'endEncoding')))
 
 
-def fixture(native=True, retained=True):
-    vm = SchedulerGuest(native=native)
+def fixture(native=True, retained=True, resources=False):
+    vm = SchedulerGuest(native=native, resources=resources)
     vm._argument_batch()
     vm.last_selectors = deque(maxlen=24)
     vm.transitions = []
@@ -58,6 +58,9 @@ def invoke(vm, calls, count=1, step=0):
         insns.extend((0xD63F02C0, 0x8B0002B5))
     insns.extend((0x91000294 | step << 10, 0xF10006F7))  # add x20, x20, #step / subs x23, x23, #1
     insns.extend((0x54000001 | ((-len(insns) & 0x7FFFF) << 5), 0xD65F0300))  # b.ne loop / ret x24
+    # Rewriting a previously translated loop at the same PC must also
+    # invalidate its cached blocks, especially when the new sequence shrinks.
+    vm.uc.ctl_remove_cache(CODE+640, CODE+4096)
     vm.code(640, *insns)
     vm.uc.reg_write_batch([(X0+20, 0), (X0+21, 0), (X0+22, vm.stubs['_objc_msgSend']),
                            (X0+23, count), (X0+24, RETURN)])
@@ -74,6 +77,114 @@ BIND_FRAGMENT = (FRAGMENT, VERTICES, None, 3)
 def snapshot(vm, state):
     return (b''.join(bytes(r) for r in state['records']), state['draws'], state['buffers'], state['uniforms'],
             vm.encoder.active[COMMAND], {k: v[2] for k, v in vm.objects.items()}, vm.events, vm.last_selectors)
+
+
+BIND_COMPUTE, UPDATE_COMPUTE = 301, 302
+BUF_A, BUF_B, BUF_C = 0x1000, 0x1020, 0x1040
+SET_BUFFER = 'setBuffer:offset:atIndex:'
+FIRST = (BIND_COMPUTE, BUF_A, None, 1)
+SECOND = (BIND_COMPUTE, BUF_B, 8, 3)
+THIRD = (BIND_COMPUTE, BUF_C, 151, 2)
+
+
+def compute_fixture(native=True, retained=True):
+    vm, state = fixture(native, retained, resources=True)
+    vm.heap_size = 4096
+    vm.objects[RECEIVER][0] = COMPUTE
+    vm.objc._selector_names.update({BIND_COMPUTE: SET_BUFFER, UPDATE_COMPUTE: 'setBufferOffset:atIndex:'})
+    state['computeBindings'] = {}
+    for ptr in (BUF_A, BUF_B, BUF_C):
+        vm.alloc = lambda size: ptr
+        vm.obj('MTLBuffer', dict(device=1, length=4096))
+        vm.metal_abi.buffers[ptr] = dict(handle=ptr + (1 << 34))
+    return vm, state
+
+
+class ComputeImports(unittest.TestCase):
+    def test_bindings_match_ordinary_imports_across_runs(self):
+        vm, state = compute_fixture()
+        checked, control = compute_fixture(False)
+        for calls, count in (((FIRST, SECOND, THIRD), 201), ((FIRST, SECOND, (UPDATE_COMPUTE, 48, 3)), 31),
+                             ((FIRST, SECOND, (BIND_COMPUTE, 0, 0, 2)), 8), ((FIRST, THIRD, (END,)), 1)):
+            self.assertEqual(invoke(vm, calls, count, 8), invoke(checked, calls, count, 8))
+            self.assertEqual(snapshot(vm, state), snapshot(checked, control))
+            current = lambda s: {k: bytes(v) for k, v in s['computeBindings'].items()}
+            self.assertEqual(current(state), current(control))
+            self.assertEqual(list(vm.recent), ['msg '+op+' '+hex(RECEIVER)
+                                               for op in list(checked.last_selectors)[-18:]])
+            gate = vm.native_gate
+            self.assertIsNone(gate.binding_context)
+            self.assertEqual((gate.bindings.used, gate.bindings.limit), (0, 0))
+            self.assertEqual(gate.objc_calls, vm.events['objc_msgSend'])
+            self.assertEqual(gate.state.inline_calls, gate.binding_calls if gate.inline else 0)
+        self.assertGreater(gate.binding_calls, 570)
+        with self.assertRaisesRegex(ValueError, 'encoder no longer active'):
+            invoke(vm, (FIRST,))
+
+    def test_fallback_never_replays_or_skips_a_binding(self):
+        for call, error in (((BIND_COMPUTE, BUF_A, 4096, 1), 'compute buffer offset'),
+                            ((BIND_COMPUTE, BUF_A, (1 << 64)-4, 1), 'compute buffer offset'),
+                            ((BIND_COMPUTE, BUF_A, 0, 31), 'compute buffer slot'),
+                            ((BIND_COMPUTE, PIPELINE, 1, 1), 'wrong receiver'),
+                            (THIRD, 'cross-device compute binding')):
+            vm, state = compute_fixture()
+            vm.objects[BUF_C][1]['device'] = 2
+            with self.assertRaisesRegex(ValueError, error):
+                invoke(vm, (FIRST, FIRST, FIRST, call))
+            self.assertEqual(vm.native_gate.binding_calls, 2)
+            self.assertEqual(len(state['records']), 3)
+            self.assertEqual(vm.events['objc_msgSend'], 4)
+            self.assertEqual(vm.events['msg.' + SET_BUFFER], 3)
+            self.assertEqual(vm.objects[BUF_A][2], 2)
+
+    def test_no_binding_leaks_across_commands_or_recycled_tokens(self):
+        vm, old = compute_fixture()
+        invoke(vm, (FIRST, SECOND, FIRST))
+        self.assertEqual(vm.native_gate.binding_calls, 1)
+        # The same tokens appear in another command with no prior holds.
+        new = dict(old, records=[], buffers={}, computeBindings={})
+        new.pop('_bindingEpoch')
+        vm.objects[COMMAND][1] = new
+        vm.encoder.active[COMMAND] = set()
+        invoke(vm, (SECOND, FIRST))
+        self.assertEqual(vm.native_gate.binding_calls, 1)
+        self.assertEqual(vm.objects[BUF_A][2], 3)
+        self.assertEqual(vm.encoder.active[COMMAND], {BUF_A, BUF_B})
+        self.assertNotEqual(new['_bindingEpoch'], old['_bindingEpoch'])
+        vm.native_gate.forget(BUF_A)
+        vm.alloc = lambda size: BUF_A
+        vm.obj('MTLBuffer', dict(device=1, length=4))
+        self.assertEqual(vm.objects[BUF_A].slot.binding_epoch, 0)
+        with self.assertRaisesRegex(ValueError, 'compute buffer offset'):
+            invoke(vm, (SECOND, (BIND_COMPUTE, BUF_A, 4, 0)))
+
+    def test_guest_overrides_borrowed_and_mutable_selectors(self):
+        vm, state = compute_fixture()
+        vm.objc.classes[COMPUTE] = 501
+        vm.objc._implementations[501, SET_BUFFER] = CODE+64
+        self.assertEqual(invoke(vm, (FIRST,), 4), 4*(RECEIVER+7))
+        self.assertFalse(state['records'])
+        for retained in (True, False):
+            vm, state = compute_fixture(retained=retained)
+            call = FIRST
+            if retained:
+                vm.objc._selector_names.clear()
+                vm.uc.mem_write(LEFT, SET_BUFFER.encode()+b'\0')
+                call = (LEFT, *FIRST[1:])
+            invoke(vm, (call,), 37, 16)
+            self.assertEqual(len(state['records']), 37)
+            self.assertEqual(vm.objects[BUF_A][2], 2 if retained else 1)
+            self.assertEqual(vm.native_gate.binding_calls, 0)
+
+    def test_binding_run_obeys_record_limit(self):
+        from metal_abi import Record
+        vm, state = compute_fixture()
+        state['records'].extend([Record(op=4)] * (65536-5))
+        with self.assertRaisesRegex(ValueError, 'too many compute records'):
+            invoke(vm, (FIRST,), 6, 16)
+        self.assertEqual(len(state['records']), 65536)
+        self.assertEqual(vm.native_gate.binding_calls, 4)
+        self.assertEqual(state['computeBindings'][1].args[0], 64)
 
 
 class RenderImports(unittest.TestCase):

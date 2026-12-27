@@ -563,6 +563,8 @@ class EncoderABI:
             record.args[0]=off
             state['computeBindings'][slot]=record
             records.append(record)
+            if buf and (gate := getattr(vm, 'native_gate', None)):
+                gate.capture_binding(cmd, state, op, buf, desc['length'])
             return 0
         def resource(ptr,kind):
             require(vm.handle(ptr,kind)['device']==state['device'],'cross-device compute binding')

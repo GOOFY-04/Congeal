@@ -55,12 +55,20 @@ class DrawRun(ct.Structure):
                 ('used', U), ('limit', U), ('index', U), ('offset_reg', U)]
 
 
+MAX_BINDINGS = 64
+
+
+class BindingRun(ct.Structure):
+    _fields_ = [('receiver', Q), ('selector', Q), ('epoch', Q), ('items', Q * (MAX_BINDINGS * 3)),
+                ('used', U), ('limit', U), ('index', U)]
+
+
 ARC_SLOTS = 16384
 RESOURCE_KINDS = frozenset(('MTLBuffer', 'MTLTexture', 'MTLSamplerState'))
 
 
 class Owner(ct.Structure):
-    _fields_ = [('token', Q), ('refs', Q)]
+    _fields_ = [('token', Q), ('refs', Q), ('binding_epoch', Q), ('length', Q)]
 
 
 class Ownership(ct.Structure):
@@ -111,7 +119,7 @@ class NativeResource:
         # object when the native slot is reused for an unrelated resource.
         if self.slot is not None:
             self.detached = self.slot.refs
-            self.slot.token = self.slot.refs = 0
+            self.slot.token = self.slot.refs = self.slot.binding_epoch = self.slot.length = 0
             self.slot = None
 
 
@@ -120,14 +128,16 @@ class Gate(ct.Structure):
                 ('entries', ct.POINTER(Entry)), ('gate', Q), ('result', Q),
                 ('count', U), ('pc', I), ('x0', I), ('enabled', I),
                 ('batch', P), ('service', P), ('args', Q * 8), ('write_result', I),
-                ('draws', ct.POINTER(DrawRun)), ('inline_calls', Q), ('ownership', ct.POINTER(Ownership))]
+                ('draws', ct.POINTER(DrawRun)), ('inline_calls', Q), ('ownership', ct.POINTER(Ownership)),
+                ('bindings', ct.POINTER(BindingRun))]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16464
-                and ct.sizeof(Gate) == 184 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 262216,
+                and ct.sizeof(Gate) == 192 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 524360
+                and ct.sizeof(BindingRun) == 1576,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
@@ -138,6 +148,9 @@ class NativeGate:
         self.collected_arc = (0, 0, 0)
         self.draw_context = self.message_index = None
         self.draws = DrawRun()
+        self.bindings = BindingRun()
+        self.binding_context = None
+        self.binding_epoch = self.binding_calls = 0
         self.services = {}
         self.handlers = {}
         self.slots = []
@@ -192,6 +205,7 @@ class NativeGate:
             self.ownership.load = ct.cast(uclib.uc_mem_read, P)
             self.ownership.store = ct.cast(uclib.uc_mem_write, P)
             self.state.ownership = ct.pointer(self.ownership)
+            self.state.bindings = ct.pointer(self.bindings)
         hook = ct.c_size_t()
         err = uclib.uc_hook_add(vm.uc._uch, ct.byref(hook), u.UC_HOOK_INTR,
                                ct.cast(self.dll.import_trap, P), ct.byref(self.state), 1, 0)
@@ -250,7 +264,6 @@ class NativeGate:
         run.used = run.limit = 0
         if not count:
             return
-        vm = self.vm
         records, draws = state['records'], state['draws']
         record, draw = records[-1], draws[-1]
         from metal_abi import DrawCommands, DrawHistory
@@ -272,10 +285,65 @@ class NativeGate:
             draws.indirect(draw, offsets)
         else:
             draws.extend(dict(draw, indirectOffset=offset) for offset in offsets)
+        self.render_calls += count
+        self._messages(state, op, count)
+
+    def capture_binding(self, cmd, state, op, buf, length):
+        """Arm a run after the normal send has checked and retained a buffer."""
+        index = self.message_index
+        if index is None or self.ownership is None or not state.get('retainedReferences'):
+            return
+        vm, args, run = self.vm, self.state.args, self.bindings
+        if (cmd in vm.encoder.borrowed or vm.callbacks.deallocators
+                or not vm.objc.registered or vm.objc._selector_names.get(args[1]) != op
+                or args[0] != state['encoder'] or args[2] != buf):
+            return
+        obj = vm.objects[buf]
+        if type(obj) is not NativeResource or obj.slot is None:
+            return
+        epoch = state.get('_bindingEpoch')
+        if epoch is None:
+            if self.binding_epoch == (1 << 64) - 1:
+                return
+            self.binding_epoch += 1
+            state['_bindingEpoch'] = epoch = self.binding_epoch
+        # A slot is invalidated on final release. A later command (including
+        # a recycled address) must prove ownership again with a new epoch.
+        obj.slot.binding_epoch, obj.slot.length = epoch, length
+        run.receiver, run.selector, run.index, run.epoch = args[0], args[1], index, epoch
+        self.binding_context = state, op
+        run.limit = min(MAX_BINDINGS, 65536 - len(state['records']))
+
+    def _flush_bindings(self):
+        state, op = self.binding_context
+        self.binding_context = None
+        run = self.bindings
+        count = run.used
+        run.used = run.limit = 0
+        if not count:
+            return
+        # Only recorded guest tokens and scalar offsets cross this boundary.
+        # The command holds every resource until completion. Reconstruct the
+        # ordered records and the last binding for offsets and indirect work.
+        from metal_abi import Record
+        buffers = self.vm.metal_abi.buffers
+        append = state['records'].append
+        slots, bindings = state['buffers'], state['computeBindings']
+        items = iter(run.items[:count*3])
+        for buf, off, slot in zip(items, items, items):
+            record = Record(op=12, slot=slot, a=buffers[buf]['handle'])
+            record.args[0] = off
+            slots[12, slot] = buf
+            bindings[slot] = record
+            append(record)
+        self.binding_calls += count
+        self._messages(state, op, count)
+
+    def _messages(self, state, op, count):
+        vm = self.vm
         vm.events['objc_msgSend'] += count
         vm.events['msg.' + op] += count
         self.objc_calls += count
-        self.render_calls += count
         vm.last_selectors.extend([op] * min(count, vm.last_selectors.maxlen))
         recent = 'msg ' + op + ' ' + hex(state['encoder'])
         vm.recent.extend([recent] * min(count, vm.recent.maxlen))
@@ -300,6 +368,8 @@ class NativeGate:
     def _fallback(self, uc, number):
         if self.draw_context:
             self._flush_draws()
+        elif self.binding_context:
+            self._flush_bindings()
         if number == 0xffffffff:
             raise RuntimeError('failed to write an ARM64 import result')
         self.state.enabled = 0
@@ -310,6 +380,8 @@ class NativeGate:
         self.state.enabled = 0
         if self.draw_context:
             self._flush_draws()
+        elif self.binding_context:
+            self._flush_bindings()
         try:
             self.state.result = self.handlers[index](value)
         except Exception:
@@ -325,6 +397,8 @@ class NativeGate:
         state.enabled = 0
         if self.draw_context:
             self._flush_draws()
+        elif self.binding_context:
+            self._flush_bindings()
         name, swift = self.services[index]
         vm.events[name] += 1
         if swift:
@@ -381,6 +455,8 @@ class NativeGate:
         self.state.enabled = 0
         if self.draw_context:
             self._flush_draws()
+        elif self.binding_context:
+            self._flush_bindings()
         if self.ownership is not None:
             totals = self.ownership_counts()
             for name, n, old in zip(('objc_retain', 'objc_release', 'objc_storeStrong'),

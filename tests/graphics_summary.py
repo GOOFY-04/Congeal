@@ -106,7 +106,7 @@ def summarize(summary, execution, work, description, revision):
                   'executionSha256 timesSha256 sceneOrdinal'),
         (execution, 'engineSha256 backendSha256 nativeImportsSha256 highQoS'),
         (process, 'presents nativeAllocatorCalls nativeObjCCalls nativeNilArcCalls computePipelines textureViews '
-                  'inlineImportCalls nativeResourceCalls nativeStrongStores '
+                  'inlineImportCalls nativeResourceCalls nativeStrongStores batchedComputeBindings '
                   'pipelineFailures acceptedLibraries mslRequests mslVersions versionFallbacks')):
         row.update({key: src[key] for key in fields.split() if key in src})
     if 'inlineImportCalls' in process:

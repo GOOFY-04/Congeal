@@ -28,7 +28,7 @@ typedef struct {
 // and clears slots. A hash collision never displaces a live object.
 enum { ARC_SLOTS = 16384 };
 typedef struct {
-    uint64_t token, refs;
+    uint64_t token, refs, binding_epoch, length;
 } Owner;
 typedef struct {
     Owner slots[ARC_SLOTS];
@@ -37,6 +37,16 @@ typedef struct {
     int (*load)(void *, uint64_t, void *, uint64_t);
     int (*store)(void *, uint64_t, const void *, uint64_t);
 } Ownership;
+
+// A binding may reuse an already retained buffer in this command only.
+// Never store a native resource pointer here. Python resolves the token
+// against the command's checked bindings when the run drains.
+enum { MAX_BINDINGS = 64 };
+typedef struct {
+    uint64_t receiver, selector, epoch;
+    uint64_t items[MAX_BINDINGS][3];
+    uint32_t used, limit, index;
+} BindingRun;
 
 typedef struct {
     int (*read)(void *, int, void *);
@@ -54,11 +64,13 @@ typedef struct {
     DrawRun *draws;
     uint64_t inline_calls;
     Ownership *ownership;
+    BindingRun *bindings;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16464, "draw run ABI mismatch");
-_Static_assert(sizeof(Ownership) == 262216, "Metal ownership ABI mismatch");
-_Static_assert(sizeof(Gate) == 184 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(BindingRun) == 1576, "binding run ABI mismatch");
+_Static_assert(sizeof(Ownership) == 524360, "Metal ownership ABI mismatch");
+_Static_assert(sizeof(Gate) == 192 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128 };
 
@@ -143,6 +155,20 @@ static int append_draw(DrawRun *run, uint32_t index, const uint64_t *args)
     return 1;
 }
 
+static int append_binding(Gate *gate, uint32_t index, const uint64_t *args)
+{
+    BindingRun *run = gate->bindings;
+    if (!run || run->used >= run->limit || run->used >= MAX_BINDINGS ||
+        index != run->index || args[0] != run->receiver || args[1] != run->selector ||
+        args[4] >= 31 || !run->epoch)
+        return 0;
+    Owner *buf = owner(gate->ownership, args[2]);
+    if (!buf || buf->binding_epoch != run->epoch || args[3] >= buf->length)
+        return 0;
+    memcpy(run->items[run->used++], args + 2, 3 * sizeof(uint64_t));
+    return 1;
+}
+
 // Invoked only by a cooperating AArch64 translator at a registered SVC.
 // On a miss leave all registers and bridge state untouched. Never invoke
 // Python, stop the VM, or touch guest memory inside a translated block.
@@ -152,7 +178,7 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     if (!gate->enabled || index >= gate->count || !gate->draws)
         return 0;
     Entry *entry = gate->entries + index;
-    if (entry->kind == SERVICE && append_draw(gate->draws, index, x)) {
+    if (entry->kind == SERVICE && (append_draw(gate->draws, index, x) || append_binding(gate, index, x))) {
         x[0] = 0;
     } else if (entry->kind != NIL_ARC || !count_arc(gate, entry, x)) {
         return 0;
@@ -171,7 +197,7 @@ static int service_import(void *uc, Gate *gate, uint32_t index)
     }
     if (gate->batch(uc, ids, values, 8))
         return 0;
-    if (append_draw(gate->draws, index, gate->args)) {
+    if (append_draw(gate->draws, index, gate->args) || append_binding(gate, index, gate->args)) {
         uint64_t zero = 0;
         if (gate->write(uc, gate->x0, &zero))
             gate->fallback(uc, UINT32_MAX);
