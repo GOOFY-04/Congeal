@@ -1007,6 +1007,22 @@ These offscreen runs used the Apple M3 system compiler for preparation only. The
 | `1a6ac84` | 3272 | 19.6 | 167.2 | 171 | 3271 | 39,641,452 | 562,602 | 99.814 | 93.171 |
 | `1a6ac84` | 3271 | 19.6 | 167.2 | 169 | 3270 | 39,679,798 | 562,430 | 99.650 | 93.103 |
 | `1a6ac84` | 3370 | 20.2 | 167.1 | 171 | 3369 | 40,719,391 | 579,458 | 103.505 | 96.801 |
+| `57a6570` | 3665 | 21.9 | 167.1 | 168 | 3664 | 44,720,762 | 630,198 | 99.337 | 92.344 |
+| `4729847` | 3369 | 20.2 | 167.2 | 166 | 3368 | 40,736,780 | 579,286 | 103.126 | 96.641 |
+| `4729847` | 3368 | 20.2 | 167.1 | 169 | 3367 | 40,704,733 | 579,114 | 103.105 | 96.437 |
+| `57a6570` | 3317 | 19.8 | 167.1 | 167 | 3316 | 40,173,253 | 570,342 | 101.115 | 94.648 |
+| `4729847` | 3364 | 20.1 | 167.1 | 170 | 3363 | 40,683,951 | 578,426 | 102.919 | 96.461 |
+| `57a6570` | 3336 | 20.0 | 167.2 | 167 | 3335 | 40,363,797 | 573,610 | 101.916 | 95.452 |
+| `57a6570` | 3344 | 20.0 | 167.1 | 170 | 3343 | 40,429,370 | 574,986 | 102.048 | 95.506 |
+| `4729847` | 3387 | 20.3 | 167.1 | 168 | 3386 | 40,886,682 | 582,382 | 103.823 | 97.218 |
+| `4b76305` | 1012 | 6.0 | 167.5 | 294 | 1011 | 13,393,367 | 173,882 | 54.008 | 49.385 |
+| `4729847` | 2690 | 16.1 | 167.2 | 167 | 2689 | 33,411,765 | 462,498 | 80.601 | 75.122 |
+| `4729847` | 2691 | 16.1 | 167.1 | 171 | 2690 | 33,369,779 | 462,670 | 80.701 | 75.361 |
+| `4b76305` | 1025 | 6.1 | 167.2 | 297 | 1024 | 13,539,153 | 176,118 | 53.942 | 49.310 |
+| `4729847` | 2741 | 16.4 | 167.1 | 167 | 2740 | 33,844,937 | 471,270 | 81.392 | 75.946 |
+| `4b76305` | 1031 | 6.2 | 167.3 | 295 | 1030 | 13,610,104 | 177,150 | 54.340 | 49.690 |
+| `4b76305` | 1078 | 6.4 | 167.5 | 298 | 1077 | 14,262,672 | 185,234 | 54.592 | 48.912 |
+| `4729847` | 2777 | 16.6 | 167.2 | 168 | 2776 | 34,342,637 | 477,462 | 80.116 | 74.546 |
 
 The first run used guest block sampling and overlapped a separate compute test. Treat it as a functional check. Subsequent measurements ran individually with sampling disabled. All runs requested the highest performance class on the same 16 logical processors. The third and all runs from the fifth onward requested `--high-qos` and recorded `selected`. The two `499e487` runs differed only in that option. Every measured Vulkan batch returned timestamps. All scene images in each of the first nine runs had distinct readback digests.
 
@@ -1093,6 +1109,22 @@ The first run used guest block sampling and overlapped a separate compute test. 
 | `1a6ac84` | selected | 5.308 | 0.049 | 196.047 |
 | `1a6ac84` | selected | 5.451 | 0.049 | 196.578 |
 | `1a6ac84` | selected | 5.028 | 0.048 | 192.625 |
+| `57a6570` | selected | 4.612 | 0.044 | 191.625 |
+| `4729847` | selected | 5.114 | 0.048 | 193.015 |
+| `4729847` | selected | 5.165 | 0.048 | 192.782 |
+| `57a6570` | selected | 4.991 | 0.048 | 193.141 |
+| `4729847` | selected | 5.503 | 0.048 | 193.234 |
+| `57a6570` | selected | 5.251 | 0.048 | 193.078 |
+| `57a6570` | selected | 5.232 | 0.048 | 193.485 |
+| `4729847` | selected | 5.024 | 0.047 | 193.156 |
+| `4b76305` | selected | 21.766 | 0.143 | 260.000 |
+| `4729847` | selected | 4.949 | 0.059 | 192.172 |
+| `4729847` | selected | 5.049 | 0.059 | 193.375 |
+| `4b76305` | selected | 21.510 | 0.143 | 258.781 |
+| `4729847` | selected | 5.215 | 0.058 | 192.579 |
+| `4b76305` | selected | 20.738 | 0.141 | 259.922 |
+| `4b76305` | selected | 21.068 | 0.135 | 257.953 |
+| `4729847` | selected | 4.896 | 0.057 | 191.344 |
 
 With `--native-imports`, the bridge can collect consecutive indirect offsets after a checked Objective-C send. The 677-point pass collected 8,984,482 of 8,992,914 indirect draws this way. The 666-point PowerShell repeat collected 8,883,399 of 8,891,713. Both kept every Metal draw in the command stream. Compared with the 423-point pass, the application scores increased by 60% and 57% while the time to the first scene stayed near 20 seconds. These scores include CPU emulation and synchronous readback. A [separate sparse pixel test](Differential.md) compares both indirect forms with the same program running on Apple Silicon.
 
@@ -1222,9 +1254,48 @@ Times after the first scene column are in milliseconds, excluding the first scen
 | ---: | ---: | ---: | ---: | ---: |
 | 23,442 | 70,340 | 283,637,754 | 283,476,075 | 46,856 |
 
+#### Compact encoder and indirect branches
+
+Runs 83–90 kept the same Vulkan backend, background validation, MSL archive, CPU placement and QoS. The control (`57a6570`) has the runtime binaries used in the preceding seven worker runs. The candidate (`4729847`) uses the [revised ARM64 branch lookup](#arm64-dispatch-measurements) and [larger command runs](#arm64-submission-measurements) together. The two changes affect guest execution and command preparation before the timed submission calls.
+
+| Build | Scores in pair order | Median | FPS | Main CPU | Submission | Wait | GPU |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 3665, 3317, 3336, 3344 | 3340 | 20.00 | 17.977 | 1.033 | 29.626 | 28.488 |
+| Compact | 3369, 3368, 3364, 3387 | 3368.5 | 20.20 | 17.323 | 1.031 | 29.750 | 28.612 |
+
+| Measure | Pair 1 | Pair 2 | Pair 3 | Pair 4 | Median paired change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Batch score | -8.1% | +1.5% | +0.8% | +1.3% | +1.1% |
+| Batch main CPU | +5.2% | -4.2% | -5.1% | -5.3% | -4.6% |
+| Batch submission | +3.6% | -3.2% | -0.1% | -1.7% | -0.9% |
+
+The last four columns of the first table use the same post-first-frame measurements as above, in milliseconds. The main thread used less CPU time per scene in three pairs. The median sum of packing, recording and commit was nearly unchanged. The application still spent about 29.75 ms per frame waiting for completion, including 28.61 ms measured on the GPU. The candidate's four runs had 13,484 scene frames with distinct hashes within each launch, 40,460 timed Vulkan batches, and 162,865,024 of 162,957,985 indirect draws grouped into 26,952 multi-draw calls.
+
+The first control ran at a median 2,475 MHz and 52.64 W. The other seven runs were at 1,995–2,055 MHz and 39.28–39.35 W. These are device-wide readings every two seconds with automatic clocks. The control achieved the highest single score in this series. All eight observations are included. Comparing four-run medians gives a score increase of 0.9%. Computing the change within each adjacent pair first gives +1.1% at the median. This small difference is sensitive to host conditions.
+
+#### Final synchronous comparison
+
+Runs 91–98 compare the starting build (`4b76305`) and the final build (`4729847`) with synchronous Pillow validation throughout. The final build uses the same ARM64 engine, native bridge and multi-draw backend as the Compact row above. Neither build used background validation or the native pixel helper. Both used the original app, an identical MSL archive, a warm pipeline cache, HighQoS and the same 16 logical CPUs. Runs alternated in four pairs, starting twice with each build. This is a new series independent of [runs 58–65](#matched-full-builds).
+
+| Build | Scores in pair order | Median score | Median FPS | First scene (s) | Main thread CPU (s) | Elapsed (s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Start | 1012, 1025, 1031, 1078 | 1028 | 6.15 | 21.289 | 202.02 | 259.35 |
+| Final | 2690, 2691, 2741, 2777 | 2716 | 16.25 | 4.999 | 107.80 | 192.38 |
+
+| Measure | Pair 1 | Pair 2 | Pair 3 | Pair 4 | Median paired change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Final / Score | +165.8% | +162.5% | +165.9% | +157.6% | +164.2% |
+| Final / Main thread CPU | -46.9% | -46.6% | -46.7% | -46.3% | -46.7% |
+
+The median score rose **164.2%** and elapsed time fell 25.8%. Launch-to-exit main-thread CPU time fell **46.6%** by comparison of the two medians. The first-scene column starts at the guest's benchmark marker. The main thread used 29.732 ms per scene after the first on the final build. Packing, recording and commit together took 1.059 ms, waiting took 28.908 ms and synchronous validation took 12.671 ms. The initial build lacks those separate counters.
+
+The two groups had 4,142 and 10,895 scene readbacks and timestamps for all 12,434 and 32,693 measured Vulkan batches. The sums of distinct frame hashes within runs were 4,141 and 10,895. The median of the per-run median GPU clocks changed from 1,072.5 to 2,111.2 MHz. Median board power went from 16.7 to 37.0 W. Readings are device-wide, sampled every two seconds while scoring. The GPU adjusted its own clocks. The full-build change includes translation, host command preparation, Vulkan multi-draw, readback and GPU behavior. See the [engine-only comparison](#matched-arm64-engines) for a narrower measurement.
+
+In run 96, scenes 274 and 476 have the same readback hash. The guest's time log places them at the start of passes 2 and 3, counting from zero. Both interiors were a single color below the brightness threshold. The scenes had 21,690 and 9,460 draws respectively, with 172 dispatches and three submissions each. Earlier runs 10 and 14 also had one repeated pair at those transitions. The archive keeps all the frames. Its verifier checks any repeats against the independent pass timing, interior statistics and workload counts. Runs 97 and 98 each had one long frame interval, 1.149 s at scene 314 and 1.090 s at scene 1,921 respectively. Their longest backend batches took 1.037 and 1.043 s. The logs do not establish a cause. Both intervals count toward the results.
+
 #### Frame pacing
 
-The application writes two initial timestamps followed by one interval per scene. The first scene includes substantial setup. The tables above report time to that scene separately. The following table retains all subsequent scene intervals, including long pauses. P95 and P99 are medians of per-run nearest-rank percentiles. The longest interval is the maximum across each series. Counts are summed across the group. The first four rows cover the initial series, the four engine and backend combinations cover runs 46–57, Original and Optimized cover runs 58–65, Repeat covers runs 66–74 and Engine covers runs 75–82.
+The application writes two initial timestamps followed by one interval per scene. The first scene includes substantial setup. The tables above report time to that scene separately. The following table retains all subsequent scene intervals, including long pauses. P95 and P99 are medians of per-run nearest-rank percentiles. The longest interval is the maximum across each series. Counts are summed across the group. The first four rows cover the initial series, the four engine and backend combinations cover runs 46–57, Original and Optimized cover runs 58–65, Repeat covers runs 66–74, Engine covers runs 75–82, Batch covers runs 83–90 and Start and Final cover runs 91–98.
 
 | Series | P95 (ms) | P99 (ms) | Longest (ms) | ≥250 ms | ≥1 s |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -1243,6 +1314,10 @@ The application writes two initial timestamps followed by one interval per scene
 | Repeat / Worker | 62.27 | 69.64 | 107.61 | 0 | 0 |
 | Engine / Previous | 63.58 | 70.82 | 124.51 | 0 | 0 |
 | Engine / Current | 62.55 | 69.81 | 107.96 | 0 | 0 |
+| Batch / Control | 62.66 | 70.06 | 138.02 | 0 | 0 |
+| Batch / Compact | 62.24 | 69.40 | 108.68 | 0 | 0 |
+| Start | 158.39 | 167.33 | 1148.87 | 1 | 1 |
+| Final | 73.79 | 80.02 | 1090.26 | 1 | 1 |
 
 The two longest intervals occurred in scalar runs 47 and 48. Those launches also reported maximum backend batch times of 13.46 and 4.93 seconds. These maxima include recording, submission and waiting, and do not identify a specific root cause. The application scores and all the intervals are retained.
 
@@ -1360,7 +1435,7 @@ The bridge shares 16,384 reference-count slots with host-created Metal objects a
 
 For repeated indirect draws, the first message always goes through guest method resolution, resource retention and the normal encoder checks. The bridge can then collect up to 2,048 offsets for the same receiver, immutable selector, primitive and buffers. For indexed draws the index type and start must also match. Every offset must be aligned and fit the argument buffer. Unretained command buffers and writable selector names remain on the ordinary path. The bridge flushes pending calls in order before another host service or a thread switch. Each call still describes one Metal draw. Tightly packed runs can use one head and a count up to the next state change or batch boundary. `compactIndirectRecordsSaved` counts records omitted from the host transfer. The [backend](SDK.md) can combine compatible adjacent ranges or emit the scalar commands. Irregular offsets and older backends retain ordinary record packing. `batchedIndirectDraws` counts calls that took this route, including them in `nativeObjCCalls`. The [ARM64 tests](../tests/guest_render.py) compare command bytes, resource references, metadata and errors without a GPU.
 
-For an active retained encoder, a checked send can start a run of up to 64 additional operations using immutable selectors and resources held by that command. Compute runs support buffer and offset updates, pipelines, samplers, textures, direct and indirect grids, and validated barriers. A grid or resource list is read synchronously at the call site. Resource lists longer than 32 take the ordinary path. Render runs cover checked bindings, pipelines, depth and stencil state, and simple raster settings. The bridge keeps separate binding state for object and mesh stages. Mesh draws remain unsupported. After a checked render-pass attachment lookup, a separate run can handle up to 32 repeated getters and scalar setters on that attachment. A writable selector or guest override prevents capture. A miss, callback or thread switch drains queued commands in order. `batchedComputeBindings`, `batchedComputeDispatches`, `batchedComputeBarriers`, `batchedRenderBindings`, `batchedRenderStates` and `batchedAttachmentCalls` are disjoint counts. Each contributes to `nativeObjCCalls`.
+For an active retained encoder, a checked send can start a run of up to 256 additional operations using immutable selectors and resources held by that command. The previous limit was 64. The bridge writes normalized command records and keeps separate operation codes and resource tokens. This uses 52,000 bytes of scratch storage per bridge, up from 17,440 bytes. A bounded cache stores only operation names and counts for 256 recent layouts. Each run checks its resource ownership and reads current argument values. Compute runs support buffer and offset updates, pipelines, samplers, textures, direct and indirect grids, and validated barriers. A grid or resource list is read synchronously at the call site. Resource lists longer than 32 take the ordinary path. Render runs cover checked bindings, pipelines, depth and stencil state, and simple raster settings. The bridge keeps separate binding state for object and mesh stages. Mesh draws remain unsupported. After a checked render-pass attachment lookup, a separate run can handle up to 32 repeated getters and scalar setters on that attachment. A writable selector or guest override prevents capture. A miss, callback or thread switch drains queued commands in order. `batchedComputeBindings`, `batchedComputeDispatches`, `batchedComputeBarriers`, `batchedRenderBindings`, `batchedRenderStates` and `batchedAttachmentCalls` are disjoint counts. Each contributes to `nativeObjCCalls`.
 
 The two Swift Hasher functions taking a seed and an integer (with or without a byte count) use the same Windows Swift runtime as the ordinary import path. After the first checked call, the bridge forwards the two or three integer registers directly. Byte counts above eight fall back to validation. The buffer overload and object references stay on the checked path. The optional [microbenchmark](../tests/guest_gate.py) compares the final CPU state after 30,000 chained calls of each form when the Swift runtime is available.
 
@@ -1432,13 +1507,15 @@ The optional build can also emit the slice countdown directly in translated bloc
 
 The optional build recognizes SVC #0x81 only at aligned, registered import stubs. A successful allocation, reference update or encoder operation can return directly to the translated RET. The two instructions retain separate program counters and block boundaries. A miss uses the original exception machinery. `inlineImportCalls` counts eligible Objective-C calls already included in the bridge totals. It excludes allocation calls. Ordinary instruction observers, extra interrupt hooks, single stepping and explicit stops keep their original paths.
 
-The optional AArch64 build uses 65,536 jump cache slots indexed by page and instruction word. For a normal AArch64 state, the lookup uses the current PC and cached flags directly. Fixed cross-page branches precompute a slot index at translation time. Only the index is cached, so remapping or rewriting the target cannot leave a stale code pointer in the source block. It still checks the complete target key and invalidation flags. Single stepping and branch types requiring dynamic state use the full lookup. The memory suite compares calls and returns across page sizes, remapping, rewritten code, context switches and byte orders.
+The optional AArch64 build uses 65,536 jump cache slots per virtual CPU. Fixed cross-page branches precompute the slot index at translation time. The source block holds only the index. For indirect jumps on the default 1 KiB page layout, the dispatcher folds the current instruction address into the same index and includes the live branch type when BTI is enabled. Both lookups check the full address, execution flags, trace state, cluster and invalidation flags before following a translated block. Misses, single stepping and other page layouts for indirect jumps keep the ordinary lookup.
+
+A range passed to `ctl_remove_cache` can span adjacent guest code mappings with disjoint backing memory. The pinned wheel can keep stale instructions in the second mapping after a rewrite. The local build invalidates each mapped portion separately. The memory suite checks 120 results against the expected rewritten instructions with both allocation orders, 1 KiB and 4 KiB pages and both byte orders. It also compares 384 indirect jumps, calls and returns to two targets 64 MiB apart that share a cache slot.
 
 ### ARM64 dispatch measurements
 
 The [paired test](../tests/guest_dispatch.py) runs small ARM64 loops in two isolated processes. Both use the same native bridge, ARM64 MAX CPU model, scheduler and Windows logical processor. Only one worker runs at a time. Four warmup pairs precede each measurement. The test alternates which build runs first, checks the return PC, register values and import counts, and reads thread cycles around the guest execution including translation. VM setup and explicit garbage collection are outside that interval.
 
-The previous engine is the one from run 14. The current engine is the one from run 37. The two sessions below each used 20 pairs of about two million operations per case. The columns show median host cycles per operation and the median of the paired percentage changes. A negative change means fewer cycles.
+In the first comparison, “Previous” denotes the engine from run 14 and “Current” the one from run 37. The next table covers the later branch lookup changes. Each of the two initial sessions used 20 pairs of about two million operations per case. The columns show median host cycles per operation and the median of the paired percentage changes. A negative change means fewer cycles.
 
 | Guest loop | Previous | Current | Paired change | Faster pairs |
 | --- | ---: | ---: | ---: | ---: |
@@ -1452,6 +1529,20 @@ The previous engine is the one from run 14. The current engine is the one from r
 
 The local loop gave inconsistent results. With ten million iterations, two separate 40-pair sessions gave -0.98% and -0.96% on two different logical processors. Reversing the engine arguments on the first processor gave +0.03%. The strided targets deliberately stress jump cache collisions. The savings from those synthetic patterns cannot be applied directly to the benchmark score.
 
+A second comparison used the engine from run 83 as the reference and the one from run 84 as the candidate. Both already had the larger jump cache and the inline import path. This test used 40 pairs of approximately three million operations each with the same bridge on both sides.
+
+| Guest loop | Reference cycles | Candidate cycles | Paired change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Local add and branch | 3.34 | 3.35 | +0.45% | 15/40 |
+| Cross-page direct call | 15.46 | 14.61 | -4.35% | 38/40 |
+| Indirect call via BLR | 18.51 | 16.97 | -8.50% | 40/40 |
+| 96 alternating targets | 23.48 | 21.19 | -9.80% | 39/40 |
+| 128 targets 64 KiB apart | 24.67 | 22.38 | -8.55% | 39/40 |
+| Load and branch trampoline | 25.02 | 23.82 | -5.47% | 39/40 |
+| Objective-C release of nil | 42.29 | 41.52 | -1.46% | 38/40 |
+
+Another 40 pairs on a different logical processor used a reference that already had the range invalidation fix. The paired changes were -7.18% on the indirect call, -11.71% on the rotating targets, -9.34% on the strided targets and +0.51% on the local loop. The guest does not explicitly invalidate translated code in the timed loops.
+
 After building the [optional engine](../tools/build-guest-engine.ps1), choose trusted DLL directories. For the previous build use a separate checkout of `4b76305`. Omitting `--reference` selects the pinned Unicorn wheel. Without `--core` the probe selects an available high-performance processor under the current process policy. Use `--json` to inspect individual pairs and engine digests.
 
 ```powershell
@@ -1460,7 +1551,7 @@ python -I -B tests/guest_dispatch.py target/guest-engine/vectors --reference $pr
 
 ### ARM64 submission measurements
 
-The [submission test](../tests/guest_submission.py) compares the checked Python bridge with the opt-in native bridge under the same current engine. Each row uses real ARM64 Objective-C messages in a synthetic guest. After four warmups, 12 pairs alternate which path runs first on one logical processor. Times include writing and translating the tiny loop, executing the sends, retaining resources and packing commands. They exclude VM construction, device work, verification and explicit garbage collection.
+The [submission test](../tests/guest_submission.py) first compared the checked Python bridge with the opt-in native bridge at `1a6ac84` under the same ARM64 engine. Each row uses real ARM64 Objective-C messages in a synthetic guest. After four warmups, 12 pairs alternate which path runs first on one logical processor. Times include writing and translating the tiny loop, executing the sends, retaining resources and packing commands. They exclude VM construction, device work, verification and explicit garbage collection.
 
 | Message sequence | Sends | Logical records | Native records packed | Python cycles/send | Native cycles/send | Paired change |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1472,8 +1563,24 @@ The [submission test](../tests/guest_submission.py) compares the checked Python 
 
 The attachment case updates descriptor state. Inactive stages retain bindings without emitting commands. For the dense run the test expands the three packed records independently and compares all 4,175 command records byte for byte. Every case checks the return PC, counts, resource holds, selectors, final state and message history. These short loops emphasize repeated messages. The [full application](#matched-full-builds) also performs scene work, changes state, waits on GPU commands and validates every frame. Its earlier build already used a native bridge.
 
+A second experiment compared two **native** bridges in separate processes. The reference was `57a6570` and the candidate was `4729847`. Both used the same final ARM64 engine, HighQoS and test fixtures. Each process ran on the same pinned logical processor as its peer. After four warmup pairs per case, the test recorded 32 interleaved pairs on processor 4 and repeated the experiment on processor 10. The columns show median host cycles per ARM64 message and the median percentage change within pairs. Wins count pairs in which the candidate used fewer cycles.
+
+| Message sequence | CPU 4 before | After | Change | Wins | CPU 10 before | After | Change | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Attachment access | 5596.8 | 5518.4 | -1.22% | 23/32 | 5778.8 | 5767.1 | -0.11% | 16/32 |
+| Raster state | 3863.7 | 3184.4 | -18.08% | 32/32 | 3983.2 | 3224.7 | -19.29% | 32/32 |
+| Render stage bindings | 4540.1 | 3726.0 | -17.04% | 32/32 | 4502.1 | 3619.4 | -20.45% | 32/32 |
+| Compute, dispatches and barriers | 4386.3 | 3500.7 | -20.52% | 32/32 | 4905.3 | 3841.4 | -21.25% | 31/32 |
+| Bindings and draws | 7280.4 | 6984.2 | -3.70% | 29/32 | 7614.0 | 7398.4 | -3.17% | 24/32 |
+| Dense indexed indirect draws | 486.1 | 478.4 | -1.82% | 23/32 | 498.7 | 482.1 | -2.22% | 22/32 |
+
+The mixed case repeats 24 bindings and four indexed draws 40 times, producing 880 logical records from 1,120 sends. It breaks up long runs, reducing the opportunity to amortize work across messages. Attachment access and already compact indirect draws showed little change. An independent 12-pair comparison against Python produced the same command digests, logical counts and native record counts across all six cases. The [application measurements](#compact-encoder-and-indirect-branches) include the rest of the frame.
+
+For the second command, set `$previousCheckout` to a separate, trusted checkout prepared at `57a6570` with its runtime dependencies. Both test workers load their own native helpers and require an identical `guest_compares.py` bootstrap. Select a local build of the final engine for both processes.
+
 ```powershell
 python -I -B tests/guest_submission.py target/guest-engine/vectors --pairs 12 --json
+python -I -B tests/guest_submission.py target/guest-engine/vectors --reference $previousCheckout --core 4 --pairs 32 --json
 ```
 
 ## Command timing

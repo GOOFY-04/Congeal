@@ -1,8 +1,13 @@
 """Synthetic parser tests. These fixtures are never input to the benchmark runner."""
 
+from pathlib import Path
+import sys
 import unittest
 
-from gravitymark_result import frame_pacing, frame_times, result_from_log, result_lines, scene_work, verified_metrics
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gravitymark_result import (  # noqa: E402
+    frame_pacing, frame_times, result_from_log, result_lines, scene_work, verified_metrics,
+)
 
 
 OUTPUT = """M:  2:08.111: Starting 1920x1080 Metal Benchmark
@@ -225,6 +230,81 @@ class RepeatedResults(unittest.TestCase):
         self.rows[76]['measured']['validationWorkerFrames'] -= 1
         self.reject('engine pair conditions')
 
+    def test_batch_pairs_balance_order_and_pin_both_binaries(self):
+        from graphics_repeats import batch_pairs, groups
+        before, after = batch_pairs(self.doc, groups(self.doc)).values()
+        self.assertEqual([self.rows.index(a) - self.rows.index(b)
+                          for a, b in zip(before, after, strict=True)], [-1, 1, 1, -1])
+        for field in ('engineSha256', 'nativeImportsSha256', 'pixelStatsSha256', 'runtimeRevision'):
+            with self.subTest(field=field):
+                value = self.rows[87][field]
+                self.rows[87][field] = self.rows[58].get(field)
+                self.reject(field)
+                self.rows[87][field] = value
+
+    def test_batch_pairs_require_both_changes(self):
+        for i in (84, 85, 87, 90):
+            self.rows[i]['nativeImportsSha256'] = self.rows[83]['nativeImportsSha256']
+        self.reject('new engine and bridge')
+
+    def test_batch_pairs_reject_consistent_but_unrelated_binaries(self):
+        for i in (84, 85, 87, 90):
+            self.rows[i]['engineSha256'] = self.rows[75]['engineSha256']
+        self.reject('unexpected compact binaries')
+
+    def test_batch_pairs_reject_missing_evidence(self):
+        w = self.rows[88]['measured']
+        for field, reason in (('distinctFrames', 'batch pair conditions'),
+                              ('batchedComputeBindings', 'batch pair conditions'),
+                              ('validationWorkerFrames', 'batch pair conditions'),
+                              ('firstFrameRecordNanoseconds', 'recordNanoseconds'),
+                              ('packNanoseconds', 'packNanoseconds'),
+                              ('commitNanoseconds', 'commitNanoseconds')):
+            with self.subTest(field=field):
+                original = w[field]
+                w[field] = -1 if 'Nanoseconds' in field else 0
+                self.reject(reason)
+                w[field] = original
+
+    def test_final_builds_use_same_observer_and_the_measured_runtime(self):
+        from graphics_repeats import matched, batch_pairs, groups
+        sets = groups(self.doc)
+        before, after = matched(self.doc, sets, batch_pairs(self.doc, sets)).values()
+        self.assertEqual([self.rows.index(a) - self.rows.index(b)
+                          for a, b in zip(before, after, strict=True)], [-1, 1, 1, -1])
+        self.rows[92]['pixelStatsSha256'] = self.rows[84]['pixelStatsSha256']
+        self.reject('paired run conditions')
+        del self.rows[92]['pixelStatsSha256']
+        self.rows[98]['engineSha256'] = self.rows[83]['engineSha256']
+        self.reject('engineSha256')
+        self.rows[98]['engineSha256'] = self.rows[84]['engineSha256']
+        self.rows[91]['backendSha256'] = self.rows[84]['backendSha256']
+        self.reject('backendSha256')
+
+    def test_per_run_timing_table_checks_order_and_precision(self):
+        from graphics_summary import ROOT, verify_public
+        text = (ROOT/'docs/Launcher.md').read_text(encoding='utf8')
+        lines = text.splitlines()
+        mark = next(i for i, line in enumerate(lines) if line.startswith('| Revision | HighQoS | First scene'))
+        i = mark + 2
+        with self.assertRaisesRegex(ValueError, 'timing table'):
+            verify_public(self.doc, text.replace(lines[i], lines[i+1], 1))
+        self.rows[87]['elapsedSeconds'] += .1
+        with self.assertRaisesRegex(ValueError, 'timing table'):
+            verify_public(self.doc, text)
+
+    def test_score_table_rejects_reordering_and_extra_runs(self):
+        from graphics_summary import ROOT, verify_public
+        text = (ROOT/'docs/Launcher.md').read_text(encoding='utf8')
+        lines = text.splitlines()
+        markers = [i for i, s in enumerate(lines) if s.startswith('| Revision | Points | FPS |')]
+        self.assertEqual(len(markers), 2)
+        for marker in markers:
+            a, b = lines[marker+2:marker+4]
+            for changed in ((b, a), (a, a, b)):
+                with self.subTest(header=marker, rows=len(changed)), self.assertRaisesRegex(ValueError, 'table'):
+                    verify_public(self.doc, text.replace(a+'\n'+b, '\n'.join(changed), 1))
+
     def test_combined_worker_checks_all_frames(self):
         self.rows[67]['measured']['distinctFrames'] -= 1
         self.reject('incomplete worker comparison')
@@ -240,6 +320,28 @@ class RepeatedResults(unittest.TestCase):
         for value in (True, float('inf'), -1, 0):
             with self.subTest(invalid=value), self.assertRaisesRegex(ValueError, 'invalid backend duration'):
                 measured(dict(row, longestBatchSeconds=value))
+
+    def test_repeats_require_recorded_dark_pass_boundaries(self):
+        from graphics_summary import measured, repeated_transitions
+        scene = dict(bgraSha256='9'*64, interiorColors=1, interiorLitPixels=0,
+                     variedInterior=False, submissions=3, dispatches=20, draws=1000)
+        two = [scene, dict(scene, draws=234)]
+        pair, = repeated_transitions(TIMING, two)
+        self.assertEqual([(m['ordinal'], m['passIndex'], m['draws']) for m in pair],
+                         [(1, 0, 1000), (2, 1, 234)])
+        for change in (dict(interiorLitPixels=1), dict(interiorColors=2), dict(submissions=0)):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'dark pass'):
+                repeated_transitions(TIMING, [scene, dict(scene, **change)])
+        with self.assertRaisesRegex(ValueError, 'dark pass'):
+            repeated_transitions(TIMING[:-2]+b'0\n', two)
+        row = self.rows[96]
+        incomplete = row.copy()
+        del incomplete['repeatedTransitions']
+        with self.assertRaisesRegex(ValueError, 'missing repeated'):
+            measured(incomplete)
+        row['repeatedTransitions'][0][1]['passIndex'] = row['repeatedTransitions'][0][0]['passIndex']
+        with self.assertRaisesRegex(ValueError, 'inconsistent repeated'):
+            measured(row)
 
     def test_pacing_must_come_from_the_same_run(self):
         from graphics_summary import add_pacing

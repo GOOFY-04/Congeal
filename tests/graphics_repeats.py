@@ -5,7 +5,7 @@ from statistics import median
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from graphics_summary import ROOT, check, verify_public  # noqa: E402
+from graphics_summary import ROOT, check, check_transitions, verify_public  # noqa: E402
 
 # Ordinals count only runs using the requested language versions. Identify
 # the series explicitly so appending later experiments cannot change it.
@@ -108,22 +108,29 @@ def factor_lines(sets):
                + ' | '.join(f'{v:.3f}' for v in [*times, gpu]) + ' |')
 
 
-def matched(doc, sets):
+def matched(doc, sets, batches=None):
     """Four adjacent before / after pairs with the starting role balanced."""
     exact = [r for r in doc['runs'] if r['mslCeiling'] is None]
-    check(len(exact) >= 65, 'missing matched runs')
-    indices = {'Original': (58, 61, 63, 64), 'Optimized': (59, 60, 62, 65)}
-    builds = {'Original': sets['Baseline'][-1], 'Optimized': sets['Pillow'][0]}
-    matched = {key: [exact[i-1] for i in ns] for key, ns in indices.items()}
-    for key, runs in matched.items():
-        ensure_same([builds[key], *runs], (*HOST, 'runtimeRevision'))
+    start = 91 if batches else 58
+    check(len(exact) >= start+7, 'missing matched runs')
+    labels = ('Start', 'Final') if batches else ('Original', 'Optimized')
+    anchors = (sets['Baseline'][-1], batches['Compact'][0] if batches else sets['Pillow'][0])
+    offsets = ((0, 3, 5, 6), (1, 2, 4, 7))
+    matched = {}
+    for key, anchor, positions in zip(labels, anchors, offsets, strict=True):
+        runs = matched[key] = [exact[start-1+i] for i in positions]
+        ensure_same([anchor, *runs], (*HOST, 'runtimeRevision'))
+        for r in runs:
+            check_transitions(r)
         check(all(mode(r) == 'Pillow' and 'samples' not in r and r['hostThreadNanoseconds'] > 0
-                  and ('inlineImportCalls' in r) == (key == 'Optimized')
-                  and r['measured']['scenePresents'] > 1 for r in runs), 'wrong paired run conditions')
+                  and (all(r.get(k, 0) > 0 for k in INLINE) if key == labels[1] else 'inlineImportCalls' not in r)
+                  and 1 < r['measured']['distinctFrames'] <= r['measured']['scenePresents']
+                  and r['measured']['gpuTimedBatches'] == r['measured']['backendBatches'] > 0
+                  for r in runs), 'wrong paired run conditions')
     return matched
 
 
-def matched_lines(groups):
+def matched_lines(groups, prefix=''):
     for name, runs in groups.items():
         scores = [r['score'] for r in runs]
         fps = median(r['fps'] for r in runs)
@@ -135,7 +142,7 @@ def matched_lines(groups):
     before, after = groups.values()
     for key, unit in (('score', 'Score'), ('hostThreadNanoseconds', 'Main thread CPU')):
         changes = [100*(b[key]/a[key]-1) for a, b in zip(before, after, strict=True)]
-        yield (f'| {unit} | ' + ' | '.join(f'{delta:+.1f}%' for delta in changes)
+        yield (f'| {prefix}{unit} | ' + ' | '.join(f'{delta:+.1f}%' for delta in changes)
                + f' | {median(changes):+.1f}% |')
 
 
@@ -161,6 +168,15 @@ def later_lines(sets):
                + ' | '.join(f'{v:.3f}' for v in times) + ' |')
 
 
+def worker_coverage(r):
+    w = r['measured']
+    return (mode(r) == 'Worker' and 'samples' not in r
+            and w['validationWorkerFrames'] == w['scenePresents']-1 > 0
+            and w['backendBatches'] == w['gpuTimedBatches']
+            and 0 < w['multiDrawIndirectCalls'] < w['multiDrawIndirectDraws'] <= w['indirectDraws']
+            and 0 < w['compactIndirectRecordsSaved'] <= w['batchedIndirectDraws'])
+
+
 def engine_pairs(doc, sets):
     """Alternate engine order with exactly the same hot bridge and worker."""
     exact = [r for r in doc['runs'] if r['mslCeiling'] is None]
@@ -176,13 +192,7 @@ def engine_pairs(doc, sets):
         expected = anchor if current else sets['Baseline'][0]
         ensure_same([expected, *rows], ('engineSha256',))
         for r in rows:
-            w = r['measured']
-            check(mode(r) == 'Worker' and 'samples' not in r
-                  and w['validationWorkerFrames'] == w['scenePresents']-1 > 0
-                  and w['backendBatches'] == w['gpuTimedBatches']
-                  and 0 < w['multiDrawIndirectCalls'] < w['multiDrawIndirectDraws'] <= w['indirectDraws']
-                  and 0 < w['compactIndirectRecordsSaved'] <= w['batchedIndirectDraws'],
-                  'wrong engine pair conditions')
+            check(worker_coverage(r), 'wrong engine pair conditions')
             check(all(r[k] > 0 if current else r[k] == 0 for k in INLINE),
                   'unexpected engine pair imports')
     return grouped
@@ -204,6 +214,57 @@ def engine_lines(series):
                + f' | {median(changes):+.1f}% |')
 
 
+def batch_pairs(doc, sets):
+    """Repeat the preceding runtime against the new engine and encoder together."""
+    exact = [r for r in doc['runs'] if r['mslCeiling'] is None]
+    check(len(exact) >= 90, 'missing batch pairs')
+    anchor = sets['Worker'][0]
+    ensure_same([anchor, *exact[82:90]], ('backendSha256', 'pixelStatsSha256',
+                                         'metalManifestSha256', 'highQoS'))
+    runs = {'Control': (83, 86, 88, 89), 'Compact': (84, 85, 87, 90)}
+    grouped = {key: [exact[i-1] for i in ns] for key, ns in runs.items()}
+    before, after = grouped.values()
+    ensure_same([anchor, *before], HOST)
+    for group, revision in zip((before, after), ('57a6570', '4729847'), strict=True):
+        ensure_same(group, (*HOST, 'runtimeRevision'))
+        check(group[0]['runtimeRevision'].startswith(revision), 'wrong batch revision')
+        for r in group:
+            w = r['measured']
+            check(worker_coverage(r) and w['distinctFrames'] == w['scenePresents']
+                  and all(r.get(k, 0) > 0 for k in INLINE)
+                  and all(w.get(name, 0) > 0 for name in ('batchedRenderBindings', 'batchedComputeBindings',
+                                                           'batchedComputeDispatches', 'batchedComputeBarriers')),
+                  'wrong batch pair conditions')
+    check(all(before[0][k] != after[0][k] for k in ('engineSha256', 'nativeImportsSha256')),
+          'expected new engine and bridge')
+    check(after[0]['engineSha256'] == '391a17022b699b2bf5892f6667a6d55ec334bdd1c8f2ac48e93aee66419163fc'
+          and after[0]['nativeImportsSha256'] == '32b93ed87599e7e8461ead06bd4d58ba52803968af7ccbcb97543b06539c864c',
+          'unexpected compact binaries')
+    return grouped
+
+
+def submission_ms(r):
+    return sum(steady(r['measured'], k) for k in ('pack', 'record', 'commit'))
+
+
+def batch_lines(series):
+    for name, rows in series.items():
+        scores = [r['score'] for r in rows]
+        fps = median(r['fps'] for r in rows)
+        cpu = median(steady(r['measured'], 'hostThread') for r in rows)
+        submit = median(map(submission_ms, rows))
+        wait, gpu = (median(steady(r['measured'], k) for r in rows) for k in ('wait', 'gpu'))
+        yield (f'| {name} | {", ".join(map(str, scores))} | {median(scores):g} | {fps:.2f} | '
+               f'{cpu:.3f} | {submit:.3f} | {wait:.3f} | {gpu:.3f} |')
+    before, after = series.values()
+    for title, get in (('Batch score', lambda r: r['score']),
+                       ('Batch main CPU', lambda r: steady(r['measured'], 'hostThread')),
+                       ('Batch submission', submission_ms)):
+        changes = [100*(get(b)/get(a)-1) for a, b in zip(before, after, strict=True)]
+        yield ('| ' + title + ' | ' + ' | '.join(f'{delta:+.1f}%' for delta in changes)
+               + f' | {median(changes):+.1f}% |')
+
+
 def combined_worker(repeats, engines):
     """All worker trials using the optimized build across two experiments."""
     runs = repeats['Worker'] + engines['Current']
@@ -216,8 +277,7 @@ def combined_worker(repeats, engines):
     scores = [r['score'] for r in runs]
     fps = median(r['fps'] for r in runs)
     first = median(r['timing']['firstPresentSeconds'] for r in runs)
-    submit = median(sum(steady(r['measured'], key) for key in ('pack', 'record', 'commit'))
-                    for r in runs)
+    submit = median(map(submission_ms, runs))
     main, wait = (median(steady(r['measured'], k) for r in runs) for k in ('hostThread', 'wait'))
     p99 = median(r['pacing']['p99Us'] for r in runs)/1000
     longest = max(r['pacing']['maxUs'] for r in runs)/1000
@@ -229,12 +289,14 @@ def combined_worker(repeats, engines):
     yield '| ' + ' | '.join(f'{v:,}' for v in totals) + ' |'
 
 
-def pacing_lines(sets, factors, paired, repeats, engines):
+def pacing_lines(sets, factors, paired, repeats, engines, batches, final):
     conditions = dict(sets)
     conditions.update({' / '.join(key): group for key, group in factors.items()})
     conditions.update(paired)
     conditions.update({'Repeat / '+k: v for k, v in repeats.items()})
     conditions.update({'Engine / '+k: v for k, v in engines.items()})
+    conditions.update({'Batch / '+k: v for k, v in batches.items()})
+    conditions.update(final)
     for label, group in conditions.items():
         spans = [r['pacing'] for r in group]
         p95, p99 = (median(s[k] for s in spans)/1000 for k in ('p95Us', 'p99Us'))
@@ -262,7 +324,10 @@ def lines(doc):
     paired = matched(doc, sets)
     repeats = later(doc, sets)
     engines = engine_pairs(doc, sets)
-    all_runs = [r for source in (sets, factors, paired, repeats, engines) for runs in source.values() for r in runs]
+    batches = batch_pairs(doc, sets)
+    final = matched(doc, sets, batches)
+    sources = (sets, factors, paired, repeats, engines, batches, final)
+    all_runs = [r for source in sources for runs in source.values() for r in runs]
     ensure_same(all_runs, ('metalManifestSha256', 'highQoS', 'cpuPlacement', 'computePipelines'))
     check(all_runs[0]['cpuPlacement'] == dict(requested=True, status='selected', selected=16),
           'changed performance core policy')
@@ -272,7 +337,9 @@ def lines(doc):
     yield from later_lines(repeats)
     yield from engine_lines(engines)
     yield from combined_worker(repeats, engines)
-    yield from pacing_lines(sets, factors, paired, repeats, engines)
+    yield from batch_lines(batches)
+    yield from matched_lines(final, prefix="Final / ")
+    yield from pacing_lines(*sources)
 
 
 def verify_tables(doc, text):

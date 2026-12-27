@@ -47,6 +47,9 @@ def add_pacing(row, raw, summary, execution):
     timing = frame_times(raw)
     check(all(timing[k] == v for k, v in row['timing'].items()), 'unexpected timing data')
     row['pacing'] = frame_pacing(raw)
+    w = row['measured']
+    if w['distinctFrames'] != w['scenePresents']:
+        row['repeatedTransitions'] = repeated_transitions(raw, summary['scenePresentations'])
     row['longestBatchSeconds'] = process['longestBatchSeconds']
     if 'firstFrameCounters' in summary:
         start, first, end = [summary[key] for key in ('startCounters', 'firstFrameCounters', 'finishCounters')]
@@ -58,6 +61,57 @@ def add_pacing(row, raw, summary, execution):
         check(0 < batches == first['gpuTimedBatches']-start['gpuTimedBatches'],
               'missing first frame GPU timestamps')
         row['measured']['firstFrameGpuNanoseconds'] = first['gpuNanoseconds']-start['gpuNanoseconds']
+
+
+def repeated_transitions(raw, scenes):
+    """Check repeated hashes against independently timed dark pass boundaries."""
+    from gravitymark_result import _timed_rows
+    rows = _timed_rows(raw)[2:]
+    check(len(rows) == len(scenes), 'incomplete scene timings')
+    groups = {}
+    for i, scene in enumerate(scenes):
+        groups.setdefault(scene['bgraSha256'], []).append(i)
+    repeats = []
+    for indices in groups.values():
+        if len(indices) < 2:
+            continue
+        matches = []
+        for i in indices:
+            frame = scenes[i]
+            check((i == 0 or rows[i][3] > rows[i-1][3]) and frame['interiorColors'] == 1
+                  and frame['interiorLitPixels'] == 0 and not frame['variedInterior']
+                  and min(frame['draws'], frame['dispatches'], frame['submissions']) > 0,
+                  'repeated readback outside a dark pass transition')
+            matches.append(dict(ordinal=i+1, passIndex=rows[i][3], draws=frame['draws'],
+                                dispatches=frame['dispatches'], submissions=frame['submissions']))
+        repeats.append(matches)
+    return repeats
+
+
+def check_transitions(row):
+    """Every repeated hash needs pass-boundary evidence in a timed report."""
+    w = row['measured']
+    repeats = w['scenePresents']-w['distinctFrames']
+    if not repeats:
+        check('repeatedTransitions' not in row, 'unexpected repeated transitions')
+        return
+    groups = row.get('repeatedTransitions')
+    check(isinstance(groups, list) and groups, 'missing repeated transitions')
+    marks = []
+    fields = ('draws', 'dispatches', 'submissions')
+    for group in groups:
+        check(isinstance(group, list) and len(group) >= 2, 'invalid repeated group')
+        for mark in group:
+            check(isinstance(mark, dict) and set(mark) == {'ordinal', 'passIndex', *fields}
+                  and all(type(v) is int for v in mark.values())
+                  and 1 <= mark['ordinal'] <= w['scenePresents']
+                  and mark['passIndex'] in row['timing']['passIndices']
+                  and all(0 < mark[k] <= w[k] for k in fields), 'invalid repeated transition')
+            marks.append((mark['ordinal'], mark['passIndex']))
+    ordered = sorted(marks)
+    check(len(marks)-len(groups) == repeats and len(marks) <= w['scenePresents']-w['variedFrames']
+          and all(a < b and i < j for (a, i), (b, j) in zip(ordered, ordered[1:])),
+          'inconsistent repeated transitions')
 
 
 def check_pacing(row):
@@ -185,6 +239,7 @@ def measured(row):
     if 'pacing' in row or 'longestBatchSeconds' in row:
         check('pacing' in row and 'longestBatchSeconds' in row, 'missing frame timing')
         check_pacing(row)
+        check_transitions(row)
     # Keep the app's score independent from the interval count. The digest
     # binds it to the three measured lines retained in the local evidence.
     check(type(row['score']) is int and row['score'] >= 0
@@ -274,15 +329,36 @@ def verify_public(doc, markdown):
           and doc['device'] == 'NVIDIA GeForce RTX 4060 Laptop GPU' and len(doc['runs']) >= 2, 'wrong test mode')
     check(len({r['executionSha256'] for r in doc['runs']}) == len(doc['runs']), 'duplicate execution')
     lines = markdown.splitlines()
+    exact = '### GravityMark with the requested MSL versions'
+    cut = lines.index(exact) if exact in lines else len(lines)
+    timing_header = '| Revision | HighQoS | First scene present (s) | Median interval (s) | Whole process (s) |'
+    timings, scores = [], {None: [], '2.3': []}
     for r in doc['runs']:
         w = measured(r)
         line = (f"| `{r['runtimeRevision'][:7]}` | {r['score']} | {r['fps']:.1f} | {r['benchmarkSeconds']:.1f} | "
                 f"{w['loadingPresents']} | {w['scenePresents']} | {w['draws']:,} | {w['dispatches']:,} | "
                 f"{w['backendSeconds']:.3f} | {w['gpuNanoseconds']/1e9:.3f} |")
-        exact = '### GravityMark with the requested MSL versions'
-        cut = lines.index(exact) if exact in lines else len(lines)
-        group = lines[:cut] if r['mslCeiling'] == '2.3' else lines[cut:]
-        check(line in group, 'GravityMark table differs from the checked summary')
+        scores[r['mslCeiling']].append(line)
+        if r['mslCeiling'] is None and 'samples' not in r:
+            t = r['timing']
+            timings.append(f"| `{r['runtimeRevision'][:7]}` | {r.get('highQoS', 'default')} | "
+                           f"{t['firstPresentSeconds']:.3f} | {t['medianSeconds']:.3f} | "
+                           f"{r['elapsedSeconds']:.3f} |")
+
+    def table(section, header, entries, name):
+        if not entries:
+            return
+        check(section.count(header) == 1, 'missing '+name+' table')
+        start = section.index(header) + 2
+        end = start + len(entries)
+        check(section[start:end] == entries and (end == len(section) or not section[end].startswith('|')),
+              'GravityMark '+name+' table differs from the checked summary')
+
+    score_header = ('| Revision | Points | FPS | Seconds | Loading | Scene frames | Draws | Dispatches | '
+                    'Backend (s) | GPU (s) |')
+    table(lines[:cut], score_header, scores['2.3'], 'MSL 2.3')
+    table(lines[cut:], score_header, scores[None], 'score')
+    table(lines[cut:], timing_header, timings, 'timing')
 
 
 if __name__ == '__main__':
