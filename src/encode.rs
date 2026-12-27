@@ -714,13 +714,25 @@ unsafe fn record_impl(
 type Done = unsafe extern "C" fn(*mut c_void);
 #[no_mangle]
 pub unsafe extern "C" fn rm_commit(h: H, callback: Done, user: *mut c_void) -> bool {
+    commit(h, Some((callback, user as usize)))
+}
+
+/// Queue the same work without attaching a host notification. The caller
+/// still owns the command and observes completion through rm_wait/status.
+#[no_mangle]
+pub unsafe extern "C" fn rm_commit_unobserved(h: H) -> bool {
+    commit(h, None)
+}
+
+unsafe fn commit(h: H, notify: Option<(Done, usize)>) -> bool {
     ffi(false, || {
         let Object::Command(c) = &get(h)?.obj else {
             return Err("command buffer required".into());
         };
-        let arg = user as usize;
-        c.add_completed_handler(move |_| callback(arg as *mut c_void))
-            .map_err(describe)?;
+        if let Some((callback, arg)) = notify {
+            c.add_completed_handler(move |_| callback(arg as *mut c_void))
+                .map_err(describe)?;
+        }
         c.commit().map_err(describe)?;
         Ok(true)
     })

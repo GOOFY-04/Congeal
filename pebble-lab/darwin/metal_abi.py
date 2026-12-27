@@ -115,8 +115,16 @@ DOWNLOAD = ('copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:'
 
 @Done
 def _completed(user):
-    # The library requires a live callback. rm_wait/status verify completion.
+    # Legacy libraries require a live callback. rm_wait/status verify completion.
     pass
+
+
+def commit_for_wait(lib, cmd):
+    # A Python callback on the runtime's completion thread would acquire the
+    # GIL and create a thread state just to return. The guest's handlers run
+    # on the launch thread after the explicit wait as before.
+    commit = getattr(lib, 'rm_commit_unobserved', None)
+    return commit(cmd) if commit is not None else lib.rm_commit(cmd, _completed, None)
 
 
 class Record(ct.Structure):
@@ -467,6 +475,9 @@ class MetalABI:
             fn.restype = result
             fn.argtypes = args
         # Keep older lab builds usable without fabricating host timestamps.
+        commit = getattr(lib, 'rm_commit_unobserved', None)
+        if commit is not None:
+            commit.restype, commit.argtypes = B, [P]
         self.record_profiled = getattr(lib, 'rm_record_profiled', None)
         if self.record_profiled is not None:
             self.record_profiled.restype = P
@@ -1104,7 +1115,7 @@ class MetalABI:
             encode(records[1], dst)
             cmd = vm.metal.checked(lib.rm_record(queue, records, len(records)))
             try:
-                vm.metal.checked(lib.rm_commit(cmd, _completed, None))
+                vm.metal.checked(commit_for_wait(lib, cmd))
                 vm.metal.checked(lib.rm_wait(cmd, False))
                 self.blit_status = lib.rm_status(cmd)
                 require(self.blit_status == 4, 'GPU download failed')

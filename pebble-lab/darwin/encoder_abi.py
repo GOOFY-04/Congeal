@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from unicorn.arm64_const import UC_ARM64_REG_D0 as D0, UC_ARM64_REG_X20 as SELF, UC_ARM64_REG_SP as SP
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0
 from image import require
-from metal_abi import DrawCommands, Record, _completed, pack_records, pack_runs, slices, state_records
+from metal_abi import DrawCommands, Record, commit_for_wait, pack_records, pack_runs, slices, state_records
 from readback import GRID_RUN_LIMIT, record_digests, record_widths
 import indirect_compute
 import command_queue
@@ -1118,7 +1118,7 @@ class EncoderABI:
                     cb = vm.metal.checked(lib.rm_record(*args))
                 try:
                     recorded = time.perf_counter_ns()
-                    vm.metal.checked(lib.rm_commit(cb, _completed, None))
+                    vm.metal.checked(commit_for_wait(lib, cb))
                     committed = time.perf_counter_ns()
                     vm.metal.checked(lib.rm_wait(cb, False))
                     completed = time.perf_counter_ns()

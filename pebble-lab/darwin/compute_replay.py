@@ -212,14 +212,14 @@ class Replay:
         return handle
 
     def _submit(self, rows, *, blit=False):
-        from metal_abi import Record, _completed, pack_records
+        from metal_abi import Record, commit_for_wait, pack_records
         lib, checked = self.lib, self.vm.metal.checked
         if blit:
             rows = [Record(op=1), *rows, Record(op=4)]
         raw = pack_records(rows)
         cb = checked(lib.rm_record(self.queue, raw, len(raw)))
         try:
-            checked(lib.rm_commit(cb, _completed, None))
+            checked(commit_for_wait(lib, cb))
             checked(lib.rm_wait(cb, False))
             require(lib.rm_status(cb) == 4, 'compute replay did not complete')
         finally:

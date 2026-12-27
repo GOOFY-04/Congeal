@@ -597,6 +597,22 @@ class RenderPassImports(unittest.TestCase):
 
 
 class ReadbackTests(unittest.TestCase):
+    def test_wait_commit_uses_optional_callback_free_symbol_once(self):
+        from metal_abi import commit_for_wait
+        calls = []
+
+        def legacy(cmd, callback, context):
+            callback(context)
+            calls.append(('old', cmd))
+            return True
+
+        lib = SimpleNamespace(rm_commit=legacy)
+        self.assertTrue(commit_for_wait(lib, 3))
+        lib.rm_commit_unobserved = lambda cmd: calls.append(('new', cmd)) or cmd == 4
+        self.assertTrue(commit_for_wait(lib, 4))
+        self.assertFalse(commit_for_wait(lib, 5))
+        self.assertEqual(calls, [('old', 3), ('new', 4), ('new', 5)])
+
     def test_readback_reuse_requires_completed_copy_and_same_device(self):
         import ctypes as ct
         from metal_abi import MetalABI

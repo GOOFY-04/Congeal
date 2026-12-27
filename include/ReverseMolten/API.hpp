@@ -159,6 +159,8 @@ RMHandle *rm_record_profiled(RMRef, const RMRecord *, size_t, uint64_t out[2]);
 // expanded stream. The caller owns both arrays for the duration of the call.
 RMHandle *rm_record_runs(RMRef, const RMRecord *, size_t, const uint32_t *lengths, uint64_t out[2]);
 bool rm_commit(RMRef, void (*)(void *), void *);
+// Same asynchronous commit without a host callback. Still wait before reuse.
+bool rm_commit_unobserved(RMRef);
 uint32_t rm_status(RMRef);
 // Nanoseconds on the host clock. Kernel start/end, then GPU start/end.
 bool rm_command_times(RMRef, uint64_t out[4]);

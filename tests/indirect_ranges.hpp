@@ -117,6 +117,9 @@ static void testRanges(MTL::Device *device, RMRef queue, RMRef pipeline, RMRef t
     heads[11].op = static_cast<RMOp>(0xffff);
     reject(lengths.data(), "command " + std::to_string(end) + " (opcode ");
     heads[11].op = oldOp;
+    if (rm_commit_unobserved(queue) ||
+        std::string(rm_last_error()).find("command buffer required") == std::string::npos)
+        throw std::runtime_error("commit accepted a non-command handle");
     uint64_t expected[2]{};
     for (bool packed : {false, true}) {
         std::vector<double> times;
@@ -129,8 +132,12 @@ static void testRanges(MTL::Device *device, RMRef queue, RMRef pipeline, RMRef t
             double elapsed = std::chrono::duration<double, std::micro>(Clock::now() - t).count();
             if (!cmd) throw std::runtime_error(rm_last_error());
             if (j >= 3) times.push_back(elapsed);
-            if (!rm_commit(cmd.get(), [](void *) {}, nullptr) || !rm_wait(cmd.get(), false)
-                || rm_status(cmd.get()) != 4)
+            std::atomic<unsigned> notifications{0};
+            auto onComplete = [](void *p) { ++*static_cast<std::atomic<unsigned> *>(p); };
+            bool committed = j % 2 ? rm_commit(cmd.get(), onComplete, &notifications)
+                                   : rm_commit_unobserved(cmd.get());
+            if (!committed || !rm_wait(cmd.get(), false) || rm_status(cmd.get()) != 4
+                || notifications != static_cast<unsigned>(j % 2))
                 throw std::runtime_error("indirect submission failed");
             if ((requireMultiDraw && !profile[1]) || (profile[1] == 0) != (profile[0] == 0) ||
                 profile[1]*2 > profile[0] || profile[0] > 2*n-4 ||
