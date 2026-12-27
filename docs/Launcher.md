@@ -948,6 +948,9 @@ These offscreen runs used the Apple M3 system compiler for preparation only. The
 | `c0ce419` | 1941 | 11.6 | 167.3 | 188 | 1940 | 24,419,632 | 333,670 | 68.142 | 58.733 |
 | `b2f54df` | 2267 | 13.6 | 167.2 | 181 | 2266 | 28,160,371 | 389,742 | 76.383 | 66.691 |
 | `ab3c35a` | 1801 | 10.8 | 167.3 | 205 | 1800 | 22,847,131 | 309,590 | 64.821 | 56.135 |
+| `11a59c6` | 2169 | 13.0 | 167.3 | 183 | 2168 | 27,106,645 | 372,886 | 74.129 | 64.039 |
+| `a05960c` | 2226 | 13.3 | 167.3 | 198 | 2225 | 27,856,844 | 382,690 | 71.362 | 65.424 |
+| `b283db9` | 2327 | 13.9 | 167.2 | 205 | 2326 | 29,025,572 | 400,062 | 74.769 | 68.335 |
 
 The first run used guest block sampling and overlapped a separate compute test. Treat it as a functional check. Subsequent measurements ran individually with sampling disabled. All runs requested the highest performance class on the same 16 logical processors. The third and all runs from the fifth onward requested `--high-qos` and recorded `selected`. The two `499e487` runs differed only in that option. Every measured Vulkan batch returned timestamps. All scene images in each of the first nine runs had distinct readback digests.
 
@@ -975,6 +978,9 @@ The first run used guest block sampling and overlapped a separate compute test. 
 | `c0ce419` | selected | 6.465 | 0.082 | 198.672 |
 | `b2f54df` | selected | 5.889 | 0.070 | 194.750 |
 | `ab3c35a` | selected | 6.317 | 0.087 | 197.094 |
+| `11a59c6` | selected | 6.355 | 0.073 | 196.968 |
+| `a05960c` | selected | 6.709 | 0.072 | 198.594 |
+| `b283db9` | selected | 6.522 | 0.067 | 197.922 |
 
 With `--native-imports`, the bridge can collect consecutive indirect offsets after a checked Objective-C send. The 677-point pass collected 8,984,482 of 8,992,914 indirect draws this way. The 666-point PowerShell repeat collected 8,883,399 of 8,891,713. Both kept every Metal draw in the command stream. Compared with the 423-point pass, the application scores increased by 60% and 57% while the time to the first scene stayed near 20 seconds. These scores include CPU emulation and synchronous readback. A [separate sparse pixel test](Differential.md) compares both indirect forms with the same program running on Apple Silicon.
 
@@ -991,6 +997,10 @@ The two runs had 1,037 and 953 distinct scene readbacks. All 3,113 and 2,861 mea
 Run 14 repeated the original settings at 1,010 points. Run 15 added the translated import hook and shared resource counts. Run 16 added compact draw history, retained buffer bindings and first-frame counter snapshots. Runs 17 and 18 used the native small-allocation arena. Time from benchmark start to first scene fell from 20.123 s in run 14 to 5.7–6.4 s in those two runs. The two arena runs differed by 154 points. Runs 19 and 20 added the larger indirect target cache and bounded staging-buffer reuse, respectively. Their scores fall inside that variation.
 
 Runs 21 and 22 used the optional native pixel statistics helper, identified by `pixelStatsSha256` in the aggregate. Run 22 also batched 382,922 of 389,742 compute dispatches and 371,438 of 378,308 barriers. Run 23 added a shorter ARM64 target lookup and returned to the original Pillow observer. It scored 1,801 points at 10.8 FPS. Both observers hash every full BGRA readback. Treat the observer choice as part of the benchmark configuration.
+
+Runs 24–26 used native pixel statistics. Run 24 added batched render bindings and shared reference counts for encoders and attachment descriptors. Run 25 used a [separate backend build](SDK.md) with the `multi-draw` feature. The number of Metal draws still counts every argument offset. For example, 27,832,551 of 27,847,905 indirect draws in run 25 went into 4,446 Vulkan multi-draw calls. Average recording time after the first scene fell from 2.992 to 1.061 ms per frame. CPU wait time remained near 31 ms.
+
+Run 26 reused previously checked buffer, pipeline, texture and sampler identities on the same device in retained commands. Each command takes its own references. A synchronous service, potential final release or slice exit drains pending holds before observing the count. Rebinding a compute slot, setting inline data or replacing an encoder invalidates its previous offset check. This run reused 522,849 checks during the benchmark. Average main-thread CPU time after the first scene was 36.48 ms per frame, down from 40.15 ms in run 25. This thread includes readback validation and guest execution.
 
 The first interval includes scene setup after the benchmark starts. The process time includes startup and teardown. The measured GPU time sums timestamps for different numbers of frames. The difference between the two CPU settings on this host can affect the benchmark score substantially. These runs cannot isolate an effect of the shader language version. Some highlights remain bright. Visual parity still needs a matching native Metal frame.
 
