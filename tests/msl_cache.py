@@ -33,6 +33,7 @@ def guest():
         msl_progress=False,
         msl_retry=False,
         msl_cache={},
+        library_records={},
         compilations=[],
         metal=SimpleNamespace(library=lambda device, data, size, kind: data, checked=lambda h: h),
         obj=lambda kind, handle, *args: handle,
@@ -245,6 +246,40 @@ class CacheTest(unittest.TestCase):
                 cap.add(b'ab', '2.3', False, ())
             digest = cap.finish()['sha256']
             self.assertEqual(len(metal_requests.read_requests(dest/'requests.json', digest)), 2)
+
+    def test_cross_library_capture(self):
+        dest = self.bin.parent/'stages'
+        capture = metal_requests.Capture(dest)
+        v = capture.add(b'vertex', '3.0', True, ())
+        frag = capture.add(b'fragment', '3.0', False, ())
+        self.assertEqual((v, frag), (0, 1))
+        self.assertEqual(capture.add(b'vertex', '3.0', True, ()), v)
+        vm = SimpleNamespace(function_records={1: {'captureIndex': v}, 2: {'captureIndex': frag}},
+                             metal_functions={1: 'privateVertex', 2: 'privateFragment'})
+        state = dict(vertexFunction=1, fragmentFunction=2, rasterSampleCount=1,
+                     depthAttachmentPixelFormat=252, stencilAttachmentPixelFormat=0,
+                     mrtColors=[SimpleNamespace(pixel=x) for x in (80, 0, 112, 0)])
+        for _ in range(2):
+            capture.link(vm, state)
+            capture.link(vm, dict(state, fragmentFunction=0))
+            capture.link(vm, dict(state, fragmentFunction=1))
+            capture.link(vm, dict(state, fragmentFunction=3))
+        digest = capture.finish()['sha256']
+        path = dest/'requests.json'
+        self.assertNotIn(b'private', path.read_bytes())
+        requests, links = metal_requests.read_requests(path, digest, include_links=True)
+        self.assertEqual(len(requests), 2)
+        row, = links
+        self.assertEqual(row['colors'], [80, 0, 112])
+        self.assertEqual(row['vertexSha256'], msl.hashlib.sha256(b'privateVertex').hexdigest())
+        doc = json.loads(path.read_bytes())
+        for key, val in [('vertex', 2), ('fragment', 0), ('depth', -1), ('samples', 3),
+                         ('vertex', False), ('colors', [80]*9), ('stencil', 65536),
+                         ('vertexSha256', None), ('fragmentSha256', 'x'*64)]:
+            wrong = json.dumps(dict(doc, renderPairs=[dict(row, **{key: val})])).encode()
+            path.write_bytes(wrong)
+            with self.assertRaises(ValueError):
+                metal_requests.read_requests(path, msl.hashlib.sha256(wrong).hexdigest())
 
     def test_absolute_local_directory(self):
         for invalid in ('relative/path', r'\\server\share\cache'):

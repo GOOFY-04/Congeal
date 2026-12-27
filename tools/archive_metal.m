@@ -10,7 +10,126 @@
 enum { BadRequest = 10, MissingDevice, CompileFailed, UnsupportedStage, Constants,
        VertexInput, RenderPair, PipelineFailed, SerializeFailed, Oversized, BadStream };
 
-static int compile(id<MTLDevice> device, NSData *meta, NSData *src, uint64_t *total) {
+// Archive creation needs a valid layout, even though no draws run here.
+// These descriptors are used only by addRenderPipelineFunctions. The
+// original layout supplied by the application is used for Vulkan draws.
+static MTLVertexFormat inputFormat(MTLDataType type) {
+#define formats(T) \
+    case MTLDataType##T: return MTLVertexFormat##T; \
+    case MTLDataType##T##2: return MTLVertexFormat##T##2; \
+    case MTLDataType##T##3: return MTLVertexFormat##T##3; \
+    case MTLDataType##T##4: return MTLVertexFormat##T##4;
+    switch (type) {
+        formats(Float) formats(Half) formats(Int) formats(UInt)
+        formats(Short) formats(UShort) formats(Char) formats(UChar)
+        default: return MTLVertexFormatInvalid;
+    }
+#undef formats
+}
+
+static BOOL describeVertex(id<MTLFunction> vertex, MTLRenderPipelineDescriptor *pd) {
+    if (!vertex.vertexAttributes.count) return YES;
+    MTLVertexDescriptor *vd = [MTLVertexDescriptor new];
+    NSUInteger bytes = 0;
+    for (MTLVertexAttribute *a in vertex.vertexAttributes) {
+        if (!a.isActive) continue;
+        MTLVertexFormat format = inputFormat(a.attributeType);
+        NSUInteger i = a.attributeIndex;
+        if (i >= 31 || format == MTLVertexFormatInvalid ||
+            vd.attributes[i].format != MTLVertexFormatInvalid) return NO;
+        vd.attributes[i].format = format;
+        vd.attributes[i].offset = bytes;
+        vd.attributes[i].bufferIndex = 30;
+        bytes += 16;
+    }
+    if (bytes) {
+        vd.layouts[30].stride = bytes;
+        pd.vertexDescriptor = vd;
+    }
+    return YES;
+}
+
+static int render(id<MTLBinaryArchive> archive, NSArray<id<MTLFunction>> *vertices,
+                  NSArray<id<MTLFunction>> *fragments) {
+    if (!vertices.count) return fragments.count ? RenderPair : 0;
+    if (vertices.count > 64 || fragments.count > 64 ||
+        vertices.count*fragments.count > 256) return RenderPair;
+    NSMutableIndexSet *used = [NSMutableIndexSet indexSet];
+    for (id<MTLFunction> fragment in fragments) {
+        BOOL linked = NO;
+        for (NSUInteger i = 0; i < vertices.count; ++i) {
+            MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+            if (!describeVertex(vertices[i], pd)) return VertexInput;
+            pd.vertexFunction = vertices[i];
+            pd.fragmentFunction = fragment;
+            pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            if ([archive addRenderPipelineFunctionsWithDescriptor:pd error:NULL]) {
+                [used addIndex:i];
+                linked = YES;
+                break;
+            }
+        }
+        if (!linked) return PipelineFailed;
+    }
+    for (NSUInteger i = 0; i < vertices.count; ++i) {
+        if ([used containsIndex:i]) continue;
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        if (!describeVertex(vertices[i], pd)) return VertexInput;
+        pd.vertexFunction = vertices[i];
+        pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        if (![archive addRenderPipelineFunctionsWithDescriptor:pd error:NULL]) {
+            pd.depthAttachmentPixelFormat = MTLPixelFormatInvalid;
+            pd.rasterizationEnabled = NO;
+            if (![archive addRenderPipelineFunctionsWithDescriptor:pd error:NULL]) return PipelineFailed;
+        }
+    }
+    return 0;
+}
+
+static NSString *symbolID(NSString *name) {
+    NSData *raw = [name dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char hash[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(raw.bytes, (CC_LONG)raw.length, hash);
+    NSMutableString *value = [NSMutableString string];
+    for (unsigned i = 0; i < sizeof(hash); ++i) [value appendFormat:@"%02x", hash[i]];
+    return value;
+}
+
+// A fragment from a separate source must be paired with a captured
+// vertex entry. The host later keeps only this library's own functions.
+static int renderLinked(id<MTLBinaryArchive> archive, NSArray<id<MTLFunction>> *fragments,
+                        NSDictionary *record, NSDictionary *partners) {
+    if (!fragments.count || fragments.count > 64) return RenderPair;
+    for (id<MTLFunction> fragment in fragments) {
+        BOOL linked = NO;
+        NSString *key = symbolID(fragment.name);
+        for (NSDictionary *pair in record[@"links"]) {
+            if (![pair[@"fragmentSha256"] isEqual:key]) continue;
+            id<MTLFunction> vertex = partners[pair[@"vertex"]][pair[@"vertexSha256"]];
+            if (!vertex) return RenderPair;
+            MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+            if (!describeVertex(vertex, pd)) return VertexInput;
+            pd.vertexFunction = vertex;
+            pd.fragmentFunction = fragment;
+            pd.rasterSampleCount = [pair[@"samples"] unsignedIntegerValue];
+            pd.depthAttachmentPixelFormat = [pair[@"depth"] unsignedIntegerValue];
+            pd.stencilAttachmentPixelFormat = [pair[@"stencil"] unsignedIntegerValue];
+            NSArray *colors = pair[@"colors"];
+            if (colors.count > 8) return BadRequest;
+            for (NSUInteger i = 0; i < colors.count; ++i)
+                pd.colorAttachments[i].pixelFormat = [colors[i] unsignedIntegerValue];
+            if ([archive addRenderPipelineFunctionsWithDescriptor:pd error:NULL]) {
+                linked = YES;
+                break;
+            }
+        }
+        if (!linked) return PipelineFailed;
+    }
+    return 0;
+}
+
+static int compile(id<MTLDevice> device, NSData *meta, NSData *src, uint64_t *total,
+                   NSMutableDictionary *partners) {
     NSDictionary *record = [NSJSONSerialization JSONObjectWithData:meta options:0 error:nil];
     NSString *text = [[NSString alloc] initWithData:src encoding:NSUTF8StringEncoding];
     if (!text || ![record isKindOfClass:NSDictionary.class]) return BadRequest;
@@ -38,7 +157,7 @@ static int compile(id<MTLDevice> device, NSData *meta, NSData *src, uint64_t *to
     MTLBinaryArchiveDescriptor *desc = [MTLBinaryArchiveDescriptor new];
     id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:desc error:&error];
     if (!archive) return SerializeFailed;
-    id<MTLFunction> vertex = nil, fragment = nil;
+    NSMutableArray *vertices = [NSMutableArray array], *fragments = [NSMutableArray array];
     for (NSString *name in lib.functionNames) {
         id<MTLFunction> f = [lib newFunctionWithName:name];
         if (!f || names[name]) return UnsupportedStage;
@@ -52,28 +171,27 @@ static int compile(id<MTLDevice> device, NSData *meta, NSData *src, uint64_t *to
                 break;
             }
             case MTLFunctionTypeVertex:
-                if (vertex) return RenderPair;
-                if (f.vertexAttributes.count) return VertexInput;
-                vertex = f;
+                [vertices addObject:f];
                 names[name] = @0;
                 break;
             case MTLFunctionTypeFragment:
-                if (fragment) return RenderPair;
-                fragment = f;
+                [fragments addObject:f];
                 names[name] = @1;
                 break;
             default:
                 return UnsupportedStage;
         }
     }
-    if (vertex || fragment) {
-        if (!vertex || !fragment) return RenderPair;
-        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction = vertex;
-        pd.fragmentFunction = fragment;
-        pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        if (![archive addRenderPipelineFunctionsWithDescriptor:pd error:&error]) return PipelineFailed;
+    if (record[@"retain"]) {
+        NSMutableDictionary *functions = [NSMutableDictionary dictionary];
+        for (id<MTLFunction> v in vertices) functions[symbolID(v.name)] = v;
+        if (!functions.count) return RenderPair;
+        partners[record[@"retain"]] = functions;
     }
+    if (record[@"links"] && vertices.count) return RenderPair;
+    int result = record[@"links"] ? renderLinked(archive, fragments, record, partners)
+                                  : render(archive, vertices, fragments);
+    if (result) return result;
     NSURL *url = [NSURL fileURLWithPath:@"archive.bin"];
     if (![archive serializeToURL:url error:&error]) return SerializeFailed;
     NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:&error];
@@ -99,6 +217,7 @@ int main(void) {
         if (fread(&count, 4, 1, stdin) != 1 || !count || count > 512) return BadRequest;
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) return MissingDevice;
+        NSMutableDictionary *partners = [NSMutableDictionary dictionary];
         for (unsigned i = 0; i < count; ++i) {
             @autoreleasepool {
                 uint32_t sizes[2];
@@ -108,7 +227,7 @@ int main(void) {
                 NSMutableData *src = [NSMutableData dataWithLength:sizes[1]];
                 if (fread(meta.mutableBytes, sizes[0], 1, stdin) != 1 ||
                     fread(src.mutableBytes, sizes[1], 1, stdin) != 1) return BadStream;
-                int code = compile(device, meta, src, &total);
+                int code = compile(device, meta, src, &total, partners);
                 if (code) return code;
             }
         }

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
 import compile_archive as tool  # noqa: E402
-from metal_archive import inspect_archive, portable_slice  # noqa: E402
+from metal_archive import inspect_archive, portable_slice, vertex_modules, isolate_fragments  # noqa: E402
 from metal_manifest import load  # noqa: E402
 from metal_requests import Capture, read_requests  # noqa: E402
 
@@ -81,6 +81,61 @@ class ArchiveChecks(unittest.TestCase):
                 tool.decode(bad, pairs)
         with self.assertRaises(ValueError):
             tool.decode(raw, pairs*2)
+
+    def test_fragment_isolation(self):
+        # Real cross-library archives contain one extra vertex module.
+        # Build small distinct payloads and verify byte identity, not just names.
+        fs = library(word=b'paint', extra=b'fragment', attrs=b'RFLT\x08\0'+bytes(8))
+        vs = library(word=b'point', extra=b'vertex')
+        fs = fs.replace(b'TYPE\1\0\2', b'TYPE\1\0\1')
+        vs = vs.replace(b'TYPE\1\0\2', b'TYPE\1\0\0')
+
+        def parts(raw):
+            _, size, pub, _, private, _, air, _ = struct.unpack_from('<8Q', raw, 24)
+            return raw[92:92+size], raw[pub:private], raw[private:air], raw[air:]
+
+        a, pub, priv, first = parts(vs)
+        b, pub2, priv2, second = parts(fs)
+        b = b.replace(b'OFFT\x18\0'+bytes(24), b'OFFT\x18\0'+struct.pack('<3Q', 8, 8, len(first)))
+        pos = 92+len(a+b)+4
+        size = pos+32+len(first+second)
+        combined = (fs[:16]+struct.pack('<9Q', size, 88, len(a+b), pos, 16, pos+16, 16, pos+32,
+                                         len(first+second))+struct.pack('<I', 2)+a+b+b'ENDT'+pub+pub2+priv+priv2+
+                    first+second)
+        f, v = sha256(b'paint').hexdigest(), sha256(b'point').hexdigest()
+        self.assertEqual(inspect_archive(combined, '3.0', True)[1], {'paint': 1, 'point': 0})
+        mod = vertex_modules(vs)[v]
+        self.assertEqual(mod, sha256(first).digest())
+        expected = {f: {(v, mod)}}
+        result = isolate_fragments(combined, {'paint': 1}, expected, '3.0', True)
+        self.assertEqual(inspect_archive(result, '3.0', True)[1], {'paint': 1})
+        self.assertEqual(parts(result)[1:], (pub2, priv2, second))
+        self.assertNotIn(b'RFLT', result)
+        self.assertNotIn(first, result)
+        for table, partners in [({'foo': 1}, expected), ({'paint': 2}, expected), ({'paint': 1}, {}),
+                                ({'paint': 1}, {f: {(f, mod)}}), ({'paint': 1}, {f: {(v, bytes(32))}}),
+                                ({'paint': 1}, {**expected, 'other': {(v, bytes(32))}})]:
+            with self.assertRaises(ValueError):
+                isolate_fragments(combined, table, partners, '3.0', True)
+        # Deliberately put the fragment library first in the guest request list.
+        vertex = ('b'*64, 0x30000, True, None)
+        fragment = ('a'*64, 0x30000, True, None)
+        links = [dict(vertex=1, fragment=0, vertexSha256=v, fragmentSha256=f,
+                      colors=[80], samples=1, depth=0, stencil=0)]
+        plan = tool.render_plan({fragment: (), vertex: ()}, links)
+        self.assertEqual(list(plan), [vertex, fragment])
+        x, y = b'v'*64, b'f'*64
+        stream = packet(x, b'{"point":0}', vs)+packet(y, b'{"paint":1}', combined)
+        identities = [(x, '3.0', True), (y, '3.0', True)]
+        self.assertEqual(tool.decode(stream, identities, plan)[1], [vs, result])
+        for wrong in ('vertexSha256', 'fragmentSha256'):
+            altered = tool.render_plan({fragment: (), vertex: ()}, [dict(links[0], **{wrong: '0'*64})])
+            with self.assertRaises(ValueError):
+                tool.decode(stream, identities, altered)
+        with self.assertRaises(ValueError):
+            tool.render_plan({fragment: (), ('b'*64, 0x20003, True, None): ()}, links)
+        with self.assertRaises(ValueError):
+            tool.render_plan({fragment: (), vertex: ()}, links+[dict(links[0], vertex=0, fragment=1)])
 
     def test_build(self):
         with tempfile.TemporaryDirectory() as temp:

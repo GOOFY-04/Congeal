@@ -350,6 +350,12 @@ class PipelineABI:
                                              localizedDescription=reason), True)
                 vm.uc.mem_write(error, struct.pack('<Q', obj))
             return 0
+        if getattr(vm, 'msl_capture', None) is not None:
+            try:
+                vm.msl_capture.link(vm, state)
+            except Exception:
+                vm.metal.destroy(handle)
+                raise
         ptr = vm.obj('MTLRenderPipelineState', state)
         for key in ('device', 'vertexFunction', 'fragmentFunction', 'label'):
             self._retain(ptr, key, state[key])

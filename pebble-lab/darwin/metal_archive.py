@@ -102,3 +102,77 @@ def inspect_archive(data, version, fast):
     require(cursor == pos+4+size and next_air == airlen and len(targets) == 1,
             'inconsistent archived Metal library')
     return targets.pop(), entries
+
+
+def _records(data):
+    """Read complete records only after inspect_archive verified all bitcode."""
+    pos, _, pub, pubsize, private, privsize, air, _ = get(data, 24, '8Q')
+    cursor = pos+4
+    for _ in range(get(data, pos, 'I')[0]):
+        length, = get(data, cursor, 'I')
+        tags = _tags(span(data, cursor+4, length-4))
+        cursor += length
+
+        def metadata(offset, base, limit):
+            n, = get(data, base+offset, 'I')
+            require(8 <= n <= limit-offset, 'invalid function metadata')
+            section = span(data, base+offset, n)
+            _tags(section[4:])
+            return section
+
+        a, b, c = get(tags[b'OFFT'], 0, '3Q')
+        module = span(data, air+c, get(tags[b'MDSZ'], 0, 'Q')[0])
+        yield (tags[b'NAME'][:-1].decode('utf8'), tags, metadata(a, pub, pubsize),
+               metadata(b, private, privsize), module)
+
+
+def vertex_modules(data):
+    """Map a validated vertex library's symbol digests to its actual AIR hashes."""
+    return {sha256(name.encode()).hexdigest(): t[b'HASH']
+            for name, t, _, _, _ in _records(data) if t[b'TYPE'] == b'\0'}
+
+
+def isolate_fragments(data, table, partners, version, fast):
+    """Remove the compilation partners from an isolated cross-library archive.
+
+    The archive's executable entries and metadata are copied verbatim except
+    for offsets and the system archive's optional reflection table references.
+    All selected AIR modules retain their original SHA-256 and byte content.
+    """
+    require(table and all(stage == 1 for stage in table.values()), 'expected fragment-only source')
+    _, entries = inspect_archive(data, version, fast)
+    require(all(entries.get(name) == stage for name, stage in table.items()), 'missing fragment entry')
+    _, n, pub, _, _, _, _, _ = get(data, 24, '8Q')
+    header = _tags(span(data, 92+n, pub-92-n))
+    require(set(header) <= {b'HSRP', b'HDYN', b'RLST', b'SLST', b'UUID'}, 'unsupported linked header')
+    if b'HDYN' in header:
+        require(len(header[b'HDYN']) == 16, 'invalid dynamic library information')
+        dynamic = _tags(span(data, *get(header[b'HDYN'], 0, '2Q')))
+        require(dynamic == {b'NAME': b'\0'}, 'linked dynamic libraries require offline compilation')
+    saved, public, private, modules = (bytearray() for _ in range(4))
+    seen = set()
+    for name, tags, a, b, module in _records(data):
+        if name not in table:
+            key = sha256(name.encode()).hexdigest(), tags[b'HASH']
+            require(tags[b'TYPE'] == b'\0' and any(key in choices for choices in partners.values()),
+                    'unknown vertex compilation partner')
+            seen.add(key)
+            continue
+        require(set(tags) <= {b'NAME', b'TYPE', b'HASH', b'VERS', b'OFFT', b'MDSZ', b'RFLT'},
+                'unsupported linked fragment tags')
+        tags.pop(b'RFLT', None)
+        tags[b'OFFT'] = struct.pack('<3Q', len(public), len(private), len(modules))
+        body = b''.join(k+struct.pack('<H', len(v))+v for k, v in tags.items())+b'ENDT'
+        saved.extend(struct.pack('<I', len(body)+4)+body)
+        public.extend(a)
+        private.extend(b)
+        modules.extend(module)
+    require(seen and all(seen & choices for choices in partners.values()), 'missing vertex compilation partner')
+    offset = 92+len(saved)+4
+    p = offset+len(public)
+    q = p+len(private)
+    header = data[:16] + struct.pack('<9Q', q+len(modules), 88, len(saved), offset, len(public),
+                                    p, len(private), q, len(modules))
+    result = header + struct.pack('<I', len(table)) + saved + b'ENDT' + public + private + modules
+    require(inspect_archive(result, version, fast)[1] == table, 'inconsistent fragment library')
+    return result

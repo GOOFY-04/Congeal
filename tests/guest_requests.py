@@ -21,6 +21,9 @@ ARCHIVE_REQUESTS = {
     'TBundle': 'cef5dcad595ec0aa8d22213ed99fe8ea44a886a6f575ef1427c0bcb1a93d6e3e',
     'TGroups': '827561a93accc41241beae0009c850ebb708d196c10431fee6f365f8970a4e63',
     'TWConcurrent': '05afa8ad3fd51513e382b169529f98961fd26f9ea085da66d5645c3b88a8d180',
+    'TJReflection': '26bfeefafb3451bdfd3f36f048f5e350004b3b2c5262aef7254abcef8a4ddcb7',
+    'T4Samples': '81f9227422359b5d00e5eb909b94a3e48869fa5d9d0c6da66135690237a1a78b',
+    'TURaster': '9c427958a4c954d954c1265effbc2a4af6188810be0efeef84e0731bb29a9dc1',
     'MSL3': 'd174260882ac27aeaf94eb636ea1df931f25a689385fad8751c20711cc5b78dd',
 }
 
@@ -121,6 +124,25 @@ def run(opts, root):
                   and not worker['versionFallbacks'] and not worker['pipelineFailures'],
                   'unexpected archive output for ' + arg)
             print(f'{arg} | system Metal archive | {calls} exact hits | {buffers} readbacks verified')
+        for arg, draws, submits in [('TJReflection', 1, 1), ('T4Samples', 1, 2), ('TURaster', 14, 1)]:
+            capture = root/arg
+            report, first, _ = launch(APP, arg, '--cli', '--capture-msl', capture)
+            manifest = compile_index(capture, report, 1, archive=True)
+            _, second, _ = launch(APP, arg, '--native-imports', replay=manifest)
+            check(second['manifestHits'] == 1 and first.get('frameSha256') == second.get('frameSha256'),
+                  'wrong archive frame or missing request')
+            for worker in (first, second):
+                check(worker['draws'] == draws and worker['submissions'] == submits
+                      and worker['mslRequests'] == worker['acceptedLibraries'] == 1
+                      and not worker['versionFallbacks'] and not worker['pipelineFailures']
+                      and not worker['dispatches'], 'wrong rendering counters for ' + arg)
+                if arg == 'TJReflection':
+                    # 0.5 * 255 lies exactly between two BGRA8 codes. Require
+                    # a uniform result and bit equality across both compilers.
+                    frames = {hashlib.sha256(bytes([191, g, 64, 102])*128).hexdigest() for g in (127, 128)}
+                    check(worker['frameSha256'] in frames
+                          and worker['compilationCallbacks'] == worker['presents'] == 1, 'wrong reflected draw')
+            print(f'{arg} | system Metal archive | draws {draws} | checked in guest')
     check(files() == original, 'guest bundle changed')
 
     # Even if an old frontend cannot handle 3.0, the original request survives.

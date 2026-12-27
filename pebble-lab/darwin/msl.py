@@ -252,7 +252,7 @@ def compile_library(vm, device, source, options, error, optimization=None):
         key += (record['macroSha256'],)
     capture = getattr(vm, 'msl_capture', None)
     if capture is not None and not optimization:
-        capture.add(source, record['requestedVersion'], fast, definitions)
+        record['captureIndex'] = capture.add(source, record['requestedVersion'], fast, definitions)
     if getattr(vm, 'manifest_cache', None) is not None:
         # The selected manifest is authoritative for this run. Never fall
         # through to the local compiler or a different cached variant.
@@ -328,7 +328,7 @@ def compile_library(vm, device, source, options, error, optimization=None):
     ptr = vm.obj('MTLLibrary', handle)
     if getattr(vm, 'pipeline', None):
         vm.pipeline.remember_library(ptr, data)
-    if vm.msl_progress or getattr(vm, 'trace_launches', False):
+    if capture is not None or vm.msl_progress or getattr(vm, 'trace_launches', False):
         vm.library_records[ptr] = record
     if vm.msl_retry and not optimization:
         # A delayed retry can run after both the options and its dictionary
