@@ -6,7 +6,8 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from gravitymark import BENCHMARK_ARGV, HEAP, FrameCaptured, ProgressLog, SceneCapture, failed_record
+from gravitymark import BENCHMARK_ARGV, FrameCaptured, ProgressLog, SceneCapture, failed_record
+from runtime import HEAP
 from general_graphics import Evidence, check_shaders, command, image_stats, inspect_series, selected
 from metal_abi import Record
 from runner import parser
@@ -23,6 +24,14 @@ def scene():
 
 
 class SceneEvidence(unittest.TestCase):
+    def test_launcher_can_select_cpu_engine_after_import(self):
+        import subprocess
+        import sys
+        tests = Path(__file__).resolve().parent
+        code = ("import sys;sys.path.insert(0,sys.argv[1]);import general_graphics;"
+                "assert 'unicorn' not in sys.modules")
+        subprocess.run([sys.executable, '-I', '-B', '-c', code, str(tests)], check=True)
+
     @classmethod
     def setUpClass(cls):
         row = b''.join(bytes((x % 256, x % 71, 120, 255)) for x in range(1920))

@@ -17,10 +17,8 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'target/gravitymark'
 sys.path.insert(0, str(ROOT / 'pebble-lab/darwin'))
-from runtime import PC, BASE, HEAP  # noqa: E402
-from runner import open_guest  # noqa: E402
+from runner import BASE, open_guest  # noqa: E402
 from image import get, span, require  # noqa: E402
-from libsystem import LibSystem  # noqa: E402
 from PIL import Image  # noqa: E402
 from gravitymark_result import verified_metrics  # noqa: E402
 
@@ -235,6 +233,7 @@ class SceneCapture:
         self.candidates.append(stats)
         self.stats = dict.fromkeys(self.stats, 0)
         if self.benchmark:
+            from runtime import HEAP
             vm = self.vm
             stats.update(elapsedSeconds=round(time.monotonic() - vm.stdout.start, 4),
                          guestHeapBytes=vm.top - HEAP,
@@ -256,6 +255,10 @@ class SceneCapture:
 
 
 def run(args):
+    # Importing the bindings fixes the CPU engine for the process. Keep the
+    # shared evidence helpers usable until the launcher has selected it.
+    from runtime import PC, HEAP
+    from libsystem import LibSystem
     contents = args.app.resolve() / 'Contents'
     OUT.mkdir(parents=True, exist_ok=True)
     stem = 'metal-1080p-1m' + ('-msl23' if args.msl23 else '-strict')
