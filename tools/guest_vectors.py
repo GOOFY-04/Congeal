@@ -224,6 +224,35 @@ int congeal_slice_v1(uc_engine *uc, uc_hook hh, uint32_t *blocks)
     return 1;
 }
 '''
+    # Register one host-only predicate on a single interrupt hook. Store
+    # it on the hook so removal, replacement and multiple observers always
+    # recover the ordinary path, including already translated code.
+    h = h.replace('    uint32_t *congeal_blocks;', '''    uint32_t *congeal_blocks;
+    int (*congeal_import)(void *, uint32_t, uint64_t *);
+    uint64_t congeal_base;
+    uint32_t congeal_count;''')
+    c += '''
+UNICORN_EXPORT
+int congeal_imports_v1(uc_engine *uc, uc_hook hh, uint64_t base, uint32_t count,
+                       int (*attempt)(void *, uint32_t, uint64_t *))
+{
+    struct list_item *item = uc->hook[UC_HOOK_INTR_IDX].head;
+    if (uc->arch != UC_ARCH_ARM64 || uc->nested_level || !item || item->next ||
+        (uc_hook)item->data != hh || !attempt || !count || count > 4096 ||
+        (base & 7) || base > UINT64_MAX - 8 * count) {
+        return 0;
+    }
+    struct hook *hk = item->data;
+    if (hk->type != UC_HOOK_INTR || hk->to_delete || hk->begin <= hk->end ||
+        hk->congeal_import || !hk->user_data) {
+        return 0;
+    }
+    hk->congeal_base = base;
+    hk->congeal_count = count;
+    hk->congeal_import = attempt;
+    return 1;
+}
+'''
     # Keep PC synchronization before the counter and the exit test after
     # the callback. An expired slice can therefore stop this very block.
     # The size placeholder patched by translator_loop must remain the
@@ -308,6 +337,56 @@ def patch(root):
     dc->congeal_reduce_data = dc->congeal_reduce_tail = NULL;''')
     if ctx.count('congeal_end') != 1:
         raise SystemExit('unexpected translation context layout')
+
+    # The SVC and RET remain separate translated blocks. On a miss the
+    # original exception machinery observes the same next PC and syndrome.
+    op_helper = root/'op_helper.c'
+    op = read(op_helper, '7034de6c7f50181b33604e91dbbb42b07a5de3169c70bc585c3250a34dc3219c')
+    op += '''
+#include <uc_priv.h>
+
+void HELPER(congeal_import)(CPUARMState *env, uint32_t syndrome, uint32_t target_el)
+{
+    struct uc_struct *uc = env->uc;
+    struct list_item *item = uc->hook[UC_HOOK_INTR_IDX].head;
+    struct hook *hk = item && !item->next ? item->data : NULL;
+    CPUState *cpu = do_raise_exception(env, EXCP_SWI, syndrome, target_el);
+    if (hk && hk->congeal_import && !hk->to_delete && uc->nested_level == 1 &&
+        !uc->emu_count && !uc->stop_request && !cpu_loop_exit_requested(cpu) &&
+        !HOOK_EXISTS(uc, UC_HOOK_CODE) && !HOOK_EXISTS(uc, UC_HOOK_EDGE_GENERATED) &&
+        !HOOK_EXISTS(uc, UC_HOOK_TCG_OPCODE)) {
+        uint64_t offset = env->pc - 4 - hk->congeal_base;
+        if (!(offset & 7) && (offset >> 3) < hk->congeal_count &&
+            hk->congeal_import(hk->user_data, (uint32_t)(offset >> 3), env->xregs)) {
+            cpu->exception_index = -1;
+            return;
+        }
+    }
+    cpu_loop_exit(cpu);
+}
+'''
+    h += '\nDEF_HELPER_3(congeal_import, void, env, i32, i32)\n'
+    anchor = '            gen_exception_insn(s, s->base.pc_next, EXCP_SWI,'
+    if t.count(anchor) != 1:
+        raise SystemExit('unexpected AArch64 SVC layout')
+    t = t.replace(anchor, '''            if (imm16 == 0x81 && !s->base.singlestep_enabled && !s->ss_active) {
+                struct list_item *item = s->uc->hook[UC_HOOK_INTR_IDX].head;
+                struct hook *hk = item && !item->next ? item->data : NULL;
+                if (hk && hk->congeal_import && !hk->to_delete &&
+                    s->pc_curr - hk->congeal_base < 8 * hk->congeal_count &&
+                    !((s->pc_curr - hk->congeal_base) & 7)) {
+                    gen_a64_set_pc_im(tcg_ctx, s->base.pc_next);
+                    TCGv_i32 syn = tcg_const_i32(tcg_ctx, syn_aa64_svc(imm16));
+                    TCGv_i32 el = tcg_const_i32(tcg_ctx, default_exception_el(s));
+                    gen_helper_congeal_import(tcg_ctx, tcg_ctx->cpu_env, syn, el);
+                    tcg_temp_free_i32(tcg_ctx, syn);
+                    tcg_temp_free_i32(tcg_ctx, el);
+                    gen_goto_tb(s, 0, s->base.pc_next);
+                    break;
+                }
+            }
+''' + anchor)
+    op_helper.write_text(op, encoding='utf-8', newline='\n')
 
     # LDR B/H writes a zero-extended value. Keep the memory operation,
     # permission checks, writeback and instruction boundary intact.

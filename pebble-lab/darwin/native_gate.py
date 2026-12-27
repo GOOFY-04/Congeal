@@ -60,14 +60,14 @@ class Gate(ct.Structure):
                 ('entries', ct.POINTER(Entry)), ('gate', Q), ('result', Q),
                 ('count', U), ('pc', I), ('x0', I), ('enabled', I),
                 ('batch', P), ('service', P), ('args', Q * 8), ('write_result', I),
-                ('draws', ct.POINTER(DrawRun))]
+                ('draws', ct.POINTER(DrawRun)), ('inline_calls', Q)]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16464
-                and ct.sizeof(Gate) == 168 and ct.sizeof(Entry) == 24,
+                and ct.sizeof(Gate) == 176 and ct.sizeof(Entry) == 24,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
@@ -126,6 +126,12 @@ class NativeGate:
         if err:
             raise u.UcError(err)
         vm.uc._congeal_gate = self
+        self.inline = False
+        register = getattr(uclib, 'congeal_imports_v1', None)
+        if register:
+            register.argtypes = [P, ct.c_size_t, Q, U, P]
+            register.restype = I
+            self.inline = bool(register(vm.uc._uch, hook, base, count, ct.cast(self.dll.try_import, P)))
 
     def capture_draw(self, cmd, state, op, length, indexed):
         """Arm only from a successful checked indirect send, after guest IMP lookup."""

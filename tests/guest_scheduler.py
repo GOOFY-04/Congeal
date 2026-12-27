@@ -654,6 +654,55 @@ class SchedulerTests(unittest.TestCase):
                 self.assertFalse(vm.native_gate.state.enabled)
                 self.assertEqual(vm.uc.reg_read(X0), values[0])
 
+    def test_translated_trap_observers_and_replacement(self):
+        import unicorn as u
+        from unicorn.unicorn_py3.unicorn import uclib
+        from runtime import PC
+        vm = SchedulerGuest(native=True)
+        vm._argument_batch()
+        gate, uc = vm.native_gate, vm.uc
+        self.assertEqual(gate.inline, hasattr(uclib, 'congeal_imports_v1'))
+        pc = vm.stubs['_objc_release']
+        def nil():
+            uc.reg_write_batch([(X0, 0), (LR, RETURN)])
+            vm.scheduler.run(pc, RETURN, 1_000_000)
+            self.assertEqual((uc.reg_read(PC), uc.reg_read(X0)), (RETURN, 0))
+        nil()
+        self.assertEqual(gate.state.inline_calls, int(gate.inline))
+        # A second interrupt observer must still receive the SVC, even
+        # after the caller and the stub are warm in the translation cache.
+        observed = []
+        tap = uc.hook_add(u.UC_HOOK_INTR, lambda vm, no, _: observed.append((no, vm.reg_read(PC))))
+        nil()
+        self.assertEqual(observed, [(2, pc+4)])
+        self.assertEqual(gate.state.inline_calls, int(gate.inline))
+        uc.hook_del(tap)
+        nil()
+        # Rewriting the stub must invalidate translated code. Deliver the
+        # changed SVC as an ordinary interrupt and do not inline it.
+        before = gate.state.inline_calls
+        uc.mem_write(pc, struct.pack('<I', 0xd4001001))
+        uc.ctl_remove_cache(pc, pc+8)
+        nil()
+        self.assertEqual(gate.state.inline_calls, before)
+        self.assertEqual(gate.nil_arc_calls, 4)
+
+    def test_translated_trap_keeps_ret_boundary(self):
+        from runtime import PC
+        vm = SchedulerGuest(native=True)
+        gate, uc = vm.native_gate, vm.uc
+        pc = vm.stubs['_objc_retain']
+        uc.reg_write_batch([(X0, 0), (LR, RETURN)])
+        gate.refresh()
+        uc.emu_start(pc, pc+4)
+        gate.collect()
+        self.assertEqual((vm.events['objc_retain'], uc.reg_read(PC)), (1, pc+4))
+        self.assertEqual(gate.state.inline_calls, int(gate.inline))
+        # No second call when resuming at RET.
+        uc.ctl_remove_cache(pc+4, pc+8)
+        vm.scheduler.run(pc+4, RETURN, 1_000_000)
+        self.assertEqual((vm.events['objc_retain'], uc.reg_read(PC)), (1, RETURN))
+
     def test_nil_arc_uses_only_x0_and_preserves_slow_paths(self):
         for native in (False, True):
             vm = SchedulerGuest(native=native)

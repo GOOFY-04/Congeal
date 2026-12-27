@@ -38,12 +38,47 @@ typedef struct {
     uint64_t args[8];
     int write_result;
     DrawRun *draws;
+    uint64_t inline_calls;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16464, "draw run ABI mismatch");
-_Static_assert(sizeof(Gate) == 168 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 176 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64 };
+
+static int append_draw(DrawRun *run, uint32_t index, const uint64_t *args)
+{
+    if (!run || index != run->index || run->used >= run->limit || run->used >= MAX_DRAWS)
+        return 0;
+    const unsigned n = run->offset_reg;
+    if ((n != 4 && n != 7) || memcmp(run->prefix, args, n * sizeof(uint64_t)))
+        return 0;
+    uint64_t offset = args[n];
+    if ((offset & 3) || offset > run->last)
+        return 0;
+    run->offsets[run->used++] = offset;
+    return 1;
+}
+
+// Invoked only by a cooperating AArch64 translator at a registered SVC.
+// On a miss leave all registers and bridge state untouched. Never invoke
+// Python, stop the VM, or touch guest memory inside a translated block.
+__declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
+{
+    Gate *gate = opaque;
+    if (!gate->enabled || index >= gate->count || !gate->draws)
+        return 0;
+    Entry *entry = gate->entries + index;
+    if (entry->kind == NIL_ARC && !gate->draws->limit && !x[0]) {
+        ++entry->calls;
+    } else if (entry->kind == SERVICE && append_draw(gate->draws, index, x)) {
+        x[0] = 0;
+    } else {
+        return 0;
+    }
+    ++gate->inline_calls;
+    return 1;
+}
 
 static int service_import(void *uc, Gate *gate, uint32_t index)
 {
@@ -55,21 +90,11 @@ static int service_import(void *uc, Gate *gate, uint32_t index)
     }
     if (gate->batch(uc, ids, values, 8))
         return 0;
-    DrawRun *run = gate->draws;
-    if (run && index == run->index && run->used < run->limit &&
-        run->used < MAX_DRAWS) {
-        const unsigned n = run->offset_reg;
-        if ((n == 4 || n == 7) &&
-            !memcmp(run->prefix, gate->args, n * sizeof(uint64_t))) {
-            uint64_t offset = gate->args[n];
-            if (!(offset & 3) && offset <= run->last) {
-                uint64_t zero = 0;
-                run->offsets[run->used++] = offset;
-                if (gate->write(uc, gate->x0, &zero))
-                    gate->fallback(uc, UINT32_MAX);
-                return 1;
-            }
-        }
+    if (append_draw(gate->draws, index, gate->args)) {
+        uint64_t zero = 0;
+        if (gate->write(uc, gate->x0, &zero))
+            gate->fallback(uc, UINT32_MAX);
+        return 1;
     }
     // Python owns all object lifetimes and may redirect to a guest method,
     // set a pending ARC return or run a deallocator. Never replay this call.

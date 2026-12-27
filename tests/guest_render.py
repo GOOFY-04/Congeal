@@ -292,6 +292,7 @@ class RenderImports(unittest.TestCase):
         self.assertEqual(invoke(vm, (DRAW_SIMPLE,), count, step=4), 0)
         gate = vm.native_gate
         self.assertTrue(0 < gate.render_calls < count)
+        self.assertEqual(gate.state.inline_calls, gate.render_calls if gate.inline else 0)
         self.assertEqual(gate.objc_calls, count)
         self.assertIsNone(gate.draw_context)
         self.assertEqual((gate.draws.used, gate.draws.limit), (0, 0))
