@@ -198,6 +198,35 @@ class ResourceCases(unittest.TestCase):
         self.assertEqual(a[2], 0)
         self.assertEqual(vm.native_gate.ownership_counts(), (ARC_PROBES, 0, 0))
 
+    def test_host_holds_detach_before_count_overflow_and_preserve_dispatch(self):
+        vm = resources()
+        obj = vm.objects[BUF]
+        slot = obj.slot
+        vm.objc.records[BUF] = object()
+        self.assertEqual(vm.ref(BUF, 1), BUF)
+        self.assertEqual(slot.refs, 1)
+        vm.objc.records.clear()
+        vm.abi.immortal.add(BUF)
+        vm.abi.ref = lambda ptr, delta: ptr + delta
+        self.assertEqual(vm.ref(BUF, -1), BUF-1)
+        self.assertEqual(slot.refs, 1)
+        vm.abi.immortal.clear()
+        slot.refs = (1 << 64)-2
+        vm.ref(BUF, 1)
+        self.assertEqual(slot.refs, (1 << 64)-1)
+        vm.ref(BUF, 1)
+        self.assertIsNone(obj.slot)
+        self.assertEqual((obj[2], slot.refs, slot.token), (1 << 64, 0, 0))
+        vm.next_id = BUF + (ARC_SLOTS << 4)
+        other = vm.obj('MTLBuffer', {})
+        self.assertEqual(slot.token, other)
+        vm.ref(BUF, -1)
+        self.assertEqual((obj[2], slot.refs), ((1 << 64)-1, 1))
+        vm.ref(other, -1)
+        self.assertEqual(vm.drop, [other])
+        self.assertNotIn(other, vm.objects)
+        self.assertEqual((slot.token, slot.refs), (0, 0))
+
     def test_probe_wrap_and_reuse(self):
         vm = resources()
         stride = ARC_SLOTS << 4

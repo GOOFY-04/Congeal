@@ -37,6 +37,8 @@ Q=ct.c_uint64
 U=ct.c_uint32
 
 class Darwin:
+    native_resource_type = None
+
     def __init__(self,path,*,diagnostic=False,frameworks=None,libraries=(),extension=None,
                  runtime_compilation=False,msl_ceiling=None,heap_limit=None,allocation_limit=64<<20,
                  gpu=None,deadline=None,backend=None,image=None):
@@ -230,7 +232,8 @@ class Darwin:
     def _hook_imports(self):
         self.native_gate=None
         if getattr(self.extension,'native_imports',False):
-            from native_gate import NativeGate
+            from native_gate import NativeGate, NativeResource
+            self.native_resource_type = NativeResource
             self.native_gate=NativeGate(self,GATE)
             return
         if not self.timed_slices:
@@ -343,10 +346,19 @@ class Darwin:
         if self.objc and p in self.objc.records:return p
         if self.abi and (p in self.swift or p in self.abi.immortal):return self.abi.ref(p,d)
         if not self.objc and p in self.classes.values():return p
-        require(p in self.objects,'unrecognized object')
-        ob=self.objects[p]
-        ob[2]+=d
-        if not ob[2]:
+        ob = self.objects.get(p)
+        if ob is None:
+            raise ValueError('unrecognized object')
+        # The active host slot is also read by translated ARC operations.
+        # Only a non-final in-range update can bypass the detach protocol.
+        if type(ob) is self.native_resource_type and (slot := ob.slot) is not None:
+            count = slot.refs + d
+            if 0 < count <= MASK:
+                slot.refs = count
+                return p
+        count = ob[2]+d
+        ob[2] = count
+        if not count:
             kind=ob[0]
             if kind=='NSAutoreleasePool' and ob[1]:
                 self.service('objc_autoreleasePoolPop',ob[1],0,0,0)
