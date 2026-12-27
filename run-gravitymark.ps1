@@ -53,6 +53,7 @@ try {
         }
         if ($CheckPublished -and !$VerifyOnly) { throw '-CheckPublished needs -VerifyOnly.' }
         if ($NativeBridge -and !$NativeImports) { throw '-NativeBridge requires -NativeImports.' }
+        if ($ParallelValidation -and !$NativePixelStats) { throw '-ParallelValidation requires -NativePixelStats.' }
         if (!$SkipBuild -and !$VerifyOnly -and !$Backend) {
             & cargo +stable-x86_64-pc-windows-gnu build --release --locked
             if ($LASTEXITCODE) { throw 'Vulkan backend build failed' }

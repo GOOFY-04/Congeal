@@ -27,7 +27,16 @@ try {
         Assert-GravityMarkFlag ($sent -ccontains $arg) "Missing argument $arg"
     }
     Assert-GravityMarkFlag ($sent -notcontains '--msl23' -and $sent -notcontains '--capture-msl') 'Changed shader mode'
+    Assert-GravityMarkFlag ($sent -notcontains '--native-pixel-stats' -and
+        $sent -notcontains '--parallel-validation') 'Unexpected validation override'
+    & $scriptFile @base @exact -NativePixelStats
+    Assert-GravityMarkFlag ($probe.Sent -ccontains '--native-pixel-stats' -and
+        $probe.Sent -notcontains '--parallel-validation') 'Missing synchronous validation'
+    & $scriptFile @base @exact -NativePixelStats -ParallelValidation
+    Assert-GravityMarkFlag ($probe.Sent -ccontains '--native-pixel-stats' -and
+        $probe.Sent -ccontains '--parallel-validation') 'Missing parallel validation'
     $invalid = @(
+        ($exact + @{ ParallelValidation = $true }),
         @{ Save = 'a'; MetalManifest = $manifest },
         @{ Save = 'a'; ManifestSha256 = $digest },
         @{ Save = 'a'; ManifestSha256 = ('0' * 64); MetalManifest = $manifest },
@@ -49,7 +58,7 @@ try {
     & $scriptFile @base -Msl23 -TimedSlices
     Assert-GravityMarkFlag ($probe.Sent -ccontains 'tests/gravitymark.py' -and
         $probe.Sent -ccontains '--msl23' -and $probe.Sent -ccontains '--timed-slices') 'Legacy flags changed'
-    Write-Output 'PASS GravityMark PowerShell launcher, exact replay, capture, legacy route and eight rejected combinations'
+    Write-Output 'PASS GravityMark PowerShell launcher, exact replay, capture, legacy route, validation and nine rejected combinations'
 } finally {
     foreach ($file in ($manifest, $executable)) {
         if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file }
