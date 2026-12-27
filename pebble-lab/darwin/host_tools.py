@@ -10,13 +10,16 @@ from msl import compiler_directory
 
 
 def helper_path(source):
-    key = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
+    digest = hashlib.sha256(source.read_bytes())
+    if source.name == 'guest_gate.c':
+        digest.update(source.with_name('guest_arena.h').read_bytes())
+    key = digest.hexdigest()[:16]
     return source.parents[1] / 'build' / f'{source.stem.replace("_", "-")}-{key}.dll'
 
 
 def helper_status(name):
     source = Path(__file__).resolve().with_name(name + '.c')
-    if not source.is_file():
+    if not source.is_file() or (name == 'guest_gate' and not source.with_name('guest_arena.h').is_file()):
         return 'source-missing'
     if helper_path(source).is_file():
         return 'cached'

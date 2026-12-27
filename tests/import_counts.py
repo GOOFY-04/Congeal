@@ -5,6 +5,13 @@ def check_fast_imports(row, *, draws=None):
     """An inline call is counted once in its owning service category."""
     if draws is None:
         draws = row.get('batchedIndirectDraws', 0)
+    direct = row.get('directAllocatorCalls', 0)
+    jit = row.get('inlineAllocatorCalls', 0)
+    native = row.get('nativeAllocatorCalls', 0)
+    if (('directAllocatorCalls' in row) != ('inlineAllocatorCalls' in row)
+            or not all(type(v) is int for v in (direct, jit, native))
+            or not 0 <= jit <= direct <= native or (not row.get('nativeImports', True) and native)):
+        raise ValueError('inconsistent allocator import totals')
     bindings = row.get('batchedComputeBindings', 0)
     nil = row.get('nativeNilArcCalls', 0)
     refs = row.get('nativeResourceCalls', 0)

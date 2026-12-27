@@ -129,18 +129,20 @@ class Gate(ct.Structure):
                 ('count', U), ('pc', I), ('x0', I), ('enabled', I),
                 ('batch', P), ('service', P), ('args', Q * 8), ('write_result', I),
                 ('draws', ct.POINTER(DrawRun)), ('inline_calls', Q), ('ownership', ct.POINTER(Ownership)),
-                ('bindings', ct.POINTER(BindingRun))]
+                ('bindings', ct.POINTER(BindingRun)), ('arena', P)]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16464
-                and ct.sizeof(Gate) == 192 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 524360
+                and ct.sizeof(Gate) == 200 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 524360
                 and ct.sizeof(BindingRun) == 1576,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
+        from native_arena import install
+        self.arena = install(vm, self.dll)
         self.crt = ct.CDLL('ucrtbase.dll')
         self.math_calls = self.unary_calls = self.objc_calls = self.swift_calls = 0
         self.render_calls = self.nil_arc_calls = 0
@@ -165,7 +167,15 @@ class NativeGate:
                 continue
             if name in vm.unary_imports:
                 table[index].kind = UNARY
-                self.handlers[index] = vm.unary_imports[name]
+                handler = self.handlers[index] = vm.unary_imports[name]
+                if self.arena:
+                    from guest_exec import GuestProcess
+                    system = vm.extension
+                    ordinary = {'malloc': GuestProcess._malloc, '_Znwm': GuestProcess._new,
+                                '_Znam': GuestProcess._new, 'free': GuestProcess._free,
+                                '_ZdlPv': GuestProcess._free, '_ZdaPv': GuestProcess._free}
+                    if name in ordinary and handler == ordinary[name].__get__(system):
+                        table[index].reg = -1 if ordinary[name] is GuestProcess._free else 1
             elif name in HASH_ARITY and name not in vm.extension.functions:
                 # Let the regular Swift ABI load its own runtime on first use.
                 table[index].kind = SERVICE
@@ -199,6 +209,8 @@ class NativeGate:
                           ct.cast(self.fallback, P), ct.cast(self.unary, P), table, base, 0,
                           count, PC, X0, 0, ct.cast(uclib.uc_reg_read_batch, P), ct.cast(self.service, P))
         self.state.draws = ct.pointer(self.draws)
+        if self.arena:
+            self.state.arena = self.arena.ptr
         if self.ownership is not None:
             from runtime import HEAP
             self.ownership.heap = HEAP
@@ -361,6 +373,9 @@ class NativeGate:
         # A fork child must exec immediately. ARC can claim a pending value
         # only on the next import. Timed slices poll any attached window.
         system = self.vm.extension
+        if self.arena:
+            # These dictionaries can only change in synchronous services.
+            self.arena.state.can_free = not system.borrowed and not system.zone_allocations
         self.state.enabled = int(getattr(system, 'fork_state', None) is None
                                  and not system.threads.current.pending_return
                                  and not getattr(self.vm.callbacks, 'deallocators', None))
@@ -388,7 +403,10 @@ class NativeGate:
             name = self.vm.imports[self.state.gate + 8*index][1:]
             self.vm.recent.append((hex(uc.reg_read(LR)), name, hex(value)))
             raise
-        self.state.enabled = 1
+        if self.arena:
+            self.refresh()
+        else:
+            self.state.enabled = 1
         if time.monotonic() >= self.vm.extension.threads.slice_end:
             uc.emu_stop()
 

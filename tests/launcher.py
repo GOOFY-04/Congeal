@@ -1428,6 +1428,12 @@ class BenchmarkTests(unittest.TestCase):
         combined = dict(fast, nativeObjCCalls=36, batchedIndirectDraws=12, nativeNilArcCalls=4,
                         nativeResourceCalls=19, nativeStrongStores=8, inlineImportCalls=27)
         check_imports(dict(record, processes=[combined]))
+        check_imports(dict(record, processes=[dict(combined, directAllocatorCalls=8, inlineAllocatorCalls=3)]))
+        for change in (dict(directAllocatorCalls=4), dict(directAllocatorCalls=5, inlineAllocatorCalls=6),
+                       dict(directAllocatorCalls=9, inlineAllocatorCalls=0),
+                       dict(directAllocatorCalls=5, inlineAllocatorCalls=True)):
+            with self.assertRaises(ValueError):
+                check_imports(dict(record, processes=[dict(combined, **change)]))
         check_imports(dict(record, processes=[dict(combined, batchedComputeBindings=1, inlineImportCalls=28)]))
         for change in (dict(batchedComputeBindings=2), dict(batchedComputeBindings=True),
                        dict(batchedComputeBindings=1, inlineImportCalls=29)):

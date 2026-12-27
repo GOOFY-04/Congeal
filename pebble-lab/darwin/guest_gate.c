@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <xmmintrin.h>
+#include "guest_arena.h"
 
 typedef struct {
     void *function;
@@ -65,12 +66,13 @@ typedef struct {
     uint64_t inline_calls;
     Ownership *ownership;
     BindingRun *bindings;
+    Arena *arena;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16464, "draw run ABI mismatch");
 _Static_assert(sizeof(BindingRun) == 1576, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 524360, "Metal ownership ABI mismatch");
-_Static_assert(sizeof(Gate) == 192 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 200 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128 };
 
@@ -169,6 +171,28 @@ static int append_binding(Gate *gate, uint32_t index, const uint64_t *args)
     return 1;
 }
 
+// The synchronous slow path alone grows Unicorn memory. A hit never
+// changes a guest page, invokes a callback, or touches an arbitrary pointer.
+static int arena_import(Gate *gate, Entry *entry, uint64_t *value)
+{
+    Arena *a = gate->arena;
+    if (!a || gate->draws->limit || (gate->bindings && gate->bindings->limit))
+        return 0;
+    if (entry->reg == 1) {
+        uint64_t p = arena_alloc(a, *value, 16, NULL);
+        if (!p)
+            return 0;
+        *value = p;
+    } else if (entry->reg == -1 && a->can_free && arena_free(a, *value) == 1) {
+        *value = 0;
+    } else {
+        return 0;
+    }
+    ++a->direct;
+    ++entry->calls;
+    return 1;
+}
+
 // Invoked only by a cooperating AArch64 translator at a registered SVC.
 // On a miss leave all registers and bridge state untouched. Never invoke
 // Python, stop the VM, or touch guest memory inside a translated block.
@@ -178,6 +202,10 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     if (!gate->enabled || index >= gate->count || !gate->draws)
         return 0;
     Entry *entry = gate->entries + index;
+    if (entry->kind == UNARY && arena_import(gate, entry, x)) {
+        ++gate->arena->inlined;
+        return 1;
+    }
     if (entry->kind == SERVICE && (append_draw(gate->draws, index, x) || append_binding(gate, index, x))) {
         x[0] = 0;
     } else if (entry->kind != NIL_ARC || !count_arc(gate, entry, x)) {
@@ -307,8 +335,12 @@ __declspec(dllexport) void import_trap(void *uc, uint32_t number, Gate *gate)
                 return;
             }
             if (entry->kind == UNARY && !gate->read(uc, gate->x0, &arg)) {
-                // The original Python allocator still owns every lifetime,
-                // guest mapping, budget and failure. Never replay a callback.
+                if (arena_import(gate, entry, &arg)) {
+                    if (gate->write(uc, gate->x0, &arg))
+                        gate->fallback(uc, UINT32_MAX);
+                    return;
+                }
+                // The original handler owns every miss and failure.
                 gate->unary(uc, (uint32_t)index, arg);
                 if (gate->enabled && gate->write(uc, gate->x0, &gate->result))
                     gate->fallback(uc, UINT32_MAX);

@@ -238,16 +238,34 @@ class Darwin:
         else:
             self.trace.append('invalid guest address '+hex(addr))
         return False
+    _arena = None
+
+    @property
+    def top(self):
+        return self._arena.state.top if self._arena else self._top
+
+    @top.setter
+    def top(self, value):
+        if self._arena:
+            self._arena.state.top = value
+        else:
+            self._top = value
+
+    def _grow_heap(self, end):
+        require(end <= HEAP+self.heap_limit,'lab heap exhausted')
+        if end > HEAP+self.heap_size:
+            chunk=64<<20
+            new_size=(end-HEAP+chunk-1)&-chunk
+            self.uc.mem_map(HEAP+self.heap_size,new_size-self.heap_size,3)
+            self.heap_size=new_size
+            if self._arena:
+                self._arena.state.end = HEAP+new_size
+
     def alloc(self,n,alignment=16):
         require(0<n<=self.allocation_limit and 0<alignment<=65536 and not alignment&(alignment-1),
                 f'invalid allocation size={n} alignment={alignment} limit={self.allocation_limit}')
         v=(self.top+alignment-1)&-alignment
-        require(v+n<=HEAP+self.heap_limit,'lab heap exhausted')
-        if v+n>HEAP+self.heap_size:
-            chunk=64<<20
-            new_size=(v+n-HEAP+chunk-1)&-chunk
-            self.uc.mem_map(HEAP+self.heap_size,new_size-self.heap_size,3)
-            self.heap_size=new_size
+        self._grow_heap(v+n)
         self.top=v+n
         self.sizes[v]=n
         return v

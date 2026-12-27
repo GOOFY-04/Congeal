@@ -138,6 +138,15 @@ class Checks(unittest.TestCase):
             source.write_bytes(b'changed')
             self.assertEqual(helper_status('slice_clock'), 'gcc-missing')
             self.assertEqual(helper_status('guest_gate'), 'source-missing')
+            gate = src / 'guest_gate.c'
+            gate.write_bytes(b'gate')
+            self.assertEqual(helper_status('guest_gate'), 'source-missing')
+            header = src / 'guest_arena.h'
+            header.write_bytes(b'arena')
+            helper_path(gate).touch()
+            self.assertEqual(helper_status('guest_gate'), 'cached')
+            header.write_bytes(b'new arena')
+            self.assertEqual(helper_status('guest_gate'), 'gcc-missing')
 
 
 if __name__ == '__main__':

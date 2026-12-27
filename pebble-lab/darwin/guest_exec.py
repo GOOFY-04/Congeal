@@ -19,6 +19,7 @@ from libsystem import LibSystem
 class GuestProcess(LibSystem):
     fast_memory = True
     native_resource_refs = True
+    arena = None
     track_edges = False
     process_files = True
     functions = (LibSystem.functions | dispatch_data.FUNCTIONS | CompletionQueue.functions | DispatchQueues.functions
@@ -56,8 +57,22 @@ class GuestProcess(LibSystem):
             raise MemoryError('guest operator new failed')
         return result
 
+    @property
+    def reused_bytes(self):
+        return self.arena.state.reused if self.arena else self._reused_bytes
+
+    @reused_bytes.setter
+    def reused_bytes(self, n):
+        self._reused_bytes = n
+
+    @property
+    def free_by_size(self):
+        return list(self.arena.spans()) if self.arena else super().free_by_size
+
     def _malloc(self, n, zero=False, alignment=16):
         if n <= self.vm.allocation_limit:
+            if self.arena:
+                return self.arena.allocate(self.vm, n, zero, alignment)
             return super()._malloc(n, zero, alignment)
         require(0 < alignment <= 65536 and not alignment & (alignment-1), 'invalid large alignment')
         self.largest_request = max(self.largest_request, min(n, (1 << 64)-1))
@@ -85,6 +100,11 @@ class GuestProcess(LibSystem):
 
     def _free(self, p):
         if p not in self.large:
+            if self.arena:
+                require(p not in self.borrowed, 'free while borrowed by Metal')
+                self.arena.free(p)
+                self.zone_allocations.pop(p, None)
+                return 0
             return super()._free(p)
         require(p not in self.borrowed, 'free while borrowed by Metal')
         length = self.large[p]
