@@ -11,11 +11,43 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tests'))
 from geekbench_readbacks import features, features712, compare_series  # noqa: E402
 from horizon_readbacks import partition, submission  # noqa: E402
-from readback_data import capture_buffers, numeric_delta, overlap, records  # noqa: E402
+from readback_data import capture_buffers, numeric_delta, overlap, permutation_span, records  # noqa: E402
 from readback import ReadbackCapture, LIMIT  # noqa: E402
 
 
 class ReadbackChecks(unittest.TestCase):
+    def test_longest_balanced_prefix(self):
+        # Compare to a quadratic reference on duplicate-rich inputs, including
+        # all-zero rows, a second match after a mismatch and partial lookahead.
+        from random import Random
+        rng = Random(940)
+        for width in (1, 4, 8, 20, 24, 32, 64):
+            for _ in range(30):
+                x = [rng.randrange(5) for _ in range(23)]
+                y = x[:]
+                rng.shuffle(y)
+                y[-1] = (x[-1]+1) % 5
+                y[7:10] = x[4:7]
+                encode = lambda rows: b''.join(i.to_bytes(width, 'little') for i in rows) + b'abc'
+                last = 22*width
+                longest = max(i for i in range(24) if Counter(x[:i]) == Counter(y[:i]))
+                self.assertEqual(permutation_span(encode(x), encode(y), width, last),
+                                 (longest, sum((Counter(x)-Counter(y)).values())))
+        self.assertEqual(permutation_span(b'abbac', b'baabc', 1, 3), (4, 0))
+        self.assertEqual(permutation_span(b'aabbc', b'abbbc', 1, 1), (1, 1))
+
+    def test_incomplete_balanced_prefix(self):
+        for width, last in ((True, 1), (0, 1), (65, 1), (1, True), (1, -1), (1, 3),
+                            (1, 1), (1, 2), (2, 1)):
+            with self.assertRaises(ValueError):
+                permutation_span(b'abc', b'bbc', width, last)
+        with self.assertRaises(ValueError):
+            permutation_span(b'ab', b'aa', 4, 1)
+        with self.assertRaises(ValueError):
+            permutation_span(b'aba', b'bbb', 1, 0)
+        with self.assertRaises(ValueError):
+            permutation_span(b'aa', b'b', 1, 0)
+
     def test_report_matches_every_saved_value(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'capture'

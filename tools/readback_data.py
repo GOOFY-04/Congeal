@@ -115,6 +115,33 @@ def overlap(left, right):
     return dict(left=sum(left.values()), right=sum(right.values()), common=common)
 
 
+def permutation_span(left, right, width, last):
+    """Longest equal multiset prefix, and unmatched rows through the last difference.
+
+    Include every complete row up to the row covering the final changed byte,
+    even if all its bytes are zero. Ignore captured lookahead. This is a layout
+    hypothesis, not an indication that the remaining rows are unused.
+    """
+    require(type(width) is int and 1 <= width <= 64 and type(last) is int
+            and 0 <= last < len(left) == len(right) <= LIMIT, 'invalid record span')
+    end = (last // width + 1) * width
+    require(end <= len(left) and left[last] != right[last] and left[last+1:] == right[last+1:],
+            'incomplete record or incorrect final difference')
+    balance = Counter()
+    excess = matched = 0
+    for i in range(0, end, width):
+        x, y = left[i:i+width], right[i:i+width]
+        # Maintain the sum of positive differences in multiplicity. Checking
+        # just the set of keys would lose duplicates. A full rescan is quadratic.
+        excess += balance[x] >= 0
+        balance[x] += 1
+        excess -= balance[y] > 0
+        balance[y] -= 1
+        if excess == 0:
+            matched = i//width + 1
+    return matched, excess
+
+
 def numeric_delta(a, b):
     """Hypothetical little-endian binary32 interpretation, with no tolerance-based pass."""
     require(0 < len(a) == len(b) <= LIMIT and len(a) % 4 == 0, 'incomplete float array')
