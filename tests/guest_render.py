@@ -175,6 +175,30 @@ class ComputeImports(unittest.TestCase):
             else:
                 self.assertEqual((gate.binding_calls, gate.dispatch_calls, gate.barrier_calls), (0, 0, 0))
 
+    def test_reused_command_scratch_keeps_the_first_run_immutable(self):
+        import ctypes as ct
+        from metal_abi import Record, pack_records
+        from native_gate import MAX_BINDINGS
+        vm, state = mixed_fixture()
+        checked, control = mixed_fixture(False)
+        rows = vm.native_gate.bindings.records
+        self.assertEqual(len(rows), MAX_BINDINGS * ct.sizeof(Record))
+        # The first use, a shorter replacement run and pending holds must
+        # never leak padding, argument words or an address from old storage.
+        for recipe, n in ((MIXED, 17), ((SECOND, FIRST), 4),
+                          ((SECOND, (UPDATE_COMPUTE, 77, 3), (SCOPE, 1)), 25)):
+            ct.memset(ct.addressof(rows), 0xa5, len(rows))
+            for guest in (vm, checked):
+                invoke(guest, recipe, n, step=4)
+            ct.memset(ct.addressof(rows), 0x37, len(rows))
+            self.assertEqual(snapshot(vm, state), snapshot(checked, control))
+            self.assertEqual(bytes(pack_records(state['records'])), bytes(pack_records(control['records'])))
+            for i, actual in state['computeBindings'].items():
+                self.assertEqual(bytes(actual), bytes(control['computeBindings'][i]))
+            self.assertTrue(all(type(r) is Record and not r.data and not r.length for r in state['records']))
+        self.assertEqual(state['records'][-3].args[0], 8)
+        self.assertEqual(state['computeBindings'][3].args[0], 77)
+
     def test_mixed_compute_cross_page_copies_fall_back(self):
         for pointer in (0x1fe8, 0x1ff0, 0x1ff8):
             states = []

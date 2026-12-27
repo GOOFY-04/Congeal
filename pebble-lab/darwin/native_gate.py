@@ -79,7 +79,8 @@ class BindingRun(ct.Structure):
     _fields_ = [('receiver', Q), ('epoch', Q), ('selectors', Q * len(ENCODER_OPS)), ('buffers', Q * 31),
                 ('items', Q * (MAX_BINDINGS * 9)), ('used', U), ('limit', U), ('index', U),
                 ('pipeline', U), ('valid_slots', U), ('render', U),
-                ('device', Q), ('pending_count', Q), ('pending', Q * MAX_BINDINGS)]
+                ('device', Q), ('pending_count', Q), ('pending', Q * MAX_BINDINGS),
+                ('records', ct.c_ubyte * (184 * MAX_BINDINGS))]
 
 
 ARC_SLOTS = 16384
@@ -176,7 +177,7 @@ class NativeGate:
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
                 and ct.sizeof(Gate) == 232 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
-                and ct.sizeof(BindingRun) == 5568,
+                and ct.sizeof(BindingRun) == 17344,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
@@ -431,15 +432,14 @@ class NativeGate:
                 obj.slot.pending = 0
                 vm.encoder._hold(cmd, token)
             self.reused_bindings += len(pending)
-        # The host resolves tokens to handles. No guest address or raw pointer
-        # is ever interpreted as a record. The encoder owns the resources.
-        items = run.items[:count*9]
-        codes = items[::9]
         if run.render:
+            items = run.items[:count*9]
+            codes = items[::9]
             vm.encoder.retained_render_bindings(state, codes, items, ENCODER_OPS)
             self.render_bindings += count
         else:
-            self._compute_records(state, items, codes)
+            codes = run.items[:count*9:9]
+            self._compute_records(state, run, codes)
             dispatches = codes.count(GROUPS) + codes.count(THREADS) + codes.count(INDIRECT)
             barriers = codes.count(BARRIER) + codes.count(SCOPE)
             self.dispatch_calls += dispatches
@@ -457,44 +457,34 @@ class NativeGate:
             suffix = hex(state['encoder'])
             vm.recent.extend([RECENT_MESSAGES[c] + suffix for c in codes[-vm.recent.maxlen:]])
 
-    def _compute_records(self, state, items, codes):
+    def _compute_records(self, state, run, codes):
         from metal_abi import Record
         vm = self.vm
         buffers = vm.metal_abi.buffers
-        append = state['records'].append
         slots, bindings = state['buffers'], state['computeBindings']
-        for start, code in enumerate(codes):
-            i = start*9
-            token, slot = items[i+1], items[i+2]
-            if code in (BUFFER, OFFSET):
-                binding = Record(12, slot, buffers[token]['handle'])
-                binding.args[0] = items[i+3]
-                bindings[slot] = binding
-                if code == BUFFER:
-                    slots[12, slot] = token
-                    record = binding
-                else:
-                    record = Record(14, slot)
-                    record.args[0] = items[i+3]
+        # The gate owns this scratch array only until the next send. Take
+        # one independent snapshot and resolve handles here on the host.
+        # Offsets update the slot's effective Buffer binding, never its
+        # earlier command, which must keep the original offset.
+        rows = list((Record * len(codes)).from_buffer_copy(run.records))
+        for record, code, token in zip(rows, codes, run.items[1:len(codes)*9:9]):
+            if code == BUFFER:
+                record.a = buffers[token]['handle']
+                slots[12, record.slot] = token
+                bindings[record.slot] = record
+            elif code == OFFSET:
+                binding = Record(12, record.slot, buffers[token]['handle'])
+                binding.args[0] = record.args[0]
+                bindings[record.slot] = binding
             elif code == PIPELINE:
                 state['pipeline'] = token
-                record = Record(11, 0, vm.pipeline.compute[token])
+                record.a = vm.pipeline.compute[token]
             elif code in (TEXTURE, SAMPLER):
                 state['indirectUnsupportedBindings'] = True
-                if code == TEXTURE:
-                    record = Record(15, slot, vm.metal_abi.textures[token])
-                else:
-                    record = Record(16, slot, vm.pipeline.native(token))
-            elif code in (GROUPS, THREADS):
-                record = Record(19 if code == GROUPS else 18)
-                record.args[:6] = items[i+3:i+9]
+                record.a = vm.metal_abi.textures[token] if code == TEXTURE else vm.pipeline.native(token)
             elif code == INDIRECT:
-                record = Record(20, 0, buffers[token]['handle'])
-                record.args[:4] = items[i+3:i+7]
-            else:
-                require(code in (BARRIER, SCOPE), 'invalid compute operation')
-                record = Record(21)
-            append(record)
+                record.a = buffers[token]['handle']
+        state['records'].extend(rows)
 
     def _messages(self, state, op, count):
         vm = self.vm

@@ -49,11 +49,20 @@ enum {
     VERTEX_BUFFER, FRAGMENT_BUFFER, OBJECT_BUFFER, MESH_BUFFER,
     VERTEX_TEXTURE, FRAGMENT_TEXTURE, VERTEX_SAMPLER, FRAGMENT_SAMPLER, OPS
 };
+// Fixed-width scalar part of RMRecord. No pointer-valued field is ever
+// populated here. The host resolves handles after draining pending holds.
+typedef struct {
+    uint32_t op, slot;
+    uint64_t a, b, args[12], reserved[8];
+} ComputeRecord;
+_Static_assert(sizeof(ComputeRecord) == 184, "command record ABI mismatch");
+
 typedef struct {
     uint64_t receiver, epoch, selectors[OPS], buffers[SLOTS];
     uint64_t items[MAX_BINDINGS][9]; // operation, token, slot, offset or MTLSize values
     uint32_t used, limit, index, pipeline, valid_slots, render;
     uint64_t device, pending_count, pending[MAX_BINDINGS];
+    ComputeRecord records[MAX_BINDINGS];
 } BindingRun;
 
 typedef struct {
@@ -79,7 +88,7 @@ typedef struct {
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
-_Static_assert(sizeof(BindingRun) == 5568, "binding run ABI mismatch");
+_Static_assert(sizeof(BindingRun) == 17344, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(Gate) == 232 && sizeof(Entry) == 24, "native import ABI mismatch");
 
@@ -242,6 +251,23 @@ static int words(void *uc, Gate *gate, uint64_t address, uint64_t *out, unsigned
     return access ? access(uc, address, out, n, 0) : !s->load(uc, address, out, n * 8u);
 }
 
+// Construct only from the normalized arguments of a successful send.
+// A reused row must have zero padding and no payload from the old batch.
+static void compute_record(ComputeRecord *r, unsigned op, const uint64_t *item)
+{
+    static const uint32_t codes[VERTEX_BUFFER] = {12, 14, 11, 15, 16, 19, 18, 20, 21, 21};
+    memset(r, 0, sizeof(*r));
+    r->op = codes[op];
+    if (op == BUFFER || op == OFFSET || op == TEXTURE || op == SAMPLER)
+        r->slot = (uint32_t)item[2];
+    if (op == BUFFER || op == OFFSET)
+        r->args[0] = item[3];
+    else if (op == GROUPS || op == THREADS)
+        memcpy(r->args, item + 3, 6 * sizeof(uint64_t));
+    else if (op == INDIRECT)
+        memcpy(r->args, item + 3, 4 * sizeof(uint64_t));
+}
+
 static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *args, Transfer access)
 {
     BindingRun *run = gate->bindings;
@@ -350,6 +376,8 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         run->pending[run->pending_count++] = binding->token;
     }
     item[0] = op;
+    if (!run->render)
+        compute_record(run->records + run->used, op, item);
     ++run->used;
     if (access) {
         if (op == BARRIER)
