@@ -217,9 +217,9 @@ class SceneCapture:
             elif r.op == 21:
                 s['computeBarriers'] += 1
 
-    def present(self, frame, raw):
-        if not self.started:
-            return
+    @staticmethod
+    def analyze(raw, pixel_stats):
+        """Examine only immutable pixels. Never access guest or encoder state here."""
         # The benchmark can show its title and logo over an entirely black
         # scene during fade-in. Require varied RGB across the interior.
         interior = False
@@ -227,18 +227,19 @@ class SceneCapture:
         active = 0
         if len(raw) == 1920 * 1080 * 4:
             box = (240, 135, 1680, 945)
-            if self.pixel_stats:
-                ncolors, active = self.pixel_stats(raw, (1920, 1080), box)
+            if pixel_stats:
+                ncolors, active = pixel_stats(raw, (1920, 1080), box)
             else:
                 area = Image.frombytes('RGBA', (1920, 1080), raw, 'raw', 'BGRA').crop(box).convert('RGB')
                 colors = area.getcolors(4096)
                 ncolors = len(colors) if colors else 4097
                 active = sum(area.convert('L').histogram()[4:])
             interior = ncolors >= 64 and active >= 1440 * 810 // 100
-        stats = dict(self.stats, presented=frame['presented'],
-                     variedInterior=interior, interiorColors=min(ncolors, 4097), interiorLitPixels=active,
-                     bgraSha256=hashlib.sha256(raw).hexdigest())
-        self.candidates.append(stats)
+        return dict(variedInterior=interior, interiorColors=min(ncolors, 4097), interiorLitPixels=active,
+                    bgraSha256=hashlib.sha256(raw).hexdigest())
+
+    def snapshot(self, frame):
+        stats = dict(self.stats, presented=frame['presented'])
         self.stats = dict.fromkeys(self.stats, 0)
         if self.benchmark:
             from runtime import HEAP
@@ -247,19 +248,30 @@ class SceneCapture:
                          guestHeapBytes=vm.top - HEAP,
                          bufferBytes=vm.metal_abi.buffer_bytes,
                          textureBytes=vm.metal_abi.texture_bytes)
+        return stats
+
+    def publish(self, stats, pixels, frame=None):
+        stats.update(pixels)
+        self.candidates.append(stats)
+        if self.benchmark:
             if self.verbose:
                 print('Benchmark frame', len(self.candidates), json.dumps(stats), flush=True)
             elif len(self.candidates) == 1 or len(self.candidates) % 50 == 0:
                 print('Benchmark frame', len(self.candidates), 'at', stats['elapsedSeconds'], 's', flush=True)
             return
         print('Post-start presentation', stats, flush=True)
-        if (interior and stats['mrtDraws'] and stats['depthPasses'] and stats['dispatches']
+        if (stats['variedInterior'] and stats['mrtDraws'] and stats['depthPasses'] and stats['dispatches']
                 and stats['bgraSha256'] != self.loading_hash
                 and frame['status'] == frame['blitStatus'] == 4
                 and (frame['width'], frame['height']) == (1920, 1080)):
             raise FrameCaptured()
         if len(self.candidates) >= self.limit:
             raise RuntimeError('no verified scene within the presentation limit')
+
+    def present(self, frame, raw):
+        if self.started:
+            pixels = self.analyze(raw, self.pixel_stats)
+            self.publish(self.snapshot(frame), pixels, frame)
 
 
 def run(args):

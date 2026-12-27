@@ -24,6 +24,26 @@ def scene():
 
 
 class SceneEvidence(unittest.TestCase):
+    def test_worker_counts(self):
+        from general_graphics import validation_counts
+        data = dict(firstFrameValidationNanoseconds=7, validationNanoseconds=14,
+                    validationWorkerFrames=2, validationWorkerCpuNanoseconds=0, validationWaitNanoseconds=3)
+        valid = dict(data, benchmarkSeconds=1.0, scenePresentations=[{}, {}, {}], pixelStatsSha256='7'*64)
+        self.assertEqual(validation_counts(valid, require_parallel=True), data)
+        for change in (dict(validationWorkerFrames=True), dict(validationWorkerFrames=1),
+                       dict(validationWorkerCpuNanoseconds=-1), dict(validationWorkerCpuNanoseconds=0.1),
+                       dict(validationWaitNanoseconds=2_000_000_000)):
+            with self.assertRaisesRegex(ValueError, 'parallel validation'):
+                validation_counts(dict(valid, **change))
+        for key in ('pixelStatsSha256', 'validationWorkerFrames', 'validationWaitNanoseconds',
+                    'validationWorkerCpuNanoseconds'):
+            with self.assertRaisesRegex(ValueError, 'parallel validation'):
+                validation_counts({k: v for k, v in valid.items() if k != key})
+        with self.assertRaisesRegex(ValueError, 'parallel validation'):
+            validation_counts({}, require_parallel=True)
+        with self.assertRaisesRegex(ValueError, 'parallel validation'):
+            Evidence(parallel=True)
+
     def test_validation_counts(self):
         from general_graphics import validation_counts
         counts = dict(firstFrameValidationNanoseconds=7, validationNanoseconds=14)
@@ -209,6 +229,75 @@ class SceneEvidence(unittest.TestCase):
             report['scenePresentations'][-1]['bgraSha256'] = '0'*64
             with self.assertRaisesRegex(ValueError, 'changed scene'):
                 inspect_series(dest, report)
+
+    def make_observer(self, parallel):
+        self.vm.stdout = ProgressLog()
+        self.vm.top = HEAP + 1024
+        self.vm.metal_abi = SimpleNamespace(buffer_bytes=32, texture_bytes=48)
+        self.vm.encoder.frame = self.varied
+        observer = Evidence(native_pixels=True, parallel=parallel)
+        observer.capture = SceneCapture(self.vm, benchmark=True, verbose=False)
+        self.addCleanup(observer.close)
+        return observer
+
+    def test_parallel_validation_matches_synchronous_order_and_sampling(self):
+        expected = None
+        frames = [self.varied, self.varied[::-1], self.varied[4:]+self.varied[:4]]
+        for parallel in (False, True):
+            obs = self.make_observer(parallel)
+            cap = obs.capture
+            cap.complete(scene())
+            obs.present(self.frame, self.varied)
+            self.assertIsNone(obs.pending)
+            self.assertFalse(cap.candidates)
+            self.start()
+            for i, raw in enumerate(frames):
+                self.vm.top = HEAP + i
+                self.vm.metal_abi.buffer_bytes = i+1
+                self.vm.stdout.start -= 26
+                cap.complete(scene())
+                frame = dict(self.frame, presented=i+1, pixelFormat=80+(i % 2))
+                obs.present(frame, raw)
+                frame.update(presented=0, pixelFormat=0)
+                self.assertEqual(len(cap.candidates), i+1-int(parallel and i > 0))
+                self.assertEqual(obs.pending is not None, parallel and i > 0)
+            self.vm.top = HEAP+100
+            obs.close()
+            self.assertIsNone(obs.executor)
+            self.assertIsNone(obs.pending)
+            self.assertEqual(obs.worker_frames, 2 if parallel else 0)
+            self.assertEqual(obs.scene, frames[1])
+            self.assertEqual(list(obs.samples), [2, 3])
+            self.assertEqual([c['guestHeapBytes'] for c in cap.candidates], [0, 1, 2])
+            self.assertEqual([c['bgraSha256'] for c in cap.candidates],
+                             [hashlib.sha256(raw).hexdigest() for raw in frames])
+            for item in cap.candidates:
+                del item['elapsedSeconds']
+            if parallel:
+                self.assertEqual(cap.candidates, expected)
+            expected = cap.candidates
+
+    def test_parallel_validation_rejects_mutable_or_short_readbacks_and_propagates_errors(self):
+        def broken(*args):
+            raise RuntimeError('observer failure')
+
+        obs = self.make_observer(True)
+        cap = obs.capture
+        self.start()
+        cap.complete(scene())
+        obs.present(self.frame, self.varied)
+        for raw in (bytearray(self.varied), self.varied[:-1]):
+            with self.assertRaisesRegex(ValueError, 'immutable'):
+                obs.present(self.frame, raw)
+        cap.pixel_stats = broken
+        cap.complete(scene())
+        obs.present(self.frame, self.varied)
+        with self.assertRaisesRegex(RuntimeError, 'observer failure'):
+            obs.close()
+        self.assertIsNone(obs.executor)
+        self.assertIsNone(obs.pending)
+        self.assertIsNone(obs.capture)
+        self.assertEqual(len(cap.candidates), 1)
 
     def test_observer_rejects_loading_frames_and_keeps_first_real_scene(self):
         obs = Evidence()

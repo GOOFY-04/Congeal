@@ -20,6 +20,20 @@ def check(condition, message):
         raise ValueError(message)
 
 
+WORKER_TIMES = ('validationWorkerFrames', 'validationWorkerCpuNanoseconds', 'validationWaitNanoseconds')
+
+
+def worker_times(counts, frames, native, seconds, required=False):
+    """Accept a single bounded observer only if every post-first frame was checked."""
+    if not required and not any(k in counts for k in WORKER_TIMES):
+        return {}
+    values = [counts.get(k) for k in WORKER_TIMES]
+    check(native and all(type(v) is int and v >= 0 for v in values)
+          and values[0] == frames-1 and max(values[1:]) < (seconds+1)*1e9
+          and (values[0] or not any(values[1:])), 'invalid parallel validation')
+    return dict(zip(WORKER_TIMES, values))
+
+
 def measured(row):
     counts = row['measured']
     check(row['exitCode'] == 0 and row['inputUnchanged'] is True and row['startupVerified'] is True
@@ -41,6 +55,7 @@ def measured(row):
     if 'pixelStatsSha256' in row:
         check(isinstance(row['pixelStatsSha256'], str) and re.fullmatch('[0-9a-f]{64}', row['pixelStatsSha256']),
               'invalid pixel statistics digest')
+    worker_times(counts, counts['scenePresents'], 'pixelStatsSha256' in row, row['benchmarkSeconds'])
     if ('pixelStatsSha256' in row or 'validationNanoseconds' in counts or
             'firstFrameValidationNanoseconds' in counts):
         check(0 < counts.get('firstFrameValidationNanoseconds', 0) <= counts.get('validationNanoseconds', 0)

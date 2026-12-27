@@ -114,8 +114,11 @@ def phase_counts(summary, worker):
     return result
 
 
-def validation_counts(summary, require_native=False):
+def validation_counts(summary, require_native=False, require_parallel=False):
     """Validate observer time separately from translation, readback and GPU timing."""
+    from graphics_summary import worker_times
+    work = worker_times(summary, len(summary.get('scenePresentations', ())), 'pixelStatsSha256' in summary,
+                        summary.get('benchmarkSeconds', 0), require_parallel)
     names = ('firstFrameValidationNanoseconds', 'validationNanoseconds')
     if require_native or 'pixelStatsSha256' in summary:
         digest = summary.get('pixelStatsSha256')
@@ -131,12 +134,23 @@ def validation_counts(summary, require_native=False):
     a, b = (summary.get(k) for k in names)
     check(type(a) is int and type(b) is int and 0 < a <= b < (summary['benchmarkSeconds']+1)*1e9,
           'invalid validation times')
-    return dict(zip(names, (a, b)))
+    work.update(zip(names, (a, b)))
+    return work
+
+
+def analyze_readback(raw, pixel_stats):
+    started, cpu = time.perf_counter_ns(), time.thread_time_ns()
+    pixels = SceneCapture.analyze(raw, pixel_stats)
+    return pixels, time.perf_counter_ns()-started, time.thread_time_ns()-cpu
 
 
 class Evidence:
-    def __init__(self, native_pixels=False):
+    def __init__(self, native_pixels=False, parallel=False):
+        check(not parallel or native_pixels, 'parallel validation requires native pixel statistics')
         self.native_pixels = native_pixels
+        self.parallel = parallel
+        self.executor = self.pending = None
+        self.worker_frames = self.worker_cpu_ns = self.wait_ns = 0
         self.observer_ns = 0
         self.log = ProgressLog()
         self.data = {}
@@ -178,6 +192,8 @@ class Evidence:
             for stage, key in (('Starting 1920x1080 Metal Benchmark', 'startCounters'),
                                ('Benchmark Finished', 'finishCounters')):
                 if stage in self.log.times and key not in self.data:
+                    if key == 'finishCounters':
+                        self.drain()
                     self.data[key] = self.counters(vm.encoder)
 
         vm.stdout.on_write = observe
@@ -194,20 +210,60 @@ class Evidence:
 
     def present(self, frame, raw):
         cap = self.capture
-        begin = time.perf_counter_ns()
-        cap.present(frame, raw)
         if not cap.started:
             return
-        self.observer_ns += time.perf_counter_ns() - begin
-        if len(cap.candidates) == 1:
-            self.data['firstFrameValidationNanoseconds'] = self.observer_ns
         check((frame['width'], frame['height']) == (1920, 1080)
               and frame['status'] == frame['blitStatus'] == 4 and frame['pixelFormat'] in (80, 81),
               'invalid scene frame')
-        if len(cap.candidates) == 1 and 'startCounters' in self.data:
-            self.data['firstFrameCounters'] = self.counters(cap.vm.encoder)
+        if self.parallel and cap.candidates:
+            # The first frame establishes the normal synchronous counter boundary.
+            # Only one immutable, already-read-back frame may be in flight.
+            self.drain()
+            check(type(raw) is bytes and len(raw) == 1920*1080*4, 'expected immutable BGRA8 frame')
+            if self.executor is None:
+                from concurrent.futures import ThreadPoolExecutor
+                self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='pixel-check')
+            stats = cap.snapshot(frame)
+            stats['pixelFormat'] = frame['pixelFormat']
+            task = self.executor.submit(analyze_readback, raw, cap.pixel_stats)
+            self.pending = (task, stats, raw)
+            return
+        begin = time.perf_counter_ns()
+        cap.present(frame, raw)
+        self.observer_ns += time.perf_counter_ns() - begin
+        if len(cap.candidates) == 1:
+            self.data['firstFrameValidationNanoseconds'] = self.observer_ns
+            if 'startCounters' in self.data:
+                self.data['firstFrameCounters'] = self.counters(cap.vm.encoder)
+        cap.candidates[-1]['pixelFormat'] = frame['pixelFormat']
+        self.keep(raw)
+
+    def drain(self):
+        if self.pending is None:
+            return
+        task, stats, raw = self.pending
+        self.pending = None
+        begin = time.perf_counter_ns()
+        pixels, elapsed, cpu = task.result()
+        self.wait_ns += time.perf_counter_ns() - begin
+        self.worker_frames += 1
+        self.worker_cpu_ns += cpu
+        self.observer_ns += elapsed
+        self.capture.publish(stats, pixels)
+        self.keep(raw)
+
+    def close(self):
+        try:
+            self.drain()
+        finally:
+            if self.executor is not None:
+                self.executor.shutdown(wait=True)
+                self.executor = None
+            self.capture = None
+
+    def keep(self, raw):
+        cap = self.capture
         item = cap.candidates[-1]
-        item['pixelFormat'] = frame['pixelFormat']
         if (self.scene is None and item['variedInterior'] and item['indirectDraws']
                 and item['dispatches'] and item['mrtDraws'] and item['depthPasses']
                 and item['bgraSha256'] != cap.loading_hash):
@@ -219,6 +275,11 @@ class Evidence:
             self.next_sample = item['elapsedSeconds'] + SAMPLE_GAP
 
     def finished(self, vm, code):
+        self.drain()
+        if self.parallel:
+            self.data.update(validationWorkerFrames=self.worker_frames,
+                             validationWorkerCpuNanoseconds=self.worker_cpu_ns,
+                             validationWaitNanoseconds=self.wait_ns)
         enc, cap = vm.encoder, self.capture
         check(vm is cap.vm and self.log == vm.stdout, 'inconsistent observation')
         self.times = vm.extension.files.get(TIMES)
@@ -362,7 +423,8 @@ def verify_saved(opts):
     work.update(phase_counts(summary, worker))
     check(work.get('batchedComputeBarriers', 0) <= work['computeBarriers']
           and work.get('batchedComputeDispatches', 0) <= work['dispatches'], 'inconsistent compute batches')
-    work.update(validation_counts(summary, getattr(opts, 'native_pixel_stats', False)))
+    work.update(validation_counts(summary, getattr(opts, 'native_pixel_stats', False),
+                                  getattr(opts, 'parallel_validation', False)))
     if any('batchedIndirectDraws' in mark for mark in (start, finish, worker)):
         start_n, end_n, total = [mark.get('batchedIndirectDraws') for mark in (start, finish, worker)]
         check(all(type(n) is int for n in (start_n, end_n, total))
@@ -408,10 +470,13 @@ def run(opts):
     check(not dest.exists() and not any(p.suffix.lower() == '.app' for p in [dest, *dest.parents]),
           'choose a new output directory outside application bundles')
     dest.mkdir(parents=True)
-    observer = Evidence(getattr(opts, 'native_pixel_stats', False))
+    observer = Evidence(getattr(opts, 'native_pixel_stats', False), getattr(opts, 'parallel_validation', False))
     with tempfile.TemporaryDirectory() as temp:
         report = Path(temp)/'run.json'
-        status = launch(command(opts, report), observer=observer)
+        try:
+            status = launch(command(opts, report), observer=observer)
+        finally:
+            observer.close()
         check(report.is_file(), 'launcher did not produce an execution report')
         execution = json.loads(report.read_bytes())
     (dest/'execution.json').write_text(json.dumps(execution, indent=2)+'\n', encoding='utf-8')
@@ -467,7 +532,9 @@ if __name__ == '__main__':
     parser.add_argument('--engine-dll', type=Path, help='verify the CPU engine digest after execution')
     parser.add_argument('--native-bridge', type=Path, help='verify the import helper digest after execution')
     parser.add_argument('--native-imports', action='store_true')
-    parser.add_argument('--native-pixel-stats', action='store_true', help='use the synchronous C observer')
+    parser.add_argument('--native-pixel-stats', action='store_true', help='use the C pixel observer')
+    parser.add_argument('--parallel-validation', action='store_true',
+                        help='check one completed readback concurrently with guest execution')
     parser.add_argument('--high-qos', action='store_true', help='request Windows HighQoS during emulation')
     parser.add_argument('--prefer-performance-cores', action='store_true')
     parser.add_argument('--profile-blocks', action='store_true')
@@ -476,6 +543,8 @@ if __name__ == '__main__':
     try:
         opts = parser.parse_args()
         shader_args(opts)
+        if opts.parallel_validation and not opts.native_pixel_stats:
+            parser.error('--parallel-validation requires --native-pixel-stats')
         if opts.check_published and not opts.verify_only:
             parser.error('--check-published requires --verify-only')
         (verify_saved if opts.verify_only else run)(opts)
