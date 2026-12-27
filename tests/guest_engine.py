@@ -231,6 +231,28 @@ def row_boundaries(u, a, digest):
                 digest.update(uc.reg_read(a.UC_ARM64_REG_Q0+i).to_bytes(16, 'little'))
             digest.update(struct.pack('<I', uc.reg_read(a.UC_ARM64_REG_FPSR)))
 
+    # Vary only one of the four broadcast multipliers at a time. A missing
+    # lane in the packed range check can otherwise be masked by another
+    # out-of-range input. Exercise both adjacent and split scalar sources.
+    for split in (False, True):
+        pc = 0x11000 + 256*split
+        ops = [indexed(start+j, src, 12+j if split else 12, j, bool(j & 1))
+               for start, src in ((4, 0), (8, 1)) for j in range(4)]
+        uc.mem_write(pc, struct.pack('<8I', *ops))
+        for lane in range(4):
+            for word in (0, 0x80000000, 1, 0x007fffff, 0x217fffff, 0x21800000, 0x5d800000,
+                         0x5d800001, 0xff7fffff, 0x7f800000, 0x7fc00000, 0x7f800001):
+                uc.reg_write(a.UC_ARM64_REG_FPSR, 16)
+                for i in range(16):
+                    values = bytearray(struct.pack('<4f', i+1., i+2., -3., -4.))
+                    if i == (12+lane if split else 12):
+                        struct.pack_into('<I', values, 4*lane, word)
+                    uc.reg_write(a.UC_ARM64_REG_Q0+i, int.from_bytes(values, 'little'))
+                uc.emu_start(pc, pc+32)
+                for i in range(4, 12):
+                    digest.update(uc.reg_read(a.UC_ARM64_REG_Q0+i).to_bytes(16, 'little'))
+                digest.update(struct.pack('<I', uc.reg_read(a.UC_ARM64_REG_FPSR)))
+
 
 def half_mul(dst, a, b, lane=None):
     if lane is None:

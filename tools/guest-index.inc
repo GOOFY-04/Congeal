@@ -141,9 +141,15 @@ void HELPER(congeal_rows_s)(CPUARMState *env, uint64_t first, uint64_t second)
                 uint32_t x = first >> shift, y = second >> shift;
                 b[i] = _mm256_broadcastss_ps(congeal_lane(env, congeal_index_expand(x, 0)));
                 c[i] = congeal_regs(env, x, y);
-                bad = _mm256_or_si256(bad, congeal_range8(b[i]));
                 bad = _mm256_or_si256(bad, congeal_range8(c[i]));
             }
+            /* Each multiplier is one signed FP32 value broadcast eight
+             * times. Validate the four distinct inputs in a single vector.
+             * The other half is a duplicate, including signed zeros. */
+            __m256 left = _mm256_unpacklo_ps(b[0], b[1]);
+            __m256 right = _mm256_unpacklo_ps(b[2], b[3]);
+            __m256 packed = _mm256_shuffle_ps(left, right, _MM_SHUFFLE(1, 0, 1, 0));
+            bad = _mm256_or_si256(bad, congeal_range8(packed));
             if (!_mm256_movemask_epi8(bad)) {
                 for (unsigned i = 0; i < 4; ++i) {
                     r[i] = _mm256_fmadd_ps(a, b[i], c[i]);
