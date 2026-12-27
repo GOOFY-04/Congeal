@@ -75,6 +75,14 @@ class BindingRun(ct.Structure):
 ARC_SLOTS = 16384
 RESOURCE_KINDS = {'MTLBuffer': BUFFER, 'MTLTexture': TEXTURE, 'MTLSamplerState': SAMPLER,
                   'MTLComputePipelineState': PIPELINE}
+# Out-of-line host objects only. The final decrement still runs the normal
+# lifetime code, including release of command and attachment dependencies.
+ARC_OBJECTS = {
+    'MTLRenderCommandEncoder': int, 'MTLComputeCommandEncoder': int, 'MTLBlitCommandEncoder': int,
+    'MTLRenderPassColorAttachmentDescriptor': dict, 'MTLRenderPassColorAttachmentDescriptorArray': list,
+    'MTLRenderPassDepthAttachmentDescriptor': dict, 'MTLRenderPassStencilAttachmentDescriptor': dict,
+}
+ARC_ONLY = 255
 
 
 class Owner(ct.Structure):
@@ -82,14 +90,14 @@ class Owner(ct.Structure):
 
 
 class Ownership(ct.Structure):
-    _fields_ = [('slots', Owner * ARC_SLOTS), ('retains', Q), ('releases', Q), ('stores', Q),
+    _fields_ = [('slots', Owner * ARC_SLOTS), ('retains', Q), ('releases', Q), ('stores', Q), ('autoreleased', Q),
                 ('heap', Q), ('heap_size', Q), ('stack', Q), ('stack_size', Q), ('load', P), ('store', P)]
 
     def bind(self, ptr, kind, data):
         slot = self.slots[(ptr >> 4) & (ARC_SLOTS-1)]
         if slot.token:
             return [kind, data, 1]
-        slot.token, slot.refs, slot.binding_kind = ptr, 1, RESOURCE_KINDS[kind]
+        slot.token, slot.refs, slot.binding_kind = ptr, 1, RESOURCE_KINDS.get(kind, ARC_ONLY)
         return NativeResource(kind, data, slot)
 
 
@@ -146,7 +154,7 @@ class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16464
-                and ct.sizeof(Gate) == 200 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 655432
+                and ct.sizeof(Gate) == 200 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 655440
                 and ct.sizeof(BindingRun) == 4976,
                 'native import ABI mismatch')
         self.vm = vm
@@ -157,7 +165,7 @@ class NativeGate:
         self.math_calls = self.unary_calls = self.objc_calls = self.swift_calls = 0
         self.render_calls = self.nil_arc_calls = 0
         self.ownership = Ownership() if getattr(vm.extension, 'native_resource_refs', False) else None
-        self.collected_arc = (0, 0, 0)
+        self.collected_arc = (0, 0, 0, 0)
         self.draw_context = self.message_index = None
         self.draws = DrawRun()
         self.bindings = BindingRun()
@@ -192,9 +200,12 @@ class NativeGate:
                 self.services[index] = name, True
             elif (name in OBJC_CALLS or name in SWIFT_CALLS) and name not in vm.extension.functions:
                 self.services[index] = name, name in SWIFT_CALLS
-                if name in ('objc_retain', 'objc_release'):
+                if name in ('objc_retain', 'objc_release', 'objc_retainAutoreleasedReturnValue'):
+                    # A pending ARC return disables the bridge until claimed
+                    # or abandoned, so a hit here is an ordinary retain.
                     table[index].kind = NIL_ARC
-                    table[index].reg = 1 if name == 'objc_retain' else -1
+                    table[index].reg = {'objc_retain': 1, 'objc_release': -1,
+                                        'objc_retainAutoreleasedReturnValue': 2}[name]
                 else:
                     table[index].kind = SERVICE
                     continue  # Always counted in _service, before the checked call.
@@ -247,7 +258,8 @@ class NativeGate:
             obj.detach()
 
     def object(self, ptr, kind, data):
-        if (self.ownership is not None and kind in RESOURCE_KINDS and ptr and isinstance(data, dict)
+        if (self.ownership is not None and ptr and
+                ((kind in RESOURCE_KINDS and isinstance(data, dict)) or ARC_OBJECTS.get(kind) is type(data))
                 and ptr not in self.vm.swift and ptr not in self.vm.abi.immortal
                 and ptr not in self.vm.objc.records):
             return self.ownership.bind(ptr, kind, data)
@@ -256,6 +268,9 @@ class NativeGate:
     def ownership_counts(self):
         state = self.ownership
         return (state.retains, state.releases, state.stores) if state is not None else (0, 0, 0)
+
+    def all_arc_counts(self):
+        return (*self.ownership_counts(), self.ownership.autoreleased if self.ownership is not None else 0)
 
     def capture_draw(self, cmd, state, op, length, indexed):
         """Arm only from a successful checked indirect send, after guest IMP lookup."""
@@ -541,8 +556,9 @@ class NativeGate:
         elif self.binding_context:
             self._flush_bindings()
         if self.ownership is not None:
-            totals = self.ownership_counts()
-            for name, n, old in zip(('objc_retain', 'objc_release', 'objc_storeStrong'),
+            totals = self.all_arc_counts()
+            for name, n, old in zip(('objc_retain', 'objc_release', 'objc_storeStrong',
+                                     'objc_retainAutoreleasedReturnValue'),
                                     totals, self.collected_arc, strict=True):
                 if n != old:
                     self.vm.events[name] += n - old

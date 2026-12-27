@@ -33,7 +33,7 @@ typedef struct {
 } Owner;
 typedef struct {
     Owner slots[ARC_SLOTS];
-    uint64_t retains, releases, stores;
+    uint64_t retains, releases, stores, autoreleased;
     uint64_t heap, heap_size, stack, stack_size;
     int (*load)(void *, uint64_t, void *, uint64_t);
     int (*store)(void *, uint64_t, const void *, uint64_t);
@@ -72,7 +72,7 @@ typedef struct {
 
 _Static_assert(sizeof(DrawRun) == 16464, "draw run ABI mismatch");
 _Static_assert(sizeof(BindingRun) == 4976, "binding run ABI mismatch");
-_Static_assert(sizeof(Ownership) == 655432, "Metal ownership ABI mismatch");
+_Static_assert(sizeof(Ownership) == 655440, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(Gate) == 200 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128 };
@@ -99,9 +99,12 @@ static int count_arc(Gate *gate, Entry *entry, uint64_t *value)
     Owner *slot = owner(state, *value);
     if (!slot)
         return 0;
-    if (entry->reg == 1 && slot->refs < UINT64_MAX) {
+    if ((entry->reg == 1 || entry->reg == 2) && slot->refs < UINT64_MAX) {
         ++slot->refs;
-        ++state->retains;
+        if (entry->reg == 2)
+            ++state->autoreleased;
+        else
+            ++state->retains;
     } else if (entry->reg == -1 && slot->refs > 1) {
         --slot->refs;
         ++state->releases;

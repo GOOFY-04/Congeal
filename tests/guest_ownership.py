@@ -143,6 +143,40 @@ class ResourceCases(unittest.TestCase):
         self.assertEqual(invoke(vm, 'release', BUF), 12)
         self.assertEqual(vm.native_gate.ownership_counts(), (0, 0, 0))
 
+    def test_autoreleased_returns_and_encoder_lifetimes(self):
+        from native_gate import ARC_OBJECTS
+        for native in (False, True):
+            vm = resources(native)
+            vm.encoder = SimpleNamespace(concurrent_encoders=set())
+            vm.objc.drop_refs = vm.drop.append
+            for i, (kind, factory) in enumerate(ARC_OBJECTS.items()):
+                vm.next_id = HEAP + 256 + 32*i
+                token = vm.obj(kind, 41 if factory is int else factory())
+                obj = vm.objects[token]
+                if native:
+                    self.assertIsInstance(obj, NativeResource)
+                vm.extension.threads.current.pending_return = token
+                retain = 'retainAutoreleasedReturnValue'
+                self.assertEqual(invoke(vm, retain, token), token)
+                self.assertEqual(obj[2], 1)
+                self.assertEqual(vm.extension.threads.current.pending_return, 0)
+                self.assertEqual(invoke(vm, retain, token), token)
+                self.assertEqual(obj[2], 2)
+                self.assertEqual(invoke(vm, 'release', token), 0)
+                self.assertEqual(obj[2], 1)
+                self.assertEqual(invoke(vm, 'release', token), 0)
+                self.assertNotIn(token, vm.objects)
+                self.assertEqual(vm.drop[-1], token)
+                self.assertEqual(obj[2], 0)
+                if native:
+                    self.assertIsNone(obj.slot)
+            n = len(ARC_OBJECTS)
+            self.assertEqual(vm.events['objc_retainAutoreleasedReturnValue'], 2*n)
+            self.assertEqual(vm.events['objc_release'], 2*n)
+            if native:
+                self.assertEqual(vm.native_gate.all_arc_counts(), (0, n, 0, n))
+                self.assertEqual(host_counters(vm)['nativeObjCCalls'], vm.native_gate.objc_calls)
+
     def test_randomized_sequence(self):
         rng = random.Random(339)
         guests = [resources(b) for b in (False, True)]
