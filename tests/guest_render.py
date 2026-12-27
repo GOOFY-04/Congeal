@@ -40,12 +40,13 @@ def fixture(native=True, retained=True, resources=False):
     return vm, state
 
 
-def invoke(vm, calls, count=1, step=0):
+def invoke(vm, calls, count=1, step=0, *, receivers=None):
     # mov x0,#receiver / mov x1,#selector / ... / blr x22
     # Use x20 as the variable offset. Accumulate return codes in x21.
     insns = []
-    for call in calls:
-        for i, arg in enumerate((RECEIVER, *call)):
+    for j, call in enumerate(calls):
+        receiver = RECEIVER if receivers is None else receivers[j]
+        for i, arg in enumerate((receiver, *call)):
             if arg is None:
                 insns.append(0xAA1403E0 | i)
             elif arg == (1 << 64) - 4:
@@ -673,7 +674,98 @@ class RenderBindings(unittest.TestCase):
         self.assertNotIn((31, 1), state['textures'])
 
 
+RP, Z, S, C = 0x1800, 0x1820, 0x1840, 0x1860
+Z_GET, S_GET, LEVEL, SLICE, LOAD, STORE, CLEAR_S, GET_LOAD, GET_STORE, GET_LEVEL, GET_SLICE = range(401, 412)
+ATTACHMENT_CALLS = (
+    (RP, Z_GET), (Z, LEVEL, 2), (RP, Z_GET), (Z, SLICE, 3),
+    (RP, Z_GET), (Z, LOAD, 1), (RP, Z_GET), (Z, STORE, 2),
+    (RP, S_GET), (S, LOAD, 0), (RP, S_GET), (S, STORE, 1), (RP, S_GET), (S, CLEAR_S, 999),
+    (C, LEVEL, 3), (C, SLICE, 2), (C, LOAD, 1), (C, STORE, 1))
+
+
+def attachment_fixture(native=True):
+    from encoder_abi import PASS, DEPTH, STENCIL, COLOR
+    vm, state = fixture(native, resources=True)
+    vm.heap_size = 0
+    vm.objc.owned_arrays = {}
+    vm.objc._selector_names.update(dict(enumerate((
+        'depthAttachment', 'stencilAttachment', 'setLevel:', 'setSlice:', 'setLoadAction:', 'setStoreAction:',
+        'setClearStencil:', 'loadAction', 'storeAction', 'level', 'slice'), Z_GET)))
+    vm.objects[RP] = [PASS, dict(depthAttachment=Z, stencilAttachment=S), 1]
+    for token, kind in ((Z, DEPTH), (S, STENCIL), (C, COLOR)):
+        vm.alloc = lambda size: token
+        vm.obj(kind, dict(loadAction=0, storeAction=0))
+    return vm, state
+
+
+def send_attachments(vm, calls, count=1):
+    return invoke(vm, [c[1:] for c in calls], count, receivers=[c[0] for c in calls])
+
+
 class RenderPassImports(unittest.TestCase):
+    def test_attachment_getters_return_identity_and_updates_flush_on_reads(self):
+        ref, _ = attachment_fixture(False)
+        vm, _ = attachment_fixture()
+        reads = ((Z, GET_LEVEL), (Z, GET_SLICE), (C, GET_STORE), (S, GET_LOAD))
+        steps = ((ATTACHMENT_CALLS, 5), (reads, 1),
+                 (((RP, Z_GET), (Z, LOAD, 2), (RP, Z_GET), (Z, STORE, 1)), 31),
+                 (((Z, GET_LOAD), (Z, GET_STORE)), 1))
+        messages = []
+        for calls, loops in steps:
+            self.assertEqual(send_attachments(vm, calls, loops), send_attachments(ref, calls, loops))
+            for ptr in (RP, Z, S, C):
+                self.assertEqual(tuple(vm.objects[ptr]), tuple(ref.objects[ptr]))
+            self.assertEqual((vm.events, vm.last_selectors), (ref.events, ref.last_selectors))
+            for call in calls*loops:
+                messages.append('msg '+vm.objc._selector_names[call[1]]+' '+hex(call[0]))
+            self.assertEqual(list(vm.recent), messages[-vm.recent.maxlen:])
+            self.assertIsNone(vm.native_gate.attachment_context)
+            self.assertEqual((vm.native_gate.attachment.child, vm.native_gate.attachment.used), (0, 0))
+        self.assertEqual(vm.objects[S][1]['clearStencil'], 999 & 255)
+        gate = vm.native_gate
+        self.assertGreater(gate.attachment_calls, 180)
+        self.assertEqual(gate.objc_calls, vm.events['objc_msgSend'])
+        self.assertEqual(gate.state.inline_calls, int(gate.inline)*gate.attachment_calls)
+
+    def test_attachment_switch_flushes_before_invalid_send_and_respects_hooks(self):
+        from encoder_abi import DEPTH
+        vm, _ = attachment_fixture()
+        with self.assertRaisesRegex(ValueError, 'invalid render attachment'):
+            vm.objects[0x110] = ['MTLRenderPassColorAttachmentDescriptorArray', [C], 1]
+            vm.objc._selector_names[500] = 'objectAtIndexedSubscript:'
+            send_attachments(vm, ATTACHMENT_CALLS+((0x110, 500, 9),))
+        self.assertEqual(vm.objects[C][1]['loadAction'], 1)
+        self.assertEqual(vm.objects[Z][1]['slice'], 3)
+        self.assertIsNone(vm.native_gate.attachment_context)
+        # No previous class lookup or writable selector may bypass a guest IMP.
+        vm, _ = attachment_fixture()
+        vm.objc.classes[DEPTH] = 500
+        vm.objc._implementations[500, 'setLoadAction:'] = CODE+64
+        self.assertEqual(send_attachments(vm, ((RP, Z_GET), (Z, LOAD, 1)), 3), 3*(Z+Z+7))
+        self.assertEqual(vm.objects[Z][1]['loadAction'], 0)
+        self.assertEqual(vm.native_gate.attachment_calls, 0)
+
+    def test_attachment_uses_only_immutable_selectors_and_live_attachment_tokens(self):
+        vm, _ = attachment_fixture()
+        vm.uc.mem_write(LEFT, b'setLoadAction:\0')
+        send_attachments(vm, ((RP, Z_GET), (Z, LEFT, 2)))
+        self.assertEqual(vm.objects[Z][1]['loadAction'], 2)
+        vm.uc.mem_write(LEFT, b'setStoreAction:\0')
+        send_attachments(vm, ((RP, Z_GET), (Z, LEFT, 3)))
+        self.assertEqual(vm.objects[Z][1]['storeAction'], 3)
+        vm.native_gate.forget(Z)
+        send_attachments(vm, ATTACHMENT_CALLS[:8])
+        self.assertEqual(vm.native_gate.attachment_calls, 0)
+        self.assertEqual(vm.objects[Z][1]['loadAction'], 1)
+
+    def test_attachment_does_not_copy_stencil_actions_to_color(self):
+        vm, _ = attachment_fixture()
+        vm.kit.message = lambda p, op, *args: 157
+        self.assertEqual(send_attachments(vm, ((RP, S_GET), (S, CLEAR_S, 2),
+                                               (C, LOAD, 1), (C, CLEAR_S, 3))), S+157)
+        self.assertEqual(vm.objects[S][1]['clearStencil'], 2)
+        self.assertNotIn('clearStencil', vm.objects[C][1])
+
     def test_standard_pass_and_attachment_selectors(self):
         from encoder_abi import PASS, COLOR, DEPTH, STENCIL
         for native in (False, True):

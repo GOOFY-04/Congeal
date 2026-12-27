@@ -89,6 +89,8 @@ def phase_counts(summary, worker):
         keys += ('batchedRenderBindings',)
     if any('batchedRenderStates' in mark for mark in (start, first, end, worker)):
         keys += ('batchedRenderStates',)
+    if any('batchedAttachmentCalls' in mark for mark in (start, first, end, worker)):
+        keys += ('batchedAttachmentCalls',)
     if any('drawableReadbackNanoseconds' in mark for mark in (start, first, end, worker)):
         keys += ('drawableReadbackNanoseconds',)
     extra = ('batchedComputeDispatches', 'batchedComputeBarriers')
@@ -169,6 +171,7 @@ class Evidence:
                     guestBlockVisits=vm.extension.threads.block_visits,
                     batchedRenderBindings=gate.render_bindings if gate else 0,
                     batchedRenderStates=gate.render_states if gate else 0,
+                    batchedAttachmentCalls=gate.attachment_calls if gate else 0,
                     reusedBindingChecks=gate.reused_bindings if gate else 0,
                     batchedComputeBindings=gate.binding_calls if gate else 0,
                     batchedComputeDispatches=gate.dispatch_calls if gate else 0,

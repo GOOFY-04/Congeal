@@ -67,6 +67,15 @@ typedef struct {
     BindingRecord records[MAX_BINDINGS];
 } BindingRun;
 
+// Only immutable selector identities and host-checked attachment tokens.
+// An ordinary send handles texture ownership and all floating-point state.
+enum { ATTACH_SETTERS = 5, MAX_ATTACHMENT = 32 };
+typedef struct {
+    uint64_t parent, getter, child, setters[ATTACH_SETTERS], values[MAX_ATTACHMENT];
+    uint32_t index, used;
+    uint8_t codes[MAX_ATTACHMENT];
+} AttachmentRun;
+
 typedef struct {
     int (*read)(void *, int, void *);
     int (*write)(void *, int, const void *);
@@ -87,12 +96,14 @@ typedef struct {
     Arena *arena;
     uint64_t *arc_return;
     uint64_t inline_stores, inline_dispatches, inline_barriers;
+    AttachmentRun *attachment;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
 _Static_assert(sizeof(BindingRun) == 17440, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
-_Static_assert(sizeof(Gate) == 232 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
+_Static_assert(sizeof(Gate) == 240 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256 };
@@ -118,7 +129,8 @@ static int arc_return(Gate *gate, Entry *entry, uint64_t value)
 {
     Ownership *state = gate->ownership;
     if (!state || !gate->arc_return || !gate->draws || gate->draws->limit ||
-        (gate->bindings && gate->bindings->limit) || !owner(state, value))
+        (gate->bindings && gate->bindings->limit) || (gate->attachment && gate->attachment->child) ||
+        !owner(state, value))
         return 0;
     if (*gate->arc_return) {
         if (entry->kind != NIL_ARC || entry->reg != 2 || *gate->arc_return != value)
@@ -220,6 +232,31 @@ static int append_draw(DrawRun *run, uint32_t index, const uint64_t *args)
         run->dense = 0;
     run->previous = offset;
     run->offsets[run->used++] = offset;
+    return 1;
+}
+
+// Preserve all registers on a miss. Slot zero denotes a repeated getter.
+static int append_attachment(AttachmentRun *run, uint32_t index, const uint64_t *args, uint64_t *result)
+{
+    if (!run || !run->child || index != run->index || !args[1] || run->used >= MAX_ATTACHMENT)
+        return 0;
+    uint32_t n = run->used;
+    if (args[0] == run->child) {
+        unsigned i = 0;
+        while (i < ATTACH_SETTERS && args[1] != run->setters[i])
+            ++i;
+        if (i == ATTACH_SETTERS)
+            return 0;
+        run->values[n] = i == 4 ? args[2] & 255 : args[2];
+        run->codes[n] = (uint8_t)(1 + i);
+        *result = 0;
+    } else if (run->parent && args[0] == run->parent && args[1] == run->getter) {
+        run->codes[n] = 0;
+        *result = run->child;
+    } else {
+        return 0;
+    }
+    run->used = n + 1;
     return 1;
 }
 
@@ -470,6 +507,9 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     }
     if (entry->kind == SERVICE && (append_draw(gate->draws, index, x) || append_binding(NULL, gate, index, x, NULL))) {
         x[0] = 0;
+    } else if (entry->kind == SERVICE) {
+        if (!append_attachment(gate->attachment, index, x, x))
+            return 0;
     } else if (entry->kind != NIL_ARC || !count_arc(gate, entry, x)) {
         return 0;
     }
@@ -504,9 +544,10 @@ static int service_import(void *uc, Gate *gate, uint32_t index)
     }
     if (gate->batch(uc, ids, values, 8))
         return 0;
-    if (append_draw(gate->draws, index, gate->args) || append_binding(uc, gate, index, gate->args, NULL)) {
-        uint64_t zero = 0;
-        if (gate->write(uc, gate->x0, &zero))
+    uint64_t output = 0;
+    if (append_draw(gate->draws, index, gate->args) || append_binding(uc, gate, index, gate->args, NULL) ||
+        append_attachment(gate->attachment, index, gate->args, &output)) {
+        if (gate->write(uc, gate->x0, &output))
             gate->fallback(uc, UINT32_MAX);
         return 1;
     }

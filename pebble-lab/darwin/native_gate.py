@@ -169,6 +169,18 @@ class NativeResource:
             self.slot = None
 
 
+ATTACH_SETTERS = ('setLevel:', 'setSlice:', 'setLoadAction:', 'setStoreAction:', 'setClearStencil:')
+ATTACH_FIELDS = ('level', 'slice', 'loadAction', 'storeAction', 'clearStencil')
+ATTACH_KINDS = ('MTLRenderPassColorAttachmentDescriptor', 'MTLRenderPassDepthAttachmentDescriptor',
+                'MTLRenderPassStencilAttachmentDescriptor')
+ATTACH_SLOTS = 32
+
+
+class AttachmentRun(ct.Structure):
+    _fields_ = [('parent', Q), ('getter', Q), ('child', Q), ('setters', Q * len(ATTACH_SETTERS)),
+                ('values', Q * ATTACH_SLOTS), ('index', U), ('used', U), ('codes', ct.c_ubyte * ATTACH_SLOTS)]
+
+
 class Gate(ct.Structure):
     _fields_ = [('read', P), ('write', P), ('fallback', P), ('unary', P),
                 ('entries', ct.POINTER(Entry)), ('gate', Q), ('result', Q),
@@ -176,14 +188,16 @@ class Gate(ct.Structure):
                 ('batch', P), ('service', P), ('args', Q * 8), ('write_result', I),
                 ('draws', ct.POINTER(DrawRun)), ('inline_calls', Q), ('ownership', ct.POINTER(Ownership)),
                 ('bindings', ct.POINTER(BindingRun)), ('arena', P), ('arc_return', ct.POINTER(Q)),
-                ('inline_stores', Q), ('inline_dispatches', Q), ('inline_barriers', Q)]
+                ('inline_stores', Q), ('inline_dispatches', Q), ('inline_barriers', Q),
+                ('attachment', ct.POINTER(AttachmentRun))]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(Gate) == 232 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
+                and ct.sizeof(Gate) == 240 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
+                and ct.sizeof(AttachmentRun) == 360
                 and ct.sizeof(BindingRun) == 17440,
                 'native import ABI mismatch')
         self.vm = vm
@@ -199,6 +213,10 @@ class NativeGate:
         self.draw_context = self.message_index = None
         self.draws = DrawRun()
         self.bindings = BindingRun()
+        self.attachment = AttachmentRun()
+        self.attachment_calls = 0
+        self.attachment_context = None
+        self.attachment_selectors = None
         self.binding_context = self.slot_owner = None
         self.reused_bindings = 0
         self.binding_epoch = self.binding_calls = self.dispatch_calls = self.barrier_calls = 0
@@ -272,6 +290,7 @@ class NativeGate:
             self.ownership.store = ct.cast(uclib.uc_mem_write, P)
             self.state.ownership = ct.pointer(self.ownership)
             self.state.bindings = ct.pointer(self.bindings)
+            self.state.attachment = ct.pointer(self.attachment)
         hook = ct.c_size_t()
         err = uclib.uc_hook_add(vm.uc._uch, ct.byref(hook), u.UC_HOOK_INTR,
                                ct.cast(self.dll.import_trap, P), ct.byref(self.state), 1, 0)
@@ -495,6 +514,56 @@ class NativeGate:
                 record.a = buffers[token]['handle']
         state['records'].extend(rows)
 
+    def capture_attachment(self, receiver, op, child):
+        """A checked host send can start a bounded run on just one attachment."""
+        vm, index = self.vm, self.message_index
+        if (index is None or not self.ownership or vm.callbacks.deallocators or not vm.objc.registered
+                or not child or receiver != self.state.args[0] or child in vm.objc.records):
+            return
+        obj = vm.objects.get(child)
+        if (type(obj) is not NativeResource or obj.slot is None or obj.kind not in ATTACH_KINDS
+                or obj.kind in vm.objc.classes or type(obj.data) is not dict):
+            return
+        # Method tables and the canonical, read-only selector names are
+        # frozen at ObjC registration. Never cache a writable selector.
+        frozen = vm.objc._selector_names
+        selector = self.state.args[1]
+        if frozen.get(selector) != op:
+            return
+        run = self.attachment
+        if self.attachment_selectors is None:
+            names = {name: ptr for ptr, name in frozen.items() if name in ATTACH_SETTERS}
+            self.attachment_selectors = tuple(names.get(name, 0) for name in ATTACH_SETTERS)
+            run.setters[:] = self.attachment_selectors
+        run.setters[-1] = self.attachment_selectors[-1] if obj.kind == ATTACH_KINDS[-1] else 0
+        # A repeated getter returns the exact value of this checked send.
+        # Do not infer a parent from a setter or a previous descriptor.
+        parent = receiver if receiver != child else 0
+        run.index, run.parent, run.getter, run.child = index, parent, selector, child
+        self.attachment_context = obj.data, child, parent, op
+
+    def _flush_attachments(self):
+        values, child, parent, getter = self.attachment_context
+        self.attachment_context = None
+        run = self.attachment
+        count = run.used
+        run.child = run.used = 0
+        if not count:
+            return
+        vm = self.vm
+        self.attachment_calls += count
+        self.objc_calls += count
+        vm.events['objc_msgSend'] += count
+        for code, value in zip(run.codes[:count], run.values[:count]):
+            if code:
+                values[ATTACH_FIELDS[code-1]] = value
+                receiver, name = child, ATTACH_SETTERS[code-1]
+            else:
+                receiver, name = parent, getter
+            vm.events['msg.'+name] += 1
+            vm.last_selectors.append(name)
+            vm.recent.append('msg '+name+' '+hex(receiver))
+
     def _messages(self, state, op, count):
         vm = self.vm
         vm.events['objc_msgSend'] += count
@@ -537,6 +606,8 @@ class NativeGate:
             self._flush_draws()
         elif self.binding_context:
             self._flush_bindings()
+        elif self.attachment_context:
+            self._flush_attachments()
         if number == 0xffffffff:
             raise RuntimeError('failed to write an ARM64 import result')
         self.state.enabled = 0
@@ -549,6 +620,8 @@ class NativeGate:
             self._flush_draws()
         elif self.binding_context:
             self._flush_bindings()
+        elif self.attachment_context:
+            self._flush_attachments()
         try:
             self.state.result = self.handlers[index](value)
         except Exception:
@@ -569,6 +642,8 @@ class NativeGate:
             self._flush_draws()
         elif self.binding_context:
             self._flush_bindings()
+        elif self.attachment_context:
+            self._flush_attachments()
         name, swift = self.services[index]
         vm.events[name] += 1
         if swift:
@@ -627,6 +702,8 @@ class NativeGate:
             self._flush_draws()
         elif self.binding_context:
             self._flush_bindings()
+        elif self.attachment_context:
+            self._flush_attachments()
         if self.ownership is not None:
             totals = self.all_arc_counts()
             for name, n, old in zip(('objc_retain', 'objc_release', 'objc_storeStrong',

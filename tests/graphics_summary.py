@@ -105,6 +105,9 @@ def measured(row):
                     ('batchedComputeBindings', 'batchedRenderBindings', 'batchedRenderStates', 'batchedComputeDispatches'))
         check(0 <= counts.get('firstFrameReusedBindingChecks', -1) <= counts.get('reusedBindingChecks', -1)
               <= min(limit, row.get('reusedBindingChecks', -1)), 'invalid resource reuse count')
+    if 'batchedAttachmentCalls' in counts or 'batchedAttachmentCalls' in row:
+        check(0 <= counts.get('firstFrameBatchedAttachmentCalls', -1) <= counts.get('batchedAttachmentCalls', -1)
+              <= row.get('batchedAttachmentCalls', -1), 'invalid attachment count')
     if 'batchedRenderStates' in counts or 'batchedRenderStates' in row:
         check(0 <= counts.get('firstFrameBatchedRenderStates', -1) <= counts.get('batchedRenderStates', -1)
               <= row.get('batchedRenderStates', -1), 'invalid render state count')
@@ -172,6 +175,7 @@ def summarize(summary, execution, work, description, revision):
         (process, 'presents nativeAllocatorCalls nativeObjCCalls nativeNilArcCalls computePipelines textureViews '
                   'inlineStrongStores inlineComputeDispatches inlineComputeBarriers '
                   'inlineImportCalls nativeResourceCalls nativeStrongStores batchedComputeBindings batchedRenderBindings batchedRenderStates '
+                  'batchedAttachmentCalls '
                   'batchedComputeDispatches batchedComputeBarriers reusedBindingChecks directAllocatorCalls inlineAllocatorCalls '
                   'pipelineFailures acceptedLibraries mslRequests mslVersions versionFallbacks')):
         row.update({key: src[key] for key in fields.split() if key in src})

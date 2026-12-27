@@ -1341,6 +1341,8 @@ class EncoderABI:
             value['renderTargetArrayLength'] = args[0]
             return 0
         if kind == PASS and value and op in ('colorAttachments','depthAttachment','stencilAttachment') and op in value:
+            if op != 'colorAttachments' and (gate := getattr(self.vm, 'native_gate', None)):
+                gate.capture_attachment(p, op, value[op])
             return value[op]
         if kind == COLOR + 'Array' and op == 'objectAtIndexedSubscript:':
             require(0 <= args[0] < 8, 'invalid render attachment')
@@ -1369,6 +1371,8 @@ class EncoderABI:
                 field = op[3].lower() + op[4:-1]
                 require(field not in ('depthPlane', 'resolveDepthPlane') or args[0] == 0, '3D attachments unsupported')
                 value[field] = args[0]
+                if gate := getattr(self.vm, 'native_gate', None):
+                    gate.capture_attachment(p, op, p)
                 return 0
             if kind==COLOR and op=='clearColor':return self.vm.kit._return_doubles(*value[op])
             if kind==DEPTH and op=='clearDepth':return self.vm.kit._return_doubles(value[op])
@@ -1387,6 +1391,8 @@ class EncoderABI:
                     vm.objc.owned_arrays[p] = held
                 for child in old:
                     vm.ref(child, -1)
+                if gate := getattr(vm, 'native_gate', None):
+                    gate.capture_attachment(p, op, p)
                 return 0
             if kind == DEPTH and op == 'setClearDepth:':
                 value['clearDepth'] = self.vm.kit._doubles(1)[0]
@@ -1398,6 +1404,8 @@ class EncoderABI:
                 return 0
             if op in ('setLoadAction:', 'setStoreAction:'):
                 value['loadAction' if op == 'setLoadAction:' else 'storeAction'] = args[0]
+                if gate := getattr(self.vm, 'native_gate', None):
+                    gate.capture_attachment(p, op, p)
                 return 0
             if op in ('texture', 'loadAction', 'storeAction'):
                 return value[op]
