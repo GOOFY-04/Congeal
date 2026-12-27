@@ -56,6 +56,31 @@ class SceneEvidence(unittest.TestCase):
             self.assertTrue(args.no_libcxx)
             self.assertEqual((args.buffer_mib, args.texture_handles), (5120, 16384))
 
+    def test_render_capture_keeps_requested_versions(self):
+        from unittest.mock import patch
+        opts = SimpleNamespace(app=Path('Demo.app'), gpu='4060', native_imports=True, backend=None,
+                               timeout=3000, progress=30, prefer_performance_cores=True, profile_blocks=False,
+                               capture_msl=Path('requests'), engine=Path('engine'))
+        cmd = command(opts, Path('run.json'))
+        args = parser().parse_args(cmd[:cmd.index('--')])
+        self.assertEqual(args.capture_msl, opts.capture_msl.resolve())
+        self.assertEqual(args.engine, opts.engine.resolve())
+        self.assertTrue(args.msl23)
+        worker = dict(distinctSources=244, mslVersions={'1.2': 4, '2.3': 290}, versionFallbacks=290)
+        rows = {(i,): (dict(version='1.2' if i < 4 else '3.0', fastMath=True, definitions=[]), b'x')
+                for i in range(244)}
+        meta = dict(sources=244, bytes=244, requests=244, sha256='0'*64)
+        with patch('metal_requests.read_requests', return_value=(rows, range(44))):
+            check_shaders(opts, dict(metalCapture=meta), worker)
+            rows[(4,)][0]['version'] = '2.3'
+            with self.assertRaises(ValueError):
+                check_shaders(opts, dict(metalCapture=meta), worker)
+        with self.assertRaises(ValueError):
+            check_shaders(opts, {}, worker)
+        opts.metal_manifest, opts.manifest_sha256 = Path('trusted.json'), 'a'*64
+        with self.assertRaises(ValueError):
+            command(opts, Path('run.json'))
+
     def test_exact_render_manifest(self):
         from unittest.mock import patch
         opts = SimpleNamespace(app=Path('Demo.app'), gpu='4060', native_imports=True, backend=None,

@@ -778,6 +778,31 @@ To recheck a local result without running the app again, use the same paths, nat
 python -I -B tests/general_graphics.py --app '.\GravityMark_1.89.app' --native-imports --save target/gravitymark/general --verify-only
 ```
 
+### GravityMark with the requested MSL versions
+
+For the unmodified ARM64 release, the Windows compiler can gather shader requests in one local run with a 2.3 ceiling. The private index keeps the versions the guest requested **before** that ceiling was applied. Congeal records cross-library render pairs when the app creates pipelines. This release supplied 244 distinct sources and 44 render pairs. It requested MSL 3.0 on 290 calls and 1.2 on four. The exact run requires 294 manifest hits, zero disk hits, zero misses and zero version fallbacks. Missing libraries or an incomplete pass fail verification.
+
+Run the capture only if you have permission to store these shaders. Use fresh output directories. Select a trusted CPU engine with `--engine` if available, or omit it and the performance core flag to use defaults.
+
+```powershell
+$common = @('--app', '.\GravityMark_1.89.app', '--gpu', '4060', '--native-imports', '--prefer-performance-cores', '--engine', 'target/guest-engine/vectors')
+python -I -B tests/general_graphics.py @common --capture-msl target/gm-sources --save target/gm-capture
+if ($LASTEXITCODE) { throw 'Capture failed' }
+$index = (Get-Content -Raw target/gm-capture/execution.json | ConvertFrom-Json).metalCapture
+```
+
+Review the private capture. **The next command sends shader sources and compilation options to a Mac.** Use it only with permission and a [trusted compiler host](#building-with-the-system-metal-compiler). The application and all benchmark execution remain on Windows. A Mac with the capture already present can build with `--local` instead. Keep the generated libraries private.
+
+```powershell
+$result = python -I -B tools/compile_archive.py target/gm-sources/requests.json --sha256 $index.sha256 --host metal-reference --out target/gm-libraries --timeout 900
+if ($LASTEXITCODE) { throw 'Compilation failed' }
+$pin = ($result | ConvertFrom-Json).sha256
+$replay = @('--metal-manifest', 'target/gm-libraries/manifest.json', '--manifest-sha256', $pin, '--save', 'target/gm-exact')
+python -I -B tests/general_graphics.py @common @replay
+if ($LASTEXITCODE) { throw 'Benchmark failed' }
+python -I -B tests/general_graphics.py @common @replay --verify-only
+```
+
 ## Independent smoke test
 
 The event test signals a value above 32 bits, then submits a lower value on another queue and waits for the earlier value. The storage test independently checks the 1024 × 512 RGBA8Uint result with a 4096-byte pitch. This uses the same layout and storage mismatch observed in a 7.1.2 Path Tracer run.

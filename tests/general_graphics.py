@@ -156,6 +156,10 @@ def shader_args(opts):
     manifest = getattr(opts, 'metal_manifest', None)
     digest = getattr(opts, 'manifest_sha256', None)
     check(bool(manifest) == bool(digest), 'provide a Metal manifest and SHA-256 together')
+    capture = getattr(opts, 'capture_msl', None)
+    check(not (manifest and capture), 'capture and manifest replay must be separate runs')
+    if capture:
+        return ['--msl23', '--capture-msl', str(capture.resolve())]
     if manifest:
         return ['--metal-manifest', str(manifest.resolve()), '--manifest-sha256', digest.lower()]
     return ['--msl23']
@@ -164,7 +168,21 @@ def shader_args(opts):
 def check_shaders(opts, execution, worker):
     """Reject a silent downgrade or accidental cache hit in a strict run."""
     flags = shader_args(opts)
-    if flags == ['--msl23']:
+    capture = getattr(opts, 'capture_msl', None)
+    check(('metalCapture' in execution) == bool(capture), 'unexpected shader capture setting')
+    if capture:
+        from metal_requests import read_requests
+        from collections import Counter
+        meta = execution['metalCapture']
+        requests, pairs = read_requests(capture/'requests.json', meta['sha256'], include_links=True)
+        sources = {k[0]: src for k, (_, src) in requests.items()}
+        modes = Counter((item['version'], item['fastMath'], len(item['definitions']))
+                        for item, _ in requests.values())
+        check(meta['sources'] == len(sources) == worker['distinctSources'] == 244
+              and meta['requests'] == len(requests) == 244 and meta['bytes'] == sum(map(len, sources.values()))
+              and modes == {('1.2', True, 0): 4, ('3.0', True, 0): 240}
+              and len(pairs) == 44, 'unexpected source requests or render pairs')
+    if flags[0] == '--msl23':
         check('metalManifestSha256' not in execution and not worker.get('manifestHits')
               and worker['versionFallbacks'] == worker['mslVersions'].get('2.3', 0) > 0,
               'expected explicit MSL 2.3 compatibility mode')
@@ -181,10 +199,12 @@ def check_shaders(opts, execution, worker):
 
 
 def command(opts, report):
+    engine = getattr(opts, 'engine', None)
     return ['run', '--entry', 'MacOS/GravityMark', '--no-libcxx', '--gpu', opts.gpu,
             *shader_args(opts), '--buffer-mib', '5120', '--texture-handles', '16384', '--quiet',
             '--timeout', str(opts.timeout), '--progress', str(opts.progress),
             *(['--native-imports'] if opts.native_imports else []),
+            *(['--engine', str(engine.resolve())] if engine else []),
             *(['--prefer-performance-cores'] if opts.prefer_performance_cores else []),
             *(['--profile-blocks'] if opts.profile_blocks else []),
             *(['--backend', str(opts.backend.resolve())] if opts.backend else []),
@@ -223,6 +243,9 @@ def verify_saved(opts):
           and worker['pipelineFailures'] == 0 and worker['computePipelines'] and worker['textureViews'],
           'wrong Metal bridge or ARM64 program')
     check_shaders(opts, execution, worker)
+    if getattr(opts, 'engine', None):
+        check(execution.get('engineSha256') == hashlib.sha256((opts.engine/'unicorn.dll').read_bytes()).hexdigest(),
+              'engine directory does not match report')
     for key, path in (('backendSha256', opts.backend or BACKEND),
                       ('engineSha256', opts.engine_dll), ('nativeImportsSha256', opts.native_bridge)):
         if path is not None:
@@ -330,11 +353,13 @@ if __name__ == '__main__':
     parser.add_argument('--app', type=Path, default=OUT/'GravityMark Installer/GravityMark_1.89.app')
     parser.add_argument('--save', type=Path, required=True)
     parser.add_argument('--gpu', default='4060')
+    parser.add_argument('--capture-msl', type=Path, help='collect original shader requests in a new private directory')
     parser.add_argument('--metal-manifest', type=Path, help='use exact guest MSL versions via trusted libraries')
     parser.add_argument('--manifest-sha256')
     parser.add_argument('--backend', type=Path, help='trusted Congeal Vulkan DLL')
     parser.add_argument('--verify-only', action='store_true', help='check a saved run without starting a guest')
     parser.add_argument('--check-published', action='store_true', help='also match the published aggregate for this run')
+    parser.add_argument('--engine', type=Path, help='select and verify an alternate trusted CPU engine directory')
     parser.add_argument('--engine-dll', type=Path, help='verify the CPU engine digest after execution')
     parser.add_argument('--native-bridge', type=Path, help='verify the import helper digest after execution')
     parser.add_argument('--native-imports', action='store_true')
