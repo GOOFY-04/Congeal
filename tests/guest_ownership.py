@@ -174,8 +174,101 @@ class ResourceCases(unittest.TestCase):
             self.assertEqual(vm.events['objc_retainAutoreleasedReturnValue'], 2*n)
             self.assertEqual(vm.events['objc_release'], 2*n)
             if native:
-                self.assertEqual(vm.native_gate.all_arc_counts(), (0, n, 0, n))
+                self.assertEqual(vm.native_gate.all_arc_counts(), (0, n, 0, n, 0, n))
                 self.assertEqual(host_counters(vm)['nativeObjCCalls'], vm.native_gate.objc_calls)
+
+    def test_return_pairs_in_one_slice(self):
+        from unicorn.arm64_const import UC_ARM64_REG_X19 as X19
+        for native in (False, True):
+            vm = resources(native)
+            calls = 4096
+            # Keep the returned token in x0. Alternate offer and claim
+            # without a scheduler or Python service between the imports.
+            vm.code(512, 0xD63F0260, 0xD63F0280, 0xF10006B5, 0x54FFFFA1, 0xD65F02C0)
+            vm.uc.reg_write_batch([(X0, BUF), (X19, vm.stubs['_objc_autoreleaseReturnValue']),
+                                   (X19+1, vm.stubs['_objc_retainAutoreleasedReturnValue']),
+                                   (X19+2, calls), (X19+3, RETURN)])
+            vm.scheduler.run(CODE+512, RETURN, 3_000_000)
+            self.assertEqual(vm.uc.reg_read(X0), BUF)
+            self.assertEqual(vm.objects[BUF][2], 1)
+            self.assertEqual(vm.scheduler.current.pending_return, 0)
+            self.assertEqual(vm.events['objc_autoreleaseReturnValue'], calls)
+            self.assertEqual(vm.events['objc_retainAutoreleasedReturnValue'], calls)
+            if native:
+                gate = vm.native_gate
+                self.assertEqual(gate.all_arc_counts(), (0, 0, 0, 0, calls, calls))
+                self.assertEqual(gate.state.inline_calls, 2*calls if gate.inline else 0)
+                self.assertEqual(host_counters(vm)['nativeObjCCalls'], 2*calls)
+                self.assertEqual(gate.nil_arc_calls, 0)
+            invoke(vm, 'release', BUF)
+            self.assertEqual(vm.drop, [BUF])
+
+    def test_return_claim_lifetime_miss_and_pool(self):
+        offer, claim = 'autoreleaseReturnValue', 'retainAutoreleasedReturnValue'
+        guests = [resources(b) for b in (False, True)]
+        for vm in guests:
+            thread = vm.scheduler.current
+            self.assertEqual(invoke(vm, offer, BUF), BUF)
+            self.assertEqual(thread.pending_return, BUF)
+            # Mismatch consumes the pending token and retains the other one.
+            self.assertEqual(invoke(vm, claim, TEX), TEX)
+            self.assertEqual((thread.pending_return, vm.objects[TEX][2]), (0, 2))
+            invoke(vm, offer, BUF)
+            invoke(vm, 'release', 0)
+            self.assertEqual(thread.pending_return, 0)
+            invoke(vm, claim, BUF)
+            self.assertEqual(vm.objects[BUF][2], 2)
+            invoke(vm, offer, BUF)
+            invoke(vm, offer, TEX)
+            self.assertEqual(thread.pending_return, TEX)
+            invoke(vm, claim, TEX)
+            self.assertEqual((thread.pending_return, vm.objects[TEX][2]), (0, 2))
+            vm.pools.append((123, []))
+            invoke(vm, offer, BUF)
+            self.assertEqual(thread.pending_return, 0)
+            invoke(vm, claim, BUF)
+            self.assertEqual(vm.objects[BUF][2], 3)
+            self.assertEqual(vm.pools.pop(), (123, [BUF]))
+            vm.ref(BUF, -1)
+            # A same-slot collision must not claim a different object.
+            vm.next_id = BUF + (ARC_SLOTS << 4)
+            other = vm.obj('MTLTexture', {})
+            invoke(vm, offer, BUF)
+            invoke(vm, claim, other)
+            self.assertEqual((thread.pending_return, vm.objects[other][2]), (0, 2))
+            invoke(vm, offer, other)
+            invoke(vm, claim, other)
+            self.assertEqual((thread.pending_return, vm.objects[other][2]), (0, 2))
+        self.assertEqual(guests[0].events, guests[1].events)
+        self.assertEqual(guests[1].native_gate.all_arc_counts()[4:], (4, 1))
+
+    def test_return_claim_switches_thread_cells(self):
+        from threads import Thread
+        vm = resources()
+        gate = vm.native_gate
+        main = vm.scheduler.main
+        worker = Thread(2, STACK, 4096, 0)
+
+        # Execute isolated slices at two distinct context boundaries.
+        def step(thread, name, token):
+            vm.scheduler.current = thread
+            vm.pools = thread.pools
+            vm.uc.reg_write_batch([(X0, token), (LR, RETURN)])
+            gate.begin_slice()
+            try:
+                vm.uc.emu_start(vm.stubs['_objc_'+name], RETURN)
+            finally:
+                gate.collect()
+            self.assertEqual(vm.uc.reg_read(X0), token)
+
+        step(main, 'autoreleaseReturnValue', BUF)
+        step(worker, 'autoreleaseReturnValue', TEX)
+        self.assertEqual((main.pending_return, worker.pending_return), (BUF, TEX))
+        step(main, 'retainAutoreleasedReturnValue', BUF)
+        self.assertEqual((main.pending_return, worker.pending_return), (0, TEX))
+        step(worker, 'retainAutoreleasedReturnValue', TEX)
+        self.assertEqual((main.pending_return, worker.pending_return), (0, 0))
+        self.assertEqual(gate.all_arc_counts(), (0, 0, 0, 0, 2, 2))
 
     def test_randomized_sequence(self):
         rng = random.Random(339)

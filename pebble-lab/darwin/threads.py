@@ -6,6 +6,7 @@ the entire guest. All stacks are disjoint with unmapped guard intervals.
 
 from collections import deque
 from dataclasses import dataclass, field
+import ctypes
 import struct
 import time
 import clocks
@@ -46,8 +47,19 @@ class Thread:
     local_blocks: dict = field(default_factory=dict)
     once_stack: list = field(default_factory=list)
     comparisons: list = field(default_factory=list)
-    pending_return: int = 0
+    # A cooperative thread can yield between returning a +1 object and its
+    # caller claiming it. The import gate borrows only the running thread's
+    # cell for one slice. Python and translated calls observe the same value.
+    _arc_return: object = field(default_factory=ctypes.c_uint64, init=False, repr=False, compare=False)
     service_queue: object = None
+
+    @property
+    def pending_return(self):
+        return self._arc_return.value
+
+    @pending_return.setter
+    def pending_return(self, value):
+        self._arc_return.value = value
 
 
 class Threads:

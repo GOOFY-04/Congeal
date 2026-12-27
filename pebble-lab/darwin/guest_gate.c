@@ -33,7 +33,7 @@ typedef struct {
 } Owner;
 typedef struct {
     Owner slots[ARC_SLOTS];
-    uint64_t retains, releases, stores, autoreleased;
+    uint64_t retains, releases, stores, autoreleased, offered, claimed;
     uint64_t heap, heap_size, stack, stack_size;
     int (*load)(void *, uint64_t, void *, uint64_t);
     int (*store)(void *, uint64_t, const void *, uint64_t);
@@ -73,14 +73,16 @@ typedef struct {
     Ownership *ownership;
     BindingRun *bindings;
     Arena *arena;
+    uint64_t *arc_return;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16464, "draw run ABI mismatch");
 _Static_assert(sizeof(BindingRun) == 5568, "binding run ABI mismatch");
-_Static_assert(sizeof(Ownership) == 917584, "Metal ownership ABI mismatch");
-_Static_assert(sizeof(Gate) == 200 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
+_Static_assert(sizeof(Gate) == 208 && sizeof(Entry) == 24, "native import ABI mismatch");
 
-enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128 };
+enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
+       ARC_OFFER = 256 };
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -88,6 +90,29 @@ static Owner *owner(Ownership *state, uint64_t token)
         return NULL;
     Owner *slot = state->slots + ((token >> 4) & (ARC_SLOTS - 1));
     return slot->token == token && slot->refs ? slot : NULL;
+}
+
+// In CLI code without a pool, a +1 result can pass to the caller unchanged.
+// A mismatch must go through the original trap to abandon or consume it.
+// Neither half dereferences a guest pointer or changes the object count.
+static int arc_return(Gate *gate, Entry *entry, uint64_t value)
+{
+    Ownership *state = gate->ownership;
+    if (!state || !gate->arc_return || !gate->draws || gate->draws->limit ||
+        (gate->bindings && gate->bindings->limit) || !owner(state, value))
+        return 0;
+    if (*gate->arc_return) {
+        if (entry->kind != NIL_ARC || entry->reg != 2 || *gate->arc_return != value)
+            return 0;
+        *gate->arc_return = 0;
+        ++state->claimed;
+    } else {
+        if (entry->kind != ARC_OFFER)
+            return 0;
+        *gate->arc_return = value;
+        ++state->offered;
+    }
+    return 1;
 }
 
 // The import result is the original pointer for retain, zero for release.
@@ -346,6 +371,12 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     if (!gate->enabled || index >= gate->count || !gate->draws)
         return 0;
     Entry *entry = gate->entries + index;
+    if ((gate->arc_return && *gate->arc_return) || entry->kind == ARC_OFFER) {
+        if (!arc_return(gate, entry, x[0]))
+            return 0;
+        ++gate->inline_calls;
+        return 1;
+    }
     if (entry->kind == UNARY && arena_import(gate, entry, x)) {
         ++gate->arena->inlined;
         return 1;
@@ -457,6 +488,14 @@ __declspec(dllexport) void import_trap(void *uc, uint32_t number, Gate *gate)
         uint64_t index = offset >> 3;
         if (!(offset & 7) && index < gate->count) {
             Entry *entry = gate->entries + index;
+            if ((gate->arc_return && *gate->arc_return) || entry->kind == ARC_OFFER) {
+                if (!gate->read(uc, gate->x0, &arg) && arc_return(gate, entry, arg))
+                    return;
+                if (gate->arc_return && *gate->arc_return) {
+                    gate->fallback(uc, number);
+                    return;
+                }
+            }
             if (entry->kind == STORE && store_strong(uc, gate))
                 return;
             if (entry->kind == NIL_ARC && !gate->read(uc, gate->x0, &arg)) {
@@ -467,7 +506,7 @@ __declspec(dllexport) void import_trap(void *uc, uint32_t number, Gate *gate)
                     return;
                 }
             }
-            if ((entry->kind == SERVICE || entry->kind == NIL_ARC) &&
+            if ((entry->kind == SERVICE || entry->kind == NIL_ARC || entry->kind == ARC_OFFER) &&
                 service_import(uc, gate, (uint32_t)index))
                 return;
             if (entry->kind == HASH && swift_hash(uc, gate, entry)) {

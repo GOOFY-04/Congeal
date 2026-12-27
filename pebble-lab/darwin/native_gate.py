@@ -14,6 +14,7 @@ from slice_clock import build
 
 P, Q, U, I = ct.c_void_p, ct.c_uint64, ct.c_uint32, ct.c_int
 SINGLE, BINARY, MATH, UNARY, SERVICE, HASH, NIL_ARC, STORE = 1, 2, 4, 8, 16, 32, 64, 128
+ARC_OFFER = 256
 # Restrict direct Swift exports to scalar arguments. The raw-buffer
 # overload and all calls with guest object references stay in the VM.
 HASH_ARITY = {
@@ -98,6 +99,7 @@ class Owner(ct.Structure):
 
 class Ownership(ct.Structure):
     _fields_ = [('slots', Owner * ARC_SLOTS), ('retains', Q), ('releases', Q), ('stores', Q), ('autoreleased', Q),
+                ('offered', Q), ('claimed', Q),
                 ('heap', Q), ('heap_size', Q), ('stack', Q), ('stack_size', Q), ('load', P), ('store', P)]
 
     def bind(self, ptr, kind, data):
@@ -155,14 +157,14 @@ class Gate(ct.Structure):
                 ('count', U), ('pc', I), ('x0', I), ('enabled', I),
                 ('batch', P), ('service', P), ('args', Q * 8), ('write_result', I),
                 ('draws', ct.POINTER(DrawRun)), ('inline_calls', Q), ('ownership', ct.POINTER(Ownership)),
-                ('bindings', ct.POINTER(BindingRun)), ('arena', P)]
+                ('bindings', ct.POINTER(BindingRun)), ('arena', P), ('arc_return', ct.POINTER(Q))]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16464
-                and ct.sizeof(Gate) == 200 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917584
+                and ct.sizeof(Gate) == 208 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(BindingRun) == 5568,
                 'native import ABI mismatch')
         self.vm = vm
@@ -173,7 +175,8 @@ class NativeGate:
         self.math_calls = self.unary_calls = self.objc_calls = self.swift_calls = 0
         self.render_calls = self.render_bindings = self.nil_arc_calls = 0
         self.ownership = Ownership() if getattr(vm.extension, 'native_resource_refs', False) else None
-        self.collected_arc = (0, 0, 0, 0)
+        self.collected_arc = (0, 0, 0, 0, 0, 0)
+        self._return_cell = None
         self.draw_context = self.message_index = None
         self.draws = DrawRun()
         self.bindings = BindingRun()
@@ -210,14 +213,16 @@ class NativeGate:
             elif (name in OBJC_CALLS or name in SWIFT_CALLS) and name not in vm.extension.functions:
                 self.services[index] = name, name in SWIFT_CALLS
                 if name in ('objc_retain', 'objc_release', 'objc_retainAutoreleasedReturnValue'):
-                    # A pending ARC return disables the bridge until claimed
-                    # or abandoned, so a hit here is an ordinary retain.
+                    # Ordinary retains and matching return claims are distinct
+                    # operations. The latter must leave the count unchanged.
                     table[index].kind = NIL_ARC
                     table[index].reg = {'objc_retain': 1, 'objc_release': -1,
                                         'objc_retainAutoreleasedReturnValue': 2}[name]
                 else:
                     table[index].kind = SERVICE
-                    continue  # Always counted in _service, before the checked call.
+                    if self.ownership is not None and name == 'objc_autoreleaseReturnValue':
+                        table[index].kind = ARC_OFFER
+                    continue  # The checked service counts every slow call.
             elif name in vm.scalar_math.calls:
                 single, binary = parameters(name)
                 stem = name[:-1] if single else name
@@ -279,7 +284,9 @@ class NativeGate:
         return (state.retains, state.releases, state.stores) if state is not None else (0, 0, 0)
 
     def all_arc_counts(self):
-        return (*self.ownership_counts(), self.ownership.autoreleased if self.ownership is not None else 0)
+        s = self.ownership
+        return ((s.retains, s.releases, s.stores, s.autoreleased, s.offered, s.claimed)
+                if s is not None else (0, 0, 0, 0, 0, 0))
 
     def capture_draw(self, cmd, state, op, length, indexed):
         """Arm only from a successful checked indirect send, after guest IMP lookup."""
@@ -493,8 +500,16 @@ class NativeGate:
         if self.arena:
             # These dictionaries can only change in synchronous services.
             self.arena.state.can_free = not system.borrowed and not system.zone_allocations
+        thread = system.threads.current
+        if self.ownership is not None:
+            # A pool push or pop passes through Python, so we only need to
+            # rebind on pool transitions and when entering a new slice.
+            cell = thread._arc_return if getattr(system, 'arc_returns', False) and not self.vm.pools else None
+            if cell is not self._return_cell:
+                self._return_cell = cell
+                self.state.arc_return = ct.pointer(cell) if cell is not None else None
         self.state.enabled = int(getattr(system, 'fork_state', None) is None
-                                 and not system.threads.current.pending_return
+                                 and (not thread.pending_return or bool(self.state.arc_return))
                                  and not getattr(self.vm.callbacks, 'deallocators', None))
 
     def _fallback(self, uc, number):
@@ -595,6 +610,7 @@ class NativeGate:
         if self.ownership is not None:
             totals = self.all_arc_counts()
             for name, n, old in zip(('objc_retain', 'objc_release', 'objc_storeStrong',
+                                     'objc_retainAutoreleasedReturnValue', 'objc_autoreleaseReturnValue',
                                      'objc_retainAutoreleasedReturnValue'),
                                     totals, self.collected_arc, strict=True):
                 if n != old:
