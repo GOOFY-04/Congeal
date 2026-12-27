@@ -130,12 +130,29 @@ def run(opts):
             args += ['--native-imports']
         if opts.prefer_performance_cores:
             args += ['--prefer-performance-cores']
+        if opts.high_qos:
+            args += ['--high-qos']
         result = launch([*args, str(opts.app)])
         check(sha256(binary.read_bytes()).hexdigest() == EXECUTABLE, 'guest executable changed')
         check(report.is_file(), 'missing world report')
         data = json.loads(report.read_bytes())
         check(result == 0, 'guest stopped ' + str(data.get('stop', {}).get('operation')))
         process, = data['processes']
+        check(data['guestNetwork'] is False and data['backend'] == 'Vulkan'
+              and process['enteredMain'] and process['architecture'] == 'arm64'
+              and process['arm64Sha256'] == EXECUTABLE and process['nativeImports'] is opts.native_imports
+              and process['mslRequests'] == process['acceptedLibraries'] == 1
+              and not process['versionFallbacks'], 'wrong executable or Metal settings')
+        if opts.gpu and not opts.gpu.isdecimal():
+            check(opts.gpu.casefold() in process['device'].casefold(), 'unexpected GPU')
+        check(('highQoS' in data) == opts.high_qos
+              and data.get('cpuPlacement', {}).get('requested', False) is opts.prefer_performance_cores,
+              'unexpected CPU preferences')
+        if opts.engine:
+            check(sha256((opts.engine/'unicorn.dll').read_bytes()).hexdigest() == data['engineSha256'],
+                  'different CPU engine')
+        if opts.backend:
+            check(sha256(opts.backend.read_bytes()).hexdigest() == data['backendSha256'], 'different backend')
         capture = process['viewCapture']
         check(len(windows) == 1 and windows[0].closed and not windows[0].hwnd
               and not windows[0]._instance and not windows[0].events, 'window not released')
@@ -162,6 +179,7 @@ if __name__ == '__main__':
     parser.add_argument('--backend', type=Path)
     parser.add_argument('--native-imports', action='store_true')
     parser.add_argument('--prefer-performance-cores', action='store_true')
+    parser.add_argument('--high-qos', action='store_true')
     parser.add_argument('--gpu', default='')
     parser.add_argument('--timeout', type=int, default=1800)
     parser.add_argument('--work-items', type=int, default=6)

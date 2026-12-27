@@ -798,6 +798,8 @@ Use a new output directory. The optional engine requires the [local build](#opti
 
 A later run at `c074195` took 120.015 seconds with the ARM64 memory checks inlined. The hidden Win32 window delivered 40 events and ignored none. It ran 60 worker and 66 main callbacks over 15 frames, 345 draws and 15 timed Vulkan batches. GPU time summed to 72.492 ms. Host thread CPU time was 111.938 seconds. The final frame after pause and resume contained five indexed terrain draws with 6,480 indices. The fixture closes once the interaction checks pass, so the number of generated chunks and frames can differ between runs.
 
+The latest test with `--high-qos` and the dynamic stride backend used the default 13.0 guest profile. It took 82.141 s, with 74.328 s of host thread CPU time. A single MSL 2.3 request compiled without fallback. All 40 input events reached the application. It drew 15 frames with 360 draws and 15 timed Vulkan batches totaling 62.483 ms. The final frame again contained five terrain draws and 6,480 indices. These runs exercised the same interactions, but the guest work, CPU policy and runtime versions differed. Frame pacing is still too slow for normal gameplay.
+
 ### Drawable formats
 
 The launcher accepts both BGRA8Unorm and [BGRA8Unorm_sRGB](https://developer.apple.com/documentation/metal/mtlpixelformat/bgra8unorm_srgb) on [CAMetalLayer](https://developer.apple.com/documentation/quartzcore/cametallayer/pixelformat) and [MTKView](https://developer.apple.com/documentation/metalkit/mtkview/colorpixelformat). The default is BGRA8Unorm. The requested texture format controls the GPU conversion. Presentation preserves the stored bytes. The launcher reuses one drawable per view until its device, dimensions or format change. Applications can retain an older drawable across a change. HDR formats, display color profiles and a pool of in-flight drawables remain outside this path.
@@ -861,6 +863,7 @@ These offscreen runs used the Apple M3 system compiler for preparation only. The
 | `499e487` | 423 | 2.5 | 168.2 | 296 | 422 | 5,392,067 | 72,574 | 43.257 | 39.939 |
 | `913058e` | 677 | 4.0 | 167.9 | 294 | 676 | 8,995,633 | 116,262 | 54.967 | 49.483 |
 | `1f0bae9` | 666 | 4.0 | 167.7 | 294 | 665 | 8,894,386 | 114,370 | 54.393 | 49.061 |
+| `5d1d7b3` | 655 | 3.9 | 167.8 | 294 | 654 | 8,758,198 | 112,478 | 53.628 | 48.376 |
 
 The first run used guest block sampling and overlapped a separate compute test. Treat it as a functional check. The following six ran individually with sampling disabled. All seven requested the highest performance class on the same 16 logical processors. The third, fifth, sixth and seventh requested `--high-qos` and recorded `selected`. The two `499e487` runs differed only in that option. Every measured Vulkan batch returned timestamps. Every scene readback within each run had a distinct digest.
 
@@ -872,8 +875,11 @@ The first run used guest block sampling and overlapped a separate compute test. 
 | `499e487` | selected | 18.938 | 0.350 | 251.422 |
 | `913058e` | selected | 19.820 | 0.220 | 252.719 |
 | `1f0bae9` | selected | 20.711 | 0.223 | 253.094 |
+| `5d1d7b3` | selected | 21.387 | 0.224 | 257.937 |
 
 With `--native-imports`, the bridge can collect consecutive indirect offsets after a checked Objective-C send. The 677-point pass collected 8,984,482 of 8,992,914 indirect draws this way. The 666-point PowerShell repeat collected 8,883,399 of 8,891,713. Both kept every Metal draw in the command stream. Compared with the 423-point pass, the application scores increased by 60% and 57% while the time to the first scene stayed near 20 seconds. These scores include CPU emulation and synchronous readback. A [separate sparse pixel test](Differential.md) compares both indirect forms with the same program running on Apple Silicon.
+
+The eighth run used an updated vector engine and the backend with dynamic vertex stride support. It kept the same MSL manifest, bridge and thread preferences. All 654 scene images had distinct readback hashes. It batched 8,747,394 of 8,755,569 indirect draws. This run scored slightly below both previous batched runs, so it offers no evidence of a speedup from the engine update.
 
 The first interval includes scene setup after the benchmark starts. The process time includes startup and teardown. The measured GPU time sums timestamps for different numbers of frames. The difference between the two CPU settings on this host can affect the benchmark score substantially. These runs cannot isolate an effect of the shader language version. Some highlights remain bright. Visual parity still needs a matching native Metal frame.
 
