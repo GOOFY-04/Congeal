@@ -1004,6 +1004,40 @@ class SchedulerTests(unittest.TestCase):
             clock.run(vm.uc, entry, RETURN, 1_000_000)
             self.assertEqual((clock.blocks, vm.uc.reg_read(X0), vm.uc.reg_read(PC)), (5002, 0, RETURN))
 
+    def test_clock_boundaries_on_taken_and_fallthrough_paths(self):
+        from slice_clock import SliceClock
+        from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_NZCV as NZCV
+        # Each iteration runs one of two arms followed by a shared back edge.
+        # Vary the stop boundary while retaining the translated blocks.
+        traces = []
+        for inline in (False, True):
+            vm = SchedulerGuest()
+            entry = CODE+512
+            vm.code(512,
+                    0x36000060,  # tbz w0, #0, even
+                    0x91000c21,  # add x1, x1, #3
+                    0x14000002,  # b back
+                    0x91001421,  # even: add x1, x1, #5
+                    0xf1000400,  # back: subs x0, x0, #1
+                    0x54ffff61,  # b.ne entry
+                    0xd65f03c0)
+            clock = SliceClock(vm.uc, inline=inline)
+            path = []
+            for n in (1364, 1365, 1366, 4095, 4096, 4097, 8191):
+                pc = entry
+                vm.uc.reg_write_batch([(X0, n), (X0+1, 0), (LR, RETURN), (NZCV, 0)])
+                before = clock.blocks
+                for _ in range(10):
+                    clock.run(vm.uc, pc, RETURN, 0)
+                    pc, left, value, flags = vm.uc.reg_read_batch([PC, X0, X0+1, NZCV])
+                    path.append((clock.blocks-before, pc, left, value, flags))
+                    if pc == RETURN:
+                        break
+                self.assertEqual((pc, left, value), (RETURN, 0, 8*(n//2)+3*(n % 2)))
+            traces.append(path)
+        self.assertGreater(len(traces[0]), 10)
+        self.assertEqual(*traces)
+
     def test_clock_preserves_other_block_hooks(self):
         from slice_clock import SliceClock
         import unicorn as u

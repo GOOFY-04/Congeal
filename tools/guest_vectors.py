@@ -54,9 +54,37 @@ def memory_exits(root):
     # Keep the access at its original program point. A side effect forces
     # global CPU state into memory in case the slow path needs to unwind.
     opc = opc.replace('DEF(mb, 0, 0, 1, 0)', '''DEF(mb, 0, 0, 1, 0)
-DEF(congeal_exit, 0, 0, 1, TCG_OPF_SIDE_EFFECTS)''')
+DEF(congeal_exit, 0, 0, 1, TCG_OPF_SIDE_EFFECTS)
+DEF(congeal_tick, 0, 1, 1, TCG_OPF_SIDE_EFFECTS | TCG_OPF_BB_END)''')
     tcg = tcg.replace('    case INDEX_op_mb:', '''    case INDEX_op_congeal_exit:
+    case INDEX_op_congeal_tick:
     case INDEX_op_mb:''', 1)
+    # A private single-threaded block hook owns the counter address. Keep
+    # its label reference and TCG basic block boundary like an ordinary
+    # conditional branch, including removal of unreachable operations.
+    tcg = tcg.replace('            case INDEX_op_br:\n            case INDEX_op_brcond_i32:',
+                      '''            case INDEX_op_br:
+            case INDEX_op_congeal_tick:
+            case INDEX_op_brcond_i32:''')
+    tcg = tcg.replace('    case INDEX_op_br:\n        label = arg_label(op->args[0]);',
+                      '''    case INDEX_op_congeal_tick:
+        label = arg_label(op->args[1]);
+        label->refs--;
+        break;
+    case INDEX_op_br:
+        label = arg_label(op->args[0]);''')
+    x86 = x86.replace('    case INDEX_op_goto_ptr:\n        return &r;', '''    case INDEX_op_congeal_tick:
+    case INDEX_op_goto_ptr:
+        return &r;''')
+    x86 = x86.replace('    case INDEX_op_brcond_i32:\n        tcg_out_brcond32(', '''    case INDEX_op_congeal_tick:
+        tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_SUB, a0, 0);
+        tcg_out8(s, 1);
+        tcg_out_jxx(s, JCC_JNE, arg_label(a1), 0);
+        break;
+    case INDEX_op_brcond_i32:
+        tcg_out_brcond32(''')
+    if [s.count('congeal_tick') for s in (opc, tcg, x86)] != [1, 3, 2]:
+        raise SystemExit('unexpected host slice operation layout')
     anchor = '    TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);'
     pos = ops.index(anchor, ops.index('void check_exit_request('))
     ops = ops[:pos] + '''    if (!tcg_ctx->delay_slot_flag) {
@@ -346,34 +374,23 @@ int congeal_import_data_v1(uc_engine *uc, uc_hook hh,
         struct hook *hk = item && !item->next ? item->data : NULL;
         if (hk && hk->congeal_blocks && !hk->to_delete) {
             TCGv_ptr counter = tcg_const_ptr(tcg_ctx, hk->congeal_blocks);
-            TCGv_i32 value = tcg_temp_new_i32(tcg_ctx);
             congeal_skip = gen_new_label(tcg_ctx);
-            tcg_gen_ld_i32(tcg_ctx, value, counter, 0);
-            tcg_gen_subi_i32(tcg_ctx, value, value, 1);
-            tcg_gen_st_i32(tcg_ctx, value, counter, 0);
-            tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_NE, value, 0, congeal_skip);
-            tcg_temp_free_i32(tcg_ctx, value);
+            congeal_skip->refs++;
+            tcg_gen_op2(tcg_ctx, INDEX_op_congeal_tick, tcgv_ptr_arg(tcg_ctx, counter),
+                        label_arg(congeal_skip));
             tcg_temp_free_ptr(tcg_ctx, counter);
         }
         prev_op = tcg_last_op(tcg_ctx);''')
     anchor = '\n    gen_tb_start(tcg_ctx, db->tb);\n'
-    if t.count(anchor) != 1 or t.count('congeal_skip') != 3:
+    if t.count(anchor) != 1 or t.count('congeal_skip') != 4:
         raise SystemExit('unexpected block translation layout')
     # This AArch64-only build has no delayed branch slots. Use the same
-    # signed test as cpu_loop_exit_requested, keeping the original helper
-    # for every requested exit (including explicit emu_stop from imports).
+    # signed test and unwind as the memory exit guard. Preserve explicit
+    # emu_stop requests (including those made by the clock itself).
     t = t.replace(anchor, '''
     if (congeal_skip) {
-        TCGLabel *ready = gen_new_label(tcg_ctx);
         gen_set_label(tcg_ctx, congeal_skip);
-        TCGv_i32 flags = tcg_temp_new_i32(tcg_ctx);
-        tcg_gen_ld_i32(tcg_ctx, flags, tcg_ctx->cpu_env,
-                       (ptrdiff_t)offsetof(ArchCPU, neg.icount_decr.u32)
-                       - (ptrdiff_t)offsetof(ArchCPU, env));
-        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_GE, flags, 0, ready);
-        tcg_temp_free_i32(tcg_ctx, flags);
-        gen_tb_start(tcg_ctx, db->tb);
-        gen_set_label(tcg_ctx, ready);
+        tcg_gen_op1(tcg_ctx, INDEX_op_congeal_exit, (uintptr_t)HELPER(congeal_exit_request));
     } else {
         gen_tb_start(tcg_ctx, db->tb);
     }
