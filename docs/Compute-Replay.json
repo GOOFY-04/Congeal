@@ -1,0 +1,181 @@
+{
+  "schema": 1,
+  "api": "Metal",
+  "backend": "Vulkan",
+  "architecture": "arm64",
+  "guestNetwork": false,
+  "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "runs": [
+    {
+      "engineSha256": "a0cedae2d58a3c8c3b455c54bbbd7310318576960a81cb2e4d6b14a1bd3c55ff",
+      "backendSha256": "b85aa0ecd2938cbacbab4c4ef2e234c68f9f1fc208aa75e7d30b2e46fba935de",
+      "nativeImportsSha256": "cb756afec34a848b9201a44be59d1fe757ee761c744dd14250a04072ea87cbba",
+      "version": "6.7.1",
+      "exitCode": 255,
+      "score": null,
+      "reachedResults": true,
+      "outcome": "workloads-complete-offline",
+      "reportSha256": "76190760e9ec5f15c8d6453b8bb8befc9918a8d71247dadfe0dfb2701b3034e9",
+      "workloads": 8,
+      "guestDispatches": 34550,
+      "guestReadbacks": 660,
+      "budgetMiB": 1024,
+      "inheritLinearStorage": false,
+      "linearStorageOverrides": 0,
+      "strictIdentical": false,
+      "checks": {
+        "Horizon Detection": {
+          "replays": 20,
+          "identicalReplays": 0,
+          "dispatches": 200,
+          "computeBatches": 180,
+          "buffers": 260,
+          "identicalBuffers": 240,
+          "readbacks": 40,
+          "identicalReadbacks": 20,
+          "peakAllocationBytes": 407297024,
+          "oversizedDifferences": 0,
+          "finalDimensions": [
+            108,
+            11,
+            1,
+            128,
+            2,
+            1
+          ],
+          "countRange": [
+            29,
+            29
+          ],
+          "candidateLayout": {
+            "equalCounts": 20,
+            "equalActiveMultisets": 20,
+            "equalTails": 20
+          }
+        },
+        "Feature Matching": {
+          "replays": 20,
+          "identicalReplays": 0,
+          "dispatches": 2580,
+          "computeBatches": 120,
+          "buffers": 1000,
+          "identicalBuffers": 860,
+          "readbacks": 440,
+          "identicalReadbacks": 380,
+          "peakAllocationBytes": 73190400,
+          "oversizedDifferences": 20,
+          "countRange": [
+            637,
+            637
+          ],
+          "candidateLayout": {
+            "equalLeftFeatures": 20,
+            "equalRightFeatures": 20,
+            "equalResolvedPairs": 20
+          }
+        },
+        "Particle Physics": {
+          "replays": 20,
+          "identicalReplays": 20,
+          "dispatches": 4000,
+          "computeBatches": 40,
+          "buffers": 80,
+          "identicalBuffers": 80,
+          "readbacks": 20,
+          "identicalReadbacks": 20,
+          "peakAllocationBytes": 131072,
+          "oversizedDifferences": 0,
+          "finalDimensions": [
+            64
+          ]
+        }
+      }
+    },
+    {
+      "engineSha256": "a0cedae2d58a3c8c3b455c54bbbd7310318576960a81cb2e4d6b14a1bd3c55ff",
+      "backendSha256": "b85aa0ecd2938cbacbab4c4ef2e234c68f9f1fc208aa75e7d30b2e46fba935de",
+      "nativeImportsSha256": "cb756afec34a848b9201a44be59d1fe757ee761c744dd14250a04072ea87cbba",
+      "version": "7.1.2",
+      "exitCode": 255,
+      "score": null,
+      "reachedResults": true,
+      "outcome": "workloads-complete-offline",
+      "reportSha256": "b72d37a1ce742d66490b9781bf80e48217283568405ef9f4f4583dab68aecfad",
+      "workloads": 11,
+      "guestDispatches": 347223,
+      "guestReadbacks": 1640,
+      "budgetMiB": 1024,
+      "inheritLinearStorage": true,
+      "linearStorageOverrides": 1,
+      "strictIdentical": false,
+      "checks": {
+        "Horizon Detection": {
+          "replays": 20,
+          "identicalReplays": 0,
+          "dispatches": 200,
+          "computeBatches": 180,
+          "buffers": 260,
+          "identicalBuffers": 240,
+          "readbacks": 40,
+          "identicalReadbacks": 20,
+          "peakAllocationBytes": 407699456,
+          "oversizedDifferences": 0,
+          "finalDimensions": [
+            54,
+            21,
+            1,
+            256,
+            1,
+            1
+          ],
+          "countRange": [
+            33,
+            33
+          ],
+          "candidateLayout": {
+            "equalCounts": 20,
+            "equalActiveMultisets": 20,
+            "equalTails": 20
+          }
+        },
+        "Feature Matching": {
+          "replays": 20,
+          "identicalReplays": 0,
+          "dispatches": 5980,
+          "computeBatches": 920,
+          "buffers": 1240,
+          "identicalBuffers": 1200,
+          "readbacks": 100,
+          "identicalReadbacks": 100,
+          "peakAllocationBytes": 911347712,
+          "oversizedDifferences": 40,
+          "countRange": [
+            170,
+            170
+          ],
+          "candidateLayout": {
+            "equalLeftFeatures": 20,
+            "equalRightFeatures": 20,
+            "equalResolvedPairs": 20,
+            "equalUnmatched": 20
+          }
+        },
+        "Particle Physics": {
+          "replays": 20,
+          "identicalReplays": 20,
+          "dispatches": 20000,
+          "computeBatches": 160,
+          "buffers": 80,
+          "identicalBuffers": 80,
+          "readbacks": 20,
+          "identicalReadbacks": 20,
+          "peakAllocationBytes": 131072,
+          "oversizedDifferences": 0,
+          "finalDimensions": [
+            64
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,127 @@
+"""Check aggregate same-input GPU replay evidence without any private files."""
+import json
+from pathlib import Path
+import re
+
+ROOT = Path(__file__).resolve().parents[1]
+MODE = dict(schema=1, api='Metal', backend='Vulkan', architecture='arm64', guestNetwork=False,
+            device='NVIDIA GeForce RTX 4060 Laptop GPU')
+HORIZON, FEATURES, PARTICLES = 'Horizon Detection', 'Feature Matching', 'Particle Physics'
+COUNT_KEYS = set('replays identicalReplays dispatches computeBatches buffers identicalBuffers readbacks '
+                 'identicalReadbacks peakAllocationBytes oversizedDifferences'.split())
+HASHES = ('engineSha256', 'backendSha256', 'nativeImportsSha256', 'reportSha256')
+RUN = set(HASHES) | set('version workloads exitCode score reachedResults outcome guestDispatches guestReadbacks '
+                         'inheritLinearStorage linearStorageOverrides budgetMiB strictIdentical checks'.split())
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def summarize(data, checks, report_sha):
+    """Only call after verifying the raw guest report, binary identities and private captures."""
+    run, test = data['execution'], data['check']
+    worker = run['processes'][1]
+    check(run['guestNetwork'] is False and run['backend'] == MODE['backend']
+          and worker['architecture'] == MODE['architecture'] and worker['device'] == MODE['device']
+          and run['computeReplay']['matches'] == 20 and not run['processes'][0]['computeReplays']
+          and len(run['computeReplay']['selectors']) == 3
+          and all(re.fullmatch('[a-f0-9]{64}', s) for s in run['computeReplay']['selectors'])
+          and sum(s['oversizedDifferences'] for s in checks.values()) == run['replayCapture']['oversized']
+          and run['replayCapture']['skipped'] == 0, 'unexpected private replay scope')
+    row = {k: run[k] for k in HASHES[:-1]}
+    row.update({k: test[k] for k in ('version', 'exitCode', 'score', 'reachedResults', 'outcome')})
+    row.update(reportSha256=report_sha, workloads=len(test['stages']), guestDispatches=worker['dispatches'],
+               guestReadbacks=worker['hashedBuffers'], budgetMiB=run['computeReplay']['budgetMiB'],
+               inheritLinearStorage=worker['inheritLinearStorage'], linearStorageOverrides=worker['linearStorageOverrides'],
+               strictIdentical=all(r['status'] == 'identical' for r in worker['computeReplays']), checks=checks)
+    validate(row)
+    return row
+
+
+def bounded(v, low, high):
+    return type(v) is int and low <= v <= high
+
+
+def validate(row):
+    check(set(row) == RUN and all(type(row[k]) is str and re.fullmatch('[a-f0-9]{64}', row[k]) for k in HASHES),
+          'unexpected field or digest')
+    version = row['version']
+    check(version in ('6.7.1', '7.1.2'), 'unsupported application release')
+    newer = version == '7.1.2'
+    check(row['reachedResults'] is True and row['score'] is None and row['outcome'] == 'workloads-complete-offline'
+          and row['exitCode'] == 255 and row['workloads'] == (11 if newer else 8)
+          and row['guestReadbacks'] == (1640 if newer else 660) and row['inheritLinearStorage'] is newer
+          and bounded(row['linearStorageOverrides'], int(newer), int(newer))
+          and bounded(row['guestDispatches'], 1, 1000000) and bounded(row['budgetMiB'], 1, 1024),
+          'wrong offline workload or run settings')
+    groups = row['checks']
+    check(set(groups) == {HORIZON, FEATURES, PARTICLES}, 'missing workload')
+    for name, stats in groups.items():
+        feature, horizon = name == FEATURES, name == HORIZON
+        fields = set() if feature else {'finalDimensions'}
+        if feature or horizon:
+            fields.update(['countRange', 'candidateLayout'])
+        check(set(stats) == COUNT_KEYS | fields and all(bounded(stats[k], 0, 1 << 30) for k in COUNT_KEYS),
+              'invalid aggregate field')
+        launches, buffers, outputs = {
+            HORIZON: (10, 13, 2), FEATURES: (299, 62, 5) if newer else (129, 50, 22),
+            PARTICLES: (1000 if newer else 200, 4, 1)}[name]
+        check(stats['replays'] == 20 and stats['dispatches'] == 20*launches
+              and stats['buffers'] == 20*buffers and stats['readbacks'] == 20*outputs
+              and 20 <= stats['computeBatches'] <= stats['dispatches']
+              and 0 < stats['peakAllocationBytes'] <= row['budgetMiB'] << 20
+              and stats['peakAllocationBytes'] % 4 == 0, 'invalid replay coverage')
+        mismatches = 20 - stats['identicalReplays']
+        changed = stats['buffers'] - stats['identicalBuffers']
+        check(0 <= mismatches <= 20 and mismatches <= changed <= mismatches * buffers
+              and stats['oversizedDifferences'] <= changed
+              and (20-mismatches)*outputs <= stats['identicalReadbacks'] <= 20*outputs, 'inconsistent mismatches')
+        if not feature:
+            dims = stats['finalDimensions']
+            check(len(dims) == (6 if horizon else 1) and all(bounded(i, 1, 1024) for i in dims)
+                  and (not horizon or dims[2] == dims[5] == 1 and dims[3]*dims[4] <= 1024), 'unexpected final dimensions')
+        if horizon or feature:
+            layout, counts = stats['candidateLayout'], stats['countRange']
+            keys = {'equalCounts', 'equalActiveMultisets', 'equalTails'} if horizon else {
+                'equalLeftFeatures', 'equalRightFeatures', 'equalResolvedPairs'}
+            if feature and newer:
+                keys.add('equalUnmatched')
+            check(set(layout) == keys and all(bounded(n, 20-mismatches, 20) for n in layout.values())
+                  and len(counts) == 2 and all(bounded(n, 0, 288120 if horizon else 4000) for n in counts)
+                  and counts[0] <= counts[1], 'invalid candidate layout totals')
+            if stats['readbacks'] == stats['identicalReadbacks']:
+                check(all(n == 20 for n in layout.values()), 'identical bytes with differing layouts')
+    check(row['strictIdentical'] is all(s['identicalReplays'] == 20 for s in groups.values())
+          and row['guestDispatches'] >= sum(s['dispatches'] for s in groups.values()), 'inconsistent strict result')
+
+
+def lines(row):
+    for name in (HORIZON, FEATURES, PARTICLES):
+        s = row['checks'][name]
+        yield (f"| {row['version']} | {name} | {s['dispatches']:,} | {s['identicalReplays']}/20 | "
+               f"{s['identicalBuffers']:,}/{s['buffers']:,} | {s['identicalReadbacks']}/{s['readbacks']} | "
+               f"{s['oversizedDifferences']} |")
+
+
+def verify_public(doc, text):
+    check(set(doc) == set(MODE) | {'runs'} and all(type(doc[k]) is type(v) and doc[k] == v for k, v in MODE.items())
+          and len(doc['runs']) == 2 and [r['version'] for r in doc['runs']] == ['6.7.1', '7.1.2'],
+          'wrong replay document')
+    check(len({r['reportSha256'] for r in doc['runs']}) == 2, 'duplicate run')
+    table = text.splitlines()
+    for row in doc['runs']:
+        validate(row)
+        check(all(table.count(line) == 1 for line in lines(row)), 'missing or inconsistent replay row')
+
+
+def check_public():
+    doc = json.loads((ROOT/'docs/Compute-Replay.json').read_bytes())
+    verify_public(doc, (ROOT/'docs/Launcher.md').read_text(encoding='utf-8'))
+    return doc
+
+
+if __name__ == '__main__':
+    doc = check_public()
+    print('PASS', len(doc['runs']), 'offline reports and 120 same-input replay checks')

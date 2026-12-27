@@ -105,6 +105,27 @@ This check supports buffer-only compute and blit passes, including expanded CPU 
 
 Replay adds copies, comparisons and GPU submissions. Guest dispatch counts, command timestamps and GPU batch totals cover only the original work. The extra time is visible to wall clocks and can affect later tuning decisions. Do not use these runs for performance comparisons. The report includes replay batch counts, elapsed diagnostic time and hashes. The optional `--capture-replay NEW_DIR` writes differing repeated results, including intermediate buffers, under the same file and byte limits as readback capture with a separate private directory and budget. The [offline probe](../tests/geekbench_replay.py) verifies both sets of files and rejects ambiguous output associations. See [native controls](Differential.md#one-arm64-program-on-both-hosts) for the distinction between byte identity and an unordered result.
 
+### Same-input checks on Geekbench Metal
+
+The two [offline runs](Compute-Replay.json) used the same ARM64 engine, native imports and Vulkan backend on an RTX 4060 Laptop GPU. All eight workloads in 6.7.1 and eleven in 7.1.2 reached their results stage. The guest upload was denied and each program exited with 255 without a score. Version 7.1.2 needed one linear storage override. The clone limit was 1,024 MiB per submission. All 120 selected submissions ran. For the largest one, copying the backing buffers required 911,347,712 bytes.
+
+The three match columns report **byte equality**. A submission only matches if all of its buffers match, including intermediate storage. The readback column covers only the synchronized outputs associated with these submissions. The last column counts differing buffers over 4 MiB, which were compared in full but have no saved copy. Neither run passed the strict replay test.
+
+| Version | Workload | Replayed dispatches | Submissions | Buffers | Readbacks | Oversized differences |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 6.7.1 | Horizon Detection | 200 | 0/20 | 240/260 | 20/40 | 0 |
+| 6.7.1 | Feature Matching | 2,580 | 0/20 | 860/1,000 | 380/440 | 20 |
+| 6.7.1 | Particle Physics | 4,000 | 20/20 | 80/80 | 20/20 | 0 |
+| 7.1.2 | Horizon Detection | 200 | 0/20 | 240/260 | 20/40 | 0 |
+| 7.1.2 | Feature Matching | 5,980 | 0/20 | 1,200/1,240 | 100/100 | 40 |
+| 7.1.2 | Particle Physics | 20,000 | 20/20 | 80/80 | 20/20 | 0 |
+
+- In Horizon Detection, all 40 counts matched. Every table differed in order. Splitting the active prefix into 12-byte records gave the same multiset including duplicates, and the tails were identical. The counts were 29 and 33 for the two versions. A later, separate submission writes a 94,080,000-byte image. These checks do not replay that submission.
+- In 6.7.1 Feature Matching, resolving two indices into 24-byte records preserved the multiset of 637 pairs including their payloads in all 20 checks. In 7.1.2, all 100 synchronized buffers matched exactly. Two larger intermediate buffers per repetition still differed. The candidate layouts remain hypotheses. [Independent native controls](Differential.md#one-arm64-program-on-both-hosts) demonstrate order sensitivity on a separate program.
+- Both Particle Physics runs used 64 threads per group. All 40 submissions matched at that width. A clone keeps the original geometry. This does not test other group widths or prove agreement with native Metal.
+
+For a private reproduction, use the three function sequence hashes from a complete `--grid-runs` report. Select the 10-dispatch Horizon command, the 129- or 299-dispatch Feature command and the 200- or 1,000-dispatch Particle command. Add `--replay-compute` once per digest, `--replay-matches 20 --replay-mib 1024` and separate new directories for `--capture-readbacks` and `--capture-replay` to the offline benchmark. Run `python -I -B tests/geekbench_replay.py APP REPORT READBACKS REPLAYS --engine ENGINE_DLL --native-bridge BRIDGE_DLL --backend VULKAN_DLL` with the original inputs. Add `--check-published` to match one of the retained reports and all its counters. Use `python -I -B tests/replay_summary.py` for a consistency check of the aggregate data alone.
+
 ### Command queues and resource lifetime
 
 Each Objective-C queue lazily creates one backend queue and reuses it for subsequent submissions. The launcher defaults to 64 unfinished command buffers per queue. [Selecting a smaller or larger limit](https://developer.apple.com/documentation/metal/mtldevice/makecommandqueue%28maxcommandbuffercount%3A%29) affects guest recording as well as the backend. When full, the queue suspends the requesting guest thread until another command completes or an unsubmitted buffer is destroyed. Waiters receive slots in request order. GPU submission still runs synchronously on the host.

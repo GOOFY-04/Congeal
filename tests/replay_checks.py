@@ -98,6 +98,26 @@ class ReplayChecks(unittest.TestCase):
                     computeReplays=[row])
         return dict(computeReplay=config, processes=[proc]), proc, row, buf
 
+    def test_replay_aggregate(self):
+        import copy
+        from replay_summary import check_public, validate, HORIZON, FEATURES, PARTICLES
+        doc = check_public()
+        for row in doc['runs']:
+            validate(row)
+            for field, value in [('strictIdentical', True), ('score', 10), ('exitCode', 0),
+                                 ('guestReadbacks', 0), ('reportSha256', 'x'), ('extra', 'private')]:
+                with self.assertRaises(ValueError):
+                    validate(dict(row, **{field: value}))
+            for name, field, value in [(HORIZON, 'finalDimensions', [108, 11, 1, 128, 16, 1]),
+                                       (HORIZON, 'candidateLayout', {}), (FEATURES, 'oversizedDifferences', 500),
+                                       (FEATURES, 'peakAllocationBytes', (1 << 30)+4), (FEATURES, 'buffers', -1),
+                                       (PARTICLES, 'identicalBuffers', 79), (PARTICLES, 'identicalReadbacks', 19),
+                                       (PARTICLES, 'identicalReplays', True)]:
+                changed = copy.deepcopy(row)
+                changed['checks'][name][field] = value
+                with self.assertRaises(ValueError):
+                    validate(changed)
+
     def test_report(self):
         data, proc, row, buf = self.report()
         verify_replays(data, strict=True)

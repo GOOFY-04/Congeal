@@ -4,13 +4,14 @@ No guest dispatch is changed. A successful layout hypothesis does not override a
 byte mismatch or certify native results. Only aggregate counts are printed.
 """
 import argparse
+import hashlib
 from collections import defaultdict
 import json
 from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT/'tests'))
+sys.path[:0] = [str(ROOT/'tests'), str(ROOT/'tools')]
 from geekbench_readbacks import features, features712, uint  # noqa: E402
 from horizon_readbacks import partition, submission  # noqa: E402
 from readback_data import capture_buffers, replay_buffers  # noqa: E402
@@ -67,7 +68,8 @@ def inspect(data, guest_dir, replay_dir):
         expected = {s for s in reads if a < s <= b}
         check(len(submissions) == 20, 'missing GPU replays')
         stats = result[name] = dict(replays=20, identicalReplays=0, dispatches=0, computeBatches=0,
-                                    buffers=0, identicalBuffers=0, readbacks=0, identicalReadbacks=0)
+                                    buffers=0, identicalBuffers=0, readbacks=0, identicalReadbacks=0,
+                                    peakAllocationBytes=0, oversizedDifferences=0)
         layouts, counts, shapes = [], [], set()
         for s in submissions:
             row, launch = rows[s], launches[s]
@@ -78,6 +80,10 @@ def inspect(data, guest_dir, replay_dir):
             stats['identicalReplays'] += int(row['status'] == 'identical')
             stats['dispatches'] += launch['count']
             stats['computeBatches'] += row['computeBatches']
+            stats['peakAllocationBytes'] = max(stats['peakAllocationBytes'], row['allocationBytes'])
+            stats['oversizedDifferences'] += sum(
+                'firstDifference' in item and item['bytes'] > runtime['replayCapture']['maxBufferBytes']
+                for item in row['buffers'])
             stats['buffers'] += len(row['buffers'])
             stats['identicalBuffers'] += len(row['buffers']) - row['differingBuffers']
             check(all(buf['storage'] == 'managed' for buf in row['buffers']), 'unexpected buffer storage')
@@ -133,11 +139,18 @@ def main():
     p.add_argument('--backend', type=Path, required=True)
     p.add_argument('--engine', type=Path, required=True)
     p.add_argument('--native-bridge', type=Path, required=True)
+    p.add_argument('--check-published', action='store_true', help='match this run to a checked public aggregate')
     p.add_argument('--library', type=Path, default=ROOT/'pebble-lab/build/libc++.1.dylib')
     args = p.parse_args()
-    data = json.loads(args.report.read_bytes())
+    raw = args.report.read_bytes()
+    data = json.loads(raw)
     verify(data, args.app, args.backend, args.library, args.engine, args.native_bridge)
     result = inspect(data, args.readbacks, args.replays)
+    if args.check_published:
+        from replay_summary import check_public, summarize
+        published = check_public()
+        row = summarize(data, result, hashlib.sha256(raw).hexdigest())
+        check(row in published['runs'], 'no matching published replay')
     print(json.dumps(result, indent=2))
 
 
