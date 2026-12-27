@@ -150,6 +150,7 @@ def counters(vm):
         clockCalls=sum(vm.events[n] for n in ('clock_gettime', 'mach_absolute_time', 'mach_continuous_time',
                                               'gettimeofday', 'CACurrentMediaTime')),
         nativeImports=bool(vm.native_gate),
+        batchedIndirectDraws=vm.native_gate.render_calls if vm.native_gate else 0,
         **host_counters(vm),
         queryMPS=vm.events['MPSSupportsMTLDevice'],
         computeEncoders=sum(vm.events['msg.' + name] for name in (

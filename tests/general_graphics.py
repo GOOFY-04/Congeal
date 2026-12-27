@@ -81,7 +81,8 @@ class Evidence:
 
     @staticmethod
     def counters(enc):
-        return dict(submissions=enc.submissions, backendBatches=enc.vulkan_submissions,
+        return dict(batchedIndirectDraws=enc.vm.native_gate.render_calls if enc.vm.native_gate else 0,
+                    submissions=enc.submissions, backendBatches=enc.vulkan_submissions,
                     gpuTimedBatches=enc.gpu_timed_batches, gpuNanoseconds=enc.gpu_nanoseconds,
                     backendSeconds=round(enc.backend_seconds, 6), draws=enc.completed_draws,
                     dispatches=enc.completed_dispatches)
@@ -270,6 +271,14 @@ def verify_saved(opts):
               'inconsistent benchmark timestamps')
         prev = mark
     work = scene_work(summary)
+    if any('batchedIndirectDraws' in mark for mark in (start, finish, worker)):
+        start_n, end_n, total = [mark.get('batchedIndirectDraws') for mark in (start, finish, worker)]
+        check(all(type(n) is int for n in (start_n, end_n, total))
+              and 0 <= start_n <= end_n <= total <= min(worker['nativeObjCCalls'], worker['draws'])
+              and start_n <= start['draws'] and end_n-start_n <= work['indirectDraws']
+              and total-end_n <= worker['draws']-finish['draws']
+              and (worker['nativeImports'] or not total), 'inconsistent indirect draw batches')
+        work['batchedIndirectDraws'] = end_n-start_n
     scenes = summary['scenePresentations']
     chosen = scenes[summary['sceneOrdinal']-1]
     check(chosen['maxColors'] >= 4 and chosen['variedInterior'] and chosen['computeBarriers']

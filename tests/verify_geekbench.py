@@ -687,6 +687,8 @@ def check_imports(runtime, bridge=None):
         fields += ('nativeObjCCalls',)
     if any('nativeSwiftCalls' in p for p in processes):
         fields += ('nativeSwiftCalls',)
+    if any('batchedIndirectDraws' in p for p in processes):
+        fields += ('batchedIndirectDraws',)
     if 'nativeImportsSha256' not in runtime and not any(k in p for p in processes for k in fields):
         return
     enabled = 'nativeImportsSha256' in runtime
@@ -702,6 +704,8 @@ def check_imports(runtime, bridge=None):
         for key in fields[1:]:
             n = process.get(key)
             check(type(n) is int and n >= 0 and (enabled or n == 0), 'invalid native call count')
+        check(process.get('batchedIndirectDraws', 0) <= process.get('nativeObjCCalls', 0),
+              'draw count exceeds native messages')
 
 
 def check_compute_cache(processes):

@@ -802,6 +802,8 @@ class EncoderABI:
                                        fragment=vm.metal_functions.get(pipeline['fragmentFunction']),
                                        primitive=primitive,indexed=indexed,indirect=True,
                                        indirectOffset=offset))
+            if gate := getattr(vm, 'native_gate', None):
+                gate.capture_draw(cmd, state, op, desc['length'], indexed)
         elif op in (INDEXED,INDEXED+'instanceCount:',INDEXED+'instanceCount:baseVertex:baseInstance:',
                     'drawPrimitives:vertexStart:vertexCount:', 'drawPrimitives:vertexStart:vertexCount:instanceCount:',
                     'drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:'):

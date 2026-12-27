@@ -1330,6 +1330,7 @@ class BenchmarkTests(unittest.TestCase):
         record = dict(processes=[fast, fast], nativeImportsSha256='a'*64)
         check_imports(record)
         check_imports(dict(record, processes=[dict(fast, nativeObjCCalls=30)]))
+        check_imports(dict(record, processes=[dict(fast, nativeObjCCalls=30, batchedIndirectDraws=29)]))
         check_imports(dict(record, processes=[dict(fast, nativeObjCCalls=30, nativeSwiftCalls=50)]))
         with self.assertRaises(ValueError):
             check_imports(dict(processes=[dict(slow, nativeObjCCalls=30)]))
@@ -1345,6 +1346,9 @@ class BenchmarkTests(unittest.TestCase):
                 check_imports(dict(processes=[slow, slow]), dll)
         for bad in (dict(processes=[slow, {}]), dict(processes=[fast]),
                     dict(processes=[dict(slow, nativeSwiftCalls=1)]),
+                    dict(record, processes=[dict(fast, batchedIndirectDraws=1)]),
+                    dict(record, processes=[dict(fast, nativeObjCCalls=2, batchedIndirectDraws=3)]),
+                    dict(record, processes=[dict(fast, nativeObjCCalls=2, batchedIndirectDraws=True)]),
                     dict(record, processes=[dict(fast, nativeSwiftCalls=1), fast]),
                     dict(processes=[dict(slow, nativeMathCalls=1)]),
                     dict(record, nativeImportsSha256=None), dict(record, nativeImportsSha256='abc'),

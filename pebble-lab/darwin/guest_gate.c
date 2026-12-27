@@ -5,6 +5,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
 #include <xmmintrin.h>
 
 typedef struct {
@@ -13,6 +14,15 @@ typedef struct {
     uint32_t kind;
     int reg;
 } Entry;
+
+// Capture offsets only. All resources, command records and pointers are owned
+// by the checked encoder on the host. A nonmatching call synchronously drains
+// this run before Python observes or modifies any of them.
+enum { MAX_DRAWS = 2048 };
+typedef struct {
+    uint64_t prefix[7], last, offsets[MAX_DRAWS];
+    uint32_t used, limit, index, offset_reg;
+} DrawRun;
 
 typedef struct {
     int (*read)(void *, int, void *);
@@ -27,9 +37,11 @@ typedef struct {
     void (*service)(void *, uint32_t);
     uint64_t args[8];
     int write_result;
+    DrawRun *draws;
 } Gate;
 
-_Static_assert(sizeof(Gate) == 160 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(DrawRun) == 16464, "draw run ABI mismatch");
+_Static_assert(sizeof(Gate) == 168 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32 };
 
@@ -43,6 +55,22 @@ static int service_import(void *uc, Gate *gate, uint32_t index)
     }
     if (gate->batch(uc, ids, values, 8))
         return 0;
+    DrawRun *run = gate->draws;
+    if (run && index == run->index && run->used < run->limit &&
+        run->used < MAX_DRAWS) {
+        const unsigned n = run->offset_reg;
+        if ((n == 4 || n == 7) &&
+            !memcmp(run->prefix, gate->args, n * sizeof(uint64_t))) {
+            uint64_t offset = gate->args[n];
+            if (!(offset & 3) && offset <= run->last) {
+                uint64_t zero = 0;
+                run->offsets[run->used++] = offset;
+                if (gate->write(uc, gate->x0, &zero))
+                    gate->fallback(uc, UINT32_MAX);
+                return 1;
+            }
+        }
+    }
     // Python owns all object lifetimes and may redirect to a guest method,
     // set a pending ARC return or run a deallocator. Never replay this call.
     gate->write_result = 0;

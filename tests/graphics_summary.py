@@ -47,6 +47,8 @@ def measured(row):
     check(0 < counts['indirectDraws'] <= counts['draws'] and 0 < counts['mrtDraws'] <= counts['draws']
           and 4 <= counts['maxColors'] <= 8 and min(counts['depthPasses'], counts['computeBarriers'],
                                                     counts['dispatches']) > 0, 'incomplete scene')
+    check(counts.get('batchedIndirectDraws', 0) <= min(counts['indirectDraws'], row.get('nativeObjCCalls', 0)),
+          'too many batched draws')
     timing = row['timing']
     check(timing['intervals'] == counts['scenePresents'] + 1
           and timing['timestamps'] == timing['intervals'] + 1 and timing['passIndices'] == list(range(6))

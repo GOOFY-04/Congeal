@@ -48,6 +48,8 @@ def invoke(vm, calls, count=1, step=0):
         for i, arg in enumerate((RECEIVER, *call)):
             if arg is None:
                 insns.append(0xAA1403E0 | i)
+            elif arg == (1 << 64) - 4:
+                insns.append(0x92800060 | i)  # movn xi, #3
             elif arg == LEFT:
                 insns.append(0xD2A00020 | i)  # mov xi, #0x10000
             else:
@@ -138,7 +140,7 @@ class RenderImports(unittest.TestCase):
             self.assertEqual(vm.objects[INDICES][2], 2 if retained else 1)
             self.assertEqual(len(state['draws']), 67)
             self.assertEqual(vm.events['msg.'+INDEXED_INDIRECT], 67)
-            self.assertEqual(getattr(vm.native_gate, 'render_calls', 0), 0)
+            self.assertEqual(vm.native_gate.render_calls, 0)
 
     def test_guest_implementation_has_precedence(self):
         vm, state = fixture()
@@ -147,6 +149,60 @@ class RenderImports(unittest.TestCase):
         self.assertEqual(invoke(vm, (DRAW,), 72), 72*(RECEIVER+7))
         self.assertEqual(vm.events['imp.'+INDEXED_INDIRECT], 72)
         self.assertEqual(state['records'], [])
+
+    def test_run_capacity_and_selector_history(self):
+        from native_gate import MAX_DRAWS
+        vm, state = fixture()
+        count = MAX_DRAWS * 3 + 2
+        self.assertEqual(invoke(vm, (DRAW_SIMPLE,), count, step=4), 0)
+        gate = vm.native_gate
+        self.assertTrue(0 < gate.render_calls < count)
+        self.assertEqual(gate.objc_calls, count)
+        self.assertIsNone(gate.draw_context)
+        self.assertEqual((gate.draws.used, gate.draws.limit), (0, 0))
+        self.assertEqual([r.args[0] for r in state['records']], list(range(0, count*4, 4)))
+        self.assertEqual(list(vm.last_selectors), [INDIRECT]*24)
+        self.assertEqual(list(vm.recent), ['msg '+INDIRECT+' '+hex(RECEIVER)]*18)
+
+    def test_changed_scalars_and_mixed_runs(self):
+        alt = (INDEXED, 4, 0, VERTICES, 2, INDICES, None)
+        calls = (DRAW,)*8 + (DRAW_SIMPLE,)*5 + (BIND_VERTEX,) + (alt,)*3 + (DRAW,)*8
+        checked, control = fixture(False)
+        vm, state = fixture()
+        self.assertEqual(invoke(vm, calls, 150, 24), invoke(checked, calls, 150, 24))
+        self.assertEqual(snapshot(vm, state), snapshot(checked, control))
+        self.assertGreater(vm.native_gate.render_calls, 0)
+
+    def test_misaligned_repeated_offset_and_full_width(self):
+        for bad in (1, 18, (1 << 64)-4):
+            vm, state = fixture()
+            with self.assertRaisesRegex(ValueError, 'invalid indirect arguments'):
+                invoke(vm, (DRAW, DRAW, (*DRAW[:-1], bad)))
+            self.assertEqual([r.args[2] for r in state['records']], [0, 0])
+            self.assertEqual(vm.events['objc_msgSend'], 3)
+            self.assertEqual(vm.events['msg.'+INDEXED_INDIRECT], 2)
+
+    def test_flush_before_other_imports(self):
+        for other in ('_malloc', '_probe', '_objc_retain'):
+            vm, state = fixture()
+            checked = []
+            def observe(*args):
+                checked.append((len(state['records']), vm.events['msg.'+INDEXED_INDIRECT]))
+                return 0
+            if other == '_malloc':
+                index = (vm.stubs[other]-vm.native_gate.state.gate)//8
+                vm.native_gate.handlers[index] = observe
+            else:
+                original = vm.service
+                vm.service = lambda name, *args: observe() if name == other[1:] else original(name, *args)
+            # Three draws then a different service on the same ARM64 slice.
+            for i, value in enumerate(DRAW):
+                vm.uc.reg_write(X0+1+i, value or 0)
+            vm.uc.reg_write_batch([(X0+22, vm.stubs['_objc_msgSend']), (X0+23, vm.stubs[other])])
+            vm.code(640, *((0xD2800000 | RECEIVER << 5, 0xD63F02C0)*3), 0xD63F02E0, 0xD65F0300)
+            vm.scheduler.run(CODE+640, RETURN, 2_000_000)
+            self.assertEqual(checked, [(3, 3)])
+            self.assertIsNone(vm.native_gate.draw_context)
 
     def test_record_limit(self):
         vm, state = fixture()

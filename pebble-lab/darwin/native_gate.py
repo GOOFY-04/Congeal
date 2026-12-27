@@ -47,22 +47,35 @@ class Entry(ct.Structure):
     _fields_ = [('function', P), ('calls', Q), ('kind', U), ('reg', I)]
 
 
+MAX_DRAWS = 2048
+
+
+class DrawRun(ct.Structure):
+    _fields_ = [('prefix', Q * 7), ('last', Q), ('offsets', Q * MAX_DRAWS),
+                ('used', U), ('limit', U), ('index', U), ('offset_reg', U)]
+
+
 class Gate(ct.Structure):
     _fields_ = [('read', P), ('write', P), ('fallback', P), ('unary', P),
                 ('entries', ct.POINTER(Entry)), ('gate', Q), ('result', Q),
                 ('count', U), ('pc', I), ('x0', I), ('enabled', I),
-                ('batch', P), ('service', P), ('args', Q * 8), ('write_result', I)]
+                ('batch', P), ('service', P), ('args', Q * 8), ('write_result', I),
+                ('draws', ct.POINTER(DrawRun))]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
-                and ct.sizeof(P) == 8 and ct.sizeof(Gate) == 160 and ct.sizeof(Entry) == 24,
+                and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16464
+                and ct.sizeof(Gate) == 168 and ct.sizeof(Entry) == 24,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
         self.crt = ct.CDLL('ucrtbase.dll')
         self.math_calls = self.unary_calls = self.objc_calls = self.swift_calls = 0
+        self.render_calls = 0
+        self.draw_context = self.message_index = None
+        self.draws = DrawRun()
         self.services = {}
         self.handlers = {}
         self.slots = []
@@ -103,12 +116,61 @@ class NativeGate:
         self.state = Gate(ct.cast(uclib.uc_reg_read, P), ct.cast(uclib.uc_reg_write, P),
                           ct.cast(self.fallback, P), ct.cast(self.unary, P), table, base, 0,
                           count, PC, X0, 0, ct.cast(uclib.uc_reg_read_batch, P), ct.cast(self.service, P))
+        self.state.draws = ct.pointer(self.draws)
         hook = ct.c_size_t()
         err = uclib.uc_hook_add(vm.uc._uch, ct.byref(hook), u.UC_HOOK_INTR,
                                ct.cast(self.dll.import_trap, P), ct.byref(self.state), 1, 0)
         if err:
             raise u.UcError(err)
         vm.uc._congeal_gate = self
+
+    def capture_draw(self, cmd, state, op, length, indexed):
+        """Arm only from a successful checked indirect send, after guest IMP lookup."""
+        index = self.message_index
+        if index is None or not state.get('retainedReferences'):
+            return
+        vm, gate, run = self.vm, self.state, self.draws
+        if (vm.callbacks.deallocators or cmd in vm.encoder.borrowed
+                or not vm.objc.registered or vm.objc._selector_names.get(gate.args[1]) != op
+                or gate.args[0] != state['encoder']):
+            return
+        # All arguments except the indirect offset are fixed by this send.
+        # Use subtraction here so UINT64_MAX can never wrap past the bound.
+        n = 7 if indexed else 4
+        run.index, run.offset_reg = index, n
+        run.prefix[:n] = gate.args[:n]
+        run.last = length - (20 if indexed else 16)
+        self.draw_context = state, op
+        run.limit = min(MAX_DRAWS, 65536 - len(state['records']))
+
+    def _flush_draws(self):
+        # Never let another Python service, guest callback or scheduler slice
+        # observe a partially recorded stream. No pointer crosses from ARM64.
+        state, op = self.draw_context
+        self.draw_context = None
+        run = self.draws
+        count = run.used
+        run.used = run.limit = 0
+        if not count:
+            return
+        vm = self.vm
+        records, draws = state['records'], state['draws']
+        record, draw = records[-1], draws[-1]
+        record_type = type(record)
+        batch = (record_type * count).from_buffer_copy(bytes(record) * count)
+        offsets = memoryview(run.offsets).cast('B').cast('Q')[:count]
+        stride = ct.sizeof(record_type) // ct.sizeof(Q)
+        field = record_type.args.offset // ct.sizeof(Q) + (2 if draw['indexed'] else 0)
+        memoryview(batch).cast('B').cast('Q')[field::stride] = offsets
+        records.extend(batch)
+        draws.extend(dict(draw, indirectOffset=offset) for offset in offsets)
+        vm.events['objc_msgSend'] += count
+        vm.events['msg.' + op] += count
+        self.objc_calls += count
+        self.render_calls += count
+        vm.last_selectors.extend([op] * min(count, vm.last_selectors.maxlen))
+        recent = 'msg ' + op + ' ' + hex(state['encoder'])
+        vm.recent.extend([recent] * min(count, vm.recent.maxlen))
 
     def refresh(self):
         # A fork child must exec immediately. ARC can claim a pending value
@@ -118,6 +180,8 @@ class NativeGate:
                                  and not system.threads.current.pending_return)
 
     def _fallback(self, uc, number):
+        if self.draw_context:
+            self._flush_draws()
         if number == 0xffffffff:
             raise RuntimeError('failed to write an ARM64 import result')
         self.state.enabled = 0
@@ -126,6 +190,8 @@ class NativeGate:
 
     def _unary(self, uc, index, value):
         self.state.enabled = 0
+        if self.draw_context:
+            self._flush_draws()
         try:
             self.state.result = self.handlers[index](value)
         except Exception:
@@ -139,6 +205,8 @@ class NativeGate:
     def _service(self, uc, index):
         vm, state = self.vm, self.state
         state.enabled = 0
+        if self.draw_context:
+            self._flush_draws()
         name, swift = self.services[index]
         vm.events[name] += 1
         if swift:
@@ -146,11 +214,15 @@ class NativeGate:
         else:
             self.objc_calls += 1
         args = state.args[:]
+        if name == 'objc_msgSend':
+            self.message_index = index
         try:
             result = vm.service(name, *args)
         except Exception:
             vm.recent.append((hex(uc.reg_read(LR)), name, *(hex(x) for x in args[:4])))
             raise
+        finally:
+            self.message_index = None
         if name in HASH_ARITY and getattr(vm.abi, 'lib', None) is not None:
             # The first call just completed through the checked Python path.
             # The ABI object owns the DLL for the lifetime of this guest.
@@ -187,6 +259,8 @@ class NativeGate:
     def collect(self):
         # Called on every exit from the emulator including errors and yields.
         self.state.enabled = 0
+        if self.draw_context:
+            self._flush_draws()
         for name, entry in self.slots:
             if entry.calls:
                 self.vm.events[name] += entry.calls
