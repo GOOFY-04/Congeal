@@ -111,6 +111,8 @@ class SchedulerTests(unittest.TestCase):
         for name, entry in gate.slots:
             if name == 'cos':
                 entry.calls = 5
+            if name == 'objc_retain':
+                entry.calls = 7
             if name == 'malloc':
                 self.assertEqual(entry.kind, UNARY)
                 entry.calls = 3
@@ -122,13 +124,15 @@ class SchedulerTests(unittest.TestCase):
             return info
         snapshot = read()
         self.assertEqual(snapshot, dict(allocatorImports=5, nativeAllocatorCalls=3,
-                                       nativeMathCalls=5, nativeObjCCalls=0, nativeSwiftCalls=0, reusedAllocationBytes=0))
+                                       nativeMathCalls=5, nativeObjCCalls=7, nativeNilArcCalls=7,
+                                       nativeSwiftCalls=0, reusedAllocationBytes=0))
         self.assertEqual(read(), snapshot)
         self.assertTrue(gate.state.enabled)
         self.assertEqual(vm.events['malloc'], 0)
         gate.collect()
         self.assertEqual(read(), snapshot)
         self.assertEqual(vm.events['malloc'], 3)
+        self.assertEqual(vm.events['objc_retain'], 7)
 
     def dispatch_queues(self):
         vm = SchedulerGuest()
@@ -649,6 +653,47 @@ class SchedulerTests(unittest.TestCase):
                 self.assertEqual(vm.native_gate.objc_calls, 3)
                 self.assertFalse(vm.native_gate.state.enabled)
                 self.assertEqual(vm.uc.reg_read(X0), values[0])
+
+    def test_nil_arc_uses_only_x0_and_preserves_slow_paths(self):
+        for native in (False, True):
+            vm = SchedulerGuest(native=native)
+            vm._argument_batch()
+            vm.extension.arc_returns = True
+            vm.abi.functions = set()
+            refs = []
+            def ref(p, delta):
+                refs.append((p, delta))
+                return p
+            vm.ref = ref
+            def invoke(name, p=0):
+                values = [0x8000000100000000+i for i in range(1, 8)]
+                vm.uc.reg_write_batch([(X0, p), (LR, RETURN),
+                                       *((X0+i, value) for i, value in enumerate(values, 1))])
+                vm.scheduler.run(vm.stubs['_'+name], RETURN, 1_000_000)
+                self.assertEqual(list(vm.uc.reg_read_batch(tuple(range(X0+1, X0+8)))), values)
+                self.assertEqual(vm.uc.reg_read(X0), p if name == 'objc_retain' else 0)
+            invoke('objc_release')
+            invoke('objc_retain')
+            self.assertEqual(refs, [] if native else [(0, -1), (0, 1)])
+            refs.clear()
+            # Check the high half of x0 before considering a reference nil.
+            invoke('objc_retain', 1 << 32)
+            invoke('objc_release', LEFT)
+            vm.scheduler.current.pending_return = LEFT
+            invoke('objc_retain')
+            self.assertEqual(vm.scheduler.current.pending_return, 0)
+            vm.callbacks.deallocators.append(1)
+            vm.callbacks.drain_deallocators = vm.callbacks.deallocators.clear
+            invoke('objc_release')
+            self.assertFalse(vm.callbacks.deallocators)
+            self.assertEqual(refs, [(1 << 32, 1), (LEFT, -1), (0, 1), (0, -1)])
+            self.assertEqual((vm.events['objc_retain'], vm.events['objc_release']), (3, 3))
+            if native:
+                self.assertEqual((vm.native_gate.objc_calls, vm.native_gate.nil_arc_calls), (4, 2))
+            vm.extension.fork_state = object()
+            with self.assertRaisesRegex(NotImplementedError, 'must exec'):
+                invoke('objc_release')
+            self.assertEqual(vm.events['objc_release'], 3)
 
     def test_objc_pending_return_and_deallocator(self):
         for native in (False, True):

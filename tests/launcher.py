@@ -1424,6 +1424,7 @@ class BenchmarkTests(unittest.TestCase):
         check_imports(record)
         check_imports(dict(record, processes=[dict(fast, nativeObjCCalls=30)]))
         check_imports(dict(record, processes=[dict(fast, nativeObjCCalls=30, batchedIndirectDraws=29)]))
+        check_imports(dict(record, processes=[dict(fast, nativeObjCCalls=30, nativeNilArcCalls=1, batchedIndirectDraws=29)]))
         check_imports(dict(record, processes=[dict(fast, nativeObjCCalls=30, nativeSwiftCalls=50)]))
         with self.assertRaises(ValueError):
             check_imports(dict(processes=[dict(slow, nativeObjCCalls=30)]))
@@ -1440,6 +1441,9 @@ class BenchmarkTests(unittest.TestCase):
         for bad in (dict(processes=[slow, {}]), dict(processes=[fast]),
                     dict(processes=[dict(slow, nativeSwiftCalls=1)]),
                     dict(record, processes=[dict(fast, batchedIndirectDraws=1)]),
+                    dict(record, processes=[dict(fast, nativeObjCCalls=2, nativeNilArcCalls=2, batchedIndirectDraws=1)]),
+                    dict(record, processes=[dict(fast, nativeObjCCalls=1, nativeNilArcCalls=True)]),
+                    dict(record, processes=[dict(fast, nativeNilArcCalls=0), fast]),
                     dict(record, processes=[dict(fast, nativeObjCCalls=2, batchedIndirectDraws=3)]),
                     dict(record, processes=[dict(fast, nativeObjCCalls=2, batchedIndirectDraws=True)]),
                     dict(record, processes=[dict(fast, nativeSwiftCalls=1), fast]),

@@ -43,7 +43,7 @@ typedef struct {
 _Static_assert(sizeof(DrawRun) == 16464, "draw run ABI mismatch");
 _Static_assert(sizeof(Gate) == 168 && sizeof(Entry) == 24, "native import ABI mismatch");
 
-enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32 };
+enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64 };
 
 static int service_import(void *uc, Gate *gate, uint32_t index)
 {
@@ -153,7 +153,16 @@ __declspec(dllexport) void import_trap(void *uc, uint32_t number, Gate *gate)
         uint64_t index = offset >> 3;
         if (!(offset & 7) && index < gate->count) {
             Entry *entry = gate->entries + index;
-            if (entry->kind == SERVICE && service_import(uc, gate, (uint32_t)index))
+            // objc_retain(nil) returns nil and objc_release(nil) leaves the
+            // bridge's zero result in x0. No address is read or written.
+            // Keep non-nil ownership and the draw flush on the checked path.
+            if (entry->kind == NIL_ARC && gate->draws && !gate->draws->limit &&
+                !gate->read(uc, gate->x0, &arg) && !arg) {
+                ++entry->calls;
+                return;
+            }
+            if ((entry->kind == SERVICE || entry->kind == NIL_ARC) &&
+                service_import(uc, gate, (uint32_t)index))
                 return;
             if (entry->kind == HASH && swift_hash(uc, gate, entry)) {
                 ++entry->calls;

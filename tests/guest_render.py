@@ -77,6 +77,29 @@ def snapshot(vm, state):
 
 
 class RenderImports(unittest.TestCase):
+    def test_nil_releases_drain_armed_draws(self):
+        vm, state = fixture(True)
+        vm.abi.functions = set()
+        args = (RECEIVER, SIMPLE, 3, ARGUMENTS, 0)
+        draw = [0xD2800000 | (arg << 5) | i for i, arg in enumerate(args)] + [0xD63F02C0]
+        # Two adjacent draws arm a batch. The first release must flush
+        # it before the service observes state. The second can stay in C.
+        observed = []
+        def ref(p, delta):
+            if not p:
+                observed.append((len(state['draws']), delta))
+                return 0
+            return original(p, delta)
+        original, vm.ref = vm.ref, ref
+        vm.code(640, *draw, *draw, 0xD63F02A0, 0xD63F02A0, 0xD65F0300)
+        vm.uc.reg_write_batch([(X0+21, vm.stubs['_objc_release']), (X0+22, vm.stubs['_objc_msgSend']),
+                               (X0+24, RETURN)])
+        vm.scheduler.run(CODE+640, RETURN, 1_000_000)
+        self.assertEqual(len(state['draws']), 2)
+        self.assertEqual(observed, [(2, -1)])
+        self.assertEqual((vm.events['objc_release'], vm.native_gate.objc_calls), (2, 4))
+        self.assertEqual(vm.native_gate.nil_arc_calls, 1)
+
     def test_render_records(self):
         for calls in ((DRAW,), (DRAW_SIMPLE,), (BIND_VERTEX, DRAW), (BIND_FRAGMENT, DRAW_SIMPLE),
                       (BIND_VERTEX, BIND_FRAGMENT, (OFFSET, None, 2), (FRAG_OFFSET, None, 3), DRAW)):

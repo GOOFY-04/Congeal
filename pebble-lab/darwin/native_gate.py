@@ -13,7 +13,7 @@ from math_abi import parameters
 from slice_clock import build
 
 P, Q, U, I = ct.c_void_p, ct.c_uint64, ct.c_uint32, ct.c_int
-SINGLE, BINARY, MATH, UNARY, SERVICE, HASH = 1, 2, 4, 8, 16, 32
+SINGLE, BINARY, MATH, UNARY, SERVICE, HASH, NIL_ARC = 1, 2, 4, 8, 16, 32, 64
 # Restrict direct Swift exports to scalar arguments. The raw-buffer
 # overload and all calls with guest object references stay in the VM.
 HASH_ARITY = {
@@ -73,7 +73,7 @@ class NativeGate:
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
         self.crt = ct.CDLL('ucrtbase.dll')
         self.math_calls = self.unary_calls = self.objc_calls = self.swift_calls = 0
-        self.render_calls = 0
+        self.render_calls = self.nil_arc_calls = 0
         self.draw_context = self.message_index = None
         self.draws = DrawRun()
         self.services = {}
@@ -93,9 +93,12 @@ class NativeGate:
                 table[index].kind = SERVICE
                 self.services[index] = name, True
             elif (name in OBJC_CALLS or name in SWIFT_CALLS) and name not in vm.extension.functions:
-                table[index].kind = SERVICE
                 self.services[index] = name, name in SWIFT_CALLS
-                continue  # Count before invoking the same guest-visible service.
+                if name in ('objc_retain', 'objc_release'):
+                    table[index].kind = NIL_ARC
+                else:
+                    table[index].kind = SERVICE
+                    continue  # Always counted in _service, before the checked call.
             elif name in vm.scalar_math.calls:
                 single, binary = parameters(name)
                 stem = name[:-1] if single else name
@@ -177,7 +180,8 @@ class NativeGate:
         # only on the next import. Timed slices poll any attached window.
         system = self.vm.extension
         self.state.enabled = int(getattr(system, 'fork_state', None) is None
-                                 and not system.threads.current.pending_return)
+                                 and not system.threads.current.pending_return
+                                 and not getattr(self.vm.callbacks, 'deallocators', None))
 
     def _fallback(self, uc, number):
         if self.draw_context:
@@ -246,15 +250,17 @@ class NativeGate:
         # A stdout import can emit a checkpoint before the current slice
         # returns. Read native increments in place, without flushing events
         # or changing the state of the import bridge.
-        math = unary = swift = 0
+        math = unary = swift = nil_arc = 0
         for _, entry in self.slots:
             if entry.kind == UNARY:
                 unary += entry.calls
+            elif entry.kind == NIL_ARC:
+                nil_arc += entry.calls
             elif entry.kind == HASH:
                 swift += entry.calls
             else:
                 math += entry.calls
-        return math, unary, swift
+        return math, unary, swift, nil_arc
 
     def collect(self):
         # Called on every exit from the emulator including errors and yields.
@@ -266,6 +272,9 @@ class NativeGate:
                 self.vm.events[name] += entry.calls
                 if entry.kind == UNARY:
                     self.unary_calls += entry.calls
+                elif entry.kind == NIL_ARC:
+                    self.nil_arc_calls += entry.calls
+                    self.objc_calls += entry.calls
                 elif entry.kind == HASH:
                     self.swift_calls += entry.calls
                 else:

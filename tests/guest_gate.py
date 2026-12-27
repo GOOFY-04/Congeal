@@ -35,6 +35,11 @@ def check_path(name, count, native):
         vm.dispatch = lambda super_call, *args: sum(args)
         vm.code(640, 0xD63F02C0, 0xF10006F7, 0x54FFFFC1, 0xD65F0300)
         expected = {name: count}
+    elif name in ('objc_retain', 'objc_release'):
+        vm.abi.functions = set()
+        uc.reg_write(reg['X0'], 0)
+        vm.code(640, 0xD63F02C0, 0xF10006F7, 0x54FFFFC1, 0xD65F0300)
+        expected = {name: count}
     elif name == 'swift_bridgeObjectRetain' or name in HASH_ARITY:
         from types import SimpleNamespace
         from swift_abi import SwiftABI
@@ -72,6 +77,10 @@ def check_path(name, count, native):
                  vm.native_gate.objc_calls, vm.native_gate.swift_calls)
         totals = {'malloc': (0, 2*count, 0, 0), 'objc_msgSend': (0, 0, count, 0),
                   'swift_bridgeObjectRetain': (0, 0, 0, count), **dict.fromkeys(HASH_ARITY, (0, 0, 0, count))}
+        if name in ('objc_retain', 'objc_release'):
+            totals[name] = (0, 0, count, 0)
+            if vm.native_gate.nil_arc_calls != count or uc.reg_read(reg['X0']):
+                raise AssertionError('unexpected nil ARC import route')
         if calls != totals.get(name, (count, 0, 0, 0)):
             raise AssertionError('unexpected fallback')
     return {key: uc.reg_read(r) for key, r in reg.items()}, elapsed
@@ -85,7 +94,7 @@ def main():
     if not 1 <= args.count <= 1_000_000 or not 1 <= args.repeat <= 100:
         parser.error('expected 1..1000000 iterations and 1..100 repetitions')
     hashes = HASH_ARITY if SWIFT_RUNTIME.is_file() else ()
-    for name in ('cos', 'cosf', 'malloc', 'objc_msgSend', 'swift_bridgeObjectRetain', *hashes):
+    for name in ('cos', 'cosf', 'malloc', 'objc_msgSend', 'objc_retain', 'objc_release', 'swift_bridgeObjectRetain', *hashes):
         elapsed = {False: [], True: []}
         for i in range(args.repeat):
             state = {}
