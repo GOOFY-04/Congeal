@@ -1425,6 +1425,13 @@ class BenchmarkTests(unittest.TestCase):
         check_imports(dict(record, processes=[dict(fast, nativeObjCCalls=30)]))
         check_imports(dict(record, processes=[dict(fast, nativeObjCCalls=30, batchedIndirectDraws=29)]))
         check_imports(dict(record, processes=[dict(fast, nativeObjCCalls=30, nativeNilArcCalls=1, batchedIndirectDraws=29)]))
+        combined = dict(fast, nativeObjCCalls=36, batchedIndirectDraws=12, nativeNilArcCalls=4,
+                        nativeResourceCalls=19, nativeStrongStores=8, inlineImportCalls=27)
+        check_imports(dict(record, processes=[combined]))
+        for change in (dict(nativeObjCCalls=34), dict(nativeResourceCalls=7), dict(inlineImportCalls=28),
+                       dict(nativeStrongStores=True), dict(nativeResourceCalls=-1)):
+            with self.assertRaises(ValueError):
+                check_imports(dict(record, processes=[dict(combined, **change)]))
         check_imports(dict(record, processes=[dict(fast, nativeObjCCalls=30, nativeSwiftCalls=50)]))
         with self.assertRaises(ValueError):
             check_imports(dict(processes=[dict(slow, nativeObjCCalls=30)]))

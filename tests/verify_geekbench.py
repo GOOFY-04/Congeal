@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT/'tests'))
 sys.path.insert(0, str(ROOT/'pebble-lab/darwin'))
 from geekbench import INPUTS, PARENT, WORKLOADS, check, verify_inputs  # noqa: E402
 from readback import GRID_RUN_LIMIT, record_widths  # noqa: E402
+from import_counts import check_fast_imports  # noqa: E402
 from verify_cpu import check_placement, check_profile  # noqa: E402
 from verify_replay import verify_replays  # noqa: E402
 
@@ -689,6 +690,9 @@ def check_imports(runtime, bridge=None):
         fields += ('nativeSwiftCalls',)
     if any('nativeNilArcCalls' in p for p in processes):
         fields += ('nativeNilArcCalls',)
+    for key in ('inlineImportCalls', 'nativeResourceCalls', 'nativeStrongStores'):
+        if any(key in p for p in processes):
+            fields += (key,)
     if any('batchedIndirectDraws' in p for p in processes):
         fields += ('batchedIndirectDraws',)
     if 'nativeImportsSha256' not in runtime and not any(k in p for p in processes for k in fields):
@@ -706,8 +710,7 @@ def check_imports(runtime, bridge=None):
         for key in fields[1:]:
             n = process.get(key)
             check(type(n) is int and n >= 0 and (enabled or n == 0), 'invalid native call count')
-        check(process.get('batchedIndirectDraws', 0) + process.get('nativeNilArcCalls', 0)
-              <= process.get('nativeObjCCalls', 0), 'draw and nil ARC counts exceed native messages')
+        check_fast_imports(process)
 
 
 def check_compute_cache(processes):

@@ -17,6 +17,7 @@ from gravitymark import (BENCHMARK_ARGV, EXPECTED, OUT, TIMES, ProgressLog, Scen
                          code_pages, deferred_light_status, hashes)
 from gravitymark_result import check, result_lines, scene_work, verified_metrics
 from runner import BACKEND, main as launch
+from import_counts import check_fast_imports
 from verify_cpu import check_placement, check_profile
 from bundle import Program
 
@@ -246,10 +247,7 @@ def verify_saved(opts):
           and worker['pipelineFailures'] == 0 and worker['computePipelines'] and worker['textureViews'],
           'wrong Metal bridge or ARM64 program')
     check_shaders(opts, execution, worker)
-    if 'nativeNilArcCalls' in worker:
-        nil = worker['nativeNilArcCalls']
-        check(type(nil) is int and 0 <= nil <= worker['nativeObjCCalls']
-              and (worker['nativeImports'] or not nil), 'invalid native nil ARC count')
+    check_fast_imports(worker)
     if getattr(opts, 'engine', None):
         check(execution.get('engineSha256') == hashlib.sha256((opts.engine/'unicorn.dll').read_bytes()).hexdigest(),
               'engine directory does not match report')
