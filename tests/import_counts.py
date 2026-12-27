@@ -14,6 +14,7 @@ def check_fast_imports(row, *, draws=None):
         raise ValueError('inconsistent allocator import totals')
     bindings = row.get('batchedComputeBindings', 0)
     render = row.get('batchedRenderBindings', 0)
+    states = row.get('batchedRenderStates', 0)
     reuse = row.get('reusedBindingChecks', 0)
     dispatches = row.get('batchedComputeDispatches', 0)
     barriers = row.get('batchedComputeBarriers', 0)
@@ -30,9 +31,9 @@ def check_fast_imports(row, *, draws=None):
     if (('nativeResourceCalls' in row) != ('nativeStrongStores' in row)
             or ('batchedComputeDispatches' in row) != ('batchedComputeBarriers' in row)
             or not all(type(v) is int and v >= 0 for v in
-                       (nil, refs, stores, inline, draws, bindings, render, total, dispatches, barriers, reuse))
-            or reuse > bindings + render + dispatches
-            or stores > refs or nil + refs + draws + bindings + render + dispatches + barriers > total
-            or inline > nil + refs - stores + draws + bindings + render + barriers - row.get('inlineComputeBarriers', 0)
+                       (nil, refs, stores, inline, draws, bindings, render, states, total, dispatches, barriers, reuse))
+            or reuse > bindings + render + states + dispatches
+            or stores > refs or nil + refs + draws + bindings + render + states + dispatches + barriers > total
+            or inline > nil + refs - stores + draws + bindings + render + states + barriers - row.get('inlineComputeBarriers', 0)
             or (not row.get('nativeImports', True) and total)):
         raise ValueError('inconsistent native import totals')

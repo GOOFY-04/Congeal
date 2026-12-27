@@ -465,6 +465,91 @@ def stage_fixture(native=True, retained=True):
     return vm, state
 
 
+RASTER_PIPE, DEPTH_STATE, FILL, CULL, WIND, CLIP, REF, REFS = range(360, 368)
+RPIPE, ZSTATE, SIMPLE_Z = 0x1320, 0x1340, 0x1360
+RASTER = ((RASTER_PIPE, RPIPE), (DEPTH_STATE, ZSTATE), (FILL, 1), (CULL, 2),
+          (WIND, 0), (CLIP, 1), (REF, (1 << 64)-4), (REFS, 4, (1 << 64)-4))
+
+
+def raster_fixture(native=True, retained=True):
+    vm, state = stage_fixture(native, retained)
+    vm.objc._selector_names.update(dict(enumerate((
+        'setRenderPipelineState:', 'setDepthStencilState:', 'setTriangleFillMode:', 'setCullMode:',
+        'setFrontFacingWinding:', 'setDepthClipMode:', 'setStencilReferenceValue:',
+        'setStencilFrontReferenceValue:backReferenceValue:'), RASTER_PIPE)))
+    for token, kind in ((RPIPE, 'MTLRenderPipelineState'), (ZSTATE, 'MTLDepthStencilState'),
+                        (SIMPLE_Z, 'MTLDepthStencilState')):
+        vm.alloc = lambda n: token
+        vm.obj(kind, dict(vm.objects[PIPELINE][1]))
+    vm.pipeline.depth_record = lambda ptr: (1, 1, 2, 3, 4, 5, 6, 7) if ptr == ZSTATE else (3, 1)
+    return vm, state
+
+
+class RasterBindings(unittest.TestCase):
+    def test_state_batches_match_checked_arm64_calls(self):
+        from metal_abi import pack_records
+        for retained in (False, True):
+            ref, control = raster_fixture(False, retained)
+            vm, state = raster_fixture(True, retained)
+            calls = (*RASTER, *RENDER_BINDS, (DEPTH_STATE, 0), (DEPTH_STATE, SIMPLE_Z),
+                     (CULL, 0), (REF, 7), *RASTER, DRAW)
+            for n in (1, 97):
+                self.assertEqual(invoke(vm, calls, n, 20), invoke(ref, calls, n, 20))
+                self.assertEqual(snapshot(vm, state), snapshot(ref, control))
+                self.assertEqual(bytes(pack_records(state['records'])), bytes(pack_records(control['records'])))
+                self.assertEqual(state['pipeline'], RPIPE)
+                self.assertEqual(state['records'][1].op, 55)
+                self.assertEqual(state['records'][6].args[:2], [0xfffffffc, 0xfffffffc])
+                self.assertEqual(state['records'][7].args[:2], [4, 0xfffffffc])
+                self.assertEqual(state['records'][14].args[:2], [7, 0])
+                self.assertEqual(state['records'][15].args[:2], [3, 1])
+            self.assertEqual(vm.native_gate.objc_calls, 98*len(calls))
+            if retained:
+                self.assertGreater(vm.native_gate.render_states, 1600)
+            else:
+                self.assertEqual(vm.native_gate.render_states, 0)
+
+    def test_state_fallback_preserves_checked_prefix(self):
+        for invalid, error in (((FILL, 2), 'fill or clip'), ((CLIP, 2), 'fill or clip'),
+                               ((CULL, 3), 'invalid raster'), ((WIND, 2), 'invalid raster'),
+                               ((RASTER_PIPE, 0), 'wrong receiver'), ((RASTER_PIPE, PIPE_A), 'wrong receiver'),
+                               ((DEPTH_STATE, RPIPE), 'wrong receiver'), ((DEPTH_STATE, SIMPLE_Z), 'wrong depth')):
+            vm, state = raster_fixture()
+            vm.objects[SIMPLE_Z][1]['device'] = 2
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, error):
+                invoke(vm, RASTER*2+(invalid, DRAW))
+            self.assertEqual(len(state['records']), 2*len(RASTER))
+            self.assertGreater(vm.native_gate.render_states, 0)
+            self.assertFalse(vm.native_gate.binding_context)
+
+    def test_state_batches_keep_command_lifetimes_and_overrides(self):
+        vm, state = raster_fixture()
+        invoke(vm, RASTER*2)
+        self.assertEqual([vm.objects[token][2] for token in (RPIPE, ZSTATE)], [2, 2])
+        vm.encoder._cancel(COMMAND)
+        self.assertEqual([vm.objects[token][2] for token in (RPIPE, ZSTATE)], [1, 1])
+        vm.encoder.active[COMMAND] = set()
+        state.pop('_bindingEpoch')
+        invoke(vm, (RASTER[2], *RASTER))
+        self.assertEqual(vm.native_gate.reused_bindings, 2)
+        self.assertEqual([vm.objects[token][2] for token in (RPIPE, ZSTATE)], [2, 2])
+        before = vm.native_gate.render_states
+        vm.objc.classes[ENC] = 500
+        vm.objc._implementations[500, 'setCullMode:'] = CODE+64
+        self.assertEqual(invoke(vm, RASTER, 7), 7*(RECEIVER+7))
+        self.assertEqual(vm.native_gate.render_states, before)
+
+    def test_state_batch_checks_record_capacity(self):
+        from metal_abi import Record
+        vm, state = raster_fixture()
+        invoke(vm, RASTER)
+        state['records'] = [Record(op=4)]*(65536-6)
+        with self.assertRaisesRegex(ValueError, 'too many render records'):
+            invoke(vm, RASTER)
+        self.assertEqual(len(state['records']), 65536)
+        self.assertEqual([r.op for r in state['records'][-6:]], [22, 55, 51, 35, 36, 52])
+
+
 class RenderBindings(unittest.TestCase):
     def test_inactive_stages_keep_bindings_without_extra_draw_commands(self):
         from metal_abi import pack_records

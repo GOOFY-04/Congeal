@@ -70,7 +70,10 @@ RENDER_OPS = ('setVertexBuffer:offset:atIndex:', 'setFragmentBuffer:offset:atInd
               'setVertexSamplerState:atIndex:', 'setFragmentSamplerState:atIndex:',
               'setObjectTexture:atIndex:', 'setMeshTexture:atIndex:',
               'setObjectSamplerState:atIndex:', 'setMeshSamplerState:atIndex:')
-ENCODER_OPS = COMPUTE_OPS + RENDER_OPS
+RASTER_OPS = ('setRenderPipelineState:', 'setDepthStencilState:', 'setTriangleFillMode:',
+              'setCullMode:', 'setFrontFacingWinding:', 'setDepthClipMode:', 'setStencilReferenceValue:',
+              'setStencilFrontReferenceValue:backReferenceValue:')
+ENCODER_OPS = COMPUTE_OPS + RENDER_OPS + RASTER_OPS
 ENCODER_EVENTS = tuple('msg.'+name for name in ENCODER_OPS)
 RECENT_MESSAGES = tuple('msg '+name+' ' for name in ENCODER_OPS)
 ENCODER_INDEX = {name: i for i, name in enumerate(ENCODER_OPS)}
@@ -88,7 +91,9 @@ class BindingRun(ct.Structure):
 ARC_SLOTS = 16384
 ARC_PROBES = 4
 RESOURCE_KINDS = {'MTLBuffer': BUFFER, 'MTLTexture': TEXTURE, 'MTLSamplerState': SAMPLER,
-                  'MTLComputePipelineState': PIPELINE}
+                  'MTLComputePipelineState': PIPELINE,
+                  'MTLRenderPipelineState': ENCODER_INDEX[RASTER_OPS[0]],
+                  'MTLDepthStencilState': ENCODER_INDEX[RASTER_OPS[1]]}
 # Out-of-line host objects only. The final decrement still runs the normal
 # lifetime code, including release of command and attachment dependencies.
 ARC_OBJECTS = {
@@ -179,7 +184,7 @@ class NativeGate:
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
                 and ct.sizeof(Gate) == 232 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
-                and ct.sizeof(BindingRun) == 17376,
+                and ct.sizeof(BindingRun) == 17440,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
@@ -187,7 +192,7 @@ class NativeGate:
         self.arena = install(vm, self.dll)
         self.crt = ct.CDLL('ucrtbase.dll')
         self.math_calls = self.unary_calls = self.objc_calls = self.swift_calls = 0
-        self.render_calls = self.render_bindings = self.nil_arc_calls = 0
+        self.render_calls = self.render_bindings = self.render_states = self.nil_arc_calls = 0
         self.ownership = Ownership() if getattr(vm.extension, 'native_resource_refs', False) else None
         self.collected_arc = (0, 0, 0, 0, 0, 0)
         self._return_cell = None
@@ -442,8 +447,9 @@ class NativeGate:
         codes = run.items[:count*9:9]
         tokens = run.items[1:count*9:9]
         if run.render:
-            vm.encoder.retained_render_bindings(state, rows, codes, tokens, ENCODER_OPS, run.items)
-            self.render_bindings += count
+            states = vm.encoder.retained_render_bindings(state, rows, codes, tokens, ENCODER_OPS, run.items)
+            self.render_bindings += count - states
+            self.render_states += states
         else:
             self._compute_records(state, rows, codes, tokens)
             dispatches = codes.count(GROUPS) + codes.count(THREADS) + codes.count(INDIRECT)

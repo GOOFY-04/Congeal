@@ -1441,6 +1441,8 @@ class BenchmarkTests(unittest.TestCase):
         check_imports(dict(record, processes=[dict(mixed, nativeObjCCalls=43, batchedRenderBindings=2,
                                                   inlineImportCalls=32)]))
         check_imports(dict(record, processes=[dict(mixed, reusedBindingChecks=4)]))
+        check_imports(dict(record, processes=[dict(mixed, nativeObjCCalls=43, batchedRenderStates=2,
+                                                  inlineImportCalls=32, reusedBindingChecks=6)]))
         data = dict(mixed, inlineImportCalls=28, inlineStrongStores=8, inlineComputeDispatches=3,
                     inlineComputeBarriers=2)
         check_imports(dict(record, processes=[data]))
@@ -1453,6 +1455,7 @@ class BenchmarkTests(unittest.TestCase):
             check_imports(dict(record, processes=[dict(mixed, inlineStrongStores=0)]))
         for change in (dict(reusedBindingChecks=5), dict(reusedBindingChecks=-1), dict(reusedBindingChecks=True),
                        dict(batchedRenderBindings=1), dict(batchedRenderBindings=-1),
+                       dict(batchedRenderStates=1), dict(batchedRenderStates=-1), dict(batchedRenderStates=True),
                        dict(batchedComputeDispatches=4), dict(batchedComputeBarriers=True),
                        dict(inlineImportCalls=31), dict(batchedComputeDispatches=-1)):
             with self.assertRaises(ValueError):

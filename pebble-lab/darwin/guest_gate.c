@@ -48,7 +48,8 @@ enum {
     BUFFER, OFFSET, PIPELINE, TEXTURE, SAMPLER, GROUPS, THREADS, INDIRECT, BARRIER, SCOPE,
     VERTEX_BUFFER, FRAGMENT_BUFFER, OBJECT_BUFFER, MESH_BUFFER,
     VERTEX_TEXTURE, FRAGMENT_TEXTURE, VERTEX_SAMPLER, FRAGMENT_SAMPLER,
-    OBJECT_TEXTURE, MESH_TEXTURE, OBJECT_SAMPLER, MESH_SAMPLER, OPS
+    OBJECT_TEXTURE, MESH_TEXTURE, OBJECT_SAMPLER, MESH_SAMPLER,
+    RENDER_PIPELINE, DEPTH_STENCIL, TRIANGLE_FILL, CULL, WINDING, DEPTH_CLIP, STENCIL_REF, STENCIL_REFS, OPS
 };
 // Fixed-width scalar part of RMRecord. No pointer-valued field is ever
 // populated here. The host resolves handles after draining pending holds.
@@ -89,7 +90,7 @@ typedef struct {
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
-_Static_assert(sizeof(BindingRun) == 17376, "binding run ABI mismatch");
+_Static_assert(sizeof(BindingRun) == 17440, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(Gate) == 232 && sizeof(Entry) == 24, "native import ABI mismatch");
 
@@ -258,10 +259,16 @@ static void binding_record(BindingRecord *r, unsigned op, const uint64_t *item)
 {
     // Object and mesh bindings on a vertex pipeline affect state only.
     static const uint32_t codes[OPS] = {12, 14, 11, 15, 16, 19, 18, 20, 21, 21,
-                                        23, 28, 0, 0, 26, 31, 27, 32, 0, 0, 0, 0};
+                                        23, 28, 0, 0, 26, 31, 27, 32, 0, 0, 0, 0,
+                                        22, 43, 51, 35, 36, 52, 54, 54};
     memset(r, 0, sizeof(*r));
     r->op = codes[op];
-    if (op == VERTEX_BUFFER || op == FRAGMENT_BUFFER) {
+    if (op >= TRIANGLE_FILL && op <= DEPTH_CLIP) {
+        r->slot = (uint32_t)item[1];
+    } else if (op == STENCIL_REF || op == STENCIL_REFS) {
+        r->args[0] = (uint32_t)item[1];
+        r->args[1] = (uint32_t)(op == STENCIL_REF ? item[1] : item[2]);
+    } else if (op == VERTEX_BUFFER || op == FRAGMENT_BUFFER) {
         r->slot = (uint32_t)item[3];
         r->args[0] = item[2];
     } else if (op == BUFFER || op == OFFSET || op == TEXTURE || op == SAMPLER ||
@@ -375,6 +382,26 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         item[3] = 0;
         break;
     }
+    case RENDER_PIPELINE:
+    case DEPTH_STENCIL:
+        // A nil depth state resets depth testing. A pipeline is mandatory.
+        if ((op == RENDER_PIPELINE || a) && !(binding = known(gate, a, op)))
+            return 0;
+        item[1] = a;
+        break;
+    case TRIANGLE_FILL:
+    case CULL:
+    case WINDING:
+    case DEPTH_CLIP:
+        if (a > (op == CULL ? 2u : 1u))
+            return 0;
+        item[1] = a;
+        break;
+    case STENCIL_REF:
+    case STENCIL_REFS:
+        item[1] = a;
+        item[2] = b;
+        break;
     case SCOPE:
         if (!a || a > 3)
             return 0;

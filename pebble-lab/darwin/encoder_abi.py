@@ -76,6 +76,13 @@ EXTRA_STAGES = {
 }
 
 
+RASTER_RESOURCES = frozenset(('setRenderPipelineState:', 'setDepthStencilState:'))
+RASTER_SCALARS = frozenset((
+    'setTriangleFillMode:', 'setCullMode:', 'setFrontFacingWinding:', 'setDepthClipMode:',
+    'setStencilReferenceValue:', 'setStencilFrontReferenceValue:backReferenceValue:',
+))
+
+
 def direct_invocations(op, dimensions):
     """Requested threads for dispatchThreads or dispatchThreadgroups."""
     return math.prod(dimensions[:3 if op == 18 else 6])
@@ -692,6 +699,7 @@ class EncoderABI:
         """Resolve only host handles after acquiring every resource in the batch."""
         vm = self.vm
         append = state['records'].append
+        states = 0
         for i, (record, code, ptr) in enumerate(zip(rows, codes, tokens)):
             op = selectors[code]
             if op in BUFFERS:
@@ -702,6 +710,15 @@ class EncoderABI:
                 tex = BINDINGS[op][1] == 'MTLTexture'
                 record.a = vm.metal_abi.textures[ptr] if tex else vm.pipeline.native(ptr)
                 state['textures' if tex else 'samplers'][record.op, record.slot] = ptr
+            elif op == 'setRenderPipelineState:':
+                record.a = vm.pipeline.native(ptr)
+                state['pipeline'] = ptr
+                states += 1
+            elif op == 'setDepthStencilState:':
+                self._depth_state(record, ptr)
+                states += 1
+            elif op in RASTER_SCALARS:
+                states += 1
             else:
                 stage, kind = EXTRA_STAGES[op]
                 arg = items[i*9+2]
@@ -709,6 +726,12 @@ class EncoderABI:
                 state.setdefault('extraStages', {})[stage, kind, slot] = (ptr, offset)
                 continue
             append(record)
+        return states
+
+    def _depth_state(self, record, ptr):
+        values = self.vm.pipeline.depth_record(ptr) if ptr else (7, 0)
+        record.op = 43 if len(values) == 2 else 55
+        record.args[:len(values)] = values
 
     def _encode(self, cmd, state, op, args):
         vm = self.vm
@@ -729,9 +752,8 @@ class EncoderABI:
             if ptr:
                 require(vm.handle(ptr,'MTLDepthStencilState')['device']==state['device'],'wrong depth device')
                 self._hold(cmd,ptr)
-            values = vm.pipeline.depth_record(ptr) if ptr else (7, 0)
-            record = Record(op=43 if len(values) == 2 else 55)
-            record.args[:len(values)] = values
+            record = Record()
+            self._depth_state(record, ptr)
             records.append(record)
         elif op in ('setDepthBias:slopeScale:clamp:', 'setBlendColorRed:green:blue:alpha:'):
             n = 3 if op.startswith('setDepth') else 4
@@ -921,9 +943,11 @@ class EncoderABI:
             state['encoder'] = 0
         else:
             return NotImplemented
-        if (op in BUFFERS or op in BINDINGS or op in EXTRA_STAGES) and (gate := getattr(vm, 'native_gate', None)):
-            if gate.message_index is not None:
+        if (gate := getattr(vm, 'native_gate', None)) and gate.message_index is not None:
+            if op in BUFFERS or op in BINDINGS or op in EXTRA_STAGES or op in RASTER_RESOURCES:
                 gate.capture_encoder(cmd, state, op, args[0], render=True)
+            elif op in RASTER_SCALARS:
+                gate.capture_encoder(cmd, state, op, render=True)
         return 0
 
     def _digest_transfer(self, direction, address, size, offset=0, cumulative=None):

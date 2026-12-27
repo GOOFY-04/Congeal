@@ -102,9 +102,12 @@ def measured(row):
               'invalid multi-draw totals')
     if 'reusedBindingChecks' in counts or 'reusedBindingChecks' in row:
         limit = sum(counts.get(k, 0) for k in
-                    ('batchedComputeBindings', 'batchedRenderBindings', 'batchedComputeDispatches'))
+                    ('batchedComputeBindings', 'batchedRenderBindings', 'batchedRenderStates', 'batchedComputeDispatches'))
         check(0 <= counts.get('firstFrameReusedBindingChecks', -1) <= counts.get('reusedBindingChecks', -1)
               <= min(limit, row.get('reusedBindingChecks', -1)), 'invalid resource reuse count')
+    if 'batchedRenderStates' in counts or 'batchedRenderStates' in row:
+        check(0 <= counts.get('firstFrameBatchedRenderStates', -1) <= counts.get('batchedRenderStates', -1)
+              <= row.get('batchedRenderStates', -1), 'invalid render state count')
     if 'batchedRenderBindings' in counts or 'batchedRenderBindings' in row:
         check(0 <= counts.get('firstFrameBatchedRenderBindings', -1) <= counts.get('batchedRenderBindings', -1)
               <= row.get('batchedRenderBindings', -1), 'invalid render binding count')
@@ -168,7 +171,7 @@ def summarize(summary, execution, work, description, revision):
         (execution, 'engineSha256 backendSha256 nativeImportsSha256 highQoS'),
         (process, 'presents nativeAllocatorCalls nativeObjCCalls nativeNilArcCalls computePipelines textureViews '
                   'inlineStrongStores inlineComputeDispatches inlineComputeBarriers '
-                  'inlineImportCalls nativeResourceCalls nativeStrongStores batchedComputeBindings batchedRenderBindings '
+                  'inlineImportCalls nativeResourceCalls nativeStrongStores batchedComputeBindings batchedRenderBindings batchedRenderStates '
                   'batchedComputeDispatches batchedComputeBarriers reusedBindingChecks directAllocatorCalls inlineAllocatorCalls '
                   'pipelineFailures acceptedLibraries mslRequests mslVersions versionFallbacks')):
         row.update({key: src[key] for key in fields.split() if key in src})
