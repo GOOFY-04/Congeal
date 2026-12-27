@@ -548,6 +548,22 @@ class EncoderABI:
         vm=self.vm
         records=state['records']
         require(len(records)<65536,'too many compute records')
+        if op=='setBuffer:offset:atIndex:':
+            buf,off,slot=args[:3]
+            require(slot<31,'compute buffer slot')
+            handle=None
+            if buf:
+                desc=vm.handle(buf,'MTLBuffer')
+                require(desc['device']==state['device'],'cross-device compute binding')
+                self._hold(cmd,buf)
+                require(off<desc['length'],'compute buffer offset')
+                handle=vm.metal_abi.buffers[buf]['handle']
+            state['buffers'][12,slot]=buf
+            record=Record(op=12,slot=slot,a=handle)
+            record.args[0]=off
+            state['computeBindings'][slot]=record
+            records.append(record)
+            return 0
         def resource(ptr,kind):
             require(vm.handle(ptr,kind)['device']==state['device'],'cross-device compute binding')
             self._hold(cmd,ptr)
@@ -575,16 +591,6 @@ class EncoderABI:
         elif op=='executeCommandsInBuffer:withRange:':
             indirect_compute.encode(self,cmd,state,*args[:3])
             return 0
-        elif op=='setBuffer:offset:atIndex:':
-            buf,off,slot=args[:3]
-            require(slot<31,'compute buffer slot')
-            if buf:
-                resource(buf,'MTLBuffer')
-                require(off<vm.objects[buf][1]['length'],'compute buffer offset')
-            state['buffers'][12,slot]=buf
-            record=Record(op=12,slot=slot,a=vm.metal_abi.buffers[buf]['handle'] if buf else None)
-            record.args[0]=off
-            state['computeBindings'][slot]=record
         elif op=='setBufferOffset:atIndex:':
             off,slot=args[:2]
             buf=state['buffers'].get((12,slot))
@@ -1163,6 +1169,24 @@ class EncoderABI:
         if not obj:
             return NotImplemented
         kind, value, _ = obj
+        if kind in (ENC,COMPUTE) and isinstance(value, int) and op not in (
+                'retain', 'release', 'autorelease', 'class', 'retainCount'):
+            state = self.vm.handle(value, CMD)
+            if op == 'device':
+                return state['device']
+            if kind == COMPUTE and op == 'dispatchType':
+                return int(p in self.concurrent_encoders)
+            require(state['encoder'] == p, 'render encoder no longer active')
+            if op in (PASS_FENCES if kind == COMPUTE else RENDER_FENCES):
+                return self.encode_fence(value, state, op, args)
+            if op in ENCODER_MARKERS:
+                return self.debug_marker(state, op, args)
+            if op == 'endEncoding':
+                require(not state.get('encoderDebugDepth'), 'unclosed encoder debug group')
+            if op in BINDING_RANGES:
+                return self._range(value, state, op, args, kind == COMPUTE)
+            if kind==COMPUTE:return self._compute(value,state,op,args)
+            return self._encode(value, state, op, args)
         if kind == 'MTLDevice' and op in ('newCommandQueue', command_queue.NEW):
             limit = args[0] if op == command_queue.NEW else command_queue.DEFAULT_COUNT
             return self.queues.create(p, limit)
@@ -1329,24 +1353,6 @@ class EncoderABI:
                 return 0
             if op == 'status':
                 return value['status']
-        if kind in (ENC,COMPUTE) and isinstance(value, int) and op not in (
-                'retain', 'release', 'autorelease', 'class', 'retainCount'):
-            state = self.vm.handle(value, CMD)
-            if op == 'device':
-                return state['device']
-            if kind == COMPUTE and op == 'dispatchType':
-                return int(p in self.concurrent_encoders)
-            require(state['encoder'] == p, 'render encoder no longer active')
-            if op in (PASS_FENCES if kind == COMPUTE else RENDER_FENCES):
-                return self.encode_fence(value, state, op, args)
-            if op in ENCODER_MARKERS:
-                return self.debug_marker(state, op, args)
-            if op == 'endEncoding':
-                require(not state.get('encoderDebugDepth'), 'unclosed encoder debug group')
-            if op in BINDING_RANGES:
-                return self._range(value, state, op, args, kind == COMPUTE)
-            if kind==COMPUTE:return self._compute(value,state,op,args)
-            return self._encode(value, state, op, args)
         return NotImplemented
 
     def _invoke(self, pc, renderer, cmd, rpd):

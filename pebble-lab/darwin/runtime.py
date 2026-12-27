@@ -359,8 +359,10 @@ class Darwin:
             del self.objects[p]
         return p
     def handle(self,p,typ):
-        require(self.objects.get(p,[None])[0]==typ,'wrong receiver, expected '+typ)
-        return self.objects[p][1]
+        obj=self.objects.get(p)
+        if obj is None or obj[0]!=typ:
+            raise ValueError('wrong receiver, expected '+typ)
+        return obj[1]
     def message(self,p,selector,a,b,c=0):
         if not p:return 0
         op=selector if isinstance(selector,str) else self.text(selector)
@@ -521,7 +523,13 @@ class Darwin:
         if self.extension:self.last_selectors.append(op)
         if p in getattr(self,'unresolved',{}):
             raise NotImplementedError('unresolved '+self.unresolved[p])
-        imp=self.objc.resolve(p,op,current)
+        kind=self.objects.get(p,(None,))[0]
+        # These out-of-line encoder tokens usually have no guest ISA. Respect
+        # registered classes, direct class sends and super sends on every call.
+        direct=(not super_call and kind in ('MTLRenderCommandEncoder','MTLComputeCommandEncoder')
+                and self.encoder and op not in ('label','setLabel:'))
+        imp=(0 if direct and p not in self.objc.records and kind not in self.objc.classes
+             else self.objc.resolve(p,op,current))
         if imp:
             self.transitions.append([op,hex(imp)])
             self.events['imp.'+op]+=1
@@ -530,7 +538,6 @@ class Darwin:
         if op=='respondsToSelector:':
             self.events['msg.'+op]+=1
             return self.objc.responds(p,args[0])
-        kind=self.objects.get(p,(None,))[0]
         if kind=='NSAutoreleasePool':
             if op=='init':
                 self.objects[p][1]=self.service('objc_autoreleasePoolPush',0,0,0,0)
@@ -543,10 +550,6 @@ class Darwin:
         if super_call or op=='initWithFrame:device:':
             val=self.objc.view_super_init(p,op,args[0])
             if val is not NotImplemented:return val
-        # Encoder calls dominate long render loops. Keep guest IMPs first,
-        # and leave shared label properties to the pipeline bridge.
-        direct=(not super_call and kind in ('MTLRenderCommandEncoder','MTLComputeCommandEncoder')
-                and self.encoder and op not in ('label','setLabel:'))
         res=self.encoder.send(p,op,args) if direct else NotImplemented
         if res is NotImplemented:res=self.kit.message(p,op,*args)
         if res is NotImplemented and kind=='NSError' and op in ('localizedDescription','domain','code'):
@@ -593,6 +596,8 @@ class Darwin:
                 return 0
             if self.audio and name in self.audio.functions:return self.audio.call(name,a,b,c,d,*rest)
             if name in self.callbacks.functions:return self.callbacks.call(name,a,b,c,d)
+            if name in ('objc_msgSend','objc_msgSendSuper2'):
+                return self.dispatch(name=='objc_msgSendSuper2',a,b,c,d,*rest)
             if name=='swift_stdlib_random':
                 require(b<=1<<20,'oversized random buffer')
                 if b:self.uc.mem_write(a,os.urandom(b))
@@ -613,8 +618,6 @@ class Darwin:
                 self.uc.reg_write(base,int.from_bytes(struct.pack('<'+fmt,val),'little'))
                 return None
             if name=='malloc_size':return self.sizes.get(a,0)
-            if name in ('objc_msgSend','objc_msgSendSuper2'):
-                return self.dispatch(name=='objc_msgSendSuper2',a,b,c,d,*rest)
             if name=='objc_opt_self':
                 if a in getattr(self,'unresolved',{}):
                     raise NotImplementedError('unresolved '+self.unresolved[a])
