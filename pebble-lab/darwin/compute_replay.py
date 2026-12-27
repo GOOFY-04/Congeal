@@ -205,11 +205,11 @@ class Replay:
         return handle
 
     def _submit(self, rows, *, blit=False):
-        from metal_abi import Record, _completed
+        from metal_abi import Record, _completed, pack_records
         lib, checked = self.lib, self.vm.metal.checked
         if blit:
             rows = [Record(op=1), *rows, Record(op=4)]
-        raw = (Record * len(rows))(*rows)
+        raw = pack_records(rows)
         cb = checked(lib.rm_record(self.queue, raw, len(raw)))
         try:
             checked(lib.rm_commit(cb, _completed, None))

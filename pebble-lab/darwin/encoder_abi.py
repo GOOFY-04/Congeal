@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from unicorn.arm64_const import UC_ARM64_REG_D0 as D0, UC_ARM64_REG_X20 as SELF, UC_ARM64_REG_SP as SP
 from unicorn.arm64_const import UC_ARM64_REG_S0 as S0
 from image import require
-from metal_abi import Record, _completed, slices
+from metal_abi import Record, _completed, pack_records, slices
 from readback import GRID_RUN_LIMIT, record_digests, record_widths
 import indirect_compute
 import command_queue
@@ -1043,7 +1043,7 @@ class EncoderABI:
                         replay = None
             for batch in compute_batches(records):
                 commands = uploads + batch if uploads else batch
-                raw = (Record * len(commands))(*commands)
+                raw = pack_records(commands)
                 started = time.perf_counter()
                 cb = vm.metal.checked(lib.rm_record(queue, raw, len(raw)))
                 try:

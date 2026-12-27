@@ -122,6 +122,22 @@ class Record(ct.Structure):
                 ('floats', ct.c_double*6), ('data', P), ('length', ct.c_size_t)]
 
 
+def pack_records(records):
+    """Copy a batch of checked host commands into the synchronous C ABI."""
+    count = len(records)
+    array = Record * count
+    if count < 16:
+        return array(*records)
+    # A Record exports the complete fixed-width ABI including any padding.
+    # Copy the buffers in order, avoiding a ctypes field assignment per row.
+    # Only host-created Records may supply bytes, never an arbitrary buffer.
+    require(all(type(r) is Record for r in records), 'invalid command record')
+    packed = array.from_buffer(bytearray().join(records))
+    # Keep any ctypes-owned inline payloads alive through rm_record.
+    packed._records = records
+    return packed
+
+
 class MetalABI:
     def __init__(self, vm):
         self.vm = vm

@@ -77,6 +77,29 @@ def snapshot(vm, state):
 
 
 class RenderImports(unittest.TestCase):
+    def test_command_packing_matches_ctypes(self):
+        import ctypes as ct
+        from metal_abi import Record, pack_records
+        for n in (0, 1, 15, 16, 17, 2049, 65536):
+            head = Record(op=2)
+            body = Record(op=46, a=0xaaff002200000001, b=0x22, slot=4)
+            tail = Record(op=4)
+            body.args[2] = (1 << 64) - 4
+            body.floats[5] = -0.0
+            payload = ct.create_string_buffer(b'pack')
+            inline = Record(op=13, slot=2, data=ct.cast(payload, ct.c_void_p), length=4)
+            rows = ([head, inline] + [body] * max(0, n-3) + [tail])[:n]
+            original = (Record * n)(*rows)
+            packed = pack_records(rows)
+            self.assertEqual(bytes(packed), bytes(original))
+            self.assertEqual(ct.addressof(packed) % ct.alignment(Record), 0)
+            if n >= 3:
+                body.args[2] = 4
+                self.assertEqual(bytes(packed), bytes(original))
+                self.assertEqual(ct.string_at(packed[1].data, 4), b'pack')
+        with self.assertRaisesRegex(ValueError, 'invalid command record'):
+            pack_records([bytes(Record())]*16)
+
     def test_nil_releases_drain_armed_draws(self):
         vm, state = fixture(True)
         vm.abi.functions = set()
