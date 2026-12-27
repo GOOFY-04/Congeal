@@ -147,7 +147,7 @@ class ResourceCases(unittest.TestCase):
         from native_gate import ARC_OBJECTS
         for native in (False, True):
             vm = resources(native)
-            vm.encoder = SimpleNamespace(concurrent_encoders=set())
+            vm.encoder = SimpleNamespace(concurrent_encoders=set(), release_command=lambda cmd, data: None)
             vm.objc.drop_refs = vm.drop.append
             for i, (kind, factory) in enumerate(ARC_OBJECTS.items()):
                 vm.next_id = HEAP + 256 + 32*i
@@ -176,6 +176,33 @@ class ResourceCases(unittest.TestCase):
             if native:
                 self.assertEqual(vm.native_gate.all_arc_counts(), (0, n, 0, n, 0, n))
                 self.assertEqual(host_counters(vm)['nativeObjCCalls'], vm.native_gate.objc_calls)
+
+    def test_render_pass_instance_preserves_isa_and_owned_children(self):
+        from encoder_abi import EncoderABI, PASS
+        from objc_registry import ObjCRegistry, ClassInfo
+        for native, host in ((False, True), (True, False), (True, True)):
+            vm = resources(native)
+            vm.encoder = EncoderABI(vm)
+            vm.objc = registry = ObjCRegistry.__new__(ObjCRegistry)
+            registry.vm, registry.owned_arrays, registry.classes = vm, {}, {PASS: 500}
+            registry.records = {500: ClassInfo(500, PASS, 504, 0, 16, False, host)}
+            addresses = iter(range(HEAP+256, HEAP+1024, 32))
+            vm.alloc = lambda n: next(addresses)
+            ptr = registry.alloc_instance(500)
+            self.assertEqual(vm.extension.get(ptr), 500)
+            self.assertEqual(registry.class_of(ptr), 500)
+            self.assertEqual(isinstance(vm.objects[ptr], NativeResource), native and host)
+            vm.encoder._pass(ptr)
+            colors, depth, stencil = registry.owned_arrays[ptr]
+            color, = registry.owned_arrays[colors]
+            invoke(vm, 'retain', ptr)
+            invoke(vm, 'release', ptr)
+            self.assertEqual(vm.objects[ptr][2], 1)
+            self.assertEqual(vm.extension.get(ptr), 500)
+            invoke(vm, 'release', ptr)
+            for key in (ptr, color, colors, depth, stencil):
+                self.assertNotIn(key, vm.objects)
+            self.assertEqual(registry.owned_arrays, {})
 
     def test_return_pairs_in_one_slice(self):
         from unicorn.arm64_const import UC_ARM64_REG_X19 as X19

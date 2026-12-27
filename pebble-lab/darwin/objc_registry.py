@@ -289,11 +289,11 @@ class ObjCRegistry:
         if obj in self.records:
             return self.records[obj].isa
         if obj in self.vm.objects:
-            name, value, _ = self.vm.objects[obj]
-            if name == 'Class':
-                cls = self.cls(value)
+            entry = self.vm.objects[obj]
+            if entry[0] == 'Class':
+                cls = self.cls(entry[1])
                 return self.records[cls].isa if cls in self.records else 0
-            return self.cls(name)
+            return self.cls(entry[0])
         # Guest-created objects can be allocated directly by Swift.
         isa = self._ptr(obj)
         return isa if isa in self.records else 0
@@ -428,7 +428,13 @@ class ObjCRegistry:
         addr = self.vm.alloc(max(16, record.instance_size))
         self.vm.uc.mem_write(addr, bytes(record.instance_size))
         self._pack(addr, 'Q', cls)
-        self.vm.objects[addr] = [record.name, None, 1]
+        gate = getattr(self.vm, 'native_gate', None)
+        if gate and record.is_host and record.name == 'MTLRenderPassDescriptor':
+            # The ISA and instance storage remain in the guest. Only the
+            # host-side reference count moves to the checked object table.
+            self.vm.objects[addr] = gate.object(addr, record.name, None)
+        else:
+            self.vm.objects[addr] = [record.name, None, 1]
         return addr
 
     def view_super_init(self, receiver, selector, device):

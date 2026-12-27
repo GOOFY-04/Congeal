@@ -86,6 +86,7 @@ RESOURCE_KINDS = {'MTLBuffer': BUFFER, 'MTLTexture': TEXTURE, 'MTLSamplerState':
 # lifetime code, including release of command and attachment dependencies.
 ARC_OBJECTS = {
     'MTLRenderCommandEncoder': int, 'MTLComputeCommandEncoder': int, 'MTLBlitCommandEncoder': int,
+    'MTLCommandBuffer': dict, 'MTLRenderPassDescriptor': type(None),
     'MTLRenderPassColorAttachmentDescriptor': dict, 'MTLRenderPassColorAttachmentDescriptorArray': list,
     'MTLRenderPassDepthAttachmentDescriptor': dict, 'MTLRenderPassStencilAttachmentDescriptor': dict,
 }

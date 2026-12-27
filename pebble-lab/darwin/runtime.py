@@ -19,6 +19,14 @@ HEAP=0x200000000
 STACK=0x300000000
 GATE=0x400000000
 RETURN=GATE+0xfffc
+# These out-of-line receivers belong to the encoder. Other frameworks are
+# consulted only if it declines a send. Guest method lookup still comes first.
+ENCODER_RECEIVERS = frozenset((
+    'MTLRenderCommandEncoder', 'MTLComputeCommandEncoder',
+    'MTLRenderPassDescriptor', 'MTLRenderPassColorAttachmentDescriptor',
+    'MTLRenderPassColorAttachmentDescriptorArray', 'MTLRenderPassDepthAttachmentDescriptor',
+    'MTLRenderPassStencilAttachmentDescriptor', 'MTLCommandBuffer', 'MTLCommandQueue', 'CAMetalDrawable',
+))
 LIBM={name:getattr(math,name) for name in
       'acos acosh asin asinh atan atan2 atanh cbrt cos cosh exp exp2 fmod log log10 log2 pow sin sinh tan tanh'.split()}
 LIBM.update({name:getattr(math,name) for name in 'copysign erf erfc expm1 hypot log1p sqrt'.split()})
@@ -339,41 +347,42 @@ class Darwin:
         ob=self.objects[p]
         ob[2]+=d
         if not ob[2]:
-            if ob[0]=='NSAutoreleasePool' and ob[1]:
+            kind=ob[0]
+            if kind=='NSAutoreleasePool' and ob[1]:
                 self.service('objc_autoreleasePoolPop',ob[1],0,0,0)
-            if ob[0]=='NSImage':
+            if kind=='NSImage':
                 for rep in ob[1].get('reps',[]):self.ref(rep,-1)
-            if ob[0] in ('NSData','NSMutableData') and self.foundation:
+            if kind in ('NSData','NSMutableData') and self.foundation:
                 self.foundation.mutable_data.pop(p,None)
                 self.foundation.data_ptrs.pop(p,None)
-            if ob[0]=='MTLCompileOptions' and ob[1]:
+            if kind=='MTLCompileOptions' and ob[1]:
                 self.ref(ob[1].get('preprocessorMacros',0),-1)
-            if ob[0]=='NSDictionary' and p in getattr(self.kit,'owned_dictionaries',()):
+            if kind=='NSDictionary' and p in getattr(self.kit,'owned_dictionaries',()):
                 self.kit.owned_dictionaries.remove(p)
                 for item in ob[1].values():self.ref(item,-1)
-            elif ob[0]=='NSDictionary' and p in getattr(self.extension,'owned_dicts',()):
+            elif kind=='NSDictionary' and p in getattr(self.extension,'owned_dicts',()):
                 self.extension.owned_dicts.remove(p)
                 for item in ob[1].values():self.ref(item,-1)
-            if ob[0]=='MTLTexture' and self.metal_abi:self.metal_abi.release_texture(p)
-            if ob[0]=='MTLBuffer' and self.metal_abi:self.metal_abi.release_buffer(p)
-            if ob[0]=='MTLHeap' and self.metal_abi:self.metal_abi.release_heap(p)
-            if ob[0] in ('MTLEvent','MTLSharedEvent') and self.encoder:self.encoder.release_event(p)
-            if ob[0]=='MTLFence' and self.encoder:self.encoder.release_fence(p)
-            if ob[0] == 'MTLComputeCommandEncoder' and self.encoder:
+            if kind=='MTLTexture' and self.metal_abi:self.metal_abi.release_texture(p)
+            if kind=='MTLBuffer' and self.metal_abi:self.metal_abi.release_buffer(p)
+            if kind=='MTLHeap' and self.metal_abi:self.metal_abi.release_heap(p)
+            if kind in ('MTLEvent','MTLSharedEvent') and self.encoder:self.encoder.release_event(p)
+            if kind=='MTLFence' and self.encoder:self.encoder.release_fence(p)
+            if kind == 'MTLComputeCommandEncoder' and self.encoder:
                 self.encoder.concurrent_encoders.discard(p)
-            if ob[0]=='MTLCommandBuffer' and self.encoder:self.encoder.release_command(p,ob[1])
-            if ob[0]=='MTLCommandQueue' and self.encoder:self.encoder.queues.release(p)
-            if ob[0]=='OS_dispatch_data' and ob[1]:self.extension.dispatch_data.destroy(ob[1])
-            if self.pipeline and ob[0].startswith('MTL'):
+            if kind=='MTLCommandBuffer' and self.encoder:self.encoder.release_command(p,ob[1])
+            if kind=='MTLCommandQueue' and self.encoder:self.encoder.queues.release(p)
+            if kind=='OS_dispatch_data' and ob[1]:self.extension.dispatch_data.destroy(ob[1])
+            if self.pipeline and kind.startswith('MTL'):
                 self.pipeline.release(p)
-            if ob[0]=='MTLLibrary':self.library_sources.pop(p,None)
-            if ob[0]=='MTLFunction':self.function_sources.pop(p,None)
-            if ob[0]=='MTLLibrary':self.library_records.pop(p,None)
-            if ob[0]=='MTLFunction':self.function_records.pop(p,None)
-            if ob[0]=='MTLFunction':self.metal_functions.pop(p,None)
+            if kind=='MTLLibrary':self.library_sources.pop(p,None)
+            if kind=='MTLFunction':self.function_sources.pop(p,None)
+            if kind=='MTLLibrary':self.library_records.pop(p,None)
+            if kind=='MTLFunction':self.function_records.pop(p,None)
+            if kind=='MTLFunction':self.metal_functions.pop(p,None)
             if p in self.metal_labels:self.ref(self.metal_labels.pop(p),-1)
             if self.objc:self.objc.drop_refs(p)
-            if ob[0] in ('MTLDevice','MTLLibrary','MTLFunction'):self.metal.destroy(ob[1])
+            if kind in ('MTLDevice','MTLLibrary','MTLFunction'):self.metal.destroy(ob[1])
             del self.objects[p]
         return p
     def handle(self,p,typ):
@@ -542,11 +551,11 @@ class Darwin:
         if p in getattr(self,'unresolved',{}):
             raise NotImplementedError('unresolved '+self.unresolved[p])
         kind=self.objects.get(p,(None,))[0]
-        # These out-of-line encoder tokens usually have no guest ISA. Respect
-        # registered classes, direct class sends and super sends on every call.
-        direct=(not super_call and kind in ('MTLRenderCommandEncoder','MTLComputeCommandEncoder')
-                and self.encoder and op not in ('label','setLabel:'))
-        imp=(0 if direct and p not in self.objc.records and kind not in self.objc.classes
+        direct=(not super_call and kind in ENCODER_RECEIVERS and self.encoder
+                and op not in ('label','setLabel:', 'blitCommandEncoder'))
+        blit=(not super_call and kind == 'MTLBlitCommandEncoder' and self.metal_abi
+              and op not in ('label','setLabel:'))
+        imp=(0 if (direct or blit) and p not in self.objc.records and kind not in self.objc.classes
              else self.objc.resolve(p,op,current))
         if imp:
             self.transitions.append([op,hex(imp)])
@@ -568,7 +577,9 @@ class Darwin:
         if super_call or op=='initWithFrame:device:':
             val=self.objc.view_super_init(p,op,args[0])
             if val is not NotImplemented:return val
-        res=self.encoder.send(p,op,args) if direct else NotImplemented
+        res=NotImplemented
+        if direct:res=self.encoder.send(p,op,args)
+        elif blit:res=self.metal_abi.send(p,op,args)
         if res is NotImplemented:res=self.kit.message(p,op,*args)
         if res is NotImplemented and kind=='NSError' and op in ('localizedDescription','domain','code'):
             info=self.handle(p,'NSError')
@@ -582,7 +593,7 @@ class Darwin:
                 self.window=Window(self)
             res=self.window.message(p,op,args)
         if res is NotImplemented and self.foundation:res=self.foundation.message(p,op,*args)
-        if res is NotImplemented and self.metal_abi:res=self.metal_abi.send(p,op,args)
+        if res is NotImplemented and self.metal_abi and not blit:res=self.metal_abi.send(p,op,args)
         if res is NotImplemented and self.pipeline:res=self.pipeline.send(p,op,args)
         if res is NotImplemented and self.encoder and not direct:res=self.encoder.send(p,op,args)
         if res is not NotImplemented:

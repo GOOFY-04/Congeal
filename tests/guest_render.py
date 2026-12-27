@@ -475,6 +475,56 @@ class RenderBindings(unittest.TestCase):
         self.assertNotIn((31, 1), state['textures'])
 
 
+class RenderPassImports(unittest.TestCase):
+    def test_standard_pass_and_attachment_selectors(self):
+        from encoder_abi import PASS, COLOR, DEPTH, STENCIL
+        for native in (False, True):
+            vm, _ = fixture(native, resources=True)
+            vm.heap_size = 0
+            # A direct send must not visit unrelated framework adapters.
+            for kind, data, op, arg, expected in (
+                (PASS, {'depthAttachment': 16}, 'depthAttachment', 0, 16),
+                (PASS, {'stencilAttachment': 32}, 'stencilAttachment', 0, 32),
+                (COLOR+'Array', [16, 32], 'objectAtIndexedSubscript:', 1, 32),
+                (COLOR, {}, 'setLoadAction:', 2, 0),
+                (DEPTH, {}, 'setStoreAction:', 1, 0),
+                (STENCIL, {}, 'setSlice:', 4, 0),
+                (CMD, dict(records=[], status=4), 'status', 0, 4),
+            ):
+                vm.objects[RECEIVER] = [kind, data, 1]
+                vm.objc._selector_names[400] = op
+                self.assertEqual(invoke(vm, ((400, arg),), 3), expected*3)
+                self.assertEqual(vm.events['msg.' + op], 3)
+                if op.startswith('set'):
+                    self.assertEqual(list(data.values()), [arg])
+            self.assertEqual(vm.events['objc_msgSend'], 21)
+            self.assertEqual(vm.last_selectors[-1], 'status')
+
+    def test_guest_override_precedes_direct_attachment_and_blit_sends(self):
+        from encoder_abi import PASS, COLOR
+        for kind, op in ((PASS, 'depthAttachment'), (COLOR, 'setLoadAction:'),
+                         ('MTLBlitCommandEncoder', 'endEncoding'), (CMD, 'commit')):
+            vm, _ = fixture()
+            vm.objects[RECEIVER] = [kind, {}, 1]
+            vm.objc._selector_names[400] = op
+            vm.objc.classes[kind] = 500
+            vm.objc._implementations[500, op] = CODE+64
+            self.assertEqual(invoke(vm, ((400, 2),), 13), 13*(RECEIVER+7))
+            self.assertEqual(vm.events['imp.'+op], 13)
+            self.assertEqual(vm.objects[RECEIVER][1], {})
+
+    def test_labels_and_unknown_selectors_follow_framework_order(self):
+        from encoder_abi import DEPTH
+        vm, _ = fixture()
+        vm.objects[RECEIVER] = [DEPTH, {}, 1]
+        seen = []
+        vm.kit.message = lambda p, op, *args: seen.append(op) or 230
+        for op in ('label', 'setLabel:', 'unknownSelector:'):
+            vm.objc._selector_names[400] = op
+            self.assertEqual(invoke(vm, ((400, 2),)), 230)
+        self.assertEqual(seen, ['label', 'setLabel:', 'unknownSelector:'])
+
+
 class ReadbackTests(unittest.TestCase):
     def test_readback_reuse_requires_completed_copy_and_same_device(self):
         import ctypes as ct
