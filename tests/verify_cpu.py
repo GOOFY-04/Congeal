@@ -1,5 +1,9 @@
 """Validate sanitized host CPU placement and guest execution samples."""
-from image import require as check
+
+
+def check(condition, message):
+    if not condition:
+        raise ValueError(message)
 
 
 def check_placement(runtime):

@@ -951,6 +951,62 @@ These offscreen runs used the Apple M3 system compiler for preparation only. The
 | `11a59c6` | 2169 | 13.0 | 167.3 | 183 | 2168 | 27,106,645 | 372,886 | 74.129 | 64.039 |
 | `a05960c` | 2226 | 13.3 | 167.3 | 198 | 2225 | 27,856,844 | 382,690 | 71.362 | 65.424 |
 | `b283db9` | 2327 | 13.9 | 167.2 | 205 | 2326 | 29,025,572 | 400,062 | 74.769 | 68.335 |
+| `38fe83d` | 2638 | 15.8 | 167.1 | 168 | 2637 | 32,567,074 | 453,554 | 80.010 | 72.636 |
+| `b766d68` | 2722 | 16.3 | 167.1 | 174 | 2721 | 33,666,407 | 468,002 | 84.640 | 77.828 |
+| `77665f5` | 2596 | 15.5 | 167.2 | 181 | 2595 | 32,311,405 | 446,330 | 78.984 | 71.781 |
+| `34defdd` | 2712 | 16.2 | 167.2 | 185 | 2711 | 33,395,344 | 466,282 | 86.523 | 80.065 |
+| `d0e47da` | 2340 | 14.0 | 167.2 | 184 | 2339 | 29,234,086 | 402,298 | 79.027 | 72.062 |
+| `7c609f2` | 2484 | 14.9 | 167.2 | 213 | 2483 | 30,948,821 | 427,066 | 84.247 | 77.802 |
+| `129c7d3` | 2713 | 16.2 | 167.1 | 164 | 2712 | 33,242,611 | 466,454 | 94.515 | 86.823 |
+| `e4c8953` | 2181 | 13.0 | 167.1 | 291 | 2180 | 27,045,321 | 374,950 | 75.833 | 65.811 |
+| `e18b5ab` | 2528 | 15.1 | 167.3 | 219 | 2527 | 31,420,429 | 434,634 | 86.823 | 79.285 |
+| `a853b4f` | 2621 | 15.7 | 167.2 | 182 | 2620 | 32,196,766 | 450,630 | 88.760 | 81.657 |
+| `1a6ac84` | 1984 | 11.9 | 167.3 | 192 | 1983 | 24,973,127 | 341,066 | 67.039 | 61.076 |
+| `1a6ac84` | 2338 | 14.0 | 167.1 | 182 | 2337 | 29,024,756 | 401,954 | 80.773 | 74.148 |
+| `1a6ac84` | 2527 | 15.1 | 167.2 | 177 | 2526 | 31,341,997 | 434,462 | 87.523 | 80.081 |
+| `1a6ac84` | 2253 | 13.5 | 167.3 | 193 | 2252 | 28,237,561 | 387,334 | 78.850 | 71.735 |
+| `1a6ac84` | 2523 | 15.1 | 167.2 | 182 | 2522 | 31,022,630 | 433,774 | 87.951 | 80.451 |
+| `1a6ac84` | 1995 | 11.9 | 167.3 | 176 | 1994 | 25,106,560 | 342,958 | 68.189 | 62.327 |
+| `1a6ac84` | 2705 | 16.2 | 167.2 | 178 | 2704 | 33,249,208 | 465,078 | 92.908 | 85.843 |
+| `1a6ac84` | 2097 | 12.5 | 167.3 | 175 | 2096 | 26,336,816 | 360,502 | 70.850 | 65.097 |
+| `1a6ac84` | 2330 | 13.9 | 167.3 | 197 | 2329 | 29,190,657 | 400,578 | 81.135 | 74.296 |
+| `1a6ac84` | 2507 | 15.0 | 167.2 | 213 | 2506 | 31,078,055 | 431,022 | 79.704 | 73.441 |
+| `1a6ac84` | 2214 | 13.2 | 167.2 | 195 | 2213 | 29,650,874 | 380,626 | 92.809 | 66.677 |
+| `1a6ac84` | 2400 | 14.4 | 167.2 | 186 | 2399 | 29,728,462 | 412,618 | 86.416 | 69.196 |
+| `1a6ac84` | 2684 | 16.0 | 167.2 | 166 | 2683 | 33,270,793 | 461,466 | 83.018 | 76.510 |
+| `1a6ac84` | 2484 | 14.9 | 167.2 | 224 | 2483 | 30,861,643 | 427,066 | 82.497 | 70.806 |
+| `1a6ac84` | 2842 | 17.0 | 167.3 | 169 | 2841 | 34,939,658 | 488,642 | 86.001 | 79.855 |
+| `1a6ac84` | 2938 | 17.6 | 167.2 | 174 | 2937 | 36,116,557 | 505,154 | 88.536 | 82.672 |
+| `1a6ac84` | 2863 | 17.1 | 167.2 | 170 | 2862 | 35,064,277 | 492,254 | 90.079 | 79.675 |
+| `1a6ac84` | 2871 | 17.2 | 167.2 | 188 | 2870 | 35,140,610 | 493,630 | 90.355 | 80.001 |
+| `1a6ac84` | 2965 | 17.7 | 167.2 | 170 | 2964 | 36,364,436 | 509,798 | 88.990 | 82.992 |
+| `1a6ac84` | 3035 | 18.2 | 167.2 | 169 | 3034 | 37,193,205 | 521,838 | 91.577 | 85.544 |
+| `1a6ac84` | 2931 | 17.5 | 167.2 | 169 | 2930 | 35,851,048 | 503,950 | 92.324 | 81.703 |
+| `4b76305` | 1001 | 6.0 | 167.4 | 292 | 1000 | 13,242,622 | 171,990 | 53.920 | 49.231 |
+| `1a6ac84` | 2659 | 15.9 | 167.1 | 169 | 2658 | 33,051,912 | 457,166 | 79.333 | 74.007 |
+| `1a6ac84` | 2644 | 15.8 | 167.2 | 161 | 2643 | 32,872,190 | 454,586 | 79.410 | 74.029 |
+| `4b76305` | 993 | 5.9 | 167.5 | 296 | 992 | 13,143,727 | 170,614 | 54.094 | 49.483 |
+| `1a6ac84` | 2660 | 15.9 | 167.2 | 170 | 2659 | 33,073,048 | 457,338 | 79.445 | 74.111 |
+| `4b76305` | 1016 | 6.1 | 167.6 | 297 | 1015 | 13,426,104 | 174,570 | 54.126 | 49.479 |
+| `4b76305` | 1078 | 6.4 | 167.5 | 298 | 1077 | 14,315,549 | 185,234 | 54.452 | 48.730 |
+| `1a6ac84` | 2672 | 16.0 | 167.3 | 168 | 2671 | 33,157,862 | 459,402 | 80.049 | 74.769 |
+| `1a6ac84` | 3090 | 18.5 | 167.1 | 168 | 3089 | 37,776,090 | 531,298 | 92.786 | 86.699 |
+| `1a6ac84` | 3347 | 20.0 | 167.2 | 173 | 3346 | 40,538,639 | 575,502 | 102.123 | 95.651 |
+| `1a6ac84` | 2643 | 15.8 | 167.3 | 171 | 2642 | 32,881,324 | 454,414 | 79.540 | 74.243 |
+| `1a6ac84` | 3354 | 20.1 | 167.1 | 173 | 3353 | 40,573,509 | 576,706 | 102.433 | 95.924 |
+| `1a6ac84` | 2661 | 15.9 | 167.2 | 166 | 2660 | 33,030,096 | 457,510 | 79.918 | 74.624 |
+| `1a6ac84` | 3068 | 18.4 | 167.1 | 163 | 3067 | 37,525,585 | 527,514 | 92.448 | 86.325 |
+| `1a6ac84` | 2628 | 15.7 | 167.2 | 165 | 2627 | 32,650,838 | 451,834 | 78.961 | 73.644 |
+| `1a6ac84` | 3048 | 18.2 | 167.2 | 162 | 3047 | 37,212,080 | 524,074 | 91.894 | 85.752 |
+| `1a6ac84` | 3327 | 19.9 | 167.2 | 162 | 3326 | 40,346,147 | 572,062 | 101.878 | 95.410 |
+| `1a6ac84` | 3246 | 19.4 | 167.2 | 185 | 3245 | 39,384,759 | 558,130 | 98.379 | 92.169 |
+| `1a6ac84` | 3344 | 20.0 | 167.2 | 164 | 3343 | 40,474,344 | 574,986 | 102.229 | 95.754 |
+| `1a6ac84` | 3341 | 20.0 | 167.1 | 167 | 3340 | 40,411,103 | 574,470 | 102.015 | 95.615 |
+| `1a6ac84` | 3251 | 19.4 | 167.2 | 170 | 3250 | 39,507,991 | 558,990 | 98.827 | 92.362 |
+| `1a6ac84` | 3366 | 20.1 | 167.2 | 169 | 3365 | 40,668,784 | 578,770 | 103.284 | 96.579 |
+| `1a6ac84` | 3272 | 19.6 | 167.2 | 171 | 3271 | 39,641,452 | 562,602 | 99.814 | 93.171 |
+| `1a6ac84` | 3271 | 19.6 | 167.2 | 169 | 3270 | 39,679,798 | 562,430 | 99.650 | 93.103 |
+| `1a6ac84` | 3370 | 20.2 | 167.1 | 171 | 3369 | 40,719,391 | 579,458 | 103.505 | 96.801 |
 
 The first run used guest block sampling and overlapped a separate compute test. Treat it as a functional check. Subsequent measurements ran individually with sampling disabled. All runs requested the highest performance class on the same 16 logical processors. The third and all runs from the fifth onward requested `--high-qos` and recorded `selected`. The two `499e487` runs differed only in that option. Every measured Vulkan batch returned timestamps. All scene images in each of the first nine runs had distinct readback digests.
 
@@ -981,6 +1037,62 @@ The first run used guest block sampling and overlapped a separate compute test. 
 | `11a59c6` | selected | 6.355 | 0.073 | 196.968 |
 | `a05960c` | selected | 6.709 | 0.072 | 198.594 |
 | `b283db9` | selected | 6.522 | 0.067 | 197.922 |
+| `38fe83d` | selected | 5.120 | 0.060 | 192.141 |
+| `b766d68` | selected | 5.310 | 0.058 | 192.750 |
+| `77665f5` | selected | 5.891 | 0.062 | 194.656 |
+| `34defdd` | selected | 5.750 | 0.059 | 196.765 |
+| `d0e47da` | selected | 5.992 | 0.067 | 196.344 |
+| `7c609f2` | selected | 8.256 | 0.065 | 201.516 |
+| `129c7d3` | selected | 5.601 | 0.059 | 194.891 |
+| `e4c8953` | selected | 8.354 | 0.073 | 205.422 |
+| `e18b5ab` | selected | 7.947 | 0.064 | 201.562 |
+| `a853b4f` | selected | 7.499 | 0.060 | 200.328 |
+| `1a6ac84` | selected | 6.927 | 0.078 | 198.469 |
+| `1a6ac84` | selected | 6.377 | 0.067 | 197.594 |
+| `1a6ac84` | selected | 7.201 | 0.064 | 198.906 |
+| `1a6ac84` | selected | 6.904 | 0.069 | 200.125 |
+| `1a6ac84` | selected | 7.680 | 0.063 | 200.094 |
+| `1a6ac84` | selected | 7.933 | 0.080 | 199.031 |
+| `1a6ac84` | selected | 6.387 | 0.059 | 197.625 |
+| `1a6ac84` | selected | 6.904 | 0.075 | 198.296 |
+| `1a6ac84` | selected | 7.271 | 0.066 | 200.938 |
+| `1a6ac84` | selected | 7.143 | 0.064 | 203.203 |
+| `1a6ac84` | selected | 7.569 | 0.063 | 198.125 |
+| `1a6ac84` | selected | 6.222 | 0.062 | 199.750 |
+| `1a6ac84` | selected | 6.193 | 0.058 | 194.344 |
+| `1a6ac84` | selected | 8.219 | 0.062 | 199.140 |
+| `1a6ac84` | selected | 5.589 | 0.056 | 193.828 |
+| `1a6ac84` | selected | 5.486 | 0.054 | 196.953 |
+| `1a6ac84` | selected | 5.178 | 0.055 | 197.218 |
+| `1a6ac84` | selected | 5.319 | 0.055 | 197.125 |
+| `1a6ac84` | selected | 5.311 | 0.054 | 195.906 |
+| `1a6ac84` | selected | 5.065 | 0.053 | 192.688 |
+| `1a6ac84` | selected | 5.085 | 0.054 | 192.875 |
+| `4b76305` | selected | 21.070 | 0.145 | 259.938 |
+| `1a6ac84` | selected | 5.259 | 0.060 | 192.188 |
+| `1a6ac84` | selected | 5.030 | 0.060 | 191.844 |
+| `4b76305` | selected | 21.236 | 0.147 | 260.187 |
+| `1a6ac84` | selected | 5.127 | 0.060 | 191.640 |
+| `4b76305` | selected | 21.150 | 0.143 | 259.156 |
+| `4b76305` | selected | 20.904 | 0.135 | 259.156 |
+| `1a6ac84` | selected | 4.923 | 0.060 | 192.656 |
+| `1a6ac84` | selected | 5.164 | 0.052 | 192.563 |
+| `1a6ac84` | selected | 4.980 | 0.048 | 193.547 |
+| `1a6ac84` | selected | 5.416 | 0.060 | 192.454 |
+| `1a6ac84` | selected | 5.152 | 0.048 | 193.375 |
+| `1a6ac84` | selected | 5.067 | 0.060 | 192.515 |
+| `1a6ac84` | selected | 5.147 | 0.052 | 192.485 |
+| `1a6ac84` | selected | 5.170 | 0.060 | 192.265 |
+| `1a6ac84` | selected | 5.438 | 0.052 | 192.281 |
+| `1a6ac84` | selected | 5.210 | 0.048 | 192.282 |
+| `1a6ac84` | selected | 5.618 | 0.049 | 196.344 |
+| `1a6ac84` | selected | 5.329 | 0.048 | 192.469 |
+| `1a6ac84` | selected | 5.126 | 0.048 | 193.609 |
+| `1a6ac84` | selected | 5.337 | 0.049 | 196.547 |
+| `1a6ac84` | selected | 5.123 | 0.048 | 193.000 |
+| `1a6ac84` | selected | 5.308 | 0.049 | 196.047 |
+| `1a6ac84` | selected | 5.451 | 0.049 | 196.578 |
+| `1a6ac84` | selected | 5.028 | 0.048 | 192.625 |
 
 With `--native-imports`, the bridge can collect consecutive indirect offsets after a checked Objective-C send. The 677-point pass collected 8,984,482 of 8,992,914 indirect draws this way. The 666-point PowerShell repeat collected 8,883,399 of 8,891,713. Both kept every Metal draw in the command stream. Compared with the 423-point pass, the application scores increased by 60% and 57% while the time to the first scene stayed near 20 seconds. These scores include CPU emulation and synchronous readback. A [separate sparse pixel test](Differential.md) compares both indirect forms with the same program running on Apple Silicon.
 
@@ -1002,7 +1114,137 @@ Runs 24–26 used native pixel statistics. Run 24 added batched render bindings 
 
 Run 26 reused previously checked buffer, pipeline, texture and sampler identities on the same device in retained commands. Each command takes its own references. A synchronous service, potential final release or slice exit drains pending holds before observing the count. Rebinding a compute slot, setting inline data or replacing an encoder invalidates its previous offset check. This run reused 522,849 checks during the benchmark. Average main-thread CPU time after the first scene was 36.48 ms per frame, down from 40.15 ms in run 25. This thread includes readback validation and guest execution.
 
+Runs 27–32 used synchronous native validation. Run 27 cached the jump slot for a fixed cross-page branch. Run 28 reduced Objective-C return and method lookup overhead on host-created objects. In run 29, compact indirect ranges saved 32,064,408 host records while preserving the logical draw count. Run 30 also joined compatible ranges across packing boundaries. It grouped 33,365,757 draws into 5,418 Vulkan calls. Run 31 enabled checked single-page transfers for ARM64 imports. Run 32 reused command scratch space and removed a redundant host completion callback from synchronous waits.
+
+Runs 33–36 used the optional background validator. Run 34 added raster state batches, run 35 changed the ARM64 slice countdown and host resource counts, and run 36 added render attachment batches. Run 36 processed 248,708 attachment calls and 131,141 raster state calls in batches. Packing, recording and commit took 0.473, 1.132 and 0.072 ms per frame after the first scene. Waiting for completion took 32.431 ms. The guest explicitly waits after two of the three command buffers in the sampled frames. Removing those waits would change synchronization visible to the application.
+
+These development runs include machine load variation. For instance, average validation wall time after the first scene rose from 5.92 ms in run 33 to 22.26 ms in run 34. Compare repeated runs on a fixed build before drawing conclusions about the observer. Single runs do not isolate any one change.
+
 The first interval includes scene setup after the benchmark starts. The process time includes startup and teardown. The measured GPU time sums timestamps for different numbers of frames. The difference between the two CPU settings on this host can affect the benchmark score substantially. These runs cannot isolate an effect of the shader language version. Some highlights remain bright. Visual parity still needs a matching native Metal frame.
+
+#### Repeated ARM64 and CPU submission measurements
+
+Runs 12–14 are the control. They used identical ARM64, native import and Vulkan binaries. The two control revisions differ in documentation and separate test tools. Runs 37–45 used the same runtime revision (`1a6ac84`), CPU preference, import helper, optimized ARM64 engine, multi-draw backend and exact shader archive for all nine launches. Each launch ran separately. The order was Pillow, Native, Worker, then Native, Worker, Pillow, then Worker, Pillow, Native. The control predates the nine repeats. This is a comparison of configurations on one laptop, with no fixed clocks or thermal control.
+
+| Observer | Scores in execution order | Median score | Median FPS | First scene (s) | Median interval (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Baseline | 1038, 954, 1010 | 1010 | 6.0 | 20.123 | 144.59 |
+| Pillow | 1984, 1995, 2097 | 1995 | 11.9 | 6.927 | 78.49 |
+| Native | 2338, 2253, 2330 | 2330 | 13.9 | 6.904 | 66.54 |
+| Worker | 2527, 2523, 2705 | 2527 | 15.1 | 7.201 | 63.01 |
+
+With the same synchronous Pillow observer, the median score increased by **97.5%**. This includes all engine, bridge and Vulkan changes. The native helper reduces the cost of counting colors and bright pixels. The worker adds overlap with the next frame. Each mode still reads back all pixels synchronously and hashes every frame. The first-scene column starts at the application's benchmark marker. It excludes process launch and initial loading. Each interval entry is the median of the three per-run medians.
+
+| Observer | Main thread CPU | Pack | Record | Commit | Wait | Readback | Validate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pillow | 45.668 | 0.493 | 1.207 | 0.079 | 32.355 | 2.943 | 18.310 |
+| Native | 34.384 | 0.490 | 1.188 | 0.078 | 33.327 | 3.176 | 6.773 |
+| Worker | 27.872 | 0.500 | 1.214 | 0.078 | 33.119 | 3.073 | 7.143 |
+
+All times in the second table are medians of three run averages in milliseconds per frame, excluding the first frame. Only the first numeric column uses thread CPU time. Other columns are wall times and can overlap, especially worker validation. The baseline lacks these separate counters. In run 16, the earliest run with counters and Pillow, packing, recording and commit took 0.877, 3.208 and 0.069 ms per frame. This intermediate result is a single observation.
+
+All 20,743 scene frames across the nine new measurements had distinct hashes within each run. All 62,247 measured Vulkan batches had GPU timestamps. The runtime submitted 258,256,906 of 258,399,990 indirect draws in 41,450 multi-draw calls. The remaining draws used the scalar path. These numbers describe submission and readback coverage. A corresponding native capture is still needed to evaluate full-scene image accuracy.
+
+Run `python -I -B tests/graphics_repeats.py` to reproduce the score, cost and frame pacing tables from the [aggregate data](GravityMark-Runs.json). It checks that the builds, shader manifest and observer order agree within each group. With access to a private run directory, use `-VerifyOnly -CheckPublished` to compare the original benchmark files with their aggregate entry.
+
+#### Matched full builds
+
+For the direct comparison, runs 58–65 paired the complete earlier build (`4b76305`, original engine, bridge and scalar backend) with the complete optimized build (`1a6ac84`, optimized engine, bridge and multi-draw). The same synchronous Pillow checks ran in both. The ARM64 engine, import helper and Vulkan library hashes match run 14 in the original build and run 37 in the optimized build. All eight launches used the same application, exact MSL archive, benchmark options, HighQoS, performance core selection (16 logical CPUs) and warm pipeline cache. They ran individually, in the order original–optimized, optimized–original, optimized–original, original–optimized. No CPU profiler was active.
+
+| Build | Scores in pair order | Median score | Median FPS | First scene (s) | Main thread CPU (s) | Elapsed (s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Original | 1001, 993, 1016, 1078 | 1008.5 | 6.05 | 21.110 | 202.68 | 259.55 |
+| Optimized | 2659, 2644, 2660, 2672 | 2659.5 | 15.90 | 5.078 | 109.00 | 192.02 |
+
+The two middle observations determine each four-run median. GravityMark itself reports whole scores and FPS to one decimal. The CPU column measures the launcher's main thread from guest setup through exit, before guest resources are closed. The first-scene interval begins at the guest's benchmark marker. Elapsed time covers the launcher through guest cleanup.
+
+| Measure | Pair 1 | Pair 2 | Pair 3 | Pair 4 | Median paired change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Score | +165.6% | +166.3% | +161.8% | +147.9% | +163.7% |
+| Main thread CPU | -46.2% | -46.7% | -46.2% | -45.9% | -46.2% |
+
+All 4,084 original and 10,631 optimized scene frames were read back, with GPU timestamps for all 12,260 and 31,901 measured batches respectively. During scoring, device-wide readings taken every two seconds showed different clocks. The median of the four per-run median GPU graphics clocks rose from 1,035 to 2,100 MHz. Corresponding board power readings rose from 16.2 to 36.9 W. The median of the average GPU times per scene, including the first, fell from 48.99 to 27.93 ms. The GPU adjusted its clocks automatically. These are end-to-end results with a changing device operating point. They do not isolate the effect of translation alone.
+
+#### ARM64 engine and Vulkan controls
+
+Runs 46–57 held the optimized bridge and synchronous native observer fixed. Each block of four runs tried both engine versions with both Vulkan paths. The previous engine uses the checked interrupt path for imports. Both paths receive the same compact draw format. Scalar submits individual draws. Multi joins eligible consecutive draws after the first checked draw. Each row reports independent medians of three launches. Times are per-frame run averages in milliseconds after the first scene. Main CPU counts thread CPU time, record and wait use wall time, and GPU uses device timestamps. They overlap.
+
+| Engine | Vulkan | Scores in execution order | Median | FPS | Main CPU | Record | Wait | GPU |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous | Scalar | 2400, 2863, 2871 | 2863 | 17.1 | 26.548 | 2.362 | 28.920 | 27.778 |
+| Current | Scalar | 2214, 2484, 2931 | 2484 | 14.9 | 32.663 | 3.191 | 29.700 | 28.383 |
+| Previous | Multi | 2507, 2938, 2965 | 2938 | 17.6 | 24.986 | 0.703 | 29.217 | 28.046 |
+| Current | Multi | 2684, 2842, 3035 | 2842 | 17.0 | 26.260 | 0.798 | 29.302 | 28.120 |
+
+Multi-draw reduced median recording time by 70% with the previous engine and 75% with the current engine. Both reduced recording time in every four-run block. The application still spends roughly 29 ms per frame waiting for completion. Scores did not consistently favor the current engine with the bridge fixed. For example, the current engine scored higher in the last block on both backends, while the previous engine had higher three-run medians. Single-thread [dispatch measurements](#arm64-dispatch-measurements) provide a separate test of branch and import costs.
+
+#### Observer repeat at comparable clocks
+
+Runs 66–74 repeated all three readback checks with the same optimized build, alternating the order so each check appeared once at each position in a block of three. The per-run median GPU clock during scoring ranged from 1,995 to 2,160 MHz. The laptop was on AC power. No clocks were locked. Differences from the earlier runs at the same revision show why each comparison uses its own controls.
+
+| Observer | Scores in execution order | Median | FPS | Main CPU | Pack | Record | Commit | Wait | Readback | Validate | GPU |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pillow | 2643, 2661, 2628 | 2643 | 15.8 | 31.197 | 0.317 | 0.727 | 0.045 | 29.122 | 2.219 | 12.861 | 27.967 |
+| Native | 3090, 3068, 3048 | 3068 | 18.4 | 22.499 | 0.307 | 0.683 | 0.042 | 29.241 | 2.210 | 4.865 | 28.044 |
+| Worker | 3347, 3354, 3327 | 3347 | 20.0 | 17.853 | 0.303 | 0.681 | 0.040 | 29.690 | 2.199 | 5.243 | 28.539 |
+
+Times are medians of per-run averages in milliseconds per scene after the first. The CPU, wall and GPU intervals overlap. The 16.1% gain from native synchronous statistics and 26.6% gain with the worker are relative to the Pillow median from these nine runs. Both measure changes to the test harness. Every configuration synchronously read back 8,294,400 bytes for each scene. Each worker run validated the first scene inline and the rest in order on a single worker, with at most one previous frame pending. Worker CPU time averaged 4.629 ms per subsequent frame and the main thread spent 0.006 ms waiting for that worker, taking medians across runs.
+
+All 27,157 scenes had distinct readbacks within their runs. All 81,489 measured batches had GPU timestamps. The runtime grouped 332,237,878 of 332,425,226 indirect draws into 54,278 Vulkan calls. In a separate short diagnostic, the application issued `waitUntilCompleted` immediately after the first and second command buffers in each of three consecutive scenes. The third commit preceded presentation. Even the fastest observer spent nearly 30 ms per scene waiting on command buffers, including the time the GPU spent executing them.
+
+#### Matched ARM64 engines
+
+Runs 75–82 isolate the engine on the same optimized bridge, multi-draw backend and background validator. Two pairs ran the previous engine first, and two ran the current one first. The order was previous–current, current–previous, current–previous, previous–current. Only the ARM64 engine directory changed. The guest runner and bridge are from `1a6ac84`. All four previous-engine runs recorded zero inline imports. Each current-engine run counted more than 101 million. The median of the per-run median graphics clocks was 2,040 versus 2,025 MHz, respectively.
+
+| Engine | Scores in pair order | Median | FPS | First scene (s) | Main CPU | Record | Wait | GPU |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous | 3246, 3251, 3272, 3271 | 3261 | 19.50 | 5.394 | 18.832 | 0.677 | 29.571 | 28.361 |
+| Current | 3344, 3341, 3366, 3370 | 3355 | 20.05 | 5.124 | 17.619 | 0.672 | 29.756 | 28.574 |
+
+| Measure | Pair 1 | Pair 2 | Pair 3 | Pair 4 | Median paired change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Engine score | +3.0% | +2.8% | +2.9% | +3.0% | +2.9% |
+| CPU per frame | -5.7% | -7.0% | -3.7% | -7.2% | -6.4% |
+
+The last four columns of the first table are per-scene milliseconds after the first frame. The current engine used fewer main-thread CPU milliseconds per scene in all four pairs. The launch-to-exit main thread CPU median fell from 92.88 to 86.98 seconds and the wall time median from 196.45 to 192.81 seconds. The pairwise result applies to this configuration. The earlier four-way comparison had a wider spread, and results can change with host load.
+
+#### Seven optimized worker runs
+
+The worker trials from runs 66–74 and current-engine trials from 75–82 share the engine, import library, Vulkan and pixel helper hashes, runtime revision, shader manifest and placement policy. Combining all seven gives a median of **3,347 points at 20.0 FPS**. The maximum was 3,370 at 20.2 FPS. The other settings in each experiment serve as separate controls.
+
+| Scores in execution order | Median | FPS | First scene (s) | Main CPU | Pack + record + commit | Wait | P99 | Longest |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3347, 3354, 3327, 3344, 3341, 3366, 3370 | 3347 | 20.0 | 5.126 | 17.726 | 1.021 | 29.701 | 69.73 | 107.96 |
+
+Times after the first scene column are in milliseconds, excluding the first scene. The submission measurement sums packing, recording and commit in each run, then takes the median. It excludes completion waits and the guest's earlier work constructing the commands. The longest interval is the maximum over all seven runs.
+
+| Distinct scenes within runs | GPU timed batches | Indirect draws | Draws grouped | Multi-draw calls |
+| ---: | ---: | ---: | ---: | ---: |
+| 23,442 | 70,340 | 283,637,754 | 283,476,075 | 46,856 |
+
+#### Frame pacing
+
+The application writes two initial timestamps followed by one interval per scene. The first scene includes substantial setup. The tables above report time to that scene separately. The following table retains all subsequent scene intervals, including long pauses. P95 and P99 are medians of per-run nearest-rank percentiles. The longest interval is the maximum across each series. Counts are summed across the group. The first four rows cover the initial series, the four engine and backend combinations cover runs 46–57, Original and Optimized cover runs 58–65, Repeat covers runs 66–74 and Engine covers runs 75–82.
+
+| Series | P95 (ms) | P99 (ms) | Longest (ms) | ≥250 ms | ≥1 s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 168.09 | 191.04 | 231.80 | 0 | 0 |
+| Pillow | 98.25 | 106.92 | 169.90 | 0 | 0 |
+| Native | 91.97 | 100.49 | 1099.99 | 1 | 1 |
+| Worker | 79.75 | 87.00 | 205.53 | 0 | 0 |
+| Previous / Scalar | 71.65 | 77.58 | 5092.14 | 3 | 3 |
+| Current / Scalar | 82.94 | 96.65 | 13661.97 | 4 | 3 |
+| Previous / Multi | 69.69 | 75.45 | 237.31 | 0 | 0 |
+| Current / Multi | 72.16 | 79.22 | 344.19 | 1 | 0 |
+| Original | 163.66 | 174.39 | 1206.15 | 2 | 1 |
+| Optimized | 75.08 | 80.57 | 139.91 | 0 | 0 |
+| Repeat / Pillow | 75.16 | 81.26 | 143.21 | 0 | 0 |
+| Repeat / Native | 66.63 | 72.91 | 103.69 | 0 | 0 |
+| Repeat / Worker | 62.27 | 69.64 | 107.61 | 0 | 0 |
+| Engine / Previous | 63.58 | 70.82 | 124.51 | 0 | 0 |
+| Engine / Current | 62.55 | 69.81 | 107.96 | 0 | 0 |
+
+The two longest intervals occurred in scalar runs 47 and 48. Those launches also reported maximum backend batch times of 13.46 and 4.93 seconds. These maxima include recording, submission and waiting, and do not identify a specific root cause. The application scores and all the intervals are retained.
 
 #### Reproduce with a trusted compiler
 
@@ -1029,11 +1271,17 @@ if ($LASTEXITCODE) { throw 'Benchmark failed' }
 python -I -B tests/general_graphics.py @common @replay --verify-only
 ```
 
-The default observer uses Pillow. To opt into the equivalent native statistics pass, add `--native-pixel-stats` to the Python benchmark or `-NativePixelStats` to the PowerShell benchmark. It needs MinGW GCC for the first build. The helper processes every pixel in the same 1440 × 810 interior, counts RGB colors up to the same 4,097 sentinel and uses the same rounded luma threshold. Full-frame readback and SHA-256 remain synchronous. Saved PNG samples are independently rechecked with Pillow after the run. Passing this switch to verification also checks the current helper DLL digest. Omit it to inspect an older result without loading or rebuilding a helper.
+The default observer uses Pillow. To opt into the equivalent native statistics pass, add `--native-pixel-stats` to the Python benchmark or `-NativePixelStats` to the PowerShell benchmark. It needs MinGW GCC for the first build. The helper processes every pixel in the same 1440 × 810 interior, counts RGB colors up to the same 4,097 sentinel and uses the same rounded luma threshold. Full-frame readback remains synchronous. The default and the native observer both hash every scene on the guest thread unless parallel validation is enabled. Saved PNG samples are independently rechecked with Pillow after the run. Passing this switch to verification also checks the current helper DLL digest. Omit it to inspect an older result without loading or rebuilding a helper.
 
-The [PowerShell runner](../run-gravitymark.ps1) also accepts the same manifest with the general launcher. From the repository root, after the private preparation above, use the trusted digest returned by the compiler. Use a fresh directory for each measurement. The optional engine directory must contain a tested Unicorn DLL. Omit `Engine` to use the default engine.
+For the parallel observer add `--parallel-validation` or `-ParallelValidation` along with native statistics. The first scene remains synchronous. After that, one worker hashes and checks an immutable copy of each completed readback. A second job cannot enter the queue until the previous result has been consumed in order. The launcher drains the final result at benchmark completion and propagates any errors. `validationWorkerFrames` must equal `scenePresents - 1`. `validationWorkerCpuNanoseconds` measures the worker’s CPU time and `validationWaitNanoseconds` measures time spent waiting for results on the main thread. The worker can overlap guest execution. Its CPU time is separate from `hostThreadNanoseconds`.
+
+The [PowerShell runner](../run-gravitymark.ps1) also accepts the same manifest with the general launcher. From the repository root, after the private preparation above, use the trusted digest returned by the compiler. Use a fresh directory for each measurement. The example below selects the optional ARM64 engine and the `multi-draw` backend used in the later runs. Build those once from the same checkout or omit their build commands and corresponding `Engine` and `Backend` options to use the defaults. The example retains synchronous Pillow validation. To repeat the two other configurations, choose a fresh `Save` directory, then add `-NativePixelStats` alone or `-NativePixelStats -ParallelValidation` to both invocations.
 
 ```powershell
+.\tools\build-guest-engine.ps1 -Vectors
+if ($LASTEXITCODE) { throw 'Engine build failed' }
+cargo +stable-x86_64-pc-windows-gnu build --locked --release --features multi-draw --target-dir target/multi-draw
+if ($LASTEXITCODE) { throw 'Backend build failed' }
 $options = @{
     App = '.\GravityMark_1.89.app'
     Benchmark = $true
@@ -1045,6 +1293,7 @@ $options = @{
     PreferPerformanceCores = $true
     HighQoS = $true
     Engine = 'target/guest-engine/vectors'
+    Backend = 'target/multi-draw/release/reverse_molten.dll'
 }
 .\run-gravitymark.ps1 @options
 if ($LASTEXITCODE) { throw 'Benchmark failed' }
@@ -1107,11 +1356,11 @@ For `objc_retain(nil)` and `objc_release(nil)`, a zero 64-bit x0 already holds t
 
 The [native guest arena](../pebble-lab/darwin/guest_arena.h) tracks requested sizes, live allocations and free ranges outside guest memory. It indexes reusable ranges by size and then address. Mapped capacity, minimum alignment and allocation limits come from the guest heap. Only the normal service can grow the mapping. Large allocations, custom allocators and ambiguous frees retain their existing checks. `directAllocatorCalls` includes `inlineAllocatorCalls` and is a subset of `nativeAllocatorCalls`.
 
-The bridge shares a bounded table of reference counts with host-created Metal objects. Guest class records, untracked objects, collisions, the final release and pending autorelease claims still use ordinary services. An aligned strong store can use Unicorn's memory API within the current stack or heap after both reference transitions have been checked. `nativeStrongStores` is included in `nativeResourceCalls`.
+The bridge shares 16,384 reference-count slots with host-created Metal objects and probes up to four consecutive slots per object. Guest classes, untracked objects, unresolved collisions and final releases go through ordinary services. Without an active pool, the bridge can transfer a tracked +1 return to a matching claim on the same thread. Mismatches go back to the regular ownership code. An aligned strong store can use Unicorn's memory API within the current stack or heap after both reference transitions have been checked. The optional translator can copy a scalar directly inside a single page of owned read/write RAM. An observer, snapshot or unsuitable mapping disables that path. `nativeStrongStores` is included in `nativeResourceCalls`.
 
-For repeated indirect draws, the first message always goes through guest method resolution, resource retention and the normal encoder checks. The bridge can then collect up to 2,048 offsets for the same receiver, immutable selector, primitive and buffers. For indexed draws the index type and start must also match. Every offset must be aligned and fit the argument buffer. Unretained command buffers and writable selector names remain on the ordinary path. The bridge restores the original ordered records before another host service or a thread switch. Each call still produces one Metal draw. `batchedIndirectDraws` counts calls that took this route, including them in `nativeObjCCalls`. The [ARM64 tests](../tests/guest_render.py) compare command bytes, resource references, metadata and errors without a GPU.
+For repeated indirect draws, the first message always goes through guest method resolution, resource retention and the normal encoder checks. The bridge can then collect up to 2,048 offsets for the same receiver, immutable selector, primitive and buffers. For indexed draws the index type and start must also match. Every offset must be aligned and fit the argument buffer. Unretained command buffers and writable selector names remain on the ordinary path. The bridge flushes pending calls in order before another host service or a thread switch. Each call still describes one Metal draw. Tightly packed runs can use one head and a count up to the next state change or batch boundary. `compactIndirectRecordsSaved` counts records omitted from the host transfer. The [backend](SDK.md) can combine compatible adjacent ranges or emit the scalar commands. Irregular offsets and older backends retain ordinary record packing. `batchedIndirectDraws` counts calls that took this route, including them in `nativeObjCCalls`. The [ARM64 tests](../tests/guest_render.py) compare command bytes, resource references, metadata and errors without a GPU.
 
-For an active retained encoder, a checked send can start a run of up to 64 additional operations using immutable selectors and resources held by that command. Compute runs support buffer and offset updates, pipelines, samplers, textures, direct and indirect grids, and validated barriers. A grid or resource list is read synchronously at the call site. Resource lists longer than 32 take the ordinary path. Render runs replay checked bindings through the original encoder, including independent state for object and mesh stages. This does not add mesh drawing support. A miss, callback or thread switch drains queued commands in order. `batchedComputeBindings`, `batchedComputeDispatches`, `batchedComputeBarriers` and `batchedRenderBindings` are disjoint counts. Each contributes to `nativeObjCCalls`.
+For an active retained encoder, a checked send can start a run of up to 64 additional operations using immutable selectors and resources held by that command. Compute runs support buffer and offset updates, pipelines, samplers, textures, direct and indirect grids, and validated barriers. A grid or resource list is read synchronously at the call site. Resource lists longer than 32 take the ordinary path. Render runs cover checked bindings, pipelines, depth and stencil state, and simple raster settings. The bridge keeps separate binding state for object and mesh stages. Mesh draws remain unsupported. After a checked render-pass attachment lookup, a separate run can handle up to 32 repeated getters and scalar setters on that attachment. A writable selector or guest override prevents capture. A miss, callback or thread switch drains queued commands in order. `batchedComputeBindings`, `batchedComputeDispatches`, `batchedComputeBarriers`, `batchedRenderBindings`, `batchedRenderStates` and `batchedAttachmentCalls` are disjoint counts. Each contributes to `nativeObjCCalls`.
 
 The two Swift Hasher functions taking a seed and an integer (with or without a byte count) use the same Windows Swift runtime as the ordinary import path. After the first checked call, the bridge forwards the two or three integer registers directly. Byte counts above eight fall back to validation. The buffer overload and object references stay on the checked path. The optional [microbenchmark](../tests/guest_gate.py) compares the final CPU state after 30,000 chained calls of each form when the Swift runtime is available.
 
@@ -1179,11 +1428,53 @@ The [memory test](../tests/guest_memory.py) compares the two engines on offsets,
 
 The x86-64 build tests the Unicorn exit bit in generated code after memory operations. A pending request still follows the original unwind logic. The check remains a side effect in the translator so guest register state is available on a fault. The memory tests also stop at different scalar loads and stores, check the live flags, PC and post-indexed base register and then resume execution. These cases include a callback that explicitly redirects the PC.
 
-The optional build can also emit the slice countdown directly in translated blocks. The clock reads the host timer every 4,096 visits, as on the stock wheel. The per-block exit check still handles an explicit stop from a guest import. The `inlineSliceClock` field records whether the engine accepted this optimization. Ordinary block hooks keep their original callback path. The build tests compare the two paths on a short branch loop. Run `python.exe -B tests/guest_scheduler.py` with the selected engine to exercise exact preemption boundaries, dependent loads, context restoration and additional hooks.
+The optional build can also emit the slice countdown directly in translated blocks. On x86-64, one memory decrement sets the flags for a conditional branch. The counter expiry path synchronizes the guest PC before entering the existing scheduler. The clock reads the host timer every 4,096 visits, as on the stock wheel. The per-block exit check still handles an explicit stop from a guest import. The `inlineSliceClock` field records whether the engine accepted this optimization. Ordinary block hooks keep their original callback path. The build tests compare the two paths on a short branch loop. Run `python.exe -B tests/guest_scheduler.py` with the selected engine to exercise exact preemption boundaries, dependent loads, context restoration and additional hooks.
 
 The optional build recognizes SVC #0x81 only at aligned, registered import stubs. A successful allocation, reference update or encoder operation can return directly to the translated RET. The two instructions retain separate program counters and block boundaries. A miss uses the original exception machinery. `inlineImportCalls` counts eligible Objective-C calls already included in the bridge totals. It excludes allocation calls. Ordinary instruction observers, extra interrupt hooks, single stepping and explicit stops keep their original paths.
 
-The optional AArch64 build uses 65,536 jump cache slots indexed by page and instruction word. For a normal AArch64 state, the lookup uses the current PC and cached flags directly. It still checks the complete target key and invalidation flags. Single stepping and branch types requiring dynamic state use the full lookup. The memory suite compares calls and returns across page sizes, remapping, rewritten code, context switches and byte orders.
+The optional AArch64 build uses 65,536 jump cache slots indexed by page and instruction word. For a normal AArch64 state, the lookup uses the current PC and cached flags directly. Fixed cross-page branches precompute a slot index at translation time. Only the index is cached, so remapping or rewriting the target cannot leave a stale code pointer in the source block. It still checks the complete target key and invalidation flags. Single stepping and branch types requiring dynamic state use the full lookup. The memory suite compares calls and returns across page sizes, remapping, rewritten code, context switches and byte orders.
+
+### ARM64 dispatch measurements
+
+The [paired test](../tests/guest_dispatch.py) runs small ARM64 loops in two isolated processes. Both use the same native bridge, ARM64 MAX CPU model, scheduler and Windows logical processor. Only one worker runs at a time. Four warmup pairs precede each measurement. The test alternates which build runs first, checks the return PC, register values and import counts, and reads thread cycles around the guest execution including translation. VM setup and explicit garbage collection are outside that interval.
+
+The previous engine is the one from run 14. The current engine is the one from run 37. The two sessions below each used 20 pairs of about two million operations per case. The columns show median host cycles per operation and the median of the paired percentage changes. A negative change means fewer cycles.
+
+| Guest loop | Previous | Current | Paired change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Local add and branch | 4.41 | 4.43 | +2.39% | 11/40 |
+| Cross-page direct call | 31.72 | 18.09 | -43.24% | 40/40 |
+| Indirect call via BLR | 33.33 | 22.49 | -32.50% | 40/40 |
+| 96 alternating targets | 67.37 | 28.73 | -57.91% | 40/40 |
+| 128 targets 64 KiB apart | 189.37 | 29.32 | -84.80% | 40/40 |
+| Load and branch trampoline | 48.31 | 29.51 | -38.71% | 40/40 |
+| Objective-C release of nil | 156.17 | 50.75 | -67.54% | 40/40 |
+
+The local loop gave inconsistent results. With ten million iterations, two separate 40-pair sessions gave -0.98% and -0.96% on two different logical processors. Reversing the engine arguments on the first processor gave +0.03%. The strided targets deliberately stress jump cache collisions. The savings from those synthetic patterns cannot be applied directly to the benchmark score.
+
+After building the [optional engine](../tools/build-guest-engine.ps1), choose trusted DLL directories. For the previous build use a separate checkout of `4b76305`. Omitting `--reference` selects the pinned Unicorn wheel. Without `--core` the probe selects an available high-performance processor under the current process policy. Use `--json` to inspect individual pairs and engine digests.
+
+```powershell
+python -I -B tests/guest_dispatch.py target/guest-engine/vectors --reference $previousEngine --pairs 20 --iterations 2000000
+```
+
+### ARM64 submission measurements
+
+The [submission test](../tests/guest_submission.py) compares the checked Python bridge with the opt-in native bridge under the same current engine. Each row uses real ARM64 Objective-C messages in a synthetic guest. After four warmups, 12 pairs alternate which path runs first on one logical processor. Times include writing and translating the tiny loop, executing the sends, retaining resources and packing commands. They exclude VM construction, device work, verification and explicit garbage collection.
+
+| Message sequence | Sends | Logical records | Native records packed | Python cycles/send | Native cycles/send | Paired change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Attachment getters and setters | 1152 | 0 | 0 | 25837.5 | 6345.4 | -75.63% |
+| Raster state | 1152 | 1152 | 1152 | 28958.9 | 4501.5 | -84.46% |
+| Render stage bindings | 1152 | 864 | 864 | 31799.9 | 5096.6 | -84.06% |
+| Compute bindings, dispatches and barriers | 1152 | 1152 | 1152 | 36361.8 | 4882.4 | -86.45% |
+| Dense indexed indirect draws | 4175 | 4175 | 3 | 33545.6 | 553.8 | -98.36% |
+
+The attachment case updates descriptor state. Inactive stages retain bindings without emitting commands. For the dense run the test expands the three packed records independently and compares all 4,175 command records byte for byte. Every case checks the return PC, counts, resource holds, selectors, final state and message history. These short loops emphasize repeated messages. The [full application](#matched-full-builds) also performs scene work, changes state, waits on GPU commands and validates every frame. Its earlier build already used a native bridge.
+
+```powershell
+python -I -B tests/guest_submission.py target/guest-engine/vectors --pairs 12 --json
+```
 
 ## Command timing
 

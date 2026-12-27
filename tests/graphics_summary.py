@@ -34,6 +34,59 @@ def worker_times(counts, frames, native, seconds, required=False):
     return dict(zip(WORKER_TIMES, values))
 
 
+def add_pacing(row, raw, summary, execution):
+    """Attach only checked timing aggregates. Leave the original GPU observations intact."""
+    from gravitymark_result import frame_pacing, frame_times
+
+    check(hashlib.sha256(raw).hexdigest() == row['timesSha256'], 'wrong pacing file')
+    process, = execution['processes']
+    if 'cpuPlacement' in execution:
+        row['cpuPlacement'] = execution['cpuPlacement']
+    if 'hostThreadNanoseconds' in process:
+        row['hostThreadNanoseconds'] = process['hostThreadNanoseconds']
+    timing = frame_times(raw)
+    check(all(timing[k] == v for k, v in row['timing'].items()), 'unexpected timing data')
+    row['pacing'] = frame_pacing(raw)
+    row['longestBatchSeconds'] = process['longestBatchSeconds']
+    if 'firstFrameCounters' in summary:
+        start, first, end = [summary[key] for key in ('startCounters', 'firstFrameCounters', 'finishCounters')]
+        for key in ('backendBatches', 'gpuTimedBatches', 'gpuNanoseconds'):
+            check(all(type(mark.get(key)) is int for mark in (start, first, end))
+                  and 0 <= start[key] <= first[key] <= end[key] <= process[key]
+                  and end[key]-start[key] == row['measured'][key], 'invalid first frame '+key)
+        batches = first['backendBatches']-start['backendBatches']
+        check(0 < batches == first['gpuTimedBatches']-start['gpuTimedBatches'],
+              'missing first frame GPU timestamps')
+        row['measured']['firstFrameGpuNanoseconds'] = first['gpuNanoseconds']-start['gpuNanoseconds']
+
+
+def check_pacing(row):
+    p, w, t = row['pacing'], row['measured'], row['timing']
+    n = w['scenePresents']-1
+    check(isinstance(p, dict) and set(p) == {
+              'intervals', 'p95Us', 'p99Us', 'maxUs', 'atLeast250ms', 'atLeast1s'}
+          and all(type(v) is int and v >= 0 for v in p.values()) and p['intervals'] == n > 0
+          and p['p95Us'] <= p['p99Us'] <= p['maxUs'] <= round(t['maxSeconds']*1e6)
+          and 0 <= p['atLeast1s'] <= p['atLeast250ms'] <= n,
+          'invalid frame pacing')
+    for key, limit in (('atLeast250ms', 250_000), ('atLeast1s', 1_000_000)):
+        for value, percentile in (('maxUs', 100), ('p95Us', 95), ('p99Us', 99)):
+            check((p[value] >= limit) == (p[key] > n*(100-percentile)//100),
+                  'inconsistent long frame counts')
+    if 'hostThreadNanoseconds' in row:
+        total = row['hostThreadNanoseconds']
+        check(type(total) is int and 0 <= w.get('hostThreadNanoseconds', 0) <= total
+              and 0 < total < (row['elapsedSeconds']+.1)*1e9, 'invalid main thread CPU counter')
+    if 'cpuPlacement' in row:
+        from verify_cpu import check_placement
+        observed = [dict(blockProfile=dict(cpuSamples=row['cpuSamples']))] if 'cpuSamples' in row else []
+        check_placement(dict(cpuPlacement=row['cpuPlacement'], processes=observed))
+    check(type(row['longestBatchSeconds']) in (float, int)
+          and 0 < row['longestBatchSeconds'] <= row['elapsedSeconds'], 'invalid backend duration')
+    if 'hostThreadNanoseconds' in w:
+        check(0 < w.get('firstFrameGpuNanoseconds', 0) <= w['gpuNanoseconds'], 'missing first frame GPU time')
+
+
 def measured(row):
     counts = row['measured']
     check(row['exitCode'] == 0 and row['inputUnchanged'] is True and row['startupVerified'] is True
@@ -129,6 +182,9 @@ def measured(row):
           and 0 < timing['medianSeconds'] <= timing['maxSeconds'] and timing['measuredSpan'] > 0
           and abs(timing['measuredSpan']-row['benchmarkSeconds']) <= .1
           and abs(timing['intervals']/timing['measuredSpan']-row['fps']) <= .051, 'inconsistent frame timing')
+    if 'pacing' in row or 'longestBatchSeconds' in row:
+        check('pacing' in row and 'longestBatchSeconds' in row, 'missing frame timing')
+        check_pacing(row)
     # Keep the app's score independent from the interval count. The digest
     # binds it to the three measured lines retained in the local evidence.
     check(type(row['score']) is int and row['score'] >= 0
@@ -163,7 +219,7 @@ def metrics_digest(row):
     return hashlib.sha256(lines.encode('ascii')).hexdigest()
 
 
-def summarize(summary, execution, work, description, revision):
+def summarize(summary, execution, work, description, revision, *, times=None):
     """Accept only fields already checked by general_graphics.verify_saved."""
     process, = execution['processes']
     row = dict(runtimeRevision=revision, elapsedSeconds=execution['elapsedSeconds'],
@@ -207,6 +263,8 @@ def summarize(summary, execution, work, description, revision):
         row['pixelStatsSha256'] = summary['pixelStatsSha256']
     for key in ('backendBatches', 'gpuTimedBatches', 'gpuNanoseconds', 'backendSeconds'):
         row['measured'][key] = round(summary['finishCounters'][key]-summary['startCounters'][key], 6)
+    if times is not None:
+        add_pacing(row, times, summary, execution)
     measured(row)
     return row
 

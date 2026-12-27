@@ -14,13 +14,15 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tests'))
-from gravitymark import (BENCHMARK_ARGV, EXPECTED, OUT, TIMES, ProgressLog, SceneCapture,
-                         code_pages, deferred_light_status, hashes)
-from gravitymark_result import check, result_lines, scene_work, verified_metrics
-from runner import BACKEND, host_counters, main as launch, submission_times
-from import_counts import check_fast_imports
-from verify_cpu import check_placement, check_profile
-from bundle import Program
+from gravitymark import (  # noqa: E402
+    BENCHMARK_ARGV, EXPECTED, OUT, TIMES, ProgressLog, SceneCapture,
+    code_pages, deferred_light_status, hashes,
+)
+from gravitymark_result import check, result_lines, scene_work, verified_metrics  # noqa: E402
+from runner import BACKEND, host_counters, main as launch, submission_times  # noqa: E402
+from import_counts import check_fast_imports  # noqa: E402
+from verify_cpu import check_placement, check_profile  # noqa: E402
+from bundle import Program  # noqa: E402
 
 SAMPLE_LIMIT = 7
 SAMPLE_GAP = 25
@@ -461,7 +463,8 @@ def verify_saved(opts):
         verify_public(doc, (ROOT/'docs/Launcher.md').read_text(encoding='utf-8'))
         row = next((r for r in doc['runs'] if r['executionSha256'] == summary['executionSha256']), None)
         check(row and doc['device'] == worker['device'] and
-              row == summarize(summary, execution, work, description, row['runtimeRevision']),
+              row == summarize(summary, execution, work, description, row['runtimeRevision'],
+                               times=times if 'pacing' in row else None),
               'no matching published result')
     print('PASS', worker['device'], 'Metal', metrics['score'], 'points,', metrics['fps'], 'FPS,',
           metrics['benchmarkSeconds'], 'seconds,', len(scenes), 'scene frames,', work['distinctFrames'],

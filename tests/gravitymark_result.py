@@ -64,8 +64,7 @@ def result_from_log(stdout):
     return dict(score=score, fps=fps, benchmarkSeconds=duration)
 
 
-def frame_times(raw, scenes=None):
-    """Read the program's -times file and optionally align it with the GPU readbacks."""
+def _timed_rows(raw):
     check(raw and len(raw) <= 16 << 20, 'missing or oversized frame-time report')
     rows = []
     for line in raw.decode('ascii').splitlines():
@@ -84,6 +83,23 @@ def frame_times(raw, scenes=None):
             check(i == 0 and delta == 0 and pass_id == 0, 'missing initial timestamp')
         rows.append((i, stamp, delta, pass_id))
     check(len(rows) >= 3 and rows[-1][1] > rows[1][1], 'missing timed interval')
+    return rows
+
+
+def frame_pacing(raw):
+    """Summarize scene intervals after the first present, in integer microseconds."""
+    rows = _timed_rows(raw)
+    check(len(rows) >= 4, 'need two scenes for frame pacing')
+    after = sorted(round(r[2]*1_000_000) for r in rows[3:])
+    n = len(after)
+    return dict(intervals=n, p95Us=after[(95*n-1)//100], p99Us=after[(99*n-1)//100],
+                maxUs=after[-1], atLeast250ms=sum(t >= 250_000 for t in after),
+                atLeast1s=sum(t >= 1_000_000 for t in after))
+
+
+def frame_times(raw, scenes=None):
+    """Read the program's -times file and optionally align it with GPU readbacks."""
+    rows = _timed_rows(raw)
     if scenes is not None:
         # The app records a baseline and a start tick before the first presentation.
         check(len(rows) == len(scenes) + 2, 'frame-time and presentation counts disagree')
