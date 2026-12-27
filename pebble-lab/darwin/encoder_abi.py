@@ -671,6 +671,41 @@ class EncoderABI:
             gate.capture_encoder(cmd, state, op, token, binding_slot)
         return 0
 
+    @staticmethod
+    def bind_render_buffer(state, op, ptr, offset, slot, native):
+        """Install a validated vertex or fragment binding, replacing inline bytes."""
+        code = BUFFERS[op]
+        state['buffers'][code, slot] = ptr
+        state['uniforms'].pop((code+1, slot), None)
+        record = Record(code, slot, native)
+        record.args[0] = offset
+        state['records'].append(record)
+
+    @staticmethod
+    def bind_render_image(state, op, ptr, slot, native):
+        code, kind = BINDINGS[op]
+        state['textures' if kind == 'MTLTexture' else 'samplers'][code, slot] = ptr
+        state['records'].append(Record(code, slot, native))
+
+    def retained_render_bindings(self, state, codes, items, selectors):
+        """Flush device-, slot- and offset-checked sends after acquiring all holds."""
+        vm = self.vm
+        for i, code in enumerate(codes):
+            op = selectors[code]
+            pos = i*9
+            ptr, arg = items[pos+1], items[pos+2]
+            if op in BUFFERS:
+                self.bind_render_buffer(state, op, ptr, arg, items[pos+3],
+                                        vm.metal_abi.buffers[ptr]['handle'])
+            elif op in BINDINGS:
+                kind = BINDINGS[op][1]
+                native = vm.metal_abi.textures[ptr] if kind == 'MTLTexture' else vm.pipeline.native(ptr)
+                self.bind_render_image(state, op, ptr, arg, native)
+            else:
+                stage, kind = EXTRA_STAGES[op]
+                require(kind == 'MTLBuffer', 'invalid retained stage resource')
+                state.setdefault('extraStages', {})[stage, kind, items[pos+3]] = (ptr, arg)
+
     def _encode(self, cmd, state, op, args):
         vm = self.vm
         records = state['records']
@@ -771,11 +806,7 @@ class EncoderABI:
                         'invalid buffer device or offset')
                 self._hold(cmd, ptr)
                 native = vm.metal_abi.buffers[ptr]['handle']
-            state['buffers'][BUFFERS[op], slot] = ptr
-            state['uniforms'].pop((BUFFERS[op]+1, slot), None)
-            record = Record(op=BUFFERS[op], slot=slot, a=native)
-            record.args[0] = offset
-            records.append(record)
+            self.bind_render_buffer(state, op, ptr, offset, slot, native)
         elif op in OFFSETS:
             offset, slot = args[:2]
             code = OFFSETS[op]
@@ -810,15 +841,14 @@ class EncoderABI:
             bindings[stage, kind, slot] = (ptr, offset)
         elif op in BINDINGS:
             ptr, slot = args[:2]
-            opcode, typ = BINDINGS[op]
+            typ = BINDINGS[op][1]
             require(slot < (128 if typ == 'MTLTexture' else 16), 'bad render binding index')
             native = None
             if ptr:
                 require(vm.handle(ptr, typ)['device'] == state['device'], 'cross-device binding')
                 self._hold(cmd, ptr)
                 native = vm.metal_abi.textures[ptr] if typ == 'MTLTexture' else vm.pipeline.native(ptr)
-            state['textures' if typ == 'MTLTexture' else 'samplers'][opcode, slot] = ptr
-            records.append(Record(op=opcode, slot=slot, a=native))
+            self.bind_render_image(state, op, ptr, slot, native)
         elif op in (INDIRECT,INDEXED_INDIRECT):
             # Keep GPU-produced arguments on the GPU, including those
             # generated earlier in the same command buffer.

@@ -68,6 +68,8 @@ RENDER_OPS = ('setVertexBuffer:offset:atIndex:', 'setFragmentBuffer:offset:atInd
               'setVertexTexture:atIndex:', 'setFragmentTexture:atIndex:',
               'setVertexSamplerState:atIndex:', 'setFragmentSamplerState:atIndex:')
 ENCODER_OPS = COMPUTE_OPS + RENDER_OPS
+ENCODER_EVENTS = tuple('msg.'+name for name in ENCODER_OPS)
+RECENT_MESSAGES = tuple('msg '+name+' ' for name in ENCODER_OPS)
 ENCODER_INDEX = {name: i for i, name in enumerate(ENCODER_OPS)}
 BUFFER, OFFSET, PIPELINE, TEXTURE, SAMPLER, GROUPS, THREADS, INDIRECT, BARRIER, SCOPE = range(10)
 
@@ -396,7 +398,6 @@ class NativeGate:
         run.used = run.limit = 0
         if not count:
             return
-        from metal_abi import Record
         vm = self.vm
         if run.pending_count:
             # A synchronous service, a final release or the end of the slice
@@ -411,70 +412,70 @@ class NativeGate:
                 obj.slot.pending = 0
                 vm.encoder._hold(cmd, token)
             self.reused_bindings += len(pending)
-        buffers = vm.metal_abi.buffers
-        append = state['records'].append
-        slots, bindings = state['buffers'], state.get('computeBindings')
         # The host resolves tokens to handles. No guest address or raw pointer
         # is ever interpreted as a record. The encoder owns the resources.
         items = run.items[:count*9]
         codes = items[::9]
+        if run.render:
+            vm.encoder.retained_render_bindings(state, codes, items, ENCODER_OPS)
+            self.render_bindings += count
+        else:
+            self._compute_records(state, items, codes)
+            dispatches = codes.count(GROUPS) + codes.count(THREADS) + codes.count(INDIRECT)
+            barriers = codes.count(BARRIER) + codes.count(SCOPE)
+            self.dispatch_calls += dispatches
+            self.barrier_calls += barriers
+            self.binding_calls += count - dispatches - barriers
+        if count == 1 or codes.count(codes[0]) == count:
+            self._messages(state, ENCODER_OPS[codes[0]], count)
+        else:
+            # A mixed batch can be longer than either bounded history. Keep
+            # the exact chronological tail and count even discarded events.
+            self.objc_calls += count
+            vm.events['objc_msgSend'] += count
+            vm.events.update(map(ENCODER_EVENTS.__getitem__, codes))
+            vm.last_selectors.extend(map(ENCODER_OPS.__getitem__, codes[-vm.last_selectors.maxlen:]))
+            suffix = hex(state['encoder'])
+            vm.recent.extend([RECENT_MESSAGES[c] + suffix for c in codes[-vm.recent.maxlen:]])
+
+    def _compute_records(self, state, items, codes):
+        from metal_abi import Record
+        vm = self.vm
+        buffers = vm.metal_abi.buffers
+        append = state['records'].append
+        slots, bindings = state['buffers'], state['computeBindings']
         for start, code in enumerate(codes):
             i = start*9
-            if run.render:
-                # The ordinary encoder owns all render state, including
-                # inactive object and mesh bindings and uniform replacement.
-                vm.encoder._encode(cmd, state, ENCODER_OPS[code], items[i+1:i+4])
-                continue
             token, slot = items[i+1], items[i+2]
             if code in (BUFFER, OFFSET):
-                binding = Record(op=12, slot=slot, a=buffers[token]['handle'])
+                binding = Record(12, slot, buffers[token]['handle'])
                 binding.args[0] = items[i+3]
                 bindings[slot] = binding
                 if code == BUFFER:
                     slots[12, slot] = token
                     record = binding
                 else:
-                    record = Record(op=14, slot=slot)
+                    record = Record(14, slot)
                     record.args[0] = items[i+3]
             elif code == PIPELINE:
                 state['pipeline'] = token
-                record = Record(op=11, a=vm.pipeline.compute[token])
+                record = Record(11, 0, vm.pipeline.compute[token])
             elif code in (TEXTURE, SAMPLER):
                 state['indirectUnsupportedBindings'] = True
                 if code == TEXTURE:
-                    record = Record(op=15, slot=slot, a=vm.metal_abi.textures[token])
+                    record = Record(15, slot, vm.metal_abi.textures[token])
                 else:
-                    record = Record(op=16, slot=slot, a=vm.pipeline.native(token))
+                    record = Record(16, slot, vm.pipeline.native(token))
             elif code in (GROUPS, THREADS):
-                record = Record(op=19 if code == GROUPS else 18)
+                record = Record(19 if code == GROUPS else 18)
                 record.args[:6] = items[i+3:i+9]
             elif code == INDIRECT:
-                record = Record(op=20, a=buffers[token]['handle'])
+                record = Record(20, 0, buffers[token]['handle'])
                 record.args[:4] = items[i+3:i+7]
             else:
                 require(code in (BARRIER, SCOPE), 'invalid compute operation')
-                record = Record(op=21)
+                record = Record(21)
             append(record)
-        dispatches = codes.count(GROUPS) + codes.count(THREADS) + codes.count(INDIRECT)
-        barriers = codes.count(BARRIER) + codes.count(SCOPE)
-        self.dispatch_calls += dispatches
-        self.barrier_calls += barriers
-        if run.render:
-            self.render_bindings += count
-        else:
-            self.binding_calls += count - dispatches - barriers
-        if count == 1 or codes.count(codes[0]) == count:
-            self._messages(state, ENCODER_OPS[codes[0]], count)
-        else:
-            # Preserve selector and diagnostic order across mixed commands.
-            self.objc_calls += count
-            vm.events['objc_msgSend'] += count
-            suffix = ' ' + hex(state['encoder'])
-            for code in codes:
-                op = ENCODER_OPS[code]
-                vm.events['msg.' + op] += 1
-                vm.last_selectors.append(op)
-                vm.recent.append('msg ' + op + suffix)
 
     def _messages(self, state, op, count):
         vm = self.vm

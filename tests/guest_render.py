@@ -419,6 +419,54 @@ def stage_fixture(native=True, retained=True):
 
 
 class RenderBindings(unittest.TestCase):
+    def test_random_stages_across_flush_boundaries(self):
+        import random
+        from native_gate import MAX_BINDINGS
+        from metal_abi import pack_records
+        rng = random.Random(3814)
+        ref, control = stage_fixture(False)
+        vm, state = stage_fixture()
+        for guest in (ref, vm):
+            guest.last_selectors = deque(maxlen=7)
+        for n in (1, 17, MAX_BINDINGS-1, MAX_BINDINGS, MAX_BINDINGS+1, 119):
+            calls = []
+            for i in range(n):
+                op = rng.randrange(VBUF, FSAMP+1)
+                if op <= MBUF:
+                    calls.append((op, rng.choice((BUF_A, BUF_B)), 4*rng.randrange(1024),
+                                  rng.choice((0, 1, 30))))
+                elif op <= FTEX:
+                    calls.append((op, TEX, rng.choice((0, 127))))
+                else:
+                    calls.append((op, SAMP, rng.choice((0, 15))))
+            for guest in (ref, vm):
+                invoke(guest, calls, 3)
+            self.assertEqual(snapshot(vm, state), snapshot(ref, control))
+            self.assertEqual(bytes(pack_records(state['records'])), bytes(pack_records(control['records'])))
+            if n > 1:
+                tail = [ref.objc._selector_names[c[0]] for c in (calls*3)[-18:]]
+                self.assertEqual(list(vm.recent), ['msg '+op+' '+hex(RECEIVER) for op in tail])
+            for key in ('textures', 'samplers', 'extraStages'):
+                self.assertEqual(state.get(key), control.get(key))
+        self.assertGreater(vm.native_gate.render_bindings, 800)
+
+    def test_rebinding_buffer_after_inline_bytes_retains_order(self):
+        from metal_abi import Record
+        for native in (False, True):
+            vm, state = stage_fixture(native)
+            state['data'] = []
+            vm.objc._selector_names[334] = 'setVertexBytes:length:atIndex:'
+            vm.uc.mem_write(LEFT, b'host')
+            invoke(vm, (RENDER_BINDS[0], (334, LEFT, 4, 0), RENDER_BINDS[1], RENDER_BINDS[0]))
+            records = state['records']
+            self.assertEqual([r.op for r in records], [23, 24, 28, 23])
+            self.assertEqual(records[1].length, 4)
+            self.assertEqual(state['data'][0].raw[:records[1].length], b'host')
+            self.assertEqual(bytes(records[0]), bytes(records[-1]))
+            self.assertEqual(state['buffers'][23, 0], BUF_B)
+            self.assertEqual(state['uniforms'], {})
+            self.assertIs(type(records[-1]), Record)
+
     def test_mixed_render_stages_keep_records_and_diagnostics(self):
         for retained in (True, False):
             vm, state = stage_fixture(retained=retained)
