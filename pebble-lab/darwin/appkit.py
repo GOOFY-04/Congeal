@@ -635,12 +635,13 @@ class AppKit:
             if op == 'thermalState' and self.vm.extension:
                 return 0  # No thermal notifications in user mode.
             if op == 'isOperatingSystemAtLeastVersion:' and self.vm.extension:
-                return int((13, 0, 0) >= struct.unpack('<3q', self.vm.uc.mem_read(a, 24)))
+                return int(self.vm.extension.macos_version >= struct.unpack('<3q', self.vm.uc.mem_read(a, 24)))
             if op == 'operatingSystemVersionString' and self.vm.extension:
-                return self.nsstring('Version 13.0 (Congeal on Windows x64)', True)
+                version = '%d.%d' % self.vm.extension.macos_version[:2]
+                return self.nsstring(f'Version {version} (Congeal on Windows x64)', True)
             if op == 'operatingSystemVersion' and self.vm.extension:
                 from unicorn.arm64_const import UC_ARM64_REG_X8
-                self.vm.abi.put(self.vm.uc.reg_read(UC_ARM64_REG_X8), '3q', 13, 0, 0)
+                self.vm.abi.put(self.vm.uc.reg_read(UC_ARM64_REG_X8), '3q', *self.vm.extension.macos_version)
                 return 0
             if op == 'physicalMemory' and self.vm.extension:
                 return self.vm.heap_limit

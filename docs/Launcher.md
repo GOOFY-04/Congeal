@@ -156,6 +156,10 @@ Bindings use the library ordinal in each importing image. An install name must m
 
 ## Guest environment and files
 
+Guest version queries default to macOS 13.0. Use `run --guest-macos 14.0` to exercise code guarded by a macOS 14 availability test. The launcher records `guestMacOS` and uses the selection for child processes, `NSProcessInfo`, `kern.osproductversion` and [Clang's Darwin availability checks](https://github.com/llvm/llvm-project/blob/main/compiler-rt/lib/builtins/os_version_check.c). These checks compare the first macOS requirement in a platform table. A query with no macOS requirement succeeds. This option changes the reported guest version only. Use selector and feature checks to determine whether a particular API is implemented.
+
+The Darwin bridge also accepts `rewind` on guest streams and a bounded integer subset of `sscanf` with literal delimiters, whitespace, `%%`, `%d`, `%u`, `%x` and `%X`. Unsupported formats fail before any assignment. A guest assertion stops the run without disclosing the guest's source path or assertion text.
+
 The guest environment returned by `NSProcessInfo` uses the same virtual values as `getenv`. Swift can bridge string dictionaries with normalized key hashing and linear probing. Foundation directory creation, file copies and listings use the in-memory filesystem shared by the guest parent and child. Copying an indexed app resource into guest storage leaves the original file unchanged. The bridge supports single files, a subset of directory options and the guest's existing in-memory database adapter. These changes do not persist when the launcher exits.
 
 ### Swift value layouts

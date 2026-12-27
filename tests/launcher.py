@@ -1008,6 +1008,99 @@ class MemoryTests(unittest.TestCase):
             self.assertEqual(vm.events['memmove'], 3)
 
 
+class AvailabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.vm = Guest(False)
+        self.vm.heap_limit = 64 << 20
+        self.system = self.vm.extension
+        self.system.get, self.system.put = SwiftABI.get.__get__(self.vm), SwiftABI.put.__get__(self.vm)
+
+    def call(self, name, *args):
+        return self.system.call(name, *args, *([0]*(8-len(args))))
+
+    def test_darwin_availability(self):
+        from runner import parser
+        def available(*entries):
+            self.vm.uc.mem_write(LEFT, b''.join(struct.pack('<II', *e) for e in entries))
+            return self.call('_availability_version_check', len(entries), LEFT)
+        old = (1, 13 << 16)
+        new = (1, 14 << 16)
+        self.assertEqual(parser().parse_args(['run', 'demo']).guest_macos, '13.0')
+        self.assertEqual(self.call('_availability_version_check', 0, 0), 1)
+        self.assertEqual(available(old), 1)
+        self.assertEqual(available((1, (13 << 16) | 1)), 0)
+        self.assertEqual(available((6, 26 << 16), new), 0)
+        self.assertEqual(available((2, 26 << 16)), 1)
+        self.assertEqual(available(old, new), 1)
+        self.assertEqual(available(new, old), 0)
+        self.system.macos_version = (14, 0, 0)
+        self.assertEqual(available((2, 26 << 16), new), 1)
+        self.assertEqual(available((1, (14 << 16) | 0x100)), 0)
+        self.assertEqual(self.call('_availability_version_check', (1 << 32)+1, LEFT), 0)
+        for count, ptr in ((1, 0), (65, LEFT), (2, (1 << 64)-8)):
+            with self.assertRaisesRegex(ValueError, 'version table'):
+                self.call('_availability_version_check', count, ptr)
+
+    def test_process_info_matches_sysctl(self):
+        from appkit import AppKit
+        from unicorn.arm64_const import UC_ARM64_REG_X8 as X8
+        vm = self.vm
+        vm.abi = self.system
+        vm.objects = {1: ['NSProcessInfo', {}, 1]}
+        kit = AppKit.__new__(AppKit)
+        kit.vm, kit.nsstring = vm, lambda value, auto: value
+        vm.uc.reg_write(X8, RIGHT)
+        self.system.put(LEFT, '3q', 14, 0, 0)
+        vm.uc.mem_write(LEFT+32, b'kern.osproductversion\0')
+        for major in (13, 14):
+            self.system.macos_version = (major, 0, 0)
+            self.assertEqual(kit.message(1, 'operatingSystemVersion'), 0)
+            self.assertEqual(struct.unpack('<3q', vm.uc.mem_read(RIGHT, 24)), (major, 0, 0))
+            self.assertEqual(kit.message(1, 'isOperatingSystemAtLeastVersion:', LEFT), int(major >= 14))
+            self.assertTrue(kit.message(1, 'operatingSystemVersionString').startswith(f'Version {major}.0 '))
+            self.system.put(RIGHT+32, 'Q', 8)
+            self.assertEqual(self.call('sysctlbyname', LEFT+32, RIGHT, RIGHT+32, 0, 0), 0)
+            self.assertEqual(vm.text(RIGHT), f'{major}.0')
+            self.assertEqual(self.system.get(RIGHT+32), 5)
+
+    def test_integer_scan_stack_and_failures(self):
+        from unicorn.arm64_const import UC_ARM64_REG_SP as SP
+        vm = self.vm
+        vm.uc.reg_write(SP, RIGHT)
+        self.system.put(RIGHT, 'QQQ', RIGHT+32, RIGHT+36, RIGHT+40)
+        def scan(data, fmt=b'%d.%d.%d'):
+            vm.uc.mem_write(LEFT, data+b'\0')
+            vm.uc.mem_write(LEFT+256, fmt+b'\0')
+            return self.call('sscanf', LEFT, LEFT+256)
+        self.assertEqual(scan(b' 14.01.2 rc'), 3)
+        self.assertEqual(struct.unpack('<iii', vm.uc.mem_read(RIGHT+32, 12)), (14, 1, 2))
+        self.assertEqual(scan(b'15.4'), 2)
+        self.assertEqual(scan(b'Ver -2 8 0xf%', b'Ver %d %u %x%%'), 3)
+        self.assertEqual(struct.unpack('<iii', vm.uc.mem_read(RIGHT+32, 12)), (-2, 8, 15))
+        self.assertEqual(scan(b'none'), 0)
+        self.assertEqual(scan(b''), -1)
+        for fmt in (b'%n', b'%s', b'%d%d%f', b'%', b'%ld'):
+            with self.assertRaisesRegex(ValueError, 'sscanf'):
+                scan(b'2 3 4', fmt)
+        self.assertEqual(struct.unpack('<iii', vm.uc.mem_read(RIGHT+32, 12)), (-2, 8, 15))
+        self.system.put(RIGHT, 'Q', 0)
+        with self.assertRaisesRegex(ValueError, 'destination'):
+            scan(b'2')
+
+    def test_stream_rewind_and_assert(self):
+        import io
+        self.vm.stdout_file = 88
+        self.system.stderr = 89
+        stream = io.BytesIO(b'Q')
+        stream.read()
+        self.system.streams[1] = [stream, False, '', True]
+        self.assertEqual(self.call('rewind', 1, 40, 1), 0)
+        self.assertEqual(self.call('feof', 1), 0)
+        self.assertEqual(stream.read(), b'Q')
+        with self.assertRaisesRegex(RuntimeError, '^guest assertion failed$'):
+            self.call('__assert_rtn', 1, 2, 3, 4)
+
+
 class ScanTests(unittest.TestCase):
     def setUp(self):
         names = ('strcspn', 'strspn', 'strtol', 'strtoll', 'strtoul', 'strtoull', 'strtoll_l',

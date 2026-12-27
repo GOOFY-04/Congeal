@@ -119,7 +119,8 @@ class LibSystem:
         strncmp strstr strtol strtoll strtoul strtoull strtoll_l strtoull_l time
         objc_storeStrong objc_retainAutorelease objc_retainAutoreleaseReturnValue
         objc_unsafeClaimAutoreleasedReturnValue objc_opt_new objc_alloc_init objc_opt_respondsToSelector
-        stat mkdir chdir fopen fclose fread fwrite fseek ftell fseeko ftello
+        stat mkdir chdir fopen fclose fread fwrite fseek ftell fseeko ftello rewind
+        _availability_version_check __assert_rtn
         feof ferror fputs fputc fflush remove rename
         vsnprintf snprintf snprintf_l vsnprintf_l sprintf __sprintf_chk fprintf
         localtime localtime_r gmtime gmtime_r strftime strftime_l mktime sysctl sysctlbyname popen system strerror strerror_r
@@ -139,6 +140,7 @@ class LibSystem:
         self.fast_compares = fast_compares
         self.timed_slices = timed_slices
         self.cwd = cwd
+        self.macos_version = (13, 0, 0)
         marker = cwd.find('.app/Contents')
         self.bundle = cwd[:marker+4] if marker >= 0 else None
         self.bundle_info = {}
@@ -405,6 +407,22 @@ class LibSystem:
             return posix_abi.call(self, name, a, b, c, d, e, f, g, h)
         vm = self.vm
         text, read, write = vm.text, vm.uc.mem_read, vm.uc.mem_write
+        if name == '_availability_version_check':
+            # dyld_build_version_t contains a platform ID and a packed version.
+            # A macOS guest uses the first macOS entry. Other platforms do not
+            # impose a version requirement on this process.
+            count = a & 0xffffffff
+            require(count <= 64 and (not count or 0 < b <= (1 << 64)-8*count),
+                    'invalid platform version table')
+            major, minor, patch = self.macos_version
+            for i in range(count):
+                platform, version = struct.unpack('<II', read(b+8*i, 8))
+                if platform == 1:
+                    return int(version <= (major << 16 | minor << 8 | patch))
+            return 1
+        if name == '__assert_rtn':
+            # The guest may include paths and application data in the assertion.
+            raise RuntimeError('guest assertion failed')
         if name == 'setjmp':
             self.put(a, 'Q' * len(PRESERVED), *vm.uc.reg_read_batch(PRESERVED))
             return 0
@@ -613,6 +631,7 @@ class LibSystem:
                 return self.fail(1)
             # Only one translated CPU context can execute at any instant.
             props = {
+                'kern.osproductversion': '%d.%d' % self.macos_version[:2],
                 'hw.model': 'Congeal (Windows x64)',
                 'hw.machine': 'arm64',
                 'hw.memsize': vm.heap_limit,
@@ -823,7 +842,9 @@ class LibSystem:
             return 0
         if name in ('ftell', 'ftello'):
             return self.stream(a).tell()
-        if name in ('fseek', 'fseeko'):
+        if name in ('fseek', 'fseeko', 'rewind'):
+            if name == 'rewind':
+                b = c = 0
             try:
                 self.stream(a).seek(b - (1 << 64) if b >> 63 else b, c)
             except (OSError, ValueError):

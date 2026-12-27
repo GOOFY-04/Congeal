@@ -339,6 +339,7 @@ class Launcher:
                            engine='Unicorn ' + u.__version__, engineSha256=engine,
                            timer=time.get_clock_info('perf_counter').implementation,
                            tickNanoseconds=clocks.resolution_ns)
+        self.report['guestMacOS'] = options.guest_macos
         if options.backend.is_file():
             with options.backend.open('rb') as binary:
                 self.report['backendSha256'] = hashlib.file_digest(binary, 'sha256').hexdigest()
@@ -391,6 +392,7 @@ class Launcher:
             cwd = parent.cwd if parent else posixpath.dirname(path)
             system = GuestProcess(cwd, program.files, run_child=self.run if program.bundle else None,
                                   pid=pid, ppid=parent.pid if parent else 1, timed_slices=True)
+            system.macos_version = (int(options.guest_macos.split('.')[0]), 0, 0)
             system.bundle, system.bundle_info = program.bundle, program.info
             system.thread_start_ns = time.thread_time_ns()
             system.native_imports = options.native_imports
@@ -602,6 +604,8 @@ def parser():
                            help='separate guest malloc budget for requests above 512 MiB (default 3072)')
             c.add_argument('--texture-handles', type=int, default=1024,
                            help='maximum live textures plus views (default 1024)')
+            c.add_argument('--guest-macos', choices=('13.0', '14.0'), default='13.0',
+                           help='version for guest availability checks and NSProcessInfo (default 13.0)')
             c.add_argument('--msl23', action='store_true', help='opt in to an MSL 2.3 language ceiling')
             c.add_argument('--mtk-frames', type=int, default=0, metavar='COUNT',
                            help='capture a bounded MTKView delegate loop after NSApplication.run')

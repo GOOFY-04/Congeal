@@ -38,7 +38,7 @@ __tolower __toupper ___tolower_l ___toupper_l __maskrune_l
 newlocale freelocale setlocale localeconv localeconv_l strcoll_l strxfrm_l asprintf_l
 strcspn strspn strnlen strdup strndup strlcpy strlcat __strlcpy_chk __strlcat_chk
 strtod strtof strtold strtod_l strtof_l strtold_l atof atoi atol atoll
-asprintf vasprintf vasprintf_l
+asprintf vasprintf vasprintf_l sscanf
 __strncpy_chk __memmove_chk vfprintf printf puts putchar
 """.split())
 
@@ -235,10 +235,44 @@ def _compare(system, name, a, b, c, d, e):
     return vm.branch(cb, left, right)
 
 
+def _scan_integers(system, data, fmt, ap):
+    """Small ARM64 sscanf subset. All destination pointers are guest stack arguments."""
+    parts = re.findall(rb'%%|%[duxX]|\s+|[^%\s]+', fmt)
+    require(b''.join(parts) == fmt and len(parts) <= 128, 'unsupported sscanf format')
+    pos = written = 0
+    for token in parts:
+        if token.isspace():
+            pos = re.compile(rb'\s*').match(data, pos).end()
+        elif token.startswith(b'%') and token != b'%%':
+            pos = re.compile(rb'\s*').match(data, pos).end()
+            if pos == len(data):
+                return written or -1
+            base = 16 if token[-1:] in (b'x', b'X') else 10
+            pattern = rb'[+-]?(?:0[xX])?[0-9a-fA-F]+' if base == 16 else rb'[+-]?[0-9]+'
+            match = re.compile(pattern).match(data, pos)
+            if not match:
+                return written
+            require(match.end()-pos <= 64, 'oversized sscanf integer')
+            value = int(match[0], base)
+            dest = system.get(ap+8*written)
+            require(dest and dest <= (1 << 64)-4, 'invalid sscanf destination')
+            system.put(dest, 'I', value & 0xffffffff)
+            written += 1
+            pos = match.end()
+        else:
+            literal = b'%' if token == b'%%' else token
+            if not data.startswith(literal, pos):
+                return written or (-1 if pos == len(data) else 0)
+            pos += len(literal)
+    return written
+
+
 def call(system, name, a, b, c, d, e, f, g, h):
     from unicorn.arm64_const import UC_ARM64_REG_SP as SP
     vm = system.vm
     text, read, write = vm.text, vm.uc.mem_read, vm.uc.mem_write
+    if name == 'sscanf':
+        return _scan_integers(system, vm.cstring(a), vm.cstring(b, 4096), vm.uc.reg_read(SP))
     if name in ('atof', 'strtod', 'strtof', 'strtold', 'strtod_l', 'strtof_l', 'strtold_l'):
         return _floating(system, name, a, b)
     if name in ('atoi', 'atol', 'atoll'):
