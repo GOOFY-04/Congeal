@@ -13,17 +13,9 @@ from readback import CAPTURE_BYTES, CAPTURE_FILES, LIMIT  # noqa: E402
 from msl import local_directory  # noqa: E402
 
 
-def capture_buffers(execution, directory):
-    """Check every logged readback and bind every saved file to its report."""
-    path = local_directory(str(Path(directory).absolute()), 'readback data').resolve(strict=True)
-    require(path.is_dir(), 'expected capture directory')
-    expected = execution['readbackCapture']
+def _readbacks(execution):
     processes = execution['processes']
     require(0 < len(processes) <= 12, 'unexpected process count')
-    buffers = {}
-    total = duplicates = oversized = 0
-    # When any readbacks were skipped for budget reasons the parent and child
-    # logs alone cannot fully reconstruct their global order. Fail closed.
     for proc in processes:
         transfers = proc['transferDigests']
         require(proc['transferDigestsTruncated'] is False and len(transfers) <= 16384,
@@ -34,26 +26,52 @@ def capture_buffers(execution, directory):
                 continue
             count += 1
             size, digest = row['size'], row['sha256']
-            require(type(size) is int and size > 0 and type(digest) is str and
-                    re.fullmatch('[0-9a-f]{64}', digest), 'invalid readback entry')
-            if size > LIMIT:
-                oversized += 1
-                continue
-            if digest in buffers:
-                require(len(buffers[digest]) == size, 'inconsistent buffer lengths')
-                duplicates += 1
-                continue
-            total += size
-            require(len(buffers) < CAPTURE_FILES and total <= CAPTURE_BYTES, 'capture budget exceeded')
-            file = path/(digest+'.readback')
-            require(not file.is_symlink() and file.is_file() and file.resolve().parent == path
-                    and file.stat().st_nlink == 1 and file.stat().st_size == size,
-                    'missing or aliased readback')
-            with file.open('rb') as f:
-                data = f.read(size+1)
-            require(len(data) == size and hashlib.sha256(data).hexdigest() == digest, 'corrupt readback')
-            buffers[digest] = data
+            yield size, digest
         require(count == proc['hashedBuffers'], 'missing readback records')
+
+
+def capture_buffers(execution, directory):
+    """Check every logged readback and bind every saved file to its report."""
+    return _capture(execution['readbackCapture'], directory, _readbacks(execution))
+
+
+def replay_buffers(execution, directory):
+    """Validate changed replay results separately from synchronized guest bytes."""
+    processes = execution['processes']
+    require(0 < len(processes) <= 12, 'unexpected process count')
+    changed = ((row['bytes'], row['replaySha256']) for p in processes
+               for submission in p['computeReplays'] for row in submission.get('buffers', ())
+               if row['originalSha256'] != row['replaySha256'])
+    return _capture(execution['replayCapture'], directory, changed)
+
+
+def _capture(expected, directory, items):
+    path = local_directory(str(Path(directory).absolute()), 'readback data').resolve(strict=True)
+    require(path.is_dir(), 'expected capture directory')
+    buffers = {}
+    total = duplicates = oversized = 0
+    # When any readbacks were skipped for budget reasons the parent and child
+    # logs alone cannot fully reconstruct their global order. Fail closed.
+    for size, digest in items:
+        require(type(size) is int and size > 0 and type(digest) is str and
+                re.fullmatch('[0-9a-f]{64}', digest), 'invalid readback entry')
+        if size > LIMIT:
+            oversized += 1
+            continue
+        if digest in buffers:
+            require(len(buffers[digest]) == size, 'inconsistent buffer lengths')
+            duplicates += 1
+            continue
+        total += size
+        require(len(buffers) < CAPTURE_FILES and total <= CAPTURE_BYTES, 'capture budget exceeded')
+        file = path/(digest+'.readback')
+        require(not file.is_symlink() and file.is_file() and file.resolve().parent == path
+                and file.stat().st_nlink == 1 and file.stat().st_size == size,
+                'missing or aliased readback')
+        with file.open('rb') as f:
+            data = f.read(size+1)
+        require(len(data) == size and hashlib.sha256(data).hexdigest() == digest, 'corrupt readback')
+        buffers[digest] = data
     actual = dict(files=len(buffers), bytes=total, duplicates=duplicates, oversized=oversized,
                   skipped=0, maxBufferBytes=LIMIT, maxFiles=CAPTURE_FILES, maxBytes=CAPTURE_BYTES)
     require(expected == actual and all(type(n) is int for n in expected.values()), 'capture summary mismatch')

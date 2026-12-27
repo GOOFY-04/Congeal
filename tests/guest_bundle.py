@@ -10,6 +10,9 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT/'tests'), str(ROOT/'pebble-lab/darwin')]
+from verify_replay import verify_replays  # noqa: E402
+
 APP = ROOT/'target/guest-compute/Compute Demo.app'
 
 
@@ -132,6 +135,8 @@ def run(gpu, native=False, backend=None):
                 (['--cli'], 'T4Samples', 0), ([], 'T4Samples', 0),
                 (['--cli'], 'TURaster', 0), ([], 'TURaster', 0))):
             report = Path(td)/f'execution-{index}.json'
+            replay = {'TReduce': (1, 2), 'TWConcurrent': (1,), 'TGroups': (1,),
+                      'TICB': (1, 2), 'TAlias': (1,)}.get(arg, ()) if entry else ()
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--profile-blocks'] if arg == 'TBundle' else []),
                        *(['--prefer-performance-cores'] if arg == 'TBundle' and entry else []),
@@ -140,6 +145,7 @@ def run(gpu, native=False, backend=None):
                        *(['--backend', str(backend.resolve())] if backend else []),
                        *(['--inherit-linear-storage'] if arg == 'TAlias' else []),
                        '--large-mib', '513',
+                       *(v for number in replay for v in ('--replay-compute', str(number))),
                        *(['--grid-runs', '--capture-readbacks', str(Path(td)/'private-buffers')]
                          if arg == 'TReduce' else []),
                        *(['--digest-records'] if arg == 'TEvent' and entry else
@@ -171,6 +177,16 @@ def run(gpu, native=False, backend=None):
             check(all(p['enteredMain'] and p['exitCode'] == code and not p['unboundImports']
                       for p in processes), 'process entry or import resolution failed')
             worker = processes[-1]
+            verify_replays(data, strict=bool(replay) and arg != 'TAlias')
+            check(('computeReplay' in data) == bool(replay), 'unexpected replay configuration')
+            if replay:
+                results = worker['computeReplays']
+                check(tuple(row['submission'] for row in results) == replay, 'wrong submission replayed')
+                if arg == 'TAlias':
+                    check(results[0]['status'] == 'skipped' and results[0]['reason'] == 'unsupported-op',
+                          'linear texture replay should be rejected')
+                else:
+                    check(all(row['computeBatches'] == 1 for row in results), 'wrong replay batch count')
             for proc in processes:
                 check(('blockProfile' in proc) == (arg == 'TBundle'), 'unexpected block profile')
                 if 'blockProfile' in proc:
@@ -318,6 +334,11 @@ def run(gpu, native=False, backend=None):
                 source, a, b = worker['transferDigests']
                 check(source['direction'] == 'upload' and a['direction'] == b['direction'] == 'readback'
                       and a['sha256'] != b['sha256'], 'expected different reductions')
+                for row, result in zip(results, (a, b), strict=True):
+                    outputs = [buf for buf in row['buffers'] if buf['bytes'] == 8192]
+                    check([buf['storage'] for buf in outputs] == ['managed', 'staging']
+                          and all(buf['replaySha256'] == result['sha256'] for buf in outputs),
+                          'replay did not reproduce the independently verified CPU result')
                 continue
             if arg == 'TGroups':
                 for key, value in dict(submissions=1, dispatches=2, backendBatches=1, directInvocations=259,

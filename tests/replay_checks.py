@@ -1,0 +1,160 @@
+"""CPU-only checks for the compute replay and its independent report verifier."""
+import ctypes as ct
+import hashlib
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+import unittest.mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT/'tests'), str(ROOT/'pebble-lab/darwin'), str(ROOT/'tools')]
+from compute_replay import (CHUNK, MAX_BYTES, Replay, Selection, bounds, resources, selectors,  # noqa: E402
+                            substitute)
+from geekbench_replay import pair  # noqa: E402
+from readback import ReadbackCapture  # noqa: E402
+from readback_data import replay_buffers  # noqa: E402
+from verify_replay import verify_replays  # noqa: E402
+
+
+class FakeRecord(ct.Structure):
+    _fields_ = [('op', ct.c_uint32), ('a', ct.c_void_p), ('b', ct.c_void_p), ('offset', ct.c_uint64)]
+
+
+class ReplayChecks(unittest.TestCase):
+    def test_selectors(self):
+        key = 'a'*64
+        self.assertEqual(selectors(['2', key.upper()], 2), [2, key])
+        for values, matches in ((['2', '2'], 1), (['0'], 1), ([key, key.upper()], 2), ([], 2),
+                                (['9']*17, 1), (['a'*63], 1), (['1'], True), (['3'], 21),
+                                (['0x123'], 1), ([str(n)*64 for n in range(4)], 20)):
+            with self.assertRaises(ValueError):
+                selectors(values, matches)
+        selection = Selection([2, key], 2)
+        self.assertIsNone(selection.select(1, None))
+        for n, wanted in ((2, [2, key]), (3, [key])):
+            self.assertEqual(selection.select(n, dict(functionSha256=key))['selectors'], wanted)
+        self.assertIsNone(selection.select(4, dict(functionSha256=key)))
+
+    def test_preserve_aliases_and_offsets(self):
+        records = [FakeRecord(5, 11, 10, 4), FakeRecord(11, 15), FakeRecord(12, 10, None, 128),
+                   FakeRecord(12, 10), FakeRecord(12), FakeRecord(6, 10), FakeRecord(20, 10)]
+        api = SimpleNamespace(buffers={1: dict(handle=10, size=1024, staging=11)}, placements={})
+        vm = SimpleNamespace(metal_abi=api, handle=lambda *a: dict(length=144, storageMode=1))
+        why, found = resources(vm, records)
+        self.assertIsNone(why)
+        self.assertEqual([(b.handle, b.kind) for b in found], [(11, 'staging'), (10, 'managed')])
+        copies = [substitute(r, {10: 21, 11: 22}) for r in records]
+        self.assertEqual([r.a for r in copies], [22, 15, 21, 21, None, 21, 21])
+        self.assertEqual((copies[0].b, records[0].b, copies[2].offset), (21, 10, 128))
+        self.assertEqual(records[2].a, 10)
+        for op in (3, 15, 16, 39, 41, 48, 999):
+            self.assertEqual(resources(vm, records+[FakeRecord(op)])[0], 'unsupported-op')
+        self.assertEqual(resources(vm, [FakeRecord(4)])[0], 'no-dispatch')
+        self.assertEqual(resources(vm, [FakeRecord(19)])[0], 'no-buffers')
+        self.assertEqual(resources(vm, [FakeRecord(20, 70)])[0], 'unknown-buffer')
+        api.buffers[1]['size'] = MAX_BYTES
+        self.assertEqual(resources(vm, records)[0], 'byte-limit')
+        api.placements[1] = 1
+        self.assertEqual(resources(vm, records)[0], 'heap-alias')
+
+    def test_range(self):
+        for n in range(1, 19):
+            for a in range(n):
+                for b in range(a, n):
+                    right = bytearray(n)
+                    right[a] = right[b] = 1
+                    self.assertEqual(bounds(bytes(n), bytes(right), CHUNK), (CHUNK+a, CHUNK+b))
+
+    @staticmethod
+    def report():
+        key = 'd'*64
+        config = dict(selectors=[3, key], matches=1)
+        buf = dict(storage='managed', bytes=16, inputSha256='1'*64, originalSha256='0'*64, replaySha256='0'*64)
+        row = dict(submission=3, selectors=[3, key], status='identical', differingBuffers=0,
+                   buffers=[buf], allocationBytes=1024, computeBatches=1, copyBatches=3, diagnosticSeconds=1.)
+        proc = dict(submissions=5, dispatchDigests=[dict(submission=i, functionSha256=key, count=3)
+                                                   for i in (3, 4)], dispatchDigestsTruncated=False,
+                    computeReplays=[row])
+        return dict(computeReplay=config, processes=[proc]), proc, row, buf
+
+    def test_report(self):
+        data, proc, row, buf = self.report()
+        verify_replays(data, strict=True)
+        for obj, field, changed in [
+                (proc, 'dispatchDigestsTruncated', True), (row, 'submission', 4), (row, 'selectors', [3]),
+                (row, 'status', 'different'), (row, 'differingBuffers', True), (row, 'allocationBytes', 8),
+                (row, 'computeBatches', 4), (row, 'copyBatches', 2), (row, 'diagnosticSeconds', float('nan')),
+                (buf, 'bytes', True), (buf, 'replaySha256', '7'*64), (buf, 'inputSha256', 'no')]:
+            old = obj[field]
+            obj[field] = changed
+            with self.assertRaises(ValueError, msg=field):
+                verify_replays(data)
+            obj[field] = old
+        buf.update(replaySha256='7'*64, firstDifference=0, lastDifference=15)
+        row.update(status='different', differingBuffers=1)
+        verify_replays(data)
+        with self.assertRaises(ValueError):
+            verify_replays(data, strict=True)
+        buf['lastDifference'] = 16
+        with self.assertRaises(ValueError):
+            verify_replays(data)
+        proc['computeReplays'] = []
+        with self.assertRaises(ValueError):
+            verify_replays(data)
+
+    def test_skips_and_missing_submissions(self):
+        data, proc, row, _ = self.report()
+        proc['computeReplays'] = [dict(submission=3, selectors=row['selectors'],
+                                       status='skipped', reason='unsupported-op')]
+        verify_replays(data)
+        with self.assertRaises(ValueError):
+            verify_replays(data, strict=True)
+        proc['computeReplays'] = []
+        data['computeReplay']['selectors'] = [99]
+        verify_replays(data)
+        with self.assertRaises(ValueError):
+            verify_replays(data, strict=True)
+
+    def test_replay_capture_and_ambiguity(self):
+        data, _, row, buf = self.report()
+        left = bytes(range(16))
+        right = left[:3]+b'---'+left[6:]
+        original, changed = [hashlib.sha256(v).hexdigest() for v in (left, right)]
+        transfer = dict(offset=0, size=len(left), sha256=original)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'outputs'
+            writer = ReadbackCapture(path)
+            probe = Replay.__new__(Replay)
+            probe.capture, probe.chunk = writer, 16
+            payload = ct.create_string_buffer(left+right)
+            probe.address = ct.addressof(payload)
+            probe.staging = 10
+            probe.mapping = {7: 12}
+            probe._submit = lambda *a, **k: None
+            obj = SimpleNamespace(size=16, allocation=16, handle=7)
+            with unittest.mock.patch('compute_replay.copy_record', return_value=None):
+                a, b, first, last = probe._compare(obj, final=True)
+            self.assertEqual((a, b, first, last), (original, changed, 3, 5))
+            data['replayCapture'] = writer.summary()
+            buf.update(originalSha256=original, replaySha256=changed, firstDifference=3, lastDifference=5)
+            row.update(status='different', differingBuffers=1)
+            verify_replays(data)
+            outputs = replay_buffers(data, path)
+            self.assertEqual(outputs, {changed: right})
+            self.assertEqual(pair(transfer, row, {original: left}, outputs), (left, right))
+            row['buffers'].append(dict(buf, replaySha256=original))
+            with self.assertRaises(ValueError):
+                pair(transfer, row, {original: left}, outputs)
+            row['buffers'].pop()
+            (path/(changed+'.readback')).write_bytes(left)
+            with self.assertRaises(ValueError):
+                replay_buffers(data, path)
+            data['replayCapture']['files'] = 2
+            with self.assertRaises(ValueError):
+                verify_replays(data)
+
+
+if __name__ == '__main__':
+    unittest.main()

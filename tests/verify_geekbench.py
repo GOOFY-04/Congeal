@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT/'pebble-lab/darwin'))
 from geekbench import INPUTS, PARENT, WORKLOADS, check, verify_inputs  # noqa: E402
 from readback import GRID_RUN_LIMIT, record_widths  # noqa: E402
 from verify_cpu import check_placement, check_profile  # noqa: E402
+from verify_replay import verify_replays  # noqa: E402
 
 
 def sha256(path):
@@ -370,7 +371,7 @@ def record_comparison(first, second):
     for stage, other, a, b in zip(first['check']['stages'], second['check']['stages'],
                                   *map(intervals, (first, second), workers), strict=True):
         if (stage['dispatches'] != other['dispatches'] or len(a) != len(b)
-                or any(x != y or l['size'] != r['size'] for (x, l), (y, r) in zip(a, b))):
+                or any(x != y or left['size'] != right['size'] for (x, left), (y, right) in zip(a, b))):
             result.append(dict(workload=stage['workload'], aligned=False))
             continue
         counts = {}
@@ -842,6 +843,7 @@ def verify(data, app, backend, library, engine=None, bridge=None):
     check(total == worker['dispatches'] == last['dispatches'], 'dispatch total mismatch')
     check_readbacks(worker)
     check_transfers(worker)
+    verify_replays(runtime)
 
 
 # Only these process counters can enter the public summary. Never copy a
@@ -987,6 +989,8 @@ def main():
     p.add_argument('--library', type=Path, default=ROOT/'pebble-lab/build/libc++.1.dylib')
     p.add_argument('--engine', type=Path, help='optionally check the exact engine DLL')
     p.add_argument('--native-bridge', type=Path, help='check the exact native import helper DLL')
+    p.add_argument('--require-identical-replays', action='store_true',
+                   help='require complete, byte-identical GPU replays in the first report')
     p.add_argument('--compare-readbacks', type=Path, help='also verify a second run and compare GPU readbacks')
     p.add_argument('--geometry', action='store_true', help='show requested direct thread counts per workload')
     p.add_argument('--timings', action='store_true', help='show measured intervals between workload messages')
@@ -1007,6 +1011,12 @@ def main():
     try:
         data = json.loads(args.report.read_text(encoding='utf-8'))
         verify(data, args.app, args.backend, args.library, args.engine, args.native_bridge)
+        if 'computeReplay' in data['execution']:
+            rows = data['execution']['processes'][1]['computeReplays']
+            print('GPU replays', *(f'{state}={sum(r["status"] == state for r in rows)}'
+                                   for state in ('identical', 'different', 'skipped')), flush=True)
+        if args.require_identical_replays:
+            verify_replays(data['execution'], strict=True)
         if args.check_published:
             doc = json.loads((ROOT/'docs/Geekbench-Metal.json').read_bytes())
             index = published_run(data, doc)

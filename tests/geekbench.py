@@ -209,9 +209,14 @@ def capture(args, version, timeout, progress):
 def run(opts):
     check(1 <= opts.timeout <= 86400 and 0 <= opts.progress <= 3600, 'invalid timeout or progress interval')
     check(0 <= opts.compute_cache_size <= 256, 'invalid compute cache size')
-    if opts.capture_readbacks is not None:
+    check(not opts.replay_compute or (opts.benchmark and opts.save is not None),
+          'compute replay requires --benchmark and --save')
+    check(opts.replay_compute or not opts.capture_replay, 'replay capture requires --replay-compute')
+    for capture_dir in (opts.capture_readbacks, opts.capture_replay):
+        if capture_dir is None:
+            continue
         check(opts.save is not None, 'readback capture requires --save')
-        destination = opts.capture_readbacks.resolve()
+        destination = capture_dir.resolve()
         check(not opts.save.resolve().is_relative_to(destination)
               and not destination.is_relative_to(opts.save.resolve()), 'choose separate capture and report locations')
     root = opts.app.resolve(strict=True)/'Contents'
@@ -236,6 +241,9 @@ def run(opts):
                 *(['--digest-readbacks'] if opts.digest_readbacks else []),
                 *(['--digest-transfers'] if opts.digest_transfers else []),
                 *(['--capture-readbacks', str(opts.capture_readbacks)] if opts.capture_readbacks else []),
+                *(arg for key in opts.replay_compute for arg in ('--replay-compute', key)),
+                '--replay-matches', str(opts.replay_matches),
+                *(['--capture-replay', str(opts.capture_replay)] if opts.capture_replay else []),
                 *(['--digest-records'] if opts.digest_records else []),
                 *(['--grid-runs'] if opts.grid_runs else []),
                 '--timeout', str(opts.timeout), '--progress', str(opts.progress),
@@ -282,6 +290,10 @@ if __name__ == '__main__':
     p.add_argument('--digest-readbacks', action='store_true', help='hash managed buffer readbacks')
     p.add_argument('--digest-transfers', action='store_true', help='hash individual managed transfers')
     p.add_argument('--capture-readbacks', type=Path, metavar='NEW_DIR', help='save small private readbacks locally')
+    p.add_argument('--replay-compute', action='append', default=[], metavar='N_OR_SHA256',
+                   help='repeat a GPU submission on cloned inputs for local comparison')
+    p.add_argument('--capture-replay', type=Path, metavar='NEW_DIR', help='save differing small replay outputs locally')
+    p.add_argument('--replay-matches', type=int, default=1, help='matches per function digest per process')
     p.add_argument('--digest-records', action='store_true', help='also hash sorted records in small readbacks')
     p.add_argument('--grid-runs', action='store_true', help='also record bounded compute grid dimensions')
     p.add_argument('--native-imports', action='store_true', help='use the optional native import bridge')

@@ -144,6 +144,7 @@ class EncoderABI:
         self.transfer_log = None
         self.digest_records = False
         self.readback_capture = None
+        self.compute_replay = None
         self.transfer_log_truncated = False
         self.dispatch_log = []
         self.dispatch_log_truncated = False
@@ -1003,6 +1004,18 @@ class EncoderABI:
         samples = []
         with ExitStack() as stack:
             queue = self.queues.native(state['commandQueue'], device, stack)
+            replay = None
+            if self.compute_replay is not None:
+                number = self.submissions + 1
+                launch = self.dispatch_log[-1] if self.dispatch_log else None
+                if launch and launch['submission'] != number:
+                    launch = None
+                result = self.compute_replay.select(number, launch)
+                if result is not None:
+                    from compute_replay import Replay
+                    replay = Replay(vm, stack, device, queue, result, self.compute_replay.capture)
+                    if not replay.prepare(records, uploads):
+                        replay = None
             for batch in compute_batches(records):
                 commands = uploads + batch if uploads else batch
                 raw = (Record * len(commands))(*commands)
@@ -1031,6 +1044,8 @@ class EncoderABI:
                     for entry in pending:
                         entry['dirty'].clear()
                     uploads = []
+            if replay is not None:
+                replay.finish(compute_batches(records))
         # Only publish values after every batch has completed successfully.
         for ptr, value in event_values.items():
             info = self._event_info(ptr)

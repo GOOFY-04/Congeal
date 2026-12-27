@@ -181,6 +181,7 @@ def counters(vm):
         managedBuffers=metal.managed_buffers, synchronizedBuffers=metal.synchronized_buffers,
         managedUploadBytes=metal.uploaded_bytes, managedReadbackBytes=metal.downloaded_bytes,
         hashedBuffers=enc.hashed_buffers,
+        **(dict(computeReplays=enc.compute_replay.results) if enc.compute_replay is not None else {}),
         **(dict(gridRunLimit=GRID_RUN_LIMIT) if enc.grid_runs else {}),
         **(dict(digestRecords=enc.digest_records,
                 transferDigests=enc.transfer_log, transferDigestsTruncated=enc.transfer_log_truncated,
@@ -343,6 +344,7 @@ class Launcher:
         self.manifest_cache = None
         self.msl_capture = None
         self.readback_capture = None
+        self.replay_capture = None
         if options.metal_manifest is not None:
             from metal_manifest import load
             self.manifest_cache = load(options.metal_manifest, options.manifest_sha256)
@@ -353,6 +355,11 @@ class Launcher:
         if options.capture_readbacks is not None:
             from readback import ReadbackCapture
             self.readback_capture = ReadbackCapture(options.capture_readbacks)
+        if options.capture_replay is not None:
+            from readback import ReadbackCapture
+            self.replay_capture = ReadbackCapture(options.capture_replay)
+        if options.replay_compute:
+            self.report['computeReplay'] = dict(selectors=options.replay_compute, matches=options.replay_matches)
         self.stop = None
 
     def libraries(self, path, image):
@@ -423,6 +430,9 @@ class Launcher:
                 vm.encoder.readback_capture = self.readback_capture
                 vm.encoder.grid_runs = options.grid_runs
                 vm.trace_launches = True
+            if options.replay_compute:
+                from compute_replay import Selection
+                vm.encoder.compute_replay = Selection(options.replay_compute, options.replay_matches, self.replay_capture)
             if options.progress:
                 def progress():
                     enc = vm.encoder
@@ -522,6 +532,8 @@ class Launcher:
             self.report['elapsedSeconds'] = round(time.monotonic()-self.started, 3)
             if self.readback_capture is not None:
                 self.report['readbackCapture'] = self.readback_capture.summary()
+            if self.replay_capture is not None:
+                self.report['replayCapture'] = self.replay_capture.summary()
             if self.msl_capture is not None:
                 summary = self.report['metalCapture'] = self.msl_capture.finish()
                 if not self.options.quiet:
@@ -604,6 +616,12 @@ def parser():
                            help='keep up to this many idle compute pipeline handles per process (0 to 256)')
             c.add_argument('--capture-readbacks', type=Path, metavar='NEW_DIR',
                            help='save private synchronized buffer contents up to 4 MiB per file and 128 MiB total')
+            c.add_argument('--replay-compute', action='append', default=[], metavar='N_OR_SHA256',
+                           help='compare a buffer-only submission on cloned GPU inputs by number or function SHA256')
+            c.add_argument('--capture-replay', type=Path, metavar='NEW_DIR',
+                           help='save differing replay outputs privately (4 MiB each, 128 MiB total)')
+            c.add_argument('--replay-matches', type=int, default=1, metavar='N',
+                           help='compare the first N occurrences per function digest per process (1 to 20)')
             c.add_argument('--digest-readbacks', action='store_true',
                            help='hash synchronized managed buffers after each completed command')
             c.add_argument('--digest-transfers', action='store_true',
@@ -680,11 +698,17 @@ def main(argv=None, *, observer=None):
                 'supply --metal-manifest and --manifest-sha256 together')
         require(opts.metal_manifest is None or not (opts.msl23 or opts.retry_optimization),
                 'a Metal manifest requires the exact language and optimization settings')
+        from compute_replay import selectors
+        opts.replay_compute = selectors(opts.replay_compute, opts.replay_matches)
+        require(opts.replay_compute or opts.capture_replay is None, 'replay capture needs --replay-compute')
+        if opts.replay_compute:
+            require(opts.report is not None, 'compute replay needs a JSON report')
+            opts.digest_transfers = True
         if opts.capture_readbacks is not None:
             opts.digest_transfers = True
             require(opts.report is not None, 'readback capture needs a JSON report')
         captures = []
-        for folder in (opts.capture_msl, opts.capture_readbacks):
+        for folder in (opts.capture_msl, opts.capture_readbacks, opts.capture_replay):
             if folder is None:
                 continue
             from capture_directory import checked_directory
