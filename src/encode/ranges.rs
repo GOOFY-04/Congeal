@@ -6,50 +6,36 @@ use super::{describe, Active, Handle, Object, Op, Record, Result, H};
 pub(super) struct Spans {
     pub draws: u64,
     pub calls: u64,
-    scalar_until: usize,
 }
 
 /// Maximal dense prefix. The first nonmatching record must be dispatched
 /// normally, in particular even a redundant state setter is a boundary.
-fn dense_len(records: &[Record], indexed: bool) -> usize {
+pub(super) fn dense_prefix(
+    records: &[Record],
+    lengths: Option<&[u32]>,
+    indexed: bool,
+) -> (usize, usize) {
     let first = &records[0];
     let (field, stride) = super::indirect_layout(indexed);
-    let mut offset = first.args[field];
+    // The capture buffer may flush between adjacent draws. Neither this
+    // boundary nor a change in compression changes the encoded state.
+    let mut logical = lengths.map_or(1, |ns| ns[0] as usize);
     for (i, r) in records.iter().enumerate().skip(1) {
         if r.op != first.op
             || r.slot != first.slot
             || r.a != first.a
             || r.b != first.b
             || (indexed && r.args[..2] != first.args[..2])
-            || offset.checked_add(stride) != Some(r.args[field])
+            || first.args[field].checked_add(stride * logical as u64) != Some(r.args[field])
         {
-            return i;
+            return (i, logical);
         }
-        offset = r.args[field];
+        logical += lengths.map_or(1, |ns| ns[i] as usize);
     }
-    records.len()
+    (records.len(), logical)
 }
 
 impl Spans {
-    pub(super) fn after_scalar(
-        &mut self,
-        q: &Handle,
-        active: &mut Active,
-        records: &[Record],
-        i: usize,
-    ) -> Result<usize> {
-        if i < self.scalar_until {
-            return Ok(i + 1);
-        }
-        let indexed = records[i].op == Op::DrawIndexedIndirect as u32;
-        let n = dense_len(&records[i..], indexed);
-        let done = self.after_head(q, active, &records[i], i, n)?;
-        // If the backend declined part of this run, skip rescanning it
-        // when processing the remaining draws one at a time.
-        self.scalar_until = i + n;
-        Ok(i + done)
-    }
-
     /// Return the consumed prefix including the checked first draw.
     /// Both packed ranges and ordinary arrays use identical Vulkan checks.
     pub(super) fn after_head(
@@ -133,10 +119,29 @@ mod tests {
     }
 
     #[test]
+    fn join_only_adjacent_packed_runs() {
+        for indexed in [true, false] {
+            let step = if indexed { 20 } else { 16 };
+            let lengths = [2049, 1, 2047, 4];
+            let mut heads = [0, 2049, 2050, 4097].map(|n| row(indexed, n * step));
+            let prefix = |rows: &[Record]| dense_prefix(rows, Some(&lengths), indexed);
+            assert_eq!(prefix(&heads), (4, 4101));
+            heads[3] = row(indexed, 4097 * step + 4);
+            assert_eq!(prefix(&heads), (3, 4097));
+            heads[2].slot += 1;
+            assert_eq!(prefix(&heads), (2, 2050));
+            heads[0] = row(indexed, u64::MAX - 2049 * step + 1);
+            heads[1] = row(indexed, 0);
+            assert_eq!(prefix(&heads), (1, 2049));
+        }
+    }
+
+    #[test]
     fn runs_stop_at_state_or_address_changes() {
         for indexed in [true, false] {
             let step = if indexed { 20 } else { 16 };
-            let prefix = |last| dense_len(&[row(indexed, 0), row(indexed, step), last], indexed);
+            let prefix =
+                |last| dense_prefix(&[row(indexed, 0), row(indexed, step), last], None, indexed).0;
             let tail = || row(indexed, 2 * step);
             assert_eq!(prefix(tail()), 3);
             assert_eq!(prefix(row(indexed, 0)), 2);
@@ -173,11 +178,12 @@ mod tests {
                 }
             }
             assert_eq!(
-                dense_len(
+                dense_prefix(
                     &[row(indexed, u64::MAX - step + 1), row(indexed, 0)],
+                    None,
                     indexed
                 ),
-                1
+                (1, 1)
             );
         }
     }

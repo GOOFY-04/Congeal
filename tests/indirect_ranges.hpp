@@ -107,6 +107,17 @@ static void testRanges(MTL::Device *device, RMRef queue, RMRef pipeline, RMRef t
     reject(lengths.data(), "command " + std::to_string(end) + " (opcode ");
     heads[10].op = oldOp;
 
+    // A capture flush mid-run must not fragment the Vulkan range. Check
+    // both the exact logical ordinal on failure and the submitted counts.
+    auto split = heads[5];
+    split.args[0] += 2049u*16;
+    heads.insert(heads.begin()+6, split);
+    lengths[5] = 2049;
+    lengths.insert(lengths.begin()+6, n-2049);
+    heads[11].op = static_cast<RMOp>(0xffff);
+    reject(lengths.data(), "command " + std::to_string(end) + " (opcode ");
+    heads[11].op = oldOp;
+    uint64_t expected[2]{};
     for (bool packed : {false, true}) {
         std::vector<double> times;
         using Clock = std::chrono::steady_clock;
@@ -125,6 +136,12 @@ static void testRanges(MTL::Device *device, RMRef queue, RMRef pipeline, RMRef t
                 profile[1]*2 > profile[0] || profile[0] > 2*n-4 ||
                 (profile[1] && profile[1] < 4))
                 throw std::runtime_error("wrong number of multi-draw commands");
+            if (!packed) {
+                expected[0] = profile[0];
+                expected[1] = profile[1];
+            } else if (profile[0] != expected[0] || profile[1] != expected[1]) {
+                throw std::runtime_error("capture split changed indirect grouping");
+            }
             auto pixels = static_cast<const uint32_t *>(rm_contents(result));
             if (!pixels) throw std::runtime_error("missing range readback");
             for (uint32_t i = 0; i < w*h; ++i) {

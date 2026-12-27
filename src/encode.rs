@@ -666,6 +666,18 @@ unsafe fn record_impl(
                 }
                 record(q, &cb, &mut active, r, &records[begin..i])
                     .map_err(|e| format!("command {ordinal} (opcode {}): {e}", r.op))?;
+                #[cfg(feature = "multi-draw")]
+                let repeated = if r.op == Op::DrawIndexedIndirect as u32
+                    || r.op == Op::DrawIndirect as u32
+                {
+                    let indexed = r.op == Op::DrawIndexedIndirect as u32;
+                    let (physical, logical) =
+                        ranges::dense_prefix(&records[i..], runs.map(|ns| &ns[i..]), indexed);
+                    next = i + physical;
+                    logical
+                } else {
+                    repeated
+                };
                 if repeated > 1 {
                     #[cfg(feature = "multi-draw")]
                     let first = spans.after_head(q, &mut active, r, ordinal, repeated)?;
@@ -679,15 +691,7 @@ unsafe fn record_impl(
                             format!("command {} (opcode {}): {e}", ordinal + j, r.op)
                         })?;
                     }
-                    extra += repeated - 1;
-                } else {
-                    #[cfg(feature = "multi-draw")]
-                    if runs.is_none()
-                        && (r.op == Op::DrawIndexedIndirect as u32
-                            || r.op == Op::DrawIndirect as u32)
-                    {
-                        next = spans.after_scalar(q, &mut active, records, i)?;
-                    }
+                    extra += repeated - (next - i);
                 }
                 begin = next;
             }
