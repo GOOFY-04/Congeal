@@ -175,6 +175,37 @@ if (handled) {{
     source.write_text(t, encoding='utf-8', newline='\n')
 
 
+def jump_cache(root):
+    """Give aligned ARM64 branch targets distinct slots on a 1 KiB page."""
+    cpu = root/'qemu/include/hw/core/cpu.h'
+    index = root/'qemu/include/exec/tb-hash.h'
+    c = read(cpu, '3499636bbdab6a1519e23e14fe33502ce56e257f6465a83953aed066e70bc182')
+    t = read(index, 'ac06737f19b01ca5d213da50ad49afe6506bf0259a6c72d91befd36627a26917')
+    c = c.replace('#define TB_JMP_CACHE_BITS 12', '#define TB_JMP_CACHE_BITS 16')
+    # The upper byte identifies the entire invalidation bucket. The lower
+    # byte indexes instruction words instead of the two fixed zero bits
+    # in byte addresses. Keep the full TB key, flags, invalidation, lookup
+    # fallback and page checks in the original code.
+    start = t.index('    target_ulong tmp;', t.index('tb_jmp_cache_hash_page('))
+    stop = t.index('static inline\nuint32_t tb_hash_func', start)
+    t = t[:start] + '''    target_ulong page = pc >> TARGET_PAGE_BITS;
+    return ((page ^ (page >> TB_JMP_PAGE_BITS)) << TB_JMP_PAGE_BITS) & TB_JMP_PAGE_MASK;
+}
+
+static inline unsigned int tb_jmp_cache_hash_func(struct uc_struct *uc, target_ulong pc)
+{
+    target_ulong word = pc >> 2;
+    return tb_jmp_cache_hash_page(uc, pc) |
+           ((word ^ (word >> TB_JMP_PAGE_BITS)) & TB_JMP_ADDR_MASK);
+}
+
+''' + t[stop:]
+    if c.count('#define TB_JMP_CACHE_BITS 16') != 1 or t.count('word = pc >> 2') != 1:
+        raise SystemExit('unexpected jump cache layout')
+    cpu.write_text(c, encoding='utf-8', newline='\n')
+    index.write_text(t, encoding='utf-8', newline='\n')
+
+
 def slice_clock(root):
     """Lower the launcher's private block countdown inside translated code."""
     header = root/'include/uc_priv.h'
@@ -852,5 +883,6 @@ static bool congeal_join_index(DisasContext *s, TCGContext *tcg_ctx)
 if __name__ == '__main__':
     memory_exits(Path(sys.argv[1]))
     data_pages(Path(sys.argv[1]))
+    jump_cache(Path(sys.argv[1]))
     slice_clock(Path(sys.argv[1]))
     patch(Path(sys.argv[1])/'qemu/target/arm')

@@ -416,6 +416,45 @@ def observer_changes(record):
         record('write-exec', [value])
 
 
+def jump_targets(record):
+    """Exercise indirect calls and returns with repeated low address bits."""
+    for page in (1024, 4096):
+        uc = machine(page)
+        # blr x3 / add x0,x0,#1 / b end
+        uc.mem_write(CODE, struct.pack('<3I', 0xD63F0060, 0x91000400, 0x14000001))
+        targets = [DATA + j * page + k * 8 for j in range(33) for k in (0, 1, 16, 32, 64, 127)]
+        uc.mem_map(DATA, page*33, 5)
+
+        def publish(p, n):
+            # add x0,x0,#n / ret
+            uc.mem_write(p, struct.pack('<2I', 0x91000000 | n << 10, 0xD65F03C0))
+
+        def hit(p, n):
+            uc.reg_write(reg(0), 7)
+            uc.reg_write(reg(3), p)
+            if run(uc, CODE, 3) or uc.reg_read(reg(0)) != 8+n:
+                raise RuntimeError('wrong ARM64 target after indirect call')
+            record('branch-target', [page, p, uc.reg_read(reg(0)), uc.reg_read(a.UC_ARM64_REG_LR)])
+
+        for n, p in enumerate(targets):
+            publish(p, n)
+        for n, p in enumerate(targets):
+            hit(p, n)
+        for n, p in reversed(list(enumerate(targets))):
+            hit(p, n)
+            if n % 3 == 0:
+                publish(p, 999-n)
+                uc.ctl_remove_cache(p, p+8)
+                hit(p, 999-n)
+        for n, p in enumerate(targets):
+            hit(p, n if n % 3 else 999-n)
+        uc.mem_unmap(DATA, page)
+        uc.mem_map(DATA, page, 5)
+        for n, p in enumerate(targets[:6]):
+            publish(p, n+42)
+            hit(p, n+42)
+
+
 def exercise(local):
     global u, a
     sys.path.insert(0, str(ROOT/'pebble-lab/build/deps'))
@@ -443,6 +482,7 @@ def exercise(local):
     for config in ((1024,), (4096,), (1024, True), (1024, False, True)):
         ordinary(record, *config)
     scalar(record)
+    jump_targets(record)
     exit_positions(record)
     mixed_width(record)
     for load in (True, False):
