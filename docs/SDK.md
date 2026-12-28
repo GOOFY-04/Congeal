@@ -27,7 +27,7 @@ The build generates the following files under `dist/`.
 | `examples/Studio.cpp` and `examples/Studio.metal` | Example host and shader source |
 | `bin/Studio.exe` and `bin/Studio-gnu.exe` | MSVC and MinGW examples that share `bin/Studio.metallib` |
 
-Match the front end to your compiler. MSVC builds require the x64 Visual C++ runtime. Update headers, libraries and DLL together. Recompile clients when upgrading to the texture-view API. The C++ layouts for textures, texture descriptors and render pass color attachments have changed. The C record remains 184 bytes.
+Match the front end to your compiler. MSVC builds require the x64 Visual C++ runtime. Update headers, libraries and DLL together. Recompile clients when upgrading to the texture-view and layered render pass APIs. The C++ layouts for textures, texture descriptors and render pass descriptors and attachments have changed. The C record remains 184 bytes.
 
 ## Texture views
 
@@ -43,6 +43,8 @@ blit->synchronizeTexture(dst, dstSlice, dstLevel);  // For a managed destination
 ```
 
 For managed textures, `synchronizeResource(texture)` makes all levels and slices of the texture or view visible to the CPU after the command finishes. The single-subresource form above synchronizes just the selected slice and level.
+
+Call `RenderPassDescriptor::setRenderTargetArrayLength(count)` for a layered pass. A count of zero or one selects one layer. Each attachment and resolve destination must contain the entire range starting at its own slice. Shader layer indices are relative to that base. [The GPU test](../tests/render_subresources.py) writes red and green into consecutive slices of a nonzero mip in one instanced draw.
 
 Use `setLevel` and `setSlice` on a render pass color attachment to select the destination. For example, the following code renders into one mip of the second layer of a 2D array with render-target usage.
 

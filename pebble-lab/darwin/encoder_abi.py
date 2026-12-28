@@ -500,6 +500,7 @@ class EncoderABI:
             require(all(stencil.get(k, 0) == depth.get(k, 0) for k in ('level', 'slice')),
                     'depth and stencil subresources differ')
         require(any(targets) or z, 'missing render target')
+        layers = desc.get('renderTargetArrayLength') or 1
         dimensions, samples = set(), set()
         resolves, outputs = [], set()
         deferred, stores = {}, {}
@@ -521,7 +522,7 @@ class EncoderABI:
             samples.add(tex.get('sampleCount', 1))
             level, layer = attachment.get('level', 0), attachment.get('slice', 0)
             require(0 <= level < tex.get('mipmapLevelCount', 1), 'invalid attachment level')
-            require(0 <= layer < slices(tex), 'invalid attachment slice')
+            require(0 <= layer <= slices(tex)-layers, 'invalid attachment slice range')
             size = max(1, tex['width'] >> level), max(1, tex['height'] >> level)
             dimensions.add(size)
             destination = attachment.get('resolveTexture', 0)
@@ -532,7 +533,7 @@ class EncoderABI:
             require(dst['device'] == state['device'] and dst.get('sampleCount', 1) == 1 and
                     dst['pixelFormat'] == tex['pixelFormat'], 'invalid resolve target')
             mip, layer = attachment.get('resolveLevel', 0), attachment.get('resolveSlice', 0)
-            require(0 <= mip < dst.get('mipmapLevelCount', 1) and 0 <= layer < slices(dst),
+            require(0 <= mip < dst.get('mipmapLevelCount', 1) and 0 <= layer <= slices(dst)-layers,
                     'invalid resolve subresource')
             require((max(1, dst['width'] >> mip), max(1, dst['height'] >> mip)) == size,
                     'resolve dimensions differ')
@@ -549,9 +550,11 @@ class EncoderABI:
         # the render area for load/store operations as well as the viewport.
         area = (min(desc.get('renderTargetWidth') or width, width),
                 min(desc.get('renderTargetHeight') or height, height))
-        if area != (width, height):
-            extent = Record(op=61)
+        if layers > 1 or area != (width, height):
+            extent = Record(op=62 if layers > 1 else 61)
             extent.args[:2] = area
+            if layers > 1:
+                extent.args[2] = layers
             resolves.append(extent)
         require(len(samples)==1, 'attachment sample counts differ')
         # Complete validation first. A failed descriptor must not leave prefix
@@ -1660,7 +1663,7 @@ class EncoderABI:
         if kind == PASS and value and op == 'renderTargetArrayLength':
             return value.get('renderTargetArrayLength', 1)
         if kind == PASS and value and op == 'setRenderTargetArrayLength:':
-            require(args[0] in (0, 1), 'layered rendering unavailable')
+            require(0 <= args[0] < 1 << 32, 'invalid render target array length')
             value['renderTargetArrayLength'] = args[0]
             return 0
         if kind == PASS and value and op in ('colorAttachments','depthAttachment','stencilAttachment') and op in value:

@@ -712,10 +712,13 @@ class RenderPassDescriptor final : public detail::Descriptor<RenderPassDescripto
     detail::Table<RenderPassColorAttachmentDescriptor, 8> colors_;
     RenderPassDepthAttachmentDescriptor depth_;
     RenderPassStencilAttachmentDescriptor stencil_;
+    UInteger layers_ = 1;
 
   public:
     auto *depthAttachment() { return &depth_; }
     auto *stencilAttachment() { return &stencil_; }
+    UInteger renderTargetArrayLength() const { return layers_; }
+    void setRenderTargetArrayLength(UInteger layers) { layers_ = layers; }
     static RenderPassDescriptor *renderPassDescriptor() {
         return NS::autorelease(new RenderPassDescriptor);
     }

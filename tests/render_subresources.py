@@ -79,12 +79,14 @@ def exercise(vm):
     combined = texture(260, 22, 14, True)
     check = descriptor()
     require(send(check, 'renderTargetArrayLength') == 1, 'default render target length')
-    send(check, 'setRenderTargetArrayLength:', 1)
-    for count in (0, 2, 1 << 32):
+    for count in (0, 2, 1):
+        send(check, 'setRenderTargetArrayLength:', count)
+        require(send(check, 'renderTargetArrayLength') == count, 'array length round trip')
+    for count in (-1, 1 << 32):
         try:
             send(check, 'setRenderTargetArrayLength:', count)
         except ValueError as error:
-            require('layered' in str(error), 'unexpected array-length rejection')
+            require('array length' in str(error), 'unexpected array-length rejection')
         else:
             raise AssertionError('unsupported array rendering accepted')
     c0, c1 = color(check, 0), color(check, 1)
@@ -198,6 +200,33 @@ def exercise(vm):
         'PASS MRT mip and slice selection, 2 x 77 pixels, 16 unchanged siblings and descriptor snapshot'
     )
 
+    # Render both layers with one instanced draw starting at a nonzero slice.
+    source = (ROOT / 'tests/layered.metal').read_bytes()
+    lib = vm.obj('MTLLibrary', vm.metal.checked(vm.metal.library(native, source, len(source), 1)))
+    pd = send(vm.objc.cls('MTLRenderPipelineDescriptor'), 'new')
+    for stage in ('Vertex', 'Fragment'):
+        fn = send(lib, 'newFunctionWithName:', vm.kit.nsstring('layered_' + stage.lower()))
+        send(pd, f'set{stage}Function:', fn)
+    send(color(pd, 0), 'setPixelFormat:', 70)
+    state = send(device, 'newRenderPipelineStateWithDescriptor:error:', pd, vm.alloc(8))
+    require(state, 'layered pipeline rejected')
+    rpd = descriptor()
+    send(rpd, 'setRenderTargetArrayLength:', 2)
+    bind(color(rpd, 0), targets[0], 2, 2)
+    reject(rpd, 'attachment slice range')
+    bind(color(rpd, 0), targets[0], 2, 1)
+    cmd = send(queue, 'commandBuffer')
+    enc = send(cmd, 'renderCommandEncoderWithDescriptor:', rpd)
+    send(rpd, 'setRenderTargetArrayLength:', 1)
+    send(enc, 'setRenderPipelineState:', state)
+    send(enc, 'drawPrimitives:vertexStart:vertexCount:instanceCount:', 3, 0, 3, 2)
+    submit(cmd, enc)
+    originals[0, 2, 1] = bytes((255, 0, 0, 255)) * 77
+    originals[0, 2, 2] = bytes((0, 255, 0, 255)) * 77
+    for (slot, level, layer), data in originals.items():
+        require(contents(targets[slot], level, layer) == data, f'layered mip {level} slice {layer} differs')
+    print('PASS layered draw, nonzero base slice, 2 x 77 pixels and untouched siblings')
+
     # The private depth array has no CPU mapping. Read each chosen subresource via a GPU blit.
     def read_depth(level, layer):
         w, h = 22 >> level, 14 >> level
@@ -229,7 +258,10 @@ def exercise(vm):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--guest', type=Path, default=ROOT / 'pebble-lab/build/PebbleProbe.app')
-    machine = Darwin(parser.parse_args().guest, diagnostic=True, frameworks=True)
+    parser.add_argument('--backend', type=Path)
+    parser.add_argument('--gpu')
+    args = parser.parse_args()
+    machine = Darwin(args.guest, diagnostic=True, frameworks=True, backend=args.backend, gpu=args.gpu)
     try:
         exercise(machine)
     finally:

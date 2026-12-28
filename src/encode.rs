@@ -159,13 +159,23 @@ fn record(
         Render => {
             active.idle()?;
             let mut pass = rt::RenderPassDescriptor::default();
-            let mut extents = attachments.iter().filter(|x| x.op == RenderExtent as u32);
+            let mut extents = attachments
+                .iter()
+                .filter(|x| x.op == RenderExtent as u32 || x.op == RenderLayeredExtent as u32);
             if let Some(size) = extents.next() {
                 if extents.next().is_some() {
                     return Err("duplicate render extent".into());
                 }
                 pass.render_target_width = size.n(0)?;
                 pass.render_target_height = size.n(1)?;
+                // A separate opcode prevents older bridges silently rendering one layer.
+                if size.op == RenderLayeredExtent as u32 {
+                    let layers = size.n(2)?;
+                    if layers < 2 {
+                        return Err("invalid layered render length".into());
+                    }
+                    pass.render_target_array_length = layers;
+                }
             }
             let mut resolves = [None; 10];
             for item in attachments.iter().filter(|x| x.op == RenderResolve as u32) {
@@ -658,7 +668,7 @@ unsafe fn record_impl(
                 let ordinal = i + extra;
                 let repeated = runs.map_or(1, |ns| ns[i] as usize);
                 // Seven extra colors, ten resolves and one explicit render area.
-                if r.op == Op::RenderExtent as u32 {
+                if r.op == Op::RenderExtent as u32 || r.op == Op::RenderLayeredExtent as u32 {
                     active.idle()?;
                     if i - begin >= 18 {
                         return Err(format!("command {ordinal}: invalid render extent prefix"));

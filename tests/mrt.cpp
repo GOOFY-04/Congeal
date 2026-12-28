@@ -74,6 +74,43 @@ void cubeFaces(Device *dev) {
     std::puts("PASS cube array views, face indexing and aliasing");
 }
 
+void layeredClear(Device *dev, CommandQueue *queue) {
+    auto td = TextureDescriptor::texture2DDescriptor(PixelFormatRGBA8Unorm, 8, 8, false);
+    td->setTextureType(TextureType2DArray);
+    td->setArrayLength(3);
+    td->setUsage(TextureUsageRenderTarget);
+    td->setStorageMode(StorageModeShared);
+    auto tex = NS::TransferPtr(dev->newTexture(td));
+    auto pass = RenderPassDescriptor::renderPassDescriptor();
+    if (pass->renderTargetArrayLength() != 1) throw std::runtime_error("Default layer count");
+    auto color = pass->colorAttachments()->object(0);
+    color->setTexture(tex.get());
+    color->setLoadAction(LoadActionClear);
+    color->setStoreAction(StoreActionStore);
+    color->setClearColor({1, 0, 0, 1});
+    auto cmd = queue->commandBuffer();
+    pass->setRenderTargetArrayLength(2);
+    color->setSlice(2);
+    reject([&] { cmd->renderCommandEncoder(pass); });
+    std::array<uint32_t, 64> pixels{};
+    pixels.fill(0x11223344);
+    tex->replaceRegion({0,0,8,8}, 0, 0, pixels.data(), 32, sizeof pixels);
+    color->setSlice(1);
+    auto enc = cmd->renderCommandEncoder(pass);
+    pass->setRenderTargetArrayLength(1);
+    enc->endEncoding();
+    cmd->commit();
+    cmd->waitUntilCompleted();
+    if (cmd->status() != CommandBufferStatusCompleted) throw std::runtime_error("Layered clear failed");
+    for (unsigned layer = 0; layer < 3; ++layer) {
+        pixels.fill(0);
+        tex->getBytes(pixels.data(), 32, sizeof pixels, {0,0,8,8}, 0, layer);
+        for (auto pixel : pixels)
+            if (pixel != (layer ? 0xff0000ffu : 0x11223344u)) throw std::runtime_error("Layer clear range");
+    }
+    std::puts("PASS layered clear across two slices and intact adjacent slice");
+}
+
 void copyMipChains(Device *dev, CommandQueue *queue) {
     auto make = [dev](UInteger width, UInteger layers) {
         auto td = TextureDescriptor::textureCubeDescriptor(PixelFormatR8Unorm, width, true);
@@ -270,6 +307,7 @@ int main(int argc, char **argv) {
         }
         if (!dev) throw std::runtime_error("Requested GPU unavailable");
         auto queue = NS::TransferPtr(dev->newCommandQueue());
+        layeredClear(dev.get(), queue.get());
         auto lib = NS::TransferPtr(dev->newLibrary(NS::String::string(argv[1]), nullptr));
         auto vs = NS::TransferPtr(lib->newFunction(NS::String::string("mrt_vertex")));
         auto fs = NS::TransferPtr(lib->newFunction(NS::String::string("mrt_fragment")));

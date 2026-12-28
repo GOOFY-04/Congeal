@@ -428,6 +428,11 @@ RenderCommandEncoder *CommandBuffer::renderCommandEncoder(RenderPassDescriptor *
     auto &colors = d->colorAttachments()->entries;
     // Validate the complete pass before appending any continuation records.
     UInteger width = 0, height = 0, samples = 0;
+    const auto layers = std::max<UInteger>(1, d->renderTargetArrayLength());
+    auto inRange = [layers](const Texture *texture, UInteger first) {
+        auto count = texture->arrayLength() * faces(texture->textureType());
+        return first < count && layers <= count - first;
+    };
     auto resolves = [](const RenderPassAttachmentDescriptor &c) {
         return c.storeAction() == StoreActionMultisampleResolve ||
                c.storeAction() == StoreActionStoreAndMultisampleResolve;
@@ -438,7 +443,7 @@ RenderCommandEncoder *CommandBuffer::renderCommandEncoder(RenderPassDescriptor *
                 throw std::invalid_argument("render attachment sample counts differ");
             samples = t->sampleCount();
             if (c.level() >= t->mipmapLevelCount() || c.level() >= 32 ||
-                c.slice() >= t->arrayLength() * faces(t->textureType()))
+                !inRange(t, c.slice()))
                 throw std::out_of_range("render attachment subresource");
             auto w = std::max<UInteger>(1, t->width() >> c.level());
             auto h = std::max<UInteger>(1, t->height() >> c.level());
@@ -452,7 +457,7 @@ RenderCommandEncoder *CommandBuffer::renderCommandEncoder(RenderPassDescriptor *
                     throw std::invalid_argument("invalid multisample resolve target");
                 auto level = c.resolveLevel();
                 if (level >= dst->mipmapLevelCount() || level >= 32 ||
-                    c.resolveSlice() >= dst->arrayLength() * faces(dst->textureType()))
+                    !inRange(dst, c.resolveSlice()))
                     throw std::out_of_range("resolve attachment subresource");
                 if (std::max<UInteger>(1, dst->width() >> level) != w ||
                     std::max<UInteger>(1, dst->height() >> level) != h)
@@ -477,6 +482,10 @@ RenderCommandEncoder *CommandBuffer::renderCommandEncoder(RenderPassDescriptor *
         stencil.slice() != depth.slice() || stencil.level() != depth.level()))
         throw std::invalid_argument("stencil requires the same depth-stencil subresource");
     validate(stencil);
+    if (!width)
+        throw std::invalid_argument("missing color or depth attachment");
+    if (layers > 1)
+        args(append(0, RMOp::RenderLayeredExtent, nullptr, nullptr, 0), {width, height, layers});
     auto encode = [](RMRecord &r, const RenderPassColorAttachmentDescriptor &c) {
         args(r, {c.load_, c.store_, c.level_});
         r.args[11] = c.slice_;
@@ -494,15 +503,11 @@ RenderCommandEncoder *CommandBuffer::renderCommandEncoder(RenderPassDescriptor *
         resolve(colors[i], i, 0);
     resolve(depth, 8, depth.depthResolveFilter());
     resolve(stencil, 9, stencil.stencilResolveFilter());
-    bool found = false;
     for (size_t i = 1; i < colors.size(); ++i) {
         if (auto *texture = colors[i].texture_.get()) {
             encode(append(0, RMOp::RenderColor, texture, nullptr, i), colors[i]);
-            found = true;
         }
     }
-    if (!found && !colors[0].texture_ && !z)
-        throw std::invalid_argument("missing color or depth attachment");
     auto token = begin(RMOp::Render, colors[0].texture_.get(), z);
     auto &r = p->records.back();
     encode(r, colors[0]);
