@@ -2,6 +2,8 @@
 
 These tests run the published ARM64 executables. The launcher loads their Mach-O images and bundled libraries, translates guest instructions and implements selected Darwin and Cocoa calls. The app creates its own Metal pipelines. Congeal translates their AIR to SPIR-V and submits Vulkan commands on the selected local GPU. Only trusted applications belong here. There is no security isolation.
 
+See also the [Unity player tests](Unity-Metal.md) and [llama.cpp inference tests](Llama-Metal.md).
+
 ## Blender 4.5.18 LTS
 
 ![The fifth presented frame from Blender with the factory cube selected](media/blender-viewport.png)

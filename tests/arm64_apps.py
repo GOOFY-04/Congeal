@@ -7,7 +7,7 @@ import statistics
 import subprocess
 import sys
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 ROOT = Path(__file__).resolve().parents[1]
 BLENDER = '528ef21adf0b02a03c1ded324b526e29a08cc31320e9073e39def6ecf04c1ef6'
@@ -186,25 +186,170 @@ def verify_viewport(opts, report):
     return p, dict(outlinePixels=border, colors=colors, unusedLayouts=p['unusedVertexLayouts'])
 
 
+SWARM = 'fd1b6d5ea1f7edd711db7cced4fd40e0189fda0aefd0cc1750480518fac7176d'
+SWARM_LIBS = '059eabf49f1e787eafe922a92e0f20f7afb2a8e3fe7ffb440d347233265dc752'
+SWARM_FILES = 'ec65eda30a8b96e6a81ff93f5ec26882ca2f87f04d256f442f8c057da04ecc9b'
+KEY_FRAMES = [102, 105, 109, 110, 113, 114, 117, 119, 120]
+MONO = ('libmonobdwgc-2.0.dylib', 'libmono-native.dylib', 'libMonoPosixHelper.dylib')
+
+
+def bundle_digest(root):
+    entries = {p.relative_to(root).as_posix(): digest(p) for p in root.rglob('*') if p.is_file()}
+    return hashlib.sha256(json.dumps(entries, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def unity_options(opts):
+    cmd = options(opts) + ['--guest-jit']
+    for lib in MONO:
+        cmd.extend(['--preload-dylib', 'Frameworks/'+lib])
+    for font in opts.font:
+        cmd.extend(['--font', str(font)])
+    return cmd
+
+
+def player(opts):
+    return [str(opts.app), '--', '-force-metal', '-screen-width', '960', '-screen-height', '540',
+            '-screen-fullscreen', '0', '-logFile', '-']
+
+
+def captures(opts, limit, indices):
+    cmd = ['--stop-after-present', str(limit), '--capture-frames', str(opts.out/'frames')]
+    for n in indices:
+        cmd.extend(['--capture-at', str(n)])
+    return cmd
+
+
+def swarm(opts):
+    cmd = unity_options(opts)
+    for key in ('106-108:space', '110-112:2', '114-116:space'):
+        cmd.extend(['--key-tap', key])
+    return cmd + captures(opts, KEY_FRAMES[-1], KEY_FRAMES) + player(opts)
+
+
+def unity_process(opts, report, log):
+    p = process(opts, report, SWARM, SWARM_LIBS)
+    check(p.get('preloadedDylibs') == len(MONO) and p['guestJitMaps'] > 0 and p['guestJitFlushes'] > 1000
+          and not p.get('stop') and not p['errorBytes'] and not p['pipelineFailures'] and not p['versionFallbacks']
+          and p['mslRequests'] == p['acceptedLibraries'] >= 8 and p['draws'] > 200 and p['submissions'] > 0
+          and p['presents'] > 0 and p['gpuTimedBatches'] > 0 and p['gpuNanoseconds'] > 0,
+          'incomplete Unity Metal workload')
+    for message in ('Forcing GfxDevice: Metal', 'Initializing Metal device caps: '+p['device'],
+                    '- Loaded All Assemblies', 'Initialize engine version: 6000.3.9f1'):
+        check(message in log, 'missing Unity initialization marker')
+    check('Failed to store screen shot' not in log and 'Unable to load font face' not in log,
+          'guest screenshot or font failure')
+    check('[SwarmECS] deterministic twin-world probe: PASS' in log,
+          'missing deterministic simulation result')
+    return p
+
+
+def limited_frames(opts, report, p, count, indices):
+    check(report['status'] == 'frame-limit' and 'exitCode' not in report and 'exitCode' not in p
+          and p['presentLimit'] == p['presents'] == count, 'missing presentation boundary')
+    rows = p['capturedFrames']
+    check([row['present'] for row in rows] == indices, 'missing sampled frames')
+    frames = {row['present']: frame(opts, row) for row in rows}
+    check(all(im.size == (960, 540) for im in frames.values()), 'unexpected drawable size')
+    return frames
+
+
+def swarm_title(im):
+    count = sum(b > 196 and g > 169 and r < 118
+                for r, g, b in im.convert('RGB').crop((28, 27, 365, 51)).getdata())
+    check(1000 < count < 3600, 'missing rendered lab heading')
+    return count
+
+
+def verify_swarm(opts, report, log):
+    p = unity_process(opts, report, log)
+    frames = limited_frames(opts, report, p, KEY_FRAMES[-1], KEY_FRAMES)
+    check(p['keyEventsSent'] == 6 and p['keyEventsPending'] == 0, 'missing input events')
+    title = swarm_title(frames[105])
+    # Use state changes, avoiding exact hashes of counters, timing text or live agents.
+    def active(n, x):
+        r, g, b, _ = frames[n].getpixel((x, 98))
+        return g > r+40 and b > 100
+
+    def caption(n):
+        return sum(min(pixel[:3]) > 194 for pixel in frames[n].crop((30, 455, 105, 481)).getdata())
+
+    def movement(first, last):
+        area = (558, 98, 740, 217)
+        a, b = (frames[n].crop(area).convert('RGB') for n in (first, last))
+        return sum(max(pixel) > 20 for pixel in ImageChops.difference(a, b).getdata())
+
+    check(active(105, 34) and not active(105, 112) and not active(113, 34) and active(113, 112),
+          'Overview to Navigation did not switch')
+    check(caption(109) > caption(105)+20 and abs(caption(109)-caption(113)) < 10
+          and abs(caption(119)-caption(105)) < 10, 'pause and resume labels did not change')
+    # Never straddle the tab switch at 110 or the resume event at 114.
+    delta = [movement(a, b) for a, b in ((102, 105), (109, 110), (113, 114), (117, 119))]
+    check(delta[0] > 500 and delta[1:3] == [0, 0] and delta[3] > 500, 'unexpected agent motion')
+    return p, dict(titlePixels=title, changedAgentPixels=delta, keyEvents=p['keyEventsSent'])
+
+
+def swarm_exit(opts):
+    return [*unity_options(opts), '--export-png', '/tmp/swarm.png', str(opts.out/'swarm.png'),
+            '--capture-frames', str(opts.out/'frames'), '--capture-last', '4', *player(opts),
+            '-swarmCapturePath', '/tmp/swarm.png', '-swarmCaptureView', 'Overview']
+
+
+def verify_swarm_exit(opts, report, log):
+    p = unity_process(opts, report, log)
+    check(report['status'] == 'guest-exited' and report['exitCode'] == p['exitCode'] == 0
+          and p['synchronizedTextures'] > 0 and p['managedTextureReadbackBytes'] >= 960*540*4
+          and p['activeCommandBuffers'] == 0, 'missing screenshot readback or normal exit')
+    offset = 0
+    for msg in ('Capture view configured: Overview', 'Player capture written: /tmp/swarm.png',
+                'Player capture completed.'):
+        offset = log.index('[SwarmECS] '+msg, offset) + len(msg)
+    path = opts.out/'swarm.png'
+    check(p['exportedPNG'] == dict(width=960, height=540, bytes=path.stat().st_size, sha256=digest(path)),
+          'guest PNG missing or changed')
+    with Image.open(path) as im:
+        check(im.mode == 'RGB' and im.size == (960, 540) and im.format == 'PNG', 'invalid Unity screenshot')
+        title = swarm_title(im)
+        pixels = im.tobytes()
+    rows = p['capturedFrames']
+    check([row['present'] for row in rows] == list(range(p['presents']-3, p['presents']+1)),
+          'missing final presentations')
+    matched = [row['present'] for row in rows if frame(opts, row).convert('RGB').tobytes() == pixels]
+    check(matched, 'guest screenshot does not match a presented drawable')
+    return p, dict(titlePixels=title, screenshotMatches=matched)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('test', choices=(*RENDERERS, 'viewport'))
+    parser.add_argument('test', choices=(*RENDERERS, 'viewport', 'swarm', 'swarm-exit'))
     for key in ('app', 'engine', 'backend', 'out'):
         parser.add_argument('--'+key, type=Path, required=True)
+    parser.add_argument('--font', type=Path, action='append', default=[])
     parser.add_argument('--timeout', type=int, default=600)
     parser.add_argument('--gpu', required=True)
     parser.add_argument('--verify-only', action='store_true')
     opts = parser.parse_args()
-    check(digest(opts.app/'Contents/MacOS/Blender') == BLENDER, 'expected Blender 4.5.18 arm64')
+    unity = {'swarm': (SWARM_FILES, swarm, verify_swarm),
+             'swarm-exit': (SWARM_FILES, swarm_exit, verify_swarm_exit)}
+    if opts.test in unity:
+        manifest, launch, verify = unity[opts.test]
+        check(bundle_digest(opts.app) == manifest, 'unexpected Unity release files')
+        check(opts.font, 'supply guest fonts')
+    else:
+        check(not opts.font, 'unexpected font mount')
+        check(digest(opts.app/'Contents/MacOS/Blender') == BLENDER, 'expected Blender 4.5.18 arm64')
+        launch = viewport if opts.test == 'viewport' else blender
     log = opts.out/'launcher.log'
-    cmd = viewport(opts) if opts.test == 'viewport' else blender(opts)
+    cmd = launch(opts)
     if not opts.verify_only:
         opts.out.mkdir(parents=True, exist_ok=False)
         with log.open('xb') as stream:
             subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT,
                            timeout=opts.timeout+120, check=True)
     report = json.loads((opts.out/'report.json').read_text(encoding='utf-8'))
-    if opts.test == 'viewport':
+    if opts.test in unity:
+        check(bundle_digest(opts.app) == manifest, 'Unity release files changed')
+        p, result = verify(opts, report, log.read_text(encoding='utf-8'))
+    elif opts.test == 'viewport':
         p, result = verify_viewport(opts, report)
     else:
         p, result = verify_blender(opts, report, log.read_text(encoding='utf-8'))
