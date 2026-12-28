@@ -64,3 +64,16 @@ Both runs used a macOS 13.0 guest profile. The build fingerprints below identify
 | ARM64 engine | `391a17022b699b2bf5892f6667a6d55ec334bdd1c8f2ac48e93aee66419163fc` |
 | Native import bridge | `32b93ed87599e7e8461ead06bd4d58ba52803968af7ccbcb97543b06539c864c` |
 | Vulkan backend | `b26b950eaae53e8f9721c15334c3965f40a9992fff54a4a9ab9f5fba0a7c4dfa` |
+
+## Regression after the game and inference changes
+
+Both workload suites were run again after the command queue, file mapping, AppKit and graphics changes. The verifier checked the original application images and the new runtime binaries, all workload boundaries, command geometry and GPU timing coverage. Both runs reached results offline. The network request was denied in each case, with exit status 255. Neither produced an official score.
+
+| Release | Completed | Wall seconds | Dispatches | MSL 2.3 libraries | Timed batches | GPU seconds | Matching readbacks vs first run |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 6.7.1 | 8/8 | 154.938 | 34,550 | 896/896 | 10,926 | 12.022023 | 560/660 |
+| 7.1.2 | 11/11 | 998.234 | 347,303 | 1,370/1,370 | 23,437 | 50.171652 | 1,580/1,640 |
+
+The strict cumulative byte comparison failed on both versions. The rightmost column pairs individual readback ranges in order within a workload. All range counts, offsets and lengths aligned. Horizon Detection differed on 40 of 60 readbacks in both versions. Feature Matching differed on 60 of 440 in 6.7.1. Particle Physics differed on 20 of 20 in 7.1.2. Some intervals had different launch geometry, uploads or specialization constants, and others had no fresh upload or dispatch before the readback. The trace alone cannot attribute the differences to a specific GPU operation. No claim of numerical equivalence to native Metal follows from completing the workload lists.
+
+The second runs used the same ARM64 engine, native import bridge `49c9731a24c738c8d49453f4ea4d269d84d80c28f919615c2cc487abf0a6bbd7` and Vulkan backend `1516947e5f1d888c94d1570b582b70ff5117b4feaf6b5cdb10ac4a85cf0f57d1`. Other tests ran concurrently during parts of the second 7.1.2 run. Compare these as compatibility runs only.
