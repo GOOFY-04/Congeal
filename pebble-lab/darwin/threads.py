@@ -91,7 +91,7 @@ class Threads:
         pthread_cond_timedwait pthread_cond_timedwait_relative_np
         pthread_setcancelstate pthread_setcanceltype pthread_cond_init pthread_cond_destroy
         pthread_cond_signal pthread_cond_broadcast pthread_cond_wait pthread_mutex_init pthread_mutex_destroy
-        pthread_mutex_lock pthread_mutex_trylock pthread_mutex_unlock usleep nanosleep
+        pthread_mutex_lock pthread_mutex_trylock pthread_mutex_unlock objc_sync_enter objc_sync_exit usleep nanosleep
         pthread_mach_thread_np pthread_equal pthread_key_create pthread_key_delete pthread_getspecific pthread_setspecific
         pthread_mutexattr_init pthread_mutexattr_destroy pthread_mutexattr_settype
         pthread_once dispatch_once dispatch_once_f swift_once lab_once_return
@@ -112,7 +112,8 @@ class Threads:
         self.tls_keys = {}
         self.publish_tsd = False
         self.pthread_ids = {}
-        self.next_key = 1
+        # Darwin reserves the low TSD slots for the pthread and system libraries.
+        self.next_key = 256
         self.rwlocks = {}
         self.once = {}
         self.conditions = set()
@@ -541,7 +542,9 @@ class Threads:
             if len(self.tls_keys) >= 512:
                 return 35
             key = self.next_key
-            self.next_key += 1
+            while key in self.tls_keys:
+                key = 256 + (key-255) % 512
+            self.next_key = 256 + (key-255) % 512
             self.tls_keys[key] = b
             vm.abi.put(a, 'Q', key)
         elif name == 'pthread_key_delete':
@@ -550,12 +553,21 @@ class Threads:
             del self.tls_keys[a]
             for worker in self.threads.values():
                 worker.specific.pop(a, None)
+                if self.publish_tsd and worker.tsd:
+                    vm.abi.put(worker.tsd+a*8, 'Q', 0)
         elif name == 'pthread_getspecific':
+            if a not in self.tls_keys:
+                return 0
+            if self.publish_tsd and t.tsd:
+                return vm.abi.get(t.tsd+a*8)
             return t.specific.get(a, 0)
         elif name == 'pthread_setspecific':
             if a not in self.tls_keys:
                 return 22
-            t.specific[a] = b
+            if self.publish_tsd and t.tsd:
+                vm.abi.put(t.tsd+a*8, 'Q', b)
+            else:
+                t.specific[a] = b
         elif name == 'pthread_threadid_np':
             if a and a not in self.threads:
                 return 3
@@ -593,6 +605,24 @@ class Threads:
                 return 16
             self.mutex_types.pop(a, None)
             self.mutex_depth.pop(a, None)
+        elif name in ('objc_sync_enter', 'objc_sync_exit'):
+            if not a:
+                return 0
+            # Guest object addresses occupy the unsigned range. Negative keys
+            # keep recursive Objective-C monitors separate from pthread mutexes.
+            key = -a
+            if name == 'objc_sync_exit':
+                if self.mutex.get(key) != t.ident:
+                    return -1
+                self.unlock(key)
+                if not self.mutex_depth.get(key):
+                    self.mutex_depth.pop(key, None)
+            elif self.mutex.get(key) == t.ident:
+                self.mutex_depth[key] = self.mutex_depth.get(key, 0) + 1
+            elif key in self.mutex:
+                self.pause('lock', key)
+            else:
+                self.mutex[key] = t.ident
         elif name in ('pthread_mutex_lock', 'pthread_mutex_trylock'):
             if a in self.mutex:
                 if self.mutex[a] == t.ident and self.mutex_types.get(a) == 2:
@@ -710,7 +740,11 @@ class Threads:
             if self.publish_tsd:
                 if not t.tsd:
                     t.tsd = self.vm.alloc(8192)
+                    uc.mem_write(t.tsd, bytes(8192))
                     self.vm.abi.put(t.tsd, 'QQ', self._handle(t), t.errno)
+                    for key, value in t.specific.items():
+                        self.vm.abi.put(t.tsd+8*key, 'Q', value)
+                    t.specific.clear()
                 uc.reg_write(TPIDRRO, t.tsd)
             if bounds is not None and t is not published:
                 uc.mem_write(bounds, struct.pack('<QQ', t.stack, t.stack + t.size))

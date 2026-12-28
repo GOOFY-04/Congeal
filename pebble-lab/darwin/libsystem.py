@@ -30,6 +30,30 @@ from unicorn.arm64_const import (
 PRESERVED = (*range(X19, X19 + 10), FP, LR, SP, *range(D8, D8 + 8))
 
 
+class PipeEnd(io.RawIOBase):
+    """One endpoint of a bounded in-process pipe used by guest event loops."""
+    def __init__(self, buffer, writer):
+        self.buffer = buffer
+        self.writer = writer
+        self.flags = int(writer)
+        self.peer = None
+
+    def deliver(self, system):
+        for t in system.threads.threads.values():
+            if t.wait[:2] != ('pipe', self):
+                continue
+            if not self.buffer and not self.peer.closed:
+                break
+            address, count = t.wait[2:]
+            size = min(count, len(self.buffer))
+            if size:
+                system.vm.uc.mem_write(address, bytes(self.buffer[:size]))
+                del self.buffer[:size]
+            t.resume_value = size
+            t.wait = ()
+            system.threads.ready.append(t)
+
+
 class CharacterInput(io.RawIOBase):
     """A read-only virtual character device. No Windows handle or file."""
 
@@ -141,12 +165,15 @@ class LibSystem:
         stat lstat mkdir chdir fopen fopen$DARWIN_EXTSN fclose fread fwrite fseek ftell fseeko ftello rewind
         _availability_version_check __assert_rtn
         feof ferror fputs fputc fflush remove rename
-        vsnprintf snprintf snprintf_l vsnprintf_l sprintf __sprintf_chk fprintf
+        vsnprintf snprintf snprintf_l vsnprintf_l sprintf __sprintf_chk fprintf NSLog
         localtime localtime_r gmtime gmtime_r strftime strftime_l mktime sysctl sysctlbyname popen system strerror strerror_r
         pthread_jit_write_protect_np sys_icache_invalidate
-        open close mmap munmap mprotect posix_madvise madvise vm_allocate vm_deallocate read fdopen dlopen dlsym dlclose dlerror
-        IOServiceMatching IOServiceGetMatchingServices IOIteratorNext IOObjectRelease
-        alcIsExtensionPresent alcOpenDevice
+        open close pipe write mmap munmap mprotect posix_madvise madvise vm_allocate vm_deallocate read fdopen dlopen dlsym dlclose dlerror
+        IOServiceMatching IOServiceGetMatchingServices IOIteratorNext IOObjectRelease IODisplayCreateInfoDictionary
+        alcIsExtensionPresent alcOpenDevice AudioComponentFindNext AudioComponentInstanceDispose
+        AudioOutputUnitStop AudioUnitUninitialize AudioOutputUnitStart AudioUnitInitialize
+        AudioHardwareAddPropertyListener AudioHardwareRemovePropertyListener AudioHardwareGetProperty AudioHardwareGetPropertyInfo
+        AudioObjectAddPropertyListener AudioObjectRemovePropertyListener AudioObjectGetPropertyData AudioObjectGetPropertyDataSize
         IORegistryEntryFromPath IORegistryEntryCreateCFProperty IOMasterPort IOServiceGetMatchingService IORegistryEntryIDMatching
         dispatch_time dispatch_walltime dispatch_semaphore_create dispatch_semaphore_signal dispatch_semaphore_wait
     """.split()
@@ -374,10 +401,12 @@ class LibSystem:
         stubs['_kCFAllocatorNull'] = vm.bytes(struct.pack('<Q', self.null_allocator))
         for name in (
             'NSDeviceRGBColorSpace',
+            'kCFLocaleCountryCode', 'kCFLocaleLanguageCode', 'kCFLocaleScriptCode',
             'NSDefaultRunLoopMode',
             'NSWindowDidBecomeKeyNotification',
             'NSWindowDidResizeNotification',
             'NSWindowDidUpdateNotification',
+            'NSWindowWillCloseNotification',
             'NSWindowDidMoveNotification',
             'NSWindowDidResignKeyNotification',
             'NSApplicationDidBecomeActiveNotification',
@@ -484,7 +513,11 @@ class LibSystem:
             require(abs(int(width or 0)) <= 65536 and int(prec[1:] or 0) <= 1024, 'format too large')
             if t == '@':
                 addr = arg()
-                value = self.vm.handle(addr, 'NSString') if addr else '(null)'
+                if addr and addr in self.vm.objects and self.vm.objects[addr][0] == 'NSError':
+                    err = self.vm.handle(addr, 'NSError')
+                    value = str(err.get('reason', err.get('localizedDescription', 'NSError')))
+                else:
+                    value = self.vm.handle(addr, 'NSString') if addr else '(null)'
                 t = 's'
             elif t == 's':
                 addr = arg()
@@ -711,9 +744,15 @@ class LibSystem:
             return 0
         if name == 'IORegistryEntryIDMatching':
             return vm.obj('NSDictionary', dict(IORegistryEntryID=a))
-        if name in ('alcIsExtensionPresent', 'alcOpenDevice'):
-            return 0  # No OpenAL device in this runtime.
-        if name in ('IORegistryEntryFromPath', 'IORegistryEntryCreateCFProperty'):
+        if name in ('alcIsExtensionPresent', 'alcOpenDevice', 'AudioComponentFindNext'):
+            return 0  # No audio hardware or audio units in this runtime.
+        if name in ('AudioOutputUnitStop', 'AudioUnitUninitialize', 'AudioComponentInstanceDispose',
+                    'AudioOutputUnitStart', 'AudioUnitInitialize'):
+            return -50  # paramErr, no valid instance was allocated.
+        if name.startswith(('AudioHardware', 'AudioObject')):
+            # kAudioHardwareNotRunningError ('stop') when the HAL is unavailable.
+            return 0x73746f70
+        if name in ('IORegistryEntryFromPath', 'IORegistryEntryCreateCFProperty', 'IODisplayCreateInfoDictionary'):
             return 0  # No host registry is exposed.
         if name == 'IOServiceGetMatchingService':
             vm.handle(b, 'NSDictionary')
@@ -812,6 +851,39 @@ class LibSystem:
             self.fds[fd] = CharacterInput(path) if device else self.readonly[path].open('rb')
             self.fd_flags[fd] = int(bool(b & 0x1000000))
             return fd
+        if name == 'pipe':
+            if not a:
+                return self.fail(14)
+            left = directories.next_fd(self)
+            if left is None:
+                return self.fail(24)
+            buf = bytearray()
+            self.fds[left] = reader = PipeEnd(buf, False)
+            right = directories.next_fd(self)
+            if right is None:
+                self.fds.pop(left).close()
+                return self.fail(24)
+            self.fds[right] = writer = PipeEnd(buf, True)
+            reader.peer, writer.peer = writer, reader
+            write(a, struct.pack('<ii', left, right))
+            return 0
+        if name == 'write':
+            if a in (1, 2):
+                size, err = vm.syscall(4, a, b, c, d, e, f, g, h)
+                return self.fail(err) if err else size
+            stream = self.fds.get(a)
+            if not isinstance(stream, PipeEnd) or not stream.writer:
+                return self.fail(9)
+            if not c:
+                return 0
+            if stream.peer.closed:
+                return self.fail(32)
+            n = min(c, (64 << 10)-len(stream.buffer))
+            if not n:
+                return self.fail(35)
+            stream.buffer.extend(read(b, n))
+            stream.peer.deliver(self)
+            return n
         if name == 'close':
             if a in self.dir_fds:
                 if any(cur.fd == a for cur in self.dir_streams.values()):
@@ -828,17 +900,33 @@ class LibSystem:
                     del self.stream_fds[ptr]
                     self.streams.pop(ptr, None)
             stream.close()
+            if isinstance(stream, PipeEnd) and stream.writer:
+                stream.peer.deliver(self)
             return 0
         if name == 'read':
             if a not in self.fds:
                 return self.fail(9)
             require(c <= 64 << 20, 'oversized read')
-            raw = self.fds[a].read(c)
+            stream = self.fds[a]
+            if isinstance(stream, PipeEnd):
+                if stream.writer:
+                    return self.fail(9)
+                if not c or not stream.buffer and stream.peer.closed:
+                    return 0
+                if not stream.buffer:
+                    if stream.flags & 4:
+                        return self.fail(35)
+                    self.threads.pause('pipe', stream, b, c)
+                    return 0
+                raw = bytes(stream.buffer[:c])
+                del stream.buffer[:len(raw)]
+            else:
+                raw = stream.read(c)
             if raw:
                 write(b, raw)
             return len(raw)
         if name == 'fdopen':
-            if a not in self.fds:
+            if a not in self.fds or isinstance(self.fds[a], PipeEnd):
                 return self.fail(9, 0)
             if text(b) not in ('r', 'rb'):
                 return self.fail(13, 0)
@@ -1005,6 +1093,10 @@ class LibSystem:
                 vm.page = a
             else:
                 self.map_free.insert(i, (a, length))
+            return 0
+        if name == 'NSLog':
+            line = self.format(vm.handle(a, 'NSString'), vm.uc.reg_read(SP), objective_c=True)
+            self.put_bytes(self.stderr, line+b'\n')
             return 0
         if name in ('vsnprintf', 'snprintf', 'snprintf_l', 'vsnprintf_l', 'sprintf', '__sprintf_chk', 'fprintf'):
             ap = vm.uc.reg_read(SP)

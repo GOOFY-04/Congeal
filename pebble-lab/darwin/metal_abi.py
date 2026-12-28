@@ -47,7 +47,7 @@ TEXTURE_SETTERS = {
     'setHazardTrackingMode:': ('hazardTrackingMode', (0, 1, 2)),
     'setSampleCount:': ('sampleCount', (1, 2, 4, 8, 16, 32, 64)), 'setDepth:': ('depth', range(1, 2049)),
     'setAllowGPUOptimizedContents:': ('allowGPUOptimizedContents', (1,)),
-    'setTextureType:': ('textureType', (2, 3, 4, 5, 6, 7, 8)),
+    'setTextureType:': ('textureType', tuple(range(9))),
     'setPixelFormat:': ('pixelFormat', FORMATS),
     'setMipmapLevelCount:': ('mipmapLevelCount', range(1, 15)),
     'setWidth:': ('width', range(1, 8193)), 'setHeight:': ('height', range(1, 8193)),
@@ -553,7 +553,10 @@ class MetalABI:
                 return False
             self.simd32_accepted = getattr(self, 'simd32_accepted', 0) + 1
             return True
-        if profile not in (1, 4) or not 1001 <= family <= 1000 + profile:
+        if profile == 2002:
+            if family not in (2001, 2002):
+                return False
+        elif profile not in (1, 4) or not 1001 <= family <= 1000 + profile:
             return False
         api = self.vm.metal.lib
         query = getattr(api, 'rm_device_compute_limit', None)
@@ -561,8 +564,9 @@ class MetalABI:
             return False
         query.argtypes, query.restype = [P, U], U
         limits = (512, 512, 1, 16384, 512)
-        if profile == 4:
-            capability = getattr(api, 'rm_device_cube_and_quad', None)
+        if profile in (4, 2002):
+            name = 'rm_device_mac_graphics' if profile == 2002 else 'rm_device_cube_and_quad'
+            capability = getattr(api, name, None)
             if not capability:
                 return False
             capability.argtypes, capability.restype = [P], B
@@ -1010,7 +1014,9 @@ class MetalABI:
                     w*bpp <= pitch <= 0xffffffff and offset + pitch*(h-1) + w*bpp <= src['length'],
                     'invalid linear texture layout')
             desc.update(buffer=buf, bufferOffset=offset, bufferBytesPerRow=pitch)
-        require(1<=slices(desc)<=2048 and (kind in (3,6,8) or layers==1),'invalid layer count')
+        require(1<=slices(desc)<=2048 and (kind in (1,3,6,8) or layers==1),'invalid layer count')
+        if kind in (0, 1):
+            require(h == 1 and depth == 1 and desc['mipmapLevelCount'] == 1, 'invalid 1D texture')
         require(kind not in (5,6) or w==h,'cube faces must be square')
         require(1 <= w <= 8192 and 1 <= h <= 8192 and w*h <= 2**26, 'invalid texture size')
         require(desc['pixelFormat'] in FORMATS, 'unsupported texture format')
@@ -1076,14 +1082,14 @@ class MetalABI:
         src = vm.handle(parent, 'MTLTexture')
         require(parent in self.textures, 'invalid texture view parent')
         require(len(self.textures) < self.texture_handle_limit, 'lab texture handle limit')
-        require(pixel in FORMATS and kind in (2, 3, 4, 5, 6, 8), 'unsupported view format or type')
+        require(pixel in FORMATS and kind in (0, 1, 2, 3, 4, 5, 6, 8), 'unsupported view format or type')
         require((kind in (4, 8)) == (src.get('sampleCount', 1) > 1), 'view sample count differs')
         # ARM64 NSRange members are 64-bit. Validate before narrowing to the C ABI.
         require(0 <= level and 0 < levels and level + levels <= src['mipmapLevelCount'],
                 'invalid view level range')
         require(0 <= layer and 0 < layers and layer + layers <= slices(src),
                 'invalid view slice range')
-        require((kind not in (2, 4) or layers == 1) and (kind != 5 or layers == 6)
+        require((kind not in (0, 2, 4) or layers == 1) and (kind != 5 or layers == 6)
                 and (kind != 6 or layers % 6 == 0), 'incompatible view slice count')
         desc = dict(src, pixelFormat=pixel, textureType=kind, mipmapLevelCount=levels,
                     width=max(1, src['width'] >> level), height=max(1, src['height'] >> level),
@@ -1209,7 +1215,7 @@ class MetalABI:
                 vm.metal.checked(self.lib.rm_region_volume(*args, layer, z+plane, 1, 0))
             else:
                 vm.metal.checked(self.lib.rm_region_slice(*args, layer)
-                                 if desc.get('textureType') in (3,5,6) else self.lib.rm_region(*args))
+                                 if desc.get('textureType') in (1,3,5,6) else self.lib.rm_region(*args))
             if result is not None:
                 result.extend(data)
             elif not write:

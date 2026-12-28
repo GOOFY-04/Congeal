@@ -8,12 +8,17 @@ from unicorn.arm64_const import UC_ARM64_REG_X20 as SELF, UC_ARM64_REG_D0 as D0
 DRAW = '$sSo12CGContextRefa12CoreGraphicsE4draw_2in8byTilingySo07CGImageB0a_So6CGRectVSbtF'
 
 class CoreGraphics:
-    functions = frozenset(('CGAssociateMouseAndMouseCursorPosition', 'NSEqualRects', 'NSPointInRect', 'NSMouseInRect',
+    functions = frozenset(('CVDisplayLinkCreateWithActiveCGDisplays', 'CVDisplayLinkCreateWithCGDisplay',
+                           'CVDisplayLinkGetNominalOutputVideoRefreshPeriod', 'CVDisplayLinkGetActualOutputVideoRefreshPeriod',
+                           'CVDisplayLinkSetCurrentCGDisplay', 'CVDisplayLinkSetOutputCallback',
+                           'CVDisplayLinkStart', 'CVDisplayLinkStop', 'CVDisplayLinkIsRunning',
+                           'CVDisplayLinkRetain', 'CVDisplayLinkRelease', 'lab_display_tick',
+                           'CGAssociateMouseAndMouseCursorPosition', 'NSEqualRects', 'NSPointInRect', 'NSMouseInRect',
                            'CGDisplayRegisterReconfigurationCallback', 'CGDisplayRemoveReconfigurationCallback',
                            'CGEventSourceCreate', 'CGEventSourceSetLocalEventsSuppressionInterval',
                            'CGEventSourceKeyState', 'CGEventCreate', 'CGEventGetLocation', 'CGWarpMouseCursorPosition',
-                           'CGDisplayBounds', 'CGDisplayHideCursor', 'CGDisplayShowCursor',
-                           'CGGetActiveDisplayList', 'CGDisplayIsBuiltin', 'CGDisplayIOServicePort',
+                           'CGDisplayBounds', 'CGDisplayScreenSize', 'CGDisplayHideCursor', 'CGDisplayShowCursor',
+                           'CGDirectDisplayCopyCurrentMetalDevice', 'CGGetActiveDisplayList', 'CGDisplayIsBuiltin', 'CGDisplayIOServicePort',
                            'CGDisplayCopyDisplayMode', 'CGDisplayCopyAllDisplayModes', 'CGDisplayModeRelease',
                            'CGDisplayModeGetWidth', 'CGDisplayModeGetHeight', 'CGDisplayModeGetPixelWidth',
                            'CGDisplayModeGetPixelHeight', 'CGDisplayModeCopyPixelEncoding', 'CGGetLastMouseDelta',
@@ -31,6 +36,9 @@ class CoreGraphics:
 
     def call(self, name, a, b, c, d, e, f, g, h):
         vm = self.vm
+        if name.startswith('CVDisplayLink') or name == 'lab_display_tick':
+            from display_link import call
+            return call(vm, name, a, b, c)
         if name == 'NSEqualRects':
             values = vm.kit._doubles(8)
             return int(values[:4] == values[4:])
@@ -89,11 +97,20 @@ class CoreGraphics:
             return vm.obj('NSString', '--------RRRRRRRRGGGGGGGGBBBBBBBB')
         if name.startswith('CGDisplayModeGet'):
             return int(vm.handle(a, 'CGDisplayMode')[int(name.endswith('Height'))])
+        if name == 'CGDisplayScreenSize':
+            # The virtual output uses a fixed 96 dpi and does not forward EDID.
+            ptr = vm.kit._class(vm.objc.cls('NSScreen'), 'NSScreen', 'mainScreen')
+            w, h = vm.handle(ptr, 'NSScreen')['frame'][2:]
+            return vm.kit._return_doubles(w*25.4/96, h*25.4/96) if a == 1 else vm.kit._return_doubles(0., 0.)
         if name == 'CGDisplayBounds':
             screen = vm.kit._class(vm.objc.cls('NSScreen'), 'NSScreen', 'mainScreen')
             for i, value in enumerate(vm.handle(screen, 'NSScreen')['frame']):
                 vm.uc.reg_write(D0+i, struct.unpack('<Q', struct.pack('<d', value))[0])
             return 0
+        if name == 'CGDirectDisplayCopyCurrentMetalDevice':
+            if (a & 0xffffffff) != 1:
+                return 0
+            return vm.service('MTLCreateSystemDefaultDevice', 0, 0, 0, 0, 0, 0, 0, 0)
         if name == 'CGMainDisplayID':
             return 1
         if name == 'CGDisplayRegisterReconfigurationCallback':
@@ -132,7 +149,7 @@ class CoreGraphics:
             return vm.handle(a, 'CGImage')[int(name.endswith('Height'))]
         if name == 'CGColorSpaceCreateWithName':
             space = vm.handle(a, 'NSString')
-            return vm.obj('CGColorSpace', space) if space == 'kCGColorSpaceSRGB' else 0
+            return vm.obj('CGColorSpace', space) if space in ('kCGColorSpaceSRGB', 'kCGColorSpaceExtendedSRGB') else 0
         if name in ('CGColorSpaceRelease', 'CGColorSpaceRetain'):
             if not a:
                 return 0

@@ -99,6 +99,21 @@ class Blocks:
         vm.uc.context_restore(context)
         return None
 
+    def notification(self, notice, methods, handlers):
+        """Snapshot observers so callbacks can unregister during delivery."""
+        vm = self.vm
+        work = deque()
+        for receiver, selector in methods:
+            imp = vm.objc.resolve(receiver, selector)
+            require(imp, 'unresolved notification selector')
+            work.append(('notify', (imp, receiver, selector)))
+        for _, block in handlers:
+            copied, status = self.copy_block(block)
+            require(status == 0, 'expected retained notification block')
+            work.extend((('invoke', copied), ('release', copied)))
+        self.metal_stack.append((vm.uc.reg_read(LR), vm.ref(notice, 1), work))
+        return self._advance()
+
     def group_handlers(self, groups):
         """Run each group's blocks with its original command and return PC."""
         vm = self.vm
@@ -143,6 +158,7 @@ class Blocks:
                 vm.extension.threads.current.pending_return = pending
                 return None
             vm.uc.reg_write(LR,self.next_handler)
+            if action=='notify':return vm.branch(*block,cmd)
             if action=='invoke':return vm.branch(vm.abi.get(block+16),block,cmd)
             if self._release(block) is None:return None
         self.metal_stack.pop()

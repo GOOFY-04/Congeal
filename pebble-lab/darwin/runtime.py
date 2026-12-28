@@ -135,7 +135,8 @@ class Darwin:
             self.kit=AppKit(self)
             self.abi=SwiftABI(self)
             self.kit.run_callback=self._launch
-            syms+=['objc_opt_class','objc_opt_isKindOfClass',
+            syms+=['NSClassFromString','NSSelectorFromString','NSStringFromClass','NSStringFromSelector',
+                   'objc_opt_class','objc_opt_isKindOfClass',
                    'objc_allocWithZone','objc_alloc','objc_opt_self','objc_msgSendSuper2','objc_getProtocol',
                    'CACurrentMediaTime','CFAbsoluteTimeGetCurrent','bzero','malloc_size']
             syms+=sorted(self.abi.functions)
@@ -177,6 +178,7 @@ class Darwin:
             stubs['_matrix_identity_float3x3']=self.bytes(struct.pack('<12f',*(float(i%5==0) for i in range(12))))
             self.event_gate=stubs['_lab_event_loop']
             self.layer_gate=stubs['_lab_layer_ready']
+            self.display_gate=stubs['_lab_display_tick']
             if self.foundation:stubs.update(self.foundation.data)
         if extension:extension.bind(stubs)
         self.missing=sorted(set(self.image.binds.values())-stubs.keys())
@@ -451,6 +453,11 @@ class Darwin:
             if op=='shouldMaximizeConcurrentCompilation':return int(getattr(self,'maximize_compilation',False))
             if op=='maximumConcurrentCompilationTaskCount':return 1  # synchronous compiler
             if op=='supportsFamily:':return int(self.metal_abi.supports_family(value,a))
+            if op in ('argumentBuffersSupport', 'supportsShaderBarycentricCoordinates',
+                      'areBarycentricCoordsSupported', 'barycentricCoordsSupported'):
+                # MTLArgumentBuffersTier2 has raw value 1. Gate the entire
+                # opt-in profile on the selected adapter and enabled features.
+                return int(self.metal_abi.supports_family(value, 2002))
             if op in ZERO_QUERIES:return 0
             # Expose only the subset implemented by this Metal front end.
             if op=='supportsTextureSampleCount:':return int(self.metal_abi.supports_samples(value,a))
@@ -600,9 +607,32 @@ class Darwin:
             # in x0. An Objective-C implementation always needs self and _cmd.
             return self.branch(imp,p,self.objc.sel(op) if isinstance(sel,str) else sel)
         self.recent.append('msg '+op+' '+hex(p))
+        if op == 'conformsToProtocol:':
+            name = self.objc.protocols.get(args[0])
+            if not name:
+                return 0
+            if name == 'NSObject':
+                return 1
+            if kind and kind.startswith('MTL'):
+                if name == kind:
+                    return 1
+                if name == 'MTLCommandEncoder' and kind in ('MTLBlitCommandEncoder', 'MTLRenderCommandEncoder',
+                                                           'MTLComputeCommandEncoder'):
+                    return 1
+                if name == 'MTLResource' and kind in ('MTLBuffer', 'MTLTexture', 'MTLIndirectCommandBuffer'):
+                    return 1
+            cls = p if p in self.objc.records else self.objc.class_of(p)
+            return int(bool(cls) and self.objc.conforms(cls, args[0]))
         if op=='respondsToSelector:':
             self.events['msg.'+op]+=1
             return self.objc.responds(p,args[0])
+        if op == 'performSelector:withObject:' and kind == 'MTLBlitCommandEncoder':
+            # The blit encoder accepts one object in these void methods.
+            target = self.objc.selector_name(args[0])
+            if target not in ('synchronizeResource:', 'generateMipmapsForTexture:', 'setLabel:',
+                              'optimizeContentsForGPUAccess:', 'optimizeContentsForCPUAccess:'):
+                raise NotImplementedError('indirect blit selector ' + target)
+            return self.dispatch(False, p, args[0], args[1], 0, 0, 0, 0, 0)
         if kind=='NSAutoreleasePool':
             if op=='init':
                 self.objects[p][1]=self.service('objc_autoreleasePoolPush',0,0,0,0)
@@ -659,6 +689,15 @@ class Darwin:
                 self.handle(a,'CAMetalLayer')
                 self.kit._set_object(self.objects[view][1],'layer',a)
                 return 0
+            if name == 'NSClassFromString':
+                return self.objc.cls(self.handle(a, 'NSString')) if a else 0
+            if name == 'NSSelectorFromString':
+                return self.objc.sel(self.handle(a, 'NSString')) if a else 0
+            if name == 'NSStringFromClass':
+                label = self.objc.name(a)
+                return self.kit.nsstring(label, True) if label else 0
+            if name == 'NSStringFromSelector':
+                return self.kit.nsstring(self.objc.selector_name(a), True) if a else 0
             if name=='object_getClass':return self.objc.class_of(a) if a else 0
             if name=='$s6Darwin6stdoutSpySo7__sFILEVGvg':return self.stdout_file
             if name=='fflush':

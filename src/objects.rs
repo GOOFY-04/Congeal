@@ -228,6 +228,19 @@ pub unsafe extern "C" fn rm_device_cube_and_quad(h: H) -> bool {
     ffi(false, || Ok(get(h)?.ctx.cube_and_quad))
 }
 #[no_mangle]
+pub unsafe extern "C" fn rm_device_mac_graphics(h: H) -> bool {
+    ffi(false, || {
+        let ctx = &get(h)?.ctx;
+        // The pinned runtime enables this extension only when the associated
+        // fragmentShaderBarycentric feature is supported and enabled too.
+        Ok(ctx.cube_and_quad
+            && ctx.dev.argument_buffers_support() == translator::metal::ArgumentBuffersTier::Tier2
+            && ctx.dev.extensions().iter().any(|name| {
+                name.as_c_str() == ash::khr::fragment_shader_barycentric::NAME
+            }))
+    })
+}
+#[no_mangle]
 pub unsafe extern "C" fn rm_device_simd32_compute(h: H) -> bool {
     ffi(false, || Ok(get(h)?.ctx.simd32_compute))
 }

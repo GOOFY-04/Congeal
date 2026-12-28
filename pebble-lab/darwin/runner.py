@@ -386,6 +386,7 @@ class Launcher:
         self.report['guestMacOS'] = options.guest_macos
         if getattr(options, 'experimental_family', 0):
             self.report['experimentalFamily'] = ('Metal3Compute' if options.experimental_family == 5001
+                                                 else 'Mac2Graphics' if options.experimental_family == 2002
                                                  else f'Apple{options.experimental_family}')
         if options.backend.is_file():
             with options.backend.open('rb') as binary:
@@ -582,6 +583,9 @@ class Launcher:
             if hasattr(system, 'drawable_preview') and code == 0:
                 require(record['swapchain']['frames'] == vm.encoder.presented > 0,
                         'no completed Vulkan presentations')
+            if not parent and not limited and code == 0 and getattr(options, 'export_png', None):
+                guest_path, output = options.export_png
+                record['exportedPNG'] = export_png(system, guest_path, output)
             if self.observer is not None:
                 self.observer.finished(vm, None if limited else code)
             if vm.encoder.frame:
@@ -688,6 +692,29 @@ def execution_options(command):
 
 def backend_option(command):
     command.add_argument('--backend', type=Path, default=BACKEND, help='path to a trusted Congeal Vulkan DLL')
+
+
+def export_png(system, guest, output):
+    """Copy one closed virtual PNG to a caller-selected new file."""
+    from io import BytesIO
+    from PIL import Image
+    require(guest.startswith('/tmp/') and posixpath.normpath(guest) == guest and
+            not any(ch in guest for ch in ('\\', ':', '\0')) and guest.lower().endswith('.png'),
+            'expected an absolute PNG path under guest /tmp')
+    require(not any(path == guest and writable for _, writable, path, _ in system.streams.values()),
+            'guest PNG still open for writing')
+    data = system.files.get(guest)
+    require(data and len(data) <= 128 << 20 and data.startswith(b'\x89PNG\r\n\x1a\n'),
+            'missing or invalid guest PNG')
+    with Image.open(BytesIO(data), formats=['PNG']) as image:
+        width, height = image.size
+        require(width*height <= 32 << 20 and not image.is_animated, 'unsupported guest PNG size or animation')
+        image.verify()
+    with Image.open(BytesIO(data), formats=['PNG']) as image:
+        image.load()
+    with output.open('xb') as stream:
+        stream.write(data)
+    return dict(width=width, height=height, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
 
 
 def frame_capture(folder, numbers, info, *, started=None):
@@ -801,8 +828,8 @@ def parser():
                            help='maximum live textures plus views (default 1024)')
             c.add_argument('--guest-macos', choices=('13.0', '14.0'), default='13.0',
                            help='version for guest availability checks and NSProcessInfo (default 13.0)')
-            c.add_argument('--experimental-family', type=int, choices=(1, 4, 5001), default=0,
-                           help='opt in to a partial family after Vulkan checks (Apple 1/4 or Metal 3 '
+            c.add_argument('--experimental-family', type=int, choices=(1, 4, 2002, 5001), default=0,
+                           help='opt in to a partial family after Vulkan checks (Apple 1/4, Mac 2 graphics or Metal 3 '
                                 'SIMD32 compute selection only, no BF16 or matrix support)')
             c.add_argument('--msl23', action='store_true', help='opt in to an MSL 2.3 language ceiling')
             c.add_argument('--swapchain', action='store_true',
@@ -856,6 +883,8 @@ def parser():
                            help='save selected guest presentations to a new local directory')
             c.add_argument('--capture-at', type=int, action='append', default=[], metavar='PRESENT',
                            help='one-based presentation to capture, repeat up to 32 times')
+            c.add_argument('--export-png', nargs=2, metavar=('GUEST', 'OUTPUT'),
+                           help='copy one guest /tmp/*.png after successful exit to a new Windows PNG')
             c.add_argument('--frame', type=Path, help='save the last presented frame to a PNG')
     return p
 
@@ -952,6 +981,15 @@ def main(argv=None, *, observer=None):
                 'supply --capture-frames and --capture-at together')
         require(len(opts.capture_at) == len(set(opts.capture_at)) <= 32 and
                 all(1 <= n <= 999999 for n in opts.capture_at), 'invalid presentation selection')
+        exported = None
+        if opts.export_png:
+            source, dest = opts.export_png
+            exported = Path(dest)
+            require(not exported.exists() and not exported.is_symlink() and
+                    not (opts.frame and opts.frame.resolve() == exported.resolve()),
+                    'choose a new export PNG separate from the presentation frame')
+            require(not opts.mtk_frames, 'PNG export requires normal guest exit')
+            opts.export_png = (source, exported)
         captures = []
         for folder in (opts.capture_msl, opts.capture_readbacks, opts.capture_replay,
                        opts.capture_replay_prefixes, opts.capture_frames):
@@ -962,12 +1000,12 @@ def main(argv=None, *, observer=None):
             require(not any(cap.is_relative_to(p) or p.is_relative_to(cap) for p in captures),
                     'choose separate capture directories')
             require(not any(path and (path.resolve().is_relative_to(cap) or cap.is_relative_to(path.resolve()))
-                            for path in (opts.report, opts.frame)),
+                            for path in (opts.report, opts.frame, exported)),
                     'keep reports and frames outside the capture')
             captures.append(cap)
         require(len(guest) <= 255 and sum(len(x.encode())+1 for x in guest) <= 128 << 10,
                 'too many argument bytes')
-        for output, suffix in ((opts.report, '.json'), (opts.frame, '.png')):
+        for output, suffix in ((opts.report, '.json'), (opts.frame, '.png'), (exported, '.png')):
             if output is None:
                 continue
             dest = output.resolve()

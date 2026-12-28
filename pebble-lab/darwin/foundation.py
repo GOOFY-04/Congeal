@@ -548,6 +548,12 @@ class Foundation:
                 return size
             if op in ('bytes', 'mutableBytes'):
                 return address
+        if obj[:2] == ['Class', 'NSOperationQueue'] and op == 'mainQueue':
+            if not getattr(self, 'operation_queue', 0):
+                self.operation_queue = self._new('NSOperationQueue', {'main': True})
+            return self.operation_queue
+        if obj[0] == 'NSNull' and op == 'isEqual:':
+            return int(vm.objects.get(a, (None,))[0] == 'NSNull')
         if obj[:2] == ['Class', 'NSNull'] and op == 'null':
             if not getattr(self, 'null', 0):
                 self.null = self._new('NSNull', {})
@@ -679,6 +685,10 @@ class Foundation:
                 return len(obj[1])
             if op == 'bytes':
                 return self._data_ptr(p)
+        if obj[0] == 'NSURL' and op == 'fileSystemRepresentation':
+            return vm.bytes(obj[1].encode()+bytes(1)) if obj[1].startswith('/') else 0
+        if obj[0] == 'NSURL' and op == 'isFileURL':
+            return int(obj[1].startswith('/'))
         if obj[0] == 'NSURL' and op == 'path' and vm.extension:
             return self._new('NSString', obj[1], True)
         if obj[0] == 'NSURL' and op == 'path':

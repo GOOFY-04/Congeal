@@ -594,6 +594,18 @@ class PipelineABI:
             vm.objects[p][1] = DEFAULTS[kind].copy()
             return p
         require(value is not None, 'uninitialized ' + kind)
+        if kind in (PIPELINE, VERTEX, COMPUTE) and op == 'reset':
+            for child in self._owned.pop(p, {}).values():
+                vm.ref(child, -1)
+            # Preserve subscript object identity for any array the caller
+            # obtained before resetting the descriptor.
+            for (owner, key), (element, _) in ARRAYS.items():
+                if kind == owner and key in value:
+                    array = vm.handle(value[key], element+'Array')
+                    for entry in array['entries'].values():
+                        vm.objects[entry][1] = DEFAULTS[element].copy()
+            value.update(DEFAULTS[kind])
+            return 0
         if kind==PIPELINE:op={'sampleCount':'rasterSampleCount','setSampleCount:':'setRasterSampleCount:'}.get(op,op)
         if kind==SAMPLER and op in ('setLodMinClamp:','setLodMaxClamp:','lodMinClamp','lodMaxClamp'):
             from unicorn.arm64_const import UC_ARM64_REG_S0
@@ -603,6 +615,11 @@ class PipelineABI:
             else:
                 vm.uc.reg_write(UC_ARM64_REG_S0,struct.unpack('<I',struct.pack('<f',value[op]))[0])
             return 0
+        if kind == PIPELINE and op == 'vertexDescriptor' and not value[op]:
+            ptr = vm.obj(VERTEX, DEFAULTS[VERTEX].copy())
+            self._retain(p, op, ptr)
+            vm.ref(ptr, -1)
+            value[op] = ptr
         if (kind, op) in ARRAYS:
             return self._array(value, kind, op)
         if op.startswith('is') and op[2:3].isupper():

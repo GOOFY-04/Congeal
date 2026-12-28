@@ -92,7 +92,7 @@ class AppKit:
         NSProcessInfo NSLock NSBundle NSDictionary NSMutableDictionary NSArray NSMutableArray NSEnumerator NSNumber AVAudioEngine
         NSSet NSMutableSet NSTrackingArea NSAttributedString NSMutableAttributedString
         NSDate NSDateFormatter NSRunLoop NSRegularExpression NSTextCheckingResult NSEvent NSCursor
-        NSRunningApplication NSScreen NSNotificationCenter NSDistributedNotificationCenter NSWorkspace NSLocale NSView GCController CAMetalLayer NSColor NSColorSpace
+        NSRunningApplication NSScreen NSNotificationCenter NSDistributedNotificationCenter NSWorkspace NSLocale NSAppearance NSView GCController CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions NSBitmapImageRep NSImage
     """.split())
 
@@ -112,6 +112,7 @@ class AppKit:
         self.layer_returns = {}
         string_globals = {
             '_kCGColorSpaceSRGB': 'kCGColorSpaceSRGB',
+            '_kCGColorSpaceExtendedSRGB': 'kCGColorSpaceExtendedSRGB',
             '_kCFRunLoopCommonModes': 'kCFRunLoopCommonModes',
             '_kCFRunLoopDefaultMode': 'kCFRunLoopDefaultMode',
             '_NSRunLoopCommonModes': 'kCFRunLoopCommonModes',
@@ -125,6 +126,10 @@ class AppKit:
             '_NSDeviceSize': 'NSDeviceSize',
             '_NSFontAttributeName': 'NSFont',
             '_NSPasteboardTypeFileURL': 'public.file-url',
+            '_NSFilenamesPboardType': 'NSFilenamesPboardType',
+            '_NSAppearanceNameVibrantDark': 'NSAppearanceNameVibrantDark',
+            '_NSAppearanceNameVibrantLight': 'NSAppearanceNameVibrantLight',
+            '_NSDeviceWhiteColorSpace': 'NSDeviceWhiteColorSpace',
             '_NSPasteboardTypePNG': 'public.png',
             '_NSPasteboardTypeTIFF': 'public.tiff',
             '_MTLCommandBufferEncoderInfoErrorKey': 'MTLCommandBufferEncoderInfoErrorKey',
@@ -133,6 +138,7 @@ class AppKit:
             '_NSProcessInfoPerformanceProfileDidChangeNotification': 'com.apple.system.performance_profile_changed',
             '_kTISNotifySelectedKeyboardInputSourceChanged': 'com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged',
             '_kTISPropertyInputSourceLanguages': 'TISPropertyInputSourceLanguages',
+            '_kTISPropertyInputSourceID': 'TISPropertyInputSourceID',
             '_kTISPropertyInputSourceType': 'TISPropertyInputSourceType',
             '_kTISPropertyLocalizedName': 'TSMInputSourcePropertyLocalizedName',
             '_kTISPropertyUnicodeKeyLayoutData': 'TISPropertyUnicodeKeyLayoutData',
@@ -289,20 +295,31 @@ class AppKit:
         d.update(title=self.string(title), action=action, keyEquivalent=self.string(key))
         return p
 
-    def _class(self, p, name, op):
+    def _class(self, p, name, op, a=0):
+        if name == 'NSWindow' and op in ('frameRectForContentRect:styleMask:', 'contentRectForFrameRect:styleMask:'):
+            return self._return_doubles(*self._doubles(4))
+        if name == 'NSWindow' and op in ('allowsAutomaticWindowTabbing', 'setAllowsAutomaticWindowTabbing:'):
+            return 0  # This window bridge has no automatic tabs.
+        if name == 'NSEvent' and op == 'setMouseCoalescingEnabled:':
+            self.mouse_coalescing = bool(a)
+            return 0
+        if name == 'NSEvent' and op == 'isMouseCoalescingEnabled':
+            return int(getattr(self, 'mouse_coalescing', True))
         if name == 'NSEvent' and op == 'mouseLocation':
             return self._return_doubles(*self.vm.cg.cursor)
         if name == 'NSEvent' and op in ('pressedMouseButtons', 'modifierFlags'):
             return 0
         if name == 'NSDate' and op in ('distantPast', 'distantFuture'):
             return self._new(name, -63114076800. if op == 'distantPast' else 63113904000., True)
+        if name == 'NSAppearance' and op == 'appearanceNamed:':
+            return self._new('NSAppearance', self.string(a), True)
         if name == 'NSColorSpace' and op == 'sRGBColorSpace':
             if not hasattr(self, 'srgb'):
                 self.srgb = self._new(name, 'kCGColorSpaceSRGB')
             return self.srgb
         if name == 'NSColor' and op == 'windowBackgroundColor':
             return self._new(name, (0.925, 0.925, 0.925, 1.), True)
-        if name == 'NSColor' and op in ('colorWithCalibratedRed:green:blue:alpha:',
+        if name == 'NSColor' and op in ('colorWithRed:green:blue:alpha:', 'colorWithCalibratedRed:green:blue:alpha:',
                                         'colorWithSRGBRed:green:blue:alpha:'):
             return self._new(name, tuple(self._doubles(4)), True)
         if name=='NSColor' and op in ('blackColor','clearColor','whiteColor'):
@@ -578,6 +595,21 @@ class AppKit:
                 return self._new(name, dict(text=self.string(a)), True)
             if name == 'NSNumber' and op.startswith('numberWith') and op.endswith(':'):
                 return self._number(op, a)
+            if name == 'NSArray' and op in ('arrayWithObjects:', 'arrayWithObjects:count:'):
+                if op.endswith('count:'):
+                    require(b <= 4096 and (a or not b), 'invalid NSArray count')
+                    items = [self.vm.abi.get(a+8*i) for i in range(b)]
+                else:
+                    from unicorn.arm64_const import UC_ARM64_REG_SP
+                    sp = self.vm.uc.reg_read(UC_ARM64_REG_SP)
+                    items = []
+                    while a:
+                        require(len(items) < 4096, 'unterminated NSArray arguments')
+                        items.append(a)
+                        a = self.vm.abi.get(sp)
+                        sp += 8
+                require(all(x in self.vm.objects for x in items), 'invalid NSArray element')
+                return self.vm.autorelease(self.objc.array_taking_ownership([self.vm.ref(x, 1) for x in items]))
             if name == 'NSArray' and op == 'arrayWithObject:':
                 require(a in self.vm.objects, 'invalid NSArray object')
                 return self.vm.autorelease(self.objc.array_taking_ownership([self.vm.ref(a, 1)]))
@@ -591,6 +623,8 @@ class AppKit:
                     require(key not in entries, 'duplicate dictionary key')
                     entries[key] = self.vm.abi.get(a+i*8)
                 return self._dictionary(entries, True)
+            if name == 'NSString' and op == 'string':
+                return self.nsstring('', True)
             if name == 'NSString' and op == 'stringWithUTF8String:':
                 return self.nsstring(self.vm.text(a,4<<20), True)
             if name == 'NSString' and op in ('stringWithCString:', 'stringWithCString:encoding:'):
@@ -605,7 +639,7 @@ class AppKit:
             if name == 'GCController' and op == 'setShouldMonitorBackgroundEvents:':
                 self.background_controllers = bool(a)
                 return 0
-            return self._class(p, name, op)
+            return self._class(p, name, op, a)
         if v is None:
             self._initialize(p,kind)
             v = self.vm.objects[p][1]
@@ -719,6 +753,8 @@ class AppKit:
                 return self._return_doubles(1.)  # SDR surface
             if op in ('convertRectToBacking:', 'convertRectFromBacking:'):
                 return self._return_doubles(*self._doubles(4))
+            if op == 'safeAreaInsets':
+                return self._return_doubles(0., 0., 0., 0.)
             if op in ('frame','visibleFrame'):return self._return_doubles(*v['frame'])
             if op=='backingScaleFactor':return self._return_doubles(1.)
             if op=='localizedName':return self.nsstring('Windows primary display',True)
@@ -748,6 +784,23 @@ class AppKit:
                       'accessibilityDisplayShouldReduceTransparency', 'accessibilityDisplayShouldInvertColors'):
                 return 0
         if kind in ('NSNotificationCenter', 'NSDistributedNotificationCenter'):
+            if op in ('postNotificationName:object:', 'postNotificationName:object:userInfo:'):
+                key = self.string(a)
+                methods = [(receiver, selector) for receiver, selector, label, source in v.get('observers', ())
+                           if (label is None or label == key) and (not source or source == b)]
+                handlers = [(queue, block) for label, source, queue, block in v.get('blocks', {}).values()
+                            if (label is None or label == key) and (not source or source == b)]
+                if not (methods or handlers):
+                    return 0
+                vm = self.vm
+                for queue, _ in handlers:
+                    if queue:
+                        require(vm.handle(queue, 'NSOperationQueue').get('main') and
+                                vm.extension.threads.current is vm.extension.threads.main,
+                                'cross-thread notification delivery')
+                notice = self._new('NSNotification', dict(name=key, object=b,
+                                    userInfo=c if op.endswith('userInfo:') else 0), True)
+                return vm.callbacks.notification(notice, methods, handlers)
             if op == 'addObserverForName:object:queue:usingBlock:':
                 require(rest[0], 'missing notification observer block')
                 key = self.string(a) if a else None
@@ -870,6 +923,9 @@ class AppKit:
             if op in ('object', 'userInfo'):
                 return v[op]
         if kind == 'NSProcessInfo':
+            if op == 'systemUptime':
+                import time
+                return self._return_doubles(time.monotonic())
             if op == 'beginActivityWithOptions:reason:':
                 # A process-local token. No Windows sleep or power settings.
                 reason = self.string(b)
@@ -954,11 +1010,35 @@ class AppKit:
                     self.vm.ref(p, -1)
                     return 0
                 return p
+            if op == 'initWithCString:encoding:':
+                encoding = {1: 'ascii', 4: 'utf-8', 5: 'latin-1', 30: 'mac-roman'}.get(b)
+                require(a and encoding, 'invalid NSString C string')
+                try:
+                    self.vm.objects[p][1] = self.vm.cstring(a).decode(encoding)
+                except UnicodeDecodeError:
+                    self.vm.ref(p, -1)
+                    return 0
+                return p
             if op == 'initWithUTF8String:':
                 self.vm.objects[p][1] = self.vm.text(a,4<<20)
                 return p
             if op == 'length':
                 return len(v.encode('utf-16le')) // 2
+            if op in ('rangeOfString:', 'rangeOfString:options:'):
+                flags = 0 if op == 'rangeOfString:' else b
+                require(not flags & ~15, 'unsupported string search options')
+                needle = self.string(a)
+                if not needle:
+                    return self.vm.abi.pair(NS_NOT_FOUND, 0)
+                if flags & 1:
+                    require(v.isascii() and needle.isascii(), 'non-ASCII case-insensitive search')
+                    needle, subject = needle.lower(), v.lower()
+                else:
+                    subject = v
+                index = subject.rfind(needle) if flags & 4 else subject.find(needle)
+                if index < 0 or (flags & 8 and index != (len(v)-len(needle) if flags & 4 else 0)):
+                    return self.vm.abi.pair(NS_NOT_FOUND, 0)
+                return self.vm.abi.pair(len(v[:index].encode('utf-16le'))//2, len(needle.encode('utf-16le'))//2)
             if op in ('UTF8String', 'fileSystemRepresentation', 'cStringUsingEncoding:'):
                 codec = ({1: 'ascii', 4: 'utf-8', 5: 'latin-1', 30: 'mac-roman'}.get(a)
                          if op == 'cStringUsingEncoding:' else 'utf-8')
@@ -1058,6 +1138,11 @@ class AppKit:
             if key in v and isinstance(v[key], int) and v[key] in self.vm.objects:
                 return v[key]
             return self.nsstring(v[key], True) if key in v else 0
+        if kind == 'NSArray' and op == 'sortedArrayUsingComparator:' and len(v) <= 1:
+            # There is no pair to compare in a single-device list.
+            return self.vm.autorelease(self.objc.array_taking_ownership([self.vm.ref(x, 1) for x in v]))
+        if kind == 'NSArray' and op in ('firstObject', 'lastObject'):
+            return v[0 if op == 'firstObject' else -1] if v else 0
         if kind == 'NSArray' and op in ('objectAtIndex:', 'objectAtIndexedSubscript:'):
             require(0 <= a < len(v), 'invalid NSArray index')
             return v[a]
@@ -1115,7 +1200,29 @@ class AppKit:
                 return 0
         if kind == 'NSColor' and op == 'CGColor':
             return p
+        if kind in ('NSView', 'NSWindow') and op in ('registerForDraggedTypes:', 'unregisterDraggedTypes'):
+            v['dragTypes'] = tuple(self.string(x) for x in self.vm.handle(a, 'NSArray')) if op.endswith(':') else ()
+            return 0
+        if kind == 'NSAppearance' and op == 'name':
+            return self.nsstring(v, True)
         if kind == 'NSWindow':
+            if op == 'setRepresentedFilename:':
+                v['representedFilename'] = self.string(a) if a else ''
+                return 0
+            if op == 'representedFilename':
+                return self.nsstring(v.get(op, ''), True)
+            if op == 'setDocumentEdited:':
+                v['documentEdited'] = bool(a)
+                return 0
+            if op == 'isDocumentEdited':
+                return int(v.get('documentEdited', False))
+            if op == 'setAppearance:':
+                if a:
+                    self.vm.handle(a, 'NSAppearance')
+                self._set_object(v, 'appearance', a)
+                return 0
+            if op == 'appearance':
+                return v.get('appearance', 0)
             if op in ('frameRectForContentRect:', 'contentRectForFrameRect:'):
                 # The virtual NSWindow has no non-client chrome.
                 return self._return_doubles(*self._doubles(4))
@@ -1162,6 +1269,7 @@ class AppKit:
             if op in ('setReleasedWhenClosed:','setRestorable:','setOpaque:','setHasShadow:',
                       'setLevel:', 'setIgnoresMouseEvents:', 'setOneShot:', 'setStyleMask:', 'setTabbingMode:',
                       'setHidesOnDeactivate:', 'setCanHide:', 'setMovable:', 'setSharingType:',
+                      'setTitlebarAppearsTransparent:', 'setTitleVisibility:',
                       'setExcludedFromWindowsMenu:', 'setAnimationBehavior:', 'setMovableByWindowBackground:'):
                 v[op[3].lower()+op[4:-1]]=a
                 return 0
@@ -1191,6 +1299,7 @@ class AppKit:
                 return 0  # No title bar buttons on an offscreen surface.
             if op in ('isOpaque', 'isReleasedWhenClosed', 'isRestorable'):
                 return v.get(op[2].lower()+op[3:], 1)
+            if op=='isZoomed':return int(v.get('zoomed', False))
             if op=='isMiniaturized':return int(v.get('miniaturized', False))
             if op=='isKeyWindow':return int(v.get('keyWindow',False))
             if op=='mouseLocationOutsideOfEventStream' and self.vm.extension:
@@ -1248,6 +1357,14 @@ class AppKit:
                     if 'frame' in v and self.vm.extension:
                         new[1]['frame']=(0.,0.,*v['frame'][2:])
                 return 0
+            if op == 'setInitialFirstResponder:':
+                require(not a or a in self.vm.objects, 'invalid initial first responder')
+                v['initialFirstResponder'] = a
+                if not v.get('firstResponder'):
+                    v['firstResponder'] = a
+                return 0
+            if op == 'initialFirstResponder':
+                return v.get(op, 0)
             if op == 'makeFirstResponder:':
                 if a and a not in self.vm.objects:
                     return 0
@@ -1267,6 +1384,11 @@ class AppKit:
             v.update(rect=tuple(self._doubles(4)), options=a, owner=b, userInfo=c)
             return p
         if kind=='NSView':
+            if op in ('convertRectToBacking:', 'convertRectFromBacking:'):
+                return self._return_doubles(*self._doubles(4))
+            if op in ('convertPointToBacking:', 'convertPointFromBacking:',
+                      'convertSizeToBacking:', 'convertSizeFromBacking:'):
+                return self._return_doubles(*self._doubles(2))
             if op == 'updateTrackingAreas':
                 return 0
             if op in ('addTrackingArea:', 'removeTrackingArea:'):
@@ -1278,9 +1400,6 @@ class AppKit:
                 elif a in items:
                     items.remove(a)
                     self.vm.ref(a, -1)
-                return 0
-            if op == 'registerForDraggedTypes:':
-                v['dragTypes'] = tuple(self.string(x) for x in self.vm.handle(a, 'NSArray'))
                 return 0
             if op == 'setWantsLayer:' and a and not v.get('layer'):
                 method = self.objc.resolve(p, 'makeBackingLayer')
@@ -1298,13 +1417,15 @@ class AppKit:
                 frame=v.get('frame',(0,0,0,0))
                 return self._return_doubles(*(frame if op=='frame' else (0,0,*frame[2:])))
             if op in ('setWantsLayer:','setAutoresizingMask:','setPostsFrameChangedNotifications:',
-                      'setLayerContentsRedrawPolicy:', 'setLayerContentsPlacement:'):
+                      'setLayerContentsRedrawPolicy:', 'setLayerContentsPlacement:',
+                      'setAllowedTouchTypes:', 'setAcceptsTouchEvents:', 'setWantsRestingTouches:'):
                 v[op[3].lower()+op[4:-1]]=a
                 return 0
             if op=='setLayer:':
                 self._set_object(v,'layer',a)
                 return 0
-            if op in ('window','layer','wantsLayer'):return v.get(op,0)
+            if op in ('window','layer','wantsLayer','allowedTouchTypes','acceptsTouchEvents','wantsRestingTouches'):
+                return v.get(op,0)
         if kind=='CAMetalLayer':
             if op in ('setBackgroundColor:', 'setColorspace:'):
                 self._set_object(v, 'backgroundColor' if op == 'setBackgroundColor:' else 'colorspace', a)

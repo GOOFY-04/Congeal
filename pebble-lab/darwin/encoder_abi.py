@@ -325,7 +325,9 @@ class EncoderABI:
         if (op == 'multisampleColorTexture' and (samples == 1 or not pixel)
                 or op == 'depthStencilTexture' and not depth_format):
             return 0
-        require(pixel in (80, 81), 'drawable requires BGRA8Unorm or BGRA8Unorm_sRGB')
+        require(pixel in (80, 81, 115), 'drawable requires BGRA8 or RGBA16Float')
+        if pixel == 115:
+            require(not self.present_gpu, 'RGBA16Float drawables require SDR readback presentation')
         require(depth_format in (0, 250, 252, 260), 'unsupported view depth/stencil format')
         key = info['device'], width, height, pixel, samples, depth_format
         current = self.drawables.get(view)
@@ -441,12 +443,26 @@ class EncoderABI:
             self.debug_signposts += 1
         return 0
 
+    @staticmethod
+    def _attachment_defaults(kind):
+        clear = {COLOR: dict(clearColor=(0., 0., 0., 0.)), DEPTH: dict(clearDepth=1.), STENCIL: dict(clearStencil=0)}
+        return dict(texture=0, loadAction=0, storeAction=0, **clear[kind])
+
+    def _attachment_copy(self, kind, source):
+        vm = self.vm
+        body = dict(vm.handle(source, kind)) if source else self._attachment_defaults(kind)
+        new = vm.obj(kind, body)
+        held = tuple(vm.ref(body[k], 1) for k in ('texture', 'resolveTexture') if body.get(k))
+        if held:
+            vm.objc.owned_arrays[new] = held
+        return new
+
     def _pass(self, p):
         vm = self.vm
-        color = vm.obj(COLOR, dict(texture=0, clearColor=(0.,0.,0.,0.), loadAction=0, storeAction=0))
+        color = self._attachment_copy(COLOR, 0)
         colors = vm.obj(COLOR+'Array', [color])
-        depth = vm.obj(DEPTH, dict(texture=0, clearDepth=1., loadAction=0, storeAction=0))
-        stencil=vm.obj(STENCIL,dict(texture=0,clearStencil=0,loadAction=0,storeAction=0))
+        depth = self._attachment_copy(DEPTH, 0)
+        stencil = self._attachment_copy(STENCIL, 0)
         vm.objects[p][1] = dict(colorAttachments=colors, depthAttachment=depth,stencilAttachment=stencil)
         vm.objc.owned_arrays[p] = (colors, depth, stencil)
         vm.objc.owned_arrays[colors] = (color,)
@@ -479,7 +495,10 @@ class EncoderABI:
                 require(ptr, 'missing multisample attachment')
             if not ptr:continue
             tex = vm.handle(ptr, 'MTLTexture')
-            require(tex['device'] == state['device'] and tex['usage'] & 4, 'invalid render target')
+            # MTLTextureUsageUnknown (0) permits render-target use. The
+            # runtime has already checked the actual format and Vulkan usage.
+            require(tex['device'] == state['device'] and (not tex['usage'] or tex['usage'] & 4),
+                    'invalid render target')
             require((slot >= 8) == (tex['pixelFormat'] in (250,252,260)), 'wrong attachment format')
             samples.add(tex.get('sampleCount', 1))
             level, layer = attachment.get('level', 0), attachment.get('slice', 0)
@@ -1464,9 +1483,25 @@ class EncoderABI:
         self.readback_frames += 1
         self._publish_present(frame, view, raw)
 
+    @staticmethod
+    def _sdr_preview(raw):
+        # CAMetalLayer with extended sRGB carries linear RGBA half floats.
+        # Preserve the floating-point GPU resource and convert only host previews.
+        import numpy as np
+        values = np.frombuffer(raw, dtype='<f2').reshape(-1, 4).astype(np.float32)
+        np.nan_to_num(values, copy=False, nan=0., posinf=1., neginf=0.)
+        np.clip(values, 0., 1., out=values)
+        rgb = values[:, :3]
+        rgb[:] = np.where(rgb <= 0.0031308, 12.92*rgb, 1.055*rgb**(1./2.4)-0.055)
+        return np.rint(values*255).astype(np.uint8)[:, [2, 1, 0, 3]].tobytes()
+
     def _publish_present(self, frame, view, raw):
         vm = self.vm
         if frame.get('readback', True):
+            if frame.get('pixelFormat') == 115:
+                require(len(raw) == frame['width'] * frame['height'] * 8, 'incomplete RGBA16Float drawable')
+                raw = self._sdr_preview(raw)
+                frame['previewFormat'] = 'BGRA8-sRGB'
             require(vm.metal_abi.blit_status == 4 and len(raw) == frame['width'] * frame['height'] * 4,
                     'incomplete drawable')
             frame['blitStatus'] = 4
@@ -1543,6 +1578,12 @@ class EncoderABI:
         if kind == 'Class' and value == PASS and op in ('renderPassDescriptor','new'):
             ptr = self._pass(self.vm.objc.alloc_instance(p))
             return self.vm.autorelease(ptr) if op=='renderPassDescriptor' else ptr
+        if kind == 'Class' and value in (COLOR, DEPTH, STENCIL) and op == 'new':
+            p = self.vm.objc.alloc_instance(p)
+            kind, value, op = value, None, 'init'
+        if kind in (COLOR, DEPTH, STENCIL) and op == 'init' and value is None:
+            self.vm.objects[p][1] = self._attachment_defaults(kind)
+            return p
         if kind == PASS and op == 'init' and not value:
             return self._pass(p)
         if kind == PASS and value and op in ('renderTargetWidth', 'renderTargetHeight'):
@@ -1551,26 +1592,43 @@ class EncoderABI:
             require(0 <= args[0] <= 8192, 'invalid render target extent')
             value[op[3].lower()+op[4:-1]] = args[0]
             return 0
+        if kind == PASS and value and op in ('setVisibilityResultBuffer:', 'visibilityResultBuffer'):
+            require(op == 'visibilityResultBuffer' or not args[0], 'visibility queries unavailable')
+            return 0
         if kind == PASS and value and op == 'renderTargetArrayLength':
             return value.get('renderTargetArrayLength', 1)
         if kind == PASS and value and op == 'setRenderTargetArrayLength:':
-            require(args[0] == 1, 'layered rendering unavailable')
+            require(args[0] in (0, 1), 'layered rendering unavailable')
             value['renderTargetArrayLength'] = args[0]
             return 0
         if kind == PASS and value and op in ('colorAttachments','depthAttachment','stencilAttachment') and op in value:
             if op != 'colorAttachments' and (gate := getattr(self.vm, 'native_gate', None)):
                 gate.capture_attachment(p, op, value[op])
             return value[op]
-        if kind == COLOR + 'Array' and op == 'objectAtIndexedSubscript:':
-            require(0 <= args[0] < 8, 'invalid render attachment')
-            while len(value) <= args[0]:
-                child = self.vm.obj(COLOR, dict(texture=0, clearColor=(0.,0.,0.,0.),
-                                                 loadAction=0, storeAction=0))
-                value.append(child)
-                owned = self.vm.objc.owned_arrays
-                owned[p] = (*owned.get(p, ()), child)
-            return value[args[0]]
+        if kind == PASS and value and op in ('setDepthAttachment:', 'setStencilAttachment:'):
+            key = 'depthAttachment' if op == 'setDepthAttachment:' else 'stencilAttachment'
+            old = value[key]
+            value[key] = self._attachment_copy(DEPTH if key == 'depthAttachment' else STENCIL, args[0])
+            self.vm.objc.owned_arrays[p] = tuple(value[k] for k in ('colorAttachments', 'depthAttachment', 'stencilAttachment'))
+            self.vm.ref(old, -1)
+            return 0
+        if kind == COLOR + 'Array' and op in ('objectAtIndexedSubscript:', 'setObject:atIndexedSubscript:'):
+            assign = op.startswith('set')
+            index = args[1] if assign else args[0]
+            require(0 <= index < 8, 'invalid render attachment')
+            while len(value) <= index:
+                value.append(self._attachment_copy(COLOR, 0))
+                self.vm.objc.owned_arrays[p] = tuple(value)
+            if assign:
+                old = value[index]
+                value[index] = self._attachment_copy(COLOR, args[0])
+                self.vm.objc.owned_arrays[p] = tuple(value)
+                self.vm.ref(old, -1)
+                return 0
+            return value[index]
         if kind in (COLOR,DEPTH,STENCIL):
+            if op in ('copy', 'copyWithZone:'):
+                return self._attachment_copy(kind, p)
             if op in ('level', 'slice', 'depthPlane', 'resolveLevel', 'resolveSlice',
                       'resolveDepthPlane', 'resolveTexture'):
                 return value.get(op, 0)

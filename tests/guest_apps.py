@@ -16,6 +16,32 @@ from foundation import Foundation
 class ModuleTests(unittest.TestCase):
     setUp = launcher.BundleTests.setUp
 
+    def test_export_only_closed_guest_png_to_new_file(self):
+        from io import BytesIO
+        from PIL import Image as PNG
+        from runner import export_png
+        buf = BytesIO()
+        PNG.new('RGB', (3, 2)).save(buf, 'PNG')
+        data, path, out = buf.getvalue(), '/tmp/render.png', self.app.parent/'output.png'
+        system = SimpleNamespace(files={path: data}, streams={})
+        for invalid in ('/Inputs/a.png', '/tmp/../a.png', '/tmp/a.jpg', '/tmp/no.png'):
+            with self.assertRaises(ValueError):
+                export_png(system, invalid, out)
+        system.streams[1] = (None, True, path, 0)
+        with self.assertRaises(ValueError):
+            export_png(system, path, out)
+        system.streams.clear()
+        system.files[path] = b'not an image'
+        with self.assertRaises(ValueError):
+            export_png(system, path, out)
+        self.assertFalse(out.exists())
+        system.files[path] = data
+        self.assertEqual(export_png(system, path, out), dict(width=3, height=2, bytes=len(data),
+                                                             sha256=hashlib.sha256(data).hexdigest()))
+        self.assertEqual(out.read_bytes(), data)
+        with self.assertRaises(FileExistsError):
+            export_png(system, path, out)
+
     def test_opt_in_libraries_and_modules(self):
         plugin = 'Frameworks/Plugin.dylib'
         module = 'Resources/Extension.so'
@@ -97,6 +123,28 @@ class GuestServices(unittest.TestCase):
         self.assertEqual(call('mprotect', base, 16384, 3), 0)
         self.assertEqual(call('mprotect', base, 16384, 5), -1)
         self.assertFalse(system.jit_ranges)
+
+    def test_guest_pipe_poll_close_and_eof(self):
+        p, vm, call = self.proc, self.vm, self.invoke
+        p.threads.threads = {1: SimpleNamespace(wait=())}
+        self.assertEqual(call('pipe', LEFT), 0)
+        reader, writer = struct.unpack('<ii', vm.uc.mem_read(LEFT, 8))
+        def poll(fd):
+            vm.uc.mem_write(LEFT, struct.pack('<iHH', fd, 5, 0xffff))
+            result = call('poll', LEFT, 1, 0)
+            flags = struct.unpack('<H', vm.uc.mem_read(LEFT+6, 2))[0]
+            self.assertEqual(result, int(bool(flags)))
+            return flags
+        self.assertEqual((poll(reader), poll(writer)), (0, 4))
+        self.assertEqual(call('write', writer, vm.bytes(b'abc'), 3), 3)
+        self.assertEqual(poll(reader), 1)
+        self.assertEqual(call('read', reader, RIGHT, 2), 2)
+        self.assertEqual(bytes(vm.uc.mem_read(RIGHT, 2)), b'ab')
+        self.assertEqual(call('close', writer), 0)
+        self.assertEqual((poll(reader), poll(writer)), (17, 32))
+        self.assertEqual(call('read', reader, RIGHT, 2), 1)
+        self.assertEqual(call('read', reader, RIGHT, 2), 0)
+        self.assertEqual(call('close', reader), 0)
 
     def test_directory_streams_and_temp_names(self):
         vm, system, call = self.vm, self.proc, self.invoke
@@ -250,7 +298,139 @@ class GuestServices(unittest.TestCase):
         self.assertEqual(call('munmap', base, 16384), 0)
 
 
+class GraphicsTests(unittest.TestCase):
+    def setUp(self):
+        from encoder_abi import EncoderABI
+        from pipeline_abi import PipelineABI
+        self.vm = vm = SchedulerGuest()
+        vm.objc = SimpleNamespace(owned_arrays={})
+        vm.metal_labels = {}
+        vm.obj = lambda kind, value=None: self.make(kind, value)
+        vm.handle = lambda p, kind: vm.objects[p][1] if vm.objects[p][0] == kind else self.fail(kind)
+        def ref(p, delta):
+            if p:
+                vm.objects[p][2] += delta
+                if not vm.objects[p][2]:
+                    for child in vm.objc.owned_arrays.pop(p, ()):
+                        ref(child, -1)
+                    del vm.objects[p]
+            return p
+        vm.ref = ref
+        self.counter = 1000
+        self.enc = EncoderABI(vm)
+        self.pipe = PipelineABI(vm)
+
+    def make(self, kind, value):
+        self.counter += 1
+        self.vm.objects[self.counter] = [kind, value, 1]
+        return self.counter
+
+    def test_copied_attachments_keep_resources_until_replaced(self):
+        from encoder_abi import PASS, COLOR
+        m, vm = self.enc.send, self.vm
+        desc, child = self.make(PASS, None), self.make(COLOR, None)
+        m(desc, 'init', ())
+        m(child, 'init', ())
+        tex = self.make('MTLTexture', {})
+        m(child, 'setTexture:', (tex,))
+        colors = m(desc, 'colorAttachments', ())
+        m(colors, 'setObject:atIndexedSubscript:', (child, 3))
+        assigned = m(colors, 'objectAtIndexedSubscript:', (3,))
+        self.assertNotEqual(assigned, child)
+        m(child, 'setTexture:', (0,))
+        self.assertEqual(vm.objects[tex][2], 2)
+        self.assertEqual(vm.objects[assigned][1]['texture'], tex)
+        m(colors, 'setObject:atIndexedSubscript:', (0, 3))
+        self.assertNotIn(assigned, vm.objects)
+        self.assertEqual(vm.objects[tex][2], 1)
+        with self.assertRaises(ValueError):
+            m(colors, 'setObject:atIndexedSubscript:', (child, 8))
+
+    def test_pipeline_reset_and_vertex_descriptor(self):
+        from pipeline_abi import PIPELINE
+        m = self.pipe.send
+        desc = self.make(PIPELINE, None)
+        m(desc, 'init', ())
+        colors = m(desc, 'colorAttachments', ())
+        color = m(colors, 'objectAtIndexedSubscript:', (0,))
+        m(color, 'setPixelFormat:', (80,))
+        vertex = m(desc, 'vertexDescriptor', ())
+        self.assertEqual(m(desc, 'vertexDescriptor', ()), vertex)
+        m(desc, 'reset', ())
+        self.assertEqual(m(color, 'pixelFormat', ()), 0)
+        self.assertNotEqual(m(desc, 'vertexDescriptor', ()), vertex)
+
+    def test_fp16_preview_preserves_alpha_and_swaps_channels(self):
+        raw = struct.pack('<8e', 1., .5, 0., 1., 2., -1., float('nan'), .5)
+        self.assertEqual(self.enc._sdr_preview(raw), bytes((0, 188, 255, 255, 0, 0, 255, 128)))
+
+    def test_opt_in_mac_profile_requires_backend_and_keeps_other_families_off(self):
+        from unittest.mock import Mock
+        vm = self.vm
+        api = MetalABI.__new__(MetalABI)
+        api.vm = vm
+        lib = SimpleNamespace(rm_device_compute_limit=Mock(return_value=32768),
+                              rm_texture_with_samples=Mock(), rm_supports_texture_sample_count=Mock(return_value=True))
+        vm.metal = SimpleNamespace(lib=lib)
+        vm.extension.experimental_family = 2002
+        self.assertFalse(api.supports_family(1, 2002))
+        lib.rm_device_mac_graphics = Mock(return_value=False)
+        self.assertFalse(api.supports_family(1, 2002))
+        lib.rm_device_mac_graphics.return_value = True
+        self.assertTrue(api.supports_family(1, 2002))
+        for other in (1001, 1004, 5001, 2003):
+            self.assertFalse(api.supports_family(1, other))
+        vm.extension.experimental_family = 0
+        self.assertFalse(api.supports_family(1, 2002))
+
+
 class MachTests(unittest.TestCase):
+    def test_inline_and_pthread_access_share_slots(self):
+        vm = SchedulerGuest()
+        s = vm.scheduler
+        vm.abi.get = lambda addr: struct.unpack('<Q', vm.uc.mem_read(addr, 8))[0]
+        s.publish_tsd = True
+        s.main.tsd = LEFT
+        worker = s.start(CODE+256, 33)
+        worker.tsd = RIGHT
+        call = lambda name, a, b=0: s.call('pthread_'+name, a, b, 0, 0)
+        self.assertEqual(call('key_create', LEFT+16), 0)
+        key = vm.abi.get(LEFT+16)
+        self.assertTrue(256 <= key < 768)
+        self.assertEqual(call('setspecific', key, 77), 0)
+        self.assertEqual(vm.abi.get(LEFT+key*8), 77)
+        s.current = worker
+        self.assertEqual(call('getspecific', key), 0)
+        vm.abi.put(RIGHT+key*8, 'Q', 99)
+        self.assertEqual(call('getspecific', key), 99)
+        self.assertEqual(call('key_delete', key), 0)
+        self.assertEqual(vm.abi.get(LEFT+key*8), 0)
+        self.assertEqual(vm.abi.get(RIGHT+key*8), 0)
+
+    def test_recursive_objc_monitor_and_waiter(self):
+        vm = SchedulerGuest()
+        s = vm.scheduler
+        w = s.start(CODE+256, 1)
+        s.ready.clear()
+        def sync(op, p=LEFT):
+            return s.call('objc_sync_'+op, p, 0, 0, 0)
+        self.assertEqual(sync('enter', 0), 0)
+        self.assertEqual(sync('enter'), 0)
+        self.assertEqual(sync('enter'), 0)
+        s.current = w
+        self.assertEqual(sync('exit'), -1)
+        sync('enter')
+        self.assertTrue(w.wait)
+        s.current = s.main
+        self.assertEqual(sync('exit'), 0)
+        self.assertTrue(w.wait)
+        self.assertEqual(sync('exit'), 0)
+        self.assertFalse(w.wait)
+        self.assertIs(s.ready.popleft(), w)
+        s.current = w
+        self.assertEqual(sync('exit'), 0)
+        self.assertNotIn(-LEFT, s.mutex)
+
     def test_suspension_snapshots_and_semaphores(self):
         vm = SchedulerGuest()
         s = vm.scheduler

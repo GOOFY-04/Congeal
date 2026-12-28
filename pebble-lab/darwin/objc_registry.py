@@ -55,16 +55,17 @@ class ObjCRegistry:
     bridged = frozenset("""
         NSObject _TtCs12_SwiftObject MTKView NSOpenGLView NSString NSData MTLRenderPipelineDescriptor
         MTLDepthStencilDescriptor MTLStencilDescriptor MTLSamplerDescriptor MTLVertexDescriptor
+        MTLRenderPassColorAttachmentDescriptor MTLRenderPassDepthAttachmentDescriptor MTLRenderPassStencilAttachmentDescriptor
         MTLRenderPassDescriptor MTLTextureDescriptor NSApplication NSMenu NSMenuItem NSWindow NSAlert NSTextField NSButton
         NSProcessInfo NSNotification NSLock NSBundle NSDictionary NSMutableDictionary NSArray NSMutableArray NSEnumerator NSNumber
         NSConstantDictionary NSConstantIntegerNumber NSConstantDoubleNumber NSConstantFloatNumber NSConstantArray
         NSSet NSMutableSet NSTrackingArea NSAttributedString NSMutableAttributedString
-        NSAutoreleasePool AVAudioEngine NSFileManager NSUserDefaults NSURL OS_dispatch_queue OS_dispatch_data NSError NSDate
+        NSAutoreleasePool AVAudioEngine NSFileManager NSUserDefaults NSOperationQueue NSURL OS_dispatch_queue OS_dispatch_data NSError NSDate
         NSURLRequest NSMutableURLRequest NSURLConnection NSMutableData
         NSRunLoop NSDateFormatter NSRegularExpression NSTextCheckingResult
         AVAudioOutputNode AVAudioMixerNode AVAudioFormat AVAudioSourceNode
         NSJSONSerialization NSEvent NSCursor NSNull
-        NSRunningApplication NSScreen NSWorkspace NSLocale NSView GCController NSNotificationCenter NSDistributedNotificationCenter CAMetalLayer NSColor NSColorSpace
+        NSRunningApplication NSScreen NSWorkspace NSLocale NSAppearance NSView GCController NSNotificationCenter NSDistributedNotificationCenter CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions MTLComputePipelineDescriptor MTLHeapDescriptor NSBitmapImageRep NSImage
         MTLStageInputOutputDescriptor MTLFunctionConstantValues MTLFunctionConstant MTLFunctionDescriptor
         MTLComputePipelineReflection MTLRenderPipelineReflection MTLBinding

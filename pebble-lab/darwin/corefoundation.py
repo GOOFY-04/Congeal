@@ -6,21 +6,24 @@ from image import require
 
 FUNCTIONS = cf_loop.FUNCTIONS | set("""
 CFURLEnumeratorCreateForMountedVolumes CFURLEnumeratorGetNextURL CFURLCopyResourcePropertyForKey
-CFURLCopyFileSystemPath CFURLGetFileSystemRepresentation
+CFURLCopyFileSystemPath CFURLGetFileSystemRepresentation CFURLCreateWithFileSystemPath
+CFBundleGetMainBundle CFBundleCreate CFBundleGetIdentifier CFBundleCopyExecutableURL CFBundleCopyPrivateFrameworksURL
 SCDynamicStoreCopyComputerName SCDynamicStoreCopyProxies CFNetworkCopySystemProxySettings
-LSSharedFileListCreate LSSharedFileListCopySnapshot CFBooleanGetValue CFLocaleCopyCurrent CFUUIDCreate CFUUIDCreateString CFRelease CFRetain TISCopyCurrentKeyboardInputSource
+LSSharedFileListCreate LSSharedFileListCopySnapshot CFBooleanGetValue CFLocaleCopyCurrent CFLocaleGetIdentifier CFLocaleGetValue CFUUIDCreate CFUUIDCreateString CFUUIDGetUUIDBytes CFUUIDCreateFromUUIDBytes CFRelease CFRetain TISCopyCurrentKeyboardInputSource
+TISCopyCurrentASCIICapableKeyboardLayoutInputSource TISCopyCurrentKeyboardLayoutInputSource TISGetInputSourceProperty LMGetKbdType UCKeyTranslate
 CTFontManagerCopyAvailableFontFamilyNames CTFontDescriptorCreateWithAttributes
 CTFontCreateWithFontDescriptor CTFontDescriptorCopyAttribute
-CFRunLoopGetCurrent CFRunLoopGetMain CFRunLoopRunInMode CFRunLoopStop CFRunLoopWakeUp
+CFRunLoopGetCurrent CFRunLoopGetMain CFRunLoopRun CFRunLoopRunInMode CFRunLoopStop CFRunLoopWakeUp
 CFNotificationCenterGetDistributedCenter CFNotificationCenterAddObserver CFNotificationCenterRemoveObserver
 IONotificationPortCreate IOPMAssertionCreateWithDescription IOPMAssertionRelease
 IOHIDManagerCreate IOHIDManagerOpen IOHIDManagerClose IOHIDManagerSetDeviceMatching
 IOHIDManagerSetDeviceMatchingMultiple IOHIDManagerCopyDevices IOHIDManagerScheduleWithRunLoop
-IOHIDManagerUnscheduleFromRunLoop IOHIDManagerRegisterDeviceMatchingCallback
+IOHIDManagerUnscheduleFromRunLoop IOHIDManagerRegisterDeviceMatchingCallback IOHIDManagerRegisterDeviceRemovalCallback
 CFSetGetCount CFSetGetValues CFNumberCreate CFNumberGetValue
 CFGetTypeID CFArrayGetTypeID CFDictionaryGetTypeID CFNumberGetTypeID CFStringGetTypeID CFDataGetTypeID CFEqual
 CFDictionaryAddValue CFDictionaryContainsKey CFStringGetSystemEncoding CFDictionaryCreate CFDictionaryCreateMutableCopy
 CFArrayCreate CFArrayCreateMutable CFArrayAppendValue CFArrayRemoveValueAtIndex
+CFStringCompare CFStringHasPrefix CFStringHasSuffix CFStringCreateWithCharacters
 CFStringCreateWithCString CFStringCreateWithCStringNoCopy CFStringGetCString
 CFStringGetCStringPtr CFStringGetLength CFStringGetFastestEncoding
 CFStringGetMaximumSizeForEncoding CFStringGetBytes CFArrayGetCount CFArrayGetValueAtIndex
@@ -42,10 +45,50 @@ def codec(n):
 
 def call(system, name, a, b, c, d, e, f, g, h):
     vm, write = system.vm, system.vm.uc.mem_write
-    if name == 'TISCopyCurrentKeyboardInputSource':
-        # No macOS keyboard layout service. Physical keys and explicit
-        # characters are provided on NSEvent, independently of host layouts.
+    if name in ('TISCopyCurrentKeyboardInputSource', 'TISCopyCurrentASCIICapableKeyboardLayoutInputSource',
+                'TISCopyCurrentKeyboardLayoutInputSource'):
+        # Physical events use the existing virtual US keyboard mapping.
+        if not hasattr(system, 'keyboard_layout'):
+            # The layout bytes are a private token shared only with the
+            # guest UCKeyTranslate service below.
+            system.us_layout = vm.obj('NSData', b'US-ANSI' + bytes(1))
+            system.keyboard_layout = vm.obj('TISInputSource', {
+                'TISPropertyUnicodeKeyLayoutData': system.us_layout,
+                'TISPropertyInputSourceID': vm.obj('NSString', 'com.apple.keylayout.US'),
+                'TISPropertyInputSourceType': vm.obj('NSString', 'TISTypeKeyboardLayout'),
+                'TSMInputSourcePropertyLocalizedName': vm.obj('NSString', 'U.S.'),
+            })
+        return vm.ref(system.keyboard_layout, 1)
+    if name == 'LMGetKbdType':
+        return 40  # ANSI
+    if name == 'UCKeyTranslate':
+        from unicorn.arm64_const import UC_ARM64_REG_SP as SP
+        if not getattr(system, 'us_layout', 0) or a != vm.foundation._data_ptr(system.us_layout):
+            return -50
+        length, output = struct.unpack('<QQ', vm.uc.mem_read(vm.uc.reg_read(SP), 16))
+        if not length or not output or not h or c > 3:
+            return -50
+        if g:
+            system.put(g, 'I', 0)
+        codes = (0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6)
+        shifted = bool(d & 2)
+        if b in codes:
+            key = ord('A' if shifted ^ bool(d & 4) else 'a') + codes.index(b)
+            if d & 16:
+                key &= 31
+        else:
+            codes = (29, 18, 19, 20, 21, 23, 22, 26, 28, 25, 27, 24, 33, 30, 42, 41, 39, 43, 47, 44, 50)
+            if b in codes:
+                chars = ')!@#$%^&*(_+{}|:"<>?~' if shifted else "0123456789-=[]\\;',./`"
+                key = ord(chars[codes.index(b)])
+            else:
+                key = {36: 13, 48: 9, 49: 32, 51: 8, 53: 27, 123: 28, 124: 29, 125: 31, 126: 30}.get(b)
+        system.put(length, 'I', int(key is not None))
+        if key is not None:
+            system.put(output, 'H', key)
         return 0
+    if name == 'TISGetInputSourceProperty':
+        return vm.handle(a, 'TISInputSource').get(vm.handle(b, 'NSString'), 0) if a and b else 0
     if name == 'CFNotificationCenterGetDistributedCenter':
         if not hasattr(system, 'cf_center'):
             system.cf_center = vm.obj('CFNotificationCenter', [])
@@ -71,18 +114,23 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return cf_loop.current(system, name == 'CFRunLoopGetMain')
     if name in cf_loop.FUNCTIONS:
         return cf_loop.call(system, name, a, b, c, d, e)
-    if name == 'CFRunLoopRunInMode':
-        vm.handle(a, 'NSString')
+    if name in ('CFRunLoopRun', 'CFRunLoopRunInMode'):
+        if name == 'CFRunLoopRunInMode':
+            vm.handle(a, 'NSString')
         ptr = call(system, 'CFRunLoopGetCurrent', 0, 0, 0, 0, 0, 0, 0, 0)
         state = vm.handle(ptr, 'NSRunLoop')
         if state.pop('stop', False):
             return 2  # kCFRunLoopRunStopped
         require(not state.get('timers'), 'CFRunLoop with live timers')
+        if name == 'CFRunLoopRun' and state.get('hid'):
+            system.threads.pause('cf_run_loop', ptr)
+            return 0
         return 1  # kCFRunLoopRunFinished, no input sources
     if name in ('CFRunLoopStop', 'CFRunLoopWakeUp'):
         state = vm.handle(a, 'NSRunLoop')
         if name == 'CFRunLoopStop':
-            state['stop'] = True
+            if not system.threads.wake(('cf_run_loop', a)):
+                state['stop'] = True
         else:
             state['wake'] = True
         return 0
@@ -96,6 +144,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
             return vm.obj('NSSet', [])
         if name in ('IOHIDManagerOpen', 'IOHIDManagerClose'):
             state['opened'] = name.endswith('Open')
+        elif name == 'IOHIDManagerRegisterDeviceRemovalCallback':
+            state['removed'] = b, c
         elif name == 'IOHIDManagerRegisterDeviceMatchingCallback':
             state['callback'] = b, c
         elif name.startswith('IOHIDManagerSetDeviceMatching'):
@@ -107,12 +157,17 @@ def call(system, name, a, b, c, d, e, f, g, h):
             if old:
                 vm.ref(old, -1)
         else:
-            vm.handle(b, 'NSRunLoop')
+            loop = vm.handle(b, 'NSRunLoop')
             item = (b, vm.handle(c, 'NSString'))
+            key = (a, item[1])
             if name == 'IOHIDManagerScheduleWithRunLoop':
                 state['loops'].add(item)
+                loop.setdefault('hid', set()).add(key)
             else:
                 state['loops'].discard(item)
+                loop.setdefault('hid', set()).discard(key)
+                if not loop['hid']:
+                    system.threads.wake(('cf_run_loop', b))
         return 0
     if name in ('CFSetGetCount', 'CFSetGetValues'):
         values = vm.handle(a, 'NSSet')
@@ -212,6 +267,33 @@ def call(system, name, a, b, c, d, e, f, g, h):
             kind = 'NSString' if isinstance(value, str) else 'NSNumber'
             system.put(c, 'Q', vm.obj(kind, value) if found else 0)
         return int(found)
+    if name == 'CFURLCreateWithFileSystemPath':
+        import posixpath
+        path = vm.handle(b, 'NSString')
+        if c or not path or '\0' in path:
+            return 0
+        return vm.obj('NSURL', posixpath.normpath(posixpath.join(system.cwd, path)))
+    if name == 'CFBundleGetMainBundle':
+        return vm.kit.message(vm.objc.cls('NSBundle'), 'mainBundle')
+    if name == 'CFBundleCreate':
+        bundle = vm.foundation.message(vm.objc.cls('NSBundle'), 'bundleWithURL:', b, 0, 0)
+        return vm.ref(bundle, 1) if bundle else 0
+    if name in ('CFBundleCopyExecutableURL', 'CFBundleCopyPrivateFrameworksURL', 'CFBundleGetIdentifier'):
+        info = vm.handle(a, 'NSBundle') or {}
+        if name == 'CFBundleGetIdentifier':
+            if 'bundleRoot' in info:
+                return 0
+            identifier = system.bundle_info.get('CFBundleIdentifier')
+            if not identifier:
+                return 0
+            if not hasattr(system, 'cf_bundle_identifier'):
+                system.cf_bundle_identifier = vm.obj('NSString', identifier)
+            return system.cf_bundle_identifier
+        if name == 'CFBundleCopyPrivateFrameworksURL':
+            path = info.get('bundleRoot', system.bundle) + '/Contents/Frameworks'
+            return vm.obj('NSURL', path) if path in system.dirs else 0
+        executable = info.get('executablePath') if 'bundleRoot' in info else system.executable
+        return vm.obj('NSURL', executable) if executable else 0
     if name == 'CFURLCopyFileSystemPath':
         return vm.obj('NSString', vm.handle(a, 'NSURL')) if b == 0 else 0
     if name == 'CFURLGetFileSystemRepresentation':
@@ -238,8 +320,25 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return int(bool(vm.handle(a, 'NSNumber')))
     if name == 'CFLocaleCopyCurrent':
         return vm.obj('NSLocale', 'en_US')
+    if name in ('CFLocaleGetIdentifier', 'CFLocaleGetValue'):
+        locale = vm.handle(a, 'NSLocale')
+        value = locale
+        if name == 'CFLocaleGetValue':
+            lang, _, country = locale.partition('_')
+            value = {'kCFLocaleLanguageCode': lang, 'kCFLocaleCountryCode': country}.get(vm.handle(b, 'NSString'))
+        if not value:
+            return 0
+        if not hasattr(system, 'locale_strings'):
+            system.locale_strings = {}
+        if value not in system.locale_strings:
+            system.locale_strings[value] = vm.obj('NSString', value)
+        return system.locale_strings[value]
     if name == 'CFUUIDCreate':
         return vm.obj('NSUUID', uuid.uuid4())
+    if name == 'CFUUIDCreateFromUUIDBytes':
+        return vm.obj('NSUUID', uuid.UUID(bytes=struct.pack('<QQ', b, c)))
+    if name == 'CFUUIDGetUUIDBytes':
+        return vm.abi.pair(*struct.unpack('<QQ', vm.handle(a, 'NSUUID').bytes))
     if name == 'CFUUIDCreateString':
         return vm.obj('NSString', str(vm.handle(b, 'NSUUID')).upper())
     if name in ('CFRelease', 'CFRetain'):
@@ -306,6 +405,22 @@ def call(system, name, a, b, c, d, e, f, g, h):
         if c:
             write(d, raw[b:b+c])
         return 0
+    if name == 'CFStringCreateWithCharacters':
+        require(c <= 4 << 20, 'oversized Unicode string')
+        return vm.obj('NSString', bytes(vm.uc.mem_read(b, c*2)).decode('utf-16-le', 'surrogatepass') if c else '')
+    if name in ('CFStringCompare', 'CFStringHasPrefix', 'CFStringHasSuffix'):
+        left, right = vm.handle(a, 'NSString'), vm.handle(b, 'NSString')
+        if name == 'CFStringHasPrefix':
+            return int(left.startswith(right))
+        if name == 'CFStringHasSuffix':
+            return int(left.endswith(right))
+        require(not c & ~17, 'unsupported CFString comparison flags')
+        if c & 1:
+            left, right = left.casefold(), right.casefold()
+        if c & 16:
+            import unicodedata
+            left, right = unicodedata.normalize('NFD', left), unicodedata.normalize('NFD', right)
+        return (left > right) - (left < right)
     if name.startswith('CFStringCreateWithCString'):
         # Only borrowed C strings with the null deallocator can be copied
         # without assuming ownership of an arbitrary guest allocation.

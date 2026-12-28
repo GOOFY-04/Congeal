@@ -17,7 +17,7 @@ import accelerate
 import directories
 
 FUNCTIONS = accelerate.FUNCTIONS | set("""
-CCRandomGenerateBytes arc4random arc4random_buf SecTrustCopyAnchorCertificates
+CCRandomGenerateBytes arc4random arc4random_buf rand srand random srandom SecTrustCopyAnchorCertificates
 clGetPlatformIDs MPSSupportsMTLDevice _dyld_find_unwind_sections
 sigaction signal sigaltstack sigprocmask pthread_sigmask sigpending sbrk OSAtomicCompareAndSwap32Barrier OSAtomicCompareAndSwap64Barrier
 os_log_create os_log_type_enabled os_signpost_enabled os_signpost_id_make_with_pointer
@@ -29,14 +29,14 @@ NSSearchPathForDirectoriesInDomains NSHomeDirectory NSTemporaryDirectory _tlv_bo
 _NSGetEnviron _NSGetArgv _NSGetArgc getprogname
 CFPreferencesCopyAppValue CFPreferencesGetAppBooleanValue CFPreferencesGetAppIntegerValue
 proc_pidpath _NSGetExecutablePath access isatty tcgetattr tcsetattr ioctl fileno getc fgetc realpath realpath$DARWIN_EXTSN
-lseek pread fstat fcntl bsearch qsort lab_compare_done getopt_long
+lseek pread fstat fcntl poll bsearch qsort lab_compare_done getopt_long
 socket connect getaddrinfo freeaddrinfo
 wcslen wmemchr wmemcmp wmemcpy wmemset mbstowcs wcstombs
 wcscpy wcsncpy wcscmp wcsncmp wcscoll wcscoll_l wcschr wcsrchr
 clock clock_gettime clock_gettime_nsec_np clock_getres mach_timebase_info mach_absolute_time mach_continuous_time
 mach_thread_self mach_host_self mach_port_deallocate host_statistics host_processor_info
 host_get_clock_service clock_get_time host_page_size host_statistics64 task_set_exception_ports task_get_exception_ports
-geteuid getegid getgid getpwuid_r getppid sysconf getrlimit setrlimit getpagesize uname gethostname getentropy task_info
+geteuid getegid getgid getpwuid_r getppid sysconf getrlimit setrlimit getrusage getpagesize kqueue uname gethostname getentropy task_info
 malloc_create_zone malloc_destroy_zone malloc_default_zone malloc_set_zone_name malloc_zone_malloc
 malloc_zone_free malloc_zone_realloc malloc_zone_calloc malloc_zone_size malloc_zone_valloc
 posix_memalign aligned_alloc dladdr
@@ -425,6 +425,34 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return _getopt(system, a, b, c, d, e)
     if name in ('bsearch', 'qsort', 'lab_compare_done'):
         return _compare(system, name, a, b, c, d, e)
+    if name == 'poll':
+        require(b <= 4096, 'too many guest poll descriptors')
+        ready = 0
+        for i in range(b):
+            p = a+8*i
+            fd, events = struct.unpack('<iH', read(p, 6))
+            stream = system.fds.get(fd)
+            result = 0
+            if fd < 0:
+                pass
+            elif fd in (0, 1, 2):
+                result = events & (1 if fd == 0 else 4)
+            elif stream is None:
+                result = 0x20  # POLLNVAL
+            elif hasattr(stream, 'writer'):
+                if stream.peer.closed:
+                    result = 8 if stream.writer else 0x10  # POLLERR or POLLHUP
+                if stream.writer and not result and len(stream.buffer) < 64 << 10:
+                    result |= events & 4
+                if not stream.writer and stream.buffer:
+                    result |= events & 1
+            else:
+                result = events & 1
+            system.put(p+6, 'H', result)
+            ready += int(bool(result))
+        if not ready and c & 0xffffffff:
+            raise NotImplementedError('blocking poll on guest descriptors')
+        return ready
     if name == 'fcntl':
         if a not in (0, 1, 2) and a not in system.fds and a not in system.dir_fds:
             return system.fail(9)
@@ -435,6 +463,13 @@ def call(system, name, a, b, c, d, e, f, g, h):
         if b == 2:
             system.fd_flags[a] = system.get(vm.uc.reg_read(SP), 'I') & 1
             return 0
+        if a in system.fds and hasattr(system.fds[a], 'writer'):
+            pipe = system.fds[a]
+            if b == 3:
+                return pipe.flags
+            if b == 4:
+                pipe.flags = int(pipe.writer) | (system.get(vm.uc.reg_read(SP), 'I') & 4)
+                return 0
         if b == 3:  # F_GETFL. Guest inputs are read-only.
             return int(a in (1, 2))
         return system.fail(22)
@@ -447,7 +482,7 @@ def call(system, name, a, b, c, d, e, f, g, h):
         stream = system.fds.get(a)
         regular = stream is not None and stream.seekable()
         size = os.fstat(stream.fileno()).st_size if regular else 0
-        mode = 0o100444 if regular else (0o20444 if stream else 0o10600)
+        mode = 0o100444 if regular else (0o20444 if stream and not hasattr(stream, 'writer') else 0o10600)
         struct.pack_into('<IHHQII', buf, 0, 1, mode, 1, a+1, 501, 20)
         struct.pack_into('<qqi', buf, 96, size, (size + 511) // 512, 4096)
         write(b, bytes(buf))
@@ -541,6 +576,18 @@ def call(system, name, a, b, c, d, e, f, g, h):
             return -50
         system.put(a, 'Q', vm.objc.array_taking_ownership([]))
         return 0
+    if name in ('rand', 'srand', 'random', 'srandom'):
+        # Independent, repeatable guest PRNGs for non-security uses. The
+        # sequence is implementation-defined. Leave arc4random on OS entropy.
+        import random
+        field = '_guest_' + name.lstrip('s')
+        if not hasattr(system, field):
+            setattr(system, field, random.Random(1))
+        rng = getattr(system, field)
+        if name.startswith('s'):
+            rng.seed(a & 0xffffffff)
+            return 0
+        return rng.getrandbits(31)
     if name == 'arc4random':
         return int.from_bytes(os.urandom(4),'little')
     if name in ('CCRandomGenerateBytes', 'arc4random_buf'):
@@ -853,6 +900,24 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return getattr(system, 'ppid', 1)
     if name == 'getpagesize':
         return 16384
+    if name == 'kqueue':
+        # This ABI has no Darwin event ports. selectors.py probes this call
+        # and can fall back to poll on virtual process descriptors.
+        return system.fail(78)
+    if name == 'getrusage':
+        who = a & 0xffffffff
+        if who not in (0, 0xffffffff):
+            return system.fail(22)
+        if not b:
+            return system.fail(14)
+        # Two Darwin timevals and fourteen 64-bit counters. Attribute the
+        # translator's aggregate process CPU delta to the guest user time.
+        raw = bytearray(144)
+        if who == 0:
+            micros = max(0, time.process_time_ns() - system.cpu_start_ns)//1000
+            struct.pack_into('<qi', raw, 0, *divmod(micros, 1_000_000))
+        write(b, raw)
+        return 0
     if name in ('getrlimit', 'setrlimit'):
         # Darwin RLIMIT_NOFILE. Keep guest descriptors independent from
         # Windows handles. Reducing the limit never closes existing files.
