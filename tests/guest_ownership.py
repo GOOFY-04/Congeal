@@ -315,6 +315,7 @@ class ResourceCases(unittest.TestCase):
             vm.encoder = EncoderABI(vm)
             vm.objc = registry = ObjCRegistry.__new__(ObjCRegistry)
             registry.vm, registry.owned_arrays, registry.classes = vm, {}, {PASS: 500}
+            registry.weak_slots, registry.weak_targets = {}, {}
             registry.records = {500: ClassInfo(500, PASS, 504, 0, 16, False, host)}
             addresses = iter(range(HEAP+256, HEAP+1024, 32))
             vm.alloc = lambda n: next(addresses)

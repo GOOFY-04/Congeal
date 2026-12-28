@@ -631,6 +631,26 @@ class MetalABI:
         if self._transfer is not None:
             self.finish_download()
         self._release_readback()
+        # During final VM teardown the guest has already destroyed parts
+        # of its object graph. Drain native ownership in dependency order.
+        # Replaying guest ARC on dangling labels or device edges here can
+        # interrupt the drain and leave live Vulkan resources behind.
+        if getattr(self.vm, 'closing', False):
+            while self.textures:
+                _, handle = self.textures.popitem()  # newest views first
+                self.vm.metal.destroy(handle)
+            self.texture_sizes.clear()
+            self.buffer_textures.clear()
+            self.texture_bytes = self.managed_texture_bytes = self.live_texture_views = 0
+            for ptr in tuple(self.buffers):
+                self._drop_buffer_storage(ptr)
+            while self.heaps:
+                _, handle = self.heaps.popitem()
+                self.vm.metal.destroy(handle)
+            self.heap_bytes = 0
+            self.placements.clear()
+            self.devices.clear()
+            return
         # Release views before their parent textures, including nested views.
         for ptr in reversed(tuple(self.textures)):
             self.release_texture(ptr)
@@ -959,6 +979,11 @@ class MetalABI:
     def release_buffer(self, ptr):
         if ptr not in self.buffers:
             return
+        self._drop_buffer_storage(ptr)
+        self._unplace(ptr)
+        self.vm.ref(self.devices.pop(ptr), -1)
+
+    def _drop_buffer_storage(self, ptr):
         entry = self.buffers[ptr]
         if entry.get('shadow'):
             self.shadow_buffers.remove(ptr)
@@ -978,8 +1003,6 @@ class MetalABI:
         self.vm.metal.destroy(entry['handle'])
         self.buffer_bytes -= entry['size']
         del self.buffers[ptr]
-        self._unplace(ptr)
-        self.vm.ref(self.devices.pop(ptr), -1)
 
     def destroy_staged(self, array):
         """Release the references owned by a dying pendingAtlasUploads array.

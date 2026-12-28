@@ -231,6 +231,10 @@ class PipelineABI:
                 self.vm.metal.destroy(handle)
             states.clear()
         owned, self._owned = self._owned, {}
+        if getattr(self.vm, 'closing', False):
+            # The final object sweep owns all remaining functions, libraries
+            # and devices. Never walk back into a terminated guest's graph.
+            return
         for slots in owned.values():
             for ptr in slots.values():
                 self.vm.ref(ptr, -1)

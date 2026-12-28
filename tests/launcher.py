@@ -792,6 +792,17 @@ class ComputeCacheTests(unittest.TestCase):
     def create(self, fn=2, device=1, **desc):
         return self.p._compute(device, dict(computeFunction=fn, **desc), 0)
 
+    def test_final_shutdown_releases_native_handles_without_replaying_arc(self):
+        first, second = self.create(), self.create()
+        self.p.release(first)
+        self.p._owned[second]['label'] = 9
+        self.p.vm.closing = True
+        self.p.vm.ref = lambda *args: self.fail('ARC after guest exit')
+        self.p.close()
+        self.p.close()
+        self.assertCountEqual(self.destroyed, [101, 102])
+        self.assertFalse(self.p.compute or self.p._owned or self.p.idle_compute)
+
     def test_idle_only_and_single_destroy(self):
         first, other = self.create(), self.create()
         self.assertNotEqual(self.p.compute[first], self.p.compute[other])
@@ -3143,6 +3154,50 @@ class EventTests(unittest.TestCase):
 
 
 class BufferTests(unittest.TestCase):
+    def test_final_shutdown_destroys_backing_storage_once_without_guest_arc(self):
+        destroyed, unmapped = [], []
+        borrowed = {0x4000: 4096, 0x8000: 8192}
+        vm = SimpleNamespace(closing=True, metal=SimpleNamespace(destroy=destroyed.append),
+                             uc=SimpleNamespace(query=lambda _: 4096,
+                                                mem_unmap=lambda p, n: unmapped.append((p, n))),
+                             ref=lambda *_: self.fail('ARC during final storage drain'),
+                             abi=SimpleNamespace(layout={}, ref_offsets={}),
+                             extension=SimpleNamespace(borrowed=borrowed))
+        api = MetalABI(vm)
+        api.heaps = {1: 11}
+        api.heap_bytes = 65536
+        api.placements = {2: 1, 5: 1}
+        api.textures = {2: 12, 3: 13, 4: 14}
+        api.texture_sizes = {2: 512, 3: 0, 4: 0}
+        api.buffer_textures = {3: 5, 4: 5}
+        api.texture_bytes = api.managed_texture_bytes = 512
+        api.live_texture_views = 1
+        api.buffers = {5: dict(handle=15, address=0, size=4096, staging=16),
+                       6: dict(handle=17, address=0x4000, size=4096, borrowed=True, deallocator=88),
+                       7: dict(handle=18, address=0x8000, size=8192, borrowed=True, shadow=True)}
+        api.shadow_buffers.add(7)
+        api.devices = dict.fromkeys(range(1, 8), 9)
+        api.buffer_bytes, api.managed_bytes = 16384, 4096
+        api.close()
+        api.close()
+        self.assertEqual(destroyed, [14, 13, 12, 16, 15, 17, 18, 11])
+        self.assertEqual(unmapped, [(0x4000, 4096)])
+        self.assertFalse(borrowed or api.shadow_buffers or api.devices or api.heaps or api.placements)
+        self.assertFalse(api.textures or api.texture_sizes or api.buffers or api.buffer_textures)
+        self.assertFalse(api.buffer_bytes or api.managed_bytes or api.texture_bytes or api.live_texture_views
+                         or api.heap_bytes or api.managed_texture_bytes)
+
+    def test_normal_release_still_checks_device_ownership(self):
+        def reject(ptr, delta):
+            raise ValueError('unrecognized object')
+        api = MetalABI.__new__(MetalABI)
+        api.vm = SimpleNamespace(metal=SimpleNamespace(destroy=lambda _: None), ref=reject)
+        api.placements, api.devices = {}, {3: 7}
+        api.buffers = {3: dict(handle=6, size=4096, address=0)}
+        api.buffer_bytes = 4096
+        with self.assertRaisesRegex(ValueError, 'unrecognized object'):
+            api.release_buffer(3)
+
     def test_live_handle_and_byte_limits_fail_independently_before_allocation(self):
         api = MetalABI.__new__(MetalABI)
         api.max_buffer, api.page_size = 1 << 20, 4096
