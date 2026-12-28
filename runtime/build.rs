@@ -68,9 +68,29 @@ fn main() {
     raw.push('\n');
     raw.push_str(&fs::read_to_string("src/range.rs").unwrap());
     fs::write(encoder, raw).unwrap();
+    if std::env::var_os("CARGO_FEATURE_GRID_2D").is_some() {
+        fixed_grid(&src);
+    }
     if std::env::var_os("CARGO_FEATURE_GPU_PROFILE").is_some() {
         profile(&src);
     }
+}
+
+// MultiRegion 0 computes positions from the specialized local size. The
+// translator only assigns Form::Tiled when the partition is unobservable.
+// Reuse the existing direct/whole path, including its nonuniform edge guard.
+// Heights divisible by eight leave at most 24 inactive rows. Allow that
+// padding on tall grids only, bounding the extra invocations to 1/16.
+fn fixed_grid(src: &std::path::Path) {
+    let file = src.join("encoder.rs");
+    let mut code = fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
+    let anchor = "        Form::Tiled => {\n            let tile = grid_tile(threads);";
+    let arm = r#"        Form::Tiled if threads[2] == 1
+            && threads[0] >= 32 && threads[0].is_multiple_of(8)
+            && threads[1] >= 64 && threads[1].is_multiple_of(8)
+            && (threads[1].is_multiple_of(32) || threads[1] >= 384) => whole([8, 32, 1]),"#;
+    replace(&mut code, anchor, &format!("{arm}\n{anchor}"));
+    fs::write(file, code).unwrap();
 }
 
 // Only diagnostic builds carry extra Vulkan timestamp queries. Keep the

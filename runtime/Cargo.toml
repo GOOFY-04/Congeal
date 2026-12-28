@@ -8,6 +8,7 @@ publish = false
 
 [features]
 gpu-profile = []
+grid-2d = []
 
 [dependencies]
 ash = { version = "0.38", default-features = false, features = ["std", "loaded"] }
