@@ -94,6 +94,45 @@ def call(system, name, a, b, c, d, e):
     return 0
 
 
+def poll_key(vm, app, mask, dequeue):
+    """Nonblocking NSApplication poll for a scheduled key. Peek retains queue order."""
+    system = vm.extension
+    if not getattr(system, 'key_events', None):
+        return 0
+    for index, (when, down, code, text) in enumerate(system.key_events):
+        if when > vm.encoder.presented:
+            break
+        kind = 10 if down else 11
+        if not mask & (1 << kind):
+            continue
+        window = vm.kit.message(app, 'keyWindow')
+        if not window:
+            return 0
+        event = key_event(vm, window, down, code, text, 0)
+        if dequeue:
+            system.key_events.pop(index)
+            system.keys_sent += 1
+        return event
+    return 0
+
+
+def key_event(vm, window, down, code, text, flags):
+    return vm.obj('NSEvent', dict(window=window, keyCode=code, type=10 if down else 11,
+                                  timestamp=clocks.uptime_ns() / 1e9, characters=text,
+                                  charactersIgnoringModifiers=text, modifierFlags=flags), True)
+
+
+def dispatch_key(vm, event):
+    data = vm.handle(event, 'NSEvent')
+    require(data['type'] in (10, 11), 'expected a key event')
+    window = data['window']
+    view = vm.kit.message(window, 'firstResponder') or vm.kit.message(window, 'contentView')
+    op = 'keyDown:' if data['type'] == 10 else 'keyUp:'
+    addr = vm.objc.resolve(view, op)
+    require(addr, 'no guest key responder')
+    return vm.branch(addr, view, vm.objc.sel(op), event)
+
+
 def deliver_key(vm, loop, app, live=None):
     system = vm.extension
     if live:
@@ -103,21 +142,15 @@ def deliver_key(vm, loop, app, live=None):
         flags = 0
     window = vm.kit.message(app, 'keyWindow')
     require(window, 'no key window for scheduled input')
-    view = vm.kit.message(window, 'firstResponder') or vm.kit.message(window, 'contentView')
-    op = 'keyDown:' if down else 'keyUp:'
-    addr = vm.objc.resolve(view, op)
-    require(addr, 'no guest key responder')
     pool = vm.service('objc_autoreleasePoolPush', *([0]*8))
-    event = vm.obj('NSEvent', dict(window=window, keyCode=code, type=10 if down else 11,
-                                    timestamp=clocks.uptime_ns() / 1e9,
-                                    characters=text, charactersIgnoringModifiers=text, modifierFlags=flags), True)
+    event = key_event(vm, window, down, code, text, flags)
     loop['callback'] = ('input', pool)
     if live:
         system.drawable_preview.stats['keyEvents'] += 1
     else:
         system.key_events.pop(0)
         system.keys_sent += 1
-    return vm.branch(addr, view, vm.objc.sel(op), event)
+    return dispatch_key(vm, event)
 
 
 def run(vm, ptr):

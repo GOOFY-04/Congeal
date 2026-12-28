@@ -173,6 +173,23 @@ class AppLaunchTests(unittest.TestCase):
         fs.message(defaults, 'floatForKey:', key)
         self.assertEqual(kit._float(), 0.)
 
+    def test_virtual_cursor_converts_display_to_cocoa_coordinates(self):
+        from appkit import AppKit
+        from coregraphics import CoreGraphics, D0
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace = {}, [], []
+        kit = vm.kit = AppKit(vm)
+        kit.screen = vm.obj('NSScreen', dict(frame=(0, 0, 1280, 720)))
+        cg = vm.cg = CoreGraphics(vm)
+        for i, n in enumerate((131., 73.)):
+            vm.uc.reg_write(D0+i, struct.unpack('<Q', struct.pack('<d', n))[0])
+        self.assertNotEqual(cg.call('CGDisplayMoveCursorToPoint', 2, *([0]*7)), 0)
+        self.assertEqual(cg.cursor, (0., 0.))
+        self.assertEqual(cg.call('CGDisplayMoveCursorToPoint', 1, *([0]*7)), 0)
+        self.assertEqual(cg.cursor, (131., 73.))
+        kit._class(vm.objc.cls('NSEvent'), 'NSEvent', 'mouseLocation')
+        self.assertEqual(tuple(kit._doubles(2)), (131., 647.))
+
     def test_keyboard_uses_utf16_units_and_event_timestamp_is_stable(self):
         from appkit import AppKit
         vm = self.vm
@@ -184,6 +201,9 @@ class AppLaunchTests(unittest.TestCase):
                          [ord('X'), 0xd83d, 0xdef0])
         with self.assertRaises(ValueError):
             kit.message(text, 'characterAtIndex:', 3)
+        raw = kit.message(text, 'dataUsingEncoding:', 4)
+        self.assertEqual(vm.handle(raw, 'NSData'), 'X\U0001f6f0'.encode('utf-8'))
+        self.assertEqual(kit.message(text, 'dataUsingEncoding:', 1), 0)
         event = vm.obj('NSEvent', dict(timestamp=123.75))
         for _ in range(2):
             self.assertEqual(kit.message(event, 'timestamp'), 0)

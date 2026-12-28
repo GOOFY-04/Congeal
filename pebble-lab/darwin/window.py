@@ -11,6 +11,7 @@ from collections import deque
 from ctypes import wintypes as w
 
 from image import require
+from keycodes import ANSI
 
 P, I, U, B = ct.c_void_p, ct.c_int, w.UINT, w.BOOL
 LRESULT = ct.c_ssize_t
@@ -24,9 +25,7 @@ WM_CAPTURECHANGED, WM_KILLFOCUS, WM_KEYUP = 0x215, 8, 0x101
 WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL = range(0x204,0x209)
 WM_SETCURSOR = 0x20
 # NSEvent.keyCode is a hardware code. Keep Windows menu accelerators local.
-KEYS = {ord(ch):code for ch,code in zip('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
-        (0,11,8,2,14,3,5,4,34,38,40,37,46,45,31,35,12,15,1,17,32,9,13,7,16,6,
-         29,18,19,20,21,23,22,26,28,25))}
+KEYS = {ord(ch.upper()): code for ch, code in ANSI.items()}
 KEYS.update({8:51,9:48,13:36,27:53,32:49,37:123,38:126,39:124,40:125,46:117,
              0xbd:27,0xbb:24,0xbc:43,0xbe:47,0xbf:44,0xc0:50})
 KEYS.update(enumerate((122,120,99,118,96,97,98,100,101,109,103,111),0x70))

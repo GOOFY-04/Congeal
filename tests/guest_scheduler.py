@@ -223,6 +223,8 @@ class RunLoopTests(unittest.TestCase):
         from guest_errors import EventLoopReady
         from runner import key_events
         self.assertEqual(key_events(['3-7:up']), [(3, True, 126, '\uf700'), (7, False, 126, '\uf700')])
+        self.assertEqual(key_events(['1:S', '3:a']), [(1, True, 1, 's'), (2, False, 1, 's'),
+                                                    (3, True, 0, 'a'), (4, False, 0, 'a')])
         self.assertEqual(key_events(['4:2', '7:6']), [(4, True, 19, '2'), (5, False, 19, '2'),
                                                     (7, True, 22, '6'), (8, False, 22, '6')])
         for bad in [['1:quit'], ['1:return', '2:space'], ['-2:down'], ['4:left', '0:up'],
@@ -252,6 +254,41 @@ class RunLoopTests(unittest.TestCase):
             self.assertNotIn(event, vm.objects)
         self.assertEqual(system.keys_sent, 2)
         self.assertFalse(system.key_events)
+
+    def test_application_key_poll_respects_masks_and_dequeue(self):
+        from cf_loop import poll_key, dispatch_key
+        from runner import key_events
+        vm, system = self.vm, self.vm.extension
+        vm.abi.functions = set()
+        vm.encoder = SimpleNamespace(presented=1)
+        system.key_events, system.keys_sent = key_events(['2:tab']), 0
+        vm.kit.message = lambda p, name: dict(keyWindow=LEFT, firstResponder=RIGHT)[name]
+        vm.objc.resolve = lambda p, op: CODE+64 if p == RIGHT else 0
+        vm.objc.sel = lambda op: {'keyDown:': 55, 'keyUp:': 56}[op]
+        pool = vm.service('objc_autoreleasePoolPush', *([0]*8))
+        def poll(mask=-1, dequeue=True):
+            return poll_key(vm, vm.kit.application, mask, dequeue)
+        self.assertEqual(poll(), 0)
+        vm.encoder.presented = 2
+        self.assertEqual(poll(1 << 11), 0)
+        peek = poll(1 << 10, False)
+        self.assertEqual(vm.handle(peek, 'NSEvent')['keyCode'], 48)
+        self.assertEqual(system.keys_sent, 0)
+        down = poll()
+        self.assertEqual(vm.handle(down, 'NSEvent')['characters'], '\t')
+        dispatch_key(vm, down)
+        self.assertEqual(vm.uc.reg_read(X0), RIGHT)
+        self.assertEqual(vm.uc.reg_read(X0+1), 55)
+        self.assertEqual(vm.uc.reg_read(X0+2), down)
+        self.assertEqual(poll(), 0)
+        vm.encoder.presented = 3
+        up = poll(1 << 11)
+        dispatch_key(vm, up)
+        self.assertEqual(vm.uc.reg_read(X0+1), 56)
+        self.assertEqual(system.keys_sent, 2)
+        self.assertEqual(poll(), 0)
+        vm.service('objc_autoreleasePoolPop', pool, *([0]*7))
+        self.assertTrue(all(event not in vm.objects for event in (peek, down, up)))
 
     def test_live_keyboard_events_reach_the_guest_outside_win32_callbacks(self):
         from cf_loop import pump

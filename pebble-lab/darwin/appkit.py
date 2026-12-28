@@ -13,6 +13,10 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from image import require
 
+STRING_ENCODINGS = {1: 'ascii', 4: 'utf-8', 5: 'latin-1', 10: 'utf-16', 30: 'mac-roman',
+                    0x90000100: 'utf-16be', 0x94000100: 'utf-16le',
+                    0x8c000100: 'utf-32', 0x98000100: 'utf-32be', 0x9c000100: 'utf-32le'}
+
 NS_NOT_FOUND = (1 << 63) - 1
 
 # Allow the exact 31 regular expressions registered by the stock atlas
@@ -319,7 +323,11 @@ class AppKit:
         if name == 'NSEvent' and op == 'isMouseCoalescingEnabled':
             return int(getattr(self, 'mouse_coalescing', True))
         if name == 'NSEvent' and op == 'mouseLocation':
-            return self._return_doubles(*self.vm.cg.cursor)
+            x, y = self.vm.cg.cursor
+            if getattr(self.vm.cg, 'cursor_moved', False):
+                screen = self._class(self.objc.cls('NSScreen'), 'NSScreen', 'mainScreen')
+                y = self.vm.handle(screen, 'NSScreen')['frame'][3] - y
+            return self._return_doubles(x, y)
         if name == 'NSEvent' and op in ('pressedMouseButtons', 'modifierFlags'):
             return 0
         if name == 'NSDate' and op in ('distantPast', 'distantFuture'):
@@ -694,8 +702,11 @@ class AppKit:
                              k != 'Class' and self.objc.inherits(k, 'NSWindow')), 0)
             if (op=='nextEventMatchingMask:untilDate:inMode:dequeue:' and self.vm.extension
                     and (not b or self.vm.handle(b, 'NSDate') <= 0)):
-                # Nonblocking poll on a headless window with no input source.
-                return 0
+                from cf_loop import poll_key
+                return poll_key(self.vm, p, a, rest and rest[0] & 1)
+            if op == 'sendEvent:' and self.vm.extension:
+                from cf_loop import dispatch_key
+                return dispatch_key(self.vm, a)
             if op=='setApplicationIconImage:':
                 self._set_object(v,'icon',a,'NSImage')
                 return 0
@@ -1035,12 +1046,17 @@ class AppKit:
                 return int(bool(part) and (v.startswith(part) if op == 'hasPrefix:' else v.endswith(part)))
             if op == 'substringWithRange:':
                 return self.nsstring(_nsrange(v, a, b), True)
+            if op == 'dataUsingEncoding:':
+                encoding = STRING_ENCODINGS.get(a & 0xffffffff)
+                require(encoding, 'unsupported NSString encoding')
+                try:
+                    raw = v.encode(encoding)
+                except UnicodeEncodeError:
+                    return 0
+                return self.vm.obj('NSData', raw, True)
             if op == 'initWithBytes:length:encoding:' or (
                     op == 'initWithBytesNoCopy:length:encoding:freeWhenDone:' and not (rest[0] & 255)):
-                encoding = {1: 'ascii', 4: 'utf-8', 5: 'latin-1', 10: 'utf-16',
-                            0x90000100: 'utf-16be', 0x94000100: 'utf-16le',
-                            0x8c000100: 'utf-32', 0x98000100: 'utf-32be',
-                            0x9c000100: 'utf-32le'}.get(c & 0xffffffff)
+                encoding = STRING_ENCODINGS.get(c & 0xffffffff)
                 require(encoding and b <= 32 << 20 and (a or not b), 'invalid NSString input')
                 try:
                     data = bytes(self.vm.uc.mem_read(a, b)) if b else b''

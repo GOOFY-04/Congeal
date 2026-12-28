@@ -866,11 +866,11 @@ def guest_environment(values):
 
 def key_events(taps):
     """Expand unmodified keys into down/up pairs at presentation boundaries."""
-    keys = {'return': (36, '\r'), 'space': (49, ' '), 'escape': (53, '\x1b'),
+    keys = {'return': (36, '\r'), 'tab': (48, '\t'), 'space': (49, ' '), 'escape': (53, '\x1b'),
             'left': (123, '\uf702'), 'right': (124, '\uf703'),
             'up': (126, '\uf700'), 'down': (125, '\uf701')}
-    for text, code in zip('1234567890', (18, 19, 20, 21, 23, 22, 26, 28, 25, 29)):
-        keys[text] = code, text
+    from keycodes import ANSI
+    keys.update((text, (code, text)) for text, code in ANSI.items())
     require(len(taps) <= 128, 'too many key taps')
     events = []
     for tap in taps:
@@ -920,7 +920,7 @@ def parser():
             c.add_argument('--input', type=Path, action='append', default=[], metavar='FILE',
                            help='read-only data at /Inputs/<filename>, repeatable')
             c.add_argument('--key-tap', action='append', default=[], metavar='PRESENT:KEY',
-                           help='send Return, Space, Escape, a digit or an arrow to the guest AppKit view '
+                           help='send Return, Tab, Space, Escape, a letter, digit or arrow to the guest AppKit view '
                                 'after a presentation, release after the next or use DOWN-UP:KEY')
             c.add_argument('--godot-shader-cache', type=Path, metavar='DIR',
                            help='retain only Godot Metal shader variants across runs in a trusted local directory')

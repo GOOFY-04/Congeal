@@ -17,7 +17,7 @@ class CoreGraphics:
                            'CGDisplayRegisterReconfigurationCallback', 'CGDisplayRemoveReconfigurationCallback',
                            'CGEventSourceCreate', 'CGEventSourceSetLocalEventsSuppressionInterval',
                            'CGEventSourceKeyState', 'CGEventSourceButtonState', 'CGEventSourceFlagsState',
-                           'CGEventCreate', 'CGEventGetLocation', 'CGWarpMouseCursorPosition',
+                           'CGEventCreate', 'CGEventGetLocation', 'CGWarpMouseCursorPosition', 'CGDisplayMoveCursorToPoint',
                            'CGDisplayBounds', 'CGDisplayScreenSize', 'CGDisplayHideCursor', 'CGDisplayShowCursor',
                            'CGDirectDisplayCopyCurrentMetalDevice', 'CGGetActiveDisplayList', 'CGDisplayIsBuiltin', 'CGDisplayIOServicePort',
                            'CGDisplayCopyDisplayMode', 'CGDisplayCopyAllDisplayModes', 'CGDisplayModeRelease',
@@ -34,6 +34,7 @@ class CoreGraphics:
         self.associated = True
         self.display_observers = set()
         self.cursor = (0., 0.)
+        self.cursor_moved = False
 
     def call(self, name, a, b, c, d, e, f, g, h):
         vm = self.vm
@@ -62,8 +63,12 @@ class CoreGraphics:
             for i, value in enumerate(vm.handle(a, 'CGEvent')):
                 vm.uc.reg_write(D0+i, struct.unpack('<Q', struct.pack('<d', value))[0])
             return 0
-        if name == 'CGWarpMouseCursorPosition':
+        if name in ('CGWarpMouseCursorPosition', 'CGDisplayMoveCursorToPoint'):
+            # Only the virtual primary display exists. Keep Quartz's top-left origin.
+            if name == 'CGDisplayMoveCursorToPoint' and a & 0xffffffff != 1:
+                return 1001
             self.cursor = tuple(struct.unpack('<d', struct.pack('<Q', vm.uc.reg_read(D0+i)))[0] for i in range(2))
+            self.cursor_moved = True
             return 0
         if name in ('CGDisplayHideCursor', 'CGDisplayShowCursor'):
             vm.kit.cursor_hides = max(0, vm.kit.cursor_hides + (1 if name == 'CGDisplayHideCursor' else -1))
