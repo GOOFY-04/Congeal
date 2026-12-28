@@ -19,8 +19,8 @@ P, Q, U, I = ct.c_void_p, ct.c_uint64, ct.c_uint32, ct.c_int
 SINGLE, BINARY, MATH, UNARY, SERVICE, HASH, NIL_ARC, STORE = 1, 2, 4, 8, 16, 32, 64, 128
 ARC_OFFER, TLV, LDEXP, SINCOS = 256, 512, 1024, 2048
 MUTEX, UNFAIR, RESIZE, ZEROED = 4096, 8192, 16384, 32768
-TSD = 65536
-NON_MATH = (TLV, MUTEX, UNFAIR, RESIZE, ZEROED, TSD)
+TSD, FREAD = 65536, 131072
+NON_MATH = (TLV, MUTEX, UNFAIR, RESIZE, ZEROED, TSD, FREAD)
 LOCK_OPS = {'pthread_mutex_lock': (MUTEX, 1), 'pthread_mutex_unlock': (MUTEX, -1),
             'os_unfair_lock_lock': (UNFAIR, 1), 'os_unfair_lock_unlock': (UNFAIR, -1)}
 # Restrict direct Swift exports to scalar arguments. The raw-buffer
@@ -237,14 +237,16 @@ class Gate(ct.Structure):
                 ('cosine', P), ('inline_math', Q), ('mutex_slots', ct.POINTER(Q)),
                 ('unfair_slots', ct.POINTER(Q)), ('thread', Q), ('lock_calls', Q), ('unfair_calls', Q), ('pending', Q),
                 ('inline_realloc', Q), ('inline_calloc', Q), ('texture', ct.POINTER(TextureRun)),
-                ('tsd', Q), ('tsd_keys', ct.POINTER(ct.c_ubyte)), ('tsd_calls', Q)]
+                ('tsd', Q), ('tsd_keys', ct.POINTER(ct.c_ubyte)), ('tsd_calls', Q),
+                ('file_data', ct.c_char_p), ('file_token', Q), ('file_calls', Q), ('file_bytes', Q),
+                ('file_size', U), ('file_used', U)]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(Gate) == 368 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
+                and ct.sizeof(Gate) == 408 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208
                 and ct.sizeof(BindingRun) == 85104,
                 'native import ABI mismatch')
@@ -285,6 +287,8 @@ class NativeGate:
                 continue
             if name in LOCK_OPS and self.ownership is not None:
                 table[index].kind, table[index].reg = LOCK_OPS[name]
+            elif name == 'fread' and self.ownership is not None:
+                table[index].kind = FREAD
             elif name == '_tlv_bootstrap' and self.ownership is not None:
                 table[index].kind = TLV
             elif name in ('pthread_getspecific', 'pthread_setspecific') and self.ownership is not None:
@@ -382,6 +386,7 @@ class NativeGate:
             data.restype = I
             self.inline_data = bool(data(vm.uc._uch, hook, ct.cast(self.dll.try_data, P)))
 
+        self.short_writes = self.inline_data and hasattr(uclib, 'congeal_import_short_write_v1')
         self.inline_fp = False
         floating = getattr(uclib, 'congeal_import_fp_v1', None)
         if self.inline and floating:
@@ -404,7 +409,7 @@ class NativeGate:
         """Select predicates, never implementations. Misses keep the ordinary trap."""
         if kind == SERVICE:
             return 3 if self.inline_data else 1
-        if kind in (STORE, TLV, UNFAIR, RESIZE, ZEROED, TSD):
+        if kind in (STORE, TLV, UNFAIR, RESIZE, ZEROED, TSD, FREAD):
             return 2 if self.inline_data else 0
         if kind & (MATH | LDEXP | SINCOS):
             return 4 if self.inline_fp else 0

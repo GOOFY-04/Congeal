@@ -224,6 +224,8 @@ class LibSystem:
                     break
                 parent = posixpath.dirname(parent)
         self.streams = {}
+        self.read_window = None
+        self.last_small_read = 0
         self.pushback = {}
         self.paths = []
         self.fds = {}
@@ -336,6 +338,7 @@ class LibSystem:
         return 0
 
     def close(self):
+        self.finish_read_window()
         for stream, *_ in self.streams.values():
             stream.close()
         self.streams.clear()
@@ -543,6 +546,44 @@ class LibSystem:
             self.paths.append(p)
         return p
 
+    def finish_read_window(self):
+        # The native bridge only advances a cursor within peeked bytes.
+        # Every Python operation that can move the stream (including the
+        # descriptor returned by fileno) must first observe that advance.
+        if self.read_window is None:
+            return
+        state, stream, data = self.read_window
+        self.read_window = None
+        used = state.file_used
+        state.file_token = state.file_size = state.file_used = 0
+        state.file_data = None
+        require(used <= len(data), 'invalid native stream offset')
+        if used:
+            stream.seek(used, 1)
+
+    def offer_read_window(self, token, stream):
+        # Avoid read-ahead on one-off header reads. Only file-backed,
+        # read-only buffered inputs can provide this process-wide window.
+        if self.last_small_read != token:
+            self.last_small_read = token
+            return
+        gate = getattr(self.vm, 'native_gate', None)
+        if not gate or not gate.short_writes or type(stream) is not io.BufferedReader:
+            return
+        if not isinstance(stream.raw, io.FileIO) or token in self.pushback:
+            return
+        try:
+            data = stream.peek(1)[:65536]
+        except OSError:
+            return
+        if data:
+            state = gate.state
+            self.read_window = state, stream, data
+            state.file_data = data
+            state.file_size = len(data)
+            state.file_used = 0
+            state.file_token = token
+
     def stream(self, p):
         if p == self.vm.stdout_file:
             return self.vm.stdout
@@ -623,6 +664,10 @@ class LibSystem:
             self.vm.uc.mem_protect(base, self.mapped[base], 3 if writable else 5)
 
     def call(self, name, a, b, c, d, e, f, g, h):
+        if self.read_window is not None and name in (
+                'fread', 'fwrite', 'getc', 'fgetc', 'ungetc', 'ftell', 'ftello', 'fseek', 'fseeko',
+                'rewind', 'fileno', 'fclose', 'close', 'read', 'lseek', 'pread', 'mmap'):
+            self.finish_read_window()
         if name in corefoundation.FUNCTIONS:
             return corefoundation.call(self, name, a, b, c, d, e, f, g, h)
         if name in directories.FUNCTIONS:
@@ -1369,6 +1414,8 @@ class LibSystem:
                 write(a, raw)
             if len(raw) < b * c:
                 self.streams[d][3] = True
+            elif b*c <= 128 and not self.streams[d][1]:
+                self.offer_read_window(d, stream)
             return len(raw) // b
         if name == 'fputwc':
             ch = a & 0xffffffff

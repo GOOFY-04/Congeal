@@ -438,6 +438,13 @@ int congeal_import_fp_v1(uc_engine *uc, uc_hook hh,
     return 1;
 }
 
+/* An explicit capability keeps buffered input off older data hooks. */
+UNICORN_EXPORT
+unsigned congeal_import_short_write_v1(void)
+{
+    return 128;
+}
+
 UNICORN_EXPORT
 int congeal_import_data_v1(uc_engine *uc, uc_hook hh,
     int (*attempt)(void *, uint32_t, uint64_t *, void *,
@@ -709,11 +716,13 @@ static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
         }
         return 1;
     }
-    /* Read a short byte string without widening or aligning either end.
-     * Word transfers retain the original alignment and page limits. */
-    bool raw = !write && count > 0x10000 && count <= 0x10080;
+    /* Short byte strings never widen or align either end. Keep distinct
+     * tags so an older engine rejects byte writes before touching memory.
+     * The destination must be a single ordinary, non-executable RW span. */
+    unsigned tag = write ? 0x20000u : 0x10000u;
+    bool raw = count > tag && count <= tag + 128;
     bool narrow = count == UINT32_MAX;
-    hwaddr bytes = raw ? count - 0x10000 : narrow ? 4u : 8u * count;
+    hwaddr bytes = raw ? count - tag : narrow ? 4u : 8u * count;
     if ((!narrow && !raw && (!count || count > 32 || (write && count != 1))) ||
         (!raw && ((addr & (narrow ? 3 : 7)) ||
                   (addr & uc->target_page_align) + bytes > uc->target_page_size))) {

@@ -229,3 +229,11 @@ foreach ($model in @('SmolLM2-135M-Instruct-Q4_K_M.gguf', 'qwen2.5-0.5b-instruct
   if ($LASTEXITCODE) { throw 'Chat verification failed' }
 }
 ```
+
+### Small reads during model loading
+
+The vector build of the guest engine supports short, checked writes into ordinary read/write RAM. With `--native-imports`, repeated `fread` calls on a read-only file can use up to 64 KiB of bytes from the host's buffered reader. The bridge consumes a complete request of at most 128 bytes only after checking the entire guest destination. It reconciles the file position before seek, read, pushback, mapping or close operations through the stream or its guest descriptor. A memory hook, unsupported destination, partial final element or older engine keeps the normal import path. Reports include `inlineFreadCalls` and `inlineFreadBytes`.
+
+On this laptop a two-turn Qwen2.5 0.5B SIMD32 session used one thread, 256 context tokens, a 32-token limit, `--simple-io`, `--checkpoints` and a warm shader cache. In the order previous engine, updated engine, updated engine, previous engine, guest process times were 37.984, 19.750, 18.954 and 39.375 seconds. The mean time to the CLI banner fell from 34.64 to 15.67 seconds. The two new runs each served 1,519,602 small reads inline. This mainly measures startup and token vocabulary loading. It does not demonstrate faster steady-state generation.
+
+The two Chinese prompts asked for the capital of France and then followed up with Italy. All four runs returned Paris and Rome in Chinese and exited normally. They matched on 8,896 dispatches, 80 submissions, kernel sequence, grids, binding layouts and specialization constants. One run differed in the raw inline argument digests on 64 submissions. The tests make no claim of byte-identical argument payloads.

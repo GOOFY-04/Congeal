@@ -28,7 +28,7 @@ class SchedulerGuest(Guest):
     def __init__(self, timed=True, fast=True, native=False, resources=False, *, cpu_model=None):
         super().__init__(fast, timed=timed, native=native, resources=resources, cpu_model=cpu_model, symbols=(
             '_dyld_register_func_for_add_image', 'lab_image_added',
-            'probe', 'usleep', 'poll', 'recv', 'accept', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
+            'probe', 'usleep', 'poll', 'recv', 'accept', 'fread', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
             'sin', 'sinf', 'pow', 'powf', 'ldexp', 'ldexpf', '__sincos_stret', '__sincosf_stret',
             'pthread_mutex_lock', 'pthread_mutex_unlock', 'pthread_mutex_trylock',
             'os_unfair_lock_lock', 'os_unfair_lock_unlock', 'os_unfair_lock_trylock',
@@ -515,6 +515,99 @@ class SchedulerTests(unittest.TestCase):
                                 self.assertEqual(fast.native_gate.state.inline_math, before)
                 self.assertEqual(control.events[name], fast.events[name])
         self.assertEqual(fast.native_gate.state.inline_math > 0, fast.native_gate.inline_fp)
+
+    def test_buffered_fread_preserves_bytes_and_descriptor_position(self):
+        import tempfile
+        from unicorn import UC_HOOK_MEM_WRITE
+        vm = SchedulerGuest(native=True, resources=True)
+        vm.heap_size = 4096
+        gate, proc = vm.native_gate, vm.extension
+        vm.scheduler.slice_end = time.monotonic() + 20
+        proc.stdin = LEFT+256
+        token = LEFT+512
+        data = bytes(range(256))*64
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'data.bin'
+            path.write_bytes(data)
+            proc.readonly['/data.bin'] = path
+            proc.streams[token] = [path.open('rb'), False, '/data.bin', False]
+
+            def call(name, *args):
+                return proc.call(name, *args, *([0]*(8-len(args))))
+
+            def take(ptr, size, count, handle=token):
+                vm.uc.reg_write_batch([(X0, ptr), (X0+1, size), (X0+2, count), (X0+3, handle), (LR, RETURN)])
+                gate.begin_slice()
+                try:
+                    vm.uc.emu_start(vm.stubs['_fread'], RETURN)
+                    return vm.uc.reg_read(X0)
+                finally:
+                    gate.collect()
+
+            try:
+                # Warm via two ordinary reads. Reuse the same window over
+                # slices, including unaligned destinations and embedded zeros.
+                fd = call('fileno', token)
+                self.assertEqual(take(RIGHT, 1, 2), 2)
+                self.assertEqual(take(RIGHT, 2, 2), 2)
+                pos = 6
+                for n in (1, 3, 4, 8, 9, 127, 128):
+                    ptr = RIGHT+4096-n
+                    vm.uc.mem_write(ptr-1, bytes(n+1))
+                    self.assertEqual(take(ptr, 1, n), n)
+                    self.assertEqual(vm.uc.mem_read(ptr-1, n+1), b'\0'+data[pos:pos+n])
+                    pos += n
+                self.assertEqual(gate.state.file_calls, 7*int(gate.short_writes))
+                self.assertEqual(gate.state.file_bytes, (pos-6)*int(gate.short_writes))
+                self.assertEqual(take(RIGHT, 2, 0), 0)
+                self.assertEqual(take(RIGHT, 2, 4), 4)
+                pos += 8
+                self.assertEqual(call('lseek', fd, 0, 1), pos)
+                self.assertEqual(take(RIGHT, 1, 7), 7)
+                self.assertEqual(take(RIGHT, 1, 8), 8)
+                pos += 15
+                self.assertEqual(call('read', fd, RIGHT, 2), 2)
+                self.assertEqual(vm.uc.mem_read(RIGHT, 2), data[pos:pos+2])
+                self.assertEqual(call('ftell', token), pos+2)
+                self.assertEqual(call('fseeko', token, 0, 0), 0)
+                self.assertEqual(take(RIGHT, 1, 3), 3)
+                self.assertEqual(take(RIGHT, 1, 4), 4)
+                self.assertEqual(call('ungetc', ord('Z'), token), ord('Z'))
+                self.assertEqual(call('ftello', token), 6)
+                self.assertEqual(take(RIGHT, 1, 3), 3)
+                self.assertEqual(vm.uc.mem_read(RIGHT, 3), b'Z'+data[7:9])
+                # No consumption before a rejected fast write. Fall back
+                # for hooks, larger transfers, other streams and partial EOF.
+                before = gate.state.file_calls
+                hook = vm.uc.hook_add(UC_HOOK_MEM_WRITE, lambda *_: None)
+                try:
+                    self.assertEqual(take(RIGHT+3, 1, 7), 7)
+                finally:
+                    vm.uc.hook_del(hook)
+                self.assertEqual(vm.uc.mem_read(RIGHT+3, 7), data[9:16])
+                self.assertEqual(take(RIGHT, 1, 129), 129)
+                self.assertEqual(vm.uc.mem_read(RIGHT, 129), data[16:145])
+                proc.feed_stdin(b'other')
+                self.assertEqual(take(RIGHT, 1, 5, proc.stdin), 5)
+                self.assertEqual(vm.uc.mem_read(RIGHT, 5), b'other')
+                self.assertEqual(call('ftell', token), 145)
+                self.assertEqual(call('fseek', token, len(data)-7, 0), 0)
+                self.assertEqual(take(RIGHT, 1, 2), 2)
+                self.assertEqual(take(RIGHT, 2, 3), 2)
+                self.assertEqual(vm.uc.mem_read(RIGHT, 5), data[-5:])
+                self.assertEqual(call('feof', token), 1)
+                self.assertEqual(gate.state.file_calls, before)
+                self.assertEqual(call('rewind', token), 0)
+                self.assertEqual(call('feof', token), 0)
+                self.assertEqual(take(RIGHT, 1, 5), 5)
+                self.assertEqual(take(RIGHT, 1, 5), 5)
+                self.assertEqual(call('close', fd), 0)
+                self.assertFalse(gate.state.file_token)
+                self.assertNotIn(token, proc.streams)
+                self.assertEqual(gate.math_calls, 0)
+                self.assertEqual(vm.events['fread'], 23)
+            finally:
+                proc.close()
 
     def test_checked_pthread_words_follow_key_and_thread_lifetimes(self):
         from swift_abi import SwiftABI
@@ -1294,7 +1387,7 @@ class SchedulerTests(unittest.TestCase):
                 with self.subTest(symbol=symbol, resources=resources):
                     if kind & (ng.MATH | ng.SINCOS | ng.LDEXP):
                         self.assertEqual(mask, 4 * int(gate.inline_fp))
-                    if kind in (ng.TLV, ng.STORE, ng.RESIZE, ng.ZEROED, ng.UNFAIR):
+                    if kind in (ng.TLV, ng.STORE, ng.RESIZE, ng.ZEROED, ng.UNFAIR, ng.TSD, ng.FREAD):
                         self.assertEqual(mask, 2 * int(gate.inline_data))
                     if symbol == '_objc_msgSend':
                         self.assertEqual(mask, 3 if gate.inline_data else 1)

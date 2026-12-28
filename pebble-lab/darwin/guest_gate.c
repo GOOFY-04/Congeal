@@ -124,6 +124,9 @@ typedef struct {
     uint64_t tsd;
     const uint8_t *tsd_keys;
     uint64_t tsd_calls;
+    const uint8_t *file_data;
+    uint64_t file_token, file_calls, file_bytes;
+    uint32_t file_size, file_used;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -132,11 +135,11 @@ _Static_assert(sizeof(BindingRun) == 85104, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
-_Static_assert(sizeof(Gate) == 368 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 408 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
-       MUTEX = 4096, UNFAIR = 8192, RESIZE = 16384, ZEROED = 32768, TSD = 65536 };
+       MUTEX = 4096, UNFAIR = 8192, RESIZE = 16384, ZEROED = 32768, TSD = 65536, FREAD = 131072 };
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -765,6 +768,30 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
         return arena_move(gate, entry, x, uc, access);
     if (entry->kind == UNFAIR)
         return simple_lock(gate, entry, x, uc, access);
+    if (entry->kind == FREAD) {
+        // Only the host can arm this window. Its bytes belong to a live
+        // read-only stream. The guest supplies a stream token and a guest
+        // destination, never a host pointer. Do not consume on a miss.
+        if (!gate->file_token || x[3] != gate->file_token || !gate->file_data ||
+            !x[1] || x[1] > 128 || !x[2] || x[2] > 128 ||
+            gate->file_used > gate->file_size || gate->pending ||
+            !gate->draws || gate->draws->limit ||
+            (gate->bindings && gate->bindings->limit) || descriptor_active(gate))
+            return 0;
+        uint32_t bytes = (uint32_t)(x[1] * x[2]);
+        if (bytes > 128 || bytes > gate->file_size - gate->file_used)
+            return 0;
+        uint64_t copy[16];
+        memcpy(copy, gate->file_data + gate->file_used, bytes);
+        if (!access(uc, x[0], copy, 0x20000u + bytes, 1))
+            return 0;
+        gate->file_used += bytes;
+        gate->file_bytes += bytes;
+        ++gate->file_calls;
+        ++entry->calls;
+        x[0] = x[2];
+        return 1;
+    }
     if (entry->kind == TSD) {
         // Only public live pthread keys. Use the engine's checked guest word
         // access so direct TPIDRRO_EL0 readers and destructors see the same data.
