@@ -418,5 +418,75 @@ class RepeatedResults(unittest.TestCase):
                 verify_tables(self.doc, '\n'.join(bad))
 
 
+class WindowComparison(unittest.TestCase):
+    def setUp(self):
+        import gravity_windows
+        import json
+        self.test = gravity_windows
+        self.doc = json.loads(gravity_windows.PUBLIC.read_bytes())
+        self.rows = self.doc['runs']
+
+    def test_median_is_of_reported_values(self):
+        result = self.test.summary(self.doc)
+        for mode in self.test.ORDER[:3]:
+            group = [r for r in self.rows if r['mode'] == mode]
+            item = result['modes'][mode]
+            for key in ('score', 'fps', 'firstUs', 'p99Us'):
+                self.assertEqual(item[key], sorted(r[key] for r in group)[1])
+        sampled = result['modes']['vulkan']
+        self.assertEqual(sampled['presents'], sum(self.rows[i]['presents'] for i in (2, 4, 6)))
+        self.assertGreater(result['fewerReadbacksPercent'], 98)
+        for row in self.rows:
+            del row['monitor']
+        self.assertEqual(self.test.summary(self.doc), result)
+
+    def test_documented_rows_match_data(self):
+        rows = list(self.test.table(self.doc))
+        guide = self.test.PUBLIC.with_name('Launcher.md').read_text(encoding='utf-8')
+        self.assertEqual(len(rows), 9)
+        self.assertEqual(guide.count('\n'.join(rows)), 1)
+
+    def test_wrong_order_and_duplicate_evidence(self):
+        self.rows[0], self.rows[1] = self.rows[1], self.rows[0]
+        with self.assertRaisesRegex(ValueError, 'rotated'):
+            self.test.summary(self.doc)
+        self.rows[0], self.rows[1] = self.rows[1], self.rows[0]
+        for key in ('timesSha256', 'executionSha256'):
+            old = self.rows[3][key]
+            self.rows[3][key] = self.rows[1][key]
+            with self.assertRaisesRegex(ValueError, 'duplicate'):
+                self.test.summary(self.doc)
+            self.rows[3][key] = old
+
+    def test_inconsistent_measurements(self):
+        row = self.rows[2]
+        for key, replacement in (
+            ('readbacks', row['presents']), ('score', row['score']+1), ('fps', float('nan')),
+            ('benchmarkSeconds', 168.5), ('firstHostNs', 200_000_000_000),
+            ('p95Us', row['maxUs']+1), ('atLeast250ms', -1), ('atLeast1s', row['intervals']),
+            ('timedBatches', 1), ('monitor', dict(row['monitor'], gpuMHz=0)),
+            ('monitor', dict(row['monitor'], gpuBusy=101)), ('draws', True),
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.rows[2] = dict(row, **{key: replacement})
+                self.test.validate(self.doc)
+        self.rows[2] = row
+        self.rows[0]['sourcePath'] = 'unexpected'
+        with self.assertRaisesRegex(ValueError, 'fields'):
+            self.test.validate(self.doc)
+
+    def test_monitor_requires_uninterrupted_mains_power(self):
+        entries = [dict(active=True, ac=1, saver=0, s=2*i, cpuBusy=7, gpuBusy=90, gpuMHz=2000,
+                        tempC=67, watts=45) for i in range(84)]
+        raw = dict(mode='native', code=0, samples=entries)
+        self.assertEqual(self.test.telemetry(raw, 'native')['samples'], len(entries))
+        for key, value in (('ac', 0), ('saver', 1), ('s', 20), ('active', False)):
+            old = entries[4][key]
+            entries[4][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.test.telemetry(raw, 'native')
+            entries[4][key] = old
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1515,6 +1515,53 @@ if ($LASTEXITCODE) { throw 'Vulkan presentation failed' }
 
 The verifier checks every frame's scene work, timing and successful Vulkan presentation call. Only sampled frames have pixel statistics and hashes. The stride can range from 1 to 128. For a standalone Windows test of presentation, resize, queue ordering and texture reuse, run `python tests/win32_swapchain.py --backend PATH_TO_DLL`.
 
+##### Rotated Windows controls
+
+GravityMark 1.89 ran at 1920 × 1080 with one million asteroids, TAA and one pass over six segments. Vsync, ray tracing, compute rasterization, mesh shaders and built-in sensors were off. The uncompressed bytes of all 313 scene files matched between the two distributions. The native control used the Windows x64 release with Vulkan. Both translated modes used the same macOS ARM64 app, engine, import bridge, Metal archive, GPU and Vulkan backend. Each accepted 290 MSL 3.0 and four MSL 1.2 requests with no version fallbacks. Both enabled overlapping presentation. GDI required full readback. The Vulkan swapchain used a 1691 × 951 client area, immediate presentation and a stride of 64 for pixel checks. All runs used normal first-frame visibility without extra exports or captures.
+
+**Median scores** were 8,286 at 49.6 FPS for native Vulkan, 4,168 at 24.9 FPS for GDI and 4,261 at 25.5 FPS for the Vulkan swapchain. The swapchain retained 51.42% of native performance by score. This 48.58% gap includes differences in the two application builds and rendering paths, guest CPU execution, Metal translation, validation and presentation. The swapchain scored 2.23% higher than GDI. The three within-block gains were 2.15%, 2.23% and 0.94%. Switching presentation also changed the frequency of pixel validation.
+
+| Run | Path | Score | FPS | First (s) | P95 (ms) | P99 (ms) | Readbacks/presents | GPU busy | °C |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Windows Vulkan | 8,288 | 49.6 | 0.980 | 29.09 | 33.85 | — | 100% | 74 |
+| 2 | Metal + GDI | 4,189 | 25.1 | 5.323 | 50.50 | 54.87 | 4,188/4,188 | 67% | 72 |
+| 3 | Metal + Vulkan WSI | 4,279 | 25.6 | 5.366 | 50.38 | 54.67 | 68/4,278 | 68% | 70 |
+| 4 | Metal + GDI | 4,168 | 24.9 | 5.127 | 51.02 | 55.60 | 4,167/4,167 | 67% | 71 |
+| 5 | Metal + Vulkan WSI | 4,261 | 25.5 | 5.387 | 50.79 | 55.23 | 68/4,260 | 68% | 70 |
+| 6 | Windows Vulkan | 8,260 | 49.4 | 1.090 | 29.16 | 33.96 | — | 100% | 76 |
+| 7 | Metal + Vulkan WSI | 4,192 | 25.1 | 5.726 | 51.13 | 55.52 | 67/4,191 | 67% | 72 |
+| 8 | Windows Vulkan | 8,286 | 49.6 | 1.090 | 29.09 | 33.81 | — | 99% | 76 |
+| 9 | Metal + GDI | 4,153 | 24.9 | 5.406 | 50.87 | 55.23 | 4,152/4,152 | 66.5% | 72 |
+
+Rows follow execution order. The first scene includes initialization. P95 and P99 use the remaining intervals in the program's timing file. Machine-wide GPU medians use samples about two seconds apart between the printed benchmark start and end. The RTX 4060 Laptop GPU ran on mains power and the median graphics clock was 2,475 MHz in every run. Clocks were unlocked. One extra attempt before row 3 reported 4,222 points. The first two timer samples were 1.145 seconds apart, and the host interval differed from the reported time by more than the verifier's one-second limit. The table uses the verified repeat with the same settings.
+
+The swapchain read back 203 of 12,729 scene frames, **98.41% fewer** than checking every frame. Median time spent waiting for and copying readbacks after the first scene fell from 5.666 to 0.131 seconds per run. The main thread used 22.19 ms per frame with GDI and 15.87 ms with Vulkan presentation. GPU time was 25.11 and 25.04 ms per frame respectively. These are medians of run means after the first scene. The intervals overlap. The six Metal passes recorded GPU timestamps for all 75,720 timed batches. For the first scene alone the swapchain took a median of 5.387 seconds, with 4.984 seconds of main-thread CPU time and 0.297 seconds of measured GPU work.
+
+Run `python -I -B tests/gravity_windows.py` to recompute medians from the [public measurements](GravityMark-Windows.json). Add `--table` for the nine rows. The private results include logs and images. Keep them local. To repeat the experiment, prepare the overlap options described above and run each configuration in a fresh directory. Complete the verification step after every pass.
+
+```powershell
+$dirs = @()
+foreach ($tag in 'n1','g1','v1','g2','v2','n2','v3','n3','g3') {
+    $dir = "target/control-$tag"
+    $dirs += $dir
+    if ($tag.StartsWith('n')) {
+        python -I -B tests/native_gravitymark.py --app $options.App --save $dir
+        if ($LASTEXITCODE) { throw 'Native benchmark failed' }
+        python -I -B tests/native_gravitymark.py --app $options.App --save $dir --verify-only
+    } else {
+        $options.Save = $dir
+        $preview = if ($tag.StartsWith('g')) { @{ Window = $true } } else { @{ Swapchain = $true; SampleEvery = 64 } }
+        .\run-gravitymark.ps1 @options @preview
+        if ($LASTEXITCODE) { throw 'Metal benchmark failed' }
+        .\run-gravitymark.ps1 @options @preview -VerifyOnly
+    }
+    if ($LASTEXITCODE) { throw 'Verification failed' }
+}
+python -I -B tests/gravity_windows.py --collect @dirs --app $options.App --install "$env:ProgramFiles\GravityMark" --save target/controls.json
+```
+
+The last command checks scene archives, result text, timing, counter deltas, readback cadence and consistent binary identities. Its default output omits the optional machine telemetry. The published build used High QoS, performance cores and native imports throughout the Metal tests.
+
 ##### Compare the final image
 
 Add `-ReferenceImage` to a fresh `-Benchmark` run and again to `-VerifyOnly`. This requests the application's own 1920 × 1080 PNG via `-image`. The launcher keeps the guest file in memory and saves only that file as `reference.png` in the private results directory. It records the one extra presentation after timing separately. With the original manifest this path makes 316 requests for 244 sources, including the 22 additional MSL 3.0 requests used at export. The ordinary run still requires exactly 294 requests.
