@@ -245,8 +245,10 @@ def counters(vm):
         largeAllocations=system.large_count, largeAllocationFailures=system.large_failures,
         largestLargeRequestBytes=system.largest_request, peakLargeAllocationBytes=system.large_peak,
         forkRequests=vm.events['fork']+vm.events['vfork'],
-        deniedNetworkCalls=sum(vm.events[n] for n in ('socket', 'connect', 'getaddrinfo',
-                               'msg.sendSynchronousRequest:returningResponse:error:')),
+        deniedNetworkCalls=(system.loopback.denied if getattr(system, 'loopback', None) else
+                            sum(vm.events[n] for n in ('socket', 'connect', 'getaddrinfo')))
+                            + vm.events['msg.sendSynchronousRequest:returningResponse:error:'],
+        **(dict(guestLoopback=system.loopback.stats()) if getattr(system, 'loopback', None) else {}),
         execRequests=vm.events['execv']+vm.events['execvp'], waits=vm.events['waitpid']+vm.events['wait'],
         childExitCodes=system.child_codes, outputBytes=len(vm.stdout), errorBytes=len(vm.stderr),
     )
@@ -460,6 +462,9 @@ class Launcher:
             system.thread_start_ns = time.thread_time_ns()
             system.native_imports = options.native_imports
             system.guest_jit = getattr(options, 'guest_jit', False)
+            if getattr(options, 'guest_loopback', False):
+                from local_streams import Loopback
+                system.loopback = Loopback(system)
             system.guest_cpus = self.report['guestCPUs']
             system.experimental_family = getattr(options, 'experimental_family', 0)
             system.executable = path
@@ -500,6 +505,8 @@ class Launcher:
                             frameworks=True, gpu=options.gpu, backend=options.backend, timeout=options.timeout,
                             deadline=self.deadline, msl_ceiling=0x20003 if options.msl23 else None,
                             retry=options.retry_optimization)
+            if not parent and getattr(options, 'stdin_file', None):
+                system.feed_stdin(options.stdin_data)
             vm.encoder.relaxed_debug_groups = getattr(options, 'relaxed_debug_groups', False)
             vm.manifest_cache = self.manifest_cache
             vm.msl_capture = self.msl_capture
@@ -940,6 +947,10 @@ def parser():
         c.add_argument('--no-libcxx', action='store_true', help='skip the locally built guest libc++')
         if name == 'run':
             execution_options(c)
+            c.add_argument('--stdin-file', type=Path, metavar='FILE',
+                           help='feed a regular file up to 1 MiB to guest stdin without mounting it')
+            c.add_argument('--guest-loopback', action='store_true',
+                           help='enable in-memory IPv4 loopback within each process, without host networking')
             c.add_argument('--guest-jit', action='store_true',
                            help='enable guest-only ARM64 MAP_JIT with per-thread write/execute switching')
             c.add_argument('--guest-env', action='append', default=[], metavar='NAME=VALUE',
@@ -1091,6 +1102,12 @@ def main(argv=None, *, observer=None):
             print(json.dumps(result, indent=2))
             return 0
         opts.inputs = guest_inputs(opts.input) | guest_fonts(opts.font)
+        if opts.stdin_file:
+            source, = guest_inputs([opts.stdin_file]).values()
+            opts.stdin_file = source
+            with source.open('rb') as stream:
+                opts.stdin_data = stream.read((1 << 20)+1)
+            require(len(opts.stdin_data) <= 1 << 20, 'standard input exceeds 1 MiB')
         opts.guest_variables = guest_environment(opts.guest_env)
         key_events(opts.key_tap)
         require(1 <= opts.timeout <= 86400, 'timeout must be 1 to 86400 seconds')
@@ -1188,7 +1205,7 @@ def main(argv=None, *, observer=None):
                 continue
             dest = output.resolve()
             require(dest.suffix.lower() == suffix, 'expected output suffix ' + suffix)
-            require(dest not in opts.inputs.values() and dest not in program.files.values() and
+            require(dest != opts.stdin_file and dest not in opts.inputs.values() and dest not in program.files.values() and
                     (opts.metal_manifest is None or dest != opts.metal_manifest.resolve()) and not any(
                 ancestor.suffix.lower() == '.app' for ancestor in dest.parents),
                 'outputs must be separate from guest files and bundles')

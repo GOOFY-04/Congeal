@@ -16,8 +16,9 @@ import clocks
 import accelerate
 import directories
 from memory_file import MemoryFile
+from local_streams import Endpoint, CALLS as STREAM_CALLS
 
-FUNCTIONS = accelerate.FUNCTIONS | set("""
+FUNCTIONS = STREAM_CALLS | accelerate.FUNCTIONS | set("""
 CCRandomGenerateBytes arc4random arc4random_buf rand srand random srandom SecTrustCopyAnchorCertificates
 clGetPlatformIDs MPSSupportsMTLDevice _dyld_find_unwind_sections
 sigaction signal sigaltstack sigprocmask pthread_sigmask sigpending sbrk OSAtomicCompareAndSwap32Barrier OSAtomicCompareAndSwap64Barrier
@@ -29,9 +30,8 @@ CC_SHA256_Init CC_SHA256_Update CC_SHA256_Final
 NSSearchPathForDirectoriesInDomains NSHomeDirectory NSTemporaryDirectory listxattr getxattr _tlv_bootstrap
 _NSGetEnviron _NSGetArgv _NSGetArgc getprogname
 CFPreferencesCopyAppValue CFPreferencesGetAppBooleanValue CFPreferencesGetAppIntegerValue
-proc_pidpath _NSGetExecutablePath access isatty tcgetattr tcsetattr ioctl fileno getc fgetc realpath realpath$DARWIN_EXTSN
+proc_pidpath _NSGetExecutablePath access isatty tcgetattr tcsetattr ioctl fileno getc fgetc ungetc realpath realpath$DARWIN_EXTSN
 lseek pread fstat fcntl poll bsearch qsort lab_compare_done getopt_long
-socket connect getaddrinfo freeaddrinfo
 wcslen wmemchr wmemcmp wmemcpy wmemset mbstowcs wcstombs
 wcscpy wcsncpy wcscmp wcsncmp wcscoll wcscoll_l wcschr wcsrchr
 clock clock_gettime clock_gettime_nsec_np clock_getres mach_timebase_info mach_absolute_time mach_continuous_time
@@ -409,6 +409,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
     if name == 'freeaddrinfo':
         require(a == 0, 'unknown address list')
         return 0
+    if name in STREAM_CALLS:
+        return system.fail(47 if name == 'socketpair' else 9)
     if name == '_dyld_find_unwind_sections':
         for img in getattr(vm.image, 'images', [vm.image]):
             if any(s.address <= a < s.address + s.size for s in img.segments):
@@ -444,6 +446,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
                 result = events & (1 if fd == 0 else 4)
             elif stream is None:
                 result = 0x20  # POLLNVAL
+            elif isinstance(stream, Endpoint):
+                result = stream.ready(events)
             elif hasattr(stream, 'writer'):
                 if stream.peer.closed:
                     result = 8 if stream.writer else 0x10  # POLLERR or POLLHUP
@@ -458,7 +462,10 @@ def call(system, name, a, b, c, d, e, f, g, h):
             system.put(p+6, 'H', result)
             ready += int(bool(result))
         if not ready and c & 0xffffffff:
-            raise NotImplementedError('blocking poll on guest descriptors')
+            if not getattr(system, 'loopback', None):
+                raise NotImplementedError('blocking poll on guest descriptors')
+            ms = ct.c_int32(c).value
+            system.threads.pause('poll', a, b, time.monotonic()+ms/1000 if ms >= 0 else None)
         return ready
     if name == 'fcntl':
         if a not in (0, 1, 2) and a not in system.fds and a not in system.dir_fds:
@@ -476,6 +483,12 @@ def call(system, name, a, b, c, d, e, f, g, h):
                 return pipe.flags
             if b == 4:
                 pipe.flags = int(pipe.writer) | (system.get(vm.uc.reg_read(SP), 'I') & 4)
+                return 0
+        if isinstance(system.fds.get(a), Endpoint):
+            if b == 3:
+                return system.fds[a].flags
+            if b == 4:
+                system.fds[a].flags = 2 | (system.get(vm.uc.reg_read(SP), 'I') & 4)
                 return 0
         if b == 3 and isinstance(system.fds.get(a), MemoryFile):
             return system.fds[a].flags
@@ -803,8 +816,18 @@ def call(system, name, a, b, c, d, e, f, g, h):
         system.fds[fd] = system.streams[a][0]
         system.stream_fds[a] = fd
         return fd
+    if name == 'ungetc':
+        if (a & 0xffffffff) == 0xffffffff or b not in system.streams or b in system.pushback:
+            return -1
+        if not system.stream(b).readable():
+            return -1
+        system.pushback[b] = bytes([a & 255])
+        system.streams[b][3] = False
+        return a & 255
     if name in ('getc', 'fgetc'):
-        raw = system.stream(a).read(1)
+        raw = system.read_bytes(a, 1)
+        if not raw:
+            system.streams[a][3] = True
         return raw[0] if raw else -1
     if name in ('printf', 'vprintf', 'puts', 'putchar', 'vfprintf'):
         if name == 'vfprintf':

@@ -138,6 +138,19 @@ class ModuleTests(unittest.TestCase):
                 self.assertEqual(runner.main(['run', *part, *extra, str(self.app)]), 125)
                 self.assertRegex(log.getvalue(), 'PNG|outputs must be separate')
 
+    def test_standard_input_limits_and_output_conflicts(self):
+        import contextlib
+        import io
+        import runner
+        source = self.app.parent/'data.json'
+        for n, args, message in (((1 << 20)+1, [], 'standard input exceeds'),
+                                 (2, ['--report', str(source)], 'outputs must be separate')):
+            source.write_bytes(bytes(n))
+            with self.subTest(n=n), contextlib.redirect_stderr(io.StringIO()) as log:
+                self.assertEqual(runner.main(['run', '--stdin-file', str(source), *args, str(self.app)]), 125)
+                self.assertIn(message, log.getvalue())
+                self.assertEqual(source.read_bytes(), bytes(n))
+
     def test_opt_in_libraries_and_modules(self):
         plugin = 'Frameworks/Plugin.dylib'
         module = 'Resources/Extension.so'
@@ -359,6 +372,117 @@ class GuestServices(unittest.TestCase):
         self.assertEqual(call('mprotect', base, 16384, 3), 0)
         self.assertEqual(call('mprotect', base, 16384, 5), -1)
         self.assertFalse(system.jit_ranges)
+
+    def test_loopback_ipc_and_refused_external_addresses(self):
+        from local_streams import Loopback, LOCAL, ANY, sockaddr
+        vm, p, call = self.vm, self.proc, self.invoke
+        p.loopback = Loopback(p)
+        server, client = call('socket', 2, 1, 0), call('socket', 2, 1, 6)
+        self.assertEqual(call('bind', server, vm.bytes(sockaddr(ANY, 0)), 16), 0)
+        p.put(RIGHT, 'I', 16)
+        self.assertEqual(call('getsockname', server, LEFT, RIGHT), 0)
+        port = struct.unpack('!H', vm.uc.mem_read(LEFT+2, 2))[0]
+        self.assertGreaterEqual(port, 49152)
+        self.assertEqual(call('listen', server, 2), 0)
+        self.assertEqual(call('connect', client, LEFT, 16), -1)  # wildcard is bind-only
+        public = vm.bytes(sockaddr(bytes([192, 0, 2, 1]), port))
+        self.assertEqual(call('bind', client, public, 16), -1)
+        self.assertEqual(call('connect', client, public, 16), -1)
+        self.assertEqual(call('getaddrinfo', vm.bytes(b'test.invalid\0'), 0, 0, RIGHT), 8)
+        self.assertEqual(p.get(RIGHT), 0)
+        self.assertEqual(p.loopback.stats()['denied'], 4)
+        self.assertEqual(call('getaddrinfo', vm.bytes(b'localhost\0'), vm.bytes(str(port).encode()+b'\0'),
+                              0, RIGHT), 0)
+        info = p.get(RIGHT)
+        self.assertEqual(vm.uc.mem_read(p.get(info+32), 16), sockaddr(LOCAL, port))
+        self.assertEqual(call('connect', client, p.get(info+32), 16), 0)
+        self.assertEqual(call('freeaddrinfo', info), 0)
+        self.assertNotIn(info, p.live)
+        p.put(LEFT, 'iHH', server, 1, 0)
+        self.assertEqual(call('poll', LEFT, 1, 0), 1)
+        child = call('accept', server, 0, 0)
+        self.assertGreater(child, client)
+        self.assertEqual(call('poll', LEFT, 1, 0), 0)
+        text = vm.bytes(b'stream')
+        self.assertEqual(call('send', client, text, 6, 0), 6)
+        self.assertEqual(call('recv', child, RIGHT, 4, 2), 4)
+        self.assertEqual(bytes(vm.uc.mem_read(RIGHT, 4)), b'stre')
+        self.assertEqual(call('read', child, RIGHT, 6), 6)
+        self.assertEqual(bytes(vm.uc.mem_read(RIGHT, 6)), b'stream')
+        self.assertEqual(call('shutdown', client, 1), 0)
+        self.assertEqual(call('read', child, RIGHT, 1), 0)
+        self.assertEqual(call('write', child, text, 3), 3)
+        self.assertEqual(call('recv', client, RIGHT, 3, 0), 3)
+        for fd in (client, child, server):
+            self.assertEqual(call('close', fd), 0)
+        self.assertEqual(p.loopback.stats(), dict(connected=1, accepted=1, bytes=9, denied=4, sockets=0))
+
+    def test_guest_stream_sleep_resume_timeout_and_descriptor_reuse(self):
+        from local_streams import Loopback
+        vm, p, call = self.vm, self.proc, self.invoke
+        p.loopback = Loopback(p)
+        t = p.threads.current
+        p.threads.pause = lambda *args: setattr(t, 'wait', args)
+        p.threads.ready = []
+        self.assertEqual(call('socketpair', 1, 1, 0, LEFT), 0)
+        a, b = struct.unpack('<ii', vm.uc.mem_read(LEFT, 8))
+        self.assertEqual(call('recv', a, RIGHT, 3, 0x80), -1)
+        self.assertEqual(p.get(p.errno, 'I'), 35)
+        self.assertEqual(call('recv', a, RIGHT, 3), 0)
+        self.assertEqual(t.wait[0], 'stream')
+        self.assertEqual(call('write', b, vm.bytes(b'xyz'), 3), 3)
+        p.loopback.resume(t, 0)
+        self.assertEqual(t.resume_value, 3)
+        self.assertEqual(bytes(vm.uc.mem_read(RIGHT, 3)), b'xyz')
+        self.assertEqual(p.threads.ready.pop(), t)
+        timeout = vm.bytes(struct.pack('<qi4x', 0, 100))
+        self.assertEqual(call('setsockopt', a, 0xffff, 0x1006, timeout, 16), 0)
+        call('read', a, RIGHT, 1)
+        self.assertGreater(p.loopback.resume(t, 0), 0)
+        p.loopback.resume(t, float('inf'))
+        self.assertEqual(t.resume_value, (1 << 64)-1)
+        self.assertEqual(p.get(t.errno, 'I'), 35)
+        self.assertEqual(p.threads.ready.pop(), t)
+        call('read', a, RIGHT, 1)
+        self.assertEqual(call('close', a), 0)
+        self.assertEqual(call('socket', 2, 1, 0), a)
+        p.loopback.resume(t, 0)
+        self.assertEqual(p.get(t.errno, 'I'), 9)
+        self.assertEqual(call('send', b, LEFT, 1, 0), -1)
+        self.assertEqual(p.get(t.errno, 'I'), 32)
+        self.assertEqual(call('recv', b, LEFT, 1, 0), 0)
+
+    def test_standard_input_shares_offset_and_one_byte_of_pushback(self):
+        vm, p, call = self.vm, self.proc, self.invoke
+        p.stdin, p.stderr = LEFT+64, LEFT+128
+        p.feed_stdin(b'abcdef\n')
+        self.assertEqual(call('getc', p.stdin), ord('a'))
+        self.assertEqual(call('ungetc', ord('z'), p.stdin), ord('z'))
+        self.assertEqual(call('ungetc', ord('y'), p.stdin), -1)
+        self.assertEqual(call('ftell', p.stdin), 0)
+        self.assertEqual(call('fread', RIGHT, 1, 2, p.stdin), 2)
+        self.assertEqual(vm.uc.mem_read(RIGHT, 2), b'zb')
+        self.assertEqual(call('read', 0, RIGHT, 2), 2)
+        self.assertEqual(vm.uc.mem_read(RIGHT, 2), b'cd')
+        self.assertEqual(vm.syscall(3, 0, RIGHT, 2, 0), (2, 0))
+        self.assertEqual(vm.uc.mem_read(RIGHT, 2), b'ef')
+        self.assertEqual(call('fgetc', p.stdin), 10)
+        self.assertEqual(call('fgetc', p.stdin), -1)
+        self.assertEqual(call('feof', p.stdin), 1)
+        self.assertEqual(call('ungetc', -1, p.stdin), -1)
+        self.assertEqual(call('ungetc', 10, p.stdin), 10)
+        self.assertEqual(call('feof', p.stdin), 0)
+        self.assertEqual(call('rewind', p.stdin), 0)
+        self.assertEqual(call('getc', p.stdin), ord('a'))
+
+    def test_guest_console_byte_and_wide_output(self):
+        vm, p, call = self.vm, self.proc, self.invoke
+        vm.stdout_file, vm.stdout = LEFT+64, bytearray()
+        self.assertEqual(call('putc', 321, vm.stdout_file), 65)
+        self.assertEqual(call('fputwc', 0x4e2d, vm.stdout_file), 0x4e2d)
+        self.assertEqual(call('fputwc', 0xd800, vm.stdout_file), 0xffffffff)
+        self.assertEqual(p.get(p.errno, 'I'), 92)
+        self.assertEqual(vm.stdout, 'A\u4e2d'.encode())
 
     def test_guest_pipe_poll_close_and_eof(self):
         p, vm, call = self.proc, self.vm, self.invoke

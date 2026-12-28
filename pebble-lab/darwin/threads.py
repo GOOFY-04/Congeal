@@ -884,6 +884,19 @@ class Threads:
                             self._wake_condition(item, 60)  # Darwin ETIMEDOUT
                         else:
                             sleeps.append(item.wait[3])
+                    if item.wait[:1] == ('stream',):
+                        expiry = self.vm.extension.loopback.resume(item, now)
+                        if expiry is not None:
+                            sleeps.append(expiry)
+                    if item.wait[:1] == ('poll',):
+                        _, address, count, expiry = item.wait
+                        ready = self.vm.extension.call('poll', address, count, 0, 0, 0, 0, 0, 0)
+                        if ready or (expiry is not None and now >= expiry):
+                            item.resume_value = ready
+                            item.wait = ()
+                            self.ready.append(item)
+                        elif expiry is not None:
+                            sleeps.append(expiry)
                     if item.wait[:1] == ('sleep',):
                         if now >= item.wait[1]:
                             item.wait = ()

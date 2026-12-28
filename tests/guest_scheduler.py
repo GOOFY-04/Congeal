@@ -28,7 +28,7 @@ class SchedulerGuest(Guest):
     def __init__(self, timed=True, fast=True, native=False, resources=False, *, cpu_model=None):
         super().__init__(fast, timed=timed, native=native, resources=resources, cpu_model=cpu_model, symbols=(
             '_dyld_register_func_for_add_image', 'lab_image_added',
-            'probe', 'usleep', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
+            'probe', 'usleep', 'poll', 'recv', 'accept', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
             'sin', 'sinf', 'pow', 'powf', 'ldexp', 'ldexpf', '__sincos_stret', '__sincosf_stret',
             'pthread_mutex_lock', 'pthread_mutex_unlock', 'pthread_mutex_trylock',
             'os_unfair_lock_lock', 'os_unfair_lock_unlock', 'os_unfair_lock_trylock',
@@ -789,6 +789,31 @@ class SchedulerTests(unittest.TestCase):
         queues.finished(queues.work.popleft())
         self.assertFalse(state['active'])
         self.assertEqual(queues.vm.objects[p][2], 1)
+
+    def test_guest_loopback_poll_and_receive_resume_on_timeout(self):
+        from local_streams import Loopback
+        from swift_abi import SwiftABI
+        for native in (False, True):
+            vm = SchedulerGuest(native=native)
+            proc = vm.extension
+            proc.put = SwiftABI.put.__get__(vm)
+            vm.scheduler.current.errno = RIGHT+256
+            proc.loopback = Loopback(proc)
+            self.assertEqual(proc.call('socketpair', 1, 1, 0, LEFT, 0, 0, 0, 0), 0)
+            fd = proc.get(LEFT, 'I')
+            proc.put(LEFT, 'iHH', fd, 1, 0xffff)
+            vm.uc.reg_write_batch([(X0, LEFT), (X0+1, 1), (X0+2, 3), (LR, RETURN)])
+            vm.scheduler.run(vm.stubs['_poll'], RETURN, 1_000_000)
+            self.assertEqual(vm.uc.reg_read(X0), 0)
+            self.assertEqual(proc.get(LEFT+6, 'H'), 0)
+            proc.put(LEFT+64, 'qi4x', 0, 3000)
+            self.assertEqual(proc.call('setsockopt', fd, 0xffff, 0x1006, LEFT+64, 16, 0, 0, 0), 0)
+            vm.uc.reg_write_batch([(X0, fd), (X0+1, RIGHT), (X0+2, 8), (X0+3, 0), (LR, RETURN)])
+            vm.scheduler.run(vm.stubs['_recv'], RETURN, 1_000_000)
+            self.assertEqual(vm.uc.reg_read(X0), (1 << 64)-1)
+            self.assertEqual(proc.get(proc.errno, 'I'), 35)
+            self.assertEqual((vm.events['poll'], vm.events['recv']), (1, 1))
+            self.assertFalse(vm.scheduler.current.wait)
 
     def test_dispatch_timebase_and_saturation(self):
         vm = SchedulerGuest()

@@ -16,6 +16,7 @@ from image import require
 from threads import Threads
 import clocks
 import posix_abi
+import local_streams
 import dyld_images
 import directories
 import corefoundation
@@ -167,7 +168,7 @@ class LibSystem:
         objc_unsafeClaimAutoreleasedReturnValue objc_opt_new objc_alloc_init objc_opt_respondsToSelector
         stat lstat mkdir chdir fopen fopen$DARWIN_EXTSN fclose fread fwrite fseek ftell fseeko ftello rewind
         _availability_version_check __assert_rtn
-        feof ferror fputs fputc fflush remove rename unlink fsync ftruncate
+        feof ferror fputs putc fputc fputwc fflush remove rename unlink fsync ftruncate
         vsnprintf snprintf snprintf_l vsnprintf_l sprintf __sprintf_chk fprintf NSLog
         localtime localtime_r gmtime gmtime_r strftime strftime_l mktime sysctl sysctlbyname popen system strerror strerror_r
         pthread_jit_write_protect_np sys_icache_invalidate
@@ -223,8 +224,10 @@ class LibSystem:
                     break
                 parent = posixpath.dirname(parent)
         self.streams = {}
+        self.pushback = {}
         self.paths = []
         self.fds = {}
+        self.loopback = None
         self.dir_fds, self.dir_streams, self.inodes = {}, {}, {}
         self.bulk_cursors = {}
         self.nofile = (256, 4096)  # (soft, hard), guest descriptors only
@@ -336,6 +339,7 @@ class LibSystem:
         for stream, *_ in self.streams.values():
             stream.close()
         self.streams.clear()
+        self.pushback.clear()
         for stream in self.fds.values():
             stream.close()
         self.fds.clear()
@@ -546,6 +550,18 @@ class LibSystem:
             return self.vm.stderr
         return self.streams[p][0]
 
+    def read_bytes(self, p, count):
+        stream = self.stream(p)
+        if count and p in self.pushback:
+            return self.pushback.pop(p) + stream.read(count-1)
+        return stream.read(count)
+
+    def feed_stdin(self, data):
+        # The FILE pointer, libc read and direct Darwin read must share a cursor.
+        self.pushback.pop(self.stdin, None)
+        stream = self.vm.stdin_stream = io.BytesIO(data)
+        self.streams[self.stdin] = [stream, False, '', False]
+
     def put_bytes(self, p, raw):
         stream = self.stream(p)
         if isinstance(stream, bytearray):
@@ -613,6 +629,9 @@ class LibSystem:
             return directories.call(self, name, a, b, c, d, e)
         if name in dyld_images.FUNCTIONS:
             return dyld_images.call(self, name, a, b, c)
+        if self.loopback and (name in local_streams.CALLS or
+                              (name in ('read', 'write') and self.loopback.endpoint(a))):
+            return self.loopback.call(name, a, b, c, 0 if name in ('read', 'write') else d, e, f, g, h)
         if name in posix_abi.FUNCTIONS:
             return posix_abi.call(self, name, a, b, c, d, e, f, g, h)
         vm = self.vm
@@ -987,11 +1006,14 @@ class LibSystem:
                 if fd == a:
                     del self.stream_fds[ptr]
                     self.streams.pop(ptr, None)
+                    self.pushback.pop(ptr, None)
             stream.close()
             if isinstance(stream, PipeEnd) and stream.writer:
                 stream.peer.deliver(self)
             return 0
         if name == 'read':
+            if a == 0 and hasattr(vm, 'stdin_stream'):
+                return vm.syscall(3, 0, b, c, 0)[0]
             if a not in self.fds:
                 return self.fail(9)
             require(c <= 64 << 20, 'oversized read')
@@ -1016,7 +1038,7 @@ class LibSystem:
                 write(b, raw)
             return len(raw)
         if name == 'fdopen':
-            if a not in self.fds or isinstance(self.fds[a], PipeEnd):
+            if a not in self.fds or isinstance(self.fds[a], (PipeEnd, local_streams.Endpoint)):
                 return self.fail(9, 0)
             mode = text(b).replace('b', '')
             if mode not in MODES or a in self.stream_fds.values():
@@ -1133,6 +1155,8 @@ class LibSystem:
                 return self.fail(12)
             if d != 0x1002 and e not in self.fds:
                 return self.fail(9)
+            if d != 0x1002 and isinstance(self.fds[e], local_streams.Endpoint):
+                return self.fail(19)
             if d != 0x1002 and isinstance(self.fds[e], MemoryFile):
                 if not self.fds[e].readable() or (d == 1 and c & 2):
                     return self.fail(13)
@@ -1298,6 +1322,7 @@ class LibSystem:
         if name == 'fclose':
             if a not in self.streams:
                 return self.fail(9)
+            self.pushback.pop(a, None)
             stream = self.streams.pop(a)[0]
             if a in self.stream_fds:
                 fd = self.stream_fds.pop(a)
@@ -1306,12 +1331,14 @@ class LibSystem:
             stream.close()
             return 0
         if name in ('ftell', 'ftello'):
-            return self.stream(a).tell()
+            return self.stream(a).tell() - int(a in self.pushback)
         if name in ('fseek', 'fseeko', 'rewind'):
             if name == 'rewind':
                 b = c = 0
             try:
-                self.stream(a).seek(b - (1 << 64) if b >> 63 else b, c)
+                offset = b - (1 << 64) if b >> 63 else b
+                self.stream(a).seek(offset-int(c == 1 and a in self.pushback), c)
+                self.pushback.pop(a, None)
             except (OSError, ValueError):
                 return self.fail(22)
             self.streams[a][3] = False
@@ -1337,13 +1364,19 @@ class LibSystem:
             stream = self.stream(d)
             if isinstance(stream, MemoryFile) and not stream.readable():
                 return self.fail(9, 0)
-            raw = stream.read(b * c)
+            raw = self.read_bytes(d, b*c)
             if raw:
                 write(a, raw)
             if len(raw) < b * c:
                 self.streams[d][3] = True
             return len(raw) // b
-        if name in ('fputs', 'fputc'):
+        if name == 'fputwc':
+            ch = a & 0xffffffff
+            if ch > 0x10ffff or 0xd800 <= ch <= 0xdfff:
+                return self.fail(92, 0xffffffff)
+            self.put_bytes(b, chr(ch).encode('utf-8'))
+            return ch
+        if name in ('fputs', 'fputc', 'putc'):
             self.put_bytes(b, text(a).encode() if name == 'fputs' else bytes([a & 255]))
             return 0 if name == 'fputs' else a & 255
         if name == 'getcwd':

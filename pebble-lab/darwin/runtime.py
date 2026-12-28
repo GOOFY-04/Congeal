@@ -963,6 +963,10 @@ class Darwin:
         if nr==20:return getattr(self.extension,'pid',os.getpid()),0
         if nr==3:
             if a!=0:return 0,9
+            if hasattr(self, 'stdin_stream'):
+                raw = self.extension.read_bytes(self.extension.stdin, min(c, 1 << 20))
+                if raw:self.uc.mem_write(b, raw)
+                return len(raw), 0
             size=min(c,len(self.stdin))
             if size:self.uc.mem_write(b,bytes(self.stdin[:size]));del self.stdin[:size]
             return size,0
