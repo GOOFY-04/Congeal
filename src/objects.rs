@@ -762,6 +762,20 @@ pub unsafe extern "C" fn rm_texture_with_depth(
     h: H, pixel: u32, width: u32, height: u32, usage: u32, storage: u32, levels: u32, layers: u32,
     kind: u32, samples: u32, depth: u32,
 ) -> *mut Handle {
+    rm_texture_swizzle(h, pixel, width, height, usage, storage, levels, layers, kind, samples, depth, 0x05040302)
+}
+
+fn swizzle_channels(packed: u32) -> Result<rt::TextureSwizzleChannels> {
+    let [r, g, b, a] = packed.to_le_bytes();
+    let channel = |value: u8| rt::TextureSwizzle::try_from(u32::from(value)).map_err(describe);
+    Ok(rt::TextureSwizzleChannels::new(channel(r)?, channel(g)?, channel(b)?, channel(a)?))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rm_texture_swizzle(
+    h: H, pixel: u32, width: u32, height: u32, usage: u32, storage: u32, levels: u32, layers: u32,
+    kind: u32, samples: u32, depth: u32, packed: u32,
+) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
         let mut desc = texture_desc(pixel, width, height, usage, storage, levels, layers, kind, samples)?;
@@ -773,6 +787,7 @@ pub unsafe extern "C" fn rm_texture_with_depth(
             return Err("non-volume texture requires depth one".into());
         }
         desc.depth = depth;
+        desc.swizzle = swizzle_channels(packed)?;
         let lease = texture_lease(&h.ctx, desc.pixel_format, desc.usage)?;
         let index = lease.as_ref().map(|l| l.ids[0]);
         let (t, managed) = if desc.storage_mode == rt::StorageMode::Managed {
@@ -815,6 +830,19 @@ pub unsafe extern "C" fn rm_buffer_texture(
 pub unsafe extern "C" fn rm_texture_view(
     h: H, pixel: u32, kind: u32, base_level: u32, level_count: u32, base_slice: u32, slice_count: u32,
 ) -> *mut Handle {
+    texture_view(h, pixel, kind, base_level, level_count, base_slice, slice_count, None)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_texture_view_swizzle(
+    h: H, pixel: u32, kind: u32, base_level: u32, level_count: u32, base_slice: u32, slice_count: u32,
+    channels: u32,
+) -> *mut Handle {
+    texture_view(h, pixel, kind, base_level, level_count, base_slice, slice_count, Some(channels))
+}
+unsafe fn texture_view(
+    h: H, pixel: u32, kind: u32, base_level: u32, level_count: u32, base_slice: u32, slice_count: u32,
+    channels: Option<u32>,
+) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
         let Object::Texture(parent, managed) = &h.obj else {
@@ -826,7 +854,12 @@ pub unsafe extern "C" fn rm_texture_view(
         let kind = kind.try_into().map_err(describe)?;
         let lease = texture_lease(&h.ctx, pixel, parent.descriptor().usage)?;
         let index = lease.as_ref().map(|l| l.ids[0]);
-        let t = parent.new_texture_view(pixel, kind, levels, slices, index).map_err(describe)?;
+        let t = if let Some(packed) = channels {
+            let swizzle = swizzle_channels(packed)?;
+            parent.new_texture_view_with_swizzle(pixel, kind, levels, slices, swizzle, index)
+        } else {
+            parent.new_texture_view(pixel, kind, levels, slices, index)
+        }.map_err(describe)?;
         let managed = managed.as_ref()
             .map(|m| m.view(base_level, level_count, base_slice, slice_count))
             .transpose()?;

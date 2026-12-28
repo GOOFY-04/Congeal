@@ -8,7 +8,40 @@ from types import SimpleNamespace
 from drawable_queue import Metal, MetalABI, Record, commit_for_wait
 
 
-def test(dll, gpu):
+def probe_swizzle(lib, check, own, device, queue, path):
+    lib.rm_pipeline_compute.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_uint32, ct.c_bool] + [ct.c_uint32]*3
+    lib.rm_pipeline_compute.restype = ct.c_void_p
+    data = path.read_bytes()
+    library = own(lib.rm_library(device, data, len(data), 0))
+    fn = own(lib.rm_function(library, b'probe_swizzle'))
+    pipeline = own(lib.rm_pipeline_compute(device, fn, 0, False, 0, 0, 0))
+    root = own(lib.rm_texture(device, 70, 4, 1, 1, 0, 1))
+    rgba = bytes(range(10, 26))
+    check(lib.rm_region(root, True, 0, 0, 0, 4, 1, 16, rgba, 16))
+    buf = own(lib.rm_buffer(device, 4096, 0, None))
+    choices = (0x05040302, 0x05020304, 0x01000202, 0x01040302)
+    for i, swizzle in enumerate(choices * 2):
+        if i < len(choices):
+            alias = own(lib.rm_texture_view_swizzle(root, 70, 2, 0, 1, 0, 1, swizzle))
+        else:
+            alias = own(lib.rm_texture_swizzle(device, 70, 4, 1, 1, 0, 1, 1, 2, 1, 1, swizzle))
+            check(lib.rm_region(alias, True, 0, 0, 0, 4, 1, 16, rgba, 16))
+        ct.memset(check(lib.rm_contents(buf)), 0xcd, 16)
+        records = (Record * 6)(Record(2), Record(11, 0, pipeline), Record(12, 0, buf),
+                               Record(15, 0, alias), Record(19), Record(4))
+        records[4].args[:6] = 1, 1, 1, 4, 1, 1
+        cmd = own(lib.rm_record(queue, records, 6))
+        check(commit_for_wait(lib, cmd))
+        check(lib.rm_wait(cmd, False))
+        pixels = ct.string_at(check(lib.rm_contents(buf)), 16)
+        expect = bytes((0, 255, *rgba[p:p+4])[c] for p in range(0, 16, 4)
+                       for c in swizzle.to_bytes(4, 'little'))
+        assert pixels == expect, (pixels, expect)
+    assert not lib.rm_texture_view_swizzle(root, 70, 2, 0, 1, 0, 1, 0x05040306)
+    print('PASS sampled texture and view swizzles, including BGRA, repeated red and alpha one')
+
+
+def test(dll, gpu, shader=None):
     metal = Metal(dll.resolve())
     check, lib = metal.checked, metal.lib
     with ExitStack() as stack:
@@ -26,6 +59,8 @@ def test(dll, gpu):
         profile = abi.supports_family(device, 1004)
         assert not abi.supports_family(device, 1005)
         queue = own(lib.rm_object(device, 1, 8))
+        if shader:
+            probe_swizzle(lib, check, own, device, queue, shader)
         tex = own(lib.rm_texture_with_depth(device, 70, 16, 16, 1, 2, 2, 1, 7, 1, 8))
         size = 4096
         src = own(lib.rm_buffer(device, size, 0, None))
@@ -54,5 +89,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', type=Path, required=True)
     parser.add_argument('--gpu', default='4060')
+    parser.add_argument('--swizzle', type=Path, help='compiled tests/swizzle.metal library')
     options = parser.parse_args()
-    test(options.backend, options.gpu)
+    test(options.backend, options.gpu, options.swizzle)

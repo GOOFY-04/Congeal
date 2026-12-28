@@ -33,7 +33,7 @@ OPTION_FIELDS = {'cpuCacheMode': (0, 15), 'storageMode': (4, 15), 'hazardTrackin
 STORAGE_SOURCES = ('default', 'storageMode', 'resourceOptions')
 TEX_2D = 'texture2DDescriptorWithPixelFormat:width:height:mipmapped:'
 TEX_CUBE = 'textureCubeDescriptorWithPixelFormat:size:mipmapped:'
-TEXTURE_DEFAULTS = dict(pixelFormat=70, width=1, height=1, depth=1, mipmapLevelCount=1,
+TEXTURE_DEFAULTS = dict(swizzle=0x05040302, pixelFormat=70, width=1, height=1, depth=1, mipmapLevelCount=1,
                         sampleCount=1, arrayLength=1, textureType=2, storageMode=0, usage=1,
                         cpuCacheMode=0, hazardTrackingMode=0, allowGPUOptimizedContents=1)
 TEXTURE_SETTERS = {
@@ -513,6 +513,8 @@ class MetalABI:
         for name, result, args in (
             ('texture_with_samples', P, [P]+[U]*9),
             ('texture_with_depth', P, [P]+[U]*10),
+            ('texture_view_swizzle', P, [P]+[U]*7),
+            ('texture_swizzle', P, [P]+[U]*11),
             ('texture_requirements_with_samples', B, [P]+[U]*9+[ct.POINTER(Q)]),
             ('heap_texture_with_samples', P, [P,Q]+[U]*8),
         ):
@@ -880,6 +882,10 @@ class MetalABI:
         kind=desc.get('textureType',2)
         samples = desc.get('sampleCount', 1)
         depth = desc.get('depth', 1)
+        swizzle = desc.get('swizzle', 0x05040302)
+        if swizzle != 0x05040302:
+            require(not linear and not placement and requirements is None and
+                    hasattr(self.lib, 'rm_texture_swizzle'), 'unsupported swizzled texture backing')
         if kind == 7:
             require(not linear and not placement and requirements is None and desc['storageMode'] != 1
                     and 1 <= depth <= 2048 and max(w, h) <= 2048, 'unsupported volume texture')
@@ -945,6 +951,8 @@ class MetalABI:
                 handle = vm.metal.checked(self.lib.rm_heap_texture_with_samples(*heap_args, samples))
             else:
                 handle = vm.metal.checked(self.lib.rm_heap_texture(*heap_args))
+        elif swizzle != 0x05040302:
+            handle = vm.metal.checked(self.lib.rm_texture_swizzle(*args, layers, kind, samples, depth, swizzle))
         elif kind == 7:
             handle = vm.metal.checked(self.lib.rm_texture_with_depth(*args, layers, kind, samples, depth))
         elif samples > 1:
@@ -972,7 +980,7 @@ class MetalABI:
             vm.metal.destroy(handle)
             raise
 
-    def _texture_view(self, parent, pixel, kind, level, levels, layer, layers):
+    def _texture_view(self, parent, pixel, kind, level, levels, layer, layers, swizzle=None):
         vm = self.vm
         src = vm.handle(parent, 'MTLTexture')
         require(parent in self.textures, 'invalid texture view parent')
@@ -990,8 +998,14 @@ class MetalABI:
                     width=max(1, src['width'] >> level), height=max(1, src['height'] >> level),
                     arrayLength=layers // 6 if kind in (5, 6) else layers,
                     parentTexture=parent, parentRelativeLevel=level, parentRelativeSlice=layer)
-        handle = vm.metal.checked(self.lib.rm_texture_view(
-            self.textures[parent], pixel, kind, level, levels, layer, layers))
+        args = (self.textures[parent], pixel, kind, level, levels, layer, layers)
+        if swizzle is None:
+            handle = vm.metal.checked(self.lib.rm_texture_view(*args))
+        else:
+            require(hasattr(self.lib, 'rm_texture_view_swizzle'), 'swizzle requires a newer backend')
+            require(all(c <= 5 for c in swizzle.to_bytes(4, 'little')), 'invalid texture swizzle')
+            desc['swizzle'] = swizzle
+            handle = vm.metal.checked(self.lib.rm_texture_view_swizzle(*args, swizzle))
         try:
             ptr = vm.obj('MTLTexture', desc)
             self.devices[ptr] = vm.ref(src['device'], 1)
@@ -1589,6 +1603,11 @@ class MetalABI:
                 p = vm.objc.alloc_instance(vm.objc.cls(kind))
                 vm.objects[p][1] = value.copy()
                 return p
+            if op == 'setSwizzle:':
+                swizzle = args[0] & 0xffffffff
+                require(all(c <= 5 for c in swizzle.to_bytes(4, 'little')), 'invalid texture swizzle')
+                value['swizzle'] = swizzle
+                return 0
             if op == 'setResourceOptions:':
                 require(value is not None, 'uninitialized texture descriptor')
                 set_options(value, args[0])
@@ -1613,6 +1632,11 @@ class MetalABI:
             if op in value and op != '_storageSource':
                 return value[op]
         if kind == 'MTLTexture':
+            if op == 'newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:':
+                # A pair of NSRanges consumes x4..x7. Darwin packs the four
+                # one-byte channel enums in the next stack argument.
+                packed, = struct.unpack('<I', vm.uc.mem_read(vm.uc.reg_read(SP), 4))
+                return self._texture_view(receiver, *args[:6], swizzle=packed)
             if op == 'newTextureViewWithPixelFormat:textureType:levels:slices:':
                 return self._texture_view(receiver, *args[:6])
             if op == 'newTextureViewWithPixelFormat:':

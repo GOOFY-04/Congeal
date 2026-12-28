@@ -143,6 +143,7 @@ class EncoderABI:
         self.frame = None
         self.last_view = 0
         self.presented = 0
+        self.last_present_times = {}
         self.submissions=0
         self.vulkan_submissions=0
         self.backend_seconds=0.0
@@ -503,6 +504,9 @@ class EncoderABI:
             resolves.append(rec)
             outputs.add(destination)
         require(len(dimensions)==1, 'attachment dimensions differ')
+        width, height = next(iter(dimensions))
+        require(desc.get('renderTargetWidth', 0) in (0, width) and
+                desc.get('renderTargetHeight', 0) in (0, height), 'unsupported render target extent')
         require(len(samples)==1, 'attachment sample counts differ')
         # Complete validation first. A failed descriptor must not leave prefix
         # records or retained resources on a reusable command buffer.
@@ -1362,6 +1366,11 @@ class EncoderABI:
                      presented=self.presented + 1, passes=passes,
                      clearColor=self._target_clear(records, vm.metal_abi.textures[target]))
         view = display.get('view', 0)
+        duration = state.get('minimumDuration', 0)
+        if duration and view in self.last_present_times:
+            wait = self.last_present_times[view] + duration - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
         if self.present_gpu:
             output = self.present_gpu(vm, desc, vm.metal_abi.textures[target])
             if output is not None:
@@ -1409,6 +1418,7 @@ class EncoderABI:
             require(raw is None and frame.get('swapchain'), 'unpresented drawable')
         self.frame, self.last, self.last_view = raw, frame, view
         self.presented += 1
+        self.last_present_times[view] = time.monotonic()
         frame['status'] = 4
         vm.trace.append('CAMetalDrawable presented %dx%d' % (frame['width'], frame['height']))
         if self.on_present:
@@ -1479,6 +1489,12 @@ class EncoderABI:
             return self.vm.autorelease(ptr) if op=='renderPassDescriptor' else ptr
         if kind == PASS and op == 'init' and not value:
             return self._pass(p)
+        if kind == PASS and value and op in ('renderTargetWidth', 'renderTargetHeight'):
+            return value.get(op, 0)
+        if kind == PASS and value and op in ('setRenderTargetWidth:', 'setRenderTargetHeight:'):
+            require(0 <= args[0] <= 8192, 'invalid render target extent')
+            value[op[3].lower()+op[4:-1]] = args[0]
+            return 0
         if kind == PASS and value and op == 'renderTargetArrayLength':
             return value.get('renderTargetArrayLength', 1)
         if kind == PASS and value and op == 'setRenderTargetArrayLength:':
@@ -1594,12 +1610,15 @@ class EncoderABI:
                 return 0
             if op == 'renderCommandEncoderWithDescriptor:':
                 return self._begin(p, value, args[0])
-            if op == 'presentDrawable:':
+            if op in ('presentDrawable:', 'presentDrawable:afterMinimumDuration:'):
+                duration = self.vm.kit._doubles(1)[0] if op.endswith('Duration:') else 0
+                require(math.isfinite(duration) and 0 <= duration <= 1, 'unsupported minimum duration')
                 target = self.vm.handle(args[0], DRAWABLE)['texture']
                 require(not value['present'] and not value['status'] and not value['encoder']
                         and target in value['targets'], 'drawable is not a completed target')
                 self._hold(p, args[0])
                 value['present'] = args[0]
+                value['minimumDuration'] = duration
                 return 0
             if op == 'commit':
                 return self._submit(p, value)

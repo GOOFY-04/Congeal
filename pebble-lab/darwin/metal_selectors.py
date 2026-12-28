@@ -20,8 +20,9 @@ FILE_LOADERS = frozenset("""
 
 METHODS = {
     'MTLTextureDescriptor': {'init', 'resourceOptions', 'setResourceOptions:', 'copy', 'copyWithZone:',
-                             *TEXTURE_DEFAULTS, *TEXTURE_SETTERS},
-    PASS: {'init', 'renderTargetArrayLength', 'setRenderTargetArrayLength:'},
+                             'setSwizzle:', *TEXTURE_DEFAULTS, *TEXTURE_SETTERS},
+    PASS: {'init', 'renderTargetArrayLength', 'setRenderTargetArrayLength:',
+           'renderTargetWidth', 'renderTargetHeight', 'setRenderTargetWidth:', 'setRenderTargetHeight:'},
     COLOR + 'Array': {'objectAtIndexedSubscript:'},
     'MTLDevice': ZERO_QUERIES.union("""
         name registryID supportsTextureSampleCount: maxBufferLength recommendedMaxWorkingSetSize
@@ -54,7 +55,7 @@ METHODS = {
         encodeSignalEvent:value: encodeWaitForEvent:value: computeCommandEncoder
         computeCommandEncoderWithDispatchType: computeCommandEncoderWithDescriptor:
         blitCommandEncoder renderCommandEncoderWithDescriptor:
-        addScheduledHandler: addCompletedHandler: presentDrawable: commit
+        addScheduledHandler: addCompletedHandler: presentDrawable: presentDrawable:afterMinimumDuration: commit
         waitUntilScheduled waitUntilCompleted status
     """.split()),
     COMPUTE: set("""
@@ -93,6 +94,7 @@ METHODS = {
         allocatedSize
         resourceOptions cpuCacheMode storageMode hazardTrackingMode buffer bufferOffset
         bufferBytesPerRow parentTexture parentRelativeLevel parentRelativeSlice arrayLength
+        swizzle newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:
         textureType newTextureViewWithPixelFormat: newTextureViewWithPixelFormat:textureType:levels:slices:
         replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:
         getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:

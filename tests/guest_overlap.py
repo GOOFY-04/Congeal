@@ -211,6 +211,31 @@ class Scheduled(unittest.TestCase):
                 self.assertIsNone(enc._present_queue)
                 self.assertEqual((enc.presented, enc.readback_frames), (1, 1))
 
+    def test_minimum_duration_applies_per_view(self):
+        from unittest.mock import patch
+        vm, state, _ = prepared(True)
+        enc = vm.encoder
+        enc.overlap_present = False
+        vm.objects[201] = ['MTLTexture', dict(width=1, height=1, pixelFormat=80), 1]
+        vm.objects[202] = ['CAMetalDrawable', dict(texture=201, view=80), 1]
+        vm.metal_abi.textures = {201: 404}
+        vm.metal_abi.blit_status = 4
+        vm.metal_abi.blit_readback = lambda *args, **kwargs: b'BGRA'
+        op = 'presentDrawable:afterMinimumDuration:'
+        for invalid in (-1, float('nan'), float('inf')):
+            vm.kit = SimpleNamespace(_doubles=lambda n: (invalid,))
+            with self.assertRaisesRegex(ValueError, 'minimum duration'):
+                enc.send(COMMAND, op, (202,))
+        vm.kit = SimpleNamespace(_doubles=lambda n: (0.025,))
+        enc.send(COMMAND, op, (202,))
+        self.assertEqual(state['present'], 202)
+        state.update(status=4, scheduled=[], completed=[])
+        enc.last_present_times = {80: 20, 81: 100}
+        with patch('encoder_abi.time.monotonic', return_value=20.01), patch('encoder_abi.time.sleep') as sleep:
+            enc._present(202, state)
+            self.assertAlmostEqual(sleep.call_args[0][0], 0.015)
+        self.assertEqual(enc.last_present_times, {80: 20.01, 81: 100})
+
     def test_later_empty_handler_consumes_only_a_live_completed_writer(self):
         vm, state, log = prepared(True)
         enc = vm.encoder

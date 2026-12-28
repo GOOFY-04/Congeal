@@ -120,6 +120,9 @@ RMHandle *rm_private_heap(RMRef, uint64_t size);
 RMHandle *rm_heap_buffer(RMRef heap, uint64_t offset, uint64_t length);
 RMHandle *rm_heap_texture(RMRef heap, uint64_t offset, uint32_t pixel, uint32_t width,
                           uint32_t height, uint32_t usage, uint32_t levels, uint32_t layers, uint32_t kind);
+RMHandle *rm_texture_swizzle(RMRef device, uint32_t pixel, uint32_t width, uint32_t height,
+                            uint32_t usage, uint32_t storage, uint32_t levels, uint32_t layers,
+                            uint32_t kind, uint32_t samples, uint32_t depth, uint32_t channels);
 RMHandle *rm_texture_with_depth(RMRef device, uint32_t pixel, uint32_t width, uint32_t height,
                                 uint32_t usage, uint32_t storage, uint32_t levels, uint32_t layers,
                                 uint32_t kind, uint32_t samples, uint32_t depth);
@@ -129,6 +132,10 @@ uint64_t rm_linear_texture_alignment(RMRef device, uint32_t pixel);
 RMHandle *rm_buffer_texture(RMRef buffer, uint32_t pixel, uint32_t width, uint32_t height,
                             uint32_t usage, uint64_t offset, uint64_t pitch);
 // Ranges are relative to the immediate parent. Cube slices count individual faces.
+// Component sources packed from least to most significant byte in R,G,B,A order.
+RMHandle *rm_texture_view_swizzle(RMRef texture, uint32_t pixel, uint32_t kind,
+                                  uint32_t base_level, uint32_t level_count,
+                                  uint32_t base_slice, uint32_t slice_count, uint32_t channels);
 RMHandle *rm_texture_view(RMRef texture, uint32_t pixel, uint32_t kind,
                           uint32_t base_level, uint32_t level_count,
                           uint32_t base_slice, uint32_t slice_count);
