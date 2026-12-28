@@ -182,6 +182,100 @@ void HELPER(congeal_exit_request)(void *p, void *pc)
         (base/name).write_text(text, encoding='utf-8', newline='\n')
 
 
+def permission_updates(root):
+    """Change guest JIT permissions with a single memory listener transaction."""
+    execution = root/'qemu/exec.c'
+    memory = root/'qemu/softmmu/memory.c'
+    e = read(execution, 'cd1217667dec694f6a2f4466ee7d5415475b38744f3b389167eb9c4bd1afb215')
+    m = read(memory, '7515f142c56d8cea782f6259933b5eb3e390270c74e78d4f4f655982264e24cc')
+    declare = 'MemoryRegionSection *congeal_jit_section_aarch64(FlatView *fv, MemoryRegion *mr)'
+    # A page-aligned RAM range is registered as a single multipage
+    # section. Never infer section numbers from flat range indices.
+    e += '\n' + declare + '''
+{
+    struct uc_struct *uc = mr->uc;
+    AddressSpaceDispatch *d = flatview_to_dispatch(fv);
+    if (!d || d->uc != uc || (mr->addr & ~TARGET_PAGE_MASK) ||
+        int128_gethi(mr->size) || !int128_getlo(mr->size) ||
+        (int128_getlo(mr->size) & ~TARGET_PAGE_MASK))
+        return NULL;
+    MemoryRegionSection *s = phys_page_find(d, mr->addr);
+    if (s->mr != mr || s->fv != fv || s->offset_within_region ||
+        s->offset_within_address_space != mr->addr ||
+        !int128_eq(s->size, mr->size) || s->readonly != mr->readonly)
+        return NULL;
+    return s;
+}
+'''
+    m += '\n' + declare + ';\n' + '''
+/* One host call on the cooperative emulator thread. The ranges come
+ * exclusively from the launcher's MAP_JIT registry. Nothing is kept
+ * across calls. Preflight all ranges, then notify listeners once. */
+UNICORN_EXPORT
+int congeal_jit_ranges_v1(struct uc_struct *uc, const uint64_t *pairs,
+                           uint32_t count, int writable)
+{
+    FlatRange *ranges[256];
+    MemoryRegionSection *sections[256];
+    if (!uc || uc->arch != UC_ARCH_ARM64 || !uc->init_done || !uc->cpu ||
+        !pairs || !count || count > 256 || (unsigned)writable > 1 ||
+        uc->snapshot_level || uc->nested_level > 1 ||
+        uc->memory_region_update_pending || !uc->system_memory ||
+        uc->system_memory->readonly)
+        return 0;
+    AddressSpace *as = memory_region_to_address_space(uc->system_memory);
+    FlatView *fv = as ? address_space_to_flatview(as) : NULL;
+    if (!fv || fv->root != uc->system_memory)
+        return 0;
+    uint64_t pc = uc->get_pc(uc), end = 0;
+    uint32_t old = UC_PROT_READ | (writable ? UC_PROT_EXEC : UC_PROT_WRITE);
+    uint32_t mode = UC_PROT_READ | (writable ? UC_PROT_WRITE : UC_PROT_EXEC);
+    size_t pos = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t base = pairs[2*i], size = pairs[2*i+1];
+        if (!size || base < end || base > UINT64_MAX - size)
+            return 0;
+        end = base + size;
+        if (writable && base <= pc && pc < end)
+            return 0;
+        while (pos < fv->nr &&
+               int128_lt(fv->ranges[pos].addr.start, int128_make64(base)))
+            pos++;
+        if (pos == fv->nr)
+            return 0;
+        FlatRange *range = &fv->ranges[pos++];
+        MemoryRegion *mr = range->mr;
+        if (!mr || mr->uc != uc || !mr->enabled || !mr->ram || mr->subpage ||
+            !mr->ram_block || (mr->ram_block->flags & RAM_PREALLOC) ||
+            mr->container != uc->system_memory || !QTAILQ_EMPTY(&mr->subregions) ||
+            mr->addr != base || mr->perms != old || mr->readonly != writable ||
+            range->offset_in_region || range->readonly != mr->readonly ||
+            !int128_eq(range->addr.start, int128_make64(base)) ||
+            !int128_eq(range->addr.size, int128_make64(size)) ||
+            !int128_eq(mr->size, range->addr.size))
+            return 0;
+        ranges[i] = range;
+        sections[i] = congeal_jit_section_aarch64(fv, mr);
+        if (!sections[i])
+            return 0;
+    }
+    /* No topology change. Keep listener notifications and the TCG
+     * commit that clears cached translations of access permissions.
+     * The caller handles instruction cache invalidation separately. */
+    MEMORY_LISTENER_CALL_GLOBAL(uc, begin, Forward);
+    for (uint32_t i = 0; i < count; i++) {
+        MemoryRegion *mr = ranges[i]->mr;
+        mr->perms = mode;
+        mr->readonly = ranges[i]->readonly = sections[i]->readonly = !writable;
+    }
+    MEMORY_LISTENER_CALL_GLOBAL(uc, commit, Forward);
+    return 1;
+}
+'''
+    execution.write_text(e, encoding='utf-8', newline='\n')
+    memory.write_text(m, encoding='utf-8', newline='\n')
+
+
 def data_pages(root):
     """Let the existing JIT cache plain writable, non-executable RAM."""
     source = root/'qemu/accel/tcg/cputlb.c'
@@ -1268,6 +1362,7 @@ static bool congeal_join_index(DisasContext *s, TCGContext *tcg_ctx)
 
 if __name__ == '__main__':
     memory_exits(Path(sys.argv[1]))
+    permission_updates(Path(sys.argv[1]))
     data_pages(Path(sys.argv[1]))
     jump_cache(Path(sys.argv[1]))
     slice_clock(Path(sys.argv[1]))

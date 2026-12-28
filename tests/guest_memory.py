@@ -530,6 +530,124 @@ def fixed_targets(record):
             record('fixed-observer', [page, big, visits, uc.reg_read(reg(0))])
 
 
+def batched_permissions(record):
+    """The optional helper must switch every listed mapping or leave all unchanged."""
+    from unicorn.unicorn_py3.unicorn import uclib
+    batch = uclib.congeal_jit_ranges_v1
+    batch.argtypes = [ct.c_void_p, ct.POINTER(ct.c_uint64), ct.c_uint32, ct.c_int]
+    batch.restype = ct.c_int
+    for page in (1024, 4096, 16384):
+        uc = machine(page)
+        spans = [(DATA+page*i*4, page*2) for i in range(12)]
+        for base, size in reversed(spans):
+            uc.mem_map(base, size, 5)
+        other = DATA+page*60
+        external = ct.create_string_buffer(page)
+        uc.mem_map_ptr(other, page, 3, ct.addressof(external))
+        uc.mem_protect(other, page, 5)
+        uc.mem_write(CODE, struct.pack('<II', 0xb9000001, 0xb9400002))
+
+        def switch(ranges, flag, accepted):
+            pairs = (ct.c_uint64 * (len(ranges)*2))(*(x for span in ranges for x in span))
+            status = batch(uc._uch, pairs, len(ranges), flag)
+            if status != int(accepted):
+                raise RuntimeError(f'unexpected batch result {page}, {len(ranges)}, {flag}, {status}')
+
+        def confirm(mode):
+            table = dict((start, (end+1-start, prot)) for start, end, prot in uc.mem_regions())
+            if any(table[addr] != (length, mode) for addr, length in spans):
+                raise RuntimeError('a permission batch leaked a partial change')
+            if table[other] != (page, 5):
+                raise RuntimeError('permission change escaped the selected mappings')
+
+        for bad in ([], spans[::-1], spans+[spans[-1]], spans+[(other, page)],
+                    spans+[(other+page, page)], spans+[(MASK-255, page)],
+                    spans[:-1]+[(spans[-1][0], page)], [(DATA, 0)], spans*22):
+            switch(bad, 1, False)
+            confirm(5)
+        switch(spans, 2, False)
+        switch(spans, 0, False)
+        uc.reg_write(a.UC_ARM64_REG_PC, spans[-1][0]+4)
+        switch(spans, 1, False)
+        confirm(5)
+        uc.reg_write(a.UC_ARM64_REG_PC, CODE)
+        for generation in range(5):
+            switch(spans, 1, True)
+            confirm(3)
+            for i, (base, size) in enumerate(spans):
+                ptr = base+size-4
+                if run(uc, ptr) != u.UC_ERR_FETCH_PROT:
+                    raise RuntimeError('guest JIT page executable while writable')
+                value = generation*32+i+1
+                instr = 0x52800003 | (value << 5)
+                uc.reg_write(reg(0), ptr)
+                uc.reg_write(reg(1), instr)
+                if run(uc, CODE) or run(uc, CODE+4) or uc.reg_read(reg(2)) != instr:
+                    raise RuntimeError('write missed after JIT transition')
+                uc.ctl_remove_cache(ptr, ptr+4)
+            switch(spans, 0, True)
+            confirm(5)
+            for i, (base, size) in enumerate(spans):
+                ptr = base+size-4
+                uc.reg_write(reg(0), ptr)
+                uc.reg_write(reg(1), 0)
+                result = run(uc, CODE)
+                if result != u.UC_ERR_WRITE_PROT or run(uc, ptr) or uc.reg_read(reg(3)) != generation*32+i+1:
+                    raise RuntimeError('stale permissions or code after publishing JIT range')
+                record('jit-permissions', [page, generation, i, result])
+            uc.reg_write(a.UC_ARM64_REG_PC, CODE)
+            if generation == 2:
+                # A changed topology must never leave a saved section pointer in use.
+                for base, size in spans[::2]:
+                    uc.mem_unmap(base, size)
+                    uc.mem_map(base, size, 5)
+
+
+def repeated_permissions(record):
+    """Alternate RW and RX in complete, split, adjacent and external mappings."""
+    for page in (1024, 4096, 16384):
+        for kind in ('owned', 'adjacent', 'split', 'external'):
+            uc = machine(page)
+            if kind == 'external':
+                buf = ct.create_string_buffer(4*page)
+                uc.mem_map_ptr(DATA, 4*page, 3, ct.addressof(buf))
+            elif kind == 'adjacent':
+                for i in (2, 0, 3, 1):
+                    uc.mem_map(DATA+i*page, page, 3)
+            else:
+                uc.mem_map(DATA, 4*page, 3)
+            # str w1,[x0] / ldr w2,[x0]
+            uc.mem_write(CODE, struct.pack('<2I', 0xb9000001, 0xb9400002))
+            lo, size = (DATA+page, 2*page) if kind == 'split' else (DATA, 4*page)
+            for i in range(12):
+                uc.mem_protect(lo, size, 3)
+                sites = [lo, lo+size-4]
+                if kind == 'split':
+                    sites.extend([DATA, DATA+4*page-4])
+                for j, pc in enumerate(sites):
+                    value = 12*i+j+1
+                    instruction = 0x52800003 | (value << 5)  # mov w3,#imm
+                    uc.reg_write(reg(0), pc)
+                    uc.reg_write(reg(1), instruction)
+                    if run(uc, CODE) or run(uc, CODE+4) or uc.reg_read(reg(2)) != instruction:
+                        raise RuntimeError('write after restoring guest JIT permissions')
+                uc.ctl_remove_cache(lo, lo+size)
+                uc.mem_protect(lo, size, 5)
+                for j, pc in enumerate(sites):
+                    inside = lo <= pc < lo+size
+                    uc.reg_write(reg(0), pc)
+                    uc.reg_write(reg(1), 0)
+                    status = run(uc, CODE)
+                    if status != (u.UC_ERR_WRITE_PROT if inside else 0):
+                        raise RuntimeError('write permission changed on the wrong range')
+                    if inside and (run(uc, pc) or uc.reg_read(reg(3)) != 12*i+j+1):
+                        raise RuntimeError('wrong instruction after JIT permission change')
+                    record('permissions', [page, kind, i, j, status, uc.mem_read(pc, 4).hex()])
+                if i == 5 and kind == 'adjacent':
+                    uc.mem_unmap(DATA+3*page, page)
+                    uc.mem_map(DATA+3*page, page, 3)
+
+
 def rewritten_mappings(record):
     """One removal request must cover every separately backed code mapping."""
     for page in (1024, 4096):
@@ -695,6 +813,8 @@ def exercise(local):
                 if not oracle or local:
                     boundary(record if not oracle else check_only, load, kind, dist)
     if local:
+        batched_permissions(check_only)
+        repeated_permissions(check_only)
         rewritten_mappings(check_only)
         change_mapping(check_only)
         observer_changes(check_only)

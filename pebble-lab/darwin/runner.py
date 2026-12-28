@@ -244,6 +244,7 @@ def counters(vm):
         peakBufferHandles=metal.peak_buffer_handles,
         peakMappedBytes=system.map_peak, heapBytes=vm.heap_size,
         guestJitMaps=system.jit_maps, guestJitFlushes=system.jit_flushes, guestHardLinks=system.hard_links,
+        guestJitBatches=system.jit_batches, guestJitFallbacks=system.jit_fallbacks,
         largeAllocations=system.large_count, largeAllocationFailures=system.large_failures,
         largestLargeRequestBytes=system.largest_request, peakLargeAllocationBytes=system.large_peak,
         forkRequests=vm.events['fork']+vm.events['vfork'],

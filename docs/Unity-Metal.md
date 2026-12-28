@@ -2,6 +2,12 @@
 
 These tests run published macOS applications on a local NVIDIA GeForce RTX 4060 Laptop GPU. The launcher selects the ARM64 Mach-O slice, preloads the bundled Mono libraries and lets Mono generate ARM64 instructions in guest memory. Congeal translates those instructions and the Unity player, handles selected Darwin and Cocoa calls, and executes Metal work through Vulkan. Use trusted software only. This is an experimental compatibility layer without security isolation.
 
+## Guest JIT permissions
+
+The optional vector engine can apply one permission change to up to 256 guest JIT ranges in a single transaction. It requires an exact match for each complete mapping, in address order, backed by private guest RAM. It checks the entire list before changing any range. Split or replaced mappings are looked up afresh. Unsupported cases and older engines use the original per-range operations. Memory listeners still refresh the CPU translation caches. The [memory tests](../tests/guest_memory.py) check permission faults, guest code replacement, invalid ranges, external mappings and addresses in the current instruction stream.
+
+Two instrumented SwarmECS runs each made 35,644 permission transitions. Cumulative time inside the transition service fell from 15.19 s to 0.97 s. The second run recorded 35,643 batches and one fallback. Both passed the player self-test, saved the Overview screenshot and exited with code zero. Startup animation lengths, tracing overhead and concurrent work differed. This comparison only characterizes permission handling. Active simulation remains CPU-bound.
+
 ## SwarmECS Sandbox v0.4.0
 
 The [universal release](https://github.com/futuredo/swarm-ecs-sandbox/releases/tag/v0.4.0) uses Unity 6000.3.9f1. The tests ran the 10,000-agent scene at 960 × 540. All passed the player's deterministic twin-world probe. All 18 Metal library requests succeeded in each run with no language version fallback or pipeline failure. These runs issued no compute dispatches.

@@ -4,6 +4,7 @@ Arena objects live until VM teardown. No forwarding of host files, process
 environment, subprocesses or network traffic.
 """
 
+import ctypes as ct
 import io
 from itertools import count
 import os
@@ -244,6 +245,8 @@ class LibSystem:
         self.anonymous_maps = set()
         self.guest_jit = False
         self.jit_ranges = set()
+        self.jit_spans = None
+        self.jit_batches = self.jit_fallbacks = 0
         self.jit_maps = self.jit_flushes = 0
         self.borrowed = {}
         self.map_free = []
@@ -668,6 +671,20 @@ class LibSystem:
     def protect_jit(self, writable):
         # Only one ARM64 context executes at a time. Reapply its permissions
         # at a cooperative thread switch. No Windows executable mapping.
+        if not self.jit_ranges:
+            return
+        if self.jit_spans is None:
+            from unicorn.unicorn_py3.unicorn import uclib
+            self.jit_batch = getattr(uclib, 'congeal_jit_ranges_v1', None)
+            spans = [(p, self.mapped[p]) for p in sorted(self.jit_ranges)]
+            self.jit_spans = (ct.c_uint64 * (2*len(spans)))(*(x for pair in spans for x in pair))
+            if self.jit_batch:
+                self.jit_batch.argtypes = [ct.c_void_p, ct.POINTER(ct.c_uint64), ct.c_uint32, ct.c_int]
+                self.jit_batch.restype = ct.c_int
+        if self.jit_batch and self.jit_batch(self.vm.uc._uch, self.jit_spans, len(self.jit_ranges), writable):
+            self.jit_batches += 1
+            return
+        self.jit_fallbacks += 1
         for base in self.jit_ranges:
             self.vm.uc.mem_protect(base, self.mapped[base], 3 if writable else 5)
 
@@ -1234,6 +1251,7 @@ class LibSystem:
             if jit:
                 c = 3 if self.threads.current.jit_write else 5
                 self.jit_ranges.add(base)
+                self.jit_spans = None
                 self.jit_maps += 1
             vm.uc.mem_map(base, length, c)
             if d != 0x1002:
@@ -1263,7 +1281,9 @@ class LibSystem:
             if any(a < p+n and p < a+length for p,n in self.borrowed.items()):
                 return self.fail(16)  # EBUSY
             jit = start in self.jit_ranges
-            self.jit_ranges.discard(start)
+            if jit:
+                self.jit_ranges.remove(start)
+                self.jit_spans = None
             if start in self.anonymous_maps:
                 self.anonymous_maps.remove(start)
                 if start < a:

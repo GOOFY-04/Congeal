@@ -499,6 +499,27 @@ class GuestServices(unittest.TestCase):
         vm.alloc, vm.bytes = alloc, blob
         vm.image = SimpleNamespace(segments=[SimpleNamespace(address=LEFT, filesz=1024, prot=5)])
 
+    def test_jit_range_cache_after_partial_unmap_and_adjacent_remap(self):
+        from unicorn.unicorn_py3.unicorn import uclib
+        vm, system, call = self.vm, self.proc, self.invoke
+        system.guest_jit = True
+        unit = 16384
+        mapping = call('mmap', 0, unit*3, 7, 0x1802, -1)
+        self.assertEqual(call('pthread_jit_write_protect_np', 0), 0)
+        self.assertEqual(call('munmap', mapping+unit, unit), 0)
+        second = call('mmap', 0, unit, 7, 0x1802, -1)
+        self.assertEqual(second, mapping+unit)
+        self.assertEqual(system.jit_ranges, {mapping, second, second+unit})
+        for flag, mode in ((1, 5), (0, 3), (1, 5)):
+            self.assertEqual(call('pthread_jit_write_protect_np', flag), 0)
+            table = {addr: perms for addr, end, perms in vm.uc.mem_regions()}
+            self.assertTrue(all(table[p] == mode for p in system.jit_ranges))
+        self.assertEqual(system.jit_batches+system.jit_fallbacks, 4)
+        if hasattr(uclib, 'congeal_jit_ranges_v1'):
+            self.assertEqual(system.jit_batches, 4)
+        else:
+            self.assertEqual(system.jit_fallbacks, 4)
+
     def test_arm64_guest_jit_requires_opt_in_and_switches_permissions(self):
         vm, system, call = self.vm, self.proc, self.invoke
         self.assertEqual(call('mmap', 0, 49152, 7, 0x1802, -1), -1)
