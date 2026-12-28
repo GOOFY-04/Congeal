@@ -15,11 +15,20 @@ The image above came from a completed CAMetalLayer drawable at 640 × 480. The t
 | Viewport | Five presentations | 96 | 536 | 29 | 24.04 ms | 54.14 s |
 | Edit mesh | 26 presentations | 359 | 5,260 | 121 | 141.24 ms | 73.02 s |
 | Workbench | [512 × 512 PNG](media/blender-workbench.png) | 20 | 25 | 25 | 9.88 ms | 70.66 s |
+| EEVEE | [512 × 512 PNG](media/blender-eevee.png), four samples | 27 | 42 | 131 | 126.45 ms | 84.31 s |
 | Cycles CPU | 256 × 256 PNG, four samples | 0 | 0 | 0 | n/a | 81.72 s |
 
 These are individual development runs on Windows x64 with an NVIDIA GeForce RTX 4060 Laptop GPU. The GPU column sums timed batches. Wall time includes startup, CPU translation, shader preparation and output. Caches were warm and other work ran concurrently. Do not compare these timings as a benchmark.
 
-Both background tests open the default camera, cube and light, write a PNG in guest memory and exit with code zero. The harness verifies the PNG hash, dimensions, opacity, background and face lighting. Cycles uses one CPU thread, two bounces and no denoiser. Cycles GPU rendering and EEVEE are untested.
+All three background tests open the default camera, cube and light, write a PNG in guest memory and exit with code zero. The harness verifies the PNG hash, dimensions, opacity, background and face lighting. Cycles uses one CPU thread, two bounces and no denoiser. Cycles GPU rendering remains unavailable. The [Cycles device filter](https://github.com/blender/blender/blob/v4.5.18/intern/cycles/device/metal/util.mm) checks for an Apple GPU name and unified memory. The bridge reports the real NVIDIA device name and dedicated memory.
+
+### EEVEE deferred lighting
+
+![EEVEE rendering of the factory cube and light](media/blender-eevee.png)
+
+The EEVEE probe requests macOS 13.0 so the original application selects its buffer-backed atomic implementation. This avoids the newer path's MSL 3.1 requirement. The test compiled 83 of 83 library requests at their requested versions (3 at 1.1, 76 at 2.2 and 4 at 2.3). It reported no pipeline failures.
+
+Blender's [Metal context](https://github.com/blender/blender/blob/v4.5.18/source/blender/gpu/metal/mtl_context.mm) creates a sampler table through a function's argument encoder. The [translator](../translator/build.rs) can now pair a fixed texture slot with the sampler selected at run time. Before this change the deferred light passes failed and Blender still saved a black cube with exit code zero. The harness checks both the pipeline count and the image. Mean RGB values from 7 × 7 patches on the top, left and right faces were 158.37, 51.39 and 135.93. The Cycles CPU control at 256 × 256 returned 157.88, 51.45 and 135.31. These patches check light direction and contrast on this scene only.
 
 ### Editing a mesh through the guest window
 
@@ -47,16 +56,16 @@ $opts = @(
   '--backend', 'target/multi-draw/release/reverse_molten.dll',
   '--gpu', '4060'
 )
-foreach ($test in 'workbench', 'cycles', 'viewport', 'edit') {
+foreach ($test in 'workbench', 'eevee', 'cycles', 'viewport', 'edit') {
   python -I -B tests/arm64_apps.py $test @opts --out "target/apps/$test-1"
   if ($LASTEXITCODE) { throw "$test failed" }
 }
 python -I -B tests/arm64_apps.py viewport @opts --out target/apps/viewport-1 --verify-only
 ```
 
-The three Metal tests use the opt-in Mac2Graphics profile (`--experimental-family 2002`). The viewport test accepted 205 library requests and recorded zero pipeline failures and zero language-version fallbacks. A vertex-pulling pipeline supplied a stride without attributes. The profile omits that unused Vulkan binding and reports it as `unusedVertexLayouts`. The profile is incomplete.
+The four Metal tests use the opt-in Mac2Graphics profile (`--experimental-family 2002`). The viewport test accepted 205 library requests and recorded zero pipeline failures and zero language-version fallbacks. A vertex-pulling pipeline supplied a stride without attributes. The profile omits that unused Vulkan binding and reports it as `unusedVertexLayouts`. The profile is incomplete.
 
-Blender reserves a performance CPU for the UI when scheduling [shader compilation](https://github.com/blender/blender/blob/v4.5.18/source/blender/gpu/metal/mtl_backend.mm). Both viewport tests use `--guest-cpus 2` to leave a worker available. This changes guest-visible processor counts. CPU execution remains cooperative. Background rendering uses the default one CPU. The harness preloads 21 Python extension modules for background rendering and 27 for the viewport.
+Blender reserves a performance CPU for the UI when scheduling [shader compilation](https://github.com/blender/blender/blob/v4.5.18/source/blender/gpu/metal/mtl_backend.mm). Both viewport tests and EEVEE use `--guest-cpus 2` to leave a worker available. This changes guest-visible processor counts. CPU execution remains cooperative. Workbench and Cycles use the default one CPU. The harness preloads 21 Python extension modules for background rendering and 27 for the viewport.
 
 ### Presentation and export
 

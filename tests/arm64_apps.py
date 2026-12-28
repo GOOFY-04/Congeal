@@ -16,7 +16,14 @@ MODULES = """
 math _opcode _typing _random _sha512 _bisect _heapq _json _struct _datetime binascii zlib _csv
 _socket select array _posixsubprocess _bz2 _lzma _pickle _contextvars
 """.split()
-RENDERERS = {'workbench': ('BLENDER_WORKBENCH', 512), 'cycles': ('CYCLES', 256)}
+RENDERERS = {'workbench': ('BLENDER_WORKBENCH', 512), 'cycles': ('CYCLES', 256),
+             'eevee': ('BLENDER_EEVEE_NEXT', 512)}
+
+
+def guest_macos(opts):
+    # Blender selects the buffer-backed atomic path for macOS 13. Its newer
+    # MSL 3.1 path needs a compiler beyond the Windows toolchain used here.
+    return '13.0' if opts.test == 'eevee' else '14.0'
 
 
 def check(condition, failure):
@@ -32,7 +39,7 @@ def digest(path):
 def options(opts):
     return [sys.executable, '-I', '-B', '-u', str(ROOT/'congeal.py'), 'run',
             '--engine', str(opts.engine), '--backend', str(opts.backend),
-            '--guest-macos', '14.0', '--gpu', opts.gpu, '--native-imports',
+            '--guest-macos', guest_macos(opts), '--gpu', opts.gpu, '--native-imports',
             '--high-qos', '--prefer-performance-cores', '--timeout', str(opts.timeout),
             '--report', str(opts.out/'report.json'), '--progress', '15']
 
@@ -40,8 +47,10 @@ def options(opts):
 def blender(opts):
     renderer, dim = RENDERERS[opts.test]
     cmd = options(opts)
-    if opts.test == 'workbench':
+    if opts.test in ('workbench', 'eevee'):
         cmd.extend(['--experimental-family', '2002'])
+    if opts.test == 'eevee':
+        cmd.extend(['--guest-cpus', '2'])
     for mod in MODULES:
         cmd.extend(['--preload-module', f'Resources/4.5/python/lib/python3.11/lib-dynload/{mod}.cpython-311-darwin.so'])
     expr = f"""import bpy
@@ -59,6 +68,8 @@ s.render.use_stamp_date=False
 s.render.use_stamp_time=False
 s.render.use_stamp_render_time=False
 """
+    if opts.test == 'eevee':
+        expr += 's.eevee.taa_render_samples=4\n'
     if opts.test == 'cycles':
         expr += """s.cycles.samples=4
 s.cycles.use_denoising=False
@@ -75,7 +86,7 @@ print('DONE',s.render.engine)"""
 
 def process(opts, report, arm64, libraries):
     check(report['schema'] == 1 and report['backend'] == 'Vulkan' and not report['guestNetwork']
-          and report['guestMacOS'] == '14.0' and len(report['processes']) == 1,
+          and report['guestMacOS'] == guest_macos(opts) and len(report['processes']) == 1,
           'unexpected launcher profile')
     check(report['backendSha256'] == digest(opts.backend) and
           report['engineSha256'] == digest(opts.engine/'unicorn.dll'), 'different host binaries')
@@ -89,7 +100,7 @@ def process(opts, report, arm64, libraries):
     return p
 
 
-def cube_pixels(path, dim, gpu):
+def cube_pixels(path, dim, renderer):
     with Image.open(path) as image:
         check(image.format == 'PNG' and image.size == (dim, dim) and image.mode == 'RGBA',
               'unexpected image format')
@@ -104,10 +115,10 @@ def cube_pixels(path, dim, gpu):
             levels.append(round(statistics.mean(rgb), 2))
     sky, top, left, right, floor = levels
     check(35 <= sky <= 85 and abs(sky - floor) < 8 and top > sky + 45, 'missing cube or background')
-    if gpu:
+    if renderer == 'workbench':
         check(left > right + 25 and right > sky + 8, 'unexpected Workbench lighting')
     else:
-        check(right > left + 35 and top > left + 50, 'unexpected Cycles lighting')
+        check(right > left + 35 and top > left + 50 and left > 20, f'unexpected {renderer} lighting')
     return levels
 
 
@@ -122,8 +133,10 @@ def verify_blender(opts, report, log):
     for marker in ("SCENE (4, 5, 18) ['Camera', 'Cube', 'Light']", 'START '+renderer,
                    "Saved: '/tmp/cube.png'", "{'FINISHED'}", 'DONE '+renderer, 'Blender quit'):
         offset = lines.index(marker, offset) + 1
-    gpu = opts.test == 'workbench'
-    if gpu:
+    if opts.test == 'eevee':
+        check(report['guestCPUs'] == 2 and 'Rendering 4 / 4 samples' in log and
+              p['draws'] >= 24 and p['dispatches'] >= 75, 'incomplete EEVEE samples or lighting')
+    if opts.test in ('workbench', 'eevee'):
         check(report.get('experimentalFamily') == 'Mac2Graphics' and
               p['mslRequests'] == p['acceptedLibraries'] > 0 and p['computePipelines'] > 0
               and p['submissions'] > 0 and p['draws'] > 0 and p['dispatches'] > 0
@@ -136,7 +149,7 @@ def verify_blender(opts, report, log):
     path = opts.out/'cube.png'
     check(p['exportedPNG'] == dict(width=dim, height=dim, bytes=path.stat().st_size, sha256=digest(path)),
           'guest PNG missing or changed')
-    return p, {'samplesRGBMean': cube_pixels(path, dim, gpu)}
+    return p, {'samplesRGBMean': cube_pixels(path, dim, opts.test)}
 
 
 GUI_MODULES = MODULES + '_md5 _sha1 _sha256 _sha3 _blake2 _scproxy'.split()
