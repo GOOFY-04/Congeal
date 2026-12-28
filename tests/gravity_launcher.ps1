@@ -35,6 +35,19 @@ try {
     & $scriptFile @base @exact -NativePixelStats -ParallelValidation
     Assert-GravityMarkFlag ($probe.Sent -ccontains '--native-pixel-stats' -and
         $probe.Sent -ccontains '--parallel-validation') 'Missing parallel validation'
+    Assert-GravityMarkFlag ($probe.Sent -notcontains '--parallel-readback' -and
+        $probe.Sent -notcontains '--overlap-present') 'Unexpected GPU scheduling override'
+    & $scriptFile @base @exact -ParallelReadback
+    Assert-GravityMarkFlag ($probe.Sent -ccontains '--parallel-readback' -and
+        $probe.Sent -notcontains '--overlap-present') 'Missing worker readback mode'
+    & $scriptFile @base @exact -OverlapPresent -VerifyOnly
+    Assert-GravityMarkFlag ($probe.Sent -ccontains '--overlap-present' -and
+        $probe.Sent -ccontains '--verify-only' -and
+        $probe.Sent -notcontains '--parallel-readback') 'Missing scheduled presentation verification'
+    & $scriptFile @base @exact -NativePixelStats -ParallelValidation -OverlapPresent -ParallelReadback
+    foreach ($arg in ('--native-pixel-stats', '--parallel-validation', '--overlap-present', '--parallel-readback')) {
+        Assert-GravityMarkFlag ($probe.Sent -ccontains $arg) "Missing combined option $arg"
+    }
     $invalid = @(
         ($exact + @{ ParallelValidation = $true }),
         @{ Save = 'a'; MetalManifest = $manifest },

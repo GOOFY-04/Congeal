@@ -168,6 +168,49 @@ def prepared(native):
 
 
 class Scheduled(unittest.TestCase):
+    def test_present_uses_the_producer_queue_until_publication(self):
+        # Exercise the real command state machine, including retirement of
+        # the producer. A single-slot queue must use the completed path.
+        for limit in (1, 2):
+            with self.subTest(limit=limit):
+                vm, state, log = prepared(True)
+                enc = vm.encoder
+                queue = enc.queues.queues[QUEUE]
+                queue.limit = limit
+                state.update(present=202, scheduled=[], completed=[])
+                vm.objects[201] = ['MTLTexture', dict(width=1, height=1, pixelFormat=80), 1]
+                vm.objects[202] = ['CAMetalDrawable', dict(texture=201), 1]
+                vm.metal_abi.textures = {201: 404}
+                state['records'][0].a = 404
+
+                def copy(tex, *, reuse, executor, defer_copy, queue):
+                    self.assertEqual((tex, reuse, executor, defer_copy), (201, True, None, True))
+                    log.append(('copy', queue, state['status']))
+
+                vm.metal_abi.blit_readback = copy
+                vm.metal_abi.blit_status = 4
+                vm.metal_abi.finish_download = lambda: (b'BGRA', 10)
+                enc.on_present = lambda frame, raw: log.append(('present', frame['status'], raw))
+                enc._submit(COMMAND, state)
+                if limit == 2:
+                    self.assertEqual(log, [('scheduled', 17), ('copy', 21, 3)])
+                    self.assertIs(enc._present_queue, queue)
+                    with self.assertRaisesRegex(ValueError, 'unfinished drawable command'):
+                        enc.finish_present()
+                    vm.pending_graphics.interrupt('unknown_import', CODE)
+                else:
+                    self.assertEqual(log[-1], ('copy', None, 4))
+                    self.assertIsNone(enc._present_queue)
+                self.assertEqual(state['status'], 4)
+                self.assertIsNone(vm.pending_graphics)
+                self.assertEqual(queue.active, 0)
+                self.assertEqual(enc.presented, 0)
+                enc.finish_present()
+                enc.finish_present()
+                self.assertEqual(log[-1], ('present', 4, b'BGRA'))
+                self.assertIsNone(enc._present_queue)
+                self.assertEqual((enc.presented, enc.readback_frames), (1, 1))
+
     def test_callbacks_resume_once_and_preserve_the_red_zone(self):
         for native in (False, True):
             with self.subTest(native=native):
