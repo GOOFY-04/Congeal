@@ -252,7 +252,7 @@ Create an `NS::AutoreleasePool` on each calling thread and drain nested pools in
 
 ## Preparing a release
 
-The [MIT License](../LICENSE) covers original Congeal code except for the AIR and runtime patches. The Rust backend incorporates metal2vulkan with both modifications under [LGPL-3.0-or-later](../licenses/LICENSE-LGPL-3.0). That code is linked into `reverse_molten.dll`. The [third-party notices](../THIRD_PARTY.md) describe separate terms for dependencies and demo assets.
+The [MIT License](../LICENSE) covers original Congeal code except for the AIR, translator and runtime patches. The Rust backend incorporates metal2vulkan with these modifications under [LGPL-3.0-or-later](../licenses/LICENSE-LGPL-3.0). That code is linked into `reverse_molten.dll`. The [third-party notices](../THIRD_PARTY.md) describe separate terms for dependencies and demo assets.
 
 Run `python tests/sdk_docs.py` from the source checkout to check the SDK's local links and compare packaged notices with the originals. This uses a temporary directory and requires PowerShell. It leaves existing SDK builds untouched.
 

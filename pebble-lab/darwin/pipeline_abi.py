@@ -92,7 +92,7 @@ REFERENCES = {'stageInputDescriptor':'MTLStageInputOutputDescriptor',
               'name':'NSString', 'specializedName':'NSString', 'constantValues':'MTLFunctionConstantValues',
               'computeFunction':'MTLFunction','vertexFunction': 'MTLFunction', 'fragmentFunction': 'MTLFunction',
               'vertexDescriptor': VERTEX, 'label': 'NSString'}
-BOOL_FIELDS = {'threadGroupSizeIsMultipleOfThreadExecutionWidth',
+BOOL_FIELDS = {'threadGroupSizeIsMultipleOfThreadExecutionWidth', 'supportArgumentBuffers',
                'blendingEnabled', 'depthWriteEnabled', 'rasterizationEnabled',
                'alphaToCoverageEnabled', 'alphaToOneEnabled', 'supportIndirectCommandBuffers',
                'inheritPipelineState', 'inheritBuffers', 'retainedReferences'}
@@ -544,6 +544,15 @@ class PipelineABI:
         if not obj:
             return NotImplemented
         kind, value, _ = obj
+        if kind == 'MTLFunction' and op == 'newArgumentEncoderWithBufferIndex:':
+            import argument_encoder
+            return argument_encoder.create(self, value, args[0])
+        if kind == 'MTLArgumentEncoder':
+            import argument_encoder
+            return argument_encoder.send(self, p, value, op, args)
+        if kind == 'MTLSamplerState' and op == 'gpuResourceID':
+            import argument_encoder
+            return argument_encoder.resource_id(self, p)
         if kind in ('MTLDevice', 'MTLLibrary') and op.endswith('completionHandler:'):
             queue = getattr(getattr(vm, 'extension', None), 'completions', None)
             if queue is not None:

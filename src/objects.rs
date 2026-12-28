@@ -970,6 +970,17 @@ pub unsafe extern "C" fn rm_region_volume(
         Ok(true)
     })
 }
+/// The Vulkan sampler index and sampler word, never a host pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rm_sampler_gpu_id(h: H) -> u64 {
+    ffi(0, || {
+        let Object::Sampler(sampler) = &get(h)?.obj else {
+            return Err("sampler required".into());
+        };
+        Ok(sampler.gpu_resource_id().to_bits())
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rm_sampler(
     h: H,

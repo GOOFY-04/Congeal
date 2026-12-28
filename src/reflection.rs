@@ -29,6 +29,61 @@ pub struct BindingInfo {
     depth_texture: u32,
 }
 
+/// One single sampler or array of samplers from a function's AIR layout.
+#[repr(C)]
+pub struct SamplerMember {
+    index: u32,
+    count: u32,
+    offset: u64,
+    stride: u64,
+}
+
+/// Return the top-level sampler ranges. Use the function's actual constants
+/// and AIR offsets, including any gaps in the Metal argument indices.
+#[no_mangle]
+pub unsafe extern "C" fn rm_sampler_layout(
+    h: H,
+    index: u32,
+    size_align: *mut u64,
+    output: *mut SamplerMember,
+    capacity: usize,
+) -> i32 {
+    ffi(-1, || {
+        let Object::Function(desc) = &get(h)?.obj else {
+            return Err("function required".into());
+        };
+        let layout = desc
+            .function
+            .argument_buffer_layout(index, &desc.constants, &Budget::standard())
+            .map_err(describe)?;
+        if size_align.is_null() || layout.members.len() > i32::MAX as usize
+            || (!output.is_null() && capacity < layout.members.len())
+        {
+            return Err("invalid argument layout capacity".into());
+        }
+        for member in &layout.members {
+            if member.ty != translator::bind::ArgumentType::Sampler
+                || member.size != 8 || member.ids_per_element != 1
+            {
+                return Err("expected a sampler-only argument buffer".into());
+            }
+        }
+        size_align.write(layout.encoded_length);
+        size_align.add(1).write(layout.alignment);
+        if !output.is_null() {
+            for (i, m) in layout.members.iter().enumerate() {
+                output.add(i).write(SamplerMember {
+                    index: m.id,
+                    count: m.count,
+                    offset: m.offset,
+                    stride: m.stride,
+                });
+            }
+        }
+        Ok(layout.members.len() as i32)
+    })
+}
+
 #[repr(C)]
 pub struct Constant {
     name: *const c_char,

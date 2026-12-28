@@ -801,6 +801,12 @@ For each successful override, `linearStorageOverrideSources` counts the last exp
 
 ## Graphics through the same launcher
 
+### Samplers in argument buffers
+
+A function can create an `MTLArgumentEncoder` for a top-level table of samplers. The bridge uses the specialized function's AIR layout for argument indices, offsets, array strides, size and alignment. Set `supportArgumentBuffers` on the sampler descriptor, then write individual states or a range into a shared or managed buffer. Keep the sampler states alive while the GPU uses them. A shader may select a different sampler per lane while reading a single texture slot. Layouts mixing samplers with other member types and simultaneous switches over several texture slots are outside this path.
+
+[The GPU check](../tests/sampler_arguments.py) runs [a small kernel](../tests/sampler_arguments.metal) with two filters at argument indices 3 and 4. It verifies 64 float4 values, swaps the filters, checks the bytes outside the table and rejects invalid writes. Run `python tests/sampler_arguments.py --backend <dll> --guest <probe.app> --gpu <adapter>` with the same engine environment as the other GPU tests.
+
 ### Dynamic vertex strides
 
 A vertex descriptor can carry `MTLBufferLayoutStrideDynamic` at a buffer index. The Objective-C bridge accepts the `attributeStride:` forms of `setVertexBuffer`, `setVertexBufferOffset` and `setVertexBytes` and the `attributeStrides:` form of `setVertexBuffers`. The array form takes an `NSRange` and accepts `MTLAttributeStrideStatic` for ordinary slots. Congeal reads and validates every array before it changes the bindings. Inline data uses the existing 4,096-byte copy limit.

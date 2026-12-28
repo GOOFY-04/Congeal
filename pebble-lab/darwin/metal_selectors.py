@@ -113,6 +113,9 @@ METHODS = {
     'MTLRenderPipelineState': {'device'},
     'MTLDepthStencilState': {'device'},
     'MTLSamplerState': {'device'},
+    'MTLArgumentEncoder': {'device', 'encodedLength', 'alignment', 'setArgumentBuffer:offset:',
+                           'setArgumentBuffer:startOffset:arrayElement:', 'setSamplerState:atIndex:',
+                           'setSamplerStates:withRange:'},
 }
 for kind, clear in ((COLOR, 'Color'), (DEPTH, 'Depth'), (STENCIL, 'Stencil')):
     METHODS[kind] = set("""
@@ -180,6 +183,10 @@ def supports(vm, kind, value, name):
             return vm.runtime_compilation
         if name in ('maxThreadsPerThreadgroup', 'maxThreadgroupMemoryLength'):
             return hasattr(vm.metal.lib, 'rm_device_compute_limit')
+    if kind == 'MTLFunction' and name == 'newArgumentEncoderWithBufferIndex:':
+        return all(hasattr(vm.metal.lib, f) for f in ('rm_sampler_layout', 'rm_sampler_gpu_id'))
+    if kind == 'MTLSamplerState' and name == 'gpuResourceID':
+        return hasattr(vm.metal.lib, 'rm_sampler_gpu_id')
     if kind in ('MTLLibrary', 'MTLFunction') and name == 'device':
         return bool(vm.extension)
     if kind == 'MTLLibrary' and name == 'functionNames':

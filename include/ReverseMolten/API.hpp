@@ -78,6 +78,15 @@ RMHandle *rm_function(RMRef, const char *);
 // bits 0, 1 and 2 mean active, patch data and patch control point data.
 // Constant flags bit 0 means required. Binding bits 0 and 1 mean used and argument.
 int32_t rm_reflect_function(RMRef, uint32_t query, RMReflection *, size_t capacity);
+struct RMSamplerMember {
+    uint32_t index, count;
+    uint64_t offset, stride;
+};
+// For a sampler-only argument buffer return its number of ranges, or -1.
+// sizeAlign receives encoded length and alignment. Null output queries size.
+int32_t rm_sampler_layout(RMRef function, uint32_t index, uint64_t sizeAlign[2],
+                          RMSamplerMember *output, size_t capacity);
+uint64_t rm_sampler_gpu_id(RMRef sampler);
 // Query compute bindings including layout information. Null output queries size.
 int32_t rm_reflect_compute(RMRef function, RMBinding *output, size_t capacity);
 // Return the vertex binding count and write the fragment count, or -1 with

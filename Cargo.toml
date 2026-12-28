@@ -19,6 +19,7 @@ ash = { version = "0.38", default-features = false, features = ["std", "loaded"]
 
 [patch."https://github.com/steelbrain/metal2vulkan.git"]
 metal2vulkan-air = { path = "air" }
+metal2vulkan = { path = "translator" }
 metal2vulkan-runtime = { path = "runtime" }
 
 [features]
