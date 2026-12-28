@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from llama_metal import ROOT, check, digest, options, prepare, process  # noqa: E402
+from llama_metal import ROOT, QWEN15, check, digest, options, prepare, process  # noqa: E402
 
 CLI = 'llama-bench'
 MODES = ('cpu', 'shared', 'simd')
@@ -16,6 +16,12 @@ PROMPT, GENERATION, REPETITIONS = 32, 16, 3
 # The guest warms each workload up before measuring it. Pin the full command
 # stream (including warmup) using the same tuple layout as llama_metal.py.
 WORKLOADS = {
+    QWEN15: dict(
+        params=1777088000, size=1111370240,
+        shared=(7, 17967, 30637056, 14893, 225, 1376, 11925,
+                '21ce2ffe64fb585d97a23e3b4d3b500be173c506014f595f9632b629a880fd91'),
+        simd=(13, 34344, 2478990720, 318, 59, 0, 265,
+              'fb4f643916173d95b46a919f7fa7adaf071692c470888638afd63e9f2074f461')),
     'stories15M-q4_0.gguf': dict(
         params=24407712, size=18350208,
         shared=(7, 2703, 1815176, 1961, 17, 0, 1961,
@@ -62,7 +68,7 @@ def results(text, mode, device, model):
     expected = dict(build_commit='7635c1fd4', build_number=13743, cpu_info='Accelerate, Translated ARM64',
                     gpu_info=device, backends='MTL,BLAS', model_filename='/Inputs/'+model,
                     model_size=spec['size'], model_n_params=spec['params'], n_batch=2048, n_ubatch=512,
-                    n_threads=1, n_gpu_layers=0 if mode == 'cpu' else 99, flash_attn=0, n_depth=0,
+                    repack=model != QWEN15, n_threads=1, n_gpu_layers=0 if mode == 'cpu' else 99, flash_attn=0, n_depth=0,
                     type_k='f16', type_v='f16', type_act='f32', no_kv_offload=False, embeddings=False)
     check([(row['n_prompt'], row['n_gen']) for row in rows] == [(PROMPT, 0), (0, GENERATION)]
           and all(row[k] == v for row in rows for k, v in expected.items()), 'unexpected benchmark options')

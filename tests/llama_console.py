@@ -38,6 +38,13 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn('-p', guest)
         self.assertEqual(guest[guest.index('-ngl')+1], '99')
 
+    def test_larger_qwen_mount(self):
+        host, guest = self.command('--interactive', '--model', str(self.root/app.QWEN15))
+        self.assertTrue(any(app.QWEN15 in arg for arg in host))
+        self.assertIn('-m', guest)
+        self.assertIn('--no-repack', guest)
+        self.assertNotIn(str(self.root), ' '.join(guest))
+
     def test_single_turn_mode_and_budget(self):
         prompt = 'Explain the word "planet".'
         for mode in ('cpu', 'shared', 'simd'):

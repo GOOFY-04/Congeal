@@ -9,6 +9,7 @@ CLI = 'llama-completion'
 LIBS = [f'lib{x}.dylib' for x in ('llama-completion-impl', 'llama-common.1', 'llama.1', 'ggml.1',
                                 'ggml-cpu.1', 'ggml-blas.1', 'ggml-metal.1', 'ggml-rpc.1', 'ggml-base.1')]
 SMALL = 'stories260K.gguf'
+QWEN15 = 'qwen2.5-1.5b-instruct-q4_k_m.gguf'
 MODEL_SHA = {
     'stories260K.gguf':
         '270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d',
@@ -20,6 +21,8 @@ MODEL_SHA = {
         '2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d',
     'qwen2.5-0.5b-instruct-q4_k_m.gguf':
         '74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db',
+    QWEN15:
+        '6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e',
 }
 
 
@@ -78,4 +81,9 @@ def options(opts, mode, cli=CLI, *, trace=True, timeout=600):
         command.extend(['--experimental-family', '5001'])
     if mode in ('shared', 'simd'):
         command.extend(['--guest-env', 'GGML_METAL_SHARED_BUFFERS_ENABLE=1'])
-    return [*command, str(directory/cli), '--', '-m', '/Inputs/' + opts.model.name]
+    args = [*command, str(directory/cli), '--', '-m', '/Inputs/' + opts.model.name]
+    if opts.model.name == QWEN15:
+        # The optional CPU_REPACK copy would request a single 934 MiB
+        # allocation. Keep all three controls on the mounted Q4_K_M weights.
+        args.extend(['--repack', '0'] if cli == 'llama-bench' else ['--no-repack'])
+    return args

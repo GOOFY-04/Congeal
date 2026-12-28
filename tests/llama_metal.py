@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
-from llama_release import ROOT, SMALL, check, digest, options, prepare  # noqa: E402
+from llama_release import ROOT, SMALL, QWEN15, check, digest, options, prepare  # noqa: E402
 
 OUTPUT = '414980ecaae54b16f6494706863db761dd03a86828be70272bcb968ac4b75b88'
 MODES = ('cpu', 'private', 'shared')
@@ -31,6 +31,13 @@ QUANTIZED = {
 # invocations, submissions, direct buffers, mirrored subranges, compute
 # submissions and the ordered per-submission function digest.
 INSTRUCT = {
+    QWEN15: dict(
+        prompt='The capital of France is', inputs=13, predictions=2, mirror_bytes=2408448,
+        answer='111de5232e7022c5e1f8f6e633f85f6b8bb8f0a5d148f7e89e993b5a9d9ab7cc',
+        shared=(7, 678, 2370048, 562, 115, 56, 450,
+                '85afb9a072486c9dda12606af6a13e9ba9c84b231f429471b7b8d8aa9f548f9d'),
+        simd=(13, 1296, 189994752, 12, 6, 0, 10,
+              '34bcfc09d885b619c83bfba34974abc1764630f33ca5e7dbc6b34240ca7e93d7')),
     'SmolLM2-135M-Instruct-Q4_K_M.gguf': dict(
         prompt='The capital of France is', inputs=14, predictions=8,
         answer='e84cd42073eb58da2e3cb99f74ddc05f6880f6c8c6e33c7aa20d31ae25af6280',
@@ -40,17 +47,27 @@ INSTRUCT = {
               '628dd8ba2d66b0598054c347aecefca425f8a2f86b49abd9673a1561247c06a4')),
     'qwen2.5-0.5b-instruct-q4_k_m.gguf': dict(
         prompt='Count from one to twenty in words, separated by commas.', inputs=20, predictions=16,
+        mirror_bytes=3010560,
         answer='535180de106f86fdae7b6e77564dd7f2da6054e4cc17ec9ce025e70f3bec0cc6',
         shared=(7, 4656, 2861088, 3856, 99, 384, 3088,
                 '1ba54adb442c06b4f06f587fbf58ad0d459196c5e8d67574c1f988b840b0be83'),
         simd=(15, 8896, 327503136, 80, 20, 0, 64,
               '0d4cdc156fd7f6d1f830325145cc95d999dca1c7a0179a49d0c731bdd5fac768')),
 }
+COUNTING = dict(
+    prompt=INSTRUCT['qwen2.5-0.5b-instruct-q4_k_m.gguf']['prompt'], inputs=20, predictions=16,
+    answer='f199eadb0995336a1e1248806a8fa38655a681983d44a841d558511bb4b21bbf',
+    shared_answer='19de61f5f43355e6d6339cde9bf51177d86c46cb7cd2379b0155f0c2a9ee3721',
+    mirror_bytes=6021120,
+    shared=(7, 5424, 6165504, 4496, 115, 448, 3600,
+            'b3753c78b855a31c4a56a2f8e792ddf82a0a376903fb42b470be87d6dd60b4da'),
+    simd=(13, 10368, 505488000, 96, 20, 0, 80,
+          '2fc56d3eeab09955837af62b924723b1ea15a49d6ab2be8cebb472903d0056e3'))
 SHARED_FUNCTIONS = 'b9462a251e8b237208d36e18a05b1a15d08cdfa9f3ed40841d877d2d5e35e55b'
 
 
 def launch(opts, mode):
-    chat = INSTRUCT.get(opts.model.name)
+    chat = COUNTING if getattr(opts, 'counting', False) else INSTRUCT.get(opts.model.name)
     command = [sys.executable, '-I', '-B', '-u', str(ROOT/'congeal.py'), *options(opts, mode)]
     command.extend(['-p', chat['prompt'] if chat else PROMPT,
                     '-n', '16' if chat else '64', '-ngl', '0' if mode == 'cpu' else '99', '-t', '1', '--temp', '0',
@@ -64,7 +81,7 @@ def launch(opts, mode):
     check(result.returncode == 0, f'{mode} run failed, see local log')
 
 
-def completion(log, expected=OUTPUT, chat=None):
+def completion(log, expected=OUTPUT, chat=None, *, mode=None):
     text = log.read_text(encoding='utf-8')
     check('Validation Error' not in text and 'VUID-' not in text and 'Congeal stopped' not in text,
           'validation or launcher error')
@@ -80,7 +97,8 @@ def completion(log, expected=OUTPUT, chat=None):
         check(speed and float(speed[1]) > 0 and sep and 'common_perf_print:' in tail,
               'incomplete chat generation')
         data = body.encode('utf-8')
-        check(hashlib.sha256(data).hexdigest() == chat['answer'], 'chat answer differs from the CPU reference')
+        target = chat.get('shared_answer', chat['answer']) if mode == 'shared' else chat['answer']
+        check(hashlib.sha256(data).hexdigest() == target, 'chat answer differs from the pinned transcript')
         return data, float(speed[1])
     check(text.count('\n '+PROMPT) == 1 and 'n_predict = 64,' in text, 'missing or ambiguous prompt')
     check(re.search(r'prompt eval time\s*=.*?/\s*5 tokens', text) and
@@ -97,9 +115,9 @@ def completion(log, expected=OUTPUT, chat=None):
     return data, float(match[1])
 
 
-def process(report, hashes, backend, engine, mode, model=SMALL, *, trace_spec=None, initializers=21):
+def process(report, hashes, backend, engine, mode, model=SMALL, *, trace_spec=None, initializers=21, counting=False):
     quant = QUANTIZED.get(model)
-    chat = INSTRUCT.get(model)
+    chat = COUNTING if counting else INSTRUCT.get(model)
     check(mode in (('cpu', 'shared', 'simd') if quant or chat else MODES) and (quant or chat or model == SMALL),
           'unsupported control')
     expected_family = 'Metal3Compute' if mode == 'simd' else None
@@ -137,7 +155,8 @@ def process(report, hashes, backend, engine, mode, model=SMALL, *, trace_spec=No
         if chat:
             pipelines, dispatches, invocations, submits, buffers, mirrored, batches, functions = chat[mode]
             check(p['mirroredBuffers'] == mirrored and p['mirroredUploadBytes'] == p['mirroredDownloadBytes']
-                  and p['mirroredUploadBytes'] == (3010560 if mirrored else 0), 'unexpected mirrored transfers')
+                  and p['mirroredUploadBytes'] == (chat['mirror_bytes'] if mirrored else 0),
+                  'unexpected mirrored transfers')
         elif mode == 'simd':
             pipelines, invocations, functions = quant[1:]
             dispatches, batches, submits, buffers = 7936, 64, 128, 67
@@ -170,28 +189,38 @@ def main():
         ap.add_argument('--'+field, type=Path, required=True)
     ap.add_argument('--gpu', default='4060')
     ap.add_argument('--verify-only', action='store_true')
+    ap.add_argument('--counting', action='store_true',
+                    help='reproduce the Qwen 1.5B case difference with a longer prompt')
     ap.add_argument('--rotate', type=int, choices=(0, 1, 2), default=0,
                     help='rotate launch order to reduce warm-cache bias across repetitions')
     opts = ap.parse_args()
+    check(not opts.counting or opts.model.name == QWEN15, '--counting needs the pinned Qwen 1.5B file')
     if not opts.verify_only:
         check(not opts.out.exists(), 'use a fresh output directory')
     hashes = prepare(opts.archive, opts.model, opts.out/'bin', opts.verify_only)
     backend, engine = digest(opts.backend), digest(opts.engine/'unicorn.dll')
-    runs, outputs, identities = {}, set(), set()
+    runs, outputs, identities = {}, {}, set()
     quant = QUANTIZED.get(opts.model.name)
-    chat = INSTRUCT.get(opts.model.name)
+    chat = COUNTING if opts.counting else INSTRUCT.get(opts.model.name)
     modes = ('cpu', 'shared', 'simd') if quant or chat else MODES
     for mode in modes[opts.rotate:] + modes[:opts.rotate]:
         if not opts.verify_only:
             launch(opts, mode)
         report = json.loads((opts.out/(mode+'.json')).read_bytes())
-        p = runs[mode] = process(report, hashes, backend, engine, mode, opts.model.name)
-        data, speed = completion(opts.out/(mode+'.log'), quant[0] if quant else OUTPUT, chat)
-        outputs.add(data)
+        p = runs[mode] = process(report, hashes, backend, engine, mode, opts.model.name, counting=opts.counting)
+        check(opts.gpu.casefold() in p['device'].casefold(), 'unexpected GPU')
+        data, speed = completion(opts.out/(mode+'.log'), quant[0] if quant else OUTPUT, chat, mode=mode)
+        outputs[mode] = data
         identities.add((p['device'], report['nativeImportsSha256'], report['guestMacOS']))
         print(f"{mode:7} {speed:6.2f} tokens/s, {p['submissions']} submissions, "
               f"{p['dispatches']} dispatches, {p['gpuNanoseconds']/1e6:.3f} ms GPU")
-    check(len(identities) == len(outputs) == 1, 'control mismatch')
+    check(len(identities) == 1, 'control identity mismatch')
+    if opts.counting:
+        check(outputs['cpu'] == outputs['simd'] != outputs['shared']
+              and outputs['cpu'].lower() == outputs['shared'].lower(), 'counting transcript drift')
+        print('Reproduced Qwen 1.5B counting difference. SIMD32 matches CPU. Shared capitalizes each number.')
+        return
+    check(len(set(outputs.values())) == 1, 'control mismatch')
     if quant or chat:
         check(runs['shared']['submissions'] > runs['simd']['submissions']
               and runs['shared']['dispatches'] < runs['simd']['dispatches'],

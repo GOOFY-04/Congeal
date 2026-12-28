@@ -12,12 +12,13 @@ python -I -B tools/run_llama.py --prompt "The capital of France is" --cache
 ```
 
 - Type a message at the `>` prompt. Type `/exit` on its own line to quit. For a script, use `--stdin-file turns.txt` with UTF-8 lines and a final `/exit`. The input limit is 1 MiB.
+- Use `--model target/llama/qwen2.5-1.5b-instruct-q4_k_m.gguf` for the [1.5B model](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/blob/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf). The 1,117,320,736-byte file uses a bounded read-only guest snapshot. The runner disables optional CPU weight repacking in all 1.5B controls. That copy would require a 979,517,952-byte anonymous mapping, above the 512 MiB single-map limit.
 - Use `--model target/llama/SmolLM2-135M-Instruct-Q4_K_M.gguf` for the [smaller model](https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/blob/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q4_K_M.gguf). The [runner](../tools/run_llama.py) verifies the archive, model, executable and eleven bundled libraries on every launch. It stages the release once under `target/llama/console/bin`. It never downloads inputs.
 - The defaults are `--mode simd --context 256 --tokens 32 --timeout 900`. The limit includes waiting for input. Use `--mode shared` to disable the experimental SIMD32 profile or `--mode cpu` for the translated CPU control. The guest is single-threaded for inference. Flash Attention and BF16 are disabled.
 - The optional `--cache` stores compiled libraries and Vulkan pipeline state under the trusted local output directory. Existing cache environment variables take priority. On this laptop the same single-turn Qwen prompt took 82.36 seconds inside the guest with empty caches and 22.45 seconds on the next launch. Both produced the same Paris answer with 5,004 dispatches and 45 submissions. Other applications ran concurrently. These timings include startup.
 - The host does not expose a network port. The guest CLI uses process-local loopback. No transcript or report is saved by default. Use `--report new-report.json` for counters. Command-line prompts can appear in command history and process listings. Use trusted inputs and keep session data private.
 
-An interactive test waited for the CLI prompt before each input. Qwen2.5 answered a question in Chinese about the capital of France, then interpreted a short follow-up about Italy in context. The answers named Paris and Rome respectively. The test sent `/exit` and observed exit code zero, three input lines, 8,896 dispatches and 80 submissions. A separate SmolLM2 file-input run completed two English turns with 10,872 dispatches and 108 submissions.
+An interactive test waited for the CLI prompt before each input. Qwen2.5 0.5B answered a question in Chinese about the capital of France, then interpreted a short follow-up about Italy in context. The answers named Paris and Rome respectively. The test sent `/exit` and observed exit code zero, three input lines, 8,896 dispatches and 80 submissions. The 1.5B model answered the same two live turns correctly, reported 2.6 and 2.4 tokens/s and exited with 10,368 dispatches and 96 submissions. A separate SmolLM2 file-input run completed two English turns with 10,872 dispatches and 108 submissions.
 
 ## Reproduce the three controls
 
@@ -147,11 +148,12 @@ python -B tests/volume_texture.py --gpu 4060 --reduction target/simd.metallib `
 
 ## Instruction models on the ARM64 CLI
 
-The same [harness](../tests/llama_metal.py) also covers two Q4_K_M instruction models. Download [SmolLM2 135M Instruct](https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/blob/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q4_K_M.gguf) and [Qwen2.5 0.5B Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/blob/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf) into the same input folder as the b13743 archive. File names and digests are checked before launch.
+The same [harness](../tests/llama_metal.py) also covers three Q4_K_M instruction models. Download [SmolLM2 135M Instruct](https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/blob/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q4_K_M.gguf) and [Qwen2.5 0.5B Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/blob/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf) plus [Qwen2.5 1.5B Instruct](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/blob/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf) into the same input folder as the b13743 archive. File names and digests are checked before launch.
 
 ```powershell
 $inputs = 'target/llama'
-foreach ($model in @('SmolLM2-135M-Instruct-Q4_K_M.gguf', 'qwen2.5-0.5b-instruct-q4_k_m.gguf')) {
+foreach ($model in @('SmolLM2-135M-Instruct-Q4_K_M.gguf', 'qwen2.5-0.5b-instruct-q4_k_m.gguf',
+                     'qwen2.5-1.5b-instruct-q4_k_m.gguf')) {
   $opts = @(
     '--archive', "$inputs/llama-b13743-bin-macos-arm64.tar.gz",
     '--model', "$inputs/$model",
@@ -172,10 +174,13 @@ Each model ran in single-turn mode with a 128-token context, greedy decoding, on
 | --- | ---: | ---: | ---: | ---: | ---: |
 | SmolLM2 135M | 3.16 | 1.16 | 1,448 / 1,944 | 4.45 | 48 / 4,832 |
 | Qwen2.5 0.5B | 1.18 | 0.75 | 3,856 / 4,656 | 4.59 | 80 / 8,896 |
+| Qwen2.5 1.5B | 0.57 | 0.39 | 562 / 678 | 2.62 | 12 / 1,296 |
 
-The CPU and both Metal configurations emitted byte-identical text within each row. SmolLM2 completed the capital-of-France prompt with Paris in eight sampled tokens including the stop token. Qwen counted through “eight,” before reaching the token limit. The release warns that it overrides the type of token 128247 in this Qwen file on all three paths. No model bytes were changed.
+The CPU and both Metal configurations emitted byte-identical text within each row. SmolLM2 completed the capital-of-France prompt with Paris in eight sampled tokens including the stop token. Qwen 0.5B counted through “eight,” before reaching the token limit. Qwen 1.5B answered the capital question with Paris, using two sampled tokens including stop. Its decode rate covers just one timed step. See the [longer runs](#qwen-15b-benchmark) for generation throughput. The release warns that it overrides the type of token 128247 in this Qwen file on all three paths. No model bytes were changed.
 
-The test checks the transcript digest, token counts, guest and backend identities and ordered kernel traces. It does not compare logits. GPU routes still use the guest CPU for some operations. The shared Qwen run mirrored 384 subranges, copying 3,010,560 bytes in each direction at synchronous boundaries. The experimental SIMD32 run required no such transfers.
+The test checks the transcript digest, token counts, guest and backend identities and ordered kernel traces. It does not compare logits. GPU routes still use the guest CPU for some operations. The shared Qwen 0.5B run mirrored 384 subranges, copying 3,010,560 bytes in each direction at synchronous boundaries. The experimental SIMD32 run required no such transfers.
+
+A second Qwen 1.5B prompt asked for a count in words. Both CPU and SIMD32 used lower case. The shared path capitalized each number. All three generated 16 tokens through eight. To reproduce this difference, run `tests/llama_metal.py` with the same 1.5B options, a new output directory and `--counting`. This diagnostic pins both transcripts and the two Metal kernel traces separately. A successful reproduction still records a difference.
 
 ## Probability comparisons
 
@@ -216,6 +221,36 @@ foreach ($model in @('stories15M-q4_0.gguf', 'stories15M-q8_0.gguf',
 ```
 
 The test verifies the archive, models, selected executable, libraries, zero exits, MSL request counts, per-submission kernel sequences and KLD digests. It checks token IDs, probability mass and perplexity reconstructed from the scored tokens. The regression limits for this input are a relative PPL difference below 3.5%, at least 26 top-1 matches, mean TV below 0.05 and mean KL below 0.007. These are local regression thresholds chosen after the first observations. They provide no accuracy guarantee on other prompts.
+
+### Qwen float32 reference
+
+On Qwen2.5 1.5B the translated CPU produced a PPL of 67.7769. Shared produced 68.3508 with 30/30 top-1 matches, mean TV 0.01418 and KL 0.000779. SIMD32 produced 69.0000 with 29/30 matches, mean TV 0.04389 and **KL 0.007103**. The SIMD32 comparison exceeds the 0.007 CPU regression limit. The first row accounts for the one changed top-1 token. Disabling Metal fusion produced identical KLD files. Float32 key and value caches still gave KL 0.007077 against the original CPU run.
+
+A separate [NumPy reference](../tests/llama_qwen_reference.py) reads the same GGUF weights using the upstream [gguf](https://pypi.org/project/gguf/) dequantizers. It evaluates the same two token chunks using a float32 [Qwen2 forward pass](https://github.com/ggml-org/llama.cpp/blob/b13743/src/models/qwen2.cpp), scores the same thirty targets and applies the same clipping window for distribution comparisons. It keeps no model cache and writes no weights. Each invocation first verifies the original ARM64 runs. The table compares each path with this independent estimate.
+
+| Model | Reference PPL | CPU mean KL | Shared mean KL | SIMD32 mean KL | SIMD32 mean TV | SIMD32 top-1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5 0.5B | 76.93774 | 0.002256 | 0.002449 | 0.00000352 | 0.000906 | 30 / 30 |
+| Qwen2.5 1.5B | 69.00104 | 0.007094 | 0.006608 | 0.00000362 | 0.000830 | 30 / 30 |
+
+SIMD32 was closest to float32 on this sample. The guest's [CPU implementation](https://github.com/ggml-org/llama.cpp/blob/b13743/ggml/src/ggml-cpu/ggml-cpu.c#L304-L307) can use Q8_K activations for Q4_K dot products. Differences in kernel arithmetic are a possible contributor. The measurements do not isolate one cause. The float32 check has a separate threshold and leaves the CPU-based failure visible.
+
+With NumPy and `gguf==0.19.0` in the test interpreter, run the following. For the smaller model reuse the matching probability output above with `--verify-only`. The last command below intentionally reports the **known CPU comparison failure** on the 1.5B sample.
+
+```powershell
+$inputs = 'target/llama'
+$model = 'qwen2.5-1.5b-instruct-q4_k_m.gguf'
+$opts = @(
+  '--archive', "$inputs/llama-b13743-bin-macos-arm64.tar.gz",
+  '--model', "$inputs/$model", '--gpu', '4060',
+  '--engine', 'target/guest-engine/vectors',
+  '--backend', 'target/multi-draw/release/reverse_molten.dll',
+  '--out', "$inputs/probabilities-$model"
+)
+python -I -B tests/llama_qwen_reference.py @opts
+if ($LASTEXITCODE) { throw 'Float32 reference failed' }
+python -I -B tests/llama_distribution.py @opts --verify-only
+```
 
 ## Console chat and the embedded server
 
@@ -290,3 +325,15 @@ foreach ($first in 'cpu', 'simd') {
   }
 }
 ```
+
+### Qwen 1.5B benchmark
+
+A separate development run used the same pp32 and tg16 settings with `--repack 0`, one process per mode and three measured samples. Other applications ran concurrently, including a Unity tour. This comparison uses the translated ARM64 CPU as its baseline.
+
+| Execution | Prompt tokens/s | Generated tokens/s | Submissions / dispatches |
+| --- | ---: | ---: | ---: |
+| ARM64 CPU | 1.34 ± 0.06 | 0.635 ± 0.008 | 0 / 0 |
+| Shared | 1.28 ± 0.08 | 0.392 ± 0.004 | 14,893 / 17,967 |
+| SIMD32 | 51.30 ± 1.16 | 2.934 ± 0.030 | 318 / 34,344 |
+
+The SIMD32 generation mean was 4.62 times the translated CPU mean. To reproduce it, select `qwen2.5-1.5b-instruct-q4_k_m.gguf` in the benchmark loop above and run the `simd` order. The harness checks the repack flag in each timing record.

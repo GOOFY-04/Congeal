@@ -16,7 +16,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from llama_metal import ROOT, check, digest, options, prepare, process  # noqa: E402
+from llama_metal import ROOT, QWEN15, check, digest, options, prepare, process  # noqa: E402
 
 CLI = 'llama-perplexity'
 FILE = '/tmp/control.kld'
@@ -41,6 +41,10 @@ HEADERS = {
 # and mirrored buffers, compute submissions, ordered function digest.
 STORIES_SHARED = (6, 102, 634880, 74, 15, 0, 74, '2f9beaafb927ae3782bf588c1ba99e88d77784a9b3cb0e2ca2804de3342517e9')
 WORKLOADS = {
+    QWEN15: dict(
+        vocab=151936,
+        shared=(7, 678, 10895360, 562, 169, 2, 450, '85afb9a072486c9dda12606af6a13e9ba9c84b231f429471b7b8d8aa9f548f9d'),
+        simd=(13, 1296, 931487744, 12, 6, 0, 10, '34bcfc09d885b619c83bfba34974abc1764630f33ca5e7dbc6b34240ca7e93d7')),
     'stories15M-q4_0.gguf': dict(
         vocab=32000, shared=STORIES_SHARED,
         simd=(12, 248, 88295424, 4, 5, 0, 2, 'b6ffcd0e9d8048378671ba534cb3bdce30d01ed8b1cd4d2ddff511af9e2f95b7')),
@@ -124,13 +128,16 @@ def compare(cpu, metal):
                 meanKL=float(kl.mean()))
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__)
+def arguments(description):
+    ap = argparse.ArgumentParser(description=description)
     for field in ('archive', 'model', 'engine', 'backend', 'out'):
         ap.add_argument('--'+field, type=Path, required=True)
     ap.add_argument('--gpu', default='4060')
     ap.add_argument('--verify-only', action='store_true')
-    opts = ap.parse_args()
+    return ap.parse_args()
+
+
+def controls(opts):
     check(opts.model.name in WORKLOADS, 'expected a pinned quantized GGUF')
     spec = WORKLOADS[opts.model.name]
     if not opts.verify_only:
@@ -147,6 +154,13 @@ def main():
         check(opts.gpu.casefold() in p['device'].casefold(), 'unexpected GPU')
         runs[mode] = read_result(opts.out, mode, spec['vocab'], p['exportedData'])
     check(len(identities) == 1, 'controls use different devices or native imports')
+    return runs
+
+
+def main():
+    opts = arguments(__doc__)
+    runs = controls(opts)
+    spec = WORKLOADS[opts.model.name]
     metrics = {mode: compare(runs['cpu'], runs[mode]) for mode in ('shared', 'simd')}
     print(json.dumps(dict(model=opts.model.name, vocabulary=spec['vocab'], positions=ROWS,
                           cpuPpl=runs['cpu'][0], **metrics), indent=2, allow_nan=False))
