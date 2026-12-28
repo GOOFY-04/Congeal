@@ -55,7 +55,7 @@ METHODS = {
         encodeSignalEvent:value: encodeWaitForEvent:value: computeCommandEncoder
         computeCommandEncoderWithDispatchType: computeCommandEncoderWithDescriptor:
         blitCommandEncoder renderCommandEncoderWithDescriptor:
-        addScheduledHandler: addCompletedHandler: presentDrawable: presentDrawable:afterMinimumDuration: commit
+        addScheduledHandler: addCompletedHandler: presentDrawable: presentDrawable:afterMinimumDuration: enqueue commit
         waitUntilScheduled waitUntilCompleted status
     """.split()),
     COMPUTE: set("""

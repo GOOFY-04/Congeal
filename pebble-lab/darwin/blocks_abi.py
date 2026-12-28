@@ -99,6 +99,16 @@ class Blocks:
         vm.uc.context_restore(context)
         return None
 
+    def group_handlers(self, groups):
+        """Run each group's blocks with its original command and return PC."""
+        vm = self.vm
+        lr = vm.uc.reg_read(LR)
+        for cmd, blocks in reversed(groups):
+            work = deque((fn, ptr) for ptr in blocks for fn in ('invoke', 'release'))
+            self.metal_stack.append((lr, vm.ref(cmd, 1), work))
+            lr = self.next_handler
+        return self._advance()
+
     def handlers(self,cmd,blocks,*,resume=None):
         # Invoke scheduled or completed handlers in registration order on
         # the translated thread. A deferred completion can interrupt a guest

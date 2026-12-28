@@ -448,6 +448,8 @@ class MetalABI:
         self.buffers = {}
         self.buffer_bytes = 0
         self.buffer_peak = 0
+        self.buffer_handle_limit = 2048
+        self.peak_buffer_handles = 0
         self.managed_buffers = 0
         self.managed_bytes = 0
         self.managed_peak = 0
@@ -634,8 +636,8 @@ class MetalABI:
         # A guest mapping must never expose bytes belonging to a neighbouring
         # allocation. Reserve the complete last page, even for a 48-byte quad.
         size = (length + self.page_size - 1) & -self.page_size
-        require(self.buffer_bytes + size <= self.buffer_limit and len(self.buffers) < 2048,
-                'lab Metal buffer limit')
+        require(self.buffer_bytes + size <= self.buffer_limit, 'Metal buffer byte limit')
+        require(len(self.buffers) < self.buffer_handle_limit, 'Metal buffer handle limit')
         vm = self.vm
         native = vm.handle(device, 'MTLDevice')
         self._bind()
@@ -667,6 +669,7 @@ class MetalABI:
             self.buffers[ptr] = entry
             self.buffer_bytes += size
             self.buffer_peak = max(self.buffer_peak, self.buffer_bytes)
+            self.peak_buffer_handles = max(self.peak_buffer_handles, len(self.buffers))
             self.managed_buffers += storage == 1
             vm.trace.append('Metal buffer %d bytes, storage %d' % (length, storage))
             return ptr
@@ -768,7 +771,7 @@ class MetalABI:
         vm = self.vm
         addr, size = entry['address'], entry['size']
         # Metal releases the backing, but the app still owns its VM range.
-        vm.uc.mem_map(addr, size, UC_PROT_READ | UC_PROT_WRITE)
+        vm.uc.mem_map(addr, size, entry.get('guestProtection', UC_PROT_READ | UC_PROT_WRITE))
         native = vm.metal.checked(self.lib.rm_contents(entry.get('staging') or entry['handle']))
         for offset in range(0, size, 1 << 20):
             n = min(size - offset, 1 << 20)
@@ -783,22 +786,44 @@ class MetalABI:
         vm, system = self.vm, self.vm.extension
         if options & ~0x311 or options >> 8 > 2 or not hasattr(system, 'borrowed'):
             return NotImplemented
-        if not addr or not size or (addr | size) & 16383:
+        if not addr or not size or addr % self.page_size:
             return 0
-        owned = max(system.live.get(addr, 0), system.mapped.get(addr, 0))
-        if size > owned or addr in system.borrowed:
+        requested = size
+        size = (size + self.page_size - 1) & -self.page_size
+        # A page-aligned weight tensor may start inside a read-only private
+        # mapping. Never extend the borrowed region beyond that one mapping
+        # or increase its guest permissions, even while attached to Vulkan.
+        end = addr + size
+        mapped = any(p <= addr and end <= p+n for p, n in system.mapped.items())
+        if not mapped and size > system.live.get(addr, 0):
             return 0
-        if not any(low <= addr and addr + size <= high + 1 and prot == 3
-                   for low, high, prot in vm.uc.mem_regions()):
+        if any(p < end and addr < p+n for p, n in system.borrowed.items()):
             return 0
+        protection, cursor = None, addr
+        for low, high, prot in sorted(vm.uc.mem_regions()):
+            if low <= cursor <= high:
+                if prot not in (UC_PROT_READ, UC_PROT_READ | UC_PROT_WRITE):
+                    return 0
+                if protection is not None and prot != protection:
+                    return 0
+                protection, cursor = prot, high + 1
+                if cursor >= end:
+                    break
+        if cursor < end or (not mapped and protection == UC_PROT_READ):
+            return 0
+        # Move the entire final page, even for a short transfer. The public
+        # length and deallocator still refer to the exact original byte count.
         ptr = self._buffer(device, size, options, source=addr)
+        vm.handle(ptr, 'MTLBuffer')['length'] = requested
         entry = self.buffers[ptr]
+        entry['borrowedLength'] = requested
         require(entry['size'] == size, 'unaligned borrowed buffer')
         native = vm.metal.checked(self.lib.rm_contents(entry.get('staging') or entry['handle']))
         entry['address'] = addr
+        entry['guestProtection'] = protection
         vm.uc.mem_unmap(addr, size)
         try:
-            vm.uc.mem_map_ptr(addr, size, UC_PROT_READ | UC_PROT_WRITE, native)
+            vm.uc.mem_map_ptr(addr, size, protection, native)
         except BaseException:
             self._restore_pages(entry)
             entry['address'] = 0
@@ -847,7 +872,7 @@ class MetalABI:
                 self._restore_pages(entry)
                 if entry.get('deallocator'):
                     self.vm.callbacks.deallocators.append(
-                        (entry['deallocator'], entry['address'], entry['size']))
+                        (entry['deallocator'], entry['address'], entry.get('borrowedLength', entry['size'])))
         if 'staging' in entry:
             self.vm.metal.destroy(entry['staging'])
             self.managed_bytes -= entry['size']

@@ -505,8 +505,14 @@ class EncoderABI:
             outputs.add(destination)
         require(len(dimensions)==1, 'attachment dimensions differ')
         width, height = next(iter(dimensions))
-        require(desc.get('renderTargetWidth', 0) in (0, width) and
-                desc.get('renderTargetHeight', 0) in (0, height), 'unsupported render target extent')
+        # The runtime clips each nonzero axis to the selected mip. Preserve
+        # the render area for load/store operations as well as the viewport.
+        area = (min(desc.get('renderTargetWidth') or width, width),
+                min(desc.get('renderTargetHeight') or height, height))
+        if area != (width, height):
+            extent = Record(op=61)
+            extent.args[:2] = area
+            resolves.append(extent)
         require(len(samples)==1, 'attachment sample counts differ')
         # Complete validation first. A failed descriptor must not leave prefix
         # records or retained resources on a reusable command buffer.
@@ -538,7 +544,7 @@ class EncoderABI:
             if stencil.get('texture'):
                 start.args[7:11]=1,stencil['loadAction'],stencil['storeAction'],stencil['clearStencil']
         viewport = Record(op=33)
-        viewport.floats[:] = (0, 0, *next(iter(dimensions)), 0, 1)
+        viewport.floats[:] = (0, 0, *area, 0, 1)
         state['records'].extend([start, viewport])
         state['pipeline'] = 0
         state['textures'].clear()
@@ -553,11 +559,17 @@ class EncoderABI:
         require(address and address <= (1 << 64) - 8*count, 'invalid binding array')
         return struct.unpack(f'<{count}Q', self.vm.uc.mem_read(address, 8*count))
 
+    def _render_sampler_limit(self):
+        extension = getattr(self.vm, 'extension', None)
+        return 32 if getattr(extension, 'experimental_family', 0) == 4 else 16
+
     def _range(self, cmd, state, op, args, compute):
         # On Darwin ARM64 an NSRange occupies two successive integer registers.
         single, kind, limit, kernel = BINDING_RANGES[op]
         if kernel != compute:
             return NotImplemented
+        if not compute and kind == 'MTLSamplerState':
+            limit = self._render_sampler_limit()
         buffer = kind == 'MTLBuffer'
         strided = op == STRIDED_RANGE
         at = 3 if strided else 2 if buffer else 1
@@ -896,7 +908,7 @@ class EncoderABI:
         elif op in BINDINGS:
             ptr, slot = args[:2]
             typ = BINDINGS[op][1]
-            require(slot < (128 if typ == 'MTLTexture' else 16), 'bad render binding index')
+            require(slot < (128 if typ == 'MTLTexture' else self._render_sampler_limit()), 'bad render binding index')
             native = None
             if ptr:
                 require(vm.handle(ptr, typ)['device'] == state['device'], 'cross-device binding')
@@ -1136,7 +1148,8 @@ class EncoderABI:
         event_values = self._event_values(state)
         records, indirect_count = indirect_compute.expand(self, cmd, state)
         uploads, pending = vm.metal_abi.pending_uploads(self.active[cmd])
-        overlap = (self.overlap_present and self._presenting is None and not uploads and not indirect_count
+        overlap = (self.overlap_present and 'queueCallbacks' not in state
+                   and self._presenting is None and not uploads and not indirect_count
                    and pending_graphics.eligible(self, cmd, state))
         if self.transfer_log is not None:
             self._digest_launches(records)
@@ -1301,6 +1314,10 @@ class EncoderABI:
         vm.trace.append('Metal GPU completed %d records, %d guest draws' %
                         (len(records), len(state['draws'])))
         blocks = state.pop('scheduled', []) + state.pop('completed', [])
+        if 'queueCallbacks' in state:
+            if blocks:
+                state['queueCallbacks'].append((cmd, blocks))
+            return 0
         if resume is not None:
             return vm.callbacks.handlers(cmd, blocks, resume=resume)
         return vm.callbacks.handlers(cmd, blocks)
@@ -1620,8 +1637,10 @@ class EncoderABI:
                 value['present'] = args[0]
                 value['minimumDuration'] = duration
                 return 0
+            if op == 'enqueue':
+                return self.queues.enqueue(p, value)
             if op == 'commit':
-                return self._submit(p, value)
+                return self.queues.commit(p, value)
             if op in COMMAND_TIMES:
                 times = value.get('times', (0, 0, 0, 0))
                 return self.vm.kit._return_doubles(times[COMMAND_TIMES.index(op)] * 1e-9)
@@ -1629,7 +1648,7 @@ class EncoderABI:
                 require(value['status'] == 4, 'GPU command incomplete')
                 return 0
             if op == 'status':
-                return value['status']
+                return value['status'] or int(value.get('enqueued', False))
         return NotImplemented
 
     def _invoke(self, pc, renderer, cmd, rpd):

@@ -159,6 +159,14 @@ fn record(
         Render => {
             active.idle()?;
             let mut pass = rt::RenderPassDescriptor::default();
+            let mut extents = attachments.iter().filter(|x| x.op == RenderExtent as u32);
+            if let Some(size) = extents.next() {
+                if extents.next().is_some() {
+                    return Err("duplicate render extent".into());
+                }
+                pass.render_target_width = size.n(0)?;
+                pass.render_target_height = size.n(1)?;
+            }
             let mut resolves = [None; 10];
             for item in attachments.iter().filter(|x| x.op == RenderResolve as u32) {
                 // rm_record range-checks the slot before accepting a prefix.
@@ -648,17 +656,24 @@ unsafe fn record_impl(
                 let r = &records[i];
                 let ordinal = i + extra;
                 let repeated = runs.map_or(1, |ns| ns[i] as usize);
-                // At most seven additional colors and ten resolve destinations.
+                // Seven extra colors, ten resolves and one explicit render area.
+                if r.op == Op::RenderExtent as u32 {
+                    active.idle()?;
+                    if i - begin >= 18 {
+                        return Err(format!("command {ordinal}: invalid render extent prefix"));
+                    }
+                    continue;
+                }
                 if r.op == Op::RenderResolve as u32 {
                     active.idle()?;
-                    if r.slot > 9 || r.a.is_null() || i - begin >= 17 {
+                    if r.slot > 9 || r.a.is_null() || i - begin >= 18 {
                         return Err(format!("command {ordinal}: invalid resolve attachment"));
                     }
                     continue;
                 }
                 if r.op == Op::RenderColor as u32 {
                     active.idle()?;
-                    if !(1..=7).contains(&r.slot) || r.a.is_null() || i - begin >= 17 {
+                    if !(1..=7).contains(&r.slot) || r.a.is_null() || i - begin >= 18 {
                         return Err(format!("command {ordinal}: invalid extra color attachment"));
                     }
                     continue;

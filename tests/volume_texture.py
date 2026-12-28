@@ -41,6 +41,28 @@ def probe_swizzle(lib, check, own, device, queue, path):
     print('PASS sampled texture and view swizzles, including BGRA, repeated red and alpha one')
 
 
+def probe_extent(lib, check, own, device, queue):
+    # The first clear covers the image. A second one covers only one
+    # 32-pixel tile. Verify every pixel after the transfer to shared memory.
+    target = own(lib.rm_texture(device, 70, 64, 64, 4, 2, 1))
+    dst = own(lib.rm_buffer(device, 64*64*4, 0, None))
+    records = (Record * 8)(Record(3, 0, target), Record(4), Record(61),
+                           Record(3, 0, target), Record(4), Record(1),
+                           Record(9, 0, target, dst), Record(4))
+    records[0].args[:2] = records[3].args[:2] = 2, 1
+    records[0].floats[:4] = 0, 0, 1, 1
+    records[2].args[:2] = 32, 32
+    records[3].floats[:4] = 1, 0, 0, 1
+    records[6].args[:6] = 0, 256, 16384, 64, 64, 1
+    cmd = own(lib.rm_record(queue, records, len(records)))
+    check(commit_for_wait(lib, cmd))
+    check(lib.rm_wait(cmd, False))
+    result = ct.string_at(check(lib.rm_contents(dst)), 64*64*4)
+    red, blue = bytes([255, 0, 0, 255]), bytes([0, 0, 255, 255])
+    assert result == (red*32 + blue*32)*32 + blue*(64*32), 'incorrect partial render area'
+    print('PASS partial render area and preservation of adjacent tiles')
+
+
 def test(dll, gpu, shader=None):
     metal = Metal(dll.resolve())
     check, lib = metal.checked, metal.lib
@@ -59,6 +81,7 @@ def test(dll, gpu, shader=None):
         profile = abi.supports_family(device, 1004)
         assert not abi.supports_family(device, 1005)
         queue = own(lib.rm_object(device, 1, 8))
+        probe_extent(lib, check, own, device, queue)
         if shader:
             probe_swizzle(lib, check, own, device, queue, shader)
         tex = own(lib.rm_texture_with_depth(device, 70, 16, 16, 1, 2, 2, 1, 7, 1, 8))

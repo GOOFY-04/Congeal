@@ -297,6 +297,35 @@ class Scheduled(unittest.TestCase):
         enc._presenting = (enc.last, None)
         enc.close()
 
+    def test_committed_command_waits_for_predecessor_and_runs_its_own_guest_callbacks(self):
+        for native in (False, True):
+            with self.subTest(native=native):
+                vm, first, log = prepared(native)
+                second = 505
+                state = dict(first, scheduled=[CALLBACK+128], completed=[COMPLETE+128])
+                vm.objects[second] = ['MTLCommandBuffer', state, 1]
+                vm.encoder.active[second] = set()
+                queues = vm.encoder.queues
+                queues.commands[second] = QUEUE
+                queues.queues[QUEUE].active += 1
+                queues.enqueue(COMMAND, first)
+                queues.enqueue(second, state)
+                self.assertEqual(invoke(vm, ((COMMIT,), (STATUS,)), receivers=(second, second)), 2)
+                self.assertFalse(log)
+                self.assertEqual(vm.objects[second][2], 2)
+                self.assertEqual(invoke(vm, ((COMMIT,), (STATUS,)), receivers=(COMMAND, second)), 4)
+                self.assertEqual([value for action, value in log if action == 'release'],
+                                 [CALLBACK, COMPLETE, CALLBACK+128, COMPLETE+128])
+                for block, ptr in ((CALLBACK, COMMAND), (CALLBACK+128, second)):
+                    for base in (block, block+64):
+                        self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(base, 8))[0], ptr)
+                    self.assertEqual(vm.objects[ptr][2], 1)
+                self.assertFalse(vm.callbacks.metal_stack)
+                self.assertFalse(queues.deferred)
+                self.assertEqual(vm.uc.reg_read(PC), RETURN)
+                self.assertEqual(vm.encoder.submissions, 2)
+                self.assertEqual(queues.queues[QUEUE].active, 0)
+
     def test_callbacks_resume_once_and_preserve_the_red_zone(self):
         for native in (False, True):
             with self.subTest(native=native):

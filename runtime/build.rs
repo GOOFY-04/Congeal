@@ -64,6 +64,11 @@ fn main() {
 
     let encoder = src.join("render_encoder.rs");
     let mut raw = fs::read_to_string(&encoder).unwrap().replace("\r\n", "\n");
+    // The experimental graphics profile permits sparse render sampler slots.
+    // Keep the actual format, argument table indices and compute limit unchanged.
+    replace(&mut raw, "samplers: vec![None; SAMPLER_SLOTS as usize]",
+        "samplers: vec![None; 2 * SAMPLER_SLOTS as usize]");
+    replace(&mut raw, "if index >= SAMPLER_SLOTS {", "if index >= 2 * SAMPLER_SLOTS {");
     replace(
         &mut raw,
         "    Indirect {\n        arguments: &'a Buffer,",

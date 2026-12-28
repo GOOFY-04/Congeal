@@ -18,6 +18,7 @@ class Queue:
     handle: int = 0
     active: int = 0
     waiting: deque = field(default_factory=deque)
+    enqueued: deque = field(default_factory=deque)
 
 
 class CommandQueues:
@@ -26,6 +27,7 @@ class CommandQueues:
         self.vm = encoder.vm
         self.queues = {}
         self.commands = {}
+        self.deferred = set()
         self.created = self.native_count = self.waits = self.unretained = 0
 
     def create(self, device, limit):
@@ -78,12 +80,70 @@ class CommandQueues:
             self.unretained += 1
         return cmd
 
+    def enqueue(self, cmd, value):
+        queue = self.queues.get(value['commandQueue'])
+        require(queue is not None and not value['status'] and not value.get('enqueued'),
+                'invalid Metal enqueue')
+        queue.enqueued.append(cmd)
+        value['enqueued'] = True
+        return 0
+
+    def commit(self, cmd, value):
+        queue = self.queues.get(value['commandQueue'])
+        if not queue or not queue.enqueued:
+            return self.encoder._submit(cmd, value)
+        require(not value['status'] and not value['encoder'], 'invalid Metal commit')
+        require(not value.get('commandDebugDepth'), 'unclosed command debug group')
+        if queue.enqueued[0] != cmd:
+            # A commit without an explicit enqueue takes the next position.
+            # Keep the command alive even if its autorelease pool is drained.
+            if not value.get('enqueued'):
+                self.enqueue(cmd, value)
+            value['status'] = 2
+            self.deferred.add(self.vm.ref(cmd, 1))
+            return 0
+
+        queue.enqueued.popleft()
+        value.pop('enqueued', None)
+        if not queue.enqueued or queue.enqueued[0] not in self.deferred:
+            return self.encoder._submit(cmd, value)
+
+        # Issue only the contiguous committed prefix, in reservation order.
+        # Finish it synchronously before jumping into any guest callbacks.
+        group, held = [(cmd, value)], []
+        callbacks = []
+        try:
+            while queue.enqueued and queue.enqueued[0] in self.deferred:
+                ptr = queue.enqueued.popleft()
+                self.deferred.remove(ptr)
+                held.append(ptr)
+                group.append((ptr, self.vm.handle(ptr, 'MTLCommandBuffer')))
+            for ptr, state in group:
+                state.pop('enqueued', None)
+                state['status'] = 0
+                state['queueCallbacks'] = callbacks
+                try:
+                    self.encoder._submit(ptr, state)
+                finally:
+                    state.pop('queueCallbacks', None)
+            if callbacks:
+                return self.vm.callbacks.group_handlers(callbacks)
+            return 0
+        finally:
+            for ptr in held:
+                self.vm.ref(ptr, -1)
+
     def finish(self, cmd):
         ptr = self.commands.pop(cmd, 0)
         if not ptr:
             return
         state = self.queues[ptr]
+        if cmd in state.enqueued:
+            state.enqueued.remove(cmd)
         state.active -= 1
+        if cmd in self.deferred:
+            self.deferred.remove(cmd)
+            self.vm.ref(cmd, -1)
         if state.waiting and not getattr(self.vm, 'closing', False):
             waiter, retained = state.waiting.popleft()
             require(waiter.wait == ('command_buffer', ptr), 'stale Metal queue waiter')
