@@ -4,19 +4,24 @@ These tests run published macOS applications on a local NVIDIA GeForce RTX 4060 
 
 ## SwarmECS Sandbox v0.4.0
 
-The [universal release](https://github.com/futuredo/swarm-ecs-sandbox/releases/tag/v0.4.0) uses Unity 6000.3.9f1. The two tests ran the 10,000-agent scene at 960 × 540. Both passed the player's deterministic twin-world probe. All 18 Metal library requests succeeded in each run with no language version fallback or pipeline failure. Neither run issued compute dispatches.
+The [universal release](https://github.com/futuredo/swarm-ecs-sandbox/releases/tag/v0.4.0) uses Unity 6000.3.9f1. The tests ran the 10,000-agent scene at 960 × 540. All passed the player's deterministic twin-world probe. All 18 Metal library requests succeeded in each run with no language version fallback or pipeline failure. These runs issued no compute dispatches.
 
 | Test | Presentations | Vulkan submissions | Draws | Timed GPU work | Wall time | End condition |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | `swarm` | 120 | 300 | 1,853 | 109.69 ms | 166.27 s | Frame limit |
-| `swarm-exit` | 122 | 290 | 1,213 | 61.39 ms | 162.81 s | Guest exit 0 |
+| `swarm-exit` | 118 | 288 | 1,217 | 96.93 ms | 166.02 s | Guest exit 0 |
+| `swarm-exit-bc` | 119 | 291 | 1,220 | 96.62 ms | 183.42 s | Guest exit 0 |
 
 ### What passed
 
 * **Keyboard input.** The launcher sends Space, 2 and Space as six key events. The test checks the highlighted Overview and Navigation tabs, the pause label and motion in a fixed 182 × 119 region. It counts pixels where at least one RGB channel changed by more than 20. The region changed by 3,417 pixels before pause, zero during pause, zero after the view switch while paused, and 3,712 after resume.
-* **Readback and exit.** The player's [built-in capture mode](https://github.com/futuredo/swarm-ecs-sandbox/blob/v0.4.0/Assets/SwarmSandbox/Runtime/SwarmAutomatedCapture.cs) synchronized 2,073,600 bytes and wrote a PNG to the guest filesystem. After the application exited normally, the harness decoded that PNG and compared all 518,400 RGB pixels with the last four independently captured drawables. Presentation 121 matched exactly. The check allows a different matching frame within that range on another run.
+* **Readback and exit.** The player's [built-in capture mode](https://github.com/futuredo/swarm-ecs-sandbox/blob/v0.4.0/Assets/SwarmSandbox/Runtime/SwarmAutomatedCapture.cs) synchronized 2,073,600 bytes and wrote a PNG to the guest filesystem. After the application exited normally, the harness decoded that PNG and compared all 518,400 RGB pixels with the last four independently captured drawables. Presentation 117 matched exactly in the default run and 118 in the BC run. The check allows a different matching frame within that range on another run.
 
-The active simulation ran slowly. Frames 102 to 105 took 16.78 seconds (about 0.18 FPS). Other development work ran concurrently. GPU time sums timed batches and excludes CPU translation and other host work. The timings are individual observations. Audio initialization failed and Unity decompressed unsupported texture formats in software. Networking, live mouse interaction and other Unity releases are outside these checks.
+### Compressed textures
+
+The optional `swarm-exit-bc` test selects the partial Mac 2 graphics profile. The same backend handled two BC3 sRGB textures and three block-padded mip copies without Unity's software decompression warning. The peak texture staging allocation fell from 15,376,032 bytes to 11,597,860 bytes (24.6%). This counter covers temporary texture uploads. Total GPU memory and frame rate are separate measurements.
+
+The active simulation ran slowly. Frames 102 to 105 took 16.78 seconds (about 0.18 FPS). Other development work ran concurrently. GPU time sums timed batches and excludes CPU translation and other host work. The timings are individual observations. Audio initialization failed. The default profile uses software texture decompression. Networking, live mouse interaction and other Unity releases are outside these checks.
 
 ### Reproduce
 
@@ -38,6 +43,7 @@ $opts = @(
 )
 python -I -B tests/arm64_apps.py swarm @opts --out target/apps/input-1
 python -I -B tests/arm64_apps.py swarm-exit @opts --out target/apps/exit-1
+python -I -B tests/arm64_apps.py swarm-exit-bc @opts --out target/apps/exit-bc-1
 ```
 
 Each run retains its report, launcher log and sampled frames. The exit test also writes `swarm.png`. Repeat a command with `--verify-only` to check saved results. The interactive test uses a fixed input schedule. A slow startup can miss that schedule and will fail the visual checks.
@@ -48,12 +54,21 @@ The [universal release](https://github.com/Ale-Newport/AfterFall/releases/tag/v0
 
 The menu run stopped at presentation 167 with 377 submissions, 601 draws, no compute dispatches and 10,368,000 bytes of managed texture readback. All eight shader requests succeeded without a language version fallback. Presentations 160 through 167 all matched the controls screenshot. The run took 449.39 seconds on the host. Timed GPU work summed to 160.43 ms. The `png-limit` status indicates a screenshot checkpoint. It does not establish normal shutdown or gameplay. Audio initialization failed and Unity used software texture decompression.
 
-### Reproduce the menu tour
+### Starting a new game
+
+The `afterfall-camp` test continues through world generation and navigation mesh creation. The game captured the starting camp, character and HUD at 960 × 540. Its sixth screenshot matched presentation 221 exactly. The test also checks the health bars, selected quick slot, clock and color variation in the central landscape. It stops at the screenshot boundary and leaves later gameplay and shutdown unverified.
+
+This run took 901.22 seconds, with 222 presentations, 520 submissions, 16,210 draws, 12,441,600 bytes of managed texture readback and 461.38 ms of timed GPU work. The 82 MSL 2.3 requests all succeeded with no pipeline failures or version fallback. The CPU path recorded 25.30 billion guest block visits, 790 million thread-local lookups and 499 million scalar math calls. Interactive performance remains out of reach.
+
+This longer test increases the live texture and buffer handle limits to 4,096 and 8,192. It explicitly enables `--relaxed-debug-groups`. Congeal counted 15 unmatched debug pops and four unclosed groups. Draw and pipeline checks stay enabled. The shorter menu test uses the default limits and strict debug nesting.
+
+### Reproduce the tour
 
 Use the same build as above. Verify `AFTERFALL-v0.1.1-macOS-universal.zip` against SHA-256 `568bff3f5d61b2f27f1f83e40be139d316fc3b3934d3195cb709545dcef91913` and extract the complete app. The harness checks all 176 relative filenames and file contents before and after execution. No game files or screenshots are distributed here.
 
 ```powershell
 python -I -B tests/arm64_apps.py afterfall --app target/apps/AFTERFALL.app --engine target/guest-engine/vectors --backend target/multi-draw/release/reverse_molten.dll --gpu 4060 --timeout 1300 --out target/apps/afterfall-1
+python -I -B tests/arm64_apps.py afterfall-camp --app target/apps/AFTERFALL.app --engine target/guest-engine/vectors --backend target/multi-draw/release/reverse_molten.dll --gpu 4060 --timeout 2250 --out target/apps/camp-1
 ```
 
 Add `--verify-only` to recheck an existing run. The guest writes PNGs into its virtual filesystem. The launcher exports only the requested files and the last eight completed frames.

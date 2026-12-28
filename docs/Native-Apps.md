@@ -8,7 +8,7 @@ See also the [Unity player tests](Unity-Metal.md) and [llama.cpp inference tests
 
 ![The fifth presented frame from Blender with the factory cube selected](media/blender-viewport.png)
 
-The image above came from a completed CAMetalLayer drawable at 640 × 480. The test starts with factory settings and disables the splash through Blender's Python interface. It captures presentations 2, 3 and 5 and ends on a **frame limit**. The edit probe below tests keyboard input. File dialogs, scene persistence and normal GUI shutdown remain unverified.
+The image above came from a completed CAMetalLayer drawable at 640 × 480. The test starts with factory settings and disables the splash through Blender's Python interface. It captures presentations 2, 3 and 5 and ends on a **frame limit**. The edit probe below tests keyboard input. File dialogs and normal GUI shutdown remain unverified. The [project test](#saving-and-reopening-a-project) checks persistence in background mode.
 
 | Probe | Output | Vulkan submissions | Draws | Compute dispatches | Timed GPU work | Wall time |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -20,7 +20,7 @@ The image above came from a completed CAMetalLayer drawable at 640 × 480. The t
 
 These are individual development runs on Windows x64 with an NVIDIA GeForce RTX 4060 Laptop GPU. The GPU column sums timed batches. Wall time includes startup, CPU translation, shader preparation and output. Caches were warm and other work ran concurrently. Do not compare these timings as a benchmark.
 
-All three background tests open the default camera, cube and light, write a PNG in guest memory and exit with code zero. The harness verifies the PNG hash, dimensions, opacity, background and face lighting. Cycles uses one CPU thread, two bounces and no denoiser. Cycles GPU rendering remains unavailable. The [Cycles device filter](https://github.com/blender/blender/blob/v4.5.18/intern/cycles/device/metal/util.mm) checks for an Apple GPU name and unified memory. The bridge reports the real NVIDIA device name and dedicated memory.
+The three factory-scene background tests open the default camera, cube and light, write a PNG in guest memory and exit with code zero. The harness verifies the PNG hash, dimensions, opacity, background and face lighting. Cycles uses one CPU thread, two bounces and no denoiser. Cycles GPU rendering remains unavailable. The [Cycles device filter](https://github.com/blender/blender/blob/v4.5.18/intern/cycles/device/metal/util.mm) checks for an Apple GPU name and unified memory. The bridge reports the real NVIDIA device name and dedicated memory.
 
 ### EEVEE deferred lighting
 
@@ -40,6 +40,16 @@ The `edit` probe sends **Tab → S → 2 → Return → Tab** to Blender. Its [C
 
 Blender reported a change from Object Mode to mesh editing and back. The final cube dimensions were (4, 4, 4), up from (2, 2, 2), with object scale unchanged at (1, 1, 1). The harness checks ten events, the selection toolbar and the orange outline in presentations 5, 8, 18 and 26. The measured widths were 57, 59, 117 and 115 pixels. All 209 library requests succeeded. This run also stopped at its frame limit.
 
+### Saving and reopening a project
+
+![EEVEE render of the saved box on frame eleven](media/blender-project.png)
+
+The `project` probe runs two independent ARM64 Blender processes. The first changes the cube's scale to (1.5, 0.5, 1), names it TestBox, adds a custom property and sets the current frame to 11. It saves an uncompressed project, changes the in-memory object and reloads the file. The launcher exports the closed 434,983-byte project to a new host file after exit 0.
+
+A fresh process opens the same bytes through a read-only input mount with automatic scripts disabled. The test checks the scene name list, scale, property and frame, then renders with EEVEE. It checks the file and frame in the PNG metadata, the lighting and two regions where the box differs from the factory cube. Both processes exited normally. The project digest was unchanged by the render.
+
+The first process took 45.05 seconds. The second took 99.49 seconds, including 27 Vulkan submissions, 42 draws, 131 compute dispatches and 124.85 ms of timed GPU work. The 512 × 512 PNG matched a separate run byte for byte. The launcher currently limits data exports to 16 MiB.
+
 ### Reproduce
 
 1. Complete [launcher setup](Launcher.md#setup), including the guest libc++ build. Install Apple Metal Developer Tools for Windows. The recorded tests used version 1.2.
@@ -56,7 +66,7 @@ $opts = @(
   '--backend', 'target/multi-draw/release/reverse_molten.dll',
   '--gpu', '4060'
 )
-foreach ($test in 'workbench', 'eevee', 'cycles', 'viewport', 'edit') {
+foreach ($test in 'workbench', 'eevee', 'cycles', 'viewport', 'edit', 'project') {
   python -I -B tests/arm64_apps.py $test @opts --out "target/apps/$test-1"
   if ($LASTEXITCODE) { throw "$test failed" }
 }

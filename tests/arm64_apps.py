@@ -17,13 +17,14 @@ math _opcode _typing _random _sha512 _bisect _heapq _json _struct _datetime bina
 _socket select array _posixsubprocess _bz2 _lzma _pickle _contextvars
 """.split()
 RENDERERS = {'workbench': ('BLENDER_WORKBENCH', 512), 'cycles': ('CYCLES', 256),
-             'eevee': ('BLENDER_EEVEE_NEXT', 512)}
+             'eevee': ('BLENDER_EEVEE_NEXT', 512), 'project': ('BLENDER_EEVEE_NEXT', 512)}
+EEVEE = ('eevee', 'project')
 
 
 def guest_macos(opts):
     # Blender selects the buffer-backed atomic path for macOS 13. Its newer
     # MSL 3.1 path needs a compiler beyond the Windows toolchain used here.
-    return '13.0' if opts.test == 'eevee' else '14.0'
+    return '13.0' if opts.test in EEVEE else '14.0'
 
 
 def check(condition, failure):
@@ -44,16 +45,54 @@ def options(opts):
             '--report', str(opts.out/'report.json'), '--progress', '15']
 
 
-def blender(opts):
-    renderer, dim = RENDERERS[opts.test]
+def blender_options(opts):
     cmd = options(opts)
-    if opts.test in ('workbench', 'eevee'):
+    if opts.test in ('workbench', *EEVEE):
         cmd.extend(['--experimental-family', '2002'])
-    if opts.test == 'eevee':
+    if opts.test in EEVEE:
         cmd.extend(['--guest-cpus', '2'])
     for mod in MODULES:
         cmd.extend(['--preload-module', f'Resources/4.5/python/lib/python3.11/lib-dynload/{mod}.cpython-311-darwin.so'])
-    expr = f"""import bpy
+    return cmd
+
+
+def blender_command(opts, cmd, expr, inputs=()):
+    return [*cmd, str(opts.app), '--', '--background', '--factory-startup', '-noaudio',
+            '--disable-autoexec', '--gpu-backend', 'metal', '--python-exit-code', '7',
+            *inputs, '--python-expr', expr]
+
+
+def save_project(opts):
+    cmd = blender_options(opts) + ['--export-data', '/tmp/box.blend', str(opts.out/'box.blend')]
+    return blender_command(opts, cmd, """import bpy
+cube=bpy.data.objects['Cube']
+cube.name='TestBox'
+cube.scale=(1.5,0.5,1)
+cube['test_value']=273
+bpy.context.scene.frame_set(11)
+print('SAVING PROJECT',flush=True)
+print(bpy.ops.wm.save_as_mainfile(filepath='/tmp/box.blend',compress=False,check_existing=False),flush=True)
+cube.scale=(1,1,1)
+del cube['test_value']
+print('RELOADING PROJECT',flush=True)
+print(bpy.ops.wm.open_mainfile(filepath='/tmp/box.blend',load_ui=False,use_scripts=False),flush=True)
+box=bpy.data.objects['TestBox']
+print('RECOVERED',tuple(box.scale),box['test_value'],bpy.context.scene.frame_current,flush=True)
+""")
+
+
+def blender(opts):
+    renderer, dim = RENDERERS[opts.test]
+    cmd = blender_options(opts) + ['--export-png', '/tmp/cube.png', str(opts.out/'cube.png')]
+    inputs = []
+    expr = 'import bpy\n'
+    if opts.test == 'project':
+        cmd.extend(['--input', str(opts.out/'save'/'box.blend')])
+        inputs.append('/Inputs/box.blend')
+        expr += """box=bpy.data.objects['TestBox']
+print('LOADED',tuple(box.scale),box['test_value'],bpy.context.scene.frame_current,flush=True)
+"""
+    expr += f"""
 s=bpy.context.scene
 print('SCENE', bpy.app.version, sorted(o.name for o in s.objects))
 s.render.engine={renderer!r}
@@ -68,7 +107,7 @@ s.render.use_stamp_date=False
 s.render.use_stamp_time=False
 s.render.use_stamp_render_time=False
 """
-    if opts.test == 'eevee':
+    if opts.test in EEVEE:
         expr += 's.eevee.taa_render_samples=4\n'
     if opts.test == 'cycles':
         expr += """s.cycles.samples=4
@@ -79,9 +118,7 @@ s.cycles.device='CPU'
     expr += """print('START',s.render.engine,flush=True)
 print(bpy.ops.render.render(write_still=True))
 print('DONE',s.render.engine)"""
-    return [*cmd, '--export-png', '/tmp/cube.png', str(opts.out/'cube.png'), str(opts.app), '--',
-            '--background', '--factory-startup', '-noaudio', '--disable-autoexec',
-            '--gpu-backend', 'metal', '--python-exit-code', '7', '--python-expr', expr]
+    return blender_command(opts, cmd, expr, inputs)
 
 
 def process(opts, report, arm64, libraries):
@@ -122,21 +159,44 @@ def cube_pixels(path, dim, renderer):
     return levels
 
 
-def verify_blender(opts, report, log):
-    renderer, dim = RENDERERS[opts.test]
+def background_exit(opts, report):
     p = process(opts, report, BLENDER, BLENDER_LIBS)
     check(report['status'] == 'guest-exited' and report['exitCode'] == p['exitCode'] == 0
           and not p.get('stop') and p['errorBytes'] == 0 and p['preloadedModules'] == len(MODULES)
           and p['presents'] == p['pipelineFailures'] == p['versionFallbacks'] == 0,
           'incomplete or failed render')
+    return p
+
+
+def check_save(opts, report, log):
+    p = background_exit(opts, report)
+    check(p['submissions'] == p['draws'] == p['dispatches'] == 0, 'expected CPU file operations')
+    path = opts.out/'box.blend'
+    check(p['exportedData'] == dict(bytes=path.stat().st_size, sha256=digest(path))
+          and path.read_bytes()[:12] == b'BLENDER-v405', 'missing or changed project')
     lines, offset = log.splitlines(), 0
-    for marker in ("SCENE (4, 5, 18) ['Camera', 'Cube', 'Light']", 'START '+renderer,
+    for marker in ('SAVING PROJECT', 'Info: Saved as "box.blend"', "{'FINISHED'}",
+                   'RELOADING PROJECT', 'Read blend: "/tmp/box.blend"', "{'FINISHED'}",
+                   'RECOVERED (1.5, 0.5, 1.0) 273 11', 'Blender quit'):
+        offset = lines.index(marker, offset) + 1
+    return p['exportedData']
+
+
+def verify_blender(opts, report, log):
+    renderer, dim = RENDERERS[opts.test]
+    p = background_exit(opts, report)
+    lines, offset = log.splitlines(), 0
+    scene = ["SCENE (4, 5, 18) ['Camera', 'Cube', 'Light']"]
+    if opts.test == 'project':
+        scene = ['Read blend: "/Inputs/box.blend"', 'LOADED (1.5, 0.5, 1.0) 273 11',
+                 "SCENE (4, 5, 18) ['Camera', 'Light', 'TestBox']"]
+    for marker in (*scene, 'START '+renderer,
                    "Saved: '/tmp/cube.png'", "{'FINISHED'}", 'DONE '+renderer, 'Blender quit'):
         offset = lines.index(marker, offset) + 1
-    if opts.test == 'eevee':
+    if opts.test in EEVEE:
         check(report['guestCPUs'] == 2 and 'Rendering 4 / 4 samples' in log and
               p['draws'] >= 24 and p['dispatches'] >= 75, 'incomplete EEVEE samples or lighting')
-    if opts.test in ('workbench', 'eevee'):
+    if opts.test in ('workbench', *EEVEE):
         check(report.get('experimentalFamily') == 'Mac2Graphics' and
               p['mslRequests'] == p['acceptedLibraries'] > 0 and p['computePipelines'] > 0
               and p['submissions'] > 0 and p['draws'] > 0 and p['dispatches'] > 0
@@ -149,6 +209,15 @@ def verify_blender(opts, report, log):
     path = opts.out/'cube.png'
     check(p['exportedPNG'] == dict(width=dim, height=dim, bytes=path.stat().st_size, sha256=digest(path)),
           'guest PNG missing or changed')
+    if opts.test == 'project':
+        with Image.open(path) as im:
+            check(im.info.get('File') == '/Inputs/box.blend' and im.info.get('Frame') == '011',
+                  'render metadata does not identify the saved project and frame')
+            # The changed shape moves the dark face across the center and
+            # exposes the lit face where the factory render has background.
+            for x, y, lo, hi in ((260, 261, 32, 65), (334, 320, 85, 160)):
+                region = im.crop((x-3, y-3, x+4, y+4))
+                check(lo < statistics.mean(region.convert('L').getdata()) < hi, 'unexpected box silhouette')
     return p, {'samplesRGBMean': cube_pixels(path, dim, opts.test)}
 
 
@@ -266,6 +335,8 @@ def bundle_digest(root):
 
 def unity_options(opts):
     cmd = options(opts) + ['--guest-jit']
+    if opts.test.endswith('-bc'):
+        cmd.extend(['--experimental-family', '2002'])
     for lib in MONO:
         cmd.extend(['--preload-dylib', 'Frameworks/'+lib])
     for font in opts.font:
@@ -293,7 +364,7 @@ def swarm(opts):
 
 
 def unity_process(opts, report, log):
-    after = opts.test == 'afterfall'
+    after = opts.test.startswith('afterfall')
     p = process(opts, report, AFTERFALL if after else SWARM, AFTERFALL_LIBS if after else SWARM_LIBS)
     check(p.get('preloadedDylibs') == len(MONO) and p['guestJitMaps'] > 0 and p['guestJitFlushes'] > 1000
           and not p.get('stop') and not p['errorBytes'] and not p['pipelineFailures'] and not p['versionFallbacks']
@@ -305,6 +376,10 @@ def unity_process(opts, report, log):
         check(message in log, 'missing Unity initialization marker')
     check('Failed to store screen shot' not in log and 'Unable to load font face' not in log,
           'guest screenshot or font failure')
+    if opts.test.endswith('-bc'):
+        check(report.get('experimentalFamily') == 'Mac2Graphics'
+              and p.get('bcTextureAllocations', {}).get('134', 0) >= 2 and p['bcPaddedBlits'] >= 3
+              and 'decompressing texture' not in log, 'missing direct BC3 texture path')
     if not after:
         check('[SwarmECS] deterministic twin-world probe: PASS' in log,
               'missing deterministic simulation result')
@@ -383,18 +458,24 @@ def verify_swarm_exit(opts, report, log):
           'missing final presentations')
     matched = [row['present'] for row in rows if frame(opts, row).convert('RGB').tobytes() == pixels]
     check(matched, 'guest screenshot does not match a presented drawable')
-    return p, dict(titlePixels=title, screenshotMatches=matched)
+    result = dict(titlePixels=title, screenshotMatches=matched)
+    if opts.test.endswith('-bc'):
+        result.update(bcTextures=p['bcTextureAllocations'], paddedBlits=p['bcPaddedBlits'],
+                      peakStagingBytes=p['peakTextureStagingBytes'])
+    return p, result
 
 
 TOUR_MENU = ('01_main_menu', '01b_new_game', '01c_load_game', '01d_settings', '01e_controls')
 
 
 def tour_images(opts):
-    return TOUR_MENU
+    return TOUR_MENU + (('02_start_camp',) if opts.test == 'afterfall-camp' else ())
 
 
 def afterfall(opts):
     cmd = unity_options(opts)
+    if opts.test == 'afterfall-camp':
+        cmd.extend(['--relaxed-debug-groups', '--texture-handles', '4096', '--buffer-handles', '8192'])
     for name in tour_images(opts):
         cmd.extend(['--stop-after-png', f'/tmp/Tour/{name}.png', str(opts.out/(name+'.png'))])
     return [*cmd, '--capture-frames', str(opts.out/'frames'), '--capture-last', '8', *player(opts),
@@ -442,12 +523,34 @@ def verify_afterfall(opts, report, log):
     pixels = images[-1].tobytes()
     matched = [row['present'] for row in rows if frame(opts, row).convert('RGB').tobytes() == pixels]
     check(matched, 'last screenshot did not match the completed drawables')
-    return p, dict(menuHighlights=highlights, screenshotMatches=matched)
+    result = dict(menuHighlights=highlights, screenshotMatches=matched)
+    if opts.test == 'afterfall-camp':
+        check('[Tour] New game ready' in log and '[Tour] NavMesh ready: True' in log
+              and p['draws'] >= 10000 and p['acceptedLibraries'] >= 70, 'incomplete camp load')
+        # Life bars, selected quick slot and clock overlay around a detailed landscape.
+        hud = [bright(-1, rect) for rect in ((10, 440, 155, 495), (333, 497, 624, 534), (735, 10, 953, 56))]
+        colors = len(set(images[-1].crop((240, 110, 702, 415)).getdata()))
+        check(hud[0] >= 3000 and hud[1] >= 170 and hud[2] >= 100 and colors >= 10000,
+              'missing camp world or HUD')
+        result.update(hudHighlights=hud, worldColors=colors,
+                      unmatchedPops=p['unmatchedDebugPops'], unclosedGroups=p['unclosedDebugGroups'])
+    return p, result
+
+
+def run_or_load(opts, launch):
+    path = opts.out/'launcher.log'
+    if not opts.verify_only:
+        with path.open('xb') as stream:
+            subprocess.run(launch(opts), stdout=stream, stderr=subprocess.STDOUT,
+                           timeout=opts.timeout+120, check=True)
+    return (json.loads((opts.out/'report.json').read_text(encoding='utf-8')),
+            path.read_text(encoding='utf-8'))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('test', choices=(*RENDERERS, *GUI_FRAMES, 'swarm', 'swarm-exit', 'afterfall'))
+    parser.add_argument('test', choices=(*RENDERERS, *GUI_FRAMES, 'swarm', 'swarm-exit', 'swarm-exit-bc',
+                                          'afterfall', 'afterfall-camp'))
     for key in ('app', 'engine', 'backend', 'out'):
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--font', type=Path, action='append', default=[])
@@ -457,7 +560,9 @@ def main():
     opts = parser.parse_args()
     unity = {'swarm': (SWARM_FILES, swarm, verify_swarm),
              'swarm-exit': (SWARM_FILES, swarm_exit, verify_swarm_exit),
-             'afterfall': (AFTERFALL_FILES, afterfall, verify_afterfall)}
+             'swarm-exit-bc': (SWARM_FILES, swarm_exit, verify_swarm_exit),
+             'afterfall': (AFTERFALL_FILES, afterfall, verify_afterfall),
+             'afterfall-camp': (AFTERFALL_FILES, afterfall, verify_afterfall)}
     if opts.test in unity:
         manifest, launch, verify = unity[opts.test]
         check(bundle_digest(opts.app) == manifest, 'unexpected Unity release files')
@@ -466,21 +571,26 @@ def main():
         check(not opts.font, 'unexpected font mount')
         check(digest(opts.app/'Contents/MacOS/Blender') == BLENDER, 'expected Blender 4.5.18 arm64')
         launch = viewport if opts.test in GUI_FRAMES else blender
-    log = opts.out/'launcher.log'
-    cmd = launch(opts)
     if not opts.verify_only:
         opts.out.mkdir(parents=True, exist_ok=False)
-        with log.open('xb') as stream:
-            subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT,
-                           timeout=opts.timeout+120, check=True)
-    report = json.loads((opts.out/'report.json').read_text(encoding='utf-8'))
+    if opts.test == 'project':
+        save = argparse.Namespace(**vars(opts))
+        save.out = opts.out/'save'
+        if not opts.verify_only:
+            save.out.mkdir()
+        saved, messages = run_or_load(save, save_project)
+        meta = check_save(save, saved, messages)
+    report, log = run_or_load(opts, launch)
     if opts.test in unity:
         check(bundle_digest(opts.app) == manifest, 'Unity release files changed')
-        p, result = verify(opts, report, log.read_text(encoding='utf-8'))
+        p, result = verify(opts, report, log)
     elif opts.test in GUI_FRAMES:
-        p, result = verify_viewport(opts, report, log.read_text(encoding='utf-8'))
+        p, result = verify_viewport(opts, report, log)
     else:
-        p, result = verify_blender(opts, report, log.read_text(encoding='utf-8'))
+        p, result = verify_blender(opts, report, log)
+    if opts.test == 'project':
+        check(meta == check_save(save, saved, messages), 'input project changed during render')
+        result.update(projectBytes=meta['bytes'], saveSeconds=saved['elapsedSeconds'])
     print(json.dumps(dict(test=opts.test, device=p['device'], submissions=p['submissions'],
                           draws=p['draws'], dispatches=p['dispatches'], presents=p['presents'],
                           elapsed=report['elapsedSeconds'], timedBatches=p['gpuTimedBatches'],
