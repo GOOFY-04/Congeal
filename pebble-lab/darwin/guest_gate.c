@@ -103,6 +103,8 @@ typedef struct {
     uint64_t inline_tlv;
     double (*cosine)(double);
     uint64_t inline_math;
+    uint64_t *mutex_slots, *unfair_slots;
+    uint64_t thread, lock_calls, unfair_calls, pending;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -110,10 +112,11 @@ _Static_assert(OPS <= 256, "binding code overflow");
 _Static_assert(sizeof(BindingRun) == 52000, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
-_Static_assert(sizeof(Gate) == 272 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 320 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
-       ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048 };
+       ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
+       MUTEX = 4096, UNFAIR = 8192 };
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -478,6 +481,42 @@ static int arena_import(Gate *gate, Entry *entry, uint64_t *value)
     return 1;
 }
 
+// A slot contains a checked address and an owner, or zero for unlocked.
+// LockOwners handles the same slots on every Python access. Only an
+// uncontended release installs a slot. A waiter always invalidates it.
+enum { LOCK_SLOTS = 4096 };
+static int simple_lock(Gate *gate, Entry *entry, uint64_t *x, void *uc, Transfer access)
+{
+    uint64_t p = *x;
+    int unfair = entry->kind == UNFAIR;
+    uint64_t *table = unfair ? gate->unfair_slots : gate->mutex_slots;
+    if (!table || !gate->thread || !p || (p & 3) || gate->pending ||
+        !gate->draws || gate->draws->limit || (gate->bindings && gate->bindings->limit) ||
+        (gate->attachment && gate->attachment->child))
+        return 0;
+    uint64_t *slot = table + 2 * (((p >> 2) ^ (p >> 14)) & (LOCK_SLOTS - 1));
+    int unlock = entry->reg == -1;
+    if (slot[0] != p || (unlock ? slot[1] != gate->thread : slot[1] != 0))
+        return 0;
+    if (unfair) {
+        // The checked copy can also reach a lock in the image's writable
+        // data segment. A 4-byte transaction never touches the adjacent word.
+        // Read and write run in one cooperative guest slice.
+        uint64_t word = 0;
+        if (!access || !uc || !access(uc, p, &word, UINT32_MAX, 0) || word != (uint32_t)unlock)
+            return 0;
+        word = (uint32_t)!unlock;
+        if (!access(uc, p, &word, UINT32_MAX, 1))
+            return 0;
+        ++gate->unfair_calls;
+    }
+    slot[1] = unlock ? 0 : gate->thread;
+    *x = 0;
+    ++entry->calls;
+    ++gate->lock_calls;
+    return 1;
+}
+
 // Invoked only by a cooperating AArch64 translator at a registered SVC.
 // On a miss leave all registers and bridge state untouched. Never invoke
 // Python, stop the VM, or touch guest memory inside a translated block.
@@ -493,6 +532,8 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
         ++gate->inline_calls;
         return 1;
     }
+    if (entry->kind == MUTEX)
+        return simple_lock(gate, entry, x, NULL, NULL);
     if (entry->kind == UNARY && arena_import(gate, entry, x)) {
         ++gate->arena->inlined;
         return 1;
@@ -518,6 +559,8 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
         (gate->arc_return && *gate->arc_return))
         return 0;
     Entry *entry = gate->entries + index;
+    if (entry->kind == UNFAIR)
+        return simple_lock(gate, entry, x, uc, access);
     if (entry->kind == TLV) {
         if (!gate->tlv || !x[0] || x[0] > UINT64_MAX - 23 ||
             gate->draws->limit || (gate->bindings && gate->bindings->limit) ||
@@ -623,7 +666,8 @@ __declspec(dllexport) int try_fp(void *opaque, uint32_t index, uint64_t x0, uint
         return 0;
     Entry *entry = gate->entries + index;
     const unsigned kind = entry->kind;
-    if (!(kind & (MATH | LDEXP | SINCOS)) || !entry->function)
+    if (!(kind & (MATH | LDEXP | SINCOS)) || !entry->function ||
+        (gate->pending && (kind & (LDEXP | SINCOS))))
         return 0;
     // Do not reorder a mixed-ABI import past pending Objective-C operations.
     if ((gate->draws && gate->draws->limit) || (gate->bindings && gate->bindings->limit) ||

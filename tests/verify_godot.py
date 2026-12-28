@@ -77,6 +77,10 @@ def check_frames(p, directory, final):
     rows = p['capturedFrames']
     check([row['present'] for row in rows] == CHECKPOINTS, 'missing presentations')
     check(len({r['sha256'] for r in rows}) == len(rows), 'repeated image')
+    if any('elapsedSeconds' in row for row in rows):
+        times = [row.get('elapsedSeconds') for row in rows]
+        check(all(type(t) in (float, int) and 0 <= t <= p['elapsedSeconds'] + .001 for t in times)
+              and all(x < y for x, y in zip(times, times[1:])), 'invalid presentation timing')
     screens = {}
     for row in rows:
         n = row['present']
@@ -99,6 +103,8 @@ def check_frames(p, directory, final):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--require-fast-imports', action='store_true',
+                    help='require the optional vector engine and both lock paths')
     for name in ('archive', 'bundle', 'report', 'frames', 'final', 'backend'):
         ap.add_argument(name, type=Path)
     opts = ap.parse_args()
@@ -106,11 +112,22 @@ def main():
     report = json.loads(opts.report.read_bytes())
     check(report['backendSha256'] == digest(opts.backend), 'backend digest')
     p = check_report(report, extension)
+    if opts.require_fast_imports:
+        sys.path.insert(0, str(ROOT/'tests'))
+        from import_counts import check_fast_imports
+        check_fast_imports(p)
+        check(p['nativeImports'] and p.get('inlineMathCalls', 0) > 0
+              and p.get('inlineLockCalls', 0) > p.get('inlineUnfairLockCalls', 0) > 0,
+              'expected inline scalar, pthread and unfair lock imports')
     check_frames(p, opts.frames, opts.final)
     print('PASS original GoKart ARM64 bundle, offline guest exit, key delivery and 12 image hashes')
     print(p['presents'], 'presents,', p['draws'], 'draws,', p['dispatches'], 'compute dispatches')
     if 'swapchain' in p:
         print('Vulkan swapchain,', p['swapchain']['readbacks'], 'readbacks')
+    stamps = {r['present']: r.get('elapsedSeconds') for r in p['capturedFrames']}
+    if stamps[30] is not None:
+        print(f"Frames 30 to 59, {stamps[59]-stamps[30]:.3f} seconds, "
+              f"{29/(stamps[59]-stamps[30]):.2f} observed FPS")
 
 
 if __name__ == '__main__':

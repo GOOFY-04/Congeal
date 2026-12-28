@@ -54,6 +54,30 @@ All three runs exited with code 0, delivered eight input events, produced 59 dis
 
 The wall times include startup, compilation, guest CPU work, validation where enabled and some concurrent testing. They cannot isolate cache or display speedups. The Vulkan intervals exclude most of that work. The title and first race scene can take minutes to load. The window may temporarily stop responding while a long host call prepares a pipeline. This is a bounded compatibility run, well below real-time play speed.
 
+## ARM64 import performance
+
+Four offscreen runs used one Vulkan backend, 55 preloaded guest variants, the same input schedule, block profiling and host-side timestamps at presentation. The intervals include time spent in the observer and saving earlier images. The end-to-end column includes launch and shutdown. The CPU and GPU can overlap.
+
+| Optional engine and bridge | End to end (s) | Frames 4–5 (s) | Frames 30–59 (s) | Observed FPS, 30–59 | Draws |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 229.797 | 107.266 | 27.532 | 1.05 | 99,682 |
+| Scalar and mixed-register math | 161.312 | 51.706 | 26.423 | 1.10 | 99,740 |
+| Plus pthread mutexes | 143.734 | 52.098 | 25.478 | 1.14 | 99,689 |
+| Plus checked four-byte lock operations | 129.687 | 57.153 | 12.036 | 2.41 | 99,706 |
+
+The last run handled 26,284,741 math imports and 4,635,018 lock operations in translated code, including 1,733,816 unfair lock operations. In the baseline, 4,103,905 calls to `ldexpf` occurred between frames 4 and 5. This helps explain why the largest math improvement occurred there. The observations cover one run per configuration, with differences in clock speed, simulation and work submitted. They do not measure the isolated cost of each import.
+
+### Launcher confirmation
+
+The following runs used the current Vulkan backend and the ordinary launcher without block profiling or validation layers. The first started with an empty guest variant cache. The second loaded the 55 saved variants. Both had warm host compiler caches. Use `--require-fast-imports` on the verifier above to require scalar math and both lock paths. Capture records include `elapsedSeconds` so the verifier can report 29 intervals between frames 30 and 59.
+
+| Output | End to end (s) | Frame 6 (s) | Frames 30–59 (s) | Observed FPS, 30–59 | Draws | Dispatches | Readbacks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Offscreen | 348.203 | 309.844 | 14.000 | 2.07 | 99,699 | 1,268 | 59 |
+| Immediate swapchain | 123.828 | 85.907 | 11.906 | 2.44 | 99,742 | 1,284 | 12 |
+
+Both runs reached frame 59 and exited with code 0. Each accepted 454 library requests with no version fallbacks or pipeline failures. The 12 captured images passed their per-run integrity and scene-change checks. The swapchain run recorded 0.896 s of Vulkan work. Startup and guest CPU time still dominate. Comparing these two runs alone cannot isolate cache savings from presentation overhead.
+
 ## Limits
 
 - The opt-in Apple4 profile selects a tested subset of shader features after Vulkan capability checks. The engine can describe the device as Apple or integrated. Vulkan selects the actual GPU. This profile is not an Apple GPU certification.

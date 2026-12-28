@@ -17,6 +17,9 @@ from slice_clock import build
 P, Q, U, I = ct.c_void_p, ct.c_uint64, ct.c_uint32, ct.c_int
 SINGLE, BINARY, MATH, UNARY, SERVICE, HASH, NIL_ARC, STORE = 1, 2, 4, 8, 16, 32, 64, 128
 ARC_OFFER, TLV, LDEXP, SINCOS = 256, 512, 1024, 2048
+MUTEX, UNFAIR = 4096, 8192
+LOCK_OPS = {'pthread_mutex_lock': (MUTEX, 1), 'pthread_mutex_unlock': (MUTEX, -1),
+            'os_unfair_lock_lock': (UNFAIR, 1), 'os_unfair_lock_unlock': (UNFAIR, -1)}
 # Restrict direct Swift exports to scalar arguments. The raw-buffer
 # overload and all calls with guest object references stay in the VM.
 HASH_ARITY = {
@@ -203,14 +206,15 @@ class Gate(ct.Structure):
                 ('bindings', ct.POINTER(BindingRun)), ('arena', P), ('arc_return', ct.POINTER(Q)),
                 ('inline_stores', Q), ('inline_dispatches', Q), ('inline_barriers', Q),
                 ('attachment', ct.POINTER(AttachmentRun)), ('tlv', ct.POINTER(Q)), ('inline_tlv', Q),
-                ('cosine', P), ('inline_math', Q)]
+                ('cosine', P), ('inline_math', Q), ('mutex_slots', ct.POINTER(Q)),
+                ('unfair_slots', ct.POINTER(Q)), ('thread', Q), ('lock_calls', Q), ('unfair_calls', Q), ('pending', Q)]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(Gate) == 272 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
+                and ct.sizeof(Gate) == 320 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(AttachmentRun) == 360
                 and ct.sizeof(BindingRun) == 52000,
                 'native import ABI mismatch')
@@ -246,7 +250,9 @@ class NativeGate:
             if self.ownership is not None and name == 'objc_storeStrong' and name in vm.extension.functions:
                 table[index].kind = STORE
                 continue
-            if name == '_tlv_bootstrap' and self.ownership is not None:
+            if name in LOCK_OPS and self.ownership is not None:
+                table[index].kind, table[index].reg = LOCK_OPS[name]
+            elif name == '_tlv_bootstrap' and self.ownership is not None:
                 table[index].kind = TLV
             elif name in vm.unary_imports:
                 table[index].kind = UNARY
@@ -304,6 +310,7 @@ class NativeGate:
         self.state = Gate(ct.cast(uclib.uc_reg_read, P), ct.cast(uclib.uc_reg_write, P),
                           ct.cast(self.fallback, P), ct.cast(self.unary, P), table, base, 0,
                           count, PC, X0, 0, ct.cast(uclib.uc_reg_read_batch, P), ct.cast(self.service, P))
+        self._lock_tables = None
         self.state.cosine = ct.cast(self.crt.cos, P)
         self.state.draws = ct.pointer(self.draws)
         if self.arena:
@@ -614,11 +621,34 @@ class NativeGate:
         slots[i:i+3] = descriptor, offset, address
         self.state.tlv = slots
 
+    def _bind_locks(self, threads):
+        # The original mapping remains in charge of every cold or contested
+        # address. Never cache a lock before observing a checked release.
+        from lock_owners import LockOwners
+        from threads import Threads
+        from audio_abi import AudioABI
+        if type(threads) is not Threads:
+            return
+        if type(threads.mutex) is dict:
+            threads.mutex = LockOwners(threads.mutex)
+        if isinstance(threads.mutex, LockOwners):
+            self.state.mutex_slots = threads.mutex.slots
+        audio = getattr(self.vm, 'audio', None)
+        if type(audio) is AudioABI:
+            if type(audio.locks) is dict:
+                audio.locks = LockOwners(audio.locks)
+            if isinstance(audio.locks, LockOwners):
+                self.state.unfair_slots = audio.locks.slots
+        self._lock_tables = threads.mutex, getattr(audio, 'locks', None)
+
     def begin_slice(self):
         # A stale upper bound after heap growth merely sends a store to
         # LibSystem. Re-evaluate both bounds on every context switch.
         if self.ownership is not None:
             thread = self.vm.extension.threads.current
+            if self._lock_tables is None:
+                self._bind_locks(self.vm.extension.threads)
+            self.state.thread = thread.ident
             self.state.tlv = getattr(thread, '_tlv_cache', None)
             self.ownership.stack, self.ownership.stack_size = thread.stack, thread.size
             self.ownership.heap_size = self.vm.heap_size
@@ -639,6 +669,7 @@ class NativeGate:
             if cell is not self._return_cell:
                 self._return_cell = cell
                 self.state.arc_return = ct.pointer(cell) if cell is not None else None
+        self.state.pending = self.vm.pending_graphics is not None
         self.state.enabled = int(getattr(system, 'fork_state', None) is None
                                  and (not thread.pending_return or bool(self.state.arc_return))
                                  and not getattr(self.vm.callbacks, 'deallocators', None))
@@ -738,7 +769,7 @@ class NativeGate:
                 nil_arc += entry.calls
             elif entry.kind == HASH:
                 swift += entry.calls
-            elif entry.kind != TLV:
+            elif entry.kind not in (TLV, MUTEX, UNFAIR):
                 math += entry.calls
         return math, unary, swift, nil_arc
 
@@ -771,6 +802,6 @@ class NativeGate:
                     self.objc_calls += entry.calls
                 elif entry.kind == HASH:
                     self.swift_calls += entry.calls
-                elif entry.kind != TLV:
+                elif entry.kind not in (TLV, MUTEX, UNFAIR):
                     self.math_calls += entry.calls
                 entry.calls = 0

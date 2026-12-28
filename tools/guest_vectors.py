@@ -572,8 +572,12 @@ static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
                           uint32_t count, int write)
 {
     struct uc_struct *uc = opaque;
-    hwaddr offset = 0, bytes = 8u * count, len = bytes;
-    if (!count || count > 32 || (write && count != 1) || (addr & 7) ||
+    // UINT32_MAX requests a single aligned 32-bit transaction. Old
+    // engines reject this sentinel and keep the normal interrupt path.
+    bool narrow = count == UINT32_MAX;
+    hwaddr offset = 0, bytes = narrow ? 4u : 8u * count, len = bytes;
+    if ((!narrow && (!count || count > 32 || (write && count != 1))) ||
+        (addr & (narrow ? 3 : 7)) ||
         (addr & uc->target_page_align) + bytes > uc->target_page_size ||
         uc->snapshot_level || uc->no_exit_request ||
         HOOK_EXISTS(uc, UC_HOOK_TLB_FILL) || HOOK_EXISTS(uc, UC_HOOK_MEM_READ) ||

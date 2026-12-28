@@ -29,6 +29,8 @@ class SchedulerGuest(Guest):
         super().__init__(fast, timed=timed, native=native, resources=resources, cpu_model=cpu_model, symbols=(
             'probe', 'usleep', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
             'sin', 'sinf', 'pow', 'powf', 'ldexp', 'ldexpf', '__sincos_stret', '__sincosf_stret',
+            'pthread_mutex_lock', 'pthread_mutex_unlock', 'pthread_mutex_trylock',
+            'os_unfair_lock_lock', 'os_unfair_lock_unlock', 'os_unfair_lock_trylock',
             '_Znwm', '_Znam', '_ZdlPv', '_ZdaPv',
             'objc_msgSend', 'objc_msgSendSuper2', 'objc_retain', 'objc_release', 'objc_storeStrong',
             'objc_autoreleaseReturnValue', 'objc_retainAutoreleasedReturnValue',
@@ -291,6 +293,110 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(vm.abi.get(LEFT, 'I'), 1)
         call(second, 'unlock')
         self.assertEqual(vm.abi.get(LEFT, 'I'), 0)
+
+    def test_lock_slot_collision_and_python_promotion(self):
+        from lock_owners import LockOwners
+        owners = LockOwners({})
+        a, b = 0x1000, 0x5004
+        self.assertEqual(owners.index(a), owners.index(b))
+        owners[a] = 1
+        del owners[a]
+        i = owners.index(a)
+        owners.slots[i+1] = 5
+        owners[b] = 3
+        del owners[b]
+        self.assertEqual(owners.slots[i:i+2], [a, 5])
+        self.assertEqual(len(owners), 1)
+        self.assertEqual(dict(owners), {a: 5})
+        self.assertEqual(owners.slots[i:i+2], [0, 0])
+        del owners[a]
+        self.assertFalse(owners)
+
+    def test_cached_locks_match_handoffs_trylock_and_recursive_ownership(self):
+        from audio_abi import AudioABI
+        from swift_abi import SwiftABI
+        for prefix in ('pthread_mutex_', 'os_unfair_lock_'):
+            vm = SchedulerGuest(native=True, resources=True)
+            vm.abi.get = SwiftABI.get.__get__(vm)
+            vm.audio = AudioABI.__new__(AudioABI)
+            vm.audio.vm, vm.audio.locks = vm, {}
+            gate = vm.native_gate
+            gate.ownership.heap = LEFT
+            vm.heap_size = 4096
+            scheduler = vm.scheduler
+            scheduler.slice_end = time.monotonic() + 15
+            one, two = scheduler.main, Thread(2, 0, 0, 0)
+            scheduler.threads[2] = two
+            vm.uc.mem_write(LEFT, struct.pack('<III', 0x11111111, 0, 0x77777777))
+            address = LEFT + 4
+
+            def invoke(t, operation):
+                scheduler.current = t
+                vm.uc.reg_write_batch([(X0, address), (LR, RETURN)])
+                gate.begin_slice()
+                try:
+                    vm.uc.emu_start(vm.stubs['_'+prefix+operation], RETURN)
+                    return vm.uc.reg_read(X0)
+                finally:
+                    gate.collect()
+
+            for _ in range(2):
+                self.assertEqual(invoke(one, 'lock'), 0)
+                self.assertEqual(invoke(one, 'unlock'), 0)
+            # Older vector engines cannot perform a single four-byte transfer.
+            active = int(gate.inline if prefix.startswith('pthread') else gate.state.unfair_calls > 0)
+            self.assertEqual(gate.state.unfair_calls, 0 if prefix.startswith('pthread') else 2 * active)
+            if gate.state.unfair_calls:
+                self.assertTrue(gate.inline_data)
+            self.assertEqual(gate.state.lock_calls, 2 * active)
+            self.assertEqual(invoke(one, 'lock'), 0)
+            self.assertEqual(gate.state.lock_calls, 3 * active)
+            self.assertEqual(invoke(two, 'trylock'), 16 if prefix.startswith('pthread') else 0)
+            invoke(two, 'lock')
+            self.assertTrue(two.wait)
+            self.assertEqual(invoke(one, 'unlock'), 0)
+            self.assertFalse(two.wait)
+            self.assertIs(scheduler.ready.pop(), two)
+            self.assertEqual(invoke(two, 'unlock'), 0)
+            self.assertEqual(gate.state.lock_calls, 3 * active)
+            self.assertEqual(invoke(two, 'lock'), 0)
+            self.assertEqual(gate.state.lock_calls, 4 * active)
+            self.assertEqual(invoke(two, 'unlock'), 0)
+            self.assertEqual(vm.uc.mem_read(LEFT, 12), struct.pack('<III', 0x11111111, 0, 0x77777777))
+            self.assertEqual(gate.math_calls, 0)
+            self.assertEqual(vm.events[prefix+'lock'], 5)
+            self.assertEqual(vm.events[prefix+'unlock'], 5)
+            # A slow or invalid operation must see the cached owner, never
+            # overwrite it. Even a failed release invalidates that slot.
+            invoke(one, 'lock')
+            calls = gate.state.lock_calls
+            with self.assertRaisesRegex(ValueError, 'mutex not owned|unowned os_unfair_lock'):
+                invoke(two, 'unlock')
+            self.assertEqual(gate.state.lock_calls, calls)
+            self.assertEqual(invoke(one, 'unlock'), 0)
+            self.assertEqual(gate.state.lock_calls, calls)
+            # Pending graphics work must be observed before a lock import.
+            interrupted = []
+            vm.pending_graphics = SimpleNamespace(
+                interrupt=lambda name, *args, **kwargs: interrupted.append(name) or False)
+            self.assertEqual(invoke(one, 'lock'), 0)
+            self.assertEqual(invoke(one, 'unlock'), 0)
+            self.assertEqual(gate.state.lock_calls, calls)
+            self.assertEqual(interrupted, [prefix+'lock', prefix+'unlock'])
+            vm.pending_graphics = None
+            if prefix.startswith('pthread'):
+                scheduler.mutex_types[address] = 2
+                invoke(one, 'lock')
+                invoke(one, 'lock')
+                self.assertEqual(scheduler.mutex_depth[address], 1)
+                invoke(one, 'unlock')
+                self.assertEqual(scheduler.mutex[address], one.ident)
+                invoke(one, 'unlock')
+                self.assertNotIn(address, scheduler.mutex)
+            else:
+                vm.abi.put(address, 'I', 1)
+                with self.assertRaisesRegex(ValueError, 'invalid os_unfair_lock'):
+                    invoke(one, 'lock')
 
     def test_mixed_math_preserves_lanes_registers_and_slow_exceptions(self):
         import math
@@ -773,12 +879,18 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(vm.scheduler.call('pthread_join', 1, 0, 0, 0), 11)
 
     def test_timed_wait_relocks_mutex(self):
-        for timed in (False, True):
+        for timed, native in ((False, False), (True, False), (True, True)):
             for name in ('pthread_cond_timedwait', 'pthread_cond_timedwait_relative_np'):
-                vm = SchedulerGuest(timed)
+                vm = SchedulerGuest(timed, native=native, resources=native)
                 vm.uc.mem_write(LEFT, struct.pack('<qq', 0, 1_000_000))
-                vm.uc.reg_write_batch([(X0, 77), (X0+1, 88), (X0+2, LEFT), (LR, RETURN)])
                 vm.scheduler.mutex[88] = 1
+                if native:
+                    vm.heap_size = 4096
+                    for operation in ('unlock', 'lock'):
+                        vm.uc.reg_write_batch([(X0, 88), (LR, RETURN)])
+                        vm.scheduler.run(vm.stubs['_pthread_mutex_'+operation], RETURN, 1_000_000)
+                    self.assertEqual(vm.native_gate.state.lock_calls, int(vm.native_gate.inline))
+                vm.uc.reg_write_batch([(X0, 77), (X0+1, 88), (X0+2, LEFT), (LR, RETURN)])
                 vm.scheduler.run(vm.stubs['_'+name], RETURN, 1_000_000)
                 self.assertEqual(vm.scheduler.mutex[88], 1)
                 self.assertEqual(vm.uc.reg_read(X0), 60)

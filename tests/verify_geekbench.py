@@ -694,7 +694,8 @@ def check_imports(runtime, bridge=None):
                 'batchedComputeDispatches', 'batchedComputeBarriers', 'batchedRenderBindings', 'batchedRenderStates',
                 'batchedAttachmentCalls', 'reusedBindingChecks',
                 'inlineStrongStores', 'inlineComputeDispatches', 'inlineComputeBarriers',
-                'inlineAllocatorCalls', 'directAllocatorCalls'):
+                'inlineAllocatorCalls', 'directAllocatorCalls', 'inlineMathCalls', 'inlineLockCalls',
+                'inlineUnfairLockCalls'):
         if any(key in p for p in processes):
             fields += (key,)
     if any('batchedIndirectDraws' in p for p in processes):

@@ -167,6 +167,8 @@ def counters(vm):
         nativeImports=bool(vm.native_gate),
         inlineImportCalls=vm.native_gate.state.inline_calls if vm.native_gate else 0,
         inlineMathCalls=vm.native_gate.state.inline_math if vm.native_gate else 0,
+        inlineLockCalls=vm.native_gate.state.lock_calls if vm.native_gate else 0,
+        inlineUnfairLockCalls=vm.native_gate.state.unfair_calls if vm.native_gate else 0,
         directAllocatorCalls=system.arena.state.direct if system.arena else 0,
         inlineAllocatorCalls=system.arena.state.inlined if system.arena else 0,
         nativeResourceCalls=sum(vm.native_gate.all_arc_counts()) if vm.native_gate else 0,
@@ -532,7 +534,8 @@ class Launcher:
             vm.metal_abi.heap_limit = 1 << 30
             vm.metal_abi.inherit_linear_storage = options.inherit_linear_storage
             if not parent and getattr(options, 'capture_frames', None):
-                vm.encoder.on_present = frame_capture(options.capture_frames, options.capture_at, record)
+                vm.encoder.on_present = frame_capture(options.capture_frames, options.capture_at, record,
+                                                      started=start)
             if not parent and getattr(options, 'swapchain', False):
                 from drawable_preview import DrawablePreview
                 preview = DrawablePreview(vm, record, options.capture_at, read_all=bool(options.frame),
@@ -665,7 +668,7 @@ def backend_option(command):
     command.add_argument('--backend', type=Path, default=BACKEND, help='path to a trusted Congeal Vulkan DLL')
 
 
-def frame_capture(folder, numbers, info):
+def frame_capture(folder, numbers, info, *, started=None):
     """Capture completed drawables only. Filenames never depend on guest data."""
     from capture_directory import new_directory
     from PIL import Image
@@ -679,6 +682,9 @@ def frame_capture(folder, numbers, info):
         n = frame['presented']
         if n not in selected:
             return
+        # Sample before compressing the current frame. These are observer
+        # times, not monitor timestamps or guest-visible clock adjustments.
+        stamp = {} if started is None else dict(elapsedSeconds=round(time.monotonic()-started, 6))
         w, h = frame['width'], frame['height']
         require(raw is not None and len(raw) == w*h*4 and 0 < w <= 8192 and 0 < h <= 8192,
                 'frame capture needs BGRA8 pixels')
@@ -686,7 +692,7 @@ def frame_capture(folder, numbers, info):
         require(total <= 256 << 20, 'frame capture budget exceeded')
         with (root/f'frame-{n:06d}.png').open('xb') as f:
             Image.frombytes('RGBA', (w, h), raw, 'raw', 'BGRA').save(f, format='PNG')
-        rows.append(dict(present=n, width=w, height=h, sha256=hashlib.sha256(raw).hexdigest()))
+        rows.append(dict(present=n, width=w, height=h, sha256=hashlib.sha256(raw).hexdigest(), **stamp))
         selected.remove(n)
 
     return save

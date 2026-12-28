@@ -338,6 +338,17 @@ class FrameCaptureTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 frame_capture(folder, [1], {})
 
+    def test_frame_timestamps_are_relative_and_sample_before_save(self):
+        from runner import frame_capture
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            info = {}
+            emit = frame_capture(Path(tmp)/'frames', [2, 5], info, started=123.)
+            with patch('runner.time.monotonic', side_effect=(123.25, 125.75)):
+                for i in (1, 2, 3, 5):
+                    emit(dict(presented=i, width=1, height=1), bytes(4))
+            self.assertEqual([r['elapsedSeconds'] for r in info['capturedFrames']], [.25, 2.75])
+
 
 class ShaderCacheTests(unittest.TestCase):
     def test_local_cache_is_scoped_bounded_and_rejects_corruption(self):
@@ -1831,6 +1842,16 @@ class BenchmarkTests(unittest.TestCase):
         combined = dict(fast, nativeObjCCalls=36, batchedIndirectDraws=12, nativeNilArcCalls=4,
                         nativeResourceCalls=19, nativeStrongStores=8, inlineImportCalls=27)
         check_imports(dict(record, processes=[combined]))
+        counted = dict(combined, inlineLockCalls=9, inlineUnfairLockCalls=3, inlineMathCalls=5)
+        check_imports(dict(record, processes=[counted, counted]))
+        for change in (dict(inlineMathCalls=7), dict(inlineMathCalls=True), dict(inlineLockCalls=2),
+                       dict(inlineUnfairLockCalls=-1), dict(inlineLockCalls=True)):
+            with self.assertRaises(ValueError):
+                check_imports(dict(record, processes=[dict(counted, **change)]))
+        with self.assertRaises(ValueError):
+            check_imports(dict(record, processes=[dict(combined, inlineLockCalls=0)]))
+        with self.assertRaises(ValueError):
+            check_imports(dict(processes=[dict(slow, inlineLockCalls=1, inlineUnfairLockCalls=0)]))
         check_imports(dict(record, processes=[dict(combined, directAllocatorCalls=8, inlineAllocatorCalls=3)]))
         for change in (dict(directAllocatorCalls=4), dict(directAllocatorCalls=5, inlineAllocatorCalls=6),
                        dict(directAllocatorCalls=9, inlineAllocatorCalls=0),
