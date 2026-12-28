@@ -1,4 +1,4 @@
-"""Check the published CPU comparison and reproduce the medians without a GPU."""
+"""Check the published CPU and GPU comparisons and reproduce the medians without a GPU."""
 import json
 from pathlib import Path
 from statistics import median
@@ -305,6 +305,58 @@ def pacing_lines(sets, factors, paired, repeats, engines, batches, final):
         yield f'| {label} | {p95:.2f} | {p99:.2f} | {longest:.2f} | {slow} | {stalls} |'
 
 
+def gpu_lines(doc):
+    """Four build comparisons, one repeat and an isolated scheduling comparison."""
+    exact = [r for r in doc['runs'] if r['mslCeiling'] is None]
+    check(len(exact) >= 120, 'missing Vulkan presentation trials')
+    runs = exact[98:120]
+    ensure_same(runs, ('engineSha256', 'nativeImportsSha256', 'metalManifestSha256',
+                       'pixelStatsSha256', 'highQoS', 'cpuPlacement', 'computePipelines'))
+    ensure_same([runs[i] for i in (0, 3, 5, 6, 10, 13, 15, 16)], ('backendSha256', 'runtimeRevision'))
+    ensure_same([runs[i] for i in (1, 2, 4, 7)], ('backendSha256',))
+    ensure_same([runs[i] for i in (8, 9, 11, 12)], ('backendSha256', 'runtimeRevision'))
+    ensure_same([runs[i] for i in (8, 14)], ('backendSha256',))
+    ensure_same([runs[i] for i in (14, 17, 18, 19, 20, 21)], ('backendSha256', 'runtimeRevision'))
+    check(len({runs[i]['backendSha256'] for i in (0, 1, 8)}) == 3
+          and len({runs[i]['runtimeRevision'] for i in (0, 1, 4, 8, 14)}) == 5,
+          'missing distinct Vulkan or scheduler builds')
+    for field in ('executionSha256', 'timesSha256'):
+        check(len({r[field] for r in exact[:120]}) == 120, 'duplicate '+field)
+    check(all(worker_coverage(r) and r['highQoS'] == 'selected'
+              and r['cpuPlacement'] == dict(requested=True, status='selected', selected=16)
+              and r['timing']['passIndices'] == list(range(6))
+              and r['measured']['distinctFrames'] == r['measured']['scenePresents'] for r in runs),
+          'incomplete Vulkan presentation trials')
+    for label, indices, copy in (('First control', (0, 3), None), ('Worker copy', (1, 2), 'Worker'),
+                                 ('Second control', (5, 6), None), ('Inline copy', (4, 7), 'Inline'),
+                                 ('Core feature repeat', (8, 9), 'Inline'), ('Third control', (10, 13), None),
+                                 ('Core feature paired', (11, 12), 'Inline'),
+                                 ('Fourth control', (15, 16), None), ('FIFO copy', (14, 17), 'Inline'),
+                                 ('Same build, synchronous', (18, 21), None),
+                                 ('Same build, overlap', (19, 20), 'Inline')):
+        pair = [runs[i] for i in indices]
+        ensure_same(pair, ('runtimeRevision',))
+        for r in pair:
+            w = r['measured']
+            if copy:
+                check(w.get(f'readback{copy}Frames') == w.get('deferredCommands') == w['scenePresents'] - 1,
+                      'missing drawable or completion')
+                if copy == 'Inline':
+                    check(0 < w['readbackAfterSubmitFrames'] == w['readbackInlineFrames'] - 1,
+                          'unexpected count of copies following a submission')
+            else:
+                check('readbackWaitNanoseconds' not in w and 'deferredCommands' not in w,
+                      'expected synchronous drawable readback')
+        values = [median(steady(r['measured'], key) for r in pair)
+                  for key in ('gpu', 'record', 'wait', 'drawableReadback')]
+        p99 = median(r['pacing']['p99Us'] for r in pair) / 1000
+        scores = [r['score'] for r in pair]
+        fps = median(r['fps'] for r in pair)
+        yield (f"| {label} | `{pair[0]['runtimeRevision'][:7]}` | {scores[0]}, {scores[1]} | "
+               f"{median(scores):.1f} | {fps:.2f} | " + ' | '.join(f'{v:.3f}' for v in values)
+               + f' | {p99:.2f} |')
+
+
 def lines(doc):
     sets = groups(doc)
     for label, rows in sets.items():
@@ -340,6 +392,7 @@ def lines(doc):
     yield from batch_lines(batches)
     yield from matched_lines(final, prefix="Final / ")
     yield from pacing_lines(*sources)
+    yield from gpu_lines(doc)
 
 
 def verify_tables(doc, text):

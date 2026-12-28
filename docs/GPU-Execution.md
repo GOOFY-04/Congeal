@@ -69,11 +69,11 @@ selection above and regular Vulkan batch timestamps.
 
 The offscreen GravityMark launcher keeps synchronous execution by default.
 Add `-ParallelReadback` to move the completion wait and immutable host
-copy of a drawable blit to one worker. Only one staging slot may be outstanding. The guest
-thread reclaims it before reuse and publishes the previous frame before the
-next submission's completion counters advance. The first scene frame stays
-synchronous. `-ParallelValidation` independently checks one immutable frame
-at a time with the native pixel observer.
+copy of a drawable blit to one worker. Only one staging slot may be
+outstanding. The guest thread reclaims it before reuse and publishes the
+previous frame before the next submission's completion counters advance.
+The first scene frame stays synchronous. `-ParallelValidation` independently
+checks one immutable frame at a time with the native pixel observer.
 
 Both modes enqueue the blit on the producer's logical Metal queue when it
 has room for at least two commands. This orders render, copy and subsequent
@@ -90,9 +90,10 @@ host copy until just after the next commit, while that GPU work is in flight.
 An earlier observer boundary or shutdown drains the transfer as needed.
 The copy runs on the submitting thread to avoid contending for the Python
 interpreter lock during command recording. The ARM64 guest can prepare the
-next command once one eligible render command reaches scheduled status. The queue slot and retained references stay
-live. The runtime runs scheduled handlers on the submitting thread, waits for actual
-completion before reporting success, then invokes completion handlers once.
+next command once an eligible render command reaches scheduled status. The
+queue slot and retained references stay live. The runtime runs scheduled
+handlers on the submitting thread, waits for actual completion before
+reporting success, then invokes completion handlers once.
 A suspended import resumes before its first side effect. A timer interruption
 preserves the complete CPU context, the Darwin red zone and the pending ARC
 return. Other guest threads cannot run until the scheduled command drains.
@@ -116,3 +117,28 @@ includes the transfer wait and copy in worker mode. In inline mode
 thread in either mode. The following command's `waitNanoseconds` starts
 after the join. These intervals may overlap GPU work. Do not sum
 them or interpret the entire deferral as time saved.
+
+## Synchronization validation
+
+For a separate diagnostic run in a fresh PowerShell process, use the Vulkan
+SDK's Khronos validation layer and the same launch options as the overlap
+trial. Choose a new output directory. The layer adds overhead.
+
+```powershell
+$env:VK_INSTANCE_LAYERS = 'VK_LAYER_KHRONOS_validation'
+$env:VK_LAYER_VALIDATE_SYNC = '1'
+$env:VK_LAYER_REPORT_FLAGS = 'error,warn,info'
+$options.Save = 'target/gm-sync-diagnostic'
+.\run-gravitymark.ps1 @options
+```
+
+Check the layer's startup message for
+`VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT` and inspect
+the complete output for warnings and errors. The validation layer cannot
+prove the absence of all races or check Metal image equivalence.
+
+On the RTX 4060 Laptop GPU a separate six-pass run of `9c2ab23` completed
+3,513 scene readbacks and 10,541 timed batches without a Vulkan validation
+warning or error. This diagnostic is excluded from the score table. The
+queue, grid and timestamp tests also passed synchronization validation on
+the RTX 4060 Laptop GPU and Intel integrated graphics.

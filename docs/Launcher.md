@@ -1023,6 +1023,28 @@ These offscreen runs used the Apple M3 system compiler for preparation only. The
 | `4b76305` | 1031 | 6.2 | 167.3 | 295 | 1030 | 13,610,104 | 177,150 | 54.340 | 49.690 |
 | `4b76305` | 1078 | 6.4 | 167.5 | 298 | 1077 | 14,262,672 | 185,234 | 54.592 | 48.912 |
 | `4729847` | 2777 | 16.6 | 167.2 | 168 | 2776 | 34,342,637 | 477,462 | 80.116 | 74.546 |
+| `9a04c5c` | 3286 | 19.7 | 167.1 | 170 | 3285 | 40,363,369 | 565,010 | 97.517 | 89.436 |
+| `3e89b39` | 3682 | 22.0 | 167.1 | 173 | 3681 | 44,751,905 | 633,122 | 112.941 | 99.427 |
+| `3e89b39` | 3675 | 22.0 | 167.2 | 178 | 3674 | 44,641,859 | 631,918 | 112.439 | 98.799 |
+| `9a04c5c` | 3239 | 19.4 | 167.2 | 172 | 3238 | 39,724,288 | 556,926 | 96.014 | 88.161 |
+| `9befb3c` | 3889 | 23.3 | 167.1 | 175 | 3888 | 47,080,268 | 668,726 | 115.649 | 105.314 |
+| `9a04c5c` | 3235 | 19.4 | 167.1 | 170 | 3234 | 39,881,192 | 556,238 | 96.463 | 88.346 |
+| `9a04c5c` | 3226 | 19.3 | 167.1 | 172 | 3225 | 39,574,655 | 554,690 | 95.637 | 87.754 |
+| `9befb3c` | 3842 | 23.0 | 167.2 | 174 | 3841 | 46,455,501 | 660,642 | 113.701 | 103.433 |
+| `eae7113` | 3751 | 22.4 | 167.2 | 181 | 3750 | 45,708,405 | 644,990 | 113.340 | 101.894 |
+| `eae7113` | 3859 | 23.1 | 167.1 | 166 | 3858 | 46,777,455 | 663,566 | 114.744 | 103.781 |
+| `9a04c5c` | 3171 | 19.0 | 167.2 | 179 | 3170 | 39,134,255 | 545,230 | 94.378 | 86.504 |
+| `eae7113` | 3764 | 22.5 | 167.1 | 173 | 3763 | 45,737,645 | 647,226 | 112.711 | 101.758 |
+| `eae7113` | 3705 | 22.2 | 167.1 | 180 | 3704 | 45,008,009 | 637,078 | 111.519 | 100.618 |
+| `9a04c5c` | 3230 | 19.3 | 167.2 | 182 | 3229 | 39,642,240 | 555,378 | 95.606 | 87.784 |
+| `9c2ab23` | 4007 | 24.0 | 167.2 | 164 | 4006 | 48,593,214 | 689,022 | 114.371 | 103.525 |
+| `9a04c5c` | 2733 | 16.3 | 167.2 | 173 | 2732 | 33,914,900 | 469,894 | 88.783 | 80.298 |
+| `9a04c5c` | 2998 | 17.9 | 167.1 | 177 | 2997 | 36,832,711 | 515,474 | 94.103 | 86.248 |
+| `9c2ab23` | 3756 | 22.5 | 167.1 | 171 | 3755 | 45,717,133 | 645,850 | 112.604 | 101.756 |
+| `9c2ab23` | 3392 | 20.3 | 167.2 | 168 | 3391 | 41,642,764 | 583,242 | 97.779 | 90.396 |
+| `9c2ab23` | 3859 | 23.1 | 167.2 | 169 | 3858 | 47,124,493 | 663,566 | 114.160 | 104.040 |
+| `9c2ab23` | 3957 | 23.7 | 167.1 | 171 | 3956 | 47,802,907 | 680,422 | 116.051 | 106.271 |
+| `9c2ab23` | 3249 | 19.4 | 167.2 | 186 | 3248 | 39,906,343 | 558,646 | 95.548 | 87.724 |
 
 The first run used guest block sampling and overlapped a separate compute test. Treat it as a functional check. Subsequent measurements ran individually with sampling disabled. All runs requested the highest performance class on the same 16 logical processors. The third and all runs from the fifth onward requested `--high-qos` and recorded `selected`. The two `499e487` runs differed only in that option. Every measured Vulkan batch returned timestamps. All scene images in each of the first nine runs had distinct readback digests.
 
@@ -1125,6 +1147,28 @@ The first run used guest block sampling and overlapped a separate compute test. 
 | `4b76305` | selected | 20.738 | 0.141 | 259.922 |
 | `4b76305` | selected | 21.068 | 0.135 | 257.953 |
 | `4729847` | selected | 4.896 | 0.057 | 191.344 |
+| `9a04c5c` | selected | 5.080 | 0.049 | 191.360 |
+| `3e89b39` | selected | 5.208 | 0.043 | 193.469 |
+| `3e89b39` | selected | 5.770 | 0.043 | 193.641 |
+| `9a04c5c` | selected | 5.281 | 0.050 | 193.125 |
+| `9befb3c` | selected | 5.811 | 0.041 | 192.844 |
+| `9a04c5c` | selected | 5.544 | 0.050 | 192.906 |
+| `9a04c5c` | selected | 5.549 | 0.050 | 193.063 |
+| `9befb3c` | selected | 5.653 | 0.042 | 193.610 |
+| `eae7113` | selected | 5.764 | 0.043 | 194.062 |
+| `eae7113` | selected | 5.369 | 0.041 | 193.375 |
+| `9a04c5c` | selected | 5.994 | 0.051 | 194.156 |
+| `eae7113` | selected | 5.836 | 0.042 | 194.359 |
+| `eae7113` | selected | 6.577 | 0.043 | 196.282 |
+| `9a04c5c` | selected | 5.416 | 0.050 | 194.657 |
+| `9c2ab23` | selected | 5.723 | 0.039 | 192.954 |
+| `9a04c5c` | selected | 6.515 | 0.058 | 195.547 |
+| `9a04c5c` | selected | 5.693 | 0.054 | 193.875 |
+| `9c2ab23` | selected | 5.721 | 0.043 | 194.094 |
+| `9c2ab23` | selected | 5.392 | 0.047 | 192.625 |
+| `9c2ab23` | selected | 5.601 | 0.041 | 192.734 |
+| `9c2ab23` | selected | 5.298 | 0.041 | 192.485 |
+| `9c2ab23` | selected | 5.664 | 0.050 | 194.172 |
 
 With `--native-imports`, the bridge can collect consecutive indirect offsets after a checked Objective-C send. The 677-point pass collected 8,984,482 of 8,992,914 indirect draws this way. The 666-point PowerShell repeat collected 8,883,399 of 8,891,713. Both kept every Metal draw in the command stream. Compared with the 423-point pass, the application scores increased by 60% and 57% while the time to the first scene stayed near 20 seconds. These scores include CPU emulation and synchronous readback. A [separate sparse pixel test](Differential.md) compares both indirect forms with the same program running on Apple Silicon.
 
@@ -1321,6 +1365,40 @@ The application writes two initial timestamps followed by one interval per scene
 
 The two longest intervals occurred in scalar runs 47 and 48. Those launches also reported maximum backend batch times of 13.46 and 4.93 seconds. These maxima include recording, submission and waiting, and do not identify a specific root cause. The application scores and all the intervals are retained.
 
+#### Scheduled presentation and readback
+
+On the same build (`9c2ab23`), turning on `-OverlapPresent` raised the median from **3,320.5 to 3,908.0 points** (+17.69%). The guest reported **19.85 and 23.40 FPS** respectively, taking the median of two runs per mode. Runs 117–120 used synchronous, overlap, overlap, synchronous order with the same `multi-draw,grid-2d` backend. The two adjacent comparisons gained 13.77% and 21.79%. This small sample measures this workload on one laptop.
+
+Runs 99–120 used the same ARM64 engine, native bridge, private Metal library manifest, native pixel helper, background validation, HighQoS and 16 logical CPUs. Per-dispatch probes were off throughout. The [scheduling notes](GPU-Execution.md#scheduling-and-drawable-readback) describe the command and readback lifetimes. Tests used the original Metal benchmark, 1920 × 1080, one million asteroids and temporal antialiasing. The launcher read back the entire frame offscreen.
+
+| Presentation | Revision | Points | Median | FPS | GPU ms | Record ms | Wait ms | Readback ms | P99 ms |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| First control | `9a04c5c` | 3286, 3239 | 3262.5 | 19.55 | 27.155 | 0.893 | 28.533 | 2.864 | 68.97 |
+| Worker copy | `3e89b39` | 3682, 3675 | 3678.5 | 22.00 | 26.893 | 1.436 | 23.905 | 0.144 | 62.14 |
+| Second control | `9a04c5c` | 3235, 3226 | 3230.5 | 19.35 | 27.197 | 0.889 | 28.613 | 3.034 | 68.97 |
+| Inline copy | `9befb3c` | 3889, 3842 | 3865.5 | 23.15 | 26.931 | 0.889 | 21.854 | 1.745 | 60.34 |
+| Core feature repeat | `eae7113` | 3751, 3859 | 3805.0 | 22.75 | 26.976 | 0.931 | 21.476 | 2.125 | 60.76 |
+| Third control | `9a04c5c` | 3171, 3230 | 3200.5 | 19.15 | 27.148 | 0.916 | 28.506 | 2.839 | 70.03 |
+| Core feature paired | `eae7113` | 3764, 3705 | 3734.5 | 22.35 | 27.033 | 0.962 | 21.860 | 1.804 | 62.32 |
+| Fourth control | `9a04c5c` | 2733, 2998 | 2865.5 | 17.10 | 29.011 | 1.156 | 30.487 | 3.377 | 77.56 |
+| FIFO copy | `9c2ab23` | 4007, 3756 | 3881.5 | 23.25 | 26.389 | 0.924 | 21.071 | 1.962 | 62.04 |
+| Same build, synchronous | `9c2ab23` | 3392, 3249 | 3320.5 | 19.85 | 26.751 | 0.849 | 28.035 | 2.793 | 67.15 |
+| Same build, overlap | `9c2ab23` | 3859, 3957 | 3908.0 | 23.40 | 26.850 | 0.855 | 21.960 | 1.591 | 58.59 |
+
+Each summary value is the median of two runs. FPS uses the values printed by the application. GPU, record, wait and readback are per-frame means after the first scene. Wait measures the remaining host wait for submitted GPU work. Readback covers the time the main thread spends issuing and joining the transfer. A worker can spend longer on the copy. The GPU intervals may overlap the other columns. P99 uses the guest's post-first-frame intervals, including transitions.
+
+**Same-build comparison.** After the first scene, mean main-thread GPU wait fell 21.67% and time spent issuing and joining the drawable readback fell 43.02%. GPU time per frame changed by +0.37% and main-thread CPU time rose from 19.32 to 19.96 ms. The median frame interval fell from 48.33 to 40.93 ms. The scheduler let the guest prepare the next command and delayed the previous frame's host copy until another submission was in flight. The app still explicitly waits after its first two submissions of a regular scene. The scheduler honored both waits.
+
+The overlap pair delivered 7,814 scene frames. The first frame of each run was synchronous. Of 7,812 deferred transfers, 7,810 joined after a subsequent commit. Both runs drained their final transfer. Median adapter utilization across the two runs rose from 59.0% to 69.25% and power from 50.67 to 55.68 W. Each run's median graphics clock was 2,475 MHz. These are whole-adapter samples taken every two seconds. Neither frequency nor power was locked.
+
+A separate [Vulkan synchronization validation run](GPU-Execution.md#synchronization-validation) covered all six passes. The diagnostic is excluded from the score table.
+
+**Earlier comparisons.** Runs 99–102 ran in the order control, worker copy, worker copy, control. Runs 103–106 reversed the order with inline copy in place of the worker. Both series used a synchronous `multi-draw` control and a `multi-draw,grid-2d` candidate. The worker configuration gained 12.75% against its control. Inline copy gained 19.66% against the second control. These comparisons combine scheduling and the compute grid policy.
+
+Runs 107–108 repeated inline copy after enabling Vulkan's core multi-draw feature independently of mesh support. The RTX already supported batching. Runs 109–112 used control, candidate, candidate, control and gained 16.69%. Runs 113–116 switched to producer-queue FIFO blits, with the two controls in the middle. Those controls scored 2,733 and 2,998 points, below the preceding six controls (median 3,232.5). The table retains both. The same-build comparison above isolates the switch more directly.
+
+**Verification.** All 22 runs completed six passes, with 8,294,400 BGRA bytes read back for each of 77,483 scene frames. Every frame had a distinct hash within its run. All 232,493 measured batches had GPU timestamps. No interval after the first scene reached 250 ms. Some highlights still look too bright. Native Metal image equivalence remains unverified. Run `python -I -B tests/graphics_repeats.py` to recompute the table from the [public records](GravityMark-Runs.json).
+
 #### Reproduce with a trusted compiler
 
 For the unmodified ARM64 release, the Windows compiler can gather shader requests in one local run with a 2.3 ceiling. The private index keeps the versions the guest requested **before** that ceiling was applied. Congeal records cross-library render pairs when the app creates pipelines. This release supplied 244 distinct sources and 44 render pairs. It requested MSL 3.0 on 290 calls and 1.2 on four. The exact run requires 294 manifest hits, zero disk hits, zero misses and zero version fallbacks. Missing libraries or an incomplete pass fail verification.
@@ -1346,7 +1424,7 @@ if ($LASTEXITCODE) { throw 'Benchmark failed' }
 python -I -B tests/general_graphics.py @common @replay --verify-only
 ```
 
-The default observer uses Pillow. To opt into the equivalent native statistics pass, add `--native-pixel-stats` to the Python benchmark or `-NativePixelStats` to the PowerShell benchmark. It needs MinGW GCC for the first build. The helper processes every pixel in the same 1440 × 810 interior, counts RGB colors up to the same 4,097 sentinel and uses the same rounded luma threshold. Full-frame readback remains synchronous. The default and the native observer both hash every scene on the guest thread unless parallel validation is enabled. Saved PNG samples are independently rechecked with Pillow after the run. Passing this switch to verification also checks the current helper DLL digest. Omit it to inspect an older result without loading or rebuilding a helper.
+The default observer uses Pillow. To opt into the equivalent native statistics pass, add `--native-pixel-stats` to the Python benchmark or `-NativePixelStats` to the PowerShell benchmark. It needs MinGW GCC for the first build. The helper processes every pixel in the same 1440 × 810 interior, counts RGB colors up to the same 4,097 sentinel and uses the same rounded luma threshold. Full-frame readback is synchronous unless a readback or scheduling option is selected. The default and the native observer both hash every scene on the guest thread unless parallel validation is enabled. Saved PNG samples are independently rechecked with Pillow after the run. Passing this switch to verification also checks the current helper DLL digest. Omit it to inspect an older result without loading or rebuilding a helper.
 
 For the parallel observer add `--parallel-validation` or `-ParallelValidation` along with native statistics. The first scene remains synchronous. After that, one worker hashes and checks an immutable copy of each completed readback. A second job cannot enter the queue until the previous result has been consumed in order. The launcher drains the final result at benchmark completion and propagates any errors. `validationWorkerFrames` must equal `scenePresents - 1`. `validationWorkerCpuNanoseconds` measures the worker’s CPU time and `validationWaitNanoseconds` measures time spent waiting for results on the main thread. The worker can overlap guest execution. Its CPU time is separate from `hostThreadNanoseconds`.
 
@@ -1376,6 +1454,21 @@ if ($LASTEXITCODE) { throw 'Benchmark failed' }
 ```
 
 `-Save` selects the full benchmark harness. `-VerifyOnly` skips the build and checks the saved application, timestamps, images, manifest and engine without rerunning the guest. Add `-NativeBridge` with the exact DLL to check its digest too. To use the Windows compiler and gather requests privately, replace both manifest options with `-Msl23 -CaptureMsl NEW_DIRECTORY`. The script never sends shaders to a compiler host. Older invocations without the new flags keep their original output paths.
+
+To use the inline configuration, prepare the same `$options` and private manifest above, then select a fresh directory and the optional features below. Use the same flags for verification. To reproduce the same-build control, keep that same DLL, remove the `OverlapPresent` key from `$options` and select another fresh save directory. All four cross-build comparisons used `multi-draw` on its own at `9a04c5c` as the control. The older worker-copy result used `-OverlapPresent` at revision `3e89b39`. On the current build `-ParallelReadback` alone moves the blit wait and copy to a worker with synchronous render completion.
+
+```powershell
+cargo +stable-x86_64-pc-windows-gnu build --locked --release --features multi-draw,grid-2d --target-dir target/gm-grid
+if ($LASTEXITCODE) { throw 'Backend build failed' }
+$options.Save = 'target/gm-overlap'
+$options.Backend = 'target/gm-grid/release/reverse_molten.dll'
+$options.NativePixelStats = $true
+$options.ParallelValidation = $true
+$options.OverlapPresent = $true
+.\run-gravitymark.ps1 @options
+if ($LASTEXITCODE) { throw 'Benchmark failed' }
+.\run-gravitymark.ps1 @options -VerifyOnly
+```
 
 ## Independent smoke test
 

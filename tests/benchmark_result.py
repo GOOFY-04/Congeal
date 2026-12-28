@@ -305,6 +305,32 @@ class RepeatedResults(unittest.TestCase):
                 with self.subTest(header=marker, rows=len(changed)), self.assertRaisesRegex(ValueError, 'table'):
                     verify_public(self.doc, text.replace(a+'\n'+b, '\n'.join(changed), 1))
 
+    def test_overlap_comparison_requires_the_same_backend_and_revision(self):
+        for key in ('backendSha256', 'runtimeRevision'):
+            original = self.rows[119][key]
+            with self.subTest(key=key):
+                self.rows[119][key] = self.rows[99][key]
+                self.reject('mixed or missing ' + key)
+                self.rows[119][key] = original
+
+    def test_overlap_comparison_requires_complete_copies_and_counters(self):
+        for ordinal, key, reason in (
+                (100, 'readbackWorkerFrames', 'missing drawable or completion'),
+                (103, 'deferredCommands', 'missing drawable or completion'),
+                (113, 'readbackInlineFrames', 'missing drawable or completion'),
+                (118, 'readbackAfterSubmitFrames', 'unexpected count of copies'),
+                (119, 'distinctFrames', 'incomplete Vulkan presentation trials'),
+                (120, 'gpuTimedBatches', 'incomplete Vulkan presentation trials')):
+            with self.subTest(ordinal=ordinal, key=key):
+                measured = self.rows[ordinal]['measured']
+                measured[key] -= 1
+                self.reject(reason)
+                measured[key] += 1
+
+    def test_overlap_comparison_does_not_mix_up_control_and_candidate(self):
+        self.rows[117]['measured']['readbackWaitNanoseconds'] = 42
+        self.reject('expected synchronous drawable readback')
+
     def test_combined_worker_checks_all_frames(self):
         self.rows[67]['measured']['distinctFrames'] -= 1
         self.reject('incomplete worker comparison')
