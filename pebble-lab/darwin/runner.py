@@ -411,7 +411,7 @@ class Launcher:
         require(time.monotonic() < self.deadline, 'guest execution timeout')
         record = dict(pid=pid, parent=parent.pid if parent else None)
         self.report['processes'].append(record)
-        vm = None
+        vm = shader_cache = None
         start = time.monotonic()
         try:
             image = program.image(path)
@@ -432,6 +432,14 @@ class Launcher:
             system.native_imports = options.native_imports
             system.experimental_family = getattr(options, 'experimental_family', 0)
             system.executable = path
+            if not parent and getattr(options, 'godot_shader_cache', None):
+                from shader_cache import ShaderCache
+                identity = [record['arm64Sha256'], record.get('linkedSha256', []),
+                            self.report.get('backendSha256'), options.gpu, options.guest_macos,
+                            system.experimental_family, options.msl23]
+                shader_cache = ShaderCache(options.godot_shader_cache, json.dumps(identity).encode())
+                shader_cache.load(system)
+                record['godotShaderCache'] = shader_cache.stats
             system.map_limit = 3 << 30
             system.large_limit = options.large_mib << 20
             if parent:
@@ -542,7 +550,11 @@ class Launcher:
         finally:
             if vm is not None:
                 record.update(counters(vm))
-                vm.close()
+                try:
+                    if shader_cache is not None:
+                        shader_cache.save(system)
+                finally:
+                    vm.close()
             record['elapsedSeconds'] = round(time.monotonic()-start, 3)
 
     def execute(self, args):
@@ -635,6 +647,8 @@ def parser():
             execution_options(c)
             c.add_argument('--input', type=Path, action='append', default=[], metavar='FILE',
                            help='read-only data at /Inputs/<filename>, repeatable')
+            c.add_argument('--godot-shader-cache', type=Path, metavar='DIR',
+                           help='retain only Godot Metal shader variants across runs in a trusted local directory')
             c.add_argument('--timeout', type=int, default=900, help='shared guest execution budget in seconds')
             c.add_argument('--progress', type=int, default=0, metavar='SECONDS',
                            help='print cumulative counters to stderr periodically (0 disables)')

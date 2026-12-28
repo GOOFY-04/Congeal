@@ -281,6 +281,32 @@ class MetalViewLoopTests(unittest.TestCase):
         self.assertEqual(loop.delivered, 4)
 
 
+class ShaderCacheTests(unittest.TestCase):
+    def test_local_cache_is_scoped_bounded_and_rejects_corruption(self):
+        from shader_cache import ShaderCache, valid
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = ShaderCache(tmp, b'one')
+            name = ('/Users/guest/Library/Application Support/Test/shader_cache/'
+                    'DemoShaderRD/'+'a'*64+'/'+'b'*40+'.metal.cache')
+            self.assertTrue(valid(name))
+            self.assertFalse(valid(name.replace('Test/', '../')))
+            self.assertFalse(valid(name.replace('Test/', 'Test\\other/')))
+            self.assertFalse(valid(name.replace('metal.cache', 'vulkan.cache')))
+            cache.save(SimpleNamespace(files={name: b'shader', '/tmp/ignore': b'private'}))
+            self.assertNotIn(b'private', cache.path.read_bytes())
+            system = SimpleNamespace(files={}, readonly={}, dirs=set())
+            ShaderCache(tmp, b'two').load(system)
+            self.assertFalse(system.files)
+            cache.load(system)
+            self.assertEqual(system.files, {name: b'shader'})
+            self.assertIn(name.rsplit('/', 1)[0], system.dirs)
+            system.files.clear()
+            cache.path.write_bytes(cache.path.read_bytes()[:-1])
+            cache.load(system)
+            self.assertTrue(cache.stats['invalid'])
+            self.assertEqual(system.files, {})
+
+
 class SelectorTests(unittest.TestCase):
     def setUp(self):
         vm = self.vm = Guest(False)
