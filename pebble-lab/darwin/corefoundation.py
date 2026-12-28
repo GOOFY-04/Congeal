@@ -1,10 +1,13 @@
 """A small toll-free bridge for CLIs using Core Foundation on Darwin."""
 import struct
 import uuid
+import cf_loop
 from image import require
 
-FUNCTIONS = set("""
+FUNCTIONS = cf_loop.FUNCTIONS | set("""
 CFUUIDCreate CFUUIDCreateString CFRelease CFRetain
+CTFontManagerCopyAvailableFontFamilyNames CTFontDescriptorCreateWithAttributes
+CTFontCreateWithFontDescriptor CTFontDescriptorCopyAttribute
 CFRunLoopGetCurrent CFRunLoopGetMain CFRunLoopRunInMode CFRunLoopStop CFRunLoopWakeUp
 CFNotificationCenterGetDistributedCenter CFNotificationCenterAddObserver CFNotificationCenterRemoveObserver
 IONotificationPortCreate IOPMAssertionCreateWithDescription IOPMAssertionRelease
@@ -58,10 +61,9 @@ def call(system, name, a, b, c, d, e, f, g, h):
     if name == 'IONotificationPortCreate':
         return 0  # No Darwin Mach notification service in the guest.
     if name in ('CFRunLoopGetCurrent', 'CFRunLoopGetMain'):
-        thread = system.threads.main if name == 'CFRunLoopGetMain' else system.threads.current
-        if not hasattr(thread, 'cf_run_loop'):
-            thread.cf_run_loop = vm.obj('NSRunLoop', dict(timers={}, owner=thread.ident))
-        return thread.cf_run_loop
+        return cf_loop.current(system, name == 'CFRunLoopGetMain')
+    if name in cf_loop.FUNCTIONS:
+        return cf_loop.call(system, name, a, b, c, d, e)
     if name == 'CFRunLoopRunInMode':
         vm.handle(a, 'NSString')
         ptr = call(system, 'CFRunLoopGetCurrent', 0, 0, 0, 0, 0, 0, 0, 0)
@@ -74,6 +76,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
         state = vm.handle(a, 'NSRunLoop')
         if name == 'CFRunLoopStop':
             state['stop'] = True
+        else:
+            state['wake'] = True
         return 0
     if name == 'IOHIDManagerCreate':
         # No physical devices are forwarded from the host. Enumerate a
@@ -157,6 +161,25 @@ def call(system, name, a, b, c, d, e, f, g, h):
             require(b < len(items), 'invalid array index')
             vm.ref(items.pop(b), -1)
         return 0
+    if name == 'CTFontManagerCopyAvailableFontFamilyNames':
+        # No system fonts are mounted in the guest. Bundled game fonts
+        # remain accessible through their ordinary resource paths.
+        return vm.objc.array_taking_ownership([])
+    if name == 'CTFontDescriptorCreateWithAttributes':
+        values = vm.handle(a, 'NSDictionary')
+        key = 'kCTFontFamilyNameAttribute'
+        if a in system.pointer_dicts:
+            slot = vm.kit.stubs.get('_' + key)
+            key = system.get(slot, 'Q') if slot else None
+        family = vm.handle(values[key], 'NSString') if key in values else None
+        return vm.obj('CTFontDescriptor', dict(family=family))
+    if name == 'CTFontCreateWithFontDescriptor':
+        vm.handle(a, 'CTFontDescriptor')
+        return 0
+    if name == 'CTFontDescriptorCopyAttribute':
+        desc = vm.handle(a, 'CTFontDescriptor')
+        key = vm.handle(b, 'NSString')
+        return vm.kit.nsstring(desc['family']) if key == 'kCTFontFamilyNameAttribute' and desc['family'] is not None else 0
     if name == 'CFUUIDCreate':
         return vm.obj('NSUUID', uuid.uuid4())
     if name == 'CFUUIDCreateString':
@@ -169,21 +192,31 @@ def call(system, name, a, b, c, d, e, f, g, h):
             source = {vm.handle(system.get(b+i*8, 'Q'), 'NSString'): system.get(c+i*8, 'Q') for i in range(d)}
         else:
             source = vm.handle(c, 'NSDictionary')
+            if c in system.pointer_dicts:
+                result = vm.obj('NSDictionary', dict(source))
+                system.pointer_dicts.add(result)
+                return result
         require(all(value in vm.objects for value in source.values()), 'invalid CFDictionary value')
         result = vm.obj('NSDictionary', {key: vm.ref(value, 1) for key, value in source.items()})
         system.owned_dicts.add(result)
         return result
     if name == 'CFDictionaryCreateMutable':
-        require((c, d) == system.cf_callbacks, 'custom CFDictionary callbacks')
-        return vm.obj('NSDictionary', {})
+        require((c, d) in (system.cf_callbacks, (0, 0)), 'custom CFDictionary callbacks')
+        result = vm.obj('NSDictionary', {})
+        if not c:
+            system.pointer_dicts.add(result)
+        return result
     if name.startswith('CFDictionary'):
         obj = vm.handle(a, 'NSDictionary')
-        key = vm.handle(b, 'NSString')
+        key = b if a in system.pointer_dicts else vm.handle(b, 'NSString')
         if name == 'CFDictionaryContainsKey':
             return int(key in obj)
         if name in ('CFDictionarySetValue', 'CFDictionaryAddValue'):
             old = obj.get(key)
-            if old and name == 'CFDictionaryAddValue':
+            if key in obj and name == 'CFDictionaryAddValue':
+                return 0
+            if a in system.pointer_dicts:
+                obj[key] = c
                 return 0
             obj[key] = vm.ref(c, 1)
             if old:
@@ -194,9 +227,9 @@ def call(system, name, a, b, c, d, e, f, g, h):
         if isinstance(value, str):
             value = vm.obj('NSString', value, True)
         if name == 'CFDictionaryGetValueIfPresent':
-            if value and c:
+            if key in obj and c:
                 system.put(c, 'Q', value)
-            return int(bool(value))
+            return int(key in obj)
         return value
     if name == 'CFArrayGetCount':
         return len(vm.handle(a, 'NSArray'))

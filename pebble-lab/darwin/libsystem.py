@@ -146,6 +146,7 @@ class LibSystem:
         self.bundle_info = {}
         self.utf8_strings = {}
         self.owned_dicts = set()
+        self.pointer_dicts = set()
         self.env = {'HOME': '/Users/guest', 'TMPDIR': '/tmp/', 'LANG': 'en_US.UTF-8'}
         self.atexit = []
         self.guards = set()
@@ -557,6 +558,8 @@ class LibSystem:
             # An importer lists the requested library too. Prefer the real
             # provider over the system-import fallback, even for grandchildren.
             img = next((i for i in images if i.install_name == path), None) if path else images[0]
+            if img is None and path.startswith('/'):
+                img = getattr(self, 'preloads', {}).get(posixpath.normpath(path))
             if img is None:
                 img = next((i for i in images if path in i.libs), None)
             if img is not None:

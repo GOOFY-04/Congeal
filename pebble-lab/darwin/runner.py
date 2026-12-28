@@ -401,7 +401,8 @@ class Launcher:
         self.stop = None
 
     def libraries(self, path, image):
-        return self.program.libraries(path, image, self.options.library, self.libcxx)
+        preloads = getattr(self.options, 'preload_framework', ()) if path == self.program.entry else ()
+        return self.program.libraries(path, image, self.options.library, self.libcxx, preloads)
 
     def run(self, path, args, pid=100, parent=None):
         from runtime import PC
@@ -432,6 +433,9 @@ class Launcher:
             system.native_imports = options.native_imports
             system.experimental_family = getattr(options, 'experimental_family', 0)
             system.executable = path
+            system.preloads = {item.preload: item.image for item in libraries if item.preload}
+            if system.preloads:
+                record['preloadedFrameworks'] = len(system.preloads)
             if not parent and getattr(options, 'godot_shader_cache', None):
                 from shader_cache import ShaderCache
                 identity = [record['arm64Sha256'], record.get('linkedSha256', []),
@@ -642,6 +646,8 @@ def parser():
                            help='select a unique, same-name ARM64 companion in Resources or Helpers')
         c.add_argument('--library', action='append', default=[], type=Path,
                        help='explicit guest dependency, repeatable')
+        c.add_argument('--preload-framework', action='append', default=[], metavar='FRAMEWORK',
+                       help='preload a flat Frameworks/<name>.framework under Contents, repeatable')
         c.add_argument('--no-libcxx', action='store_true', help='skip the locally built guest libc++')
         if name == 'run':
             execution_options(c)
@@ -756,7 +762,7 @@ def main(argv=None, *, observer=None):
             else:
                 image = program.image(program.entry)
                 libs = program.libraries(program.entry, image, opts.library,
-                    None if opts.no_libcxx or not CXX.is_file() else CXX)
+                    None if opts.no_libcxx or not CXX.is_file() else CXX, opts.preload_framework)
                 result.update(describe(image, libs))
                 result['dependencies'] = dependencies(image, libs)
             print(json.dumps(result, indent=2))

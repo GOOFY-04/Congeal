@@ -365,6 +365,8 @@ class Darwin:
             kind=ob[0]
             if kind=='NSAutoreleasePool' and ob[1]:
                 self.service('objc_autoreleasePoolPop',ob[1],0,0,0)
+            if kind in ('CFRunLoopTimer','CFRunLoopObserver'):
+                self.callbacks.discard_handlers([ob[1]['block']])
             if kind=='NSImage':
                 for rep in ob[1].get('reps',[]):self.ref(rep,-1)
             if kind in ('NSData','NSMutableData') and self.foundation:
@@ -375,6 +377,8 @@ class Darwin:
             if kind=='NSDictionary' and p in getattr(self.kit,'owned_dictionaries',()):
                 self.kit.owned_dictionaries.remove(p)
                 for item in ob[1].values():self.ref(item,-1)
+            elif kind=='NSDictionary' and p in getattr(self.extension,'pointer_dicts',()):
+                self.extension.pointer_dicts.remove(p)
             elif kind=='NSDictionary' and p in getattr(self.extension,'owned_dicts',()):
                 self.extension.owned_dicts.remove(p)
                 for item in ob[1].values():self.ref(item,-1)
@@ -664,6 +668,9 @@ class Darwin:
                 if b:self.uc.mem_write(a,os.urandom(b))
                 return 0
             if name=='lab_event_loop':
+                if self.extension and getattr(self.extension.threads.main, 'cf_run_loop', None):
+                    from cf_loop import pump
+                    return pump(self)
                 raise EventLoopReady('NSApplication.run event loop after delegate return')
             if name in simd_abi.FUNCTIONS:return simd_abi.call(self.uc,name)
             if name in math_abi.FUNCTIONS:return math_abi.call(self,name,a)

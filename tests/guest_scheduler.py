@@ -101,7 +101,137 @@ class SchedulerGuest(Guest):
         return a + 100
 
 
+class RunLoopTests(unittest.TestCase):
+    def setUp(self):
+        from swift_abi import SwiftABI
+        vm = self.vm = SchedulerGuest()
+        vm.native_resource_type = type(None)
+        vm.abi.get = SwiftABI.get.__get__(vm)
+        vm.abi.immortal = vm.swift = vm.objc.records = {}
+        vm.objc.drop_refs = lambda p: None
+        vm.metal_labels = {}
+        vm.pipeline = None
+        slots = iter(range(LEFT+512, LEFT+4096, 32))
+        vm.alloc = lambda n: next(slots)
+        vm.event_gate = RETURN
+        vm.kit.application = vm.obj('NSApplication', dict(delegate=0))
+        vm.kit._doubles = lambda n: [0., 0.]
+        vm.callbacks.copy_then = lambda p, cb: cb(p)
+        self.discarded = []
+        vm.callbacks.discard_handlers = self.discarded.extend
+        vm.scheduler.current = vm.scheduler.main
+        self.mode = vm.obj('NSString', 'kCFRunLoopCommonModes')
+        self.loop = self.cf('CFRunLoopGetCurrent')
+        vm.abi.put(LEFT+16, 'Q', CODE+64)
+
+    def cf(self, name, *args):
+        from corefoundation import call
+        return call(self.vm.extension, name, *args, *([0] * (8-len(args))))
+
+    def test_observer_runs_guest_and_is_live_during_removal(self):
+        from cf_loop import pump
+        from guest_compares import PC
+        from guest_errors import EventLoopReady
+        vm = self.vm
+        ptr = self.cf('CFRunLoopObserverCreateWithHandler', 0, 32, 1, 0, LEFT)
+        for _ in range(2):
+            self.cf('CFRunLoopAddObserver', self.loop, ptr, self.mode)
+        self.cf('CFRelease', ptr)
+        pump(vm)
+        self.assertEqual(vm.uc.reg_read(X0+1), ptr)
+        self.assertEqual(vm.uc.reg_read(X0+2), 32)
+        vm.uc.emu_start(vm.uc.reg_read(PC), RETURN)
+        self.assertEqual(vm.uc.reg_read(X0), LEFT+7)
+        self.cf('CFRunLoopWakeUp', self.loop)
+        pump(vm)
+        self.assertEqual(vm.uc.reg_read(PC), RETURN)
+        pump(vm)
+        self.cf('CFRunLoopRemoveObserver', self.loop, ptr, self.mode)
+        self.assertIn(ptr, vm.objects)
+        with self.assertRaises(EventLoopReady):
+            pump(vm)
+        self.assertNotIn(ptr, vm.objects)
+        self.assertEqual(self.discarded, [LEFT])
+
+    def test_expired_timer_fires_once_and_delegate_controls_exit(self):
+        from cf_loop import pump
+        from guest_compares import PC
+        from guest_errors import EventLoopReady
+        vm = self.vm
+        timer = self.cf('CFRunLoopTimerCreateWithHandler', 0, 0, 0, LEFT)
+        self.cf('CFRunLoopAddTimer', self.loop, timer, self.mode)
+        pump(vm)
+        self.assertEqual(vm.uc.reg_read(X0+1), timer)
+        self.cf('CFRunLoopTimerInvalidate', timer)
+        self.cf('CFRelease', timer)
+        with self.assertRaises(EventLoopReady):
+            pump(vm)
+        self.assertNotIn(timer, vm.objects)
+        app = vm.handle(vm.kit.application, 'NSApplication')
+        app.update(terminationRequested=True, delegate=LEFT+64)
+        vm.objc.sel = lambda key: RIGHT
+        vm.objc.resolve = lambda obj, key: CODE + (64 if 'Should' in key else 96)
+        pump(vm)
+        self.assertEqual(vm.uc.reg_read(PC), CODE+64)
+        vm.uc.reg_write(X0, 0)
+        with self.assertRaises(EventLoopReady):
+            pump(vm)
+        self.assertFalse(app['terminationRequested'])
+        app['terminationRequested'] = True
+        pump(vm)
+        vm.uc.reg_write(X0, 1)
+        pump(vm)
+        self.assertEqual(vm.uc.reg_read(PC), CODE+96)
+        pump(vm)
+        self.assertEqual(vm.exit_status, 0)
+
+    def test_null_dictionary_callbacks_preserve_pointer_keys_and_borrow_values(self):
+        vm = self.vm
+        key = vm.obj('NSString', 'family')
+        other = vm.obj('NSString', 'family')
+        value = vm.obj('NSString', 'Test')
+        source = self.cf('CFDictionaryCreateMutable', 0, 0, 0, 0)
+        self.cf('CFDictionarySetValue', source, key, value)
+        self.cf('CFDictionaryAddValue', source, other, RIGHT)
+        copied = self.cf('CFDictionaryCreateMutableCopy', 0, 0, source)
+        self.cf('CFRelease', source)
+        self.assertEqual(self.cf('CFDictionaryGetValue', copied, key), value)
+        self.assertEqual(self.cf('CFDictionaryGetValue', copied, other), RIGHT)
+        self.cf('CFRelease', copied)
+        self.assertEqual(vm.objects[value][2], 1)
+
+
 class SchedulerTests(unittest.TestCase):
+    def test_unfair_lock_handoff_and_ownership(self):
+        from audio_abi import AudioABI
+        from swift_abi import SwiftABI
+        vm = SchedulerGuest()
+        vm.abi.get = SwiftABI.get.__get__(vm)
+        audio = AudioABI.__new__(AudioABI)
+        audio.vm, audio.locks = vm, {}
+        s = vm.scheduler
+        first = s.main
+        second = s.threads[2] = Thread(2, 0, 0, 0)
+
+        def call(thread, action):
+            s.current = thread
+            return audio.call('os_unfair_lock_' + action, LEFT, 0, 0, 0)
+
+        self.assertEqual(call(first, 'trylock'), 1)
+        self.assertEqual(call(second, 'trylock'), 0)
+        with self.assertRaisesRegex(ValueError, 'unowned'):
+            call(second, 'unlock')
+        with self.assertRaisesRegex(ValueError, 'recursive'):
+            call(first, 'lock')
+        call(second, 'lock')
+        self.assertEqual(second.wait, ('unfair', LEFT))
+        call(first, 'unlock')
+        self.assertEqual(second.wait, ())
+        self.assertEqual(audio.locks[LEFT], 2)
+        self.assertEqual(vm.abi.get(LEFT, 'I'), 1)
+        call(second, 'unlock')
+        self.assertEqual(vm.abi.get(LEFT, 'I'), 0)
+
     def test_native_tlv_rechecks_offset_and_switches_threads(self):
         vm = SchedulerGuest(native=True, resources=True)
         vm.image = SimpleNamespace(sections={('__DATA', '__thread_vars'): (LEFT, 24),

@@ -16,22 +16,27 @@ class GuestLibrary:
     path: Path
     image: Image
     sha256: str
+    preload: str = ''
 
     @classmethod
-    def read(cls, path):
+    def read(cls, path, *, preload=''):
         path = Path(path)
         require(path.is_file(), 'expected explicit library file')
         raw = executable(path).read_bytes()
         image = Image(raw, dylib=True)
         name = image.install_name
-        require(name and (name == '/usr/lib/' + path.name or
+        relative = (preload and name and not name.startswith(('/', '@'))
+                    and not any(c in name for c in ':\\\0')
+                    and all(part not in ('', '.', '..') for part in name.split('/'))
+                    and name.rsplit('/', 1)[-1] == path.name)
+        require(name and (relative or name == '/usr/lib/' + path.name or
                          (name.startswith(('@rpath/', '@loader_path/', '@executable_path/'))
                           and name.rsplit('/', 1)[-1] == path.name)),
                 'unmatched guest library')
-        return cls(path, image, hashlib.sha256(raw).hexdigest())
+        return cls(path, image, hashlib.sha256(raw).hexdigest(), preload)
 
 
-def initialization_order(main, providers):
+def initialization_order(main, providers, preloads=()):
     """Dependency-first constructors, preserving load order for independent siblings."""
     seen, active, ordered = set(), set(), []
 
@@ -49,6 +54,9 @@ def initialization_order(main, providers):
         seen.add(key)
         ordered.append(image)
 
+    for ref in preloads:
+        require(ref in providers, 'missing preloaded library')
+        visit(providers[ref])
     visit(main)
     require(len(seen) == len(providers) + 1, 'unreferenced guest library')
     return ordered
@@ -72,6 +80,7 @@ class LinkedImage:
         )
         require(len(libraries) <= 16, 'too many guest libraries')
         providers = {}
+        preloads = []
         for source in libraries:
             item = source if isinstance(source, GuestLibrary) else GuestLibrary.read(source)
             lib = item.image
@@ -82,7 +91,9 @@ class LinkedImage:
             require(start < 0x200000000, 'guest library range exhausted')
             self.images.append(lib)
             providers[name] = lib
-        for img in initialization_order(main, providers):
+            if item.preload:
+                preloads.append(name)
+        for img in initialization_order(main, providers, preloads):
             self.initializers.extend(img.initializers)
         # Weak definitions are coalesced in load order, including a library's
         # own weak exports. Normal two-level imports never use this fallback.

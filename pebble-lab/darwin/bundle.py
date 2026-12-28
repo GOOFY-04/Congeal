@@ -159,7 +159,29 @@ class Program:
                     'entry is not Mach-O, choose a binary using --entry relative to Contents')
         return Image(executable(path).read_bytes())
 
-    def libraries(self, name, image, explicit=(), libcxx=None):
+    def framework(self, entry):
+        """Resolve a flat embedded framework by its own executable declaration."""
+        require(self.bundle, 'preloading requires an app bundle')
+        path = entry_path(entry)
+        require(path.startswith('Frameworks/') and path.endswith('.framework') and
+                path.count('/') == 1, 'expected Frameworks/<name>.framework')
+        folder = self.bundle + '/Contents/' + path
+        plist = self.files.get(folder + '/Resources/Info.plist')
+        require(plist and _regular(plist) and plist.resolve(strict=True) == plist and
+                0 < plist.stat().st_size <= 4 << 20, 'missing or invalid framework plist')
+        info = plistlib.loads(plist.read_bytes())
+        require(isinstance(info, dict), 'invalid framework metadata')
+        name = entry_path(info.get('CFBundleExecutable'))
+        require('/' not in name, 'invalid framework executable')
+        guest = folder + '/' + name
+        file = self.files.get(guest)
+        require(file and _regular(file) and file.resolve(strict=True) == file,
+                'missing framework executable')
+        item = GuestLibrary.read(file, preload=guest)
+        require(not item.image.install_name.startswith('/'), 'absolute framework install name')
+        return item
+
+    def libraries(self, name, image, explicit=(), libcxx=None, preloads=()):
         """Follow install names in the bundle and explicit guest files only."""
         base = posixpath.dirname(name)
         by_name = {}
@@ -178,6 +200,13 @@ class Program:
         indexed = {p: key for key, p in self.files.items()}
         resolved = {}
         pending = [(image, base, ())]
+        for key in preloads:
+            require(len(resolved) < 16, 'too many guest libraries')
+            item = self.framework(key)
+            ref = item.image.install_name
+            require(ref not in resolved, 'duplicate preloaded framework')
+            resolved[ref] = item
+            pending.append((item.image, posixpath.dirname(item.preload), ()))
         # Breadth-first discovery keeps direct imports ahead of their children.
         # Expand each run path in its declaring image's guest directory.
         for parent, loader, inherited in pending:
@@ -207,5 +236,6 @@ class Program:
                 resolved[ref] = item
                 directory = posixpath.dirname(indexed[path]) if path in indexed else None
                 pending.append((item.image, directory, roots))
-        initialization_order(image, {ref: lib.image for ref, lib in resolved.items()})
+        initialization_order(image, {ref: lib.image for ref, lib in resolved.items()},
+                             (ref for ref, lib in resolved.items() if lib.preload))
         return list(resolved.values())

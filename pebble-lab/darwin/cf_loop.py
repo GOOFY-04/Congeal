@@ -1,0 +1,143 @@
+"""Main-thread AppKit pump for default-mode Core Foundation block sources."""
+import math
+import time
+from unicorn.arm64_const import UC_ARM64_REG_LR as LR, UC_ARM64_REG_X0 as X0
+from guest_errors import EventLoopReady
+from image import require
+
+FUNCTIONS = set("""
+CFRunLoopObserverCreateWithHandler CFRunLoopAddObserver CFRunLoopRemoveObserver
+CFRunLoopTimerCreateWithHandler CFRunLoopAddTimer CFRunLoopTimerInvalidate
+CFRunLoopRemoveTimer CFRunLoopObserverInvalidate
+""".split())
+OBSERVER = 'CFRunLoopObserver'
+TIMER = 'CFRunLoopTimer'
+BEFORE_WAITING = 1 << 5
+MODES = ('kCFRunLoopCommonModes', 'kCFRunLoopDefaultMode')
+
+
+def current(system, main=False):
+    thread = system.threads.main if main else system.threads.current
+    if not hasattr(thread, 'cf_run_loop'):
+        thread.cf_run_loop = system.vm.obj('NSRunLoop', dict(timers={}, owner=thread.ident))
+    return thread.cf_run_loop
+
+
+def remove(vm, ptr, source, loop, mode):
+    state = vm.handle(loop, 'NSRunLoop')
+    key = (ptr, mode)
+    if key in state.get('sources', {}):
+        del state['sources'][key]
+        source['registrations'].remove((loop, mode))
+        vm.ref(ptr, -1)
+
+
+def invalidate(vm, ptr, source):
+    source['valid'] = False
+    for loop, mode in tuple(source['registrations']):
+        remove(vm, ptr, source, loop, mode)
+
+
+def call(system, name, a, b, c, d, e):
+    vm = system.vm
+    kind = OBSERVER if 'Observer' in name else TIMER
+    if name.endswith('CreateWithHandler'):
+        require(not a, 'custom CFRunLoop allocator')
+        if kind == OBSERVER:
+            require(b == BEFORE_WAITING, 'unsupported observer activities')
+            options = dict(repeat=bool(c & 255), order=d, deadline=None)
+            handler = e
+        else:
+            fire, interval = vm.kit._doubles(2)
+            require(math.isfinite(fire) and interval == 0 and not b, 'unsupported timer')
+            options = dict(repeat=False, order=c, deadline=time.monotonic() +
+                           max(0., fire - (time.time() - 978307200)))
+            handler = d
+        require(handler, 'missing run-loop handler')
+        if options['order'] >= 1 << 63:
+            options['order'] -= 1 << 64
+        return vm.callbacks.copy_then(handler, lambda block: vm.obj(
+            kind, dict(options, block=block, valid=True, registrations=set())))
+    if name.endswith('Invalidate'):
+        invalidate(vm, a, vm.handle(a, kind))
+        return 0
+    loop, source = vm.handle(a, 'NSRunLoop'), vm.handle(b, kind)
+    mode = vm.handle(c, 'NSString')
+    require(mode in MODES, 'unsupported run-loop mode')
+    if 'Remove' in name:
+        remove(vm, b, source, a, mode)
+    elif source['valid'] and (a, mode) not in source['registrations']:
+        require(not source['registrations'] or all(p == a for p, _ in source['registrations']),
+                'source belongs to another run loop')
+        vm.ref(b, 1)
+        source['registrations'].add((a, mode))
+        loop.setdefault('sources', {})[(b, mode)] = kind
+    return 0
+
+
+def pump(vm):
+    """Resume guest code from the import gate, never re-enter the CPU emulator."""
+    system = vm.extension
+    require(system.threads.current is system.threads.main, 'application loop outside main thread')
+    loop = vm.handle(current(system), 'NSRunLoop')
+    app = vm.kit.application
+    state = vm.objects[app][1]
+    stage = loop.pop('callback', None)
+    vm.uc.reg_write(LR, vm.event_gate)
+    if isinstance(stage, int):
+        vm.ref(stage, -1)
+    if stage == 'willTerminate':
+        state['running'] = False
+        vm.exit_status = 0
+        vm.uc.emu_stop()
+        return 0
+    if state.get('terminationRequested'):
+        delegate = state.get('delegate', 0)
+        if stage == 'shouldTerminate':
+            answer = vm.uc.reg_read(X0)
+            require(answer in (0, 1), 'deferred termination is unsupported')
+            if not answer:
+                state['terminationRequested'] = False
+        elif delegate:
+            op = 'applicationShouldTerminate:'
+            addr = vm.objc.resolve(delegate, op)
+            if addr:
+                loop['callback'] = 'shouldTerminate'
+                return vm.branch(addr, delegate, vm.objc.sel(op), app)
+        if state.get('terminationRequested'):
+            op = 'applicationWillTerminate:'
+            addr = vm.objc.resolve(delegate, op) if delegate else 0
+            loop['callback'] = 'willTerminate'
+            if addr:
+                note = vm.obj('NSNotification', dict(name='NSApplicationWillTerminateNotification',
+                                                       object=app, userInfo=0))
+                return vm.branch(addr, delegate, vm.objc.sel(op), note)
+            return vm.branch(vm.event_gate)
+    sources = {ptr: kind for (ptr, _), kind in loop.get('sources', {}).items()}
+    timers = sorted((vm.handle(p, k)['deadline'], vm.handle(p, k)['order'], p)
+                    for p, k in sources.items() if k == TIMER)
+    if timers and timers[0][0] <= time.monotonic():
+        ptr = timers[0][2]
+        args = ()
+    else:
+        if 'cycle' not in loop:
+            loop['cycle'] = [p for p, k in sources.items() if k == OBSERVER]
+            loop['cycle'].sort(key=lambda p: vm.handle(p, OBSERVER)['order'])
+        cycle = loop['cycle']
+        while cycle and cycle[0] not in sources:
+            cycle.pop(0)
+        if not cycle:
+            del loop['cycle']
+            if loop.pop('wake', False):
+                return vm.branch(vm.event_gate)
+            if timers:
+                system.threads.pause('sleep', timers[0][0])
+                return 0
+            raise EventLoopReady('NSApplication.run waiting for an external input source')
+        ptr, args = cycle.pop(0), (BEFORE_WAITING,)
+    source = vm.handle(ptr, sources[ptr])
+    loop['callback'] = vm.ref(ptr, 1)
+    if not source['repeat']:
+        invalidate(vm, ptr, source)
+    block = source['block']
+    return vm.branch(vm.abi.get(block+16), block, ptr, *args)

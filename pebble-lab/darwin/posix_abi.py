@@ -15,7 +15,7 @@ from image import require
 import clocks
 
 FUNCTIONS = set("""
-CCRandomGenerateBytes arc4random arc4random_buf
+CCRandomGenerateBytes arc4random arc4random_buf SecTrustCopyAnchorCertificates
 clGetPlatformIDs MPSSupportsMTLDevice _dyld_find_unwind_sections
 sigaction signal sbrk OSAtomicCompareAndSwap32Barrier OSAtomicCompareAndSwap64Barrier
 os_log_create os_log_type_enabled os_signpost_enabled os_signpost_id_make_with_pointer
@@ -424,6 +424,13 @@ def call(system, name, a, b, c, d, e, f, g, h):
             path = ('/Users/guest/' if c else '~/') + folder
             paths.append(vm.kit.nsstring(path, True))
         return vm.obj('NSArray', paths, True)
+    if name == 'SecTrustCopyAnchorCertificates':
+        # An offline guest starts with an empty trust store. Never enumerate
+        # host certificates or grant trust to a guest-supplied certificate.
+        if not a:
+            return -50
+        system.put(a, 'Q', vm.objc.array_taking_ownership([]))
+        return 0
     if name == 'arc4random':
         return int.from_bytes(os.urandom(4),'little')
     if name in ('CCRandomGenerateBytes', 'arc4random_buf'):

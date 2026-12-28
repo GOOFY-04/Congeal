@@ -564,7 +564,11 @@ class Foundation:
             system = vm.extension
             if path == system.bundle:
                 return vm.kit.message(p, 'mainBundle')
-            # Only indexed resource bundles. Never load nested executable code.
+            for executable in getattr(system, 'preloads', ()):
+                if posixpath.dirname(executable) == path:
+                    return self._new('NSBundle', dict(bundleRoot=path, resourceRoot=path+'/Resources',
+                                                       executablePath=executable), True)
+            # Other nested bundles are resources only.
             if (not system.bundle or not path.startswith(system.bundle + '/Contents/')
                     or not path.endswith('.bundle') or path not in system.dirs):
                 return 0
@@ -588,8 +592,12 @@ class Foundation:
                 bundle = info.get('bundleRoot', bundle)
                 root = info.get('resourceRoot', bundle + '/Contents/Resources')
                 paths = {'resourcePath': root, 'bundlePath': bundle}
-                if nested and op in ('executablePath', 'executableURL', 'bundleIdentifier', 'objectForInfoDictionaryKey:'):
+                if nested and op in ('bundleIdentifier', 'objectForInfoDictionaryKey:'):
                     return 0
+                if nested and op in ('executablePath', 'executableURL'):
+                    if 'executablePath' not in info:
+                        return 0
+                    paths['executablePath'] = info['executablePath']
                 if not nested:
                     paths['executablePath'] = getattr(system, 'executable', vm.argv[0])
                 if op in paths:

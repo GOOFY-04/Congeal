@@ -685,6 +685,39 @@ class BundleTests(unittest.TestCase):
         self.tool = self.root/'MacOS/tool'
         self.tool.write_bytes(thin())
 
+    def test_explicit_framework_is_an_additional_dependency_root(self):
+        from loader import GuestLibrary
+        key = 'Frameworks/Plugin.framework'
+        folder = self.root/key
+        (folder/'Resources').mkdir(parents=True)
+        info = folder/'Resources/Info.plist'
+        info.write_bytes(plistlib.dumps(dict(CFBundleExecutable='Plugin.dylib')))
+        dep = '@loader_path/Helper.dylib'
+        plugin = 'bin/Plugin.framework/Plugin.dylib'
+        (folder/'Plugin.dylib').write_bytes(dylib(plugin, [dep]))
+        (folder/'Helper.dylib').write_bytes(dylib(dep))
+        app = Program.open(self.app)
+        image = SimpleNamespace(libs=[], rpaths=[])
+        self.assertEqual(app.libraries(app.entry, image), [])
+        with self.assertRaisesRegex(ValueError, 'unmatched guest library'):
+            GuestLibrary.read(folder/'Plugin.dylib')
+        libs = app.libraries(app.entry, image, preloads=[key])
+        self.assertEqual(libs[0].preload, app.bundle + '/Contents/' + key + '/Plugin.dylib')
+        self.assertFalse(libs[1].preload)
+        providers = {x.image.install_name: x.image for x in libs}
+        with self.assertRaisesRegex(ValueError, 'unreferenced'):
+            initialization_order(image, providers)
+        self.assertEqual(initialization_order(image, providers, [plugin]),
+                         [providers[dep], providers[plugin], image])
+        for wrong in ('../'+key, 'Resources/Plugin.framework', '/'+key, key+'/Plugin.dylib'):
+            with self.assertRaises(ValueError):
+                app.libraries(app.entry, image, preloads=[wrong])
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            app.libraries(app.entry, image, preloads=[key, key])
+        info.write_bytes(plistlib.dumps(dict(CFBundleExecutable='../tool')))
+        with self.assertRaisesRegex(ValueError, 'relative'):
+            app.libraries(app.entry, image, preloads=[key])
+
     def test_readonly_inputs_are_data_and_do_not_expose_siblings(self):
         from runner import parser
         root = self.app.parent

@@ -24,7 +24,7 @@ def bits(d):
 class AudioABI:
     functions = (PREFIX+'Ma', PREFIX+'yACSpySo0beF0VGcfC', PREFIX+'5countSivg',
                  PREFIX+'ySo0bE0VSicir', 'lab_audio_resume', '__sincos_stret',
-                 'os_unfair_lock_lock', 'os_unfair_lock_unlock', '$s6Darwin5noErrs5Int32Vvg')
+                 'os_unfair_lock_lock', 'os_unfair_lock_trylock', 'os_unfair_lock_unlock', '$s6Darwin5noErrs5Int32Vvg')
 
     def __init__(self, vm):
         self.vm = vm
@@ -38,7 +38,7 @@ class AudioABI:
         for ty, size in tuples.items():
             vm.abi.layout[ty] = (size, size, 0x30007, 0)
             vm.abi.ref_offsets[ty] = (8,)
-        self.locks = set()
+        self.locks = {}
         self.yields = set()
         self.blocks = []
         self.workspace = 0
@@ -108,18 +108,35 @@ class AudioABI:
             uc.reg_write(D0, bits(math.sin(val)))
             uc.reg_write(D1, bits(math.cos(val)))
             return None
-        # All guest calls run synchronously on the same guest thread.
-        if name == 'os_unfair_lock_lock':
-            require(a and not a % 4 and a not in self.locks and not abi.get(a, 'I'),
-                    'invalid or contended os_unfair_lock')
+        if name in ('os_unfair_lock_lock', 'os_unfair_lock_trylock', 'os_unfair_lock_unlock'):
+            threads = getattr(getattr(self.vm, 'extension', None), 'threads', None)
+            ident = threads.current.ident if threads else 1
+            owner = self.locks.get(a)
+            require(a and not a % 4 and abi.get(a, 'I') == int(owner is not None),
+                    'invalid os_unfair_lock')
+            if name == 'os_unfair_lock_unlock':
+                require(owner == ident, 'unowned os_unfair_lock')
+                # A blocked SVC resumes at RET. Hand off ownership before
+                # making that thread runnable, without an unlocked interval.
+                if threads:
+                    for waiter in threads.threads.values():
+                        if waiter.wait == ('unfair', a):
+                            self.locks[a] = waiter.ident
+                            waiter.wait = ()
+                            threads.ready.append(waiter)
+                            return 0
+                del self.locks[a]
+                abi.put(a, 'I', 0)
+                return 0
+            if owner is not None:
+                if name == 'os_unfair_lock_trylock':
+                    return 0
+                require(threads and owner != ident, 'recursive os_unfair_lock')
+                threads.pause('unfair', a)
+                return 0
+            self.locks[a] = ident
             abi.put(a, 'I', 1)
-            self.locks.add(a)
-            return 0
-        if name == 'os_unfair_lock_unlock':
-            require(a in self.locks and abi.get(a, 'I') == 1, 'unowned os_unfair_lock')
-            abi.put(a, 'I', 0)
-            self.locks.remove(a)
-            return 0
+            return int(name == 'os_unfair_lock_trylock')
         if name == PREFIX+'Ma':
             return abi.pair(abi.meta(LIST), 0)
         if name == PREFIX+'yACSpySo0beF0VGcfC':

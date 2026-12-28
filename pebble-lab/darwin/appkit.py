@@ -149,6 +149,9 @@ class AppKit:
         imports = set(getattr(getattr(vm, 'image', None), 'binds', {}).values())
         if '_NSZeroRect' in imports:
             self.stubs['_NSZeroRect'] = vm.bytes(bytes(32))
+        for attribute in ('FamilyNameAttribute', 'TraitsAttribute', 'SymbolicTrait',
+                          'WeightTrait', 'WidthTrait', 'URLAttribute'):
+            string_globals['_kCTFont' + attribute] = 'kCTFont' + attribute
         for gravity in ('bottom', 'bottomLeft', 'bottomRight', 'center', 'left', 'resize', 'resizeAspect',
                         'resizeAspectFill', 'right', 'top', 'topLeft', 'topRight'):
             string_globals['_kCAGravity' + gravity[0].upper() + gravity[1:]] = gravity
@@ -679,6 +682,10 @@ class AppKit:
             self.vm.objects[self.application][1]['active']=True
             return 1
         if kind=='NSScreen':
+            if op in ('maximumPotentialExtendedDynamicRangeColorComponentValue',
+                      'maximumExtendedDynamicRangeColorComponentValue',
+                      'maximumReferenceExtendedDynamicRangeColorComponentValue'):
+                return self._return_doubles(1.)  # SDR surface
             if op in ('frame','visibleFrame'):return self._return_doubles(*v['frame'])
             if op=='backingScaleFactor':return self._return_doubles(1.)
             if op=='localizedName':return self.nsstring('Windows primary display',True)
@@ -854,7 +861,9 @@ class AppKit:
                 return self.nsstring(_nsrange(v, a, b), True)
             if op == 'initWithBytes:length:encoding:':
                 encoding = {1: 'ascii', 4: 'utf-8', 5: 'latin-1', 10: 'utf-16',
-                            0x90000100: 'utf-16be', 0x94000100: 'utf-16le'}.get(c)
+                            0x90000100: 'utf-16be', 0x94000100: 'utf-16le',
+                            0x8c000100: 'utf-32', 0x98000100: 'utf-32be',
+                            0x9c000100: 'utf-32le'}.get(c & 0xffffffff)
                 require(encoding and b <= 32 << 20 and (a or not b), 'invalid NSString input')
                 try:
                     data = bytes(self.vm.uc.mem_read(a, b)) if b else b''
@@ -971,6 +980,9 @@ class AppKit:
         if kind == 'NSColor' and op == 'CGColor':
             return p
         if kind == 'NSWindow':
+            if op in ('frameRectForContentRect:', 'contentRectForFrameRect:'):
+                # The virtual NSWindow has no non-client chrome.
+                return self._return_doubles(*self._doubles(4))
             if op in ('convertRectToScreen:', 'convertRectFromScreen:'):
                 x, y, w, h = self._doubles(4)
                 ox, oy = v['frame'][:2]
@@ -981,6 +993,14 @@ class AppKit:
                 w, h = v['frame'][2:]
                 v['frame'] = (x, y-h if op == 'setFrameTopLeftPoint:' else y, w, h)
                 return 0
+            if op in ('setContentMaxSize:', 'setContentMinSize:'):
+                size = tuple(self._doubles(2))
+                require(all(map(math.isfinite, size)) and min(size) >= 0, 'invalid content size limit')
+                v[op[3].lower()+op[4:-1]] = size
+                return 0
+            if op in ('contentMaxSize', 'contentMinSize'):
+                default = (0., 0.) if op == 'contentMinSize' else (3.402823466e38,)*2
+                return self._return_doubles(*v.get(op, default))
             if op in ('setFrame:display:', 'setFrame:display:animate:', 'setContentSize:'):
                 frame = tuple(self._doubles(4)) if op.startswith('setFrame:') else (*v['frame'][:2], *self._doubles(2))
                 require(all(map(math.isfinite, frame)) and min(frame[2:]) > 0, 'invalid window frame')
@@ -1004,7 +1024,9 @@ class AppKit:
                          deferred=bool(c), alphaValue=1.0)
                 return p
             if op in ('setReleasedWhenClosed:','setRestorable:','setOpaque:','setHasShadow:',
-                      'setLevel:','setIgnoresMouseEvents:','setOneShot:','setStyleMask:', 'setTabbingMode:'):
+                      'setLevel:', 'setIgnoresMouseEvents:', 'setOneShot:', 'setStyleMask:', 'setTabbingMode:',
+                      'setHidesOnDeactivate:', 'setCanHide:', 'setMovable:', 'setSharingType:',
+                      'setExcludedFromWindowsMenu:', 'setAnimationBehavior:', 'setMovableByWindowBackground:'):
                 v[op[3].lower()+op[4:-1]]=a
                 return 0
             if op in ('makeKeyAndOrderFront:','orderFront:','makeKeyWindow'):
@@ -1015,8 +1037,22 @@ class AppKit:
                 v.update(visible=False,keyWindow=False)
                 return 0
             if op=='attachedSheet':return v.get('attachedSheet',0)
-            if op in ('ignoresMouseEvents', 'level', 'hasShadow', 'oneShot', 'tabbingMode'):
-                return v.get(op, int(op == 'hasShadow'))
+            if op in ('ignoresMouseEvents', 'level', 'hasShadow', 'oneShot', 'tabbingMode',
+                      'hidesOnDeactivate', 'canHide', 'sharingType', 'animationBehavior'):
+                return v.get(op, int(op in ('canHide', 'hasShadow', 'sharingType')))
+            if op in ('isMovable', 'isExcludedFromWindowsMenu', 'isMovableByWindowBackground'):
+                return v.get(op[2].lower()+op[3:], int(op == 'isMovable'))
+            if op in ('performMiniaturize:', 'miniaturize:', 'deminiaturize:'):
+                v['miniaturized'] = op != 'deminiaturize:'
+                v['visible'] = not v['miniaturized']
+                return 0
+            if op == 'orderWindow:relativeTo:':
+                v['visible'] = a != 0
+                return 0
+            if op == 'windowTitlebarLayoutDirection':
+                return 0
+            if op == 'standardWindowButton:':
+                return 0  # No title bar buttons on an offscreen surface.
             if op in ('isOpaque', 'isReleasedWhenClosed', 'isRestorable'):
                 return v.get(op[2].lower()+op[3:], 1)
             if op=='isMiniaturized':return int(v.get('miniaturized', False))
