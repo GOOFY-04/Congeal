@@ -7,6 +7,7 @@ license = "LGPL-3.0-or-later"
 publish = false
 
 [features]
+multi-draw = []
 gpu-profile = []
 grid-2d = []
 

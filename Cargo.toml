@@ -19,7 +19,7 @@ metal2vulkan-air = { path = "air" }
 metal2vulkan-runtime = { path = "runtime" }
 
 [features]
-multi-draw = []
+multi-draw = ["rt/multi-draw"]
 gpu-profile = ["rt/gpu-profile"]
 grid-2d = ["rt/grid-2d"]
 

@@ -20,6 +20,20 @@ fn main() {
     let raw = fs::read_to_string(&lib).unwrap();
     fs::write(lib, &raw[raw.find("mod alias;").expect("crate header")..]).unwrap();
 
+    if std::env::var_os("CARGO_FEATURE_MULTI_DRAW").is_some() {
+        // Upstream only requests this core Vulkan feature with mesh shaders.
+        // Ordinary indirect ranges need it even on devices without mesh stages.
+        // Keep the original extension and stage checks for mesh pipelines.
+        let floor = src.join("floor.rs");
+        let mut raw = fs::read_to_string(&floor).unwrap().replace("\r\n", "\n");
+        let anchor = "    let indirect_commands = indirect_commands(device, &mut features);";
+        replace(
+            &mut raw,
+            anchor,
+            &format!("{anchor}\n    features.core.multi_draw_indirect = reported.core.multi_draw_indirect;"),
+        );
+        fs::write(floor, raw).unwrap();
+    }
     let device = src.join("device.rs");
     let mut raw = fs::read_to_string(&device).unwrap().replace("\r\n", "\n");
     replace(
