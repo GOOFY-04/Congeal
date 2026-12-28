@@ -159,3 +159,43 @@ Each model ran in single-turn mode with a 128-token context, greedy decoding, on
 The CPU and both Metal configurations emitted byte-identical text within each row. SmolLM2 completed the capital-of-France prompt with Paris in eight sampled tokens including the stop token. Qwen counted through “eight,” before reaching the token limit. The release warns that it overrides the type of token 128247 in this Qwen file on all three paths. No model bytes were changed.
 
 The test checks the transcript digest, token counts, guest and backend identities and ordered kernel traces. It does not compare logits. GPU routes still use the guest CPU for some operations. The shared Qwen run mirrored 384 subranges, copying 3,010,560 bytes in each direction at synchronous boundaries. The experimental SIMD32 run required no such transfers.
+
+## Probability comparisons
+
+The second [test](../tests/llama_distribution.py) uses the original ARM64 `llama-perplexity` from the same b13743 archive. It runs a fixed short English passage with two 32-token chunks and evaluates the last 15 predictions in each. Each mode uses the same 64 input IDs for a given model. CPU uses the translated guest with the local Accelerate implementation. Both GPU paths mix guest CPU and Metal work. Flash Attention and BF16 are disabled.
+
+| Model | CPU PPL | Shared PPL | SIMD32 PPL | Shared / SIMD32 top-1 matches vs CPU | Shared / SIMD32 mean TV | Shared / SIMD32 mean KL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stories 15M Q4_0 | 139.9783 | 139.6641 | 143.4331 | 30 / 30 | 0.01448 / 0.02046 | 0.000776 / 0.001506 |
+| Stories 15M Q8_0 | 118.7339 | 118.1185 | 117.3071 | 28 / 27 | 0.01341 / 0.01547 | 0.000782 / 0.000930 |
+| SmolLM2 135M Q4_K_M | 72.1243 | 71.7547 | 71.4981 | 28 / 27 | 0.03287 / 0.03496 | 0.004127 / 0.004448 |
+| Qwen2.5 0.5B Q4_K_M | 76.9992 | 76.5161 | 76.9950 | 30 / 30 | 0.02522 / 0.02454 | 0.002292 / 0.002287 |
+
+PPL is the guest utility's perplexity. The other columns are approximate. Its [KLD writer](https://github.com/ggml-org/llama.cpp/blob/b13743/tools/perplexity/perplexity.cpp) clips values 16 log units below the highest logit and quantizes each row to 16 bits. The test reconstructs and normalizes every row. Total variation (TV) is half the sum of absolute probability differences. KL is the mean of the per-position divergences from CPU to Metal, in nats. Each top-1 count is out of 30. There are 32,000, 49,152 and 151,936 candidates per row for Stories, SmolLM2 and Qwen respectively.
+
+All twelve KLD files matched their own repeated runs byte for byte on this machine. The largest relative PPL difference from CPU was +2.47% on Stories Q4_0 SIMD32. Matching greedy text on the earlier prompts does not imply identical distributions. The small sample and different tokenizers make these results unsuitable for ranking model quality. They do not isolate the effect of the translator from differences in the original CPU and Metal kernels.
+
+### Reproduce the probability check
+
+Use the pinned files and build from the previous sections. In PowerShell run the following from the repository root. Each output directory must be new. Reuse a trusted local shader cache to reduce repeated compilation.
+
+```powershell
+$inputs = 'target/llama'
+$env:RM_METALLIB_CACHE = [IO.Path]::GetFullPath("$inputs/metal-cache")
+foreach ($model in @('stories15M-q4_0.gguf', 'stories15M-q8_0.gguf',
+                     'SmolLM2-135M-Instruct-Q4_K_M.gguf', 'qwen2.5-0.5b-instruct-q4_k_m.gguf')) {
+  $opts = @(
+    '--archive', "$inputs/llama-b13743-bin-macos-arm64.tar.gz",
+    '--model', "$inputs/$model",
+    '--engine', 'target/guest-engine/vectors',
+    '--backend', 'target/multi-draw/release/reverse_molten.dll',
+    '--gpu', '4060', '--out', "$inputs/probabilities-$model"
+  )
+  python -I -B tests/llama_distribution.py @opts
+  if ($LASTEXITCODE) { throw 'Probability check failed' }
+  python -I -B tests/llama_distribution.py @opts --verify-only
+  if ($LASTEXITCODE) { throw 'Saved results failed verification' }
+}
+```
+
+The test verifies the archive, models, selected executable, libraries, zero exits, MSL request counts, per-submission kernel sequences and KLD digests. It checks token IDs, probability mass and perplexity reconstructed from the scored tokens. The regression limits for this input are a relative PPL difference below 3.5%, at least 26 top-1 matches, mean TV below 0.05 and mean KL below 0.007. These are local regression thresholds chosen after the first observations. They provide no accuracy guarantee on other prompts.

@@ -68,7 +68,12 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def prepare(archive, model, folder, verify):
+def libraries(cli):
+    check(cli in (CLI, 'llama-perplexity'), 'unexpected llama utility')
+    return [name.replace(CLI, cli) for name in LIBS]
+
+
+def prepare(archive, model, folder, verify, cli=CLI):
     check(digest(archive) == ARCHIVE, 'expected b13743 macOS arm64 archive')
     expected = MODEL if model.name == SMALL else QUANTIZED.get(model.name, (None,))[0]
     expected = INSTRUCT.get(model.name, {}).get('sha', expected)
@@ -77,7 +82,7 @@ def prepare(archive, model, folder, verify):
         folder.mkdir(parents=True, exist_ok=False)
     result = []
     with tarfile.open(archive, 'r:gz') as tar:
-        for name in [CLI, *LIBS]:
+        for name in [cli, *libraries(cli)]:
             # The hashed upstream release contains versioned symlinks. Read
             # their in-archive targets and materialize regular files on Windows.
             with tar.extractfile('llama-b13743/' + name) as src:
@@ -91,14 +96,14 @@ def prepare(archive, model, folder, verify):
     return [*result, digest(ROOT/'pebble-lab/build/libc++.1.dylib')]
 
 
-def launch(opts, mode):
+def options(opts, mode, cli=CLI):
     directory = opts.out/'bin'
-    command = [sys.executable, '-I', '-B', '-u', str(ROOT/'congeal.py'), 'run', '--gpu', opts.gpu,
+    command = ['run', '--gpu', opts.gpu,
                '--engine', str(opts.engine), '--backend', str(opts.backend), '--native-imports',
                '--guest-macos', '14.0', '--timeout', '600', '--high-qos', '--prefer-performance-cores',
                '--report', str(opts.out/(mode+'.json')), '--input', str(opts.model),
                '--digest-transfers', '--grid-runs']
-    for lib in LIBS:
+    for lib in libraries(cli):
         command.extend(['--library', str(directory/lib)])
     chat = INSTRUCT.get(opts.model.name)
     if opts.model.name in QUANTIZED or chat:
@@ -107,7 +112,13 @@ def launch(opts, mode):
         command.extend(['--experimental-family', '5001'])
     if mode in ('shared', 'simd'):
         command.extend(['--guest-env', 'GGML_METAL_SHARED_BUFFERS_ENABLE=1'])
-    command.extend([str(directory/CLI), '--', '-m', '/Inputs/' + opts.model.name, '-p', chat['prompt'] if chat else PROMPT,
+    return [*command, str(directory/cli), '--', '-m', '/Inputs/' + opts.model.name]
+
+
+def launch(opts, mode):
+    chat = INSTRUCT.get(opts.model.name)
+    command = [sys.executable, '-I', '-B', '-u', str(ROOT/'congeal.py'), *options(opts, mode)]
+    command.extend(['-p', chat['prompt'] if chat else PROMPT,
                     '-n', '16' if chat else '64', '-ngl', '0' if mode == 'cpu' else '99', '-t', '1', '--temp', '0',
                     '--seed', '42', '--no-warmup'])
     if opts.model.name in QUANTIZED or chat:
@@ -152,7 +163,7 @@ def completion(log, expected=OUTPUT, chat=None):
     return data, float(match[1])
 
 
-def process(report, hashes, backend, engine, mode, model=SMALL):
+def process(report, hashes, backend, engine, mode, model=SMALL, *, trace_spec=None):
     quant = QUANTIZED.get(model)
     chat = INSTRUCT.get(model)
     check(mode in (('cpu', 'shared', 'simd') if quant or chat else MODES) and (quant or chat or model == SMALL),
@@ -184,7 +195,11 @@ def process(report, hashes, backend, engine, mode, model=SMALL):
               p['computePipelines'] == p['gpuNanoseconds'] == 0, 'unexpected GPU work in CPU control')
         return p
     pipelines, dispatches, invocations, batches = 7, 2752, 84864, 1984
-    if quant or chat:
+    if trace_spec is not None:
+        pipelines, dispatches, invocations, submits, buffers, mirrored, batches, functions = trace_spec
+        check(p['mirroredBuffers'] == mirrored and p['mirroredUploadBytes'] == p['mirroredDownloadBytes'],
+              'unexpected mirrored transfers')
+    elif quant or chat:
         if chat:
             pipelines, dispatches, invocations, submits, buffers, mirrored, batches, functions = chat[mode]
             check(p['mirroredBuffers'] == mirrored and p['mirroredUploadBytes'] == p['mirroredDownloadBytes']
@@ -195,6 +210,7 @@ def process(report, hashes, backend, engine, mode, model=SMALL):
         else:
             dispatches, invocations, batches = 3264, 816656, 2368
             functions, submits, buffers = SHARED_FUNCTIONS, 2368, 15
+    if trace_spec is not None or quant or chat:
         trace = ''.join(r['functionSha256'] for r in rows)
         check(p['submissions'] == submits and p['noCopyBuffers'] == buffers
               and hashlib.sha256(trace.encode('ascii')).hexdigest() == functions,
