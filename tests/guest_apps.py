@@ -1,0 +1,276 @@
+"""Synthetic arm64 bundle, Mono, CPython and shared-buffer regressions."""
+import ctypes as ct
+import hashlib
+import struct
+import unittest
+from types import SimpleNamespace
+
+import launcher
+from launcher import Program, dylib, MetalABI, LEFT, RIGHT, X0, RETURN, LR
+from guest_scheduler import SchedulerGuest, CODE
+from image import Image
+from objc_registry import ObjCRegistry
+from foundation import Foundation
+
+
+class ModuleTests(unittest.TestCase):
+    setUp = launcher.BundleTests.setUp
+
+    def test_opt_in_libraries_and_modules(self):
+        plugin = 'Frameworks/Plugin.dylib'
+        module = 'Resources/Extension.so'
+        (self.root/'Frameworks').mkdir()
+        (self.root/plugin).write_bytes(dylib('@rpath/Plugin.dylib'))
+        raw = bytearray(dylib('unused')[:104])
+        struct.pack_into('<III', raw, 12, 8, 1, 72)
+        (self.root/module).write_bytes(raw)
+        app = Program.open(self.app)
+        main = SimpleNamespace(libs=[], rpaths=[])
+        self.assertEqual(app.libraries(app.entry, main), [])
+        libs = app.libraries(app.entry, main, dylibs=[plugin], modules=[module])
+        self.assertEqual([x.preload for x in libs], [app.bundle+'/Contents/'+p for p in (plugin, module)])
+        self.assertEqual(libs[1].sha256, hashlib.sha256(raw).hexdigest())
+        with self.assertRaises(ValueError):
+            Image(raw, dylib=True)
+        for bad in ('../'+module, '/'+module, plugin, 'Resources/missing.so', 'Resources/../Extension.so'):
+            with self.assertRaises(ValueError, msg=bad):
+                app.embedded_module(bad)
+        for bad in (module, '/'+plugin, '../'+plugin, 'Resources/Plugin.dylib'):
+            with self.assertRaises(ValueError, msg=bad):
+                app.embedded_dylib(bad)
+
+
+class GuestServices(unittest.TestCase):
+    invoke = launcher.ForkTests.invoke
+
+    def setUp(self):
+        launcher.ForkTests.setUp(self)
+        vm = self.vm
+        vm.page = 0x500000000
+        vm.selectors, vm.classes = {}, {}
+        vm.allocation_limit = 2 << 20
+        vm.sizes = {}
+        self.proc.threads.current = SimpleNamespace(errno=RIGHT+896, jit_write=False, signal_mask=0)
+        self.top = 0x800000
+        vm.uc.mem_map(self.top, 2 << 20, 3)
+        def alloc(n):
+            ptr = self.top
+            self.top += (n+15) & -16
+            return ptr
+        def blob(data):
+            ptr = alloc(len(data))
+            vm.uc.mem_write(ptr, data)
+            return ptr
+        vm.alloc, vm.bytes = alloc, blob
+        vm.image = SimpleNamespace(segments=[SimpleNamespace(address=LEFT, filesz=1024, prot=5)])
+
+    def test_arm64_guest_jit_requires_opt_in_and_switches_permissions(self):
+        vm, system, call = self.vm, self.proc, self.invoke
+        self.assertEqual(call('mmap', 0, 49152, 7, 0x1802, -1), -1)
+        self.assertEqual(call('mmap', 0, 49152, 7, 0x1002, -1), -1)
+        system.guest_jit = True
+        ptr = call('mmap', 0, 49152, 7, 0x1802, -1)
+        self.assertEqual(ptr, 0x500000000)
+        self.assertEqual(call('mprotect', ptr, 4096, 3), -1)
+        def perms():
+            return next(prot for start, end, prot in vm.uc.mem_regions() if start == ptr)
+        for value in (17, 42):
+            self.assertEqual(perms(), 5)
+            self.assertEqual(call('pthread_jit_write_protect_np', 0), 0)
+            self.assertEqual(perms(), 3)
+            vm.uc.mem_write(ptr, struct.pack('<II', 0xd2800000 | (value << 5), 0xd65f03c0))
+            self.assertEqual(call('sys_icache_invalidate', ptr, 8), 0)
+            self.assertEqual(call('pthread_jit_write_protect_np', 1), 0)
+            self.assertEqual(perms(), 5)
+            vm.uc.reg_write(LR, RETURN)
+            vm.uc.emu_start(ptr, RETURN, count=10)
+            self.assertEqual(vm.uc.reg_read(X0), value)
+        self.assertEqual((system.jit_maps, system.jit_flushes), (1, 2))
+        self.assertEqual(call('munmap', ptr+16384, 16384), 0)
+        self.assertEqual(system.jit_ranges, {ptr, ptr+32768})
+        with self.assertRaisesRegex(ValueError, 'outside'):
+            call('sys_icache_invalidate', ptr, 32768)
+        for at in list(system.jit_ranges):
+            self.assertEqual(call('munmap', at, 16384), 0)
+        self.assertEqual(system.map_live, 0)
+        base = call('mmap', ptr, 16384, 0, 0x1802, -1)
+        self.assertEqual(call('mprotect', base, 16384, 3), 0)
+        self.assertEqual(call('mprotect', base, 16384, 5), -1)
+        self.assertFalse(system.jit_ranges)
+
+    def test_directory_streams_and_temp_names(self):
+        vm, system, call = self.vm, self.proc, self.invoke
+        put = lambda s: vm.bytes(s.encode()+bytes(1))
+        self.assertEqual(call('opendir', put('missing')), 0)
+        self.assertEqual(call('opendir', put('worker')), 0)
+        self.assertEqual(system.get(RIGHT+896, 'I'), 20)
+        handle = call('opendir', put('.'))
+        self.assertTrue(handle)
+        fd = call('dirfd', handle)
+        self.assertEqual(call('fstat', fd, LEFT), 0)
+        self.assertEqual(system.get(LEFT+4, 'H') & 0o170000, 0o40000)
+        self.assertEqual(call('fstatat', fd, put('worker'), LEFT, 0), 0)
+        inode = system.get(LEFT+8)
+        for expected in ('.', '..', 'worker'):
+            ptr = call('readdir', handle)
+            self.assertEqual(vm.text(ptr+21), expected)
+        self.assertEqual(system.get(ptr), inode)
+        self.assertEqual(system.get(ptr+20, 'B'), 8)
+        self.assertEqual(call('readdir', handle), 0)
+        self.assertEqual(call('rewinddir', handle), 0)
+        self.assertEqual(call('readdir_r', handle, LEFT, RIGHT), 0)
+        self.assertEqual(system.get(RIGHT), LEFT)
+        self.assertEqual(vm.text(LEFT+21), '.')
+        self.assertEqual(call('closedir', handle), 0)
+        self.assertEqual(call('closedir', handle), -1)
+        self.assertEqual(call('scandir', put('.'), RIGHT, 0, 0), 3)
+        array = system.get(RIGHT)
+        items = struct.unpack('<3Q', vm.uc.mem_read(array, 24))
+        self.assertEqual([vm.text(p+21) for p in items], ['.', '..', 'worker'])
+        for p in (*items, array):
+            system._free(p)
+        self.assertFalse(system.dir_fds or system.live)
+        self.assertEqual(call('mkdtemp', put('/Applications/X-XXXXXX')), 0)
+        ptr = put('/tmp/test-XXXXXX')
+        self.assertEqual(call('mkdtemp', ptr), ptr)
+        self.assertIn(vm.text(ptr), system.dirs)
+        self.assertEqual(call('rmdir', ptr), 0)
+        self.assertNotIn(vm.text(ptr), system.dirs)
+        self.assertEqual(call('readlink', put('worker'), LEFT, 256), -1)
+        self.assertEqual(system.get(RIGHT+896, 'I'), 22)
+
+    def test_character_devices_and_streaming_digest(self):
+        vm, call = self.vm, self.invoke
+        for path in (b'/dev/urandom', b'/dev/zero', b'/dev/null'):
+            fd = call('open', vm.bytes(path+b'\0'), 0x1000000)
+            self.assertGreaterEqual(fd, 3)
+            self.assertEqual(call('fstat', fd, RIGHT), 0)
+            self.assertEqual(self.proc.get(RIGHT+4, 'H') & 0o170000, 0o20000)
+            self.assertEqual(call('read', fd, LEFT, 13), 0 if path.endswith(b'null') else 13)
+            if path.endswith(b'zero'):
+                self.assertEqual(bytes(vm.uc.mem_read(LEFT, 13)), bytes(13))
+            self.assertEqual(call('close', fd), 0)
+        for algo in ('SHA1', 'SHA256', 'MD5'):
+            key = 'CC_'+algo
+            self.assertEqual(call(key+'_Init', LEFT), 1)
+            for chunk in (b'first', b'second'):
+                self.assertEqual(call(key+'_Update', LEFT, vm.bytes(chunk), len(chunk)), 1)
+            self.assertEqual(call(key+'_Final', RIGHT, LEFT), 1)
+            expected = hashlib.new(algo.lower(), b'firstsecond', usedforsecurity=False).digest()
+            self.assertEqual(bytes(vm.uc.mem_read(RIGHT, len(expected))), expected)
+            self.assertEqual(call(key+'_Final', RIGHT, LEFT), 0)
+
+    def test_wide_strings_and_reentrant_tokenizers(self):
+        vm, call = self.vm, self.invoke
+        source = 'A\U0001f30d'.encode()
+        src = vm.bytes(source+b'\0')
+        self.assertEqual(call('mbstowcs', LEFT, src, 32), 2)
+        self.assertEqual(vm.cstring(src), source)
+        self.assertEqual(call('wcscpy', RIGHT, LEFT), RIGHT)
+        self.assertEqual(call('wcsncmp', LEFT, RIGHT, 2), 0)
+        self.assertEqual(call('wcschr', LEFT, 0), LEFT+8)
+        self.assertEqual(call('wcsrchr', LEFT, 0x1f30d), LEFT+4)
+        self.assertEqual(call('wcstombs', RIGHT+100, RIGHT, 32), len(source))
+        self.assertEqual(vm.cstring(RIGHT+100), source)
+        string, delimiter = vm.bytes(b',a,,bc\0'), vm.bytes(b',\0')
+        self.assertEqual(vm.text(call('strtok_r', string, delimiter, RIGHT)), 'a')
+        self.assertEqual(vm.text(call('strtok_r', 0, delimiter, RIGHT)), 'bc')
+        self.assertEqual(call('strtok_r', 0, delimiter, RIGHT), 0)
+        self.assertEqual(call('div', -9, 4), 0xfffffffffffffffe)
+
+    def test_dynamic_objc_classes_and_static_defaults(self):
+        vm = self.vm
+        obj = vm.objc = ObjCRegistry(vm)
+        obj.registered = True
+        base = obj.cls('NSObject')
+        cls = obj.allocate_pair(base, 'ExampleWorker', 0)
+        self.assertTrue(cls)
+        self.assertEqual(obj.cls('ExampleWorker'), 0)
+        self.assertEqual(obj.allocate_pair(base, 'ExampleWorker', 0), 0)
+        sel = obj.sel('start:')
+        self.assertFalse(obj.add_method(cls, sel, RIGHT, 'v@:@'))
+        self.assertTrue(obj.add_method(cls, sel, LEFT, 'v@:@'))
+        self.assertFalse(obj.add_method(cls, sel, LEFT+4, 'v@:@'))
+        obj.register_pair(cls)
+        inst = obj.alloc_instance(cls)
+        self.assertEqual(obj.resolve(inst, sel), LEFT)
+        sel = obj.sel('stop')
+        self.assertEqual(obj.resolve(inst, sel), 0)
+        self.assertTrue(obj.add_method(cls, sel, LEFT+4, 'v@:'))
+        self.assertEqual(obj.resolve(inst, sel), LEFT+4)
+        key = vm.alloc(8)
+        vm.objects[key] = ['NSString', 'debug', 1]
+        vm.image.sections = {('DATA', '__objc_dictobj'): (LEFT, 40), ('DATA', '__objc_intobj'): (RIGHT, 24)}
+        self.proc.put(RIGHT, '3Q', 0, vm.bytes(b'i\0'), 1)
+        self.proc.put(LEFT, '7Q', 0, 1, 1, LEFT+40, LEFT+48, key, RIGHT)
+        self.proc._constant_objects()
+        fs = Foundation.__new__(Foundation)
+        fs.vm, fs.registered_defaults, fs.defaults = vm, {}, 0
+        p = fs.message(obj.cls('NSUserDefaults'), 'standardUserDefaults')
+        self.assertEqual(fs.message(p, 'registerDefaults:', LEFT), 0)
+        self.assertEqual(fs.message(p, 'boolForKey:', key), 1)
+        fs.message(p, 'setBool:forKey:', 0, key)
+        self.assertEqual(fs.message(p, 'boolForKey:', key), 0)
+        fs.message(p, 'removeObjectForKey:', key)
+        self.assertEqual(fs.message(p, 'boolForKey:', key), 1)
+
+    def test_unaligned_shared_view_preserves_neighbors_and_permissions(self):
+        vm, system, call = self.vm, self.proc, self.invoke
+        base = call('mmap', 0, 16384, 3, 0x1002, -1)
+        ptr = base+64
+        vm.uc.mem_write(ptr-1, b'[ABCD]')
+        api = MetalABI.__new__(MetalABI)
+        api.vm, api.page_size = vm, 1024
+        api.buffers, api.placements, api.devices = {}, {}, {9: 1}
+        api.shadow_buffers, api.shadow_count, api.shadow_upload, api.shadow_download = set(), 0, 0, 0
+        api.buffer_bytes = 1024
+        native = ct.create_string_buffer(1024)
+        vm.metal = SimpleNamespace(checked=lambda p: p, destroy=lambda h: None)
+        vm.ref = lambda p, delta: p
+        api.lib = SimpleNamespace(rm_contents=lambda h: ct.addressof(native))
+        def allocate(dev, size, options, source):
+            api.buffers[9] = dict(size=1024, handle=7)
+            vm.objects[9] = ['MTLBuffer', dict(length=size, storageMode=0), 1]
+            return 9
+        api._buffer = allocate
+        self.assertEqual(api._borrow(1, ptr, 4, 0, 0), 9)
+        self.assertEqual(api._contents(9), ptr)
+        self.assertEqual(api._borrow(1, ptr, 4, 0, 0), 0)
+        self.assertEqual(call('munmap', base, 16384), -1)
+        api.sync_shadows({9}, True)
+        self.assertEqual(native.raw[:4], b'ABCD')
+        native[1] = b'Z'
+        api.sync_shadows({8}, False)
+        self.assertEqual(vm.uc.mem_read(ptr-1, 6), b'[ABCD]')
+        api.sync_shadows({9}, False)
+        self.assertEqual(vm.uc.mem_read(ptr-1, 6), b'[AZCD]')
+        self.assertEqual((api.shadow_count, api.shadow_upload, api.shadow_download), (1, 4, 4))
+        api.release_buffer(9)
+        self.assertFalse(api.shadow_buffers or system.borrowed)
+        self.assertEqual(call('munmap', base, 16384), 0)
+
+
+class MachTests(unittest.TestCase):
+    def test_suspension_snapshots_and_semaphores(self):
+        vm = SchedulerGuest()
+        s = vm.scheduler
+        worker = s.start(CODE+256, 33)
+        worker.context = vm.uc.context_save()
+        worker.context.reg_write(X0, 42)
+        self.assertEqual(s.call('thread_suspend', worker.ident, 0, 0, 0), 0)
+        vm.uc.mem_write(RIGHT, struct.pack('<I', 68))
+        self.assertEqual(s.call('thread_get_state', worker.ident, 6, LEFT, RIGHT), 0)
+        self.assertEqual(vm.extension.get(LEFT), 42)
+        self.assertEqual(s.call('thread_resume', worker.ident, 0, 0, 0), 0)
+        self.assertEqual(s.call('thread_resume', worker.ident, 0, 0, 0), 5)
+        self.assertEqual(s.call('semaphore_create', 0x101, RIGHT, 0, 1), 0)
+        port = vm.extension.get(RIGHT, 'I')
+        self.assertEqual(s.call('semaphore_wait', port, 0, 0, 0), 0)
+        self.assertEqual(s.call('semaphore_timedwait', port, 0, 0, 0), 49)
+        self.assertEqual(s.call('semaphore_signal', port, 0, 0, 0), 0)
+        self.assertEqual(s.call('semaphore_destroy', 0x101, port, 0, 0), 0)
+        self.assertEqual(s.call('semaphore_wait', port, 0, 0, 0), 4)
+
+
+if __name__ == '__main__':
+    unittest.main()

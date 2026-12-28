@@ -13,6 +13,10 @@ class CoreGraphics:
                            'CGEventSourceCreate', 'CGEventSourceSetLocalEventsSuppressionInterval',
                            'CGEventSourceKeyState', 'CGEventCreate', 'CGEventGetLocation', 'CGWarpMouseCursorPosition',
                            'CGDisplayBounds', 'CGDisplayHideCursor', 'CGDisplayShowCursor',
+                           'CGGetActiveDisplayList', 'CGDisplayIsBuiltin', 'CGDisplayIOServicePort',
+                           'CGDisplayCopyDisplayMode', 'CGDisplayCopyAllDisplayModes', 'CGDisplayModeRelease',
+                           'CGDisplayModeGetWidth', 'CGDisplayModeGetHeight', 'CGDisplayModeGetPixelWidth',
+                           'CGDisplayModeGetPixelHeight', 'CGDisplayModeCopyPixelEncoding', 'CGGetLastMouseDelta',
                            'CGMainDisplayID', 'CGRequestScreenCaptureAccess', 'CGPreflightScreenCaptureAccess',
                            'CGImageSourceCreateWithData', 'CGImageSourceCreateImageAtIndex',
                            'CGImageGetWidth', 'CGImageGetHeight', 'CGColorSpaceCreateDeviceRGB',
@@ -55,6 +59,36 @@ class CoreGraphics:
         if name in ('CGDisplayHideCursor', 'CGDisplayShowCursor'):
             vm.kit.cursor_hides = max(0, vm.kit.cursor_hides + (1 if name == 'CGDisplayHideCursor' else -1))
             return 0
+        if name == 'CGGetActiveDisplayList':
+            if not c:
+                return 1001
+            if b and a:
+                vm.abi.put(b, 'I', 1)
+            vm.abi.put(c, 'I', int(bool(a or not b)))
+            return 0
+        if name in ('CGDisplayIsBuiltin', 'CGDisplayIOServicePort'):
+            return 0  # Windows output has no guest IOKit display service.
+        if name == 'CGGetLastMouseDelta':
+            if a:
+                vm.abi.put(a, 'i', 0)
+            if b:
+                vm.abi.put(b, 'i', 0)
+            return 0
+        if name in ('CGDisplayCopyDisplayMode', 'CGDisplayCopyAllDisplayModes'):
+            if a != 1:
+                return 0
+            screen = vm.kit._class(vm.objc.cls('NSScreen'), 'NSScreen', 'mainScreen')
+            mode = vm.obj('CGDisplayMode', vm.handle(screen, 'NSScreen')['frame'][2:])
+            if name == 'CGDisplayCopyDisplayMode':
+                return mode
+            return vm.objc.array_taking_ownership([mode])
+        if name == 'CGDisplayModeRelease':
+            vm.ref(a, -1)
+            return 0
+        if name == 'CGDisplayModeCopyPixelEncoding':
+            return vm.obj('NSString', '--------RRRRRRRRGGGGGGGGBBBBBBBB')
+        if name.startswith('CGDisplayModeGet'):
+            return int(vm.handle(a, 'CGDisplayMode')[int(name.endswith('Height'))])
         if name == 'CGDisplayBounds':
             screen = vm.kit._class(vm.objc.cls('NSScreen'), 'NSScreen', 'mainScreen')
             for i, value in enumerate(vm.handle(screen, 'NSScreen')['frame']):

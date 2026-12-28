@@ -80,14 +80,15 @@ class Segment:
     prot:int
 
 class Image:
-    def __init__(self,raw,*,dylib=False):
+    def __init__(self,raw,*,dylib=False,module=False):
         self.fat=raw[:4] in FAT_MAGIC
         if self.fat:
             raw=span(raw,*arm_slice(raw,len(raw)))
         require(len(raw)<=256*1024**2,'unexpected arm64 image size')
         magic,cpu,sub,kind,ncmds,sz,flags,_=get(raw,0,'8I')
-        require(magic==0xfeedfacf and cpu==0x100000c and sub&0xffffff==0 and kind==(6 if dylib else 2),
+        require(magic==0xfeedfacf and cpu==0x100000c and sub&0xffffff==0 and kind==(8 if module else (6 if dylib else 2)),
                 'unexpected image type or architecture (requires arm64)')
+        dylib = dylib or module
         self.dylib=dylib
         self.install_name=None
         self.rpaths=[]
@@ -104,6 +105,7 @@ class Image:
         self.weak_imports=set()
         self.addends={}
         self.sections={}
+        self.section_offsets={}
         self.rebases={}
         sec=[]
         sym=ind=fix=entry=dyld=None
@@ -126,7 +128,9 @@ class Image:
                     name,seg,va,length,_,_,_,_,attr,first,_,_=get(c,72+k*80,'16s16sQQ8I')
                     require(addr<=va<=va+length<=addr+vs,'bad section bounds')
                     sec.append((name.rstrip(b'\0'),va,length,attr&255,first))
-                    self.sections[(n,name.rstrip(b'\0').decode('ascii'))]=(va,length)
+                    key = (n,name.rstrip(b'\0').decode('ascii'))
+                    self.sections[key]=(va,length)
+                    self.section_offsets[key]=off+72+k*80
             elif cmd==0x80000028:entry=get(c,8,'Q')[0]
             elif cmd==13:self.install_name=string(c,get(c,8,'I')[0])
             elif cmd==0x8000001c:self.rpaths.append(string(c,get(c,8,'I')[0]))

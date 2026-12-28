@@ -13,6 +13,8 @@ import clocks
 from image import require
 from unicorn.arm64_const import (
     UC_ARM64_REG_X0 as X0,
+    UC_ARM64_REG_FP as FP,
+    UC_ARM64_REG_NZCV as NZCV,
     UC_ARM64_REG_SP as SP,
     UC_ARM64_REG_LR as LR,
     UC_ARM64_REG_PC as PC,
@@ -44,6 +46,7 @@ class Thread:
     canceltype: int = 0
     specific: dict = field(default_factory=dict)
     tsd: int = 0
+    pthread: int = 0
     local_blocks: dict = field(default_factory=dict)
     tlv_destructors: list = field(default_factory=list)
     finishing: bool = False
@@ -57,6 +60,11 @@ class Thread:
     service_queue: object = None
     qos: tuple = (0, 0)
     schedule: tuple = (1, 31)
+    jit_write: bool = False
+    suspensions: int = 0
+    policy_hints: dict = field(default_factory=dict)
+    signal_mask: int = 0
+    signal_stack: tuple = (0, 0, 4)
     thread_name: bytes = b''
 
     @property
@@ -72,6 +80,9 @@ class Threads:
     functions = set(
         """
         pthread_attr_init pthread_attr_destroy pthread_attr_setstacksize pthread_attr_set_qos_class_np
+        thread_suspend thread_resume thread_get_state thread_policy_set
+        semaphore_create semaphore_destroy semaphore_signal semaphore_wait semaphore_timedwait
+        pthread_attr_getstacksize pthread_attr_getdetachstate pthread_get_stackaddr_np pthread_get_stacksize_np
         pthread_attr_setschedpolicy pthread_attr_setschedparam pthread_attr_setscope
         pthread_getschedparam pthread_setschedparam sched_yield sched_get_priority_min sched_get_priority_max
         pthread_mutexattr_setprotocol pthread_mutexattr_setpshared
@@ -100,11 +111,14 @@ class Threads:
         self.mutex_depth = {}
         self.tls_keys = {}
         self.publish_tsd = False
+        self.pthread_ids = {}
         self.next_key = 1
         self.rwlocks = {}
         self.once = {}
         self.conditions = set()
         self.semaphore_waiters = {}
+        self.mach_semaphores = {}
+        self.next_semaphore = 0x1000
         self.main = Thread(
             1,
             STACK,
@@ -252,14 +266,98 @@ class Threads:
         base = 0x310000000 + ident * 0x1000000
         self.vm.uc.mem_map(base, size, 3)
         thread = Thread(ident, base, size, self.vm.alloc(4), pc, arg,
-                        detached=service_queue is not None, service_queue=service_queue)
+                        detached=service_queue is not None, service_queue=service_queue,
+                        signal_mask=self.current.signal_mask)
         self.threads[ident] = thread
         self.ready.append(thread)
         return thread
 
+    def _handle(self, t):
+        # Darwin pthread_t is a pointer. libpthread's inline cleanup stack
+        # accesses the pointer-sized slot at offset 8 directly.
+        if not self.publish_tsd:
+            return t.ident
+        if not t.pthread:
+            t.pthread = self.vm.alloc(1024)
+            self.vm.uc.mem_write(t.pthread, bytes(1024))
+            self.pthread_ids[t.pthread] = t.ident
+        return t.pthread
+
     def call(self, name, a, b, c, d):
         t = self.current
+        if self.publish_tsd and name in (
+                'pthread_join', 'pthread_detach', 'pthread_getname_np', 'pthread_get_stackaddr_np',
+                'pthread_get_stacksize_np', 'pthread_getschedparam', 'pthread_setschedparam',
+                'pthread_mach_thread_np', 'pthread_threadid_np') and a:
+            a = self.pthread_ids.get(a, -1)
         vm = self.vm
+        if name == 'thread_policy_set':
+            target = self.threads.get(a & 0xffffffff)
+            if not target or target.exited:
+                return 37
+            flavor = b & 0xffffffff
+            if not c or d != 1 or flavor not in (1, 3, 4):
+                return 4
+            target.policy_hints[flavor] = vm.extension.get(c, 'i')
+            return 0
+        if name in ('thread_suspend', 'thread_resume', 'thread_get_state'):
+            other = self.threads.get(a & 0xffffffff)
+            if not other or other.exited:
+                return 37
+            if other is t:
+                return 4
+            if name == 'thread_suspend':
+                other.suspensions += 1
+                return 0
+            if name == 'thread_resume':
+                if not other.suspensions:
+                    return 5
+                other.suspensions -= 1
+                return 0
+            # ARM_THREAD_STATE64, count is in natural_t units. Read the
+            # saved guest context for conservative stack and root scans.
+            if b != 6 or not c or not d or vm.extension.get(d, 'I') < 68 or not other.context:
+                return 4
+            regs = other.context.reg_read_batch((*range(X0, X0+29), FP, LR, SP, PC, NZCV))
+            vm.uc.mem_write(c, struct.pack('<33QII', *regs, 0))
+            vm.abi.put(d, 'I', 68)
+            return 0
+        if name == 'semaphore_create':
+            if a != 0x101 or not b or c not in (0, 1) or d & 0x80000000:
+                return 4
+            if len(self.mach_semaphores) >= 4096:
+                return 6
+            port = self.next_semaphore
+            self.next_semaphore += 1
+            self.mach_semaphores[port] = d & 0xffffffff
+            vm.abi.put(b, 'I', port)
+            return 0
+        if name == 'semaphore_destroy':
+            if a != 0x101 or b not in self.mach_semaphores:
+                return 4
+            for waiter in list(self.semaphore_waiters.get(('mach', b), ())):
+                self._semaphore_done(waiter, 37)  # KERN_TERMINATED
+            del self.mach_semaphores[b]
+            return 0
+        if name in ('semaphore_signal', 'semaphore_wait', 'semaphore_timedwait'):
+            port = a & 0xffffffff
+            if port not in self.mach_semaphores:
+                return 4
+            key = ('mach', port)
+            if name == 'semaphore_signal':
+                if not self.signal_semaphore(key):
+                    self.mach_semaphores[port] += 1
+                return 0
+            expiry = None
+            if name == 'semaphore_timedwait':
+                sec, ns = b & 0xffffffff, b >> 32
+                if ns >= 10**9:
+                    return 4
+                expiry = clocks.uptime_ns() + sec*10**9 + ns
+            if self.mach_semaphores[port]:
+                self.mach_semaphores[port] -= 1
+                return 0
+            return self.wait_semaphore(key, expiry)
         if name in ('pthread_once', 'dispatch_once', 'dispatch_once_f', 'swift_once'):
             # Swift and Dispatch use a pointer-sized predicate and can
             # bypass the import once the guest observes all bits set.
@@ -329,6 +427,19 @@ class Threads:
             if a & 0xffffffff not in (1, 2, 4):
                 return vm.extension.fail(22)
             return 15 if name.endswith('_min') else 47
+        if name in ('pthread_get_stackaddr_np', 'pthread_get_stacksize_np'):
+            target = self.threads.get(a)
+            if not target or target.exited:
+                return 0
+            return target.size + (target.stack if name == 'pthread_get_stackaddr_np' else 0)
+        if name in ('pthread_attr_getstacksize', 'pthread_attr_getdetachstate'):
+            if a not in self.attrs or not b:
+                return 22
+            if name == 'pthread_attr_getstacksize':
+                vm.abi.put(b, 'Q', self.attrs[a]['size'])
+            else:
+                vm.abi.put(b, 'I', 2 if self.attrs[a]['detached'] else 1)
+            return 0
         if name in ('pthread_getschedparam', 'pthread_setschedparam'):
             # Scheduling parameters are hints on cooperative guest threads.
             # Neither the Windows priority nor a host policy is changed.
@@ -399,7 +510,7 @@ class Threads:
                 thread.qos = self.attrs[b]['qos']
                 thread.schedule = self.attrs[b]['schedule']
                 thread.detached = self.attrs[b]['detached']
-            vm.abi.put(a, 'Q', thread.ident)
+            vm.abi.put(a, 'Q', self._handle(thread))
             self.pause()
         elif name in ('pthread_detach', 'pthread_join'):
             target = self.threads.get(a)
@@ -421,7 +532,7 @@ class Threads:
             t.exited = True
             self.pause()
         elif name == 'pthread_self':
-            return t.ident
+            return self._handle(t)
         elif name == 'pthread_equal':
             return int(a == b)
         elif name == 'pthread_mach_thread_np':
@@ -599,7 +710,7 @@ class Threads:
             if self.publish_tsd:
                 if not t.tsd:
                     t.tsd = self.vm.alloc(8192)
-                    self.vm.abi.put(t.tsd, 'QQ', t.ident, t.errno)
+                    self.vm.abi.put(t.tsd, 'QQ', self._handle(t), t.errno)
                 uc.reg_write(TPIDRRO, t.tsd)
             if bounds is not None and t is not published:
                 uc.mem_write(bounds, struct.pack('<QQ', t.stack, t.stack + t.size))
@@ -707,7 +818,11 @@ class Threads:
                             self.ready.append(item)
                         else:
                             sleeps.append(item.wait[1])
-                if self.ready:
+                for _ in range(len(self.ready)):
+                    if not self.ready[0].suspensions:
+                        break
+                    self.ready.rotate(-1)
+                if self.ready and not self.ready[0].suspensions:
                     break
                 require(sleeps, 'no runnable guest thread')
                 wake = self._window_tick(min(min(sleeps), deadline))
@@ -717,6 +832,8 @@ class Threads:
             nxt = self.ready.popleft()
             self.current = nxt
             if nxt is not t:
+                if t.jit_write != nxt.jit_write:
+                    self.vm.extension.protect_jit(nxt.jit_write)
                 self.switches += 1
             self.vm.pools = nxt.pools
             self.vm.callbacks.continuations = nxt.copy_stack

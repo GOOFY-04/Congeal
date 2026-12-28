@@ -119,6 +119,7 @@ class Darwin:
         self.frameworks=frameworks if frameworks is not None else any(
             name=='__objc_classlist' for seg,name in self.image.sections)
         syms=['objc_getClass','objc_lookUpClass','sel_registerName','sel_getName',
+              'objc_allocateClassPair','objc_registerClassPair','class_addMethod',
               'objc_msgSend','objc_autoreleasePoolPush','objc_autoreleasePoolPop','objc_retain',
               'objc_release','objc_autorelease','objc_retainAutoreleasedReturnValue','objc_autoreleaseReturnValue',
               'swift_allocObject','swift_retain','swift_release','swift_retainCount','swift_deallocObject',
@@ -134,7 +135,8 @@ class Darwin:
             self.kit=AppKit(self)
             self.abi=SwiftABI(self)
             self.kit.run_callback=self._launch
-            syms+=['objc_allocWithZone','objc_alloc','objc_opt_self','objc_msgSendSuper2','objc_getProtocol',
+            syms+=['objc_opt_class','objc_opt_isKindOfClass',
+                   'objc_allocWithZone','objc_alloc','objc_opt_self','objc_msgSendSuper2','objc_getProtocol',
                    'CACurrentMediaTime','CFAbsoluteTimeGetCurrent','bzero','malloc_size']
             syms+=sorted(self.abi.functions)
             from foundation import Foundation
@@ -368,6 +370,8 @@ class Darwin:
                 self.service('objc_autoreleasePoolPop',ob[1],0,0,0)
             if kind in ('CFRunLoopTimer','CFRunLoopObserver'):
                 self.callbacks.discard_handlers([ob[1]['block']])
+            if kind=='CFURLEnumerator':
+                self.ref(ob[1][0],-1)
             if kind=='NSMenu' and ob[1]:
                 self.kit.detach_items(p, ob[1].get('items', []))
             if kind=='NSMenuItem' and ob[1]:
@@ -696,6 +700,15 @@ class Darwin:
                 self.uc.reg_write(base,int.from_bytes(struct.pack('<'+fmt,val),'little'))
                 return None
             if name=='malloc_size':return self.sizes.get(a,0)
+            if name in ('objc_opt_class', 'objc_opt_isKindOfClass'):
+                if not a:
+                    return 0
+                if a in getattr(self,'unresolved',{}):
+                    raise NotImplementedError('unresolved '+self.unresolved[a])
+                cls = self.objc.class_of(a)
+                if name == 'objc_opt_class':
+                    return a if a in self.objc.records else cls
+                return int(any(record.address == b for record in self.objc.hierarchy(cls)))
             if name=='objc_opt_self':
                 if a in getattr(self,'unresolved',{}):
                     raise NotImplementedError('unresolved '+self.unresolved[a])
@@ -723,6 +736,12 @@ class Darwin:
             if not a:return 0
             requested=self.text(a)
             return next((p for p,protocol in self.objc.protocols.items() if protocol==requested),0)
+        if name=='objc_allocateClassPair':
+            return self.objc.allocate_pair(a, self.text(b, 1024), c)
+        if name=='objc_registerClassPair':
+            return self.objc.register_pair(a)
+        if name=='class_addMethod':
+            return self.objc.add_method(a, b, c, self.text(d, 4096) if d else '')
         if name in ('objc_getClass','objc_lookUpClass'):return self.cls(self.text(a))
         if name=='sel_registerName':
             s=self.text(a)
@@ -966,7 +985,10 @@ class Darwin:
         env=a+8*(len(strings)+1)
         apple=env+8*(len(envvars)+1)
         if self.extension:
-            self.extension.environ_ptr=self.bytes(struct.pack('<Q',env))
+            if getattr(self.extension, 'environ_ptr', 0):
+                self.uc.mem_write(self.extension.environ_ptr, struct.pack('<Q', env))
+            else:
+                self.extension.environ_ptr=self.bytes(struct.pack('<Q',env))
             self.extension.argv_ptr=self.bytes(struct.pack('<Q',a))
             self.extension.argc_ptr=self.bytes(struct.pack('<I',len(strings)))
         for init in getattr(self.image,'initializers',()):

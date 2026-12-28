@@ -57,6 +57,7 @@ class ObjCRegistry:
         MTLDepthStencilDescriptor MTLStencilDescriptor MTLSamplerDescriptor MTLVertexDescriptor
         MTLRenderPassDescriptor MTLTextureDescriptor NSApplication NSMenu NSMenuItem NSWindow NSAlert NSTextField NSButton
         NSProcessInfo NSNotification NSLock NSBundle NSDictionary NSMutableDictionary NSArray NSMutableArray NSEnumerator NSNumber
+        NSConstantDictionary NSConstantIntegerNumber NSConstantDoubleNumber NSConstantFloatNumber NSConstantArray
         NSSet NSMutableSet NSTrackingArea NSAttributedString NSMutableAttributedString
         NSAutoreleasePool AVAudioEngine NSFileManager NSUserDefaults NSURL OS_dispatch_queue OS_dispatch_data NSError NSDate
         NSURLRequest NSMutableURLRequest NSURLConnection NSMutableData
@@ -90,6 +91,11 @@ class ObjCRegistry:
         'NSDistributedNotificationCenter': 'NSNotificationCenter',
         'NSValue': 'NSObject',
         'NSNumber': 'NSValue',
+        'NSConstantIntegerNumber': 'NSNumber',
+        'NSConstantFloatNumber': 'NSNumber',
+        'NSConstantDoubleNumber': 'NSNumber',
+        'NSConstantDictionary': 'NSDictionary',
+        'NSConstantArray': 'NSArray',
     }
 
     def __init__(self, vm):
@@ -98,6 +104,8 @@ class ObjCRegistry:
         self.selectors = vm.selectors
         self._selector_names = {}
         self._implementations = {}
+        self.pending_pairs = {}
+        self.dynamic_classes = set()
         self.classes = vm.classes
         self.protocols = {}
         self.bindings = {}
@@ -150,6 +158,49 @@ class ObjCRegistry:
             self._pack(ro, '4I7Q', flags, size, size, 0, 0, string, 0, 0, 0, 0, 0)
             self._publish(ClassInfo(addr, name, isa, base, size, is_meta, True))
         return cls
+
+    def allocate_pair(self, sup, name, extra):
+        """Construct guest class records without publishing their name."""
+        if (not name or self.cls(name) or extra > 65536 or sup not in self.records or self.records[sup].is_meta
+                or any(pair[0].name == name for pair in self.pending_pairs.values())
+                or len(self.pending_pairs) + len(self.dynamic_classes)//2 >= 1024):
+            return 0
+        cls, meta = self.vm.alloc(40+extra), self.vm.alloc(40+extra)
+        msup = self.records[sup].isa
+        string = self.vm.bytes(name.encode() + bytes(1))
+        pair = (ClassInfo(cls, name, meta, sup, self.records[sup].instance_size, False, False),
+                ClassInfo(meta, name, self.records[msup].isa, msup, 40, True, False))
+        for rec in pair:
+            ro = self.vm.alloc(72)
+            self._pack(rec.address, '5Q', rec.isa, rec.superclass, self.cache, 0, ro)
+            self._pack(ro, '4I7Q', int(rec.is_meta), rec.instance_size, rec.instance_size, 0, 0, string, 0, 0, 0, 0, 0)
+            if extra:
+                self.vm.uc.mem_write(rec.address+40, bytes(extra))
+        self.pending_pairs[cls] = pair
+        return cls
+
+    def register_pair(self, cls):
+        require(cls in self.pending_pairs, 'unknown or already registered class pair')
+        for rec in self.pending_pairs.pop(cls):
+            self._publish(rec)
+            self.dynamic_classes.add(rec.address)
+        self._implementations.clear()
+        return 0
+
+    def add_method(self, cls, selector, imp, types):
+        rec = self.records.get(cls) if cls in self.dynamic_classes else next(
+            (r for pair in self.pending_pairs.values() for r in pair if r.address == cls), None)
+        if not rec or not selector or not imp or imp % 4 or len(rec.methods) >= 1024:
+            return 0
+        name = self.selector_name(selector)
+        if not name or name in rec.methods:
+            return 0
+        if not any(seg.prot & 4 and seg.address <= imp < seg.address + seg.filesz
+                   for seg in self.vm.image.segments):
+            return 0
+        rec.methods[name] = Method(name, selector, types, imp, False)
+        self._implementations.clear()
+        return 1
 
     def bind(self, stubs):
         """Populate supported data imports before Image.map."""
@@ -337,7 +388,7 @@ class ObjCRegistry:
         name = self.selector_name(selector)
         if not cls:
             return 0
-        # Registration freezes the method tables. Resolve the receiver ISA
+        # Dynamic additions invalidate the cache. Resolve the receiver ISA
         # (and the start of a super send) separately on every invocation.
         key = cls, name
         imp = self._implementations.get(key)

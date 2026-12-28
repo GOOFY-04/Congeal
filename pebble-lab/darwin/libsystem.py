@@ -5,6 +5,7 @@ environment, subprocesses or network traffic.
 """
 
 import io
+import os
 import posixpath
 import re
 import struct
@@ -15,6 +16,7 @@ from threads import Threads
 import clocks
 import posix_abi
 import dyld_images
+import directories
 import corefoundation
 from unicorn.arm64_const import (
     UC_ARM64_REG_SP as SP,
@@ -26,6 +28,22 @@ from unicorn.arm64_const import (
 
 # The translated guest only ever exchanges jmp_buf with this pair of calls.
 PRESERVED = (*range(X19, X19 + 10), FP, LR, SP, *range(D8, D8 + 8))
+
+
+class CharacterInput(io.RawIOBase):
+    """A read-only virtual character device. No Windows handle or file."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def readable(self):
+        return True
+
+    def read(self, size=-1):
+        require(0 <= size <= 64 << 20, 'unbounded device read')
+        if self.path == '/dev/null':
+            return b''
+        return bytes(size) if self.path == '/dev/zero' else os.urandom(size)
 
 
 class FreeSpans:
@@ -114,7 +132,7 @@ class LibSystem:
     functions = (
         set(
             """
-        __cxa_atexit atexit _tlv_atexit pthread_atfork __cxa_guard_acquire __cxa_guard_release __cxa_guard_abort setjmp longjmp
+        __cxa_atexit atexit _tlv_atexit pthread_atfork __cxa_guard_acquire __cxa_guard_release __cxa_guard_abort setjmp longjmp _setjmp _longjmp
         malloc calloc free _Znwm _Znam _ZdlPv _ZdaPv __error getuid getcwd getenv setenv unsetenv
         __memcpy_chk __memset_chk __strcat_chk __strcpy_chk realloc memchr strcpy strncpy strcat strchr strrchr
         strncmp strstr strtol strtoll strtoul strtoull strtoll_l strtoull_l time
@@ -125,6 +143,7 @@ class LibSystem:
         feof ferror fputs fputc fflush remove rename
         vsnprintf snprintf snprintf_l vsnprintf_l sprintf __sprintf_chk fprintf
         localtime localtime_r gmtime gmtime_r strftime strftime_l mktime sysctl sysctlbyname popen system strerror strerror_r
+        pthread_jit_write_protect_np sys_icache_invalidate
         open close mmap munmap mprotect posix_madvise madvise vm_allocate vm_deallocate read fdopen dlopen dlsym dlclose dlerror
         IOServiceMatching IOServiceGetMatchingServices IOIteratorNext IOObjectRelease
         alcIsExtensionPresent alcOpenDevice
@@ -134,6 +153,7 @@ class LibSystem:
         )
         | Threads.functions
         | dyld_images.FUNCTIONS
+        | directories.FUNCTIONS
         | posix_abi.FUNCTIONS
         | corefoundation.FUNCTIONS
     )
@@ -155,6 +175,7 @@ class LibSystem:
         self.cpu_start_ns = time.process_time_ns()
         self.atfork = []
         self.image_names = {}
+        self.hash_contexts = {}
         self.guards = set()
         self.dirs = {'/', '/Users', '/Users/guest', '/tmp', cwd, posixpath.dirname(cwd)}
         self.dirs.update('/Users/guest/' + suffix for suffix in (
@@ -173,10 +194,14 @@ class LibSystem:
         self.streams = {}
         self.paths = []
         self.fds = {}
+        self.dir_fds, self.dir_streams, self.inodes = {}, {}, {}
         self.nofile = (256, 4096)  # (soft, hard), guest descriptors only
         self.stream_fds = {}
         self.fd_flags = {}
         self.mapped = {}
+        self.guest_jit = False
+        self.jit_ranges = set()
+        self.jit_maps = self.jit_flushes = 0
         self.borrowed = {}
         self.map_free = []
         self.map_limit = 512 << 20
@@ -281,6 +306,8 @@ class LibSystem:
         for stream in self.fds.values():
             stream.close()
         self.fds.clear()
+        self.dir_fds.clear()
+        self.dir_streams.clear()
         self.stream_fds.clear()
         self.fd_flags.clear()
 
@@ -309,8 +336,20 @@ class LibSystem:
             # Guest API generation markers, independent of the host OS.
             version = {13: 1953.0, 14: 2048.0}[self.macos_version[0]]
             stubs['_kCFCoreFoundationVersionNumber'] = vm.bytes(struct.pack('<d', version))
+        for key, value in (('_vm_page_size', 16384), ('_vm_page_mask', 16383)):
+            if key in imports:
+                stubs[key] = vm.bytes(struct.pack('<Q', value))
+        for key in ('kCFURLVolumeIsEjectableKey', 'kCFURLVolumeIsLocalKey', 'kCFURLVolumeLocalizedNameKey',
+                    'kLSSharedFileListFavoriteItems'):
+            if '_' + key in imports:
+                stubs['_' + key] = vm.bytes(struct.pack('<Q', vm.obj('NSString', key)))
+        if '_sys_signame' in imports:
+            signals = ('0 HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM URG STOP TSTP '
+                       'CONT CHLD TTIN TTOU IO XCPU XFSZ VTALRM PROF WINCH INFO USR1 USR2').split()
+            stubs['_sys_signame'] = vm.bytes(struct.pack('<32Q', *(vm.bytes(x.encode()+bytes(1)) for x in signals)))
         if '__os_log_default' in imports:
             stubs['__os_log_default'] = vm.obj('OS_os_log', ('', ''))
+        self.environ_ptr = stubs['_environ'] = vm.alloc(8)
         self.optind = stubs['_optind'] = vm.bytes(struct.pack('<I', 1))
         self.optarg = stubs['_optarg'] = vm.alloc(8)
         self.optpos = 0
@@ -339,6 +378,12 @@ class LibSystem:
             'NSWindowDidBecomeKeyNotification',
             'NSWindowDidResizeNotification',
             'NSWindowDidUpdateNotification',
+            'NSWindowDidMoveNotification',
+            'NSWindowDidResignKeyNotification',
+            'NSApplicationDidBecomeActiveNotification',
+            'NSTextInputContextKeyboardSelectionDidChangeNotification',
+            'NSAccessibilityAnnouncementRequestedNotification',
+            'NSAccessibilityLayoutChangedNotification',
         ):
             if '_' + name not in stubs:
                 stubs['_' + name] = vm.bytes(struct.pack('<Q', vm.kit.nsstring(name)))
@@ -355,6 +400,44 @@ class LibSystem:
                 wide = flags == 0x7D0
                 data = bytes(vm.uc.mem_read(raw, count * (2 if wide else 1)))
                 vm.objects[p] = ['NSString', data.decode('utf-16-le' if wide else 'utf-8'), 1]
+        self._constant_objects()
+
+    def _constant_objects(self):
+        # Clang's arm64 constant literals. Decode numbers before containers
+        # so keys and scalar values are independent of section order.
+        vm = self.vm
+        for (_, name), (addr, n) in vm.image.sections.items():
+            if name not in ('__objc_intobj', '__objc_floatobj', '__objc_doubleobj'):
+                continue
+            stride = 24 if name == '__objc_intobj' else 16
+            require(n % stride == 0, 'invalid constant number section')
+            for p in range(addr, addr+n, stride):
+                if stride == 24:
+                    encoding = self.get(self.get(p+8), 'B')
+                    fmt = {'c': 'b', 's': 'h', 'i': 'i', 'l': 'q', 'q': 'q', 'b': '?'}
+                    letter = chr(encoding)
+                    require(letter.lower() in fmt, 'invalid constant integer encoding')
+                    code = fmt[letter.lower()]
+                    value = self.get(p+16, code.upper() if letter.isupper() else code)
+                else:
+                    value = self.get(p+8, 'f' if name == '__objc_floatobj' else 'd')
+                vm.objects[p] = ['NSNumber', value, 1]
+        for (_, name), (addr, n) in vm.image.sections.items():
+            if name not in ('__objc_dictobj', '__objc_arrayobj'):
+                continue
+            stride = 40 if name == '__objc_dictobj' else 24
+            require(n % stride == 0, 'invalid constant collection section')
+            for p in range(addr, addr+n, stride):
+                off = p+16 if stride == 40 else p+8
+                count, entries = self.get(off), self.get(off+8)
+                require(count <= 65536, 'oversized constant collection')
+                if stride == 40:
+                    values = self.get(p+32)
+                    value = {vm.handle(self.get(entries+8*i), 'NSString'): self.get(values+8*i)
+                             for i in range(count)}
+                    vm.objects[p] = ['NSDictionary', value, 1]
+                else:
+                    vm.objects[p] = ['NSArray', [self.get(entries+8*i) for i in range(count)], 1]
 
     def fail(self, n, ret=-1):
         self.put(self.errno, 'I', n)
@@ -423,11 +506,19 @@ class LibSystem:
         require('%' not in re.sub(pat, '', fmt), 'unsupported printf format')
         return re.sub(pat, replace, fmt).encode()
 
+    def protect_jit(self, writable):
+        # Only one ARM64 context executes at a time. Reapply its permissions
+        # at a cooperative thread switch. No Windows executable mapping.
+        for base in self.jit_ranges:
+            self.vm.uc.mem_protect(base, self.mapped[base], 3 if writable else 5)
+
     def call(self, name, a, b, c, d, e, f, g, h):
         if name in corefoundation.FUNCTIONS:
             return corefoundation.call(self, name, a, b, c, d, e, f, g, h)
+        if name in directories.FUNCTIONS:
+            return directories.call(self, name, a, b, c, d)
         if name in dyld_images.FUNCTIONS:
-            return dyld_images.call(self, name, a)
+            return dyld_images.call(self, name, a, b, c)
         if name in posix_abi.FUNCTIONS:
             return posix_abi.call(self, name, a, b, c, d, e, f, g, h)
         vm = self.vm
@@ -448,10 +539,10 @@ class LibSystem:
         if name == '__assert_rtn':
             # The guest may include paths and application data in the assertion.
             raise RuntimeError('guest assertion failed')
-        if name == 'setjmp':
+        if name in ('setjmp', '_setjmp'):
             self.put(a, 'Q' * len(PRESERVED), *vm.uc.reg_read_batch(PRESERVED))
             return 0
-        if name == 'longjmp':
+        if name in ('longjmp', '_longjmp'):
             values = struct.unpack('<' + 'Q' * len(PRESERVED), read(a, len(PRESERVED) * 8))
             for reg, value in zip(PRESERVED, values):
                 vm.uc.reg_write(reg, value)
@@ -584,6 +675,10 @@ class LibSystem:
             img = next((i for i in images if i.install_name == path), None) if path else images[0]
             if img is None and path.startswith('/'):
                 img = getattr(self, 'preloads', {}).get(posixpath.normpath(path))
+            if img is None and path in ('/usr/lib/libc.dylib', '/usr/lib/libSystem.B.dylib', '/usr/lib/libSystem.dylib'):
+                # These handles expose only registered guest imports. A
+                # same-named export in the calling app is not libc.
+                img = self
             if img is None:
                 img = next((i for i in images if path in i.libs), None)
             if img is not None:
@@ -596,6 +691,8 @@ class LibSystem:
         if name == 'dlsym':
             key = '_' + text(b)
             if a in self.handles:
+                if self.handles[a] is self:
+                    return self.symbols.get(key, 0) if key[1:] in self.functions else 0
                 return self.handles[a].exports.get(key, self.symbols.get(key, 0))
             if a == (1 << 64) - 2:
                 return next((img.exports[key] for img in getattr(vm.image, 'images', [vm.image])
@@ -658,6 +755,7 @@ class LibSystem:
                     return self.fail(2)
                 mib = struct.unpack('<2I', read(a, 8))
                 key = {
+                    (1, 2): 'kern.osrelease',
                     (6, 1): 'hw.machine',
                     (6, 2): 'hw.model',
                     (6, 3): 'hw.ncpu',
@@ -672,6 +770,8 @@ class LibSystem:
                 return self.fail(1)
             # Only one translated CPU context can execute at any instant.
             props = {
+                'kern.osrelease': '%d.0.0' % (self.macos_version[0]+9),
+                'hw.cachelinesize': 128,
                 'kern.osproductversion': '%d.%d' % self.macos_version[:2],
                 'hw.model': 'Congeal (Windows x64)',
                 'hw.machine': 'arm64',
@@ -689,7 +789,7 @@ class LibSystem:
             if value is None:
                 return self.fail(2)
             raw = value.encode() + b'\0' if isinstance(value, str) else struct.pack(
-                '<Q' if key == 'hw.memsize' else '<I', value)
+                '<Q' if key in ('hw.memsize', 'hw.cachelinesize') else '<I', value)
             size = self.get(c)
             self.put(c, 'Q', len(raw))
             if b and size < len(raw):
@@ -699,16 +799,26 @@ class LibSystem:
             return 0
         if name == 'open':
             path = self.path(a)
-            if path not in self.readonly:
+            if path in self.dirs and not (b & ~0x1100000):  # O_DIRECTORY | O_CLOEXEC
+                return directories.open_fd(self, path)
+            device = path in ('/dev/urandom', '/dev/random', '/dev/null', '/dev/zero')
+            if not device and path not in self.readonly:
                 return self.fail(2)
-            if b:
+            if b & ~0x1000000:
                 return self.fail(13)
-            fd = next((n for n in range(3, self.nofile[0]) if n not in self.fds), None)
+            fd = directories.next_fd(self)
             if fd is None:
                 return self.fail(24)
-            self.fds[fd] = self.readonly[path].open('rb')
+            self.fds[fd] = CharacterInput(path) if device else self.readonly[path].open('rb')
+            self.fd_flags[fd] = int(bool(b & 0x1000000))
             return fd
         if name == 'close':
+            if a in self.dir_fds:
+                if any(cur.fd == a for cur in self.dir_streams.values()):
+                    return self.fail(9)
+                self.fd_flags.pop(a, None)
+                del self.dir_fds[a]
+                return 0
             if a not in self.fds:
                 return self.fail(9)
             self.fd_flags.pop(a, None)
@@ -738,6 +848,21 @@ class LibSystem:
             self.streams[handle] = [self.fds[a], False, '', False]
             self.stream_fds[handle] = a
             return handle
+        if name == 'pthread_jit_write_protect_np':
+            require(self.guest_jit, 'guest JIT requires --guest-jit')
+            current = self.threads.current
+            writable = not (a & 0xffffffff)
+            if current.jit_write != writable:
+                self.protect_jit(writable)
+                current.jit_write = writable
+            return 0
+        if name == 'sys_icache_invalidate':
+            if b:
+                require(self.guest_jit and any(p <= a and a+b <= p+self.mapped[p] for p in self.jit_ranges),
+                        'instruction cache range outside guest JIT')
+                vm.uc.ctl_remove_cache(a, a+b)
+                self.jit_flushes += 1
+            return 0
         if name == 'mprotect':
             # Only guest-private mmap spans can change here. Never change
             # the image, JIT, allocator, stacks or in-flight Metal aliases.
@@ -752,6 +877,8 @@ class LibSystem:
             end = a + length
             if not any(start <= a and end <= start+n for start, n in self.mapped.items()):
                 return self.fail(12)
+            if any(a < p+self.mapped[p] and p < end for p in self.jit_ranges):
+                return self.fail(13)
             if any(a < p+n and p < end for p, n in self.borrowed.items()):
                 return self.fail(16)
             vm.uc.mem_protect(a, length, prot)
@@ -786,14 +913,31 @@ class LibSystem:
                 raise
             return 0
         if name == 'mmap':
-            # Map a guest-private copy. Changes never reach the resource.
-            if a or not 0 < b <= min(512 << 20, self.map_limit) or c & ~3 or d not in (1, 2, 0x1002):
+            # MAP_JIT only applies to anonymous private mappings. Guest code
+            # remains ARM64 data, executed solely by the translator.
+            c, d = c & 0xffffffff, d & 0xffffffff
+            # Some allocators also mark their non-executable data and
+            # guard-page reservations MAP_JIT. Keep those NX permanently.
+            jit = d == 0x1802 and c == 7
+            if d == 0x1802 and c in (0, 1, 2, 3):
+                d = 0x1002
+            if jit and not self.guest_jit:
+                return self.fail(13)
+            if jit:
+                d = 0x1002
+            # Non-fixed addresses are placement hints. The bounded arena
+            # chooses an available address and never overwrites a mapping.
+            if not 0 < b <= min(512 << 20, self.map_limit) or (c & ~3 and not jit) or d not in (1, 2, 0x1002):
                 return self.fail(22)
             length = (b + 16383) & ~16383
             if self.map_live + length > self.map_limit or len(self.mapped) >= 16384:
                 return self.fail(12)
             if d != 0x1002 and e not in self.fds:
                 return self.fail(9)
+            if d != 0x1002 and isinstance(self.fds[e], CharacterInput):
+                if self.fds[e].path != '/dev/zero':
+                    return self.fail(19)
+                d = 0x1002
             # Prefer a previously unmapped span. Only the live mappings count
             # toward the budget, even after many allocation/free cycles.
             best = min(((n, i) for i, (_, n) in enumerate(self.map_free) if n >= length),
@@ -808,6 +952,10 @@ class LibSystem:
                 if base + length > 0x600000000:  # start of the Metal mapping arena
                     return self.fail(12)
                 vm.page += length
+            if jit:
+                c = 3 if self.threads.current.jit_write else 5
+                self.jit_ranges.add(base)
+                self.jit_maps += 1
             vm.uc.mem_map(base, length, c)
             if d != 0x1002:
                 file = self.fds[e]
@@ -833,11 +981,17 @@ class LibSystem:
                 return self.fail(22)
             if any(a < p+n and p < a+length for p,n in self.borrowed.items()):
                 return self.fail(16)  # EBUSY
+            jit = start in self.jit_ranges
+            self.jit_ranges.discard(start)
             end = start + self.mapped.pop(start)
             if start < a:
                 self.mapped[start] = a - start
+                if jit:
+                    self.jit_ranges.add(start)
             if a + length < end:
                 self.mapped[a + length] = end - (a + length)
+                if jit:
+                    self.jit_ranges.add(a + length)
             vm.uc.mem_unmap(a, length)
             self.map_live -= length
             i = bisect_left(self.map_free, (a,))
@@ -875,18 +1029,7 @@ class LibSystem:
             writable = path.startswith(('/Users/guest/', '/tmp/')) and path not in self.readonly
             # Indexed guest files and in-memory files have no symlinks.
             if name in ('stat', 'lstat'):
-                if not exists:
-                    return self.fail(2)
-                size = (
-                    self.readonly[path].stat().st_size
-                    if path in self.readonly
-                    else len(self.files.get(path, b''))
-                )
-                buf = bytearray(144)
-                struct.pack_into('<IHHQII', buf, 0, 1, 0o40755 if isdir else 0o100644, 1, 2, 501, 20)
-                struct.pack_into('<qqi', buf, 96, size, (size + 511) // 512, 4096)
-                write(b, bytes(buf))
-                return 0
+                return directories.stat(self, path, b)
             if name == 'mkdir':
                 if exists:
                     return self.fail(17)

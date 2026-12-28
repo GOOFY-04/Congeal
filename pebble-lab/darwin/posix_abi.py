@@ -14,23 +14,28 @@ import time
 from image import require
 import clocks
 import accelerate
+import directories
 
 FUNCTIONS = accelerate.FUNCTIONS | set("""
 CCRandomGenerateBytes arc4random arc4random_buf SecTrustCopyAnchorCertificates
 clGetPlatformIDs MPSSupportsMTLDevice _dyld_find_unwind_sections
-sigaction signal sbrk OSAtomicCompareAndSwap32Barrier OSAtomicCompareAndSwap64Barrier
+sigaction signal sigaltstack sigprocmask pthread_sigmask sigpending sbrk OSAtomicCompareAndSwap32Barrier OSAtomicCompareAndSwap64Barrier
 os_log_create os_log_type_enabled os_signpost_enabled os_signpost_id_make_with_pointer
 _os_log_impl _os_signpost_emit_with_name_impl
-CC_MD5 CC_SHA1 CC_SHA256 CC_SHA512 strncat
+CC_MD5 CC_SHA1 CC_SHA256 CC_SHA512 strncat div ldiv abs labs
+CC_MD5_Init CC_MD5_Update CC_MD5_Final CC_SHA1_Init CC_SHA1_Update CC_SHA1_Final
+CC_SHA256_Init CC_SHA256_Update CC_SHA256_Final
 NSSearchPathForDirectoriesInDomains NSHomeDirectory NSTemporaryDirectory _tlv_bootstrap
 _NSGetEnviron _NSGetArgv _NSGetArgc getprogname
 CFPreferencesCopyAppValue CFPreferencesGetAppBooleanValue CFPreferencesGetAppIntegerValue
 proc_pidpath _NSGetExecutablePath access isatty tcgetattr tcsetattr ioctl fileno getc fgetc realpath realpath$DARWIN_EXTSN
 lseek pread fstat fcntl bsearch qsort lab_compare_done getopt_long
 socket connect getaddrinfo freeaddrinfo
-wcslen wmemchr wmemcmp wmemcpy wmemset
+wcslen wmemchr wmemcmp wmemcpy wmemset mbstowcs wcstombs
+wcscpy wcsncpy wcscmp wcsncmp wcscoll wcscoll_l wcschr wcsrchr
 clock clock_gettime clock_gettime_nsec_np clock_getres mach_timebase_info mach_absolute_time mach_continuous_time
 mach_thread_self mach_host_self mach_port_deallocate host_statistics host_processor_info
+host_get_clock_service clock_get_time host_page_size host_statistics64 task_set_exception_ports task_get_exception_ports
 geteuid getegid getgid getpwuid_r getppid sysconf getrlimit setrlimit getpagesize uname gethostname getentropy task_info
 malloc_create_zone malloc_destroy_zone malloc_default_zone malloc_set_zone_name malloc_zone_malloc
 malloc_zone_free malloc_zone_realloc malloc_zone_calloc malloc_zone_size malloc_zone_valloc
@@ -39,8 +44,8 @@ mbtowc mbtowc_l mbrtowc mbrtowc_l mbrlen_l btowc_l wctob_l mbsrtowcs_l mbsnrtowc
 wcsrtombs_l wcsnrtombs_l
 wctomb wcrtomb_l ___mb_cur_max ___mb_cur_max_l
 __tolower __toupper ___tolower_l ___toupper_l __maskrune_l
-newlocale freelocale setlocale nl_langinfo nl_langinfo_l localeconv localeconv_l strcasecmp strncasecmp strcoll_l strxfrm_l asprintf_l
-strcspn strspn strnlen strdup strndup strlcpy strlcat __strlcpy_chk __strlcat_chk
+newlocale freelocale setlocale nl_langinfo nl_langinfo_l localeconv localeconv_l strcasecmp strncasecmp strcasecmp_l strncasecmp_l strcoll_l strxfrm_l asprintf_l
+strcspn strspn strnlen strtok strtok_r strpbrk strdup strndup strlcpy strlcat __strlcpy_chk __strlcat_chk
 strtod strtof strtold strtod_l strtof_l strtold_l atof atoi atol atoll
 asprintf vasprintf vasprintf_l sscanf
 __strncpy_chk __memmove_chk vfprintf vprintf printf puts putchar
@@ -241,17 +246,35 @@ def _compare(system, name, a, b, c, d, e):
 
 def _scan_integers(system, data, fmt, ap):
     """Small ARM64 sscanf subset. All destination pointers are guest stack arguments."""
-    parts = re.findall(rb'%%|%[duxX]|\s+|[^%\s]+', fmt)
+    parts = re.findall(rb'%%|%[duxX]|%[0-9]{0,4}[sc]|\s+|[^%\s]+', fmt)
     require(b''.join(parts) == fmt and len(parts) <= 128, 'unsupported sscanf format')
     pos = written = 0
     for token in parts:
         if token.isspace():
             pos = re.compile(rb'\s*').match(data, pos).end()
         elif token.startswith(b'%') and token != b'%%':
-            pos = re.compile(rb'\s*').match(data, pos).end()
+            kind = token[-1:]
+            if kind != b'c':
+                pos = re.compile(rb'\s*').match(data, pos).end()
             if pos == len(data):
                 return written or -1
-            base = 16 if token[-1:] in (b'x', b'X') else 10
+            if kind in (b's', b'c'):
+                width = int(token[1:-1] or (1 if kind == b'c' else 4096))
+                require(0 < width <= 4096, 'invalid sscanf width')
+                if kind == b'c':
+                    result = data[pos:pos+width]
+                    if len(result) != width:
+                        return written or -1
+                else:
+                    result = re.compile(rb'\S+').match(data, pos, pos+width)[0]
+                    require(token[1:-1] or len(result) < 4096, 'oversized sscanf string')
+                dest = system.get(ap+8*written)
+                require(dest and dest <= (1 << 64)-len(result)-1, 'invalid sscanf destination')
+                system.vm.uc.mem_write(dest, result + (bytes(1) if kind == b's' else b''))
+                pos += len(result)
+                written += 1
+                continue
+            base = 16 if kind in (b'x', b'X') else 10
             pattern = rb'[+-]?(?:0[xX])?[0-9a-fA-F]+' if base == 16 else rb'[+-]?[0-9]+'
             match = re.compile(pattern).match(data, pos)
             if not match:
@@ -277,6 +300,20 @@ def call(system, name, a, b, c, d, e, f, g, h):
     from unicorn.arm64_const import UC_ARM64_REG_SP as SP
     vm = system.vm
     text, read, write = vm.text, vm.uc.mem_read, vm.uc.mem_write
+    if name in ('abs', 'labs', 'div', 'ldiv'):
+        width = 64 if name.startswith('l') else 32
+        signed = ct.c_int64 if width == 64 else ct.c_int32
+        x, y = signed(a).value, signed(b).value
+        if name.endswith('abs'):
+            return abs(x)
+        require(y and not (x == -(1 << (width-1)) and y == -1), 'undefined integer division')
+        quotient = (abs(x) // abs(y)) * (-1 if (x < 0) != (y < 0) else 1)
+        remainder = x - quotient*y
+        if width == 32:
+            return (quotient & 0xffffffff) | ((remainder & 0xffffffff) << 32)
+        from unicorn.arm64_const import UC_ARM64_REG_X1 as X1
+        vm.uc.reg_write(X1, remainder & ((1 << 64)-1))
+        return quotient
     if name == 'sscanf':
         return _scan_integers(system, vm.cstring(a), vm.cstring(b, 4096), vm.uc.reg_read(SP))
     if name in ('OSAtomicCompareAndSwap32Barrier', 'OSAtomicCompareAndSwap64Barrier'):
@@ -291,6 +328,34 @@ def call(system, name, a, b, c, d, e, f, g, h):
     if name == 'sbrk':
         # The arena owns all growth. Expose its current break to probes only.
         return vm.top if not a else system.fail(12)
+    if name == 'sigpending':
+        system.put(a, 'I', 0)
+        return 0
+    if name in ('sigprocmask', 'pthread_sigmask'):
+        t = system.threads.current
+        old = t.signal_mask
+        if b:
+            mask = system.get(b, 'I') & ~((1 << 8) | (1 << 16))  # SIGKILL, SIGSTOP
+            how = a & 0xffffffff
+            if how not in (1, 2, 3):
+                return 22 if name == 'pthread_sigmask' else system.fail(22)
+            t.signal_mask = {1: old | mask, 2: old & ~mask, 3: mask}[how]
+        if c:
+            system.put(c, 'I', old)
+        return 0
+    if name == 'sigaltstack':
+        t = system.threads.current
+        new = struct.unpack('<QQI', read(a, 20)) if a else None
+        if b:
+            system.put(b, 'QQI4x', *t.signal_stack)
+        if new:
+            ptr, size, flags = new
+            if flags & ~4:
+                return system.fail(22)
+            if not flags and size < 32768:
+                return system.fail(12)
+            t.signal_stack = (0, 0, 4) if flags else (ptr, size, 0)
+        return 0
     if name in ('sigaction', 'signal'):
         # Darwin arm64 uses a handler followed by a 32-bit mask and flags.
         # Dispositions are guest-local. Never install a Windows signal handler.
@@ -361,7 +426,7 @@ def call(system, name, a, b, c, d, e, f, g, h):
     if name in ('bsearch', 'qsort', 'lab_compare_done'):
         return _compare(system, name, a, b, c, d, e)
     if name == 'fcntl':
-        if a not in (0, 1, 2) and a not in system.fds:
+        if a not in (0, 1, 2) and a not in system.fds and a not in system.dir_fds:
             return system.fail(9)
         # Darwin F_GETFD / F_SETFD. Variadic arguments start on the
         # guest stack. Never apply the flags to a host file descriptor.
@@ -374,14 +439,43 @@ def call(system, name, a, b, c, d, e, f, g, h):
             return int(a in (1, 2))
         return system.fail(22)
     if name == 'fstat':
+        if a in system.dir_fds:
+            return directories.stat(system, system.dir_fds[a], b)
         if a not in (0, 1, 2) and a not in system.fds:
             return system.fail(9)
         buf = bytearray(144)
-        size = os.fstat(system.fds[a].fileno()).st_size if a in system.fds else 0
-        struct.pack_into('<IHHQII', buf, 0, 1, 0o100444 if a in system.fds else 0o10600, 1, a+1, 501, 20)
+        stream = system.fds.get(a)
+        regular = stream is not None and stream.seekable()
+        size = os.fstat(stream.fileno()).st_size if regular else 0
+        mode = 0o100444 if regular else (0o20444 if stream else 0o10600)
+        struct.pack_into('<IHHQII', buf, 0, 1, mode, 1, a+1, 501, 20)
         struct.pack_into('<qqi', buf, 96, size, (size + 511) // 512, 4096)
         write(b, bytes(buf))
         return 0
+    if name.startswith('CC_') and name.count('_') == 2:
+        # Opaque per-process CommonCrypto handles for streaming digests.
+        _, algorithm, op = name.split('_')
+        contexts = system.hash_contexts
+        if op == 'Init':
+            if not a or (len(contexts) >= 4096 and a not in contexts):
+                return 0
+            contexts[a] = (algorithm, hashlib.new(algorithm.lower(), usedforsecurity=False))
+            return 1
+        key = b if op == 'Final' else a
+        if key not in contexts or contexts[key][0] != algorithm:
+            return 0
+        digest = contexts[key][1]
+        if op == 'Final':
+            if not a:
+                return 0
+            write(a, digest.digest())
+            del contexts[key]
+            return 1
+        length = c & 0xffffffff
+        require(length <= 512 << 20, 'oversized digest input')
+        for offset in range(0, length, 1 << 20):
+            digest.update(read(b+offset, min(length-offset, 1 << 20)))
+        return 1
     if name.startswith('CC_'):
         length = b & 0xffffffff
         require(length <= 512 << 20 and c, 'invalid digest input')
@@ -543,11 +637,38 @@ def call(system, name, a, b, c, d, e, f, g, h):
         dst = b or system._malloc(len(buf))
         write(dst, buf)
         return dst
-    if name == 'wcslen':
-        for n in range(1 << 20):
-            if not system.get(a + 4 * n, 'I'):
-                return n
-        raise ValueError('unterminated wide string')
+    if name in ('wcscmp', 'wcsncmp', 'wcscoll', 'wcscoll_l'):
+        limit = c if name == 'wcsncmp' else 1 << 64
+        for i in range(min(limit, 1 << 20)):
+            x, y = system.get(a+4*i, 'i'), system.get(b+4*i, 'i')
+            if x != y or not x:
+                return (x > y) - (x < y)
+        require(limit <= 1 << 20, 'oversized wide comparison')
+        return 0
+    if name in ('wcslen', 'wcscpy', 'wcsncpy', 'wcschr', 'wcsrchr'):
+        src = b if name in ('wcscpy', 'wcsncpy') else a
+        if name == 'wcsncpy':
+            require(c <= 1 << 20, 'oversized wide copy')
+        limit = c if name == 'wcsncpy' else 1 << 20
+        found = 0
+        for i in range(limit):
+            unit = system.get(src+4*i, 'I')
+            if name in ('wcschr', 'wcsrchr') and unit == b & 0xffffffff:
+                found = src+4*i
+                if name == 'wcschr':
+                    return found
+            if not unit:
+                if name == 'wcslen':
+                    return i
+                if name in ('wcschr', 'wcsrchr'):
+                    return found
+                total = c if name == 'wcsncpy' else i+1
+                write(a, bytes(read(src, i*4)).ljust(4*total, bytes(1)))
+                return a
+        require(name == 'wcsncpy', 'unterminated wide string')
+        if c:
+            write(a, bytes(read(src, c*4)))
+        return a
     if name.startswith('wmem'):
         require(c <= 16 << 20, 'wide memory operation too large')
         if name == 'wmemcpy':
@@ -573,6 +694,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
         if a not in system.fds:
             return system.fail(9)
         file = system.fds[a]
+        if not file.seekable():
+            return system.fail(29)
         if name == 'lseek':
             if c not in (0, 1, 2):
                 return system.fail(22)
@@ -601,7 +724,7 @@ def call(system, name, a, b, c, d, e, f, g, h):
         # the Windows CRT descriptor. In-memory streams have no host file.
         if a not in system.streams or system.streams[a][2] not in system.readonly:
             return system.fail(9)
-        fd = next((n for n in range(3, system.nofile[0]) if n not in system.fds), None)
+        fd = directories.next_fd(system)
         if fd is None:
             return system.fail(24)
         system.fds[fd] = system.streams[a][0]
@@ -632,9 +755,37 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return clocks.uptime_ns()
     if name == 'mach_host_self':
         return 0x201
+    if name in ('task_set_exception_ports', 'task_get_exception_ports'):
+        # There are no kernel exception listeners or host Mach ports.
+        if a != 0x101:
+            return 4
+        if name == 'task_get_exception_ports':
+            if not d:
+                return 4
+            system.put(d, 'I', 0)
+            return 0
+        return 0 if c == 0 else 46
+    if name == 'host_page_size':
+        if a != 0x201 or not b:
+            return 4
+        system.put(b, 'I', 16384)
+        return 0
+    if name == 'host_get_clock_service':
+        service = b & 0xffffffff
+        if a != 0x201 or not c or service not in (0, 1):
+            return 4
+        system.put(c, 'I', 0x210 + service)
+        return 0
+    if name == 'clock_get_time':
+        if a not in (0x210, 0x211) or not b:
+            return 4
+        now = clocks.uptime_ns() if a == 0x210 else clocks.realtime_ns()
+        sec, ns = divmod(now, 10**9)
+        system.put(b, 'II', sec & 0xffffffff, ns)
+        return 0
     if name == 'mach_port_deallocate':
-        return 0 if a == 0x101 and b in (0, 0x201, system.threads.current.ident) else 15
-    if name in ('host_statistics', 'host_processor_info', 'task_info'):
+        return 0 if a == 0x101 and b in (0, 0x201, 0x210, 0x211, system.threads.current.ident) else 15
+    if name in ('host_statistics', 'host_statistics64', 'host_processor_info', 'task_info'):
         return 46  # KERN_NOT_SUPPORTED, no host CPU or VM accounting
     if name == 'mach_thread_self':
         return system.threads.current.ident
@@ -751,10 +902,10 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return system.lconv
     if name == '__maskrune_l':
         return system.get(system.runes + 60 + 4*a, 'I') & b if a < 256 else 0
-    if name in ('strcasecmp', 'strncasecmp'):
+    if name in ('strcasecmp', 'strncasecmp', 'strcasecmp_l', 'strncasecmp_l'):
         # C locale compares ASCII bytes. Never read past the requested
         # length, or the next guest page after a mismatch or terminator.
-        n = c if name == 'strncasecmp' else 1 << 64
+        n = c if name.startswith('strncasecmp') else 1 << 64
         offset = 0
         while offset < n:
             require(offset < 4 << 20, 'oversized case-insensitive comparison')
@@ -784,10 +935,11 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return len(data)
     if name in ('___mb_cur_max', '___mb_cur_max_l'):
         return 4
-    if name in ('mbsrtowcs_l', 'mbsnrtowcs_l', 'wcsrtombs_l', 'wcsnrtombs_l'):
+    if name in ('mbsrtowcs_l', 'mbsnrtowcs_l', 'wcsrtombs_l', 'wcsnrtombs_l', 'mbstowcs', 'wcstombs'):
+        restart = name.endswith('_l')
         wide = name.startswith('wcs')
         limit, count = (c, d) if name[3] == 'n' else (1 << 22, c)
-        ptr = system.get(b)
+        ptr = system.get(b) if restart else b
         consumed = made = 0
         while consumed < min(limit, 1 << 22) and (not a or made < count):
             addr = ptr + consumed*(4 if wide else 1)
@@ -795,7 +947,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
             if not unit:
                 if a:
                     write(a + made*(1 if wide else 4), bytes(1 if wide else 4))
-                    system.put(b, 'Q', 0)
+                    if restart:
+                        system.put(b, 'Q', 0)
                 return made
             try:
                 if wide:
@@ -806,7 +959,7 @@ def call(system, name, a, b, c, d, e, f, g, h):
                         break
                     raw = struct.pack('<I', ord(bytes(read(addr, size)).decode()))
             except (ValueError, TypeError, OverflowError):
-                if a:
+                if a and restart:
                     system.put(b, 'Q', addr)
                 return system.fail(92)
             width = len(raw) if wide else 1
@@ -816,7 +969,7 @@ def call(system, name, a, b, c, d, e, f, g, h):
                 write(a + made*(1 if wide else 4), raw)
             made += width
             consumed += size
-        if a:
+        if a and restart:
             system.put(b, 'Q', ptr + consumed*(4 if wide else 1))
         return made
     if name in ('mbtowc', 'mbtowc_l', 'mbrtowc', 'mbrtowc_l', 'mbrlen_l'):
@@ -852,6 +1005,24 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return a + 32 if 65 <= a <= 90 else a
     if name in ('__toupper', '___toupper_l'):
         return a - 32 if 97 <= a <= 122 else a
+    if name in ('strtok', 'strtok_r', 'strpbrk'):
+        if name == 'strpbrk':
+            delimiters = set(vm.cstring(b))
+            return next((a+i for i, x in enumerate(vm.cstring(a)) if x in delimiters), 0)
+        start = a or (system.get(c) if name == 'strtok_r' else getattr(system, 'last_token', 0))
+        if not start:
+            return 0
+        data, delimiters = vm.cstring(start), set(vm.cstring(b))
+        first = next((i for i, x in enumerate(data) if x not in delimiters), len(data))
+        end = next((i for i in range(first, len(data)) if data[i] in delimiters), len(data))
+        if end < len(data):
+            write(start+end, bytes(1))
+        following = start+end+1 if end < len(data) else 0
+        if name == 'strtok_r':
+            system.put(c, 'Q', following)
+        else:
+            system.last_token = following
+        return start+first if first < end else 0
     if name in ('strcspn', 'strspn'):
         data = vm.cstring(a)
         chars = set(vm.cstring(b))

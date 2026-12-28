@@ -5,7 +5,10 @@ import cf_loop
 from image import require
 
 FUNCTIONS = cf_loop.FUNCTIONS | set("""
-CFUUIDCreate CFUUIDCreateString CFRelease CFRetain TISCopyCurrentKeyboardInputSource
+CFURLEnumeratorCreateForMountedVolumes CFURLEnumeratorGetNextURL CFURLCopyResourcePropertyForKey
+CFURLCopyFileSystemPath CFURLGetFileSystemRepresentation
+SCDynamicStoreCopyComputerName SCDynamicStoreCopyProxies CFNetworkCopySystemProxySettings
+LSSharedFileListCreate LSSharedFileListCopySnapshot CFBooleanGetValue CFLocaleCopyCurrent CFUUIDCreate CFUUIDCreateString CFRelease CFRetain TISCopyCurrentKeyboardInputSource
 CTFontManagerCopyAvailableFontFamilyNames CTFontDescriptorCreateWithAttributes
 CTFontCreateWithFontDescriptor CTFontDescriptorCopyAttribute
 CFRunLoopGetCurrent CFRunLoopGetMain CFRunLoopRunInMode CFRunLoopStop CFRunLoopWakeUp
@@ -184,6 +187,57 @@ def call(system, name, a, b, c, d, e, f, g, h):
         desc = vm.handle(a, 'CTFontDescriptor')
         key = vm.handle(b, 'NSString')
         return vm.kit.nsstring(desc['family']) if key == 'kCTFontFamilyNameAttribute' and desc['family'] is not None else 0
+    if name == 'CFURLEnumeratorCreateForMountedVolumes':
+        # Only the root of the synthetic guest file system is mounted.
+        return vm.obj('CFURLEnumerator', [vm.obj('NSURL', '/'), False])
+    if name == 'CFURLEnumeratorGetNextURL':
+        state = vm.handle(a, 'CFURLEnumerator')
+        if c:
+            system.put(c, 'Q', 0)
+        if b:
+            system.put(b, 'Q', 0 if state[1] else state[0])
+        if state[1]:
+            return 2
+        state[1] = True
+        return 1
+    if name == 'CFURLCopyResourcePropertyForKey':
+        path, key = vm.handle(a, 'NSURL'), vm.handle(b, 'NSString')
+        properties = {'kCFURLVolumeLocalizedNameKey': 'Congeal',
+                      'kCFURLVolumeIsLocalKey': True, 'kCFURLVolumeIsEjectableKey': False}
+        found = key in properties and (path in system.dirs or path in system.readonly or path in system.files)
+        if d:
+            system.put(d, 'Q', 0 if found else vm.obj('NSError', {'code': 4}))
+        if c:
+            value = properties.get(key)
+            kind = 'NSString' if isinstance(value, str) else 'NSNumber'
+            system.put(c, 'Q', vm.obj(kind, value) if found else 0)
+        return int(found)
+    if name == 'CFURLCopyFileSystemPath':
+        return vm.obj('NSString', vm.handle(a, 'NSURL')) if b == 0 else 0
+    if name == 'CFURLGetFileSystemRepresentation':
+        value = vm.handle(a, 'NSURL').encode() + bytes(1)
+        if not c or len(value) > d:
+            return 0
+        write(c, value)
+        return 1
+    if name in ('SCDynamicStoreCopyProxies', 'CFNetworkCopySystemProxySettings'):
+        # Guest network is disabled. Never consult the host proxy settings.
+        return vm.obj('NSDictionary', {})
+    if name == 'SCDynamicStoreCopyComputerName':
+        if b:
+            system.put(b, 'I', UTF8)
+        return vm.obj('NSString', 'Congeal')
+    if name == 'LSSharedFileListCreate':
+        return vm.obj('LSSharedFileList', []) if vm.handle(b, 'NSString') == 'kLSSharedFileListFavoriteItems' else 0
+    if name == 'LSSharedFileListCopySnapshot':
+        vm.handle(a, 'LSSharedFileList')
+        if b:
+            system.put(b, 'I', 0)
+        return vm.obj('NSArray', [])
+    if name == 'CFBooleanGetValue':
+        return int(bool(vm.handle(a, 'NSNumber')))
+    if name == 'CFLocaleCopyCurrent':
+        return vm.obj('NSLocale', 'en_US')
     if name == 'CFUUIDCreate':
         return vm.obj('NSUUID', uuid.uuid4())
     if name == 'CFUUIDCreateString':

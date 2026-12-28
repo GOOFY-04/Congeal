@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import os
+import hashlib
 import plistlib
 import posixpath
 import stat
@@ -181,7 +182,33 @@ class Program:
         require(not item.image.install_name.startswith('/'), 'absolute framework install name')
         return item
 
-    def libraries(self, name, image, explicit=(), libcxx=None, preloads=()):
+    def embedded_dylib(self, entry):
+        """Resolve an opt-in dlopen target in the indexed bundle only."""
+        require(self.bundle, 'preloading requires an app bundle')
+        path = entry_path(entry)
+        require(path.startswith('Frameworks/') and path.endswith('.dylib'),
+                'expected Frameworks/<name>.dylib')
+        guest = self.bundle + '/Contents/' + path
+        file = self.files.get(guest)
+        require(file and _regular(file) and file.resolve(strict=True) == file, 'missing embedded dylib')
+        return GuestLibrary.read(file, preload=guest)
+
+    def embedded_module(self, entry):
+        """MH_BUNDLE has no install name. Use only the exact virtual path."""
+        require(self.bundle, 'preloading requires an app bundle')
+        path = entry_path(entry)
+        require(path.startswith(('Resources/', 'Frameworks/', 'PlugIns/')) and path.endswith('.so'),
+                'expected an embedded .so module')
+        guest = self.bundle + '/Contents/' + path
+        file = self.files.get(guest)
+        require(file and _regular(file) and file.resolve(strict=True) == file, 'missing embedded module')
+        raw = file.read_bytes()
+        image = Image(raw, module=True)
+        require(not image.install_name, 'unexpected module install name')
+        image.install_name = guest
+        return GuestLibrary(file, image, hashlib.sha256(raw).hexdigest(), preload=guest)
+
+    def libraries(self, name, image, explicit=(), libcxx=None, preloads=(), dylibs=(), modules=()):
         """Follow install names in the bundle and explicit guest files only."""
         base = posixpath.dirname(name)
         by_name = {}
@@ -200,13 +227,15 @@ class Program:
         indexed = {p: key for key, p in self.files.items()}
         resolved = {}
         pending = [(image, base, ())]
-        for key in preloads:
-            require(len(resolved) < MAX_LIBRARIES, 'too many guest libraries')
-            item = self.framework(key)
-            ref = item.image.install_name
-            require(ref not in resolved, 'duplicate preloaded framework')
-            resolved[ref] = item
-            pending.append((item.image, posixpath.dirname(item.preload), ()))
+        loaders = ((preloads, self.framework), (dylibs, self.embedded_dylib), (modules, self.embedded_module))
+        for keys, load in loaders:
+            for key in keys:
+                require(len(resolved) < MAX_LIBRARIES, 'too many guest libraries')
+                item = load(key)
+                ref = item.image.install_name
+                require(ref not in resolved, 'duplicate preloaded image')
+                resolved[ref] = item
+                pending.append((item.image, posixpath.dirname(item.preload), ()))
         # Breadth-first discovery keeps direct imports ahead of their children.
         # Expand each run path in its declaring image's guest directory.
         for parent, loader, inherited in pending:

@@ -5,6 +5,7 @@ guest messages. No application resources, host environment or clipboard are read
 """
 import hashlib
 import math
+import posixpath
 import re
 import struct
 from contextlib import contextmanager
@@ -314,6 +315,8 @@ class AppKit:
                 return 0
             if op == 'shouldMonitorBackgroundEvents':
                 return int(getattr(self, 'background_controllers', False))
+        if name == 'NSLocale' and op in ('currentLocale', 'autoupdatingCurrentLocale'):
+            return self._new('NSLocale', 'en_US', True)
         if name == 'NSLocale' and op == 'preferredLanguages':
             # Consistent with the guest's LANG=en_US.UTF-8.
             return self.vm.autorelease(self.objc.array_taking_ownership([self.nsstring('en-US')]))
@@ -706,10 +709,16 @@ class AppKit:
             self.vm.objects[self.application][1]['active']=True
             return 1
         if kind=='NSScreen':
+            if op == 'deviceDescription':
+                return self._dictionary({'NSScreenNumber': self._new('NSNumber', 1, True),
+                                         'NSDeviceIsScreen': self.nsstring('YES', True),
+                                         'NSDeviceBitsPerSample': self._new('NSNumber', 8, True)}, True)
             if op in ('maximumPotentialExtendedDynamicRangeColorComponentValue',
                       'maximumExtendedDynamicRangeColorComponentValue',
                       'maximumReferenceExtendedDynamicRangeColorComponentValue'):
                 return self._return_doubles(1.)  # SDR surface
+            if op in ('convertRectToBacking:', 'convertRectFromBacking:'):
+                return self._return_doubles(*self._doubles(4))
             if op in ('frame','visibleFrame'):return self._return_doubles(*v['frame'])
             if op=='backingScaleFactor':return self._return_doubles(1.)
             if op=='localizedName':return self.nsstring('Windows primary display',True)
@@ -861,6 +870,17 @@ class AppKit:
             if op in ('object', 'userInfo'):
                 return v[op]
         if kind == 'NSProcessInfo':
+            if op == 'beginActivityWithOptions:reason:':
+                # A process-local token. No Windows sleep or power settings.
+                reason = self.string(b)
+                token = self.vm.objc.alloc_instance(self.objc.cls('NSObject'))
+                self.vm.objects[token][1] = dict(activity=a, reason=reason)
+                return self.vm.autorelease(token)
+            if op == 'endActivity:':
+                token = self.vm.handle(a, 'NSObject')
+                require(isinstance(token, dict) and 'activity' in token, 'invalid activity token')
+                token.pop('activity')
+                return 0
             if op == 'thermalState' and self.vm.extension:
                 return 0  # No thermal notifications in user mode.
             if op == 'isOperatingSystemAtLeastVersion:' and self.vm.extension:
@@ -891,7 +911,34 @@ class AppKit:
             if op == 'processName':
                 argv=getattr(self.vm,'argv',())
                 return self.nsstring(argv[0].rsplit('/',1)[-1] if argv else 'Pebble',True)
+        if kind == 'NSLocale':
+            codes = {'languageCode': 'en', 'countryCode': 'US', 'regionCode': 'US',
+                     'localeIdentifier': 'en_US', 'decimalSeparator': '.', 'groupingSeparator': ','}
+            if op in codes:
+                return self.nsstring(codes[op], True)
+            if op in ('scriptCode', 'variantCode'):
+                return 0
         if kind == 'NSString':
+            if op == 'stringByReplacingOccurrencesOfString:withString:':
+                old, new = self.string(a), self.string(b)
+                require(len(v) + v.count(old)*max(0, len(new)-len(old)) <= 4 << 20, 'oversized string replacement')
+                return self.nsstring(v.replace(old, new) if old else v, True)
+            if op == 'stringByAppendingPathComponent:':
+                part = self.string(a)
+                return self.nsstring(posixpath.join(v, part.lstrip('/') if v else part), True)
+            if op == 'stringByDeletingLastPathComponent':
+                return self.nsstring(posixpath.dirname(v.rstrip('/') or v), True)
+            if op == 'lastPathComponent':
+                return self.nsstring(posixpath.basename(v.rstrip('/')) or ('/' if v else ''), True)
+            if op == 'pathExtension':
+                return self.nsstring(posixpath.splitext(v)[1][1:], True)
+            if op == 'stringByDeletingPathExtension':
+                return self.nsstring(posixpath.splitext(v)[0], True)
+            if op in ('lowercaseString', 'uppercaseString'):
+                return self.nsstring(v.lower() if op == 'lowercaseString' else v.upper(), True)
+            if op in ('hasPrefix:', 'hasSuffix:'):
+                part = self.string(a)
+                return int(bool(part) and (v.startswith(part) if op == 'hasPrefix:' else v.endswith(part)))
             if op == 'substringWithRange:':
                 return self.nsstring(_nsrange(v, a, b), True)
             if op == 'initWithBytes:length:encoding:':
@@ -1027,7 +1074,12 @@ class AppKit:
                 return 0
         if kind == 'NSNumber':
             if op=='doubleValue':return self._return_doubles(float(v))
-            if op in ('integerValue','longLongValue','intValue'):return int(v)
+            if op in ('integerValue','longLongValue','intValue','longValue'):return int(v)
+            if op in ('unsignedIntegerValue', 'unsignedLongValue', 'unsignedLongLongValue'):
+                return int(v) & ((1 << 64)-1)
+            if op in ('unsignedIntValue', 'unsignedShortValue', 'unsignedCharValue'):
+                return int(v) & {'unsignedIntValue': 0xffffffff, 'unsignedShortValue': 0xffff,
+                                 'unsignedCharValue': 0xff}[op]
             if op=='boolValue':return int(bool(v))
         if kind == 'NSDateFormatter':
             if op in ('setDateStyle:', 'setTimeStyle:'):

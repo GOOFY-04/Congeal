@@ -1182,7 +1182,10 @@ class EncoderABI:
         event_values = self._event_values(state)
         records, indirect_count = indirect_compute.expand(self, cmd, state)
         uploads, pending = vm.metal_abi.pending_uploads(self.active[cmd])
-        overlap = (self.overlap_present and 'queueCallbacks' not in state
+        shadows = getattr(vm.metal_abi, 'shadow_buffers', None)
+        if shadows:
+            vm.metal_abi.sync_shadows(self.active[cmd], True)
+        overlap = (self.overlap_present and not shadows and 'queueCallbacks' not in state
                    and self._presenting is None and not uploads and not indirect_count
                    and pending_graphics.eligible(self, cmd, state))
         if self.transfer_log is not None:
@@ -1271,6 +1274,8 @@ class EncoderABI:
                     uploads = []
             if replay is not None:
                 replay.finish(compute_batches(records))
+        if shadows:
+            vm.metal_abi.sync_shadows(self.active[cmd], False)
         return self._complete(cmd, state, samples, event_values, records, indirect_count)
 
     def _retire_batch(self, batch, started, wait, saved, grouped):

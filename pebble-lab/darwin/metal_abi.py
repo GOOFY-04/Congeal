@@ -461,6 +461,8 @@ class MetalABI:
         self.downloaded_bytes = 0
         self.synchronized_buffers = 0
         self.no_copy_buffers = 0
+        self.shadow_buffers = set()
+        self.shadow_count = self.shadow_upload = self.shadow_download = 0
         self.file_libraries = 0
         self.data_libraries = 0
         self.page_size = vm.uc.query(UC_QUERY_PAGE_SIZE)
@@ -799,6 +801,25 @@ class MetalABI:
             n = min(size - offset, 1 << 20)
             vm.uc.mem_write(addr + offset, ct.string_at(native + offset, n))
 
+    def sync_shadows(self, active, upload):
+        """Mirror unaligned shared subranges at synchronous command boundaries."""
+        if not self.shadow_buffers:
+            return
+        for ptr in self.shadow_buffers.intersection(active):
+            entry = self.buffers[ptr]
+            addr, size = entry['address'], entry['borrowedLength']
+            native = self.vm.metal.checked(self.lib.rm_contents(entry['handle']))
+            for offset in range(0, size, 256 << 10):
+                n = min(256 << 10, size-offset)
+                if upload:
+                    ct.memmove(native+offset, bytes(self.vm.uc.mem_read(addr+offset, n)), n)
+                else:
+                    self.vm.uc.mem_write(addr+offset, ct.string_at(native+offset, n))
+            if upload:
+                self.shadow_upload += size
+            else:
+                self.shadow_download += size
+
     def _borrow(self, device, addr, size, options, deallocator):
         """Keep guest pointer identity while the Vulkan buffer is live.
 
@@ -808,15 +829,17 @@ class MetalABI:
         vm, system = self.vm, self.vm.extension
         if options & ~0x311 or options >> 8 > 2 or not hasattr(system, 'borrowed'):
             return NotImplemented
-        if not addr or not size or addr % self.page_size:
+        if not addr or not size or addr % 16:
             return 0
         requested = size
-        size = (size + self.page_size - 1) & -self.page_size
+        shadow = bool(addr % self.page_size)
+        if not shadow:
+            size = (size + self.page_size - 1) & -self.page_size
         # A page-aligned weight tensor may start inside a read-only private
         # mapping. Never extend the borrowed region beyond that one mapping
         # or increase its guest permissions, even while attached to Vulkan.
         end = addr + size
-        mapped = any(p <= addr and end <= p+n for p, n in system.mapped.items())
+        mapped = any(p <= addr and end <= p+n and p not in system.jit_ranges for p, n in system.mapped.items())
         if not mapped and size > system.live.get(addr, 0):
             return 0
         if any(p < end and addr < p+n for p, n in system.borrowed.items()):
@@ -833,6 +856,19 @@ class MetalABI:
                     break
         if cursor < end or (not mapped and protection == UC_PROT_READ):
             return 0
+        if shadow:
+            # No page can be remapped without exposing adjacent guest bytes.
+            # Only support disjoint, writable, private mapped subranges of
+            # shared buffers. Keep the original address for contents and ARC.
+            if not mapped or options & 0x30 or protection != UC_PROT_READ | UC_PROT_WRITE:
+                return 0
+            ptr = self._buffer(device, requested, options, source=addr)
+            entry = self.buffers[ptr]
+            entry.update(address=addr, borrowedLength=requested, borrowed=True, shadow=True)
+            system.borrowed[addr] = requested
+            self.shadow_buffers.add(ptr)
+            self.shadow_count += 1
+            return self._finish_borrow(ptr, entry, deallocator)
         # Move the entire final page, even for a short transfer. The public
         # length and deallocator still refer to the exact original byte count.
         ptr = self._buffer(device, size, options, source=addr)
@@ -854,6 +890,10 @@ class MetalABI:
         system.borrowed[addr] = size
         entry['borrowed'] = True
         self.no_copy_buffers += 1
+        return self._finish_borrow(ptr, entry, deallocator)
+
+    def _finish_borrow(self, ptr, entry, deallocator):
+        vm = self.vm
         if deallocator:
             block, result = vm.callbacks.copy_block(deallocator)
             entry['deallocator'] = block
@@ -886,12 +926,15 @@ class MetalABI:
         if ptr not in self.buffers:
             return
         entry = self.buffers[ptr]
-        if entry['address']:
+        if entry.get('shadow'):
+            self.shadow_buffers.remove(ptr)
+        elif entry['address']:
             self.vm.uc.mem_unmap(entry['address'], entry['size'])
         if entry.get('borrowed'):
             del self.vm.extension.borrowed[entry['address']]
             if not getattr(self.vm, 'closing', False):
-                self._restore_pages(entry)
+                if not entry.get('shadow'):
+                    self._restore_pages(entry)
                 if entry.get('deallocator'):
                     self.vm.callbacks.deallocators.append(
                         (entry['deallocator'], entry['address'], entry.get('borrowedLength', entry['size'])))

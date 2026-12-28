@@ -231,8 +231,11 @@ def counters(vm):
         managedSha256=enc.readback_hash.hexdigest() if enc.hashed_buffers else None,
         peakStagingBytes=metal.managed_peak, diskCacheHits=sum(bool(r.get('diskCacheHit')) for r in vm.compilations),
         noCopyBuffers=metal.no_copy_buffers, peakBufferBytes=metal.buffer_peak,
+        mirroredBuffers=metal.shadow_count, mirroredUploadBytes=metal.shadow_upload,
+        mirroredDownloadBytes=metal.shadow_download,
         peakBufferHandles=metal.peak_buffer_handles,
         peakMappedBytes=system.map_peak, heapBytes=vm.heap_size,
+        guestJitMaps=system.jit_maps, guestJitFlushes=system.jit_flushes,
         largeAllocations=system.large_count, largeAllocationFailures=system.large_failures,
         largestLargeRequestBytes=system.largest_request, peakLargeAllocationBytes=system.large_peak,
         forkRequests=vm.events['fork']+vm.events['vfork'],
@@ -417,7 +420,9 @@ class Launcher:
 
     def libraries(self, path, image):
         preloads = getattr(self.options, 'preload_framework', ()) if path == self.program.entry else ()
-        return self.program.libraries(path, image, self.options.library, self.libcxx, preloads)
+        dylibs = getattr(self.options, 'preload_dylib', ()) if path == self.program.entry else ()
+        modules = getattr(self.options, 'preload_module', ()) if path == self.program.entry else ()
+        return self.program.libraries(path, image, self.options.library, self.libcxx, preloads, dylibs, modules)
 
     def run(self, path, args, pid=100, parent=None):
         from runtime import PC
@@ -446,6 +451,7 @@ class Launcher:
             system.bundle, system.bundle_info = program.bundle, program.info
             system.thread_start_ns = time.thread_time_ns()
             system.native_imports = options.native_imports
+            system.guest_jit = getattr(options, 'guest_jit', False)
             system.experimental_family = getattr(options, 'experimental_family', 0)
             system.executable = path
             if libraries:
@@ -457,8 +463,14 @@ class Launcher:
                 system.key_events = key_events(options.key_tap)
                 system.keys_sent = 0
             system.preloads = {item.preload: item.image for item in libraries if item.preload}
-            if system.preloads:
-                record['preloadedFrameworks'] = len(system.preloads)
+            embedded = sum(path.endswith('.dylib') for path in system.preloads)
+            if embedded:
+                record['preloadedDylibs'] = embedded
+            modules = sum(path.endswith('.so') for path in system.preloads)
+            if modules:
+                record['preloadedModules'] = modules
+            if len(system.preloads) > embedded+modules:
+                record['preloadedFrameworks'] = len(system.preloads) - embedded - modules
             if not parent and getattr(options, 'godot_shader_cache', None):
                 from shader_cache import ShaderCache
                 identity = [record['arm64Sha256'], record.get('linkedSha256', []),
@@ -759,9 +771,15 @@ def parser():
                        help='explicit guest dependency, repeatable')
         c.add_argument('--preload-framework', action='append', default=[], metavar='FRAMEWORK',
                        help='preload a flat Frameworks/<name>.framework under Contents, repeatable')
+        c.add_argument('--preload-dylib', action='append', default=[], metavar='DYLIB',
+                       help='preload a Frameworks/<name>.dylib under Contents for guest dlopen, repeatable')
+        c.add_argument('--preload-module', action='append', default=[], metavar='MODULE',
+                       help='preload an embedded arm64 MH_BUNDLE .so under Contents, repeatable')
         c.add_argument('--no-libcxx', action='store_true', help='skip the locally built guest libc++')
         if name == 'run':
             execution_options(c)
+            c.add_argument('--guest-jit', action='store_true',
+                           help='enable guest-only ARM64 MAP_JIT with per-thread write/execute switching')
             c.add_argument('--guest-env', action='append', default=[], metavar='NAME=VALUE',
                            help='set an explicit guest-only variable, repeatable (no host inheritance)')
             c.add_argument('--input', type=Path, action='append', default=[], metavar='FILE',
@@ -887,7 +905,8 @@ def main(argv=None, *, observer=None):
             else:
                 image = program.image(program.entry)
                 libs = program.libraries(program.entry, image, opts.library,
-                    None if opts.no_libcxx or not CXX.is_file() else CXX, opts.preload_framework)
+                    None if opts.no_libcxx or not CXX.is_file() else CXX, opts.preload_framework, opts.preload_dylib,
+                    opts.preload_module)
                 result.update(describe(image, libs))
                 result['dependencies'] = dependencies(image, libs)
             print(json.dumps(result, indent=2))

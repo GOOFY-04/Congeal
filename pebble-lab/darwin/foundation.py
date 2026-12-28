@@ -160,6 +160,7 @@ class Foundation:
         # Opaque identities consumed only by _format. Never call through these.
         self.data.update({name: vm.alloc(8) for name in VARARG.values()})
         self.manager = self.main_queue = self.defaults = 0
+        self.registered_defaults = {}
         system = getattr(vm, 'extension', None)
         if not getattr(system, 'process_files', False):
             system = None
@@ -547,6 +548,10 @@ class Foundation:
                 return size
             if op in ('bytes', 'mutableBytes'):
                 return address
+        if obj[:2] == ['Class', 'NSNull'] and op == 'null':
+            if not getattr(self, 'null', 0):
+                self.null = self._new('NSNull', {})
+            return self.null
         if obj[:2] == ['Class', 'NSUserDefaults'] and op == 'standardUserDefaults':
             if not self.defaults:
                 self.defaults = self._new('NSUserDefaults', {})
@@ -554,8 +559,15 @@ class Foundation:
         if obj[0] == 'NSUserDefaults':
             # Application-local volatile preferences, confined to this VM.
             values = obj[1]
-            if op in ('objectForKey:', 'stringForKey:', 'boolForKey:', 'integerForKey:'):
-                value = values.get(vm.handle(a, 'NSString'))
+            if op == 'registerDefaults:':
+                for key, ptr in vm.handle(a, 'NSDictionary').items():
+                    if ptr not in vm.objects or vm.objects[ptr][0] not in ('NSString', 'NSNumber'):
+                        return NotImplemented
+                    self.registered_defaults[key] = vm.objects[ptr][1]
+                return 0
+            if op in ('objectForKey:', 'valueForKey:', 'stringForKey:', 'boolForKey:', 'integerForKey:'):
+                key = vm.handle(a, 'NSString')
+                value = values.get(key, self.registered_defaults.get(key))
                 if value is None:
                     return 0
                 if op == 'boolForKey:':
@@ -571,9 +583,9 @@ class Foundation:
             if op == 'removeObjectForKey:':
                 values.pop(vm.handle(a, 'NSString'), None)
                 return 0
-            if op in ('setObject:forKey:', 'setBool:forKey:', 'setInteger:forKey:'):
+            if op in ('setObject:forKey:', 'setValue:forKey:', 'setBool:forKey:', 'setInteger:forKey:'):
                 key = vm.handle(b, 'NSString')
-                if op == 'setObject:forKey:':
+                if op in ('setObject:forKey:', 'setValue:forKey:'):
                     if not a:
                         values.pop(key, None)
                         return 0
