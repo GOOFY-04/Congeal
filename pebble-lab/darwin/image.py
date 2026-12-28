@@ -101,6 +101,7 @@ class Image:
         self.libs=[]
         self.symbols={}
         self.binds={}
+        self.weak_imports=set()
         self.addends={}
         self.sections={}
         self.rebases={}
@@ -149,6 +150,7 @@ class Image:
             require(s.address>=prev,'overlapping segments')
             prev=s.address+s.size
         names=[]
+        weak_refs=set()
         if sym:
             npos,n,sp,ss=sym
             require(n<=1000000 and npos+n*16<=len(raw),'invalid symbol table')
@@ -157,6 +159,7 @@ class Image:
                 no,tag,sect,desc,val=get(raw,npos+i*16,'IBBHQ')
                 nm=string(strings,no)
                 names.append(nm)
+                if not tag&0x0e and desc&0x40:weak_refs.add(i)  # N_UNDF, N_WEAK_REF
                 if tag&14==14 and nm:
                     self.symbols[nm]=val
                     if tag==0xf:self.exports[nm]=val
@@ -179,6 +182,7 @@ class Image:
                         if idx&0xc0000000:continue
                         require(idx<len(names),'bad symbol index')
                         self.binds[addr+k*8]=names[idx]
+                        if idx in weak_refs:self.weak_imports.add(addr+k*8)
         # Both the executable and its dependencies have constructors. A
         # pointer may already have been decoded by LC_DYLD_CHAINED_FIXUPS.
         for name,addr,size,typ,_ in sec:
@@ -200,6 +204,7 @@ class Image:
         names=[]
         addends=[]
         ordinals=[]
+        weak=set()
         for i in range(n):
             if fmt==1:
                 entry,=get(b,imports+4*i,'I')
@@ -210,6 +215,7 @@ class Image:
                 entry,add=get(b,imports+16*i,'Qq')
             names.append(string(b,strings+(entry>>(32 if fmt==3 else 9))))
             mask=0xffff if fmt==3 else 0xff
+            if entry & (mask+1):weak.add(i)  # weak_import after the 8- or 16-bit ordinal
             ordinal=entry&mask
             ordinals.append(ordinal-mask-1 if ordinal>=mask-2 else ordinal)
             addends.append(add)
@@ -236,6 +242,7 @@ class Image:
                         idx=a&0xffffff
                         require(idx<n,'bad import ordinal')
                         self.binds[va]=names[idx]
+                        if idx in weak:self.weak_imports.add(va)
                         self.ordinals[va]=ordinals[idx]
                         self.addends[va]=addends[idx]+((a>>24)&255)
                     else:
@@ -255,20 +262,30 @@ class Image:
         self.exports={k:a+delta for k,a in self.exports.items()}
         self.rebases={k+delta:a+delta for k,a in self.rebases.items()}
         self.binds={k+delta:name for k,name in self.binds.items()}
+        self.weak_imports={k+delta for k in self.weak_imports}
         self.ordinals={k+delta:n for k,n in self.ordinals.items()}
         self.addends={k+delta:n for k,n in self.addends.items()}
         self.initializers=[p+delta for p in self.initializers]
 
-    def map(self,uc,stubs,resolved=None):
+    def map(self,uc,stubs,resolved=None,traps=None):
         resolved=resolved or {}
-        missing=sorted({n for addr,n in self.binds.items() if addr not in resolved}-stubs.keys())
+        traps=traps or {}
+        missing=sorted({n for addr,n in self.binds.items() if addr not in resolved and
+                        addr not in self.weak_imports}-stubs.keys()-traps.keys())
         if missing:raise NotImplementedError('unresolved imports (%d): '%len(missing)+', '.join(missing[:15]))
         for s in self.segments:
             uc.mem_map(s.address,(s.size+4095)&~4095,s.prot)
             if s.filesz:uc.mem_write(s.address,span(self.raw,s.offset,s.filesz))
         for addr,value in self.rebases.items():uc.mem_write(addr,struct.pack('<Q',value))
         for addr,nm in self.binds.items():
-            base=resolved[addr] if addr in resolved else stubs[nm]
+            if addr in resolved:base=resolved[addr]
+            elif nm in stubs:base=stubs[nm]
+            elif addr in self.weak_imports:
+                # A missing optional definition is a null pointer, even if
+                # a required import elsewhere needs a diagnostic trap.
+                uc.mem_write(addr,bytes(8))
+                continue
+            else:base=traps[nm]
             addend=self.addends.get(addr,0)
             # Darwin arm64 libc++ uses the high bit of selected type-info
             # name pointers to mark a non-unique string.

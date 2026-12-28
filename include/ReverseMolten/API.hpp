@@ -56,6 +56,7 @@ uint32_t rm_device_type(RMRef);
 bool rm_supports_texture_sample_count(RMRef device, uint32_t count);
 // Workgroup size X, Y, Z, shared memory bytes, maximum invocations.
 uint32_t rm_device_compute_limit(RMRef, uint32_t);
+bool rm_device_cube_and_quad(RMRef);
 void rm_destroy(RMHandle *);
 RMHandle *rm_object(RMRef, uint32_t, uint32_t);
 bool rm_shared_event_value(RMRef, uint64_t *out);
@@ -119,6 +120,9 @@ RMHandle *rm_private_heap(RMRef, uint64_t size);
 RMHandle *rm_heap_buffer(RMRef heap, uint64_t offset, uint64_t length);
 RMHandle *rm_heap_texture(RMRef heap, uint64_t offset, uint32_t pixel, uint32_t width,
                           uint32_t height, uint32_t usage, uint32_t levels, uint32_t layers, uint32_t kind);
+RMHandle *rm_texture_with_depth(RMRef device, uint32_t pixel, uint32_t width, uint32_t height,
+                                uint32_t usage, uint32_t storage, uint32_t levels, uint32_t layers,
+                                uint32_t kind, uint32_t samples, uint32_t depth);
 RMHandle *rm_texture_typed(RMRef device, uint32_t pixel, uint32_t width, uint32_t height,
                            uint32_t usage, uint32_t storage, uint32_t levels, uint32_t layers, uint32_t kind);
 uint64_t rm_linear_texture_alignment(RMRef device, uint32_t pixel);

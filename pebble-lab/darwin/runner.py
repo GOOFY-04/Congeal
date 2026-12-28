@@ -103,6 +103,7 @@ def host_counters(vm):
                 allocatorImports=sum(vm.events[name] for name in system.unary_imports)+allocations,
                 reusedAllocationBytes=system.reused_bytes,
                 nativeMathCalls=gate.math_calls+math if gate else 0,
+                inlineThreadLocalCalls=gate.state.inline_tlv if gate else 0,
                 nativeAllocatorCalls=gate.unary_calls+allocations if gate else 0,
                 nativeSwiftCalls=gate.swift_calls+swift if gate else 0,
                 nativeNilArcCalls=gate.nil_arc_calls+nil_arc if gate else 0,
@@ -366,6 +367,8 @@ class Launcher:
                            timer=time.get_clock_info('perf_counter').implementation,
                            tickNanoseconds=clocks.resolution_ns)
         self.report['guestMacOS'] = options.guest_macos
+        if getattr(options, 'experimental_family', 0):
+            self.report['experimentalFamily'] = f'Apple{options.experimental_family}'
         if options.backend.is_file():
             with options.backend.open('rb') as binary:
                 self.report['backendSha256'] = hashlib.file_digest(binary, 'sha256').hexdigest()
@@ -427,6 +430,7 @@ class Launcher:
             system.bundle, system.bundle_info = program.bundle, program.info
             system.thread_start_ns = time.thread_time_ns()
             system.native_imports = options.native_imports
+            system.experimental_family = getattr(options, 'experimental_family', 0)
             system.executable = path
             system.map_limit = 3 << 30
             system.large_limit = options.large_mib << 20
@@ -641,6 +645,8 @@ def parser():
                            help='maximum live textures plus views (default 1024)')
             c.add_argument('--guest-macos', choices=('13.0', '14.0'), default='13.0',
                            help='version for guest availability checks and NSProcessInfo (default 13.0)')
+            c.add_argument('--experimental-family', type=int, choices=(1, 4), default=0,
+                           help='opt in to a partial Apple GPU family profile after checking Vulkan limits')
             c.add_argument('--msl23', action='store_true', help='opt in to an MSL 2.3 language ceiling')
             c.add_argument('--mtk-frames', type=int, default=0, metavar='COUNT',
                            help='capture a bounded MTKView delegate loop after NSApplication.run')

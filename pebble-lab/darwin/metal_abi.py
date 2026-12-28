@@ -22,7 +22,7 @@ P, U, Q, B = ct.c_void_p, ct.c_uint32, ct.c_uint64, ct.c_bool
 Done = ct.CFUNCTYPE(None, P)
 PIXEL_BYTES={fmt:size for size,values in (
     (1,(10,11,12,13,14)),
-    (2,(20,22,23,24,25,30,31,32,33,34)),
+    (2,(20,22,23,24,25,30,31,32,33,34,250)),
     (4,(53,54,55,60,62,63,64,65,70,71,72,73,74,80,81,90,91,92,93,94,252)),
     (8,(103,104,105,110,112,113,114,115,260)),
     (16,(123,124,125))) for fmt in values}
@@ -41,9 +41,9 @@ TEXTURE_SETTERS = {
     'setStorageMode:': ('storageMode', (0, 1, 2)),
     'setCpuCacheMode:': ('cpuCacheMode', (0, 1)),
     'setHazardTrackingMode:': ('hazardTrackingMode', (0, 1, 2)),
-    'setSampleCount:': ('sampleCount', (1, 2, 4, 8, 16, 32, 64)), 'setDepth:': ('depth', (1,)),
+    'setSampleCount:': ('sampleCount', (1, 2, 4, 8, 16, 32, 64)), 'setDepth:': ('depth', range(1, 2049)),
     'setAllowGPUOptimizedContents:': ('allowGPUOptimizedContents', (1,)),
-    'setTextureType:': ('textureType', (2, 3, 4, 5, 6, 8)),
+    'setTextureType:': ('textureType', (2, 3, 4, 5, 6, 7, 8)),
     'setPixelFormat:': ('pixelFormat', FORMATS),
     'setMipmapLevelCount:': ('mipmapLevelCount', range(1, 15)),
     'setWidth:': ('width', range(1, 8193)), 'setHeight:': ('height', range(1, 8193)),
@@ -90,6 +90,13 @@ def blit_layout(desc, w, h, option):
     return (*layout(fmt, w, h), FORMATS[fmt])
 
 
+def transfer_bytes(row, rows, pitch, depth, image_pitch):
+    plane = (rows-1)*pitch + row
+    require(depth > 0 and (image_pitch >= plane or (depth == 1 and image_pitch == 0)),
+            'invalid blit buffer layout')
+    return (depth-1)*image_pitch + plane
+
+
 def slices(desc):
     return desc.get('arrayLength',1)*(6 if desc.get('textureType') in (5,6) else 1)
 
@@ -100,7 +107,7 @@ def texture_size(desc, level=None):
         return slices(desc) * sum(texture_size(desc, i) for i in range(desc['mipmapLevelCount']))
     row, rows, _ = layout(desc['pixelFormat'], max(1, desc['width'] >> level),
                            max(1, desc['height'] >> level))
-    return row * rows * desc.get('sampleCount', 1)
+    return row * rows * desc.get('sampleCount', 1) * max(1, desc.get('depth', 1) >> level)
 
 
 BLIT = 'MTLBlitCommandEncoder'
@@ -505,6 +512,7 @@ class MetalABI:
             self.command_times.restype, self.command_times.argtypes = B, [P, ct.POINTER(Q)]
         for name, result, args in (
             ('texture_with_samples', P, [P]+[U]*9),
+            ('texture_with_depth', P, [P]+[U]*10),
             ('texture_requirements_with_samples', B, [P]+[U]*9+[ct.POINTER(Q)]),
             ('heap_texture_with_samples', P, [P,Q]+[U]*8),
         ):
@@ -512,6 +520,28 @@ class MetalABI:
             if fn is not None:
                 fn.restype, fn.argtypes = result, args
         self.lib = lib
+
+    def supports_family(self, device, family):
+        # Opt-in, partial shader-selection profile, not a conformance claim.
+        profile = getattr(self.vm.extension, 'experimental_family', 0)
+        if profile not in (1, 4) or not 1001 <= family <= 1000 + profile:
+            return False
+        api = self.vm.metal.lib
+        query = getattr(api, 'rm_device_compute_limit', None)
+        if not query or not hasattr(api, 'rm_supports_texture_sample_count'):
+            return False
+        query.argtypes, query.restype = [P, U], U
+        limits = (512, 512, 1, 16384, 512)
+        if profile == 4:
+            capability = getattr(api, 'rm_device_cube_and_quad', None)
+            if not capability:
+                return False
+            capability.argtypes, capability.restype = [P], B
+            if not capability(device):
+                return False
+            limits = (1024, 1024, 1, 32768, 1024)
+        return (all(query(device, i) >= n for i, n in enumerate(limits))
+                and self.supports_samples(device, 1) and self.supports_samples(device, 4))
 
     def supports_samples(self, device, count):
         if count not in (1, 2, 4, 8, 16, 32, 64):
@@ -593,9 +623,11 @@ class MetalABI:
 
     def _buffer(self, device, length, options, source=0, placement=None):
         """Use device-local backing and separate staging for managed buffers."""
-        if options not in (0, 1, 0x10, 0x11, 2 << 4) or (source and options == 2 << 4):
+        # Hazard tracking is independent of storage and CPU cache policy.
+        # Untracked buffers still benefit from conservative Vulkan barriers.
+        storage, hazard = (options >> 4) & 15, options >> 8
+        if options & ~0x331 or hazard > 2 or storage > 2 or (source and storage == 2):
             return NotImplemented
-        storage = options >> 4
         require(0 < length <= self.max_buffer, 'invalid Metal buffer length')
         # A guest mapping must never expose bytes belonging to a neighbouring
         # allocation. Reserve the complete last page, even for a 48-byte quad.
@@ -623,7 +655,7 @@ class MetalABI:
                     n = min(chunk, length-off)
                     ct.memmove(dst + off, bytes(vm.uc.mem_read(source + off, n)), n)
             ptr = vm.obj('MTLBuffer', dict(length=length, storageMode=storage,
-                         resourceOptions=options, cpuCacheMode=options & 15, device=device))
+                         resourceOptions=options, cpuCacheMode=options & 15, hazardTrackingMode=hazard, device=device))
             self.devices[ptr] = vm.ref(device, 1)
             entry = dict(handle=handle, size=size, address=0)
             if staging:
@@ -747,7 +779,7 @@ class MetalABI:
         release. No per-dispatch copying or user-supplied native pointer.
         """
         vm, system = self.vm, self.vm.extension
-        if options not in (0, 1, 0x10, 0x11) or not hasattr(system, 'borrowed'):
+        if options & ~0x311 or options >> 8 > 2 or not hasattr(system, 'borrowed'):
             return NotImplemented
         if not addr or not size or (addr | size) & 16383:
             return 0
@@ -847,6 +879,13 @@ class MetalABI:
         layers = desc.get('arrayLength', 1)
         kind=desc.get('textureType',2)
         samples = desc.get('sampleCount', 1)
+        depth = desc.get('depth', 1)
+        if kind == 7:
+            require(not linear and not placement and requirements is None and desc['storageMode'] != 1
+                    and 1 <= depth <= 2048 and max(w, h) <= 2048, 'unsupported volume texture')
+            require(hasattr(self.lib, 'rm_texture_with_depth'), 'volume textures require a newer backend')
+        else:
+            require(depth == 1, 'non-volume texture requires depth one')
         require((kind in (4, 8)) == (samples > 1), 'invalid multisample texture type')
         if samples > 1:
             require(not linear and desc['storageMode'] == 2 and desc['mipmapLevelCount'] == 1
@@ -867,7 +906,7 @@ class MetalABI:
             desc['storageMode'] = linear_storage(requested, src['storageMode'], self.inherit_linear_storage)
             require(kind == 2 and layers == desc['mipmapLevelCount'] == 1 and
                     desc.get('depth', 1) == desc.get('sampleCount', 1) == 1 and
-                    desc['pixelFormat'] in PIXEL_BYTES and desc['pixelFormat'] not in (252, 260),
+                    desc['pixelFormat'] in PIXEL_BYTES and desc['pixelFormat'] not in (250, 252, 260),
                     'unsupported linear texture descriptor')
             bpp = PIXEL_BYTES[desc['pixelFormat']]
             require(0 <= offset and offset % bpp == pitch % bpp == 0 and
@@ -878,10 +917,10 @@ class MetalABI:
         require(kind not in (5,6) or w==h,'cube faces must be square')
         require(1 <= w <= 8192 and 1 <= h <= 8192 and w*h <= 2**26, 'invalid texture size')
         require(desc['pixelFormat'] in FORMATS, 'unsupported texture format')
-        require(1<=desc['mipmapLevelCount']<=max(w,h).bit_length(),'invalid mipmap count')
+        require(1<=desc['mipmapLevelCount']<=max(w,h,depth).bit_length(),'invalid mipmap count')
         managed = not linear and desc['storageMode'] == 1
         if managed:
-            require(desc['pixelFormat'] not in (252, 260), 'unsupported managed depth or stencil')
+            require(desc['pixelFormat'] not in (250, 252, 260), 'unsupported managed depth or stencil')
         size = texture_size(desc)
         args = (native, desc['pixelFormat'], w, h, desc['usage'], desc['storageMode'],
                 desc['mipmapLevelCount'])
@@ -906,6 +945,8 @@ class MetalABI:
                 handle = vm.metal.checked(self.lib.rm_heap_texture_with_samples(*heap_args, samples))
             else:
                 handle = vm.metal.checked(self.lib.rm_heap_texture(*heap_args))
+        elif kind == 7:
+            handle = vm.metal.checked(self.lib.rm_texture_with_depth(*args, layers, kind, samples, depth))
         elif samples > 1:
             handle = vm.metal.checked(self.lib.rm_texture_with_samples(*args, layers, kind, samples))
         else:
@@ -1354,13 +1395,14 @@ class MetalABI:
                 desc = vm.handle(t, 'MTLTexture')
                 require(t in self.textures and desc['device'] == state['device'], 'bad blit texture')
                 require(m < desc['mipmapLevelCount'] and s < slices(desc), 'bad blit subresource')
-                require(w and h and depth == 1 and not z and
+                require(w and h and depth and z+depth <= max(1, desc.get('depth', 1) >> m) and
                         x+w <= max(1, desc['width'] >> m) and y+h <= max(1, desc['height'] >> m),
                         'bad blit extent')
                 return (*pos, m, s)
 
             src = place(tex, level, layer, xyz)
             if op == COPY_IMAGE:
+                require(depth == 1, 'multiplane texture copy requires individual z slices')
                 dst_layer, dst_level, dst_origin = tail
                 dst = place(target, dst_level, dst_layer, struct.unpack('<3Q', vm.uc.mem_read(dst_origin, 24)))
                 rec = Record(op=7, a=self.textures[tex], b=self.textures[target])
@@ -1370,7 +1412,8 @@ class MetalABI:
                 buf = vm.handle(target, 'MTLBuffer')
                 row, rows, _, _ = blit_layout(vm.handle(tex, 'MTLTexture'), w, h, option)
                 require(buf['device'] == state['device'] and target in self.buffers and pitch >= row
-                        and off + pitch * (rows-1) + row <= buf['length'], 'bad download range')
+                        and off + transfer_bytes(row, rows, pitch, depth, image_pitch) <= buf['length'],
+                        'bad download range')
                 rec = Record(op=9, a=self.textures[tex], b=self.buffers[target]['handle'])
                 rec.args[:] = off, pitch, image_pitch, w, h, depth, *src, option
             vm.encoder._hold(cmd, tex)
@@ -1392,14 +1435,14 @@ class MetalABI:
         require(buf in self.buffers and tex in self.textures, 'unknown blit resource')
         require(layer < slices(dst) and level < dst['mipmapLevelCount'],
                 'invalid texture slice or level')
-        require(w and h and depth == 1 and z == 0 and
+        require(w and h and depth and z+depth <= max(1, dst.get('depth', 1) >> level) and
                 x+w <= max(1, dst['width'] >> level) and
                 y+h <= max(1, dst['height'] >> level), 'invalid blit region')
         row, rows, block, bpp = blit_layout(dst, w, h, option)
         require(x%block==y%block==0,'unaligned blit region')
-        length = (rows-1)*pitch + row
+        length = transfer_bytes(row, rows, pitch, depth, image_pitch)
         require(not (off % bpp or pitch % bpp) and row <= pitch <= 2**21 and
-                off+length <= src['length'] and (not image_pitch or image_pitch >= length),
+                off+length <= src['length'],
                 'invalid blit buffer layout')
         vm.encoder._hold(cmd, buf)
         vm.encoder._hold(cmd, tex)
@@ -1496,7 +1539,13 @@ class MetalABI:
         if kind == 'MTLDevice' and op == 'newBufferWithBytes:length:options:':
             require(args[0], 'missing buffer contents')
             return self._buffer(receiver, args[1], args[2], args[0])
+        if op == 'allocatedSize' and kind == 'MTLTexture':
+            # Report the resource bytes charged by this ABI, not driver-private
+            # metadata. Texture views and buffer aliases share their backing.
+            return value.get(op, self.texture_sizes.get(receiver, 0))
         if kind == 'MTLBuffer' and receiver in self.buffers:
+            if op == 'allocatedSize':
+                return value.get(op, self.buffers[receiver]['size'])
             if op == 'newTextureWithDescriptor:offset:bytesPerRow:':
                 return self._texture(value['device'], args[0], linear=(receiver, args[1], args[2]))
             if op == 'didModifyRange:':

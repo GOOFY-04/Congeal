@@ -16,7 +16,7 @@ from slice_clock import build
 
 P, Q, U, I = ct.c_void_p, ct.c_uint64, ct.c_uint32, ct.c_int
 SINGLE, BINARY, MATH, UNARY, SERVICE, HASH, NIL_ARC, STORE = 1, 2, 4, 8, 16, 32, 64, 128
-ARC_OFFER = 256
+ARC_OFFER, TLV = 256, 512
 # Restrict direct Swift exports to scalar arguments. The raw-buffer
 # overload and all calls with guest object references stay in the VM.
 HASH_ARITY = {
@@ -202,14 +202,14 @@ class Gate(ct.Structure):
                 ('draws', ct.POINTER(DrawRun)), ('inline_calls', Q), ('ownership', ct.POINTER(Ownership)),
                 ('bindings', ct.POINTER(BindingRun)), ('arena', P), ('arc_return', ct.POINTER(Q)),
                 ('inline_stores', Q), ('inline_dispatches', Q), ('inline_barriers', Q),
-                ('attachment', ct.POINTER(AttachmentRun))]
+                ('attachment', ct.POINTER(AttachmentRun)), ('tlv', ct.POINTER(Q)), ('inline_tlv', Q)]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(Gate) == 240 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
+                and ct.sizeof(Gate) == 256 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(AttachmentRun) == 360
                 and ct.sizeof(BindingRun) == 52000,
                 'native import ABI mismatch')
@@ -245,7 +245,9 @@ class NativeGate:
             if self.ownership is not None and name == 'objc_storeStrong' and name in vm.extension.functions:
                 table[index].kind = STORE
                 continue
-            if name in vm.unary_imports:
+            if name == '_tlv_bootstrap' and self.ownership is not None:
+                table[index].kind = TLV
+            elif name in vm.unary_imports:
                 table[index].kind = UNARY
                 handler = self.handlers[index] = vm.unary_imports[name]
                 if self.arena:
@@ -585,11 +587,22 @@ class NativeGate:
         recent = 'msg ' + op + ' ' + hex(state['encoder'])
         vm.recent.extend([recent] * min(count, vm.recent.maxlen))
 
+    def remember_tlv(self, thread, descriptor, offset, address):
+        if not self.inline_data:
+            return
+        slots = getattr(thread, '_tlv_cache', None)
+        if slots is None:
+            thread._tlv_cache = slots = (Q * (64 * 3))()
+        i = ((descriptor >> 3) & 63) * 3
+        slots[i:i+3] = descriptor, offset, address
+        self.state.tlv = slots
+
     def begin_slice(self):
         # A stale upper bound after heap growth merely sends a store to
         # LibSystem. Re-evaluate both bounds on every context switch.
         if self.ownership is not None:
             thread = self.vm.extension.threads.current
+            self.state.tlv = getattr(thread, '_tlv_cache', None)
             self.ownership.stack, self.ownership.stack_size = thread.stack, thread.size
             self.ownership.heap_size = self.vm.heap_size
         self.refresh()
@@ -708,7 +721,7 @@ class NativeGate:
                 nil_arc += entry.calls
             elif entry.kind == HASH:
                 swift += entry.calls
-            else:
+            elif entry.kind != TLV:
                 math += entry.calls
         return math, unary, swift, nil_arc
 
@@ -741,6 +754,6 @@ class NativeGate:
                     self.objc_calls += entry.calls
                 elif entry.kind == HASH:
                     self.swift_calls += entry.calls
-                else:
+                elif entry.kind != TLV:
                     self.math_calls += entry.calls
                 entry.calls = 0

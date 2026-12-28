@@ -49,6 +49,7 @@ pub(crate) struct Context {
     name: CString,
     device_type: u32,
     compute_limits: [u32; 5],
+    cube_and_quad: bool,
     samplers: Arc<Pool>,
     textures: Arc<Pool>,
 }
@@ -86,7 +87,22 @@ impl Context {
                     continue;
                 }
             };
+            // An opt-in guest family profile needs cube arrays and quad
+            // permutations in both fragment and compute shaders. Check the
+            // selected device (the runtime also requires imageCubeArray).
+            let mut subgroup = ash::vk::PhysicalDeviceSubgroupProperties::default();
+            let mut extended = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
+            unsafe { api.raw().1.get_physical_device_properties2(gpu.raw(), &mut extended) };
+            let features = unsafe { api.raw().1.get_physical_device_features(gpu.raw()) };
+            let cube_and_quad = features.image_cube_array != 0
+                && props.limits.max_image_dimension_cube >= 8192
+                && props.limits.max_image_array_layers >= 2048
+                && subgroup.supported_stages.contains(
+                    ash::vk::ShaderStageFlags::COMPUTE | ash::vk::ShaderStageFlags::FRAGMENT,
+                )
+                && subgroup.supported_operations.contains(ash::vk::SubgroupFeatureFlags::QUAD);
             return Ok(Self {
+                cube_and_quad,
                 device_type: props.device_type.as_raw() as u32,
                 compute_limits: [
                     props.limits.max_compute_work_group_size[0],
@@ -179,6 +195,10 @@ pub unsafe extern "C" fn rm_device_type(h: H) -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn rm_supports_texture_sample_count(h: H, count: u32) -> bool {
     ffi(false, || Ok(get(h)?.ctx.dev.supports_texture_sample_count(count)))
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_device_cube_and_quad(h: H) -> bool {
+    ffi(false, || Ok(get(h)?.ctx.cube_and_quad))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rm_device_compute_limit(h: H, which: u32) -> u32 {
@@ -735,9 +755,24 @@ pub unsafe extern "C" fn rm_texture_with_samples(
     h: H, pixel: u32, width: u32, height: u32, usage: u32, storage: u32, levels: u32, layers: u32,
     kind: u32, samples: u32,
 ) -> *mut Handle {
+    rm_texture_with_depth(h, pixel, width, height, usage, storage, levels, layers, kind, samples, 1)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_texture_with_depth(
+    h: H, pixel: u32, width: u32, height: u32, usage: u32, storage: u32, levels: u32, layers: u32,
+    kind: u32, samples: u32, depth: u32,
+) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
-        let desc = texture_desc(pixel, width, height, usage, storage, levels, layers, kind, samples)?;
+        let mut desc = texture_desc(pixel, width, height, usage, storage, levels, layers, kind, samples)?;
+        if kind == 7 {
+            if layers != 1 || storage == 1 || !(1..=2048).contains(&depth) {
+                return Err("invalid or unsupported volume texture".into());
+            }
+        } else if depth != 1 {
+            return Err("non-volume texture requires depth one".into());
+        }
+        desc.depth = depth;
         let lease = texture_lease(&h.ctx, desc.pixel_format, desc.usage)?;
         let index = lease.as_ref().map(|l| l.ids[0]);
         let (t, managed) = if desc.storage_mode == rt::StorageMode::Managed {

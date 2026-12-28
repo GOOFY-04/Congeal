@@ -199,12 +199,12 @@ def preinclude(source):
     return 'online-stdlib-v1.h'
 
 
-def compile_flags(source, version, fast, definitions, optimization=None):
+def compile_flags(source, version, fast, definitions, optimization=None, *, invariant=False):
     header = preinclude(source)
     standard = ('-std=macos-metal' if int(version.split('.')[0]) < 3 else '-std=metal') + version
     return [standard, '-target', TARGET, *definitions, *(['-include', header] if header else []),
             *(optimization.split() if optimization else []), '-ffast-math' if fast else '-fno-fast-math',
-            '-c', 'shader.metal', '-o', 'shader.air']
+            *(['-fpreserve-invariance'] if invariant else []), '-c', 'shader.metal', '-o', 'shader.air']
 
 
 def write_source(directory, source):
@@ -251,6 +251,11 @@ def compile_library(vm, device, source, options, error, optimization=None):
         record['macroSha256'] = macro_digest(definitions)
         key += (record['macroSha256'],)
     capture = getattr(vm, 'msl_capture', None)
+    invariant = bool(options.get('preserveInvariance', 0))
+    if invariant:
+        require(capture is None, 'source capture does not encode preserveInvariance')
+        key += ('preserveInvariance',)
+        record['preserveInvariance'] = True
     if capture is not None and not optimization:
         record['captureIndex'] = capture.add(source, record['requestedVersion'], fast, definitions)
     if getattr(vm, 'manifest_cache', None) is not None:
@@ -269,7 +274,7 @@ def compile_library(vm, device, source, options, error, optimization=None):
     if not record.get('manifestHit'):
         tool = compiler_directory()
         require(tool.is_absolute(), 'expected absolute Metal tool directory')
-        flags = compile_flags(source, record['version'], fast, definitions, optimization)
+        flags = compile_flags(source, record['version'], fast, definitions, optimization, invariant=invariant)
         if '-include' in flags:
             record['implicitStdlib'] = True
         commands = (

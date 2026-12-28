@@ -74,7 +74,7 @@ DEFAULTS = {
                depthStencilPassOperation=0, readMask=0xffffffff, writeMask=0xffffffff),
     SAMPLER: dict(minFilter=0, magFilter=0, mipFilter=0, sAddressMode=0,
                   tAddressMode=0, rAddressMode=0, compareFunction=0, maxAnisotropy=1,
-                  normalizedCoordinates=1, lodMinClamp=0., lodMaxClamp=3.402823466e38, borderColor=0, label=0),
+                  supportArgumentBuffers=0, normalizedCoordinates=1, lodMinClamp=0., lodMaxClamp=3.402823466e38, borderColor=0, label=0),
     ATTR: dict(format=0, offset=0, bufferIndex=0),
     LAYOUT: dict(stride=0, stepFunction=1, stepRate=1),
     COLOR: dict(pixelFormat=0, writeMask=15, blendingEnabled=0, sourceRGBBlendFactor=1,

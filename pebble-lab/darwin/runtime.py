@@ -133,7 +133,7 @@ class Darwin:
             self.kit=AppKit(self)
             self.abi=SwiftABI(self)
             self.kit.run_callback=self._launch
-            syms+=['objc_allocWithZone','objc_alloc','objc_opt_self','objc_msgSendSuper2',
+            syms+=['objc_allocWithZone','objc_alloc','objc_opt_self','objc_msgSendSuper2','objc_getProtocol',
                    'CACurrentMediaTime','CFAbsoluteTimeGetCurrent','bzero','malloc_size']
             syms+=sorted(self.abi.functions)
             from foundation import Foundation
@@ -156,7 +156,7 @@ class Darwin:
             syms+=sorted(self.cg.functions)
             syms+=list(LIBM)+['lab_event_loop',*simd_abi.FUNCTIONS,*sorted(math_abi.FUNCTIONS)]
             syms+=['object_getClass','fflush','$s6Darwin6stdoutSpySo7__sFILEVGvg','memcmp','memset_pattern16',
-                   'CGRectGetHeight','MTLCopyAllDevices']
+                   'CGRectGetHeight','CGRectGetWidth','lab_layer_ready','MTLCopyAllDevices']
             self.stdout_file=self.alloc(152)
             syms=list(dict.fromkeys(syms))
         if extension:
@@ -173,9 +173,11 @@ class Darwin:
             stubs['_matrix_identity_float4x4']=self.bytes(struct.pack('<16f',*(float(i%5==0) for i in range(16))))
             stubs['_matrix_identity_float3x3']=self.bytes(struct.pack('<12f',*(float(i%5==0) for i in range(12))))
             self.event_gate=stubs['_lab_event_loop']
+            self.layer_gate=stubs['_lab_layer_ready']
             if self.foundation:stubs.update(self.foundation.data)
         if extension:extension.bind(stubs)
         self.missing=sorted(set(self.image.binds.values())-stubs.keys())
+        traps={}
         if diagnostic:
             # Each absent symbol gets its own *unmapped* page. Touching it
             # stops the guest, and never returns a fake success to an app.
@@ -183,9 +185,9 @@ class Darwin:
             for index,name in enumerate(self.missing):
                 addr=0x40000000000+(index<<16)
                 self.unresolved[addr]=name
-                stubs[name]=addr
+                traps[name]=addr
             self.uc.hook_add(u.UC_HOOK_MEM_INVALID,self._invalid)
-        self.image.map(self.uc,stubs)
+        self.image.map(self.uc,stubs,traps=traps)
         if self.objc:self.objc.register()
         if extension:extension.register()
         self._hook_imports()
@@ -429,6 +431,12 @@ class Darwin:
             # Guest-local identity, stable across Metal device queries. Do
             # not export a host registry key, device UUID or serial number.
             if op=='registryID':return 0x100000000+self.metal.index+1
+            if op=='setShouldMaximizeConcurrentCompilation:':
+                self.maximize_compilation=bool(a)
+                return 0
+            if op=='shouldMaximizeConcurrentCompilation':return int(getattr(self,'maximize_compilation',False))
+            if op=='maximumConcurrentCompilationTaskCount':return 1  # synchronous compiler
+            if op=='supportsFamily:':return int(self.metal_abi.supports_family(value,a))
             if op in ZERO_QUERIES:return 0
             # Expose only the subset implemented by this Metal front end.
             if op=='supportsTextureSampleCount:':return int(self.metal_abi.supports_samples(value,a))
@@ -573,7 +581,9 @@ class Darwin:
         if imp:
             self.transitions.append([op,hex(imp)])
             self.events['imp.'+op]+=1
-            return self.branch(imp)
+            # Synthesized sends such as objc_alloc_init arrive with a class
+            # in x0. An Objective-C implementation always needs self and _cmd.
+            return self.branch(imp,p,self.objc.sel(op) if isinstance(sel,str) else sel)
         self.recent.append('msg '+op+' '+hex(p))
         if op=='respondsToSelector:':
             self.events['msg.'+op]+=1
@@ -620,8 +630,17 @@ class Darwin:
     def service(self,name,a,b,c,d,*rest):
         if self.frameworks:
             if name in self.cg.functions:return self.cg.call(name,a,b,c,d,*rest)
-            if name=='CGRectGetHeight':
-                return self.kit._return_doubles(abs(self.kit._doubles(4)[3]))
+            if name in ('CGRectGetHeight','CGRectGetWidth'):
+                return self.kit._return_doubles(abs(self.kit._doubles(4)[3 if name.endswith('Height') else 2]))
+            if name=='lab_layer_ready':
+                tid=self.extension.threads.current.ident if self.extension else 0
+                pending=self.kit.layer_returns.get(tid)
+                require(pending,'unexpected backing layer callback')
+                view,lr=pending.pop()
+                self.uc.reg_write(LR,lr)
+                self.handle(a,'CAMetalLayer')
+                self.kit._set_object(self.objects[view][1],'layer',a)
+                return 0
             if name=='object_getClass':return self.objc.class_of(a) if a else 0
             if name=='$s6Darwin6stdoutSpySo7__sFILEVGvg':return self.stdout_file
             if name=='fflush':
@@ -683,6 +702,10 @@ class Darwin:
                 if v is not NotImplemented:return v
             if name in self.abi.functions:
                 return self.abi.call(name,a,b,c,d,*rest)
+        if name=='objc_getProtocol':
+            if not a:return 0
+            requested=self.text(a)
+            return next((p for p,protocol in self.objc.protocols.items() if protocol==requested),0)
         if name in ('objc_getClass','objc_lookUpClass'):return self.cls(self.text(a))
         if name=='sel_registerName':
             s=self.text(a)

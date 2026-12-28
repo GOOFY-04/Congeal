@@ -25,6 +25,7 @@ METHODS = {
     COLOR + 'Array': {'objectAtIndexedSubscript:'},
     'MTLDevice': ZERO_QUERIES.union("""
         name registryID supportsTextureSampleCount: maxBufferLength recommendedMaxWorkingSetSize
+        shouldMaximizeConcurrentCompilation setShouldMaximizeConcurrentCompilation: maximumConcurrentCompilationTaskCount
         currentAllocatedSize newCommandQueue newEvent newFence newHeapWithDescriptor:
         newCommandQueueWithMaxCommandBufferCount:
         newBufferWithLength:options: newBufferWithBytes:length:options:
@@ -84,10 +85,12 @@ METHODS = {
            'copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:',
            'fillBuffer:range:value:', 'generateMipmapsForTexture:'},
     'MTLBuffer': set("""
+        allocatedSize
         device length storageMode resourceOptions cpuCacheMode contents didModifyRange:
         newTextureWithDescriptor:offset:bytesPerRow:
     """.split()),
     'MTLTexture': set("""
+        allocatedSize
         resourceOptions cpuCacheMode storageMode hazardTrackingMode buffer bufferOffset
         bufferBytesPerRow parentTexture parentRelativeLevel parentRelativeSlice arrayLength
         textureType newTextureViewWithPixelFormat: newTextureViewWithPixelFormat:textureType:levels:slices:

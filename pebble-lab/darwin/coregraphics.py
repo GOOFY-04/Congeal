@@ -8,17 +8,67 @@ from unicorn.arm64_const import UC_ARM64_REG_X20 as SELF, UC_ARM64_REG_D0 as D0
 DRAW = '$sSo12CGContextRefa12CoreGraphicsE4draw_2in8byTilingySo07CGImageB0a_So6CGRectVSbtF'
 
 class CoreGraphics:
-    functions = frozenset(('CGAssociateMouseAndMouseCursorPosition',
+    functions = frozenset(('CGAssociateMouseAndMouseCursorPosition', 'NSEqualRects', 'NSPointInRect', 'NSMouseInRect',
+                           'CGDisplayRegisterReconfigurationCallback', 'CGDisplayRemoveReconfigurationCallback',
+                           'CGEventSourceCreate', 'CGEventSourceSetLocalEventsSuppressionInterval',
+                           'CGEventSourceKeyState', 'CGEventCreate', 'CGEventGetLocation', 'CGWarpMouseCursorPosition',
+                           'CGDisplayBounds', 'CGDisplayHideCursor', 'CGDisplayShowCursor',
+                           'CGMainDisplayID', 'CGRequestScreenCaptureAccess', 'CGPreflightScreenCaptureAccess',
                            'CGImageSourceCreateWithData', 'CGImageSourceCreateImageAtIndex',
                            'CGImageGetWidth', 'CGImageGetHeight', 'CGColorSpaceCreateDeviceRGB',
+                           'CGColorSpaceCreateWithName', 'CGColorSpaceRelease', 'CGColorSpaceRetain',
                            'CGBitmapContextCreate', 'CGContextSetInterpolationQuality', DRAW))
     def __init__(self, vm):
         self.vm = vm
         self.images = []
         self.associated = True
+        self.display_observers = set()
+        self.cursor = (0., 0.)
 
     def call(self, name, a, b, c, d, e, f, g, h):
         vm = self.vm
+        if name == 'NSEqualRects':
+            values = vm.kit._doubles(8)
+            return int(values[:4] == values[4:])
+        if name in ('NSPointInRect', 'NSMouseInRect'):
+            x, y, left, base, width, height = vm.kit._doubles(6)
+            y_hit = base <= y < base+height if name == 'NSPointInRect' or a else base < y <= base+height
+            return int(left <= x < left+width and y_hit)
+        if name in ('CGPreflightScreenCaptureAccess', 'CGRequestScreenCaptureAccess'):
+            return 0  # No guest access to the host desktop.
+        if name == 'CGEventSourceCreate':
+            return vm.obj('CGEventSource', dict(state=a, suppression=0.25))
+        if name == 'CGEventSourceSetLocalEventsSuppressionInterval':
+            vm.handle(a, 'CGEventSource')['suppression'] = struct.unpack('<d', struct.pack('<Q', vm.uc.reg_read(D0)))[0]
+            return 0
+        if name == 'CGEventSourceKeyState':
+            return 0  # No keyboard events on an offscreen display.
+        if name == 'CGEventCreate':
+            return vm.obj('CGEvent', self.cursor)
+        if name == 'CGEventGetLocation':
+            for i, value in enumerate(vm.handle(a, 'CGEvent')):
+                vm.uc.reg_write(D0+i, struct.unpack('<Q', struct.pack('<d', value))[0])
+            return 0
+        if name == 'CGWarpMouseCursorPosition':
+            self.cursor = tuple(struct.unpack('<d', struct.pack('<Q', vm.uc.reg_read(D0+i)))[0] for i in range(2))
+            return 0
+        if name in ('CGDisplayHideCursor', 'CGDisplayShowCursor'):
+            vm.kit.cursor_hides = max(0, vm.kit.cursor_hides + (1 if name == 'CGDisplayHideCursor' else -1))
+            return 0
+        if name == 'CGDisplayBounds':
+            screen = vm.kit._class(vm.objc.cls('NSScreen'), 'NSScreen', 'mainScreen')
+            for i, value in enumerate(vm.handle(screen, 'NSScreen')['frame']):
+                vm.uc.reg_write(D0+i, struct.unpack('<Q', struct.pack('<d', value))[0])
+            return 0
+        if name == 'CGMainDisplayID':
+            return 1
+        if name == 'CGDisplayRegisterReconfigurationCallback':
+            require(a, 'invalid display reconfiguration callback')
+            self.display_observers.add((a,b))
+            return 0
+        if name == 'CGDisplayRemoveReconfigurationCallback':
+            self.display_observers.discard((a,b))
+            return 0
         if name == 'CGAssociateMouseAndMouseCursorPosition':
             require(a in (0,1), 'invalid cursor association')
             self.associated = bool(a)
@@ -46,6 +96,15 @@ class CoreGraphics:
             return vm.obj('CGImage', (w, h, pixels))
         if name in ('CGImageGetWidth', 'CGImageGetHeight'):
             return vm.handle(a, 'CGImage')[int(name.endswith('Height'))]
+        if name == 'CGColorSpaceCreateWithName':
+            space = vm.handle(a, 'NSString')
+            return vm.obj('CGColorSpace', space) if space == 'kCGColorSpaceSRGB' else 0
+        if name in ('CGColorSpaceRelease', 'CGColorSpaceRetain'):
+            if not a:
+                return 0
+            vm.handle(a, 'CGColorSpace')
+            vm.ref(a, 1 if name == 'CGColorSpaceRetain' else -1)
+            return a if name == 'CGColorSpaceRetain' else 0
         if name == 'CGColorSpaceCreateDeviceRGB': return vm.obj('CGColorSpace', 'DeviceRGB')
         if name == 'CGBitmapContextCreate':
             require(vm.handle(f, 'CGColorSpace') == 'DeviceRGB' and g == 0x4001 and d == 8,

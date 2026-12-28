@@ -118,7 +118,7 @@ class LinkedImage:
                 # The ordinal belongs to the importing image. A symbol of
                 # the same name in a sibling must never override its provider.
                 target = provider.exports.get(name)
-                if target is None and provider.install_name == '/usr/lib/libc++.1.dylib':
+                if target is None and (addr in img.weak_imports or provider.install_name == '/usr/lib/libc++.1.dylib'):
                     # Old and new SDK versions use different libc++ exports.
                     # Keep missing ones visible to the runtime's import trap.
                     self.binds[addr] = name
@@ -130,6 +130,6 @@ class LinkedImage:
                 )
                 self.resolved[img][addr] = target
 
-    def map(self, uc, stubs):
+    def map(self, uc, stubs, traps=None):
         for img in self.images:
-            img.map(uc, stubs, self.resolved[img])
+            img.map(uc, stubs, self.resolved[img], traps)

@@ -17,11 +17,14 @@ import clocks
 FUNCTIONS = set("""
 CCRandomGenerateBytes arc4random arc4random_buf
 clGetPlatformIDs MPSSupportsMTLDevice _dyld_find_unwind_sections
+sigaction signal sbrk OSAtomicCompareAndSwap32Barrier OSAtomicCompareAndSwap64Barrier
+os_log_create os_log_type_enabled os_signpost_enabled os_signpost_id_make_with_pointer
+_os_log_impl _os_signpost_emit_with_name_impl
 CC_MD5 CC_SHA1 CC_SHA256 CC_SHA512 strncat
 NSSearchPathForDirectoriesInDomains NSHomeDirectory NSTemporaryDirectory _tlv_bootstrap
 _NSGetEnviron _NSGetArgv _NSGetArgc getprogname
 CFPreferencesCopyAppValue CFPreferencesGetAppBooleanValue CFPreferencesGetAppIntegerValue
-_NSGetExecutablePath access isatty fileno getc fgetc realpath realpath$DARWIN_EXTSN
+proc_pidpath _NSGetExecutablePath access isatty fileno getc fgetc realpath realpath$DARWIN_EXTSN
 lseek pread fstat bsearch qsort lab_compare_done getopt_long
 socket connect getaddrinfo freeaddrinfo
 wcslen wmemchr wmemcmp wmemcpy wmemset
@@ -35,11 +38,11 @@ mbtowc mbtowc_l mbrtowc mbrtowc_l mbrlen_l btowc_l wctob_l mbsrtowcs_l mbsnrtowc
 wcsrtombs_l wcsnrtombs_l
 wctomb wcrtomb_l ___mb_cur_max ___mb_cur_max_l
 __tolower __toupper ___tolower_l ___toupper_l __maskrune_l
-newlocale freelocale setlocale localeconv localeconv_l strcoll_l strxfrm_l asprintf_l
+newlocale freelocale setlocale nl_langinfo nl_langinfo_l localeconv localeconv_l strcoll_l strxfrm_l asprintf_l
 strcspn strspn strnlen strdup strndup strlcpy strlcat __strlcpy_chk __strlcat_chk
 strtod strtof strtold strtod_l strtof_l strtold_l atof atoi atol atoll
 asprintf vasprintf vasprintf_l sscanf
-__strncpy_chk __memmove_chk vfprintf printf puts putchar
+__strncpy_chk __memmove_chk vfprintf vprintf printf puts putchar
 """.split())
 
 
@@ -273,6 +276,42 @@ def call(system, name, a, b, c, d, e, f, g, h):
     text, read, write = vm.text, vm.uc.mem_read, vm.uc.mem_write
     if name == 'sscanf':
         return _scan_integers(system, vm.cstring(a), vm.cstring(b, 4096), vm.uc.reg_read(SP))
+    if name in ('OSAtomicCompareAndSwap32Barrier', 'OSAtomicCompareAndSwap64Barrier'):
+        # All guest threads share one core. A service runs to completion before
+        # the next thread can access this word.
+        width = 4 if '32' in name else 8
+        mask = (1 << (8 * width)) - 1
+        if int.from_bytes(read(c, width), 'little') != a & mask:
+            return 0
+        write(c, (b & mask).to_bytes(width, 'little'))
+        return 1
+    if name == 'sbrk':
+        # The arena owns all growth. Expose its current break to probes only.
+        return vm.top if not a else system.fail(12)
+    if name in ('sigaction', 'signal'):
+        # Darwin arm64 uses a handler followed by a 32-bit mask and flags.
+        # Dispositions are guest-local. Never install a Windows signal handler.
+        if not 0 < a < 32 or ((name == 'signal' or b) and a in (9, 17)):
+            return system.fail(22)
+        if not hasattr(system, 'dispositions'):
+            system.dispositions = {}
+        previous = system.dispositions.get(a, bytes(16))
+        if name == 'signal':
+            system.dispositions[a] = struct.pack('<QII', b, 0, 2)  # SA_RESTART
+            return struct.unpack_from('<Q', previous)[0]
+        action = bytes(read(b, 16)) if b else None
+        if c:
+            write(c, previous)
+        if action is not None:
+            system.dispositions[a] = action
+        return 0
+    if name == 'os_log_create':
+        return vm.obj('OS_os_log', (text(a) if a else '', text(b) if b else ''))
+    if name in ('os_log_type_enabled', 'os_signpost_enabled', '_os_log_impl', '_os_signpost_emit_with_name_impl'):
+        # The isolated guest does not publish logs or signposts to a host collector.
+        return 0
+    if name == 'os_signpost_id_make_with_pointer':
+        return b
     if name in ('atof', 'strtod', 'strtof', 'strtold', 'strtod_l', 'strtof_l', 'strtold_l'):
         return _floating(system, name, a, b)
     if name in ('atoi', 'atol', 'atoll'):
@@ -369,7 +408,11 @@ def call(system, name, a, b, c, d, e, f, g, h):
                     pos, count = sections['__thread_data']
                     vm.copy_memory(p + pos - start, pos, count)
                 t.local_blocks[base] = p
-            return t.local_blocks[base] + offset
+            address = t.local_blocks[base] + offset
+            gate = getattr(vm, 'native_gate', None)
+            if gate is not None:
+                gate.remember_tlv(t, a, offset, address)
+            return address
         raise ValueError('invalid thread local descriptor')
     if name in ('NSHomeDirectory', 'NSTemporaryDirectory'):
         return vm.kit.nsstring('/Users/guest' if name == 'NSHomeDirectory' else '/tmp/', True)
@@ -442,6 +485,16 @@ def call(system, name, a, b, c, d, e, f, g, h):
         if p:
             system.zone_allocations[p] = a
         return p
+    if name == 'proc_pidpath':
+        if a != system.pid:
+            return system.fail(3, 0)
+        if not b or not 1024 <= c <= 4096:
+            return system.fail(22, 0)
+        path = system.executable.encode()
+        if len(path) >= c:
+            return system.fail(34, 0)
+        write(b, path + b'\0')
+        return len(path)
     if name == '_NSGetExecutablePath':
         path = getattr(system, 'executable', vm.argv[0]).encode() + b'\0'
         size = system.get(b, 'I')
@@ -518,12 +571,12 @@ def call(system, name, a, b, c, d, e, f, g, h):
     if name in ('getc', 'fgetc'):
         raw = system.stream(a).read(1)
         return raw[0] if raw else -1
-    if name in ('printf', 'puts', 'putchar', 'vfprintf'):
+    if name in ('printf', 'vprintf', 'puts', 'putchar', 'vfprintf'):
         if name == 'vfprintf':
             payload = system.format(b, c)
         else:
-            if name == 'printf':
-                payload = system.format(a, vm.uc.reg_read(SP))
+            if name in ('printf', 'vprintf'):
+                payload = system.format(a, b if name == 'vprintf' else vm.uc.reg_read(SP))
             elif name == 'puts':
                 payload = vm.cstring(a) + b'\n'
             else:
@@ -596,6 +649,16 @@ def call(system, name, a, b, c, d, e, f, g, h):
             return system.locale_name
         # Opaque locale handle, with C numeric and UTF-8 conversion semantics.
         return system._malloc(16, zero=True)
+    if name in ('nl_langinfo', 'nl_langinfo_l'):
+        # Darwin nl_item IDs. The guest uses UTF-8 text and C numeric conventions.
+        value = {0: b'UTF-8', 1: b'%a %b %e %H:%M:%S %Y', 2: b'%m/%d/%y',
+                 3: b'%H:%M:%S', 4: b'%I:%M:%S %p', 5: b'AM', 6: b'PM',
+                 50: b'.', 51: b''}.get(a & 0xffffffff, b'')
+        if not hasattr(system, 'langinfo'):
+            system.langinfo = {}
+        if value not in system.langinfo:
+            system.langinfo[value] = vm.bytes(value + b'\0')
+        return system.langinfo[value]
     if name == 'freelocale':
         return system._free(a)
     if name in ('localeconv', 'localeconv_l'):

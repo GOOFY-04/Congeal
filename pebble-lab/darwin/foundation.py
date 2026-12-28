@@ -596,6 +596,12 @@ class Foundation:
                     return self._new('NSString', paths[op], True)
                 if op in ('resourceURL', 'bundleURL', 'executableURL'):
                     return self._new('NSURL', paths[op[:-3] + 'Path'], True)
+                if op == 'infoDictionary' and not nested:
+                    return self._new('NSDictionary', dict(system.bundle_info), True)
+                if op == 'localizedStringForKey:value:table:':
+                    # No matching localization in this bundle. AppKit uses
+                    # the supplied default, falling back to the key.
+                    return b if b and vm.handle(b, 'NSString') else a
                 if op in ('bundleIdentifier', 'objectForInfoDictionaryKey:'):
                     key = 'CFBundleIdentifier' if op == 'bundleIdentifier' else vm.handle(a, 'NSString')
                     result = system.bundle_info.get(key)

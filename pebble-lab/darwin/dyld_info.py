@@ -7,6 +7,7 @@ from image import get, require, span, string
 
 
 def fixups(image, fields):
+    image.weak_imports = set()
     for group in range(4):
         offset, length = fields[2 * group:2 * group + 2]
         if length:
@@ -19,6 +20,7 @@ def _decode(image, data, group):
     index = 0
     segment = symbol = None
     cursor = addend = 0
+    optional = False
     ordinal = -3 if weak else 0
     budget = 1 << 20
 
@@ -57,6 +59,10 @@ def _decode(image, data, group):
                 image.binds[slot] = symbol
                 image.ordinals[slot] = ordinal
                 image.addends[slot] = addend
+                if optional:
+                    image.weak_imports.add(slot)
+                else:
+                    image.weak_imports.discard(slot)
             # dyld encodes backwards steps as unsigned 64-bit deltas.
             cursor = (cursor + 8 + skip) & 0xffffffffffffffff
 
@@ -70,6 +76,7 @@ def _decode(image, data, group):
                 return
             segment = symbol = None
             cursor = ordinal = addend = 0
+            optional = False
         elif (rebasing and op == 1) or (not rebasing and op == 5):
             require(arg == 1, 'unsupported dyld relocation type')
         elif (rebasing and op == 2) or (not rebasing and op == 7):
@@ -90,6 +97,8 @@ def _decode(image, data, group):
         elif op in (1, 2, 3):
             ordinal = leb() if op == 2 else arg - 16 if op == 3 and arg else arg
         elif op == 4:
+            # Weak symbol coalescing (ordinal -3) is independent of weak imports.
+            optional = bool(arg & 1)  # BIND_SYMBOL_FLAGS_WEAK_IMPORT
             symbol = string(data, index)
             index += len(symbol.encode('utf-8')) + 1
         elif op == 6:

@@ -113,9 +113,9 @@ class LibSystem:
     functions = (
         set(
             """
-        __cxa_atexit atexit __cxa_guard_acquire __cxa_guard_release __cxa_guard_abort setjmp longjmp
+        __cxa_atexit atexit _tlv_atexit __cxa_guard_acquire __cxa_guard_release __cxa_guard_abort setjmp longjmp
         malloc calloc free _Znwm _Znam _ZdlPv _ZdaPv __error getuid getcwd getenv setenv unsetenv
-        __memcpy_chk __memset_chk realloc memchr strcpy strncpy strcat strchr strrchr
+        __memcpy_chk __memset_chk __strcat_chk __strcpy_chk realloc memchr strcpy strncpy strcat strchr strrchr
         strncmp strstr strtol strtoll strtoul strtoull strtoll_l strtoull_l time
         objc_storeStrong objc_retainAutorelease objc_retainAutoreleaseReturnValue
         objc_unsafeClaimAutoreleasedReturnValue objc_opt_new objc_alloc_init objc_opt_respondsToSelector
@@ -292,6 +292,13 @@ class LibSystem:
             from libc_fast import install
             install(vm, stubs)
         self.symbols = dict(stubs)
+        imports = set(getattr(getattr(vm, 'image', None), 'binds', {}).values())
+        if '_kCFCoreFoundationVersionNumber' in imports:
+            # Guest API generation markers, independent of the host OS.
+            version = {13: 1953.0, 14: 2048.0}[self.macos_version[0]]
+            stubs['_kCFCoreFoundationVersionNumber'] = vm.bytes(struct.pack('<d', version))
+        if '__os_log_default' in imports:
+            stubs['__os_log_default'] = vm.obj('OS_os_log', ('', ''))
         self.optind = stubs['_optind'] = vm.bytes(struct.pack('<I', 1))
         self.optarg = stubs['_optarg'] = vm.alloc(8)
         self.optpos = 0
@@ -307,6 +314,7 @@ class LibSystem:
         for value in (True, False):
             symbol = '_kCFBoolean' + str(value)
             stubs[symbol] = vm.bytes(struct.pack('<Q', vm.obj('NSNumber', value)))
+        self.cf_array_callbacks = stubs['_kCFTypeArrayCallBacks'] = vm.alloc(40)
         self.cf_callbacks = tuple(vm.alloc(64) for _ in range(2))
         stubs['_kCFTypeDictionaryKeyCallBacks'], stubs['_kCFTypeDictionaryValueCallBacks'] = self.cf_callbacks
         self.null_allocator = vm.alloc(16)
@@ -318,7 +326,8 @@ class LibSystem:
             'NSWindowDidResizeNotification',
             'NSWindowDidUpdateNotification',
         ):
-            stubs['_' + name] = vm.bytes(struct.pack('<Q', vm.kit.nsstring(name)))
+            if '_' + name not in stubs:
+                stubs['_' + name] = vm.bytes(struct.pack('<Q', vm.kit.nsstring(name)))
 
     def register(self):
         vm = self.vm
@@ -431,12 +440,15 @@ class LibSystem:
             for reg, value in zip(PRESERVED, values):
                 vm.uc.reg_write(reg, value)
             return (b & 0xFFFFFFFF) or 1
-        if name in ('__cxa_atexit','atexit'):
+        if name in ('__cxa_atexit', 'atexit', '_tlv_atexit'):
             require(
                 any(s.address <= a < s.address + s.filesz and s.prot & 4 for s in vm.image.segments),
                 'invalid C++ destructor',
             )
-            self.atexit.append((a, b, c) if name == '__cxa_atexit' else (a, 0, 0))
+            if name == '_tlv_atexit':
+                self.threads.current.tlv_destructors.append((a, b))
+            else:
+                self.atexit.append((a, b, c) if name == '__cxa_atexit' else (a, 0, 0))
             return 0
         if name.startswith('__cxa_guard_'):
             if name.endswith('acquire'):
@@ -897,6 +909,12 @@ class LibSystem:
             require(c <= 64 << 20, 'oversized memchr')
             i = bytes(read(a, c)).find(bytes([b & 255]))
             return 0 if i < 0 else a + i
+        if name in ('__strcat_chk', '__strcpy_chk'):
+            prefix = len(vm.cstring(a)) if name == '__strcat_chk' else 0
+            data = vm.cstring(b) + b'\0'
+            require(prefix + len(data) <= c, 'checked string exceeds destination')
+            write(a + prefix, data)
+            return a
         if name in ('strcpy', 'strcat', 'strncpy'):
             data = vm.cstring(b) + b'\0'
             if name == 'strncpy':

@@ -32,7 +32,7 @@ class SchedulerGuest(Guest):
             'objc_msgSend', 'objc_msgSendSuper2', 'objc_retain', 'objc_release', 'objc_storeStrong',
             'objc_autoreleaseReturnValue', 'objc_retainAutoreleasedReturnValue',
             'swift_bridgeObjectRetain', 'swift_bridgeObjectRelease', 'swift_beginAccess', 'swift_endAccess',
-            DATA_INDEX, STRING_COMPARE, *HASH_ARITY,
+            DATA_INDEX, STRING_COMPARE, *HASH_ARITY, '_tlv_bootstrap',
             'pthread_join', 'pthread_exit', 'pthread_cond_timedwait', 'pthread_cond_timedwait_relative_np',
             'dispatch_time', 'dispatch_walltime', 'dispatch_semaphore_wait', 'dispatch_semaphore_signal',
         ))
@@ -102,6 +102,35 @@ class SchedulerGuest(Guest):
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_native_tlv_rechecks_offset_and_switches_threads(self):
+        vm = SchedulerGuest(native=True, resources=True)
+        vm.image = SimpleNamespace(sections={('__DATA', '__thread_vars'): (LEFT, 24),
+                                             ('__DATA', '__thread_bss'): (RIGHT, 64)})
+        vm.alloc = lambda n: RIGHT + vm.scheduler.current.ident * 128
+        vm.heap_size = 4096
+        gate = vm.native_gate
+        vm.scheduler.slice_end = time.monotonic() + 10
+
+        def invoke(thread, offset):
+            vm.scheduler.current = thread
+            vm.uc.mem_write(LEFT + 16, struct.pack('<Q', offset))
+            vm.uc.reg_write_batch([(X0, LEFT), (LR, RETURN)])
+            gate.begin_slice()
+            try:
+                vm.uc.emu_start(vm.stubs['__tlv_bootstrap'], RETURN)
+                return vm.uc.reg_read(X0)
+            finally:
+                gate.collect()
+
+        one, two = vm.scheduler.main, Thread(2, 0, 0, 0)
+        for thread, offset in ((one, 8), (one, 8), (two, 8), (one, 16), (two, 8)):
+            self.assertEqual(invoke(thread, offset), RIGHT + thread.ident * 128 + offset)
+        self.assertEqual(vm.events['_tlv_bootstrap'], 5)
+        self.assertEqual(gate.math_calls, 0)
+        self.assertEqual(gate.state.inline_tlv, 2 if gate.inline_data else 0)
+        with self.assertRaisesRegex(ValueError, 'thread local range'):
+            invoke(one, 64)
+
     def test_profile_counts_inflight_native_calls_once(self):
         from runner import host_counters
         from native_gate import UNARY
@@ -124,7 +153,7 @@ class SchedulerTests(unittest.TestCase):
             return info
         snapshot = read()
         self.assertEqual(snapshot, dict(allocatorImports=5, nativeAllocatorCalls=3,
-                                       nativeMathCalls=5, nativeObjCCalls=7, nativeNilArcCalls=7,
+                                       nativeMathCalls=5, nativeObjCCalls=7, nativeNilArcCalls=7, inlineThreadLocalCalls=0,
                                        nativeSwiftCalls=0, reusedAllocationBytes=0))
         self.assertEqual(read(), snapshot)
         self.assertTrue(gate.state.enabled)
@@ -464,6 +493,35 @@ class SchedulerTests(unittest.TestCase):
             vm.scheduler.run(CODE + 192, RETURN, 100_000)
         self.assertGreaterEqual(len(ticks), 2)
         self.assertLess(ticks[-1] - ticks[0], .25)
+
+    def test_thread_attributes_and_disposition_are_copied(self):
+        vm = SchedulerGuest()
+        sched = vm.scheduler
+        self.assertEqual(sched.call('pthread_main_np', 0, 0, 0, 0), 1)
+        self.assertEqual(sched.call('pthread_attr_init', LEFT, 0, 0, 0), 0)
+        self.assertEqual(sched.call('pthread_attr_set_qos_class_np', LEFT, 0x19, 0xffffffff, 0), 0)
+        self.assertEqual(sched.call('pthread_attr_set_qos_class_np', LEFT, 0x19, 1, 0), 22)
+        self.assertEqual(sched.call('pthread_attr_setdetachstate', LEFT, 2, 0, 0), 0)
+        self.assertEqual(sched.call('pthread_create', RIGHT, LEFT, CODE + 64, 11), 0)
+        self.assertEqual(sched.call('pthread_attr_destroy', LEFT, 0, 0, 0), 0)
+        self.assertEqual(sched.threads[2].qos, (0x19, -1))
+        self.assertTrue(sched.threads[2].detached)
+        self.assertEqual(sched.call('pthread_join', 2, 0, 0, 0), 22)
+
+    def test_thread_local_destructors_run_in_reverse_and_preserve_return(self):
+        for timed in (False, True):
+            vm = SchedulerGuest(timed)
+            vm.worker(64, 6)
+            # The two callbacks write successive constants to the same cell.
+            vm.code(256, 0x528000e1, 0xb9000001, 0xd65f03c0)
+            vm.code(280, 0x528000a1, 0xb9000001, 0xd65f03c0)
+            worker = vm.scheduler.threads[2]
+            worker.tlv_destructors.extend([(CODE+256, LEFT), (CODE+280, LEFT)])
+            vm.uc.reg_write_batch([(X0, 2), (X0+1, RIGHT), (LR, RETURN)])
+            vm.scheduler.run(vm.stubs['_pthread_join'], RETURN, 1_000_000)
+            self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(RIGHT,8))[0], 13)
+            self.assertEqual(struct.unpack('<I', vm.uc.mem_read(LEFT,4))[0], 7)
+            self.assertEqual(worker.tlv_destructors, [])
 
     def test_join_and_thread_result(self):
         for timed in (False, True):

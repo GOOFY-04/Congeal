@@ -98,6 +98,9 @@ typedef struct {
     uint64_t *arc_return;
     uint64_t inline_stores, inline_dispatches, inline_barriers;
     AttachmentRun *attachment;
+    // Per-thread cache of checked Darwin descriptor / offset / pointer triples.
+    uint64_t *tlv;
+    uint64_t inline_tlv;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -105,10 +108,10 @@ _Static_assert(OPS <= 256, "binding code overflow");
 _Static_assert(sizeof(BindingRun) == 52000, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
-_Static_assert(sizeof(Gate) == 240 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 256 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
-       ARC_OFFER = 256 };
+       ARC_OFFER = 256, TLV = 512 };
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -513,6 +516,21 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
         (gate->arc_return && *gate->arc_return))
         return 0;
     Entry *entry = gate->entries + index;
+    if (entry->kind == TLV) {
+        if (!gate->tlv || !x[0] || x[0] > UINT64_MAX - 23 ||
+            gate->draws->limit || (gate->bindings && gate->bindings->limit) ||
+            (gate->attachment && gate->attachment->child))
+            return 0;
+        // The checked slow path established the thread's block and bounds.
+        // Never trust a changed offset, even inside a previously seen descriptor.
+        uint64_t *slot = gate->tlv + 3 * ((x[0] >> 3) & 63), offset;
+        if (slot[0] != x[0] || !access(uc, x[0] + 16, &offset, 1, 0) || slot[1] != offset)
+            return 0;
+        x[0] = slot[2];
+        ++gate->inline_tlv;
+        ++entry->calls;
+        return 1;
+    }
     if (entry->kind == STORE && store_strong(uc, gate, x[0], x[1], access))
         ++gate->inline_stores;
     else if (entry->kind != SERVICE || !append_binding(uc, gate, index, x, access))

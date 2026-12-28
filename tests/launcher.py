@@ -305,6 +305,36 @@ class SelectorTests(unittest.TestCase):
                       SimpleNamespace(name='__DATA', address=RIGHT, filesz=4096, prot=3)])
         vm.objc = ObjCRegistry(vm)
 
+    def test_length_delimited_shader_string_and_dialog_cancellation(self):
+        from appkit import AppKit
+        vm = self.vm
+        vm.image.binds = {}
+        vm.pools, vm.trace = [], []
+        vm.kit = kit = AppKit(vm)
+        vm.uc.mem_write(RIGHT, b'abc\0defX')
+        ptr = kit.alloc(vm.objc.cls('NSString'))
+        self.assertEqual(kit.message(ptr, 'initWithBytes:length:encoding:', RIGHT, 7, 4), ptr)
+        self.assertEqual(kit.string(ptr), 'abc\0def')
+        label = kit.message(vm.objc.cls('NSTextField'), 'labelWithString:', ptr)
+        alert = kit.alloc(vm.objc.cls('NSAlert'))
+        kit.message(alert, 'setAccessoryView:', label)
+        self.assertEqual(kit.message(alert, 'runModal'), 2**64 - 1001)
+        self.assertNotIn('abc', str(vm.trace))
+
+    def test_number_conversions_and_type_identifiers(self):
+        import corefoundation as cf
+        vm = self.vm
+        vm.pools = []
+        def call(op, a=0, b=0, c=0):
+            return cf.call(vm.extension, op, a, b, c, 0, 0, 0, 0, 0)
+        vm.uc.mem_write(RIGHT, struct.pack('<d', 1024.5))
+        value = call('CFNumberCreate', 0, 6, RIGHT)
+        self.assertEqual(call('CFGetTypeID', value), call('CFNumberGetTypeID'))
+        self.assertEqual(call('CFNumberGetValue', value, 3, RIGHT), 0)
+        self.assertEqual(struct.unpack('<i', vm.uc.mem_read(RIGHT, 4)), (1024,))
+        self.assertEqual(call('CFNumberGetValue', value, 16, RIGHT), 1)
+        self.assertEqual(struct.unpack('<d', vm.uc.mem_read(RIGHT, 8)), (1024.5,))
+
     def test_opaque_layout_resolves_forward_superclasses(self):
         vm = self.vm
         registry = vm.objc
@@ -868,6 +898,42 @@ class DyldTests(unittest.TestCase):
         self.assertEqual(image.ordinals, {4096: 2, 4112: -3, 4104: 1, 4120: -2})
         self.assertEqual(image.addends, {4096: -3, 4112: 0, 4104: 0, 4120: 0})
 
+    def test_optional_slots_do_not_mask_required_uses(self):
+        from image import Image
+        image = self.decode(binds=b'\x11\x41_item\0\x70\x00\x90\x40_item\0\x90\0',
+                            weak=b'\x40_coalesced\0\x70\x10\x90\0',
+                            lazy=b'\x11\x41_lazy\0\x70\x18\x90\0')
+        self.assertEqual(image.weak_imports, {4096, 4120})
+        self.assertEqual(image.ordinals[4112], -3)
+        image.segments = []
+        output = {}
+        memory = SimpleNamespace(mem_write=lambda p, raw: output.update({p: struct.unpack('<Q', raw)[0]}))
+        with self.assertRaisesRegex(NotImplementedError, '_item'):
+            Image.map(image, memory, {'_coalesced': 5})
+        Image.map(image, memory, {'_coalesced': 5}, traps={'_item': 50, '_lazy': 75})
+        self.assertEqual(output, {4096: 0, 4104: 50, 4112: 5, 4120: 0})
+        Image.map(image, memory, {'_item': 91, '_coalesced': 5, '_lazy': 92})
+        self.assertEqual(output, {4096: 91, 4104: 91, 4112: 5, 4120: 92})
+
+    def test_optional_chains_and_slide(self):
+        from image import Image, Segment
+        for fmt, layout, flag in ((1, 'I', 1 << 8), (2, 'Ii', 1 << 8), (3, 'Qq', 1 << 16)):
+            image = Image.__new__(Image)
+            image.raw = struct.pack('<QQ', (1 << 63) | (2 << 51), (1 << 63) | 1)
+            image.style, image.base, image.dylib = 'chained', 0, True
+            image.binds, image.ordinals, image.addends, image.weak_imports = {}, {}, {}, set()
+            image.exports, image.sections, image.rebases, image.symbols, image.initializers = {}, {}, {}, {}, []
+            image.segments = [Segment('__DATA', 0, 4096, 0, 16, 3)]
+            entries = b''.join(struct.pack('<'+layout, i, *([] if fmt == 1 else [0]))
+                               for i in (flag+1, 2))
+            header = struct.pack('<7I', 0, 28, 60, 60+len(entries), 2, fmt, 0)
+            page = struct.pack('<IIIHHQIHH', 1, 8, 24, 4096, 2, 0, 0, 1, 0)
+            image.chains(header+page+entries+b'_name\0')
+            self.assertEqual(image.weak_imports, {0})
+            self.assertEqual(image.ordinals, {0: 1, 8: 2})
+            image.slide(16384)
+            self.assertEqual(image.weak_imports, {16384})
+
     def test_dyld_rejects_invalid_streams(self):
         for payload in (b'\x20\x80', b'\x20\x80'*20, b'\x01', b'\x51', b'\x20\x39\x51',
                         b'\x00\x51', b'\x21\x00', b'\x20\x00\x60\x81\x80\x40'):
@@ -1053,6 +1119,19 @@ class AvailabilityTests(unittest.TestCase):
 
     def call(self, name, *args):
         return self.system.call(name, *args, *([0]*(8-len(args))))
+
+    def test_checked_strings_and_numeric_locale(self):
+        vm = self.vm
+        vm.alloc = lambda n: RIGHT + 1024
+        del vm.bytes
+        vm.uc.mem_write(LEFT, b'abc\0')
+        vm.uc.mem_write(RIGHT, b'def\0')
+        with self.assertRaisesRegex(ValueError, 'checked string'):
+            self.call('__strcat_chk', LEFT, RIGHT, 6)
+        self.assertEqual(vm.cstring(LEFT), b'abc')
+        self.assertEqual(self.call('__strcat_chk', LEFT, RIGHT, 7), LEFT)
+        self.assertEqual(vm.cstring(LEFT), b'abcdef')
+        self.assertEqual(vm.cstring(self.call('nl_langinfo', 50)), b'.')
 
     def test_darwin_availability(self):
         from runner import parser
@@ -2453,6 +2532,36 @@ class EventTests(unittest.TestCase):
 
 
 class BufferTests(unittest.TestCase):
+    def test_opt_in_family_checks_limits_and_required_operations(self):
+        from unittest.mock import Mock
+        lib = SimpleNamespace(rm_device_compute_limit=Mock(return_value=32768),
+                              rm_texture_with_samples=Mock(),
+                              rm_supports_texture_sample_count=Mock(return_value=True))
+        api = MetalABI.__new__(MetalABI)
+        vm = api.vm = SimpleNamespace(metal=SimpleNamespace(lib=lib), extension=SimpleNamespace())
+        self.assertFalse(api.supports_family(1, 1001))
+        vm.extension.experimental_family = 4
+        self.assertFalse(api.supports_family(1, 1004))
+        lib.rm_device_cube_and_quad = Mock(return_value=True)
+        self.assertTrue(all(api.supports_family(1, family) for family in range(1001, 1005)))
+        for family in (0, 1000, 1005, 2001):
+            self.assertFalse(api.supports_family(1, family))
+        lib.rm_device_compute_limit.return_value = 16384
+        self.assertFalse(api.supports_family(1, 1004))
+        vm.extension.experimental_family = 1
+        self.assertTrue(api.supports_family(1, 1001))
+        self.assertFalse(api.supports_family(1, 1002))
+
+    def test_volume_pitch_and_mips(self):
+        from metal_abi import texture_size, transfer_bytes
+        volume = dict(width=4, height=2, depth=8, mipmapLevelCount=4,
+                      pixelFormat=250, textureType=7, arrayLength=1)
+        self.assertEqual(texture_size(volume), 2 * (64 + 8 + 2 + 1))
+        self.assertEqual(transfer_bytes(20, 4, 64, 3, 384), 980)
+        for pitch in (0, 211):
+            with self.assertRaisesRegex(ValueError, 'invalid blit'):
+                transfer_bytes(20, 4, 64, 3, pitch)
+
     def test_aspect_and_sample_layout(self):
         from metal_abi import blit_layout, texture_size
         desc = dict(pixelFormat=260, width=13, height=7, arrayLength=2,

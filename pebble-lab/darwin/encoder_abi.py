@@ -325,7 +325,7 @@ class EncoderABI:
                 or op == 'depthStencilTexture' and not depth_format):
             return 0
         require(pixel in (80, 81), 'drawable requires BGRA8Unorm or BGRA8Unorm_sRGB')
-        require(depth_format in (0, 252, 260), 'unsupported view depth/stencil format')
+        require(depth_format in (0, 250, 252, 260), 'unsupported view depth/stencil format')
         key = info['device'], width, height, pixel, samples, depth_format
         current = self.drawables.get(view)
         if current and current['key'] != key:
@@ -479,7 +479,7 @@ class EncoderABI:
             if not ptr:continue
             tex = vm.handle(ptr, 'MTLTexture')
             require(tex['device'] == state['device'] and tex['usage'] & 4, 'invalid render target')
-            require((slot >= 8) == (tex['pixelFormat'] in (252,260)), 'wrong attachment format')
+            require((slot >= 8) == (tex['pixelFormat'] in (250,252,260)), 'wrong attachment format')
             samples.add(tex.get('sampleCount', 1))
             level, layer = attachment.get('level', 0), attachment.get('slice', 0)
             require(0 <= level < tex.get('mipmapLevelCount', 1), 'invalid attachment level')

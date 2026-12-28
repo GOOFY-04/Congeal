@@ -45,6 +45,8 @@ class Thread:
     specific: dict = field(default_factory=dict)
     tsd: int = 0
     local_blocks: dict = field(default_factory=dict)
+    tlv_destructors: list = field(default_factory=list)
+    finishing: bool = False
     once_stack: list = field(default_factory=list)
     comparisons: list = field(default_factory=list)
     # A cooperative thread can yield between returning a +1 object and its
@@ -52,6 +54,8 @@ class Thread:
     # cell for one slice. Python and translated calls observe the same value.
     _arc_return: object = field(default_factory=ctypes.c_uint64, init=False, repr=False, compare=False)
     service_queue: object = None
+    qos: tuple = (0, 0)
+    thread_name: bytes = b''
 
     @property
     def pending_return(self):
@@ -65,7 +69,8 @@ class Thread:
 class Threads:
     functions = set(
         """
-        pthread_attr_init pthread_attr_destroy pthread_attr_setstacksize
+        pthread_attr_init pthread_attr_destroy pthread_attr_setstacksize pthread_attr_set_qos_class_np
+        pthread_attr_setdetachstate pthread_getname_np pthread_setname_np pthread_main_np
         pthread_create pthread_detach pthread_exit pthread_join pthread_self pthread_threadid_np
         pthread_cond_timedwait pthread_cond_timedwait_relative_np
         pthread_setcancelstate pthread_setcanceltype pthread_cond_init pthread_cond_destroy
@@ -296,21 +301,50 @@ class Threads:
             return 0
         if name.startswith('pthread_rwlock_'):
             return self._rwlock(name[15:], a, b)
+        if name == 'pthread_main_np':
+            return int(t is self.main)
+        if name == 'pthread_setname_np':
+            label = vm.cstring(a) if a else b''
+            if len(label) >= 64:
+                return 34
+            t.thread_name = label
+            return 0
+        if name == 'pthread_getname_np':
+            target = self.threads.get(a)
+            if not target:
+                return 3
+            if len(target.thread_name) >= c:
+                return 34
+            vm.uc.mem_write(b, target.thread_name + b'\0')
+            return 0
         if name == 'pthread_attr_init':
-            self.attrs[a] = 512 << 10
+            self.attrs[a] = dict(size=512 << 10, qos=(0, 0), detached=False)
+        elif name == 'pthread_attr_set_qos_class_np':
+            # QoS is a hint. Keep it on the virtual thread without changing host priorities.
+            level, relative = b & 0xffffffff, ctypes.c_int32(c).value
+            if a not in self.attrs or level not in (0x09, 0x11, 0x15, 0x19, 0x21) or not -15 <= relative <= 0:
+                return 22
+            self.attrs[a]['qos'] = level, relative
+        elif name == 'pthread_attr_setdetachstate':
+            if a not in self.attrs or b not in (1, 2):
+                return 22
+            self.attrs[a]['detached'] = b == 2
         elif name == 'pthread_attr_setstacksize':
             if a not in self.attrs or b < 16384 or b > 8 << 20:
                 return 22
-            self.attrs[a] = (b + 16383) & -16384
+            self.attrs[a]['size'] = (b + 16383) & -16384
         elif name == 'pthread_attr_destroy':
             if self.attrs.pop(a, None) is None:
                 return 22
         elif name == 'pthread_create':
             if b and b not in self.attrs:
                 return 22
-            thread = self.start(c, d, self.attrs.get(b, 512 << 10))
+            thread = self.start(c, d, self.attrs[b]['size'] if b else 512 << 10)
             if thread is None:
                 return 35
+            if b:
+                thread.qos = self.attrs[b]['qos']
+                thread.detached = self.attrs[b]['detached']
             vm.abi.put(a, 'Q', thread.ident)
             self.pause()
         elif name in ('pthread_detach', 'pthread_join'):
@@ -559,7 +593,8 @@ class Threads:
             if not self.yielded and pc == stop:
                 if t is self.main:
                     return
-                t.result = uc.reg_read(X0)
+                if not t.finishing:
+                    t.result = uc.reg_read(X0)
                 t.exited = True
             elif not self.yielded and not quantum and not self.reslice:
                 # A preview tick, like a progress tick, may interrupt a single
@@ -567,6 +602,15 @@ class Threads:
                 if self.vm.timed_slices and end < deadline:
                     continue
                 raise RuntimeError('guest execution timeout')
+            if t.exited and t.tlv_destructors:
+                # Run on the exiting thread, with its own TLS and stack. A
+                # destructor may yield or register another destructor.
+                t.exited = False
+                t.finishing = True
+                pc, arg = t.tlv_destructors.pop()
+                uc.reg_write(X0, arg)
+                uc.reg_write(LR, stop)
+                continue
             if t.exited:
                 self._reap(t)
             else:

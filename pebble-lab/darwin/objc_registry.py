@@ -53,17 +53,17 @@ class ObjCRegistry:
     # Only classes supported in the bridge or needed as concrete superclasses
     # are imported. A class binding does not imply all its selectors work.
     bridged = frozenset("""
-        NSObject _TtCs12_SwiftObject MTKView NSString NSData MTLRenderPipelineDescriptor
+        NSObject _TtCs12_SwiftObject MTKView NSOpenGLView NSString NSData MTLRenderPipelineDescriptor
         MTLDepthStencilDescriptor MTLStencilDescriptor MTLSamplerDescriptor MTLVertexDescriptor
-        MTLRenderPassDescriptor MTLTextureDescriptor NSApplication NSMenu NSMenuItem NSWindow
+        MTLRenderPassDescriptor MTLTextureDescriptor NSApplication NSMenu NSMenuItem NSWindow NSAlert NSTextField NSButton
         NSProcessInfo NSNotification NSLock NSBundle NSDictionary NSArray NSNumber
-        NSSet NSMutableSet
+        NSSet NSMutableSet NSTrackingArea NSAttributedString NSMutableAttributedString
         NSAutoreleasePool AVAudioEngine NSFileManager NSURL OS_dispatch_queue OS_dispatch_data NSError NSDate
         NSURLRequest NSMutableURLRequest NSURLConnection NSMutableData
         NSRunLoop NSDateFormatter NSRegularExpression NSTextCheckingResult
         AVAudioOutputNode AVAudioMixerNode AVAudioFormat AVAudioSourceNode
         NSJSONSerialization NSEvent NSCursor NSNull
-        NSRunningApplication NSScreen NSView NSNotificationCenter CAMetalLayer NSColor NSColorSpace
+        NSRunningApplication NSScreen NSWorkspace NSLocale NSView GCController NSNotificationCenter NSDistributedNotificationCenter CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions MTLComputePipelineDescriptor MTLHeapDescriptor NSBitmapImageRep NSImage
         MTLStageInputOutputDescriptor MTLFunctionConstantValues MTLFunctionConstant MTLFunctionDescriptor
         MTLComputePipelineReflection MTLRenderPipelineReflection MTLBinding
@@ -75,14 +75,17 @@ class ObjCRegistry:
     parents = {
         'NSObject': None,
         'NSMutableSet': 'NSSet',
+        'NSMutableAttributedString': 'NSAttributedString',
         'NSMutableURLRequest': 'NSURLRequest',
         'NSMutableData': 'NSData',
         '_TtCs12_SwiftObject': None,
         'NSResponder': 'NSObject',
         'NSView': 'NSResponder',
+        'NSOpenGLView': 'NSView',
         'MTKView': 'NSView',
         'NSApplication': 'NSResponder',
         'NSWindow': 'NSResponder',
+        'NSDistributedNotificationCenter': 'NSNotificationCenter',
         'NSValue': 'NSObject',
         'NSNumber': 'NSValue',
     }
@@ -375,6 +378,11 @@ class ObjCRegistry:
         if kind == 'Class' and value == 'MTLTextureDescriptor':
             from metal_abi import TEX_2D, TEX_CUBE
             return int(name in ('alloc', 'allocWithZone:', 'new', TEX_2D, TEX_CUBE))
+        if kind and self.inherits(kind, 'NSWindow') and name == 'setTabbingMode:':
+            return 1
+        if kind == 'Class' and value == 'GCController':
+            return int(name in ('class', 'controllers', 'current', 'setShouldMonitorBackgroundEvents:',
+                                'shouldMonitorBackgroundEvents'))
         if kind == 'Class' and value == 'CAMetalLayer':
             return int(name in ('alloc', 'layer'))
         if kind == 'CAMetalLayer':
@@ -483,7 +491,25 @@ class ObjCRegistry:
         obj = self.vm.objects.get(receiver)
         if not obj or not isinstance(obj[1], dict):
             return
-        if obj[0] != 'CAMetalLayer' and not any(r.name == 'MTKView' for r in self.hierarchy(self.cls(obj[0]))):
+        kind, values, _ = obj
+        hierarchy = {r.name for r in self.hierarchy(self.cls(kind))} | {kind}
+        keys = ()
+        if 'NSView' in hierarchy:
+            for area in values.pop('trackingAreas', ()):
+                self.vm.ref(area, -1)
+            keys = ('layer',)
+        if 'NSWindow' in hierarchy:
+            view = self.vm.objects.get(values.get('contentView', 0))
+            if view and isinstance(view[1], dict) and view[1].get('window') == receiver:
+                view[1]['window'] = 0
+            keys = ('contentView', 'colorSpace', 'backgroundColor')
+        if 'CAMetalLayer' in hierarchy:
+            keys = ('backgroundColor', 'colorspace')
+        for key in keys:
+            ptr = values.pop(key, 0)
+            if ptr:
+                self.vm.ref(ptr, -1)
+        if not hierarchy.intersection(('CAMetalLayer', 'MTKView')):
             return
         encoder = getattr(self.vm, 'encoder', None)
         if encoder and receiver in encoder.drawables:
