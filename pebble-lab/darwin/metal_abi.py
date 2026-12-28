@@ -1066,7 +1066,7 @@ class MetalABI:
         row,_,_=layout(desc['pixelFormat'],w,h)
         return self._region(texture, (0, 0, 0, w, h, 1), 0, 0, row, False, layer)
 
-    def blit_readback(self, texture, layer=0, *, reuse=False, executor=None, defer_copy=False):
+    def blit_readback(self, texture, layer=0, *, reuse=False, executor=None, defer_copy=False, queue=None):
         """A host verification transfer, independent of the guest's replaceRegion."""
         vm = self.vm
         desc = vm.handle(texture, 'MTLTexture')
@@ -1083,7 +1083,7 @@ class MetalABI:
             r.args[10] = layer
 
         raw = self._download(device, n, encode, drawable=desc['device'] if reuse else None,
-                             row=row, pitch=pitch, executor=executor, defer_copy=defer_copy)
+                             row=row, pitch=pitch, executor=executor, defer_copy=defer_copy, queue=queue)
         if executor is not None or defer_copy:
             return None
         vm.trace.append('GPU texture download completed %dx%d' % (w, h))
@@ -1121,49 +1121,51 @@ class MetalABI:
             self.blit_status = 4
             return raw, elapsed
 
-    def _download(self, device, n, encode, *, drawable=None, row=0, pitch=0, executor=None, defer_copy=False):
+    def _download(self, device, n, encode, *, drawable=None, row=0, pitch=0, executor=None,
+                  defer_copy=False, queue=None):
         vm, lib = self.vm, self.lib
         if getattr(self, '_transfer', None) is not None:
             vm.encoder.finish_present()
         require(not defer_copy or executor is None, 'ambiguous readback mode')
         deferred = executor is not None or defer_copy
         require(not deferred or drawable is not None, 'only a drawable may use deferred readback')
+        require(queue is None or (deferred and queue), 'invalid drawable queue')
         self.blit_status = None
-        # Keep one same-size host transfer slot for regularly presented
-        # drawables. The queue and destination own their device context.
-        # Key by the guest token too, in case a device address is recycled.
+        # Cache a private queue only for standalone transfers. A borrowed
+        # guest handle may be retired or replaced between two presentations.
+        # The command retains its queue internally through completion.
         cache = drawable is not None and 0 < n <= 16 << 20
-        key = drawable, device, n
+        key = drawable, device, n, queue is None
         if cache and self._readback is not None and self._readback[0] != key:
             self._release_readback()
         reuse = cache and self._readback is not None
         if reuse:
-            _, queue, dst, resources = self._readback
+            _, private, dst, resources = self._readback
             self._readback = None
         else:
             resources = ExitStack()
         with resources as cleanup:
             if not reuse:
-                queue = vm.metal.checked(lib.rm_object(device, 1, 64))
-                cleanup.callback(vm.metal.destroy, queue)
+                private = None
+                if queue is None:
+                    private = vm.metal.checked(lib.rm_object(device, 1, 64))
+                    cleanup.callback(vm.metal.destroy, private)
                 dst = vm.metal.checked(lib.rm_buffer(device, n, 0, None))
                 cleanup.callback(vm.metal.destroy, dst)
-            # Submit here to order the blit after rendering. The guest has no
-            # references to the private buffer, queue or command. The slot
-            # remains unavailable until the immutable copy is complete.
+            # Keep the private destination out of circulation until the
+            # immutable copy completes, including on the worker path.
             records = (Record * 3)()
             records[0].op, records[2].op = 1, 4
             encode(records[1], dst)
-            cmd = vm.metal.checked(lib.rm_record(queue, records, len(records)))
+            cmd = vm.metal.checked(lib.rm_record(private if queue is None else queue, records, len(records)))
             try:
                 vm.metal.checked(commit_for_wait(lib, cmd))
                 args = (vm.metal, lib, cmd, dst, n, row, pitch)
                 if deferred:
                     try:
-                        # The runtime has one physical queue. Require the blit
-                        # to reach vkQueueSubmit before another commit can
-                        # enqueue a write to the same drawable.
-                        vm.metal.checked(lib.rm_wait(cmd, True))
+                        # FIFO commit order on the producer queue fences reuse.
+                        # Scheduled status alone does not guarantee submission
+                        # to Vulkan. A different queue needs a completion wait.
                         # For a scheduled present, leave the host copy for
                         # the next commit. ctypes holds the GIL during the
                         # copy, so doing it earlier can stall guest recording.
@@ -1172,7 +1174,7 @@ class MetalABI:
                     except BaseException:
                         vm.metal.checked(lib.rm_wait(cmd, False))
                         raise
-                    self._transfer = receive, cmd, cache, (key, queue, dst, cleanup.pop_all())
+                    self._transfer = receive, cmd, cache, (key, private, dst, cleanup.pop_all())
                     return None
                 raw, _ = _copy_download(*args)
                 self.blit_status = 4
@@ -1180,7 +1182,7 @@ class MetalABI:
                 if getattr(self, '_transfer', None) is None:
                     vm.metal.destroy(cmd)
             if cache:
-                self._readback = key, queue, dst, cleanup.pop_all()
+                self._readback = key, private, dst, cleanup.pop_all()
             return raw
 
     def _copy_textures(self, cmd, state, op, args):

@@ -51,7 +51,7 @@ class Readback(unittest.TestCase):
                 self.assertIsNone(abi._readback)
                 self.assertIsNone(abi.blit_status)
                 self.assertFalse(destroyed)
-                self.assertEqual(log, [(3, True, True), (3, False, False)])
+                self.assertEqual(log, [(3, False, False)])
             finally:
                 release.set()
             first, elapsed = abi.finish_download()
@@ -81,18 +81,34 @@ class Readback(unittest.TestCase):
         abi.lib.rm_status = lambda cmd: 4
         self.assertIsNone(abi._download(70, 8, encode, drawable=2, row=2, pitch=4, defer_copy=True))
         cmd = issued[-1]
-        self.assertEqual(log[start:], [(cmd, True, True)])
+        self.assertEqual(log[start:], [])
         self.assertIsNone(abi.blit_status)
         data[0] = b'Y'
         frame, elapsed = abi.finish_download()
         data[0] = b'Z'
         self.assertEqual(frame, b'Ybcd')
         self.assertGreater(elapsed, 0)
-        self.assertEqual(log[start:], [(cmd, True, True), (cmd, False, True)])
+        self.assertEqual(log[start:], [(cmd, False, True)])
         with self.assertRaisesRegex(ValueError, 'ambiguous'):
             abi._download(70, 8, encode, drawable=2, executor=worker, defer_copy=True)
         with self.assertRaisesRegex(ValueError, 'only a drawable'):
             abi._download(70, 8, encode, defer_copy=True)
+        abi._release_readback()
+        self.assertCountEqual(issued, destroyed)
+
+        # A staging buffer may outlive both producer queues. Never keep,
+        # destroy, or accidentally reuse the first borrowed queue handle.
+        queues = []
+        abi.lib.rm_record = lambda q, *args: queues.append(q) or make()
+        start = len(issued)
+        for q in (77, 78):
+            abi._download(70, 8, encode, drawable=2, row=2, pitch=4, defer_copy=True, queue=q)
+            self.assertEqual(abi.finish_download()[0], b'Zbcd')
+        self.assertEqual(queues, [77, 78])
+        self.assertEqual(len(issued) - start, 3)
+        self.assertIsNone(abi._readback[1])
+        with self.assertRaisesRegex(ValueError, 'invalid drawable queue'):
+            abi._download(70, 8, encode, drawable=2, defer_copy=True, queue=0)
         abi._release_readback()
         self.assertCountEqual(issued, destroyed)
 
@@ -187,6 +203,46 @@ class Scheduled(unittest.TestCase):
             self.assertEqual(log[-1], ('release', COMPLETE))
             self.assertEqual(vm.uc.reg_read(PC), RETURN)
 
+    def test_clock_interrupt_resumes_the_exact_instruction_with_pending_arc(self):
+        from slice_clock import SliceClock
+        from runtime import X0
+        for native in (False, True):
+            with self.subTest(native=native):
+                vm, state, log = prepared(native)
+                uc, main = vm.uc, vm.scheduler.main
+                stack = uc.reg_read(SP)
+                uc.mem_write(stack - 128, b'P' * 128)
+                # Commit, enter a leaf loop, count exactly 9,000 iterations,
+                # and return without another import. The native block timer
+                # expires after 4,096 blocks even on a fast host.
+                vm.code(640, 0xD2800000 | COMMAND << 5, 0xD2800001 | COMMIT << 5,
+                        0xD63F02C0, 0xD2800000 | 9000 << 5, 0xD2800001,
+                        0x91000421, 0xF1000400, 0x54FFFFC1, 0xD65F0300)
+                uc.reg_write_batch([(X0+22, vm.stubs['_objc_msgSend']), (X0+24, RETURN)])
+                clock = SliceClock(uc)
+                stops = []
+
+                def run(cpu, pc, stop, us):
+                    clock.run(cpu, pc, stop, 0 if not stops else us)
+                    stops.append(cpu.reg_read(PC))
+                    if len(stops) == 1:
+                        self.assertEqual(stops[0], CODE + 660)
+                        self.assertEqual(state['status'], 3)
+                        self.assertIsNotNone(vm.pending_graphics)
+                        self.assertFalse(vm.callbacks.metal_stack)
+                        main.pending_return = PIPELINE
+
+                vm.scheduler.clock = SimpleNamespace(run=run)
+                vm.scheduler.run(CODE + 640, RETURN, 60_000_000)
+                self.assertEqual(stops, [CODE + 660, RETURN])
+                self.assertEqual(uc.reg_read_batch([X0, X0 + 1, SP]), (0, 9000, stack))
+                self.assertEqual(uc.mem_read(stack-128, 128), b'P'*128)
+                self.assertEqual(main.pending_return, PIPELINE)
+                self.assertEqual(state['status'], 4)
+                self.assertEqual(vm.encoder.deferred_commands, 1)
+                self.assertEqual(log.count(('release', COMPLETE)), 1)
+                self.assertIsNone(vm.pending_graphics)
+
     def test_completion_failure_is_not_published(self):
         vm, state, log = prepared(True)
         vm.metal_abi.lib.rm_status = lambda cmd: 5 if ('completed', cmd) in log else 3
@@ -205,6 +261,7 @@ class Scheduled(unittest.TestCase):
             enc = vm.encoder
             state.update(scheduled=[], completed=[])
             enc._presenting = ({}, None)
+            enc._present_queue = enc.queues.queues[QUEUE]
             vm.metal_abi.lib.rm_commit_unobserved = lambda cb: log.append(('commit', cb)) or True
             def copy():
                 self.assertEqual(enc.submissions, 0)
@@ -221,6 +278,21 @@ class Scheduled(unittest.TestCase):
             self.assertEqual(log[:4], [('commit', 17), ('copy', 17), ('completed', 17), ('drop', 17)])
             self.assertEqual(enc.readback_after_submit, int(not failure))
             self.assertEqual(enc.submissions, int(not failure))
+
+    def test_private_or_recycled_queue_joins_before_commit(self):
+        for previous in (None, Queue(64, handle=21, active=1)):
+            vm, state, log = prepared(True)
+            enc = vm.encoder
+            state.update(scheduled=[], completed=[])
+            enc._presenting = ({}, None)
+            enc._present_queue = previous
+            vm.metal_abi.finish_download = lambda: (b'pixels', 123)
+            enc._publish_present = lambda *args: log.append('published')
+            vm.metal_abi.lib.rm_commit_unobserved = lambda cb: log.append('commit') or True
+            enc._submit(COMMAND, state)
+            self.assertEqual(log[:2], ['published', 'commit'])
+            self.assertIsNone(enc._present_queue)
+            self.assertEqual(enc.readback_after_submit, 0)
 
     def test_teardown_drains_both_handles_even_when_wait_fails(self):
         vm, _, log = prepared(True)

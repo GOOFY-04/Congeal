@@ -151,6 +151,7 @@ class EncoderABI:
         self.readback_copy_ns = self.readback_wait_ns = self.readback_frames = 0
         self.readback_after_submit = 0
         self._presenting = None
+        self._present_queue = None
         self.overlap_present = False
         self.deferred_commands = self.deferred_ns = self.deferred_wait_ns = 0
         self.pack_ns = self.record_ns = self.commit_ns = self.wait_ns = 0
@@ -187,6 +188,7 @@ class EncoderABI:
             cleanup.callback(self._release_resources)
             if self._presenting is not None:
                 self._presenting = None
+                self._present_queue = None
                 cleanup.callback(self.vm.metal_abi.finish_download)
             pending = getattr(self.vm, 'pending_graphics', None)
             if pending is not None:
@@ -1115,6 +1117,11 @@ class EncoderABI:
         # A command buffer may carry completion handlers and no encoders.
         require(not state['status'] and not state['encoder'], 'invalid render commit')
         require(not state.get('commandDebugDepth'), 'unclosed command debug group')
+        # A later write cannot overtake a pending blit on the same logical
+        # queue. Drain before any other queue, including recycled guest IDs.
+        if self._presenting is not None and (self._present_queue is None or
+                self.queues.queues.get(state['commandQueue']) is not self._present_queue):
+            self.finish_present()
         for ptr, obj in self.borrowed.get(cmd, {}).items():
             require(vm.objects.get(ptr) is obj, 'unretained Metal resource released before commit')
         event_values = self._event_values(state)
@@ -1312,11 +1319,16 @@ class EncoderABI:
         scheduled = state['status'] == 3 and pending is not None and pending.state is state
         require((state['status']==4 or scheduled) and target in state['targets'] and not state.get('displayed'),
                 'drawable is not a completed target')
+        deferred = self.overlap_present or self.readback_executor is not None
+        queue = self.queues.queues.get(state.get('commandQueue')) if deferred else None
+        if queue is not None and (not queue.handle or queue.limit < 2):
+            queue = None
+        require(not scheduled or queue is not None, 'scheduled drawable needs its producer queue')
         state['displayed']=True
         desc = vm.handle(target, 'MTLTexture')
         start = time.perf_counter_ns()
         raw = vm.metal_abi.blit_readback(target, reuse=True, executor=self.readback_executor,
-                                         defer_copy=self.overlap_present)
+                                         defer_copy=self.overlap_present, queue=queue.handle if queue else None)
         self.readback_ns += time.perf_counter_ns() - start
         passes = []
         previous = None
@@ -1329,8 +1341,9 @@ class EncoderABI:
                      presented=self.presented + 1, passes=passes,
                      clearColor=self._target_clear(records, vm.metal_abi.textures[target]))
         view = display.get('view', 0)
-        if self.overlap_present or self.readback_executor is not None:
+        if deferred:
             self._presenting = frame, view
+            self._present_queue = queue
         else:
             self._publish_present(frame, view, raw)
         return 0
@@ -1341,6 +1354,7 @@ class EncoderABI:
         require(not getattr(self.vm, 'pending_graphics', None), 'unfinished drawable command')
         frame, view = self._presenting
         self._presenting = None
+        self._present_queue = None
         started = time.perf_counter_ns()
         raw, elapsed = self.vm.metal_abi.finish_download()
         waited = time.perf_counter_ns() - started
@@ -1553,7 +1567,7 @@ class EncoderABI:
             if op in COMMAND_TIMES:
                 times = value.get('times', (0, 0, 0, 0))
                 return self.vm.kit._return_doubles(times[COMMAND_TIMES.index(op)] * 1e-9)
-            if op in ('waitUntilScheduled', 'waitUntilCompleted'):
+            if op == 'waitUntilCompleted':
                 require(value['status'] == 4, 'GPU command incomplete')
                 return 0
             if op == 'status':

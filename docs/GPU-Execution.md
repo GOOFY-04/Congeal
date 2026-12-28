@@ -57,16 +57,32 @@ trailing guard with a CPU reference and inspect which module the GPU ran.
 The tests cover direct thread counts, whole groups, indirect arguments,
 ragged groups, one- and three-dimensional grids and observable partitions.
 
+In a separate instrumented GravityMark diagnostic on the RTX 4060 Laptop GPU,
+five choices alternated in shuffled blocks followed by the reverse order.
+After 30 warm-up frames each policy had 160 frames. The mean interval for
+a 1920 × 1080 compute dispatch was 1.617 ms with dynamic tiles and 1.472 ms
+with the 8 × 32 choice. These intervals include dependencies and probe costs.
+The [full runs](Launcher.md#scheduled-presentation-and-readback) use the guarded
+selection above and regular Vulkan batch timestamps.
+
 ## Scheduling and drawable readback
 
 The offscreen GravityMark launcher keeps synchronous execution by default.
-Add `-ParallelReadback` to submit the drawable blit to the same physical
-Vulkan queue after rendering and move its completion wait and immutable
-copy to one worker. Only one staging slot may be outstanding. The guest
+Add `-ParallelReadback` to move the completion wait and immutable host
+copy of a drawable blit to one worker. Only one staging slot may be outstanding. The guest
 thread reclaims it before reuse and publishes the previous frame before the
 next submission's completion counters advance. The first scene frame stays
 synchronous. `-ParallelValidation` independently checks one immutable frame
 at a time with the native pixel observer.
+
+Both modes enqueue the blit on the producer's logical Metal queue when it
+has room for at least two commands. This orders render, copy and subsequent
+writes even if the submit thread groups several commands. Scheduled status
+can precede Vulkan submission. A different queue or a private transfer for a
+completed producer requires a join before the next commit. Only the private
+staging buffer is reused across borrowed queues. Run
+`python -I -B tests/drawable_queue.py --backend <dll> --gpu 4060` with the
+guest dependencies installed to check both modes under queue pressure.
 
 `-OverlapPresent` also overlaps one readback, and takes precedence if
 both switches are set. It submits the blit in queue order and delays the
@@ -74,8 +90,8 @@ host copy until just after the next commit, while that GPU work is in flight.
 An earlier observer boundary or shutdown drains the transfer as needed.
 The copy runs on the submitting thread to avoid contending for the Python
 interpreter lock during command recording. The ARM64 guest can prepare the
-next command once one eligible render command reaches scheduled status. The queue slot and retained references stay live. The
-runtime runs scheduled handlers on the submitting thread, waits for actual
+next command once one eligible render command reaches scheduled status. The queue slot and retained references stay
+live. The runtime runs scheduled handlers on the submitting thread, waits for actual
 completion before reporting success, then invokes completion handlers once.
 A suspended import resumes before its first side effect. A timer interruption
 preserves the complete CPU context, the Darwin red zone and the pending ARC
