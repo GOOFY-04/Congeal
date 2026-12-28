@@ -791,7 +791,9 @@ class Darwin:
                 return 0
             if name=='bzero':
                 self.copy_memory(a,0,b,True)
-                return 0
+                # Darwin callers can tail-call bzero from a zeroing allocator.
+                # Preserve x0 like the short ARM64 fill, including large ranges.
+                return a
             if self.foundation and name in self.foundation.functions:
                 v=self.foundation.call(name,a,b,c,d,*rest)
                 if v is not NotImplemented:return v

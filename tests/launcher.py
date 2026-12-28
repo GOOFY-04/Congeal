@@ -1592,8 +1592,7 @@ class MemoryTests(unittest.TestCase):
                 vm.uc.reg_write_batch([(X0, addr), (X0+1, arg), (X0+2, n), (LR, RETURN)])
                 vm.uc.emu_start(vm.stubs['_'+name], RETURN)
                 self.assertEqual(vm.uc.reg_read(PC), RETURN)
-                if name != 'bzero':
-                    self.assertEqual(vm.uc.reg_read(X0), addr)
+                self.assertEqual(vm.uc.reg_read(X0), addr)
             raw = bytes(range(256))*32
             for n in [0, 1, 7, 15, 16, 17, 31, 32, 65, 255, 4095, 4096, 4097]:
                 for dest, src in [(0, 3), (3, 0), (7, 7)]:
@@ -1611,6 +1610,7 @@ class MemoryTests(unittest.TestCase):
                 self.assertEqual(bytes(vm.uc.mem_read(RIGHT,8192)), raw[:8192-n]+bytes(n))
             self.assertEqual(vm.events['memcpy'], 1)
             self.assertEqual(vm.events['memmove'], 3)
+            self.assertEqual(vm.events['bzero'], 1)
 
 
 class AvailabilityTests(unittest.TestCase):
