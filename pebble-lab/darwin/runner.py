@@ -559,9 +559,14 @@ class Launcher:
             vm.metal_abi.buffer_handle_limit = options.buffer_handles
             vm.metal_abi.heap_limit = 1 << 30
             vm.metal_abi.inherit_linear_storage = options.inherit_linear_storage
+            finish_capture = None
             if not parent and getattr(options, 'capture_frames', None):
-                vm.encoder.on_present = frame_capture(options.capture_frames, options.capture_at, record,
-                                                      started=start)
+                if getattr(options, 'capture_last', 0):
+                    vm.encoder.on_present, finish_capture = tail_capture(
+                        options.capture_frames, options.capture_last, record, started=start)
+                else:
+                    vm.encoder.on_present = frame_capture(options.capture_frames, options.capture_at, record,
+                                                          started=start)
             limit = 0 if parent else getattr(options, 'stop_after_present', 0)
             if limit:
                 vm.encoder.on_present = limit_presentations(vm, limit, vm.encoder.on_present)
@@ -595,6 +600,8 @@ class Launcher:
             if hasattr(system, 'drawable_preview') and code == 0:
                 require(record['swapchain']['frames'] == vm.encoder.presented > 0,
                         'no completed Vulkan presentations')
+            if not parent and finish_capture:
+                finish_capture()
             if not parent and not limited and code == 0 and getattr(options, 'export_png', None):
                 guest_path, output = options.export_png
                 record['exportedPNG'] = export_png(system, guest_path, output)
@@ -747,6 +754,36 @@ def limit_presentations(vm, limit, capture):
             vm.extension.threads.present_limit_reached = True
             vm.uc.emu_stop()
     return observe
+
+
+def tail_capture(folder, count, info, *, started=None):
+    """Retain the last completed drawables for applications with variable frame counts."""
+    from collections import deque
+    require(1 <= count <= 32, 'invalid capture tail length')
+    tail = deque()
+    total = 0
+
+    def remember(frame, raw):
+        nonlocal total
+        w, h = frame['width'], frame['height']
+        require(raw is not None and len(raw) == w*h*4 and 0 < w <= 8192 and 0 < h <= 8192,
+                'frame capture needs BGRA8 pixels')
+        if len(tail) == count:
+            total -= len(tail.popleft()[1])
+        total += len(raw)
+        require(total <= 256 << 20, 'frame capture budget exceeded')
+        stamp = None if started is None else round(time.monotonic()-started, 6)
+        tail.append((dict(presented=frame['presented'], width=w, height=h), bytes(raw), stamp))
+
+    def finish():
+        save = frame_capture(folder, [item[0]['presented'] for item in tail], info)
+        while tail:
+            frame, raw, stamp = tail.popleft()
+            save(frame, raw)
+            if stamp is not None:
+                info['capturedFrames'][-1]['elapsedSeconds'] = stamp
+
+    return remember, finish
 
 
 def frame_capture(folder, numbers, info, *, started=None):
@@ -923,6 +960,8 @@ def parser():
                            help='save selected guest presentations to a new local directory')
             c.add_argument('--capture-at', type=int, action='append', default=[], metavar='PRESENT',
                            help='one-based presentation to capture, repeat up to 32 times')
+            c.add_argument('--capture-last', type=int, default=0, metavar='N',
+                           help='save the last N presentations at exit, up to 32 without --swapchain')
             c.add_argument('--export-png', nargs=2, metavar=('GUEST', 'OUTPUT'),
                            help='copy one guest /tmp/*.png after successful exit to a new Windows PNG')
             c.add_argument('--frame', type=Path, help='save the last presented frame to a PNG')
@@ -1021,8 +1060,10 @@ def main(argv=None, *, observer=None):
         if opts.capture_readbacks is not None:
             opts.digest_transfers = True
             require(opts.report is not None, 'readback capture needs a JSON report')
-        require(bool(opts.capture_frames) == bool(opts.capture_at),
-                'supply --capture-frames and --capture-at together')
+        require(0 <= opts.capture_last <= 32 and not (opts.capture_last and (opts.capture_at or opts.swapchain)),
+                'capture last 1 to 32 presentations without --capture-at or --swapchain')
+        require(bool(opts.capture_frames) == bool(opts.capture_at or opts.capture_last),
+                'supply --capture-frames with --capture-at or --capture-last')
         require(len(opts.capture_at) == len(set(opts.capture_at)) <= 32 and
                 all(1 <= n <= 999999 for n in opts.capture_at), 'invalid presentation selection')
         exported = None

@@ -338,6 +338,32 @@ class FrameCaptureTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 frame_capture(folder, [1], {})
 
+    def test_capture_tail_keeps_only_final_completed_pixels_and_original_times(self):
+        from runner import tail_capture
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            folder, info = Path(tmp)/'frames', {}
+            remember, finish = tail_capture(folder, 2, info, started=10.)
+            pixel = bytearray(4)
+            meta = dict(width=1, height=1)
+            with patch('runner.time.monotonic', side_effect=(11., 12., 13.)):
+                for n in (1, 2, 3):
+                    pixel[0] = n
+                    meta['presented'] = n
+                    remember(meta, pixel)
+            pixel[0] = 0
+            self.assertFalse(folder.exists())
+            finish()
+            self.assertEqual([r['present'] for r in info['capturedFrames']], [2, 3])
+            self.assertEqual([r['elapsedSeconds'] for r in info['capturedFrames']], [2., 3.])
+            self.assertEqual([r['sha256'] for r in info['capturedFrames']],
+                             [hashlib.sha256(bytes([i, 0, 0, 0])).hexdigest() for i in (2, 3)])
+            self.assertFalse((folder/'frame-000001.png').exists())
+            with self.assertRaises(ValueError):
+                tail_capture(folder, 33, {})
+            with self.assertRaises(ValueError):
+                remember(meta, None)
+
     def test_frame_timestamps_are_relative_and_sample_before_save(self):
         from runner import frame_capture
         from unittest.mock import patch
