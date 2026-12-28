@@ -520,6 +520,48 @@ class GuestServices(unittest.TestCase):
         else:
             self.assertEqual(system.jit_fallbacks, 4)
 
+    def test_large_mount_is_bounded_and_stays_read_only_after_partial_unmap(self):
+        # Exercise the real slow path with a small fixture.
+        from pathlib import Path
+        import tempfile
+        system, call, unit = self.proc, self.invoke, 16384
+        system.single_map_limit = unit
+        system.map_limit = 3*unit
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve()/'model'
+            path.write_bytes(bytes(unit) + b'a'*unit + b'b'*unit + b'c'*unit)
+            with path.open('rb') as stream:
+                system.fds[4] = stream
+                stream.seek(33)
+                self.assertEqual(call('mmap', 0, 3*unit, 1, 1, 4, unit), -1)
+                system.readonly['/model'] = path
+                for prot, flags, fd, offset in [(3, 1, 4, unit), (5, 2, 4, 0), (1, 1, 4, unit+1),
+                                                (1, 1, 5, 0), (1, 0x1002, 4, 0), (1, 2, 4, -1)]:
+                    self.assertEqual(call('mmap', 0, 3*unit, prot, flags, fd, offset), -1)
+                self.assertEqual(call('mmap', 0, 3*unit+1, 1, 2, 4, 0), -1)
+                self.assertEqual(system.map_live, 0)
+                self.assertEqual(stream.tell(), 33)
+                from unittest.mock import patch
+                with patch.object(stream, 'read', return_value=b'short'):
+                    self.assertEqual(call('mmap', 0, 3*unit, 1, 1, 4, unit), -1)
+                    self.assertEqual(system.map_live, 0)
+                    self.assertFalse(system.large_file_maps)
+                    self.assertEqual(self.vm.page, 0x500000000)
+                    self.assertEqual(stream.tell(), 33)
+                for flags in (1, 2):
+                    ptr = call('mmap', 0, 3*unit, 1, flags, 4, unit)
+                    self.assertEqual(ptr, 0x500000000)
+                    self.assertEqual(stream.tell(), 33)
+                    self.assertEqual(self.vm.uc.mem_read(ptr, 3*unit), b'a'*unit + b'b'*unit + b'c'*unit)
+                    self.assertEqual(call('mmap', 0, 1, 1, 1, 4, 0), -1)
+                    self.assertEqual(call('mprotect', ptr, unit*3, 3), -1)
+                    self.assertEqual(call('munmap', ptr+unit, unit), 0)
+                    for side in (ptr, ptr+2*unit):
+                        self.assertEqual(call('mprotect', side, unit, 2), -1)
+                        self.assertEqual(call('munmap', side, unit), 0)
+                    self.assertFalse(system.large_file_maps)
+                    self.assertEqual(system.map_live, 0)
+
     def test_arm64_guest_jit_requires_opt_in_and_switches_permissions(self):
         vm, system, call = self.vm, self.proc, self.invoke
         self.assertEqual(call('mmap', 0, 49152, 7, 0x1802, -1), -1)

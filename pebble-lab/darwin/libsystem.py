@@ -159,6 +159,7 @@ class FreeSpans:
 
 
 class LibSystem:
+    single_map_limit = 512 << 20
     functions = (
         set(
             """
@@ -243,6 +244,7 @@ class LibSystem:
         self.fd_flags = {}
         self.mapped = {}
         self.anonymous_maps = set()
+        self.large_file_maps = set()
         self.guest_jit = False
         self.jit_ranges = set()
         self.jit_spans = None
@@ -531,6 +533,34 @@ class LibSystem:
             self.zone_names[zone],
         )
         return p
+
+    def _release_map(self, vm, a, length):
+        i = bisect_left(self.map_free, (a,))
+        if i and sum(self.map_free[i-1]) == a:
+            i -= 1
+            a, n = self.map_free.pop(i)
+            length += n
+        if i < len(self.map_free) and self.map_free[i][0] == a + length:
+            length += self.map_free.pop(i)[1]
+        if a + length == vm.page:
+            vm.page = a
+        else:
+            self.map_free.insert(i, (a, length))
+
+    def _large_file_range(self, size, prot, flags, fd, offset):
+        # Only an existing read-only mount can exceed the ordinary per-map
+        # cap. The aggregate, page-rounded guest budget still applies.
+        if prot != 1 or flags not in (1, 2) or size > 2 << 30 or offset < 0:
+            return False
+        stream = self.fds.get(fd)
+        if not isinstance(stream, io.BufferedReader) or stream.closed or stream.writable():
+            return False
+        if not any(os.fspath(path) == stream.name for path in self.readonly.values()):
+            return False
+        try:
+            return size <= os.fstat(stream.fileno()).st_size - offset
+        except OSError:
+            return False
 
     def _covered(self, start, end, anonymous=False):
         """Validate a gap-free interval. Adjacent reservations keep independent lifetimes."""
@@ -1154,6 +1184,8 @@ class LibSystem:
             end = a + length
             if not self._covered(a, end):
                 return self.fail(12)
+            if prot & 2 and any(a < p+self.mapped[p] and p < end for p in self.large_file_maps):
+                return self.fail(13)
             if any(a < p+self.mapped[p] and p < end for p in self.jit_ranges):
                 return self.fail(13)
             if any(a < p+n and p < end for p, n in self.borrowed.items()):
@@ -1206,7 +1238,7 @@ class LibSystem:
                 # A collector can discard and later recommit pages *inside*
                 # adjacent anonymous reservations. Never replace code, file
                 # mappings, borrowed GPU storage or unrelated guest memory.
-                if a % 16384 or not 0 < b <= min(512 << 20, self.map_limit) or c & ~3:
+                if a % 16384 or not 0 < b <= min(self.single_map_limit, self.map_limit) or c & ~3:
                     return self.fail(22)
                 length = (b+16383) & -16384
                 if not self._covered(a, a+length, anonymous=True):
@@ -1218,7 +1250,10 @@ class LibSystem:
                 return a
             # Non-fixed addresses are placement hints. The bounded arena
             # chooses an available address and never overwrites a mapping.
-            if not 0 < b <= min(512 << 20, self.map_limit) or (c & ~3 and not jit) or d not in (1, 2, 0x1002):
+            large = b > self.single_map_limit
+            if not 0 < b <= self.map_limit or (c & ~3 and not jit) or d not in (1, 2, 0x1002):
+                return self.fail(22)
+            if large and not self._large_file_range(b, c, d, e, f):
                 return self.fail(22)
             length = (b + 16383) & ~16383
             if self.map_live + length > self.map_limit or len(self.mapped) >= 16384:
@@ -1253,17 +1288,32 @@ class LibSystem:
                 self.jit_ranges.add(base)
                 self.jit_spans = None
                 self.jit_maps += 1
-            vm.uc.mem_map(base, length, c)
+            # Populate a large snapshot during the host call, then seal it
+            # once. Reprotecting the arena on every 1 MiB write is expensive.
+            vm.uc.mem_map(base, length, 3 if large else c)
             if d != 0x1002:
                 file = self.fds[e]
-                pos = file.tell()
-                file.seek(f)
-                for i in range(0, b, 1 << 20):
-                    data = file.read(min(1 << 20, b - i))
-                    if not data:
-                        break
-                    write(base + i, data)
-                file.seek(pos)
+                try:
+                    pos = file.tell()
+                    try:
+                        file.seek(f)
+                        for i in range(0, b, 1 << 20):
+                            chunk = min(1 << 20, b - i)
+                            data = file.read(chunk)
+                            if large and len(data) != chunk:
+                                raise OSError('short read of mapped file')
+                            if not data:
+                                break
+                            write(base + i, data)
+                    finally:
+                        file.seek(pos)
+                except (OSError, ValueError, OverflowError):
+                    vm.uc.mem_unmap(base, length)
+                    self._release_map(vm, base, length)
+                    return self.fail(5)  # EIO
+                if large:
+                    vm.uc.mem_protect(base, length, 1)
+                    self.large_file_maps.add(base)
             self.mapped[base] = length
             if not jit and d == 0x1002:
                 self.anonymous_maps.add(base)
@@ -1284,12 +1334,13 @@ class LibSystem:
             if jit:
                 self.jit_ranges.remove(start)
                 self.jit_spans = None
-            if start in self.anonymous_maps:
-                self.anonymous_maps.remove(start)
-                if start < a:
-                    self.anonymous_maps.add(start)
-                if a+length < start+self.mapped[start]:
-                    self.anonymous_maps.add(a+length)
+            for group in (self.anonymous_maps, self.large_file_maps):
+                if start in group:
+                    group.remove(start)
+                    if start < a:
+                        group.add(start)
+                    if a+length < start+self.mapped[start]:
+                        group.add(a+length)
             end = start + self.mapped.pop(start)
             if start < a:
                 self.mapped[start] = a - start
@@ -1301,17 +1352,7 @@ class LibSystem:
                     self.jit_ranges.add(a + length)
             vm.uc.mem_unmap(a, length)
             self.map_live -= length
-            i = bisect_left(self.map_free, (a,))
-            if i and sum(self.map_free[i-1]) == a:
-                i -= 1
-                a, n = self.map_free.pop(i)
-                length += n
-            if i < len(self.map_free) and self.map_free[i][0] == a + length:
-                length += self.map_free.pop(i)[1]
-            if a + length == vm.page:
-                vm.page = a
-            else:
-                self.map_free.insert(i, (a, length))
+            self._release_map(vm, a, length)
             return 0
         if name == 'NSLog':
             line = self.format(vm.handle(a, 'NSString'), vm.uc.reg_read(SP), objective_c=True)
