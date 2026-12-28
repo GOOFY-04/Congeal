@@ -344,6 +344,7 @@ int congeal_slice_v1(uc_engine *uc, uc_hook hh, uint32_t *blocks)
     # recover the ordinary path, including already translated code.
     h = h.replace('    uint32_t *congeal_blocks;', '''    uint32_t *congeal_blocks;
     int (*congeal_import)(void *, uint32_t, uint64_t *);
+    int (*congeal_fp)(void *, uint32_t, uint64_t, uint64_t *, uint64_t *);
     int (*congeal_data)(void *, uint32_t, uint64_t *, void *,
                          int (*)(void *, uint64_t, uint64_t *, uint32_t, int));
     uint64_t congeal_base;
@@ -367,6 +368,25 @@ int congeal_imports_v1(uc_engine *uc, uc_hook hh, uint64_t base, uint32_t count,
     hk->congeal_base = base;
     hk->congeal_count = count;
     hk->congeal_import = attempt;
+    return 1;
+}
+
+// Optional scalar math callback. Supply only the ABI input x0 and the low
+// 64-bit lanes of v0 and v1, never a guest address or the CPU environment.
+UNICORN_EXPORT
+int congeal_import_fp_v1(uc_engine *uc, uc_hook hh,
+    int (*attempt)(void *, uint32_t, uint64_t, uint64_t *, uint64_t *))
+{
+    struct list_item *item = uc->hook[UC_HOOK_INTR_IDX].head;
+    if (uc->arch != UC_ARCH_ARM64 || uc->nested_level || !item || item->next ||
+        (uc_hook)item->data != hh || !attempt) {
+        return 0;
+    }
+    struct hook *hk = item->data;
+    if (!hk->congeal_import || hk->to_delete || hk->congeal_fp) {
+        return 0;
+    }
+    hk->congeal_fp = attempt;
     return 1;
 }
 
@@ -596,7 +616,10 @@ void HELPER(congeal_import)(CPUARMState *env, uint32_t syndrome, uint32_t target
             (hk->congeal_import(hk->user_data, (uint32_t)(offset >> 3), env->xregs) ||
              (hk->congeal_data &&
               hk->congeal_data(hk->user_data, (uint32_t)(offset >> 3), env->xregs,
-                                uc, congeal_access)))) {
+                                uc, congeal_access)) ||
+             (hk->congeal_fp &&
+              hk->congeal_fp(hk->user_data, (uint32_t)(offset >> 3), env->xregs[0],
+                             &env->vfp.zregs[0].d[0], &env->vfp.zregs[1].d[0])))) {
             cpu->exception_index = -1;
             return;
         }

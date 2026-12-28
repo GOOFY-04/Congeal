@@ -166,6 +166,7 @@ def counters(vm):
                                               'gettimeofday', 'CACurrentMediaTime')),
         nativeImports=bool(vm.native_gate),
         inlineImportCalls=vm.native_gate.state.inline_calls if vm.native_gate else 0,
+        inlineMathCalls=vm.native_gate.state.inline_math if vm.native_gate else 0,
         directAllocatorCalls=system.arena.state.direct if system.arena else 0,
         inlineAllocatorCalls=system.arena.state.inlined if system.arena else 0,
         nativeResourceCalls=sum(vm.native_gate.all_arc_counts()) if vm.native_gate else 0,

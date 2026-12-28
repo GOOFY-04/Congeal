@@ -16,7 +16,7 @@ from slice_clock import build
 
 P, Q, U, I = ct.c_void_p, ct.c_uint64, ct.c_uint32, ct.c_int
 SINGLE, BINARY, MATH, UNARY, SERVICE, HASH, NIL_ARC, STORE = 1, 2, 4, 8, 16, 32, 64, 128
-ARC_OFFER, TLV = 256, 512
+ARC_OFFER, TLV, LDEXP, SINCOS = 256, 512, 1024, 2048
 # Restrict direct Swift exports to scalar arguments. The raw-buffer
 # overload and all calls with guest object references stay in the VM.
 HASH_ARITY = {
@@ -202,14 +202,15 @@ class Gate(ct.Structure):
                 ('draws', ct.POINTER(DrawRun)), ('inline_calls', Q), ('ownership', ct.POINTER(Ownership)),
                 ('bindings', ct.POINTER(BindingRun)), ('arena', P), ('arc_return', ct.POINTER(Q)),
                 ('inline_stores', Q), ('inline_dispatches', Q), ('inline_barriers', Q),
-                ('attachment', ct.POINTER(AttachmentRun)), ('tlv', ct.POINTER(Q)), ('inline_tlv', Q)]
+                ('attachment', ct.POINTER(AttachmentRun)), ('tlv', ct.POINTER(Q)), ('inline_tlv', Q),
+                ('cosine', P), ('inline_math', Q)]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(Gate) == 256 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
+                and ct.sizeof(Gate) == 272 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(AttachmentRun) == 360
                 and ct.sizeof(BindingRun) == 52000,
                 'native import ABI mismatch')
@@ -275,6 +276,14 @@ class NativeGate:
                     if self.ownership is not None and name == 'objc_autoreleaseReturnValue':
                         table[index].kind = ARC_OFFER
                     continue  # The checked service counts every slow call.
+            elif (name in ('ldexp', 'ldexpf', '__sincos_stret', '__sincosf_stret')
+                  and name not in vm.extension.functions):
+                # This mixed ABI is only enabled by the optional lane callback.
+                # All misses keep the existing Python service path.
+                single = name in ('ldexpf', '__sincosf_stret')
+                scale = name.startswith('ldexp')
+                ptr = ct.cast(self.crt.ldexp if scale else self.crt.sin, P)
+                table[index] = Entry(ptr, 0, (LDEXP if scale else SINCOS) | int(single), S0 if single else D0)
             elif name in vm.scalar_math.calls:
                 single, binary = parameters(name)
                 stem = name[:-1] if single else name
@@ -295,6 +304,7 @@ class NativeGate:
         self.state = Gate(ct.cast(uclib.uc_reg_read, P), ct.cast(uclib.uc_reg_write, P),
                           ct.cast(self.fallback, P), ct.cast(self.unary, P), table, base, 0,
                           count, PC, X0, 0, ct.cast(uclib.uc_reg_read_batch, P), ct.cast(self.service, P))
+        self.state.cosine = ct.cast(self.crt.cos, P)
         self.state.draws = ct.pointer(self.draws)
         if self.arena:
             self.state.arena = self.arena.ptr
@@ -325,6 +335,13 @@ class NativeGate:
             data.argtypes = [P, ct.c_size_t, P]
             data.restype = I
             self.inline_data = bool(data(vm.uc._uch, hook, ct.cast(self.dll.try_data, P)))
+
+        self.inline_fp = False
+        floating = getattr(uclib, 'congeal_import_fp_v1', None)
+        if self.inline and floating:
+            floating.argtypes = [P, ct.c_size_t, P]
+            floating.restype = I
+            self.inline_fp = bool(floating(vm.uc._uch, hook, ct.cast(self.dll.try_fp, P)))
 
     def forget(self, ptr):
         obj = self.vm.objects.get(ptr)

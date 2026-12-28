@@ -12,6 +12,11 @@ def check_fast_imports(row, *, draws=None):
             or not all(type(v) is int for v in (direct, jit, native))
             or not 0 <= jit <= direct <= native or (not row.get('nativeImports', True) and native)):
         raise ValueError('inconsistent allocator import totals')
+    if 'inlineMathCalls' in row:
+        fp, math = row['inlineMathCalls'], row.get('nativeMathCalls')
+        if not (type(fp) is int and type(math) is int and 0 <= fp <= math
+                and (row.get('nativeImports', True) or not fp)):
+            raise ValueError('inconsistent inline scalar counters')
     bindings = row.get('batchedComputeBindings', 0)
     render = row.get('batchedRenderBindings', 0)
     states = row.get('batchedRenderStates', 0)

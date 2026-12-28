@@ -28,6 +28,7 @@ class SchedulerGuest(Guest):
     def __init__(self, timed=True, fast=True, native=False, resources=False, *, cpu_model=None):
         super().__init__(fast, timed=timed, native=native, resources=resources, cpu_model=cpu_model, symbols=(
             'probe', 'usleep', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
+            'sin', 'sinf', 'pow', 'powf', 'ldexp', 'ldexpf', '__sincos_stret', '__sincosf_stret',
             '_Znwm', '_Znam', '_ZdlPv', '_ZdaPv',
             'objc_msgSend', 'objc_msgSendSuper2', 'objc_retain', 'objc_release', 'objc_storeStrong',
             'objc_autoreleaseReturnValue', 'objc_retainAutoreleasedReturnValue',
@@ -290,6 +291,54 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(vm.abi.get(LEFT, 'I'), 1)
         call(second, 'unlock')
         self.assertEqual(vm.abi.get(LEFT, 'I'), 0)
+
+    def test_mixed_math_preserves_lanes_registers_and_slow_exceptions(self):
+        import math
+        import random
+        from unicorn import arm64_const as arm
+        control, fast = SchedulerGuest(), SchedulerGuest(native=True)
+        rng = random.Random(0xA64)
+        regs = [X0, X0+1, arm.UC_ARM64_REG_Q0, arm.UC_ARM64_REG_Q1,
+                arm.UC_ARM64_REG_FPCR, arm.UC_ARM64_REG_FPSR, arm.UC_ARM64_REG_NZCV, LR]
+        for vm in (control, fast):
+            vm._argument_batch()
+            vm.scheduler.slice_end = time.monotonic() + 15
+
+        def call(vm, name, values):
+            vm.uc.reg_write_batch(list(zip(regs, values)))
+            gate = vm.native_gate
+            if gate:
+                gate.begin_slice()
+            try:
+                vm.uc.emu_start(vm.stubs['_'+name], RETURN)
+                return vm.uc.reg_read_batch(regs)
+            finally:
+                if gate:
+                    gate.collect()
+
+        for single in (False, True):
+            width = 32 if single else 64
+            fmt = '<f' if single else '<d'
+            def lane(value):
+                bits = int.from_bytes(struct.pack(fmt, value), 'little')
+                return (rng.getrandbits(128-width) << width) | bits
+            scales = (-2147483648, -2049, -1075, -1023, -151, -149, -128, -2, 0, 3, 127, 1024, 2147483647)
+            small = 2.**(-149 if single else -1074)
+            samples = [0., -0., 1., -1., small, -small, 1.375, -13.5, math.inf, -math.inf, math.nan]
+            for name in (('ldexpf', '__sincosf_stret', 'powf', 'sinf') if single else
+                         ('ldexp', '__sincos_stret', 'pow', 'sin')):
+                exponents = scales if name.startswith('ldexp') else (3,)
+                for exp in exponents:
+                    for value in samples:
+                        vals = [0xDEADBEEF00000000 | (exp & 0xffffffff), LEFT,
+                                lane(value), lane(-2.0), 0x400000, 0x14, 0xA0000000, RETURN]
+                        before = fast.native_gate.state.inline_math
+                        with self.subTest(name=name, value=value, exponent=exp):
+                            self.assertEqual(call(control, name, vals), call(fast, name, vals))
+                            if not math.isfinite(value) or abs(exp) > 2048:
+                                self.assertEqual(fast.native_gate.state.inline_math, before)
+                self.assertEqual(control.events[name], fast.events[name])
+        self.assertEqual(fast.native_gate.state.inline_math > 0, fast.native_gate.inline_fp)
 
     def test_native_tlv_rechecks_offset_and_switches_threads(self):
         vm = SchedulerGuest(native=True, resources=True)

@@ -101,6 +101,8 @@ typedef struct {
     // Per-thread cache of checked Darwin descriptor / offset / pointer triples.
     uint64_t *tlv;
     uint64_t inline_tlv;
+    double (*cosine)(double);
+    uint64_t inline_math;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -108,10 +110,10 @@ _Static_assert(OPS <= 256, "binding code overflow");
 _Static_assert(sizeof(BindingRun) == 52000, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
-_Static_assert(sizeof(Gate) == 256 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 272 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
-       ARC_OFFER = 256, TLV = 512 };
+       ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048 };
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -587,6 +589,86 @@ static int swift_hash(void *uc, Gate *gate, Entry *entry)
     if (gate->write(uc, gate->x0, &result))
         gate->fallback(uc, UINT32_MAX);
     return 1;
+}
+
+// The optional engine dispatches only a registered ARM64 import. Read and
+// commit the lanes using memcpy so S0/S1 preserve the upper 96 bits and
+// D0/D1 preserve the upper 64 bits, just like Unicorn register transfers.
+static double fp_input(const uint64_t *lane, int single)
+{
+    if (single) {
+        float value;
+        memcpy(&value, lane, sizeof(value));
+        return value;
+    }
+    double value;
+    memcpy(&value, lane, sizeof(value));
+    return value;
+}
+
+static void fp_output(uint64_t *lane, int single, double value)
+{
+    if (single) {
+        float result = (float)value;
+        memcpy(lane, &result, sizeof(result));
+    } else {
+        memcpy(lane, &value, sizeof(value));
+    }
+}
+
+__declspec(dllexport) int try_fp(void *opaque, uint32_t index, uint64_t x0, uint64_t *v0, uint64_t *v1)
+{
+    Gate *gate = opaque;
+    if (!gate->enabled || index >= gate->count || (gate->arc_return && *gate->arc_return))
+        return 0;
+    Entry *entry = gate->entries + index;
+    const unsigned kind = entry->kind;
+    if (!(kind & (MATH | LDEXP | SINCOS)) || !entry->function)
+        return 0;
+    // Do not reorder a mixed-ABI import past pending Objective-C operations.
+    if ((gate->draws && gate->draws->limit) || (gate->bindings && gate->bindings->limit) ||
+        (gate->attachment && gate->attachment->child))
+        return 0;
+
+    unsigned saved = _mm_getcsr();
+    if ((saved & 0xffc0u) != 0x1f80u)
+        return 0;
+    const int single = kind & SINGLE;
+    int ok = 0;
+    double a = fp_input(v0, single), value, other = 0;
+    if (!isfinite(a))
+        goto done;
+    if (kind & LDEXP) {
+        // Darwin's int argument occupies w0. Ignore the high half of x0.
+        int exponent = (int32_t)(uint32_t)x0;
+        if (exponent < -2048 || exponent > 2048)
+            goto done;
+        value = ((double (*)(double, int))entry->function)(a, exponent);
+    } else if (kind & BINARY) {
+        double b = fp_input(v1, single);
+        if (!isfinite(b))
+            goto done;
+        value = ((double (*)(double, double))entry->function)(a, b);
+    } else {
+        value = ((double (*)(double))entry->function)(a);
+        if (kind & SINCOS) {
+            if (!gate->cosine)
+                goto done;
+            other = gate->cosine(a);
+        }
+    }
+    if (!isfinite(value) || !isfinite(other) ||
+        (single && (fabs(value) > FLT_MAX || fabs(other) > FLT_MAX)))
+        goto done;
+    fp_output(v0, single, value);
+    if (kind & SINCOS)
+        fp_output(v1, single, other);
+    ++entry->calls;
+    ++gate->inline_math;
+    ok = 1;
+done:
+    _mm_setcsr(saved);
+    return ok;
 }
 
 static int scalar(void *uc, Gate *gate, Entry *entry)
