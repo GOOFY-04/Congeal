@@ -57,10 +57,12 @@ def blender_options(opts):
     return cmd
 
 
-def blender_command(opts, cmd, expr, inputs=()):
+def blender_command(opts, cmd, expr, inputs=(), *, script=None):
+    check((expr is None) != (script is None), 'choose one Blender script or expression')
+    code = ['--python', script] if script else ['--python-expr', expr]
     return [*cmd, str(opts.app), '--', '--background', '--factory-startup', '-noaudio',
             '--disable-autoexec', '--gpu-backend', 'metal', '--python-exit-code', '7',
-            *inputs, '--python-expr', expr]
+            *inputs, *code]
 
 
 def save_project(opts):

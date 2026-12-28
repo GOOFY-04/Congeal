@@ -18,6 +18,7 @@ The image above came from a completed CAMetalLayer drawable at 640 × 480. The t
 | Reopen edit | [512 × 512 PNG](media/blender-edited.png), EEVEE | 27 | 42 | 131 | 117.17 ms | 77.83 s |
 | Workbench | [512 × 512 PNG](media/blender-workbench.png) | 20 | 25 | 25 | 9.88 ms | 70.66 s |
 | EEVEE | [512 × 512 PNG](media/blender-eevee.png), four samples | 27 | 42 | 131 | 126.45 ms | 84.31 s |
+| [Orrery](#rendering-a-scripted-scene) | [960 × 640 PNG](media/blender-orrery.png), EEVEE, 64 samples | 267 | 15,174 | 1,887 | 2.13 s | 101.81 s |
 | Cycles CPU | 256 × 256 PNG, four samples | 0 | 0 | 0 | n/a | 81.72 s |
 
 These are individual development runs on Windows x64 with an NVIDIA GeForce RTX 4060 Laptop GPU. The GPU column sums timed batches. Wall time includes startup, CPU translation, shader preparation and output. Caches were warm and other work ran concurrently. Do not compare these timings as a benchmark.
@@ -73,6 +74,16 @@ The `edit-save` probe repeats the five key taps above without a frame limit. Onl
 
 A second process opened the exported 505,719-byte project read-only with automatic scripts disabled. It checked all eight vertices at the combinations of ±2 on each axis, six faces, dimensions (4, 4, 4) and scale (1, 1, 1). EEVEE then rendered the enlarged cube with four samples and exited with code zero. All 83 library requests succeeded. The harness checks the file digest, PNG metadata, background and face lighting. Two separate runs produced identical PNG bytes. The viewport used the macOS 14 profile and the EEVEE process used 13.
 
+### Rendering a scripted scene
+
+![An EEVEE render of an enamel planet with brass rings, three moons and a graduated dial](media/blender-orrery.png)
+
+The [scene script](../examples/orrery.py) builds 81 objects with 36,659 mesh faces before modifiers. It sets up beveled edges with hardened normals, seven Principled materials, three area lights and an orthographic camera. The ARM64 build of Blender reads the external script through `--python` and saves a 4,706,442-byte project. A fresh guest mounts that file read-only, renders 64 EEVEE samples with Metal and writes the PNG above. Both processes exit normally.
+
+Two separate builds of the scene took 76.97 and 81.63 seconds. Their project hashes differed. The two render processes took 101.81 and 101.25 seconds. Both accepted all 83 MSL requests without version fallback, recorded the same draw and dispatch counts and produced **byte-identical PNGs**. The SHA-256 was `3760e8d351e3ea580a0eed9405f393bb9d14dd145d6dec3da9432aa8bf45d779`. The [test](../tests/blender_orrery.py) checks the release and library digests, guest exit status, project integrity, render metadata, command counts, readback and nine patches of the image. Other drivers can produce small shading differences.
+
+Two changes in the Darwin layer were needed here. The embedded Python interpreter uses recursive stream locking and Darwin's inline character reads. Blender's zeroing allocator tail-calls `bzero` and uses the destination address left in ARM64 register X0. Congeal now preserves that register in the large-buffer path as well as the short fill.
+
 ### Reproduce
 
 1. Complete [launcher setup](Launcher.md#setup), including the guest libc++ build. Install Apple Metal Developer Tools for Windows. The recorded tests used version 1.2.
@@ -94,6 +105,8 @@ foreach ($test in 'workbench', 'eevee', 'cycles', 'viewport', 'edit', 'project',
   if ($LASTEXITCODE) { throw "$test failed" }
 }
 python -I -B tests/arm64_apps.py viewport @opts --out target/apps/viewport-1 --verify-only
+python -I -B tests/blender_orrery.py @opts --out target/apps/orrery-1
+python -I -B tests/blender_orrery.py @opts --out target/apps/orrery-1 --verify-only
 ```
 
 The Metal tests use the opt-in Mac2Graphics profile (`--experimental-family 2002`). The viewport test accepted 205 library requests and recorded zero pipeline failures and zero language-version fallbacks. A vertex-pulling pipeline supplied a stride without attributes. The profile omits that unused Vulkan binding and reports it as `unusedVertexLayouts`. The profile is incomplete.
