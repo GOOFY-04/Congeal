@@ -619,6 +619,8 @@ class Launcher:
             if not parent and not limited and code == 0 and getattr(options, 'export_png', None):
                 guest_path, output = options.export_png
                 record['exportedPNG'] = export_png(system, guest_path, output)
+            if not parent and not limited and code == 0 and getattr(options, 'export_data', None):
+                record['exportedData'] = export_data(system, *options.export_data)
             if self.observer is not None:
                 self.observer.finished(vm, None if limited else code)
             if vm.encoder.frame:
@@ -741,23 +743,44 @@ def check_png_path(guest):
             'expected an absolute PNG path in the guest temporary directory')
 
 
-def png_open(system, guest):
+def guest_writer_open(system, guest):
     from memory_file import MemoryFile
     data = system.files.get(guest)
-    return (any(path == guest and writable for _, writable, path, _ in system.streams.values())
+    return (any(writable and (path == guest or isinstance(stream, MemoryFile) and stream.data is data)
+                for stream, writable, path, _ in system.streams.values())
             or any(isinstance(stream, MemoryFile) and stream.writable() and stream.data is data
                    for stream in getattr(system, 'fds', {}).values()))
 
 
+def check_data_path(guest, output):
+    require(guest.startswith('/tmp/') and posixpath.normpath(guest) == guest
+            and not any(ch in guest for ch in ('\\', ':', '\0')), 'expected a guest data path under /tmp')
+    suffix = posixpath.splitext(guest)[1].lower()
+    require(suffix in ('.blend', '.kld', '.bin') and suffix == output.suffix.lower()
+            and ':' not in output.name and not output.is_reserved(), 'unsupported data export extension or name')
+
+
+def export_data(system, guest, output):
+    """Copy a bounded, closed virtual file. Never interpret a guest path as a host path."""
+    from memory_file import MAX_SIZE
+    check_data_path(guest, output)
+    data = system.files.get(guest)
+    require(data and len(data) <= MAX_SIZE and not guest_writer_open(system, guest),
+            'missing, empty, oversized or writable guest data')
+    with output.open('xb') as stream:
+        stream.write(data)
+    return dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+
 def pngs_ready(system, images):
-    return all(system.files.get(path) and not png_open(system, path) for path, _ in images)
+    return all(system.files.get(path) and not guest_writer_open(system, path) for path, _ in images)
 
 
 def guest_png(system, guest):
     from io import BytesIO
     from PIL import Image
     check_png_path(guest)
-    require(not png_open(system, guest), 'guest PNG still open for writing')
+    require(not guest_writer_open(system, guest), 'guest PNG still open for writing')
     data = system.files.get(guest)
     require(data and len(data) <= 128 << 20 and data.startswith(b'\x89PNG\r\n\x1a\n'),
             'missing or invalid guest PNG')
@@ -1010,6 +1033,8 @@ def parser():
                                 'new files (repeat up to 16 times)')
             c.add_argument('--export-png', nargs=2, metavar=('GUEST', 'OUTPUT'),
                            help='copy one guest /tmp/*.png after successful exit to a new Windows PNG')
+            c.add_argument('--export-data', nargs=2, metavar=('GUEST', 'OUTPUT'),
+                           help='copy one closed /tmp file on exit 0 into a new .blend, .kld or .bin of the same type')
             c.add_argument('--frame', type=Path, help='save the last presented frame to a PNG')
     return p
 
@@ -1132,6 +1157,17 @@ def main(argv=None, *, observer=None):
             opts.export_png = images[0]
         else:
             opts.stop_after_png = images
+        exports = [(p, '.png') for p in outputs]
+        if opts.export_data:
+            require(not (opts.mtk_frames or opts.stop_after_present or opts.stop_after_png),
+                    'data export requires normal guest exit')
+            src, dst = opts.export_data
+            dest = Path(dst)
+            check_data_path(src, dest)
+            require(not dest.exists() and not dest.is_symlink(), 'choose a new data export file')
+            opts.export_data = (src, dest)
+            outputs.append(dest)
+            exports.append((dest, dest.suffix.lower()))
         captures = []
         for folder in (opts.capture_msl, opts.capture_readbacks, opts.capture_replay,
                        opts.capture_replay_prefixes, opts.capture_frames):
@@ -1147,7 +1183,7 @@ def main(argv=None, *, observer=None):
             captures.append(cap)
         require(len(guest) <= 255 and sum(len(x.encode())+1 for x in guest) <= 128 << 10,
                 'too many argument bytes')
-        for output, suffix in [(opts.report, '.json'), (opts.frame, '.png')] + [(p, '.png') for p in outputs]:
+        for output, suffix in [(opts.report, '.json'), (opts.frame, '.png')] + exports:
             if output is None:
                 continue
             dest = output.resolve()

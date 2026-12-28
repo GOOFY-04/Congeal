@@ -42,6 +42,49 @@ class ModuleTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             export_png(system, path, out)
 
+    def test_data_export_new_closed_file_only_including_renamed_writers(self):
+        from runner import export_data
+        from memory_file import MemoryFile, WRONLY
+        data = bytearray(b'example')
+        src, dest = '/tmp/a.blend', self.app.parent/'a.blend'
+        system = SimpleNamespace(files={src: data}, streams={}, fds={})
+        for invalid in ('/Inputs/a.blend', '/tmp/../a.blend', '/tmp/sub\\a.blend', '/tmp/a.kld',
+                        '/tmp/a.blend:test', '/tmp/no.blend'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                export_data(system, invalid, dest)
+        writer = MemoryFile(data, WRONLY)
+        system.fds[4] = writer
+        with self.assertRaises(ValueError):
+            export_data(system, src, dest)
+        system.fds.clear()
+        system.streams[5] = (writer, True, '/tmp/old.blend', False)
+        with self.assertRaises(ValueError):
+            export_data(system, src, dest)
+        system.streams.clear()
+        self.assertFalse(dest.exists())
+        system.fds[4] = MemoryFile(data, 0)
+        self.assertEqual(export_data(system, src, dest),
+                         dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
+        self.assertEqual(dest.read_bytes(), data)
+        with self.assertRaises(FileExistsError):
+            export_data(system, src, dest)
+
+    def test_reject_unsafe_or_incomplete_data_exports_before_execution(self):
+        import contextlib
+        import io
+        import runner
+        existing = self.app.parent/'exists.kld'
+        existing.write_bytes(b'keep')
+        for dest, extra in ((existing, []), (self.root/'bad.kld', []), (existing.with_suffix('.exe'), []),
+                            (self.app.parent/'x.kld', ['--stop-after-present', '2']),
+                            (self.app.parent/'x.kld', ['--mtk-frames', '1']),
+                            (self.app.parent/'x.kld', ['--stop-after-png', '/tmp/t.png', 't.png'])):
+            with self.subTest(dest=dest, extra=extra), contextlib.redirect_stderr(io.StringIO()) as log:
+                self.assertEqual(runner.main(['run', '--export-data', '/tmp/x.kld', str(dest),
+                                              *extra, str(self.app)]), 125)
+                self.assertRegex(log.getvalue(), 'data export|outputs must be separate')
+        self.assertEqual(existing.read_bytes(), b'keep')
+
     def test_png_limit_waits_for_each_closed_guest_output(self):
         from io import BytesIO
         from PIL import Image as PNG
