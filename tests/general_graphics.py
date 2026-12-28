@@ -54,6 +54,26 @@ def selected(scenes):
     return ordinals
 
 
+def capture_selection(numbers, stride):
+    check(len(numbers) <= 32 and len(set(numbers)) == len(numbers)
+          and all(type(n) is int and 1 <= n <= 999999 and needs_pixels(n, stride) for n in numbers),
+          'request up to 32 unique scene numbers on the readback cadence')
+    return sorted(numbers)
+
+
+def check_captures(dest, summary, requested):
+    from PIL import Image
+    numbers = capture_selection(requested, summary.get('sampleEvery', 1))
+    check(numbers == summary.get('capturedScenes', []), 'unexpected capture selection')
+    scenes = summary['scenePresentations']
+    for n in numbers:
+        check(n <= len(scenes), 'requested scene missing')
+        with Image.open(dest/'captures'/f'scene-{n}.png') as saved:
+            check(saved.format == 'PNG' and saved.mode == 'RGBA' and saved.size == (1920, 1080)
+                  and hashlib.sha256(saved.tobytes('raw', 'BGRA')).hexdigest() == scenes[n-1]['bgraSha256'],
+                  'changed diagnostic capture')
+
+
 def inspect_series(dest, summary):
     from PIL import Image
     scenes = summary['scenePresentations']
@@ -198,6 +218,8 @@ class Evidence:
         self.capture = None
         self.scene = None
         self.samples = {}
+        self.capture_at = []
+        self.diagnostics = {}
         self.next_sample = 0
 
     @staticmethod
@@ -387,6 +409,8 @@ class Evidence:
     def keep(self, raw):
         cap = self.capture
         item = cap.candidates[-1]
+        if len(cap.candidates) in self.capture_at:
+            self.diagnostics[len(cap.candidates)] = bytes(raw)
         if (self.scene is None and item['variedInterior'] and item['indirectDraws']
                 and item['dispatches'] and item['mrtDraws'] and item['depthPasses']
                 and item['bgraSha256'] != cap.loading_hash):
@@ -617,6 +641,7 @@ def verify_saved(opts):
                   and all(stats[k] == chosen[k] for k in ('interiorColors', 'interiorLitPixels')),
                   'saved scene changed')
     check(chosen['interiorColors'] >= 64 and chosen['interiorLitPixels'] >= 11664, 'wrong interior statistics')
+    check_captures(dest, summary, getattr(opts, 'capture_at', []))
     if opts.check_published:
         from graphics_summary import summarize, verify_public
         doc = json.loads((ROOT/'docs/GravityMark-Runs.json').read_bytes())
@@ -658,6 +683,7 @@ def run(opts):
                         window=getattr(opts, 'window', False), swapchain=getattr(opts, 'swapchain', False),
                         sample_every=getattr(opts, 'sample_every', 1))
     observer.export_image = getattr(opts, 'reference', False)
+    observer.capture_at = capture_selection(getattr(opts, 'capture_at', []), observer.sample_every)
     with tempfile.TemporaryDirectory() as temp:
         report = Path(temp)/'run.json'
         try:
@@ -698,6 +724,15 @@ def run(opts):
             check(ref.format == 'PNG' and ref.size == (1920, 1080), 'unexpected application image')
             ref.verify()
         data['referenceSha256'] = hashlib.sha256(observer.reference).hexdigest()
+    if observer.capture_at:
+        # Hold only the selected immutable frames. PNG compression must be
+        # outside the benchmark interval and independent of its regular samples.
+        check(list(observer.diagnostics) == observer.capture_at, 'requested scene missing')
+        (dest/'captures').mkdir()
+        data['capturedScenes'] = observer.capture_at
+        for n, raw in observer.diagnostics.items():
+            frame = Image.frombytes('RGBA', (1920, 1080), raw, 'raw', 'BGRA')
+            frame.save(dest/'captures'/f'scene-{n}.png')
     data['frameSamples'] = []
     for ordinal, raw in observer.samples.items():
         frame = Image.frombytes('RGBA', (1920, 1080), raw, 'raw', 'BGRA')
@@ -720,6 +755,8 @@ if __name__ == '__main__':
     parser.add_argument('--window', action='store_true', help='show each benchmark scene in a Win32 window')
     parser.add_argument('--swapchain', action='store_true', help='present on the Metal device with Vulkan WSI')
     parser.add_argument('--sample-every', type=int, default=1, help='read back the first two scenes and every Nth interval')
+    parser.add_argument('--capture-at', type=int, action='append', default=[],
+                        help='save an additional read-back scene by 1-based index, repeat up to 32 times')
     parser.add_argument('--capture-msl', type=Path, help='collect original shader requests in a new private directory')
     parser.add_argument('--metal-manifest', type=Path, help='use exact guest MSL versions via trusted libraries')
     parser.add_argument('--manifest-sha256')
@@ -747,13 +784,14 @@ if __name__ == '__main__':
         opts.window |= opts.swapchain
         if not 1 <= opts.sample_every <= 128 or (not opts.swapchain and opts.sample_every != 1):
             parser.error('--sample-every requires --swapchain and a stride of 1 to 128')
+        capture_selection(opts.capture_at, opts.sample_every)
         shader_args(opts)
         if opts.parallel_validation and not opts.native_pixel_stats:
             parser.error('--parallel-validation requires --native-pixel-stats')
         if opts.check_published and not opts.verify_only:
             parser.error('--check-published requires --verify-only')
-        if opts.check_published and opts.window:
-            parser.error('--check-published only accepts offscreen runs')
+        if opts.check_published and (opts.window or opts.capture_at):
+            parser.error('--check-published only accepts offscreen runs without extra captures')
         (verify_saved if opts.verify_only else run)(opts)
     except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
         print('FAIL', str(exc) if type(exc) is ValueError else type(exc).__name__, file=sys.stderr)

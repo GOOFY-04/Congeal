@@ -25,6 +25,7 @@ param(
     [switch]$Window,
     [switch]$Swapchain,
     [switch]$ReferenceImage,
+    [int[]]$CaptureAt = @(),
     [ValidateRange(1, 128)][int]$SampleEvery = 1,
     [switch]$HighQoS,
     [switch]$PreferPerformanceCores,
@@ -43,7 +44,13 @@ try {
     }
     if ($Swapchain) { $Window = $true }
     if ($SampleEvery -ne 1 -and !$Swapchain) { throw '-SampleEvery needs -Swapchain.' }
-    $general = $Save -or $MetalManifest -or $ManifestSha256 -or $CaptureMsl -or $VerifyOnly -or
+    if ($CaptureAt.Count -gt 32 -or ($CaptureAt.Count -and
+        (($CaptureAt | Sort-Object -Unique | Measure-Object).Count -ne $CaptureAt.Count -or
+        ($CaptureAt | Where-Object { $_ -lt 1 -or $_ -gt 999999 -or ($_ -gt 2 -and ($_ - 1) % $SampleEvery) } | Measure-Object).Count))) {
+        throw 'Use up to 32 unique positive scene numbers on the readback cadence.'
+    }
+    if ($CheckPublished -and $CaptureAt.Count) { throw '-CheckPublished excludes extra captures.' }
+    $general = $CaptureAt.Count -or $Save -or $MetalManifest -or $ManifestSha256 -or $CaptureMsl -or $VerifyOnly -or
         $CheckPublished -or $NativeImports -or $NativePixelStats -or $ParallelValidation -or $HighQoS -or $PreferPerformanceCores -or $Engine -or
         $Backend -or $NativeBridge -or $ProfileBlocks -or $ParallelReadback -or $OverlapPresent -or $Window -or $ReferenceImage -or
         $PSBoundParameters.ContainsKey('Gpu')
@@ -80,6 +87,7 @@ try {
         if ($ParallelReadback) { $flags += '--parallel-readback' }
         if ($OverlapPresent) { $flags += '--overlap-present' }
         if ($ReferenceImage) { $flags += '--reference' }
+        foreach ($frame in $CaptureAt) { $flags += @('--capture-at', $frame) }
         if ($Window) { $flags += '--window' }
         if ($Swapchain) { $flags += @('--swapchain', '--sample-every', $SampleEvery) }
         if ($HighQoS) { $flags += '--high-qos' }

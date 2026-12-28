@@ -47,6 +47,9 @@ try {
     & $scriptFile @base @exact -Swapchain -SampleEvery 64 -OverlapPresent
     Assert-GravityMarkFlag ($probe.Sent -ccontains '--swapchain' -and $probe.Sent -ccontains '--window' -and
         $probe.Sent -ccontains '--sample-every' -and $probe.Sent -contains '64') 'Missing Vulkan sampling'
+    & $scriptFile @base @exact -Swapchain -SampleEvery 64 -CaptureAt 1,2,65
+    Assert-GravityMarkFlag ((@($probe.Sent | Where-Object { $_ -ceq '--capture-at' })).Count -eq 3 -and
+        $probe.Sent -contains '65') 'Missing selected captures'
     & $scriptFile @base @exact -ParallelReadback
     Assert-GravityMarkFlag ($probe.Sent -ccontains '--parallel-readback' -and
         $probe.Sent -notcontains '--overlap-present') 'Missing worker readback mode'
@@ -59,6 +62,11 @@ try {
         Assert-GravityMarkFlag ($probe.Sent -ccontains $arg) "Missing combined option $arg"
     }
     $invalid = @(
+        ($exact + @{ CaptureAt = 1,2,2 }),
+        ($exact + @{ CaptureAt = 0 }),
+        ($exact + @{ CaptureAt = 1..33 }),
+        ($exact + @{ CaptureAt = 2; CheckPublished = $true; VerifyOnly = $true }),
+        ($exact + @{ CaptureAt = 3; Swapchain = $true; SampleEvery = 64 }),
         ($exact + @{ ParallelValidation = $true }),
         ($exact + @{ Window = $true; VerifyOnly = $true; CheckPublished = $true }),
         @{ Window = $true; Msl23 = $true },

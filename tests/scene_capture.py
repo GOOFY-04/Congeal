@@ -244,6 +244,31 @@ class SceneEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_shaders(opts, execution, worker)
 
+    def test_diagnostic_captures_respect_readback_cadence_and_scene_hash(self):
+        from general_graphics import capture_selection, check_captures
+        from PIL import Image
+        self.assertEqual(capture_selection([65, 2, 1], 64), [1, 2, 65])
+        for numbers in ([65, 65], [0], [-1], [False], [3], [1000000], list(range(1, 34))):
+            with self.assertRaisesRegex(ValueError, '32 unique'):
+                capture_selection(numbers, 64)
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory)
+            (dest/'captures').mkdir()
+            pic = Image.frombytes('RGBA', (1920, 1080), self.varied, 'raw', 'BGRA')
+            image = dest/'captures/scene-2.png'
+            pic.save(image)
+            report = dict(capturedScenes=[2], sampleEvery=64, scenePresentations=[
+                {}, dict(bgraSha256=hashlib.sha256(self.varied).hexdigest())])
+            check_captures(dest, report, [2])
+            with self.assertRaisesRegex(ValueError, 'selection'):
+                check_captures(dest, report, [])
+            with self.assertRaisesRegex(ValueError, 'missing'):
+                check_captures(dest, dict(report, capturedScenes=[65]), [65])
+            pic.paste((1, 2, 3, 4), (0, 0, 100, 100))
+            pic.save(image)
+            with self.assertRaisesRegex(ValueError, 'changed diagnostic capture'):
+                check_captures(dest, report, [2])
+
     def test_frame_selection_and_encoded_levels(self):
         from PIL import Image
         scenes = [dict(elapsedSeconds=x, variedInterior=x != 26) for x in (1, 25, 26, 27, 52, 77, 102, 127, 152, 177)]
