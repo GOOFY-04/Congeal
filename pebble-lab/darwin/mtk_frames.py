@@ -7,7 +7,8 @@ from image import require
 # from the top left. The guest expects window points from the bottom left.
 EVENT_TYPE = {
     'mouseDown:': 1, 'mouseUp:': 2, 'rightMouseDown:': 3, 'rightMouseUp:': 4,
-    'mouseMoved:': 5, 'mouseDragged:': 6, 'keyDown:': 10, 'keyUp:': 11,
+    'mouseMoved:': 5, 'mouseDragged:': 6, 'rightMouseDragged:': 7, 'otherMouseDragged:': 27,
+    'keyDown:': 10, 'keyUp:': 11,
     'flagsChanged:': 12, 'scrollWheel:': 22, 'otherMouseDown:': 25, 'otherMouseUp:': 26,
 }
 

@@ -328,8 +328,6 @@ class EncoderABI:
                 or op == 'depthStencilTexture' and not depth_format):
             return 0
         require(pixel in (80, 81, 115), 'drawable requires BGRA8 or RGBA16Float')
-        if pixel == 115:
-            require(not self.present_gpu, 'RGBA16Float drawables require SDR readback presentation')
         require(depth_format in (0, 250, 252, 260), 'unsupported view depth/stencil format')
         key = info['device'], width, height, pixel, samples, depth_format, bool(info.get('framebufferOnly', 1))
         current = self.drawables.get(view)

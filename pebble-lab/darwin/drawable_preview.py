@@ -10,7 +10,10 @@ class DrawablePreview:
         self.read_all = read_all
         self.keyboard = keyboard
         self.window = None
-        self.stats = record['swapchain'] = dict(frames=0, readbacks=0, generations=0, keyEvents=0)
+        self.buttons = self.flags = 0
+        self.keys = set()
+        self.stats = record['swapchain'] = dict(frames=0, readbacks=0, generations=0, keyEvents=0,
+                                                pointerEvents=0, modifierEvents=0, unhandledEvents=0)
 
     def _attach(self):
         from window import Window
@@ -25,7 +28,7 @@ class DrawablePreview:
         self.window.interrupt_on_close = True
 
     def present_gpu(self, vm, desc, texture):
-        require(vm is self.vm and desc['pixelFormat'] in (80, 81), 'expected a BGRA8 drawable')
+        require(vm is self.vm and desc['pixelFormat'] in (80, 81, 115), 'expected a BGRA8 or RGBA16Float drawable')
         if self.window is None:
             self._attach()
         win = self.window
@@ -38,22 +41,73 @@ class DrawablePreview:
         read = self.read_all or n in self.selected
         self.stats.update(frames=n, generations=info['generation'], mode=info['mode'],
                           width=info['width'], height=info['height'])
+        win.drawable_size = desc.get('width', info['width']), desc.get('height', info['height'])
         self.stats['readbacks'] += int(read)
+        if desc['pixelFormat'] == 115:
+            self.stats['linearToSRGB'] = self.stats.get('linearToSRGB', 0)+1
         if not self.keyboard:
             win.events.clear()
         return info, read
 
-    def next_key(self):
-        if self.window is None or not self.keyboard:
+    def take_event(self, window, mask=-1, dequeue=True):
+        """Translate one Win32 event outside the native callback. Preserve masked events."""
+        from mtk_frames import EVENT_TYPE
+        if self.window is None or not self.keyboard or not window:
             return None
-        while self.window.events:
-            op, code, data = self.window.events.popleft()
-            if op not in ('keyDown:', 'keyUp:'):
+        if window != getattr(self.window, 'guest', window):
+            return None
+        queue = self.window.events
+        for index, (op, x, y) in enumerate(queue):
+            kind = EVENT_TYPE[op]
+            if not mask & (1 << kind):
                 continue
-            values = data or {}
-            text = values.get('characters', {
-                36: '\r', 48: '\t', 49: ' ', 51: '\x7f', 53: '\x1b',
-                123: '\uf702', 124: '\uf703', 125: '\uf701', 126: '\uf700',
-            }.get(code, ''))
-            return op == 'keyDown:', code, text, values.get('modifierFlags', 0)
-        return None
+            data = dict(window=window, type=kind, modifierFlags=self.flags)
+            if kind in (10, 11):
+                values = y or {}
+                text = values.get('characters', {
+                    36: '\r', 48: '\t', 49: ' ', 51: '\x7f', 53: '\x1b',
+                    123: '\uf702', 124: '\uf703', 125: '\uf701', 126: '\uf700',
+                }.get(x, ''))
+                data.update(keyCode=x, characters=text, charactersIgnoringModifiers=text,
+                            modifierFlags=values.get('modifierFlags', 0))
+                if dequeue:
+                    (self.keys.add if kind == 10 else self.keys.discard)(x)
+                    self.stats['keyEvents'] += 1
+            elif kind == 12:
+                data.update(modifierFlags=x)
+                if dequeue:
+                    self.flags = x
+                    self.stats['modifierEvents'] += 1
+            else:
+                self._pointer(window, op, x, y, data, dequeue)
+                if dequeue:
+                    self.stats['pointerEvents'] += 1
+            if dequeue:
+                del queue[index]
+            return data
+
+    def _pointer(self, window, op, x, y, data, dequeue):
+        vm = self.vm
+        state = vm.objects[window][1]
+        if op == 'scrollWheel:':
+            data.update(scrollingDeltaY=y, deltaY=y, locationInWindow=state.get('mouse', (0., 0.)))
+            return
+        ox, oy, w, h = state['frame']
+        width, height = self.window.drawable_size
+        point = (x*w/width, (height-y)*h/height)
+        px, py = state.get('mouse', point)
+        button = 2 if op.startswith('other') else int(op.startswith('right'))
+        data.update(deltaX=point[0]-px, deltaY=py-point[1], buttonNumber=button,
+                    pressure=1. if op.endswith(('Down:', 'Dragged:')) else 0., locationInWindow=point)
+        if dequeue:
+            if op.endswith('Down:'):
+                self.buttons |= 1 << button
+            elif op.endswith('Up:'):
+                self.buttons &= ~(1 << button)
+            state['mouse'] = point
+            # Quartz measures from the top of the primary display. Never
+            # move the Windows pointer or sample input from other windows.
+            screen = vm.kit.message(window, 'screen')
+            top = vm.handle(screen, 'NSScreen')['frame'][3]
+            vm.cg.cursor = (ox+point[0], top-oy-point[1])
+            vm.cg.cursor_moved = True

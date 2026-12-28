@@ -94,12 +94,10 @@ def call(system, name, a, b, c, d, e):
     return 0
 
 
-def poll_key(vm, app, mask, dequeue):
-    """Nonblocking NSApplication poll for a scheduled key. Peek retains queue order."""
+def poll_event(vm, app, mask, dequeue):
+    """Nonblocking NSApplication poll for scheduled keys or local window events. Peek retains queue order."""
     system = vm.extension
-    if not getattr(system, 'key_events', None):
-        return 0
-    for index, (when, down, code, text) in enumerate(system.key_events):
+    for index, (when, down, code, text) in enumerate(getattr(system, 'key_events', ())):
         if when > vm.encoder.presented:
             break
         kind = 10 if down else 11
@@ -113,6 +111,12 @@ def poll_key(vm, app, mask, dequeue):
             system.key_events.pop(index)
             system.keys_sent += 1
         return event
+    preview = getattr(system, 'drawable_preview', None)
+    if preview and preview.window and preview.window.events:
+        data = preview.take_event(vm.kit.message(app, 'keyWindow'), mask, dequeue)
+        if data:
+            data['timestamp'] = clocks.uptime_ns()/1e9
+            return vm.obj('NSEvent', data, True)
     return 0
 
 
@@ -122,35 +126,36 @@ def key_event(vm, window, down, code, text, flags):
                                   charactersIgnoringModifiers=text, modifierFlags=flags), True)
 
 
-def dispatch_key(vm, event):
+def dispatch_event(vm, event):
+    from mtk_frames import EVENT_TYPE
     data = vm.handle(event, 'NSEvent')
-    require(data['type'] in (10, 11), 'expected a key event')
     window = data['window']
-    view = vm.kit.message(window, 'firstResponder') or vm.kit.message(window, 'contentView')
-    op = 'keyDown:' if data['type'] == 10 else 'keyUp:'
+    kind = data['type']
+    op = next((op for op, n in EVENT_TYPE.items() if n == kind), None)
+    require(op, 'unsupported application input')
+    view = vm.kit.message(window, 'firstResponder') if kind in (10, 11, 12) else 0
+    view = view or vm.kit.message(window, 'contentView')
     addr = vm.objc.resolve(view, op)
+    if not addr and kind not in (10, 11):
+        preview = getattr(vm.extension, 'drawable_preview', None)
+        if preview:
+            preview.stats['unhandledEvents'] += 1
+        return 0
     require(addr, 'no guest key responder')
     return vm.branch(addr, view, vm.objc.sel(op), event)
 
 
-def deliver_key(vm, loop, app, live=None):
-    system = vm.extension
-    if live:
-        down, code, text, flags = live
-    else:
-        _, down, code, text = system.key_events[0]
-        flags = 0
-    window = vm.kit.message(app, 'keyWindow')
-    require(window, 'no key window for scheduled input')
+def deliver_event(vm, loop, app):
     pool = vm.service('objc_autoreleasePoolPush', *([0]*8))
-    event = key_event(vm, window, down, code, text, flags)
+    event = poll_event(vm, app, -1, True)
+    if not event:
+        vm.service('objc_autoreleasePoolPop', pool, *([0]*7))
+        return False
     loop['callback'] = ('input', pool)
-    if live:
-        system.drawable_preview.stats['keyEvents'] += 1
-    else:
-        system.key_events.pop(0)
-        system.keys_sent += 1
-    return dispatch_key(vm, event)
+    if dispatch_event(vm, event) is not None:
+        # No responder for this event. Resume the loop to drain the pool.
+        vm.branch(vm.event_gate)
+    return True
 
 
 def run(vm, ptr):
@@ -203,11 +208,11 @@ def pump(vm):
                                                        object=app, userInfo=0))
                 return vm.branch(addr, delegate, vm.objc.sel(op), note)
             return vm.branch(vm.event_gate)
-    if getattr(system, 'key_events', None) and system.key_events[0][0] <= vm.encoder.presented:
-        return deliver_key(vm, loop, app)
     preview = getattr(system, 'drawable_preview', None)
-    if preview and (live := preview.next_key()):
-        return deliver_key(vm, loop, app, live)
+    if ((getattr(system, 'key_events', None) and system.key_events[0][0] <= vm.encoder.presented)
+            or (preview and preview.keyboard and preview.window and preview.window.events)):
+        if deliver_event(vm, loop, app):
+            return None
     sources = {ptr: kind for (ptr, _), kind in loop.get('sources', {}).items()}
     timers = sorted((vm.handle(p, k)['deadline'], vm.handle(p, k)['order'], p)
                     for p, k in sources.items() if k in (TIMER, 'NSTimer'))

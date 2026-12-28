@@ -27,6 +27,7 @@ struct Chain {
     next: usize,
     extent: vk::Extent2D,
     format: vk::Format,
+    checked_blit: Option<vk::Format>,
     mode: vk::PresentModeKHR,
 }
 
@@ -213,9 +214,12 @@ impl Presenter {
         if width == 0 || height == 0 {
             return Err("cannot present a minimized window".into());
         }
-        let (image, home, format) = tex
+        let (image, home, source_format) = tex
             .presentation_source()
             .ok_or("unsupported swapchain source")?;
+        // A blit to an sRGB image encodes the linear RGB channels after
+        // filtering. Keep the guest's half-float texture and alpha untouched.
+        let format = display_format(source_format);
         let desc = tex.descriptor();
         let size = vk::Extent2D {
             width: desc.width,
@@ -229,6 +233,23 @@ impl Presenter {
                 self.rebuild(format, width, height)?;
             }
             let c = &mut self.chain;
+            let blit = source_format != c.format || size != c.extent;
+            if blit && c.checked_blit != Some(source_format) {
+                let (_, instance) = self.ctx.instance.raw();
+                let gpu = self.ctx.dev.raw().physical_device;
+                let features = |fmt| {
+                    instance
+                        .get_physical_device_format_properties(gpu, fmt)
+                        .optimal_tiling_features
+                };
+                use vk::FormatFeatureFlags as F;
+                if !features(source_format).contains(F::BLIT_SRC | F::SAMPLED_IMAGE_FILTER_LINEAR)
+                    || !features(c.format).contains(F::BLIT_DST)
+                {
+                    return Err("missing swapchain blit format features".into());
+                }
+                c.checked_blit = Some(source_format);
+            }
             let slot = &mut c.slots[c.next];
             let dev = self.ctx.dev.raw().device;
             dev.wait_for_fences(&[slot.done], true, TIMEOUT)
@@ -259,8 +280,12 @@ impl Presenter {
                 image,
                 home,
                 size,
-                c.images[index as usize],
-                c.extent,
+                Destination {
+                    image: c.images[index as usize],
+                    extent: c.extent,
+                    final_layout: vk::ImageLayout::PRESENT_SRC_KHR,
+                },
+                blit,
             );
             dev.end_command_buffer(cmd).map_err(describe)?;
             let waits = [vk::SemaphoreSubmitInfo::default()
@@ -304,16 +329,34 @@ impl Presenter {
     }
 }
 
+fn display_format(source: vk::Format) -> vk::Format {
+    match source {
+        vk::Format::R16G16B16A16_SFLOAT => vk::Format::B8G8R8A8_SRGB,
+        other => other,
+    }
+}
+
+struct Destination {
+    image: vk::Image,
+    extent: vk::Extent2D,
+    final_layout: vk::ImageLayout,
+}
+
 unsafe fn transfer(
     dev: &ash::Device,
     cmd: vk::CommandBuffer,
     src: vk::Image,
     home: vk::ImageLayout,
     size: vk::Extent2D,
-    dst: vk::Image,
-    extent: vk::Extent2D,
+    destination: Destination,
+    blit: bool,
 ) {
     use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+    let Destination {
+        image: dst,
+        extent,
+        final_layout,
+    } = destination;
     let range = vk::ImageSubresourceRange::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .level_count(1)
@@ -347,7 +390,7 @@ unsafe fn transfer(
         cmd,
         &vk::DependencyInfo::default().image_memory_barriers(&before),
     );
-    if size == extent {
+    if !blit {
         let region = vk::ImageCopy::default()
             .src_subresource(layer)
             .dst_subresource(layer)
@@ -411,6 +454,17 @@ unsafe fn transfer(
             vk::Filter::LINEAR,
         );
     }
+    let mut finish = barrier
+        .image(dst)
+        .old_layout(dst_copy)
+        .new_layout(final_layout)
+        .src_stage_mask(S::TRANSFER)
+        .src_access_mask(A::TRANSFER_WRITE);
+    if final_layout != L::PRESENT_SRC_KHR {
+        finish = finish
+            .dst_stage_mask(S::ALL_COMMANDS)
+            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE);
+    }
     let after = [
         barrier
             .image(src)
@@ -420,12 +474,7 @@ unsafe fn transfer(
             .src_access_mask(A::TRANSFER_READ)
             .dst_stage_mask(S::ALL_COMMANDS)
             .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE),
-        barrier
-            .image(dst)
-            .old_layout(dst_copy)
-            .new_layout(L::PRESENT_SRC_KHR)
-            .src_stage_mask(S::TRANSFER)
-            .src_access_mask(A::TRANSFER_WRITE),
+        finish,
     ];
     dev.cmd_pipeline_barrier2(
         cmd,
@@ -498,6 +547,111 @@ impl Drop for Presenter {
         unsafe {
             let _ = self.clear();
             self.khr.destroy_surface(self.surface, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::{rm_device, rm_region, rm_texture};
+
+    #[test]
+    fn display_formats_keep_byte_targets_and_encode_half_floats() {
+        use vk::Format as F;
+        for format in [F::B8G8R8A8_UNORM, F::B8G8R8A8_SRGB] {
+            assert!(display_format(format) == format);
+        }
+        assert!(display_format(F::R16G16B16A16_SFLOAT) == F::B8G8R8A8_SRGB);
+    }
+
+    #[test]
+    #[ignore = "requires a local Vulkan device with linear filtering on RGBA16Float"]
+    fn transfer_half_to_srgb() {
+        // Use the exact presentation commands with a readable surrogate
+        // destination. This catches a raw copy, a missing sRGB encode,
+        // swapped channels, alpha conversion and damage to the source.
+        unsafe {
+            let device = rm_device(-1);
+            assert!(!device.is_null());
+            let device = Box::from_raw(device);
+            let tex = |pixel| {
+                let p = rm_texture(&*device, pixel, 2, 1, 5, 0, 1);
+                assert!(!p.is_null());
+                Box::from_raw(p)
+            };
+            let src = tex(115);
+            let dst = tex(81);
+            let source = |h: &crate::objects::Handle| {
+                let Object::Texture(t, _) = &h.obj else {
+                    panic!()
+                };
+                t.presentation_source().unwrap()
+            };
+            let (from, home, format) = source(&src);
+            let (to, final_layout, target) = source(&dst);
+            assert!(target == display_format(format));
+            let mut floats = [
+                0x3800u16, 0x3400, 0x3000, 0x3800, 0xbc00, 0x4000, 0x3c00, 0x3c00,
+            ];
+            let original = floats;
+            let region = |h: &crate::objects::Handle, write, ptr, bytes: usize| {
+                assert!(rm_region(h, write, 0, 0, 0, 2, 1, bytes as u64, ptr, bytes));
+            };
+            region(&src, true, floats.as_mut_ptr().cast(), 16);
+            // replace_region queues an upload. Flush both image initializations
+            // before submitting a raw transfer outside the runtime scheduler.
+            floats.fill(0);
+            region(&src, false, floats.as_mut_ptr().cast(), 16);
+            assert_eq!(floats, original);
+            let raw = device.ctx.dev.raw();
+            let dev = raw.device;
+            let info =
+                vk::CommandPoolCreateInfo::default().queue_family_index(raw.queue_family_index);
+            let pool = dev.create_command_pool(&info, None).unwrap();
+            let allocate = vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .command_buffer_count(1);
+            let cmd = dev.allocate_command_buffers(&allocate).unwrap()[0];
+            dev.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
+                .unwrap();
+            let extent = vk::Extent2D {
+                width: 2,
+                height: 1,
+            };
+            transfer(
+                dev,
+                cmd,
+                from,
+                home,
+                extent,
+                Destination {
+                    image: to,
+                    extent,
+                    final_layout,
+                },
+                true,
+            );
+            dev.end_command_buffer(cmd).unwrap();
+            let commands = [cmd];
+            let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
+            device.ctx.dev.with_present_queue(|queue| {
+                dev.queue_submit(queue, &submit, vk::Fence::null()).unwrap();
+                dev.queue_wait_idle(queue).unwrap();
+            });
+            dev.destroy_command_pool(pool, None);
+
+            let mut pixel = [0u8; 8];
+            region(&dst, false, pixel.as_mut_ptr(), 8);
+            for (value, expected) in pixel.iter().zip([99, 137, 188, 128, 255, 255, 0, 255]) {
+                assert!(
+                    value.abs_diff(expected) <= 1,
+                    "unexpected BGRA pixels {pixel:?}"
+                );
+            }
+            floats.fill(0);
+            region(&src, false, floats.as_mut_ptr().cast(), 16);
+            assert_eq!(floats, original);
         }
     }
 }

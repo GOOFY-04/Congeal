@@ -256,8 +256,17 @@ class RunLoopTests(unittest.TestCase):
         self.assertEqual(system.keys_sent, 2)
         self.assertFalse(system.key_events)
 
+    def test_carbon_event_clock_uses_media_time_seconds(self):
+        from unicorn.arm64_const import UC_ARM64_REG_D0
+        vm = self.vm
+        vm.abi.functions = set()
+        with patch('time.perf_counter', return_value=12.125):
+            for name in ('GetCurrentEventTime', 'CACurrentMediaTime'):
+                self.assertEqual(vm.service(name, *([0]*8)), 0)
+                self.assertEqual(struct.pack('<Q', vm.uc.reg_read(UC_ARM64_REG_D0)), struct.pack('<d', 12.125))
+
     def test_application_key_poll_respects_masks_and_dequeue(self):
-        from cf_loop import poll_key, dispatch_key
+        from cf_loop import poll_event, dispatch_event
         from runner import key_events
         vm, system = self.vm, self.vm.extension
         vm.abi.functions = set()
@@ -268,7 +277,7 @@ class RunLoopTests(unittest.TestCase):
         vm.objc.sel = lambda op: {'keyDown:': 55, 'keyUp:': 56}[op]
         pool = vm.service('objc_autoreleasePoolPush', *([0]*8))
         def poll(mask=-1, dequeue=True):
-            return poll_key(vm, vm.kit.application, mask, dequeue)
+            return poll_event(vm, vm.kit.application, mask, dequeue)
         self.assertEqual(poll(), 0)
         vm.encoder.presented = 2
         self.assertEqual(poll(1 << 11), 0)
@@ -277,14 +286,14 @@ class RunLoopTests(unittest.TestCase):
         self.assertEqual(system.keys_sent, 0)
         down = poll()
         self.assertEqual(vm.handle(down, 'NSEvent')['characters'], '\t')
-        dispatch_key(vm, down)
+        dispatch_event(vm, down)
         self.assertEqual(vm.uc.reg_read(X0), RIGHT)
         self.assertEqual(vm.uc.reg_read(X0+1), 55)
         self.assertEqual(vm.uc.reg_read(X0+2), down)
         self.assertEqual(poll(), 0)
         vm.encoder.presented = 3
         up = poll(1 << 11)
-        dispatch_key(vm, up)
+        dispatch_event(vm, up)
         self.assertEqual(vm.uc.reg_read(X0+1), 56)
         self.assertEqual(system.keys_sent, 2)
         self.assertEqual(poll(), 0)
@@ -305,7 +314,7 @@ class RunLoopTests(unittest.TestCase):
         record = {}
         preview = system.drawable_preview = DrawablePreview(vm, record, [])
         preview.window = SimpleNamespace(events=deque([
-            ('flagsChanged:', 1 << 17, 0), ('keyDown:', 36, 0),
+            ('keyDown:', 36, 0),
             ('keyUp:', 36, 0), ('keyDown:', 0, dict(characters='A', modifierFlags=1 << 17))]))
         for op, code, text, flags in ((55, 36, '\r', 0), (56, 36, '\r', 0), (55, 0, 'A', 1 << 17)):
             pump(vm)
@@ -316,6 +325,36 @@ class RunLoopTests(unittest.TestCase):
         self.assertEqual(record['swapchain']['keyEvents'], 3)
         with self.assertRaises(EventLoopReady):
             pump(vm)
+
+    def test_preview_pump_delivers_mouse_and_skips_unhandled_events(self):
+        from cf_loop import pump
+        from collections import deque
+        from drawable_preview import DrawablePreview
+        from guest_errors import EventLoopReady
+        vm, system = self.vm, self.vm.extension
+        vm.abi.functions = set()
+        vm.encoder = SimpleNamespace(presented=1)
+        vm.cg = SimpleNamespace(functions=set())
+        screen = vm.obj('NSScreen', {'frame': (0, 0, 1200, 900)})
+        guest = vm.obj('NSWindow', {'frame': (5, 10, 400, 200)})
+        vm.kit.message = lambda p, name: dict(keyWindow=guest, contentView=RIGHT, screen=screen)[name]
+        vm.objc.resolve = lambda p, op: CODE+64 if p == RIGHT and op == 'mouseDown:' else 0
+        vm.objc.sel = lambda op: 55 if op == 'mouseDown:' else 0
+        preview = system.drawable_preview = DrawablePreview(vm, {}, [])
+        preview.window = SimpleNamespace(guest=guest, drawable_size=(800, 400),
+                                         events=deque([('mouseMoved:', 28, 38), ('mouseDown:', 30, 40)]))
+        pump(vm)
+        self.assertEqual(preview.stats['unhandledEvents'], 1)
+        pump(vm)
+        event = vm.uc.reg_read(X0+2)
+        self.assertEqual(vm.uc.reg_read(X0), RIGHT)
+        self.assertEqual(vm.uc.reg_read(X0+1), 55)
+        self.assertEqual(vm.handle(event, 'NSEvent')['locationInWindow'], (15., 180.))
+        self.assertEqual(vm.cg.cursor, (20., 710.))
+        with self.assertRaises(EventLoopReady):
+            pump(vm)
+        self.assertNotIn(event, vm.objects)
+        self.assertEqual(preview.stats['pointerEvents'], 2)
 
     def test_null_dictionary_callbacks_preserve_pointer_keys_and_borrow_values(self):
         vm = self.vm

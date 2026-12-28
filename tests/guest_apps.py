@@ -318,6 +318,77 @@ class AppLaunchTests(unittest.TestCase):
         kit.message(arrow, 'set')
         self.assertTrue(all(x not in vm.objects for x in (cursor, image, rep)))
 
+    def test_vulkan_pointer_masks_and_coordinates_do_not_require_readback(self):
+        from appkit import AppKit
+        from cf_loop import poll_event
+        from collections import deque
+        from coregraphics import CoreGraphics
+        from drawable_preview import DrawablePreview
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace, vm.metal_labels = {}, [], [], {}
+        vm.abi = vm.pipeline = None
+        vm.native_resource_type = type(None)
+        kit = vm.kit = AppKit(vm)
+        app = kit.alloc(vm.objc.cls('NSApplication'))
+        guest = kit.alloc(vm.objc.cls('NSWindow'))
+        kit.message(guest, 'makeKeyAndOrderFront:')
+        self.assertEqual(kit.message(vm.objc.cls('NSInputManager'), 'currentInputManager'), 0)
+        state = vm.handle(guest, 'NSWindow')
+        state.update(frame=(15, 30, 400, 300))
+        kit.screen = vm.obj('NSScreen', dict(frame=(0, 0, 1024, 768)))
+        cg = vm.cg = CoreGraphics(vm)
+        preview = vm.extension.drawable_preview = DrawablePreview(vm, {}, [])
+        events = deque([('mouseMoved:', 200, 100), ('mouseDown:', 220, 120),
+                        ('mouseDragged:', 208, 136), ('mouseUp:', 204, 134),
+                        ('scrollWheel:', 0, -2), ('keyDown:', 4, dict(characters='h')),
+                        ('keyUp:', 4, 0), ('flagsChanged:', 1 << 17, 0)])
+        preview.window = SimpleNamespace(guest=guest, events=events, drawable_size=(800, 600))
+
+        def poll(mask=-1, remove=True):
+            return poll_event(vm, app, mask, remove)
+
+        def get(event):
+            return vm.handle(event, 'NSEvent')
+
+        self.assertEqual(poll(1 << 3), 0)
+        self.assertEqual(get(poll(1 << 1, False))['locationInWindow'], (110., 240.))
+        self.assertEqual((preview.buttons, cg.cursor, len(events)), (0, (0., 0.), 8))
+        self.assertEqual(get(poll())['locationInWindow'], (100., 250.))
+        self.assertEqual(cg.cursor, (115., 488.))
+        down = poll()
+        self.assertEqual(get(down)['type'], 1)
+        kit.message(down, 'pressure')
+        self.assertEqual(kit._float(), 1.)
+        kit.message(down, 'tilt')
+        self.assertEqual(tuple(kit._doubles(2)), (0., 0.))
+        self.assertEqual(kit.message(down, 'pointingDeviceType'), 0)
+        self.assertEqual(kit.message(down, 'uniqueID'), 0)
+        self.assertEqual(kit._class(vm.objc.cls('NSEvent'), 'NSEvent', 'pressedMouseButtons'), 1)
+        self.assertEqual(cg.call('CGEventSourceButtonState', 0, 0, *([0]*6)), 1)
+        drag = get(poll())
+        self.assertEqual((drag['type'], drag['deltaX'], drag['deltaY']), (6, -6., 8.))
+        up = poll()
+        self.assertEqual(get(up)['type'], 2)
+        kit.message(up, 'pressure')
+        self.assertEqual(kit._float(), 0.)
+        self.assertEqual(preview.buttons, 0)
+        self.assertEqual(get(poll(1 << 10))['characters'], 'h')
+        self.assertEqual(cg.call('CGEventSourceKeyState', 0, 4, *([0]*6)), 1)
+        wheel = poll()
+        self.assertEqual(get(wheel)['deltaY'], -2)
+        self.assertEqual(get(wheel)['locationInWindow'], (102., 233.))
+        for selector in ('phase', 'momentumPhase', 'subtype'):
+            self.assertEqual(kit.message(wheel, selector), 0)
+        self.assertEqual(get(poll())['type'], 11)
+        self.assertEqual(cg.call('CGEventSourceKeyState', 0, 4, *([0]*6)), 0)
+        self.assertEqual(get(poll())['type'], 12)
+        self.assertEqual(cg.call('CGEventSourceFlagsState', *([0]*8)), 1 << 17)
+        self.assertEqual(poll(), 0)
+        self.assertEqual(preview.stats['pointerEvents'], 5)
+        self.assertEqual(preview.stats['keyEvents'], 2)
+        self.assertEqual(preview.stats['modifierEvents'], 1)
+        self.assertEqual(preview.stats['readbacks'], 0)
+
     def test_virtual_cursor_converts_display_to_cocoa_coordinates(self):
         from appkit import AppKit
         from coregraphics import CoreGraphics, D0

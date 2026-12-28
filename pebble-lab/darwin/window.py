@@ -122,6 +122,7 @@ class Window:
         self._preview = self._shown = False
         self._alpha = None
         self._frame = None
+        self.drawable_size = None
         self._position = None
         self.closed = False
         self.interrupt_on_close = False
@@ -285,22 +286,30 @@ class Window:
             self._thread()
 
     def _viewport(self, width, height):
-        info = self._frame[1]
-        scale = min(width/info.width, height/-info.height)
-        dw, dh = max(1, round(info.width*scale)), max(1, round(-info.height*scale))
+        sw, sh = self._source_size()
+        scale = min(width/sw, height/sh)
+        # Rust f64::round rounds positive half-pixels up in the Vulkan blit.
+        pixels = (lambda v: math.floor(v+0.5)) if self.vulkan else round
+        dw, dh = max(1, pixels(sw*scale)), max(1, pixels(sh*scale))
         return (width-dw)//2, (height-dh)//2, dw, dh
 
+    def _source_size(self):
+        if self.vulkan:
+            return self.drawable_size
+        if self._frame:
+            return self._frame[1].width, -self._frame[1].height
+
     def _drawable_point(self, width, height, lp, clamp=False):
-        """Invert the same integer letterbox rectangle used by StretchDIBits."""
-        if not self._frame or width <= 0 or height <= 0:
+        """Invert the blit rectangle without requiring a Vulkan readback."""
+        if not self._source_size() or width <= 0 or height <= 0:
             return None
         left, top, dw, dh = self._viewport(width, height)
         x, y = ct.c_short(lp & 0xffff).value-left, ct.c_short((lp >> 16) & 0xffff).value-top
         if not clamp and not (0 <= x < dw and 0 <= y < dh):
             return None
-        info = self._frame[1]
-        return (max(0, min(info.width-1, x*info.width//dw)),
-                max(0, min(-info.height-1, y*-info.height//dh)))
+        sw, sh = self._source_size()
+        return (max(0, min(sw-1, x*sw//dw)),
+                max(0, min(sh-1, y*sh//dh)))
 
     def _input(self, hwnd, msg, wp, lp):
         # Never enter Unicorn from a Win32 callback, including during capture
@@ -359,7 +368,8 @@ class Window:
             return False
         bounds = w.RECT()
         checked(user.GetClientRect(hwnd, ct.byref(bounds)))
-        point = self._drawable_point(bounds.right, bounds.bottom, lp, self._pressed is not None)
+        point = self._drawable_point(bounds.right, bounds.bottom, lp,
+                                     self._pressed is not None or bool(self._buttons))
         if msg in (WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONUP):
             key=msg&~1
             if msg==key and point is not None:
@@ -388,6 +398,11 @@ class Window:
             if self._pressed is not None:
                 self._pressed = point
                 selector = 'mouseDragged:'
+            elif self.vulkan and self._buttons:
+                key = next(reversed(self._buttons))
+                op = self._buttons[key][0]
+                self._buttons[key] = (op, point)
+                selector = op.removesuffix('Up:')+'Dragged:'
             if self.events and self.events[-1][0] == selector:
                 self.events.pop()
             self.events.append((selector, *point))

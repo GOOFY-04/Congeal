@@ -3,6 +3,7 @@ import hashlib
 from pathlib import Path
 import plistlib
 import struct
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -293,6 +294,21 @@ class GuestEnvironmentTests(unittest.TestCase):
 
 
 class FrameCaptureTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'win32', 'Win32 coordinate mapping')
+    def test_vulkan_letterbox_uses_half_up_rounding_and_clamped_drags(self):
+        from window import Window
+        win = Window(None, vulkan=True)
+        self.assertIsNone(win._drawable_point(960, 540, 1))
+        win.drawable_size = (640, 480)
+        self.assertEqual(win._viewport(960, 540), (120, 0, 720, 540))
+        self.assertEqual(win._drawable_point(960, 540, 480 | (270 << 16)), (320, 240))
+        self.assertIsNone(win._drawable_point(960, 540, 119))
+        self.assertIsNone(win._drawable_point(960, 540, 840))
+        self.assertEqual(win._drawable_point(960, 540, 840 | (546 << 16), True), (639, 479))
+        self.assertEqual(win._drawable_point(960, 540, -1, True), (0, 0))
+        win.drawable_size = (8, 5)
+        self.assertEqual(win._viewport(4, 4), (0, 0, 4, 3))
+
     def test_app_driven_swapchain_reads_only_requested_frames(self):
         from drawable_preview import DrawablePreview
         from guest_errors import PreviewClosed
@@ -307,10 +323,13 @@ class FrameCaptureTests(unittest.TestCase):
         win = preview.window = SimpleNamespace(poll=lambda: None, closed=False, present_gpu=present,
                                                events=deque([('keyDown:', 36, 0)]))
         def draw():
-            return preview.present_gpu(vm, {'device': 1, 'pixelFormat': 80}, 15)[1]
-        self.assertIsNone(preview.next_key())
+            desc = {'device': 1, 'pixelFormat': 115, 'width': 640, 'height': 480}
+            return preview.present_gpu(vm, desc, 15)[1]
+        self.assertIsNone(preview.take_event(1))
         self.assertEqual([draw() for _ in range(5)], [False, True, False, False, True])
         self.assertEqual(row['swapchain']['readbacks'], 2)
+        self.assertEqual(row['swapchain']['linearToSRGB'], 5)
+        self.assertEqual(win.drawable_size, (640, 480))
         self.assertFalse(win.events)
         with self.assertRaisesRegex(ValueError, 'sequence'):
             draw()

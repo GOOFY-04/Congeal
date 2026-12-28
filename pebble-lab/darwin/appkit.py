@@ -96,7 +96,7 @@ class AppKit:
         NSApplication NSMenu NSMenuItem NSString NSWindow NSAlert NSButton NSTextField NSNotification
         NSProcessInfo NSLock NSBundle NSDictionary NSMutableDictionary NSArray NSMutableArray NSEnumerator NSNumber AVAudioEngine
         NSSet NSMutableSet NSTrackingArea NSAttributedString NSMutableAttributedString
-        NSDate NSDateFormatter NSRunLoop NSTimer NSAppleEventManager NSRegularExpression NSTextCheckingResult NSEvent NSCursor
+        NSDate NSDateFormatter NSRunLoop NSTimer NSAppleEventManager NSRegularExpression NSTextCheckingResult NSEvent NSCursor NSInputManager
         NSRunningApplication NSScreen NSNotificationCenter NSDistributedNotificationCenter NSWorkspace NSLocale NSAppearance NSView GCController CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions NSBitmapImageRep NSImage
     """.split())
@@ -334,6 +334,8 @@ class AppKit:
             return self._return_doubles(*self._doubles(4))
         if name == 'NSWindow' and op in ('allowsAutomaticWindowTabbing', 'setAllowsAutomaticWindowTabbing:'):
             return 0  # This window bridge has no automatic tabs.
+        if name == 'NSInputManager' and op == 'currentInputManager':
+            return 0  # No active legacy input method or marked text.
         if name == 'NSEvent' and op == 'setMouseCoalescingEnabled:':
             self.mouse_coalescing = bool(a)
             return 0
@@ -357,7 +359,8 @@ class AppKit:
                 y = self.vm.handle(screen, 'NSScreen')['frame'][3] - y
             return self._return_doubles(x, y)
         if name == 'NSEvent' and op in ('pressedMouseButtons', 'modifierFlags'):
-            return 0
+            preview = getattr(self.vm.extension, 'drawable_preview', None)
+            return (preview.buttons if op == 'pressedMouseButtons' else preview.flags) if preview else 0
         if name == 'NSDate' and op in ('distantPast', 'distantFuture'):
             return self._new(name, -63114076800. if op == 'distantPast' else 63113904000., True)
         if name == 'NSAppearance' and op == 'appearanceNamed:':
@@ -734,11 +737,11 @@ class AppKit:
                              k != 'Class' and self.objc.inherits(k, 'NSWindow')), 0)
             if (op=='nextEventMatchingMask:untilDate:inMode:dequeue:' and self.vm.extension
                     and (not b or self.vm.handle(b, 'NSDate') <= 0)):
-                from cf_loop import poll_key
-                return poll_key(self.vm, p, a, rest and rest[0] & 1)
+                from cf_loop import poll_event
+                return poll_event(self.vm, p, a, rest and rest[0] & 1)
             if op == 'sendEvent:' and self.vm.extension:
-                from cf_loop import dispatch_key
-                return dispatch_key(self.vm, a)
+                from cf_loop import dispatch_event
+                return dispatch_event(self.vm, a)
             if op=='setApplicationIconImage:':
                 self._set_object(v,'icon',a,'NSImage')
                 return 0
@@ -926,6 +929,12 @@ class AppKit:
                                   if item[0] != a or (key and item[2] != key) or (source and item[3] != source)]
                 return 0
         if kind == 'NSEvent':
+            if op in ('pressure', 'rotation', 'tangentialPressure'):
+                return self._return_float(v.get(op, 0.))
+            if op == 'tilt':
+                return self._return_doubles(0., 0.)
+            if op in ('pointingDeviceType', 'uniqueID'):
+                return 0  # Standard mouse, no tablet or pen identity.
             if op == 'timestamp' and 'timestamp' in v:
                 return self._return_doubles(v['timestamp'])
             if op == 'window':
@@ -935,7 +944,8 @@ class AppKit:
                 return v['type']
             if op == 'locationInWindow' and 'locationInWindow' in v:
                 return self._return_doubles(*v['locationInWindow'])
-            if op in ('keyCode', 'modifierFlags', 'buttonNumber', 'clickCount', 'isARepeat'):
+            if op in ('keyCode', 'modifierFlags', 'buttonNumber', 'clickCount', 'isARepeat',
+                      'subtype', 'phase', 'momentumPhase', 'isDirectionInvertedFromDevice'):
                 return int(v.get(op, 1 if op == 'clickCount' else 0))
             if op in ('characters', 'charactersIgnoringModifiers'):
                 text = v.get(op, '\x1b' if v.get('keyCode') == 53 else None)
@@ -1540,6 +1550,13 @@ class AppKit:
             v.update(rect=tuple(self._doubles(4)), options=a, owner=b, userInfo=c)
             return p
         if kind=='NSView':
+            # A guest override may call super after handling an event. This
+            # bridge has a single content view and no further pointer target.
+            if op in ('mouseMoved:', 'mouseDown:', 'mouseUp:', 'mouseDragged:', 'rightMouseDown:',
+                      'rightMouseUp:', 'rightMouseDragged:', 'otherMouseDown:', 'otherMouseUp:',
+                      'otherMouseDragged:', 'scrollWheel:', 'flagsChanged:'):
+                self.vm.handle(a, 'NSEvent')
+                return 0
             if op in ('convertPoint:fromView:', 'convertPoint:toView:',
                       'convertRect:fromView:', 'convertRect:toView:'):
                 # Axis-aligned, unflipped content views use window coordinates.

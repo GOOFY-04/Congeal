@@ -56,7 +56,14 @@ class CoreGraphics:
             vm.handle(a, 'CGEventSource')['suppression'] = struct.unpack('<d', struct.pack('<Q', vm.uc.reg_read(D0)))[0]
             return 0
         if name in ('CGEventSourceKeyState', 'CGEventSourceButtonState', 'CGEventSourceFlagsState'):
-            return 0  # No keyboard events on an offscreen display.
+            preview = getattr(vm.extension, 'drawable_preview', None)
+            if not preview:
+                return 0
+            if name == 'CGEventSourceKeyState':
+                return int(b in preview.keys)
+            if name == 'CGEventSourceButtonState':
+                return int(b < 32 and preview.buttons & (1 << b) != 0)
+            return preview.flags
         if name in ('CGEventCreate', 'CGEventCreateMouseEvent'):
             import clocks
             if a:

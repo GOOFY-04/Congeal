@@ -168,7 +168,7 @@ def counters(vm):
         **(dict(blockProfile=system.threads.block_profile.snapshot(final=True))
            if system.threads.block_profile else {}),
         clockCalls=sum(vm.events[n] for n in ('clock', 'clock_gettime', 'clock_gettime_nsec_np', 'mach_absolute_time', 'mach_continuous_time',
-                                              'gettimeofday', 'CACurrentMediaTime')),
+                                              'gettimeofday', 'CACurrentMediaTime', 'GetCurrentEventTime')),
         nativeImports=bool(vm.native_gate),
         inlineImportCalls=vm.native_gate.state.inline_calls if vm.native_gate else 0,
         inlineMathCalls=vm.native_gate.state.inline_math if vm.native_gate else 0,

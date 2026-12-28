@@ -65,7 +65,7 @@ class ObjCRegistry:
         NSURLRequest NSMutableURLRequest NSURLConnection NSMutableData
         NSRunLoop NSTimer NSAppleEventManager NSDateFormatter NSRegularExpression NSTextCheckingResult
         AVAudioOutputNode AVAudioMixerNode AVAudioFormat AVAudioSourceNode
-        NSJSONSerialization NSEvent NSCursor NSNull
+        NSJSONSerialization NSEvent NSCursor NSInputManager NSNull
         NSRunningApplication NSScreen NSWorkspace NSLocale NSAppearance NSView GCController NSNotificationCenter NSDistributedNotificationCenter CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions MTLComputePipelineDescriptor MTLHeapDescriptor NSBitmapImageRep NSImage
         MTLStageInputOutputDescriptor MTLFunctionConstantValues MTLFunctionConstant MTLFunctionDescriptor

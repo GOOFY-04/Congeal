@@ -138,7 +138,7 @@ class Darwin:
             syms+=['NSApplicationMain','lab_nib_ready','NSClassFromString','NSSelectorFromString','NSStringFromClass','NSStringFromSelector',
                    'objc_opt_class','objc_opt_isKindOfClass',
                    'objc_allocWithZone','objc_alloc','objc_opt_self','objc_msgSendSuper2','objc_getProtocol',
-                   'CACurrentMediaTime','CFAbsoluteTimeGetCurrent','bzero','malloc_size']
+                   'CACurrentMediaTime','CFAbsoluteTimeGetCurrent','GetCurrentEventTime','bzero','malloc_size']
             syms+=sorted(self.abi.functions)
             from foundation import Foundation
             self.foundation=Foundation(self)
@@ -784,9 +784,9 @@ class Darwin:
                     raise NotImplementedError('unresolved '+self.unresolved[a])
                 val=self.kit.alloc(a)
                 return self.objc.alloc_instance(a) if val is NotImplemented else val
-            if name in ('CACurrentMediaTime','CFAbsoluteTimeGetCurrent'):
+            if name in ('CACurrentMediaTime','CFAbsoluteTimeGetCurrent','GetCurrentEventTime'):
                 from unicorn.arm64_const import UC_ARM64_REG_D0
-                t=time.perf_counter() if name=='CACurrentMediaTime' else time.time()-978307200
+                t=time.time()-978307200 if name=='CFAbsoluteTimeGetCurrent' else time.perf_counter()
                 self.uc.reg_write(UC_ARM64_REG_D0,struct.unpack('<Q',struct.pack('<d',t))[0])
                 return 0
             if name=='bzero':
