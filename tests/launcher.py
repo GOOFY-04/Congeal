@@ -281,6 +281,64 @@ class MetalViewLoopTests(unittest.TestCase):
         self.assertEqual(loop.delivered, 4)
 
 
+class GuestEnvironmentTests(unittest.TestCase):
+    def test_guest_variables_are_explicit_and_bounded(self):
+        from runner import guest_environment
+        self.assertEqual(guest_environment([]), {})
+        self.assertEqual(guest_environment(['A=1=2', '_B=']), dict(A='1=2', _B=''))
+        for entries in (['X'], ['X=a', 'X=b'], ['HOME=/tmp'], ['9x=0'], ['A=\0'],
+                        ['BAD-NAME=0'], ['A='+'x'*4097], ['A=0']*65):
+            with self.assertRaises(ValueError):
+                guest_environment(entries)
+
+
+class FrameCaptureTests(unittest.TestCase):
+    def test_app_driven_swapchain_reads_only_requested_frames(self):
+        from drawable_preview import DrawablePreview
+        from guest_errors import PreviewClosed
+        from collections import deque
+        vm = SimpleNamespace(handle=lambda p, k: 42)
+        counter = iter([1, 2, 3, 4, 5, 7])
+        def present(device, texture):
+            self.assertEqual((device, texture), (42, 15))
+            return dict(frame=next(counter), generation=2, mode='fifo', width=800, height=450)
+        row = {}
+        preview = DrawablePreview(vm, row, [2, 5], keyboard=False)
+        win = preview.window = SimpleNamespace(poll=lambda: None, closed=False, present_gpu=present,
+                                               events=deque([('keyDown:', 36, 0)]))
+        def draw():
+            return preview.present_gpu(vm, {'device': 1, 'pixelFormat': 80}, 15)[1]
+        self.assertIsNone(preview.next_key())
+        self.assertEqual([draw() for _ in range(5)], [False, True, False, False, True])
+        self.assertEqual(row['swapchain']['readbacks'], 2)
+        self.assertFalse(win.events)
+        with self.assertRaisesRegex(ValueError, 'sequence'):
+            draw()
+        win.closed = True
+        with self.assertRaises(PreviewClosed):
+            draw()
+
+    def test_selected_presentations_are_private_and_hashed_before_png_conversion(self):
+        from runner import frame_capture
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / 'frames'
+            output = {}
+            callback = frame_capture(folder, [2, 4], output)
+            pixels = b'\x00\x01\xff\xff'
+            for n in (1, 2, 2, 3):
+                callback(dict(presented=n, width=1, height=1), pixels)
+            self.assertEqual(output['capturedFrames'], [
+                dict(present=2, width=1, height=1, sha256=hashlib.sha256(pixels).hexdigest())])
+            self.assertEqual(len(list(folder.glob('*.png'))), 1)
+            with Image.open(folder/'frame-000002.png') as image:
+                self.assertEqual(image.getpixel((0, 0)), (255, 1, 0, 255))
+            with self.assertRaises(ValueError):
+                callback(dict(presented=4, width=2, height=1), pixels)
+            with self.assertRaises(ValueError):
+                frame_capture(folder, [1], {})
+
+
 class ShaderCacheTests(unittest.TestCase):
     def test_local_cache_is_scoped_bounded_and_rejects_corruption(self):
         from shader_cache import ShaderCache, valid
@@ -346,6 +404,69 @@ class SelectorTests(unittest.TestCase):
         kit.message(alert, 'setAccessoryView:', label)
         self.assertEqual(kit.message(alert, 'runModal'), 2**64 - 1001)
         self.assertNotIn('abc', str(vm.trace))
+
+    def test_utf32_constants_and_key_enumeration(self):
+        from appkit import AppKit
+        vm = self.vm
+        vm.image.binds = {}
+        vm.pools, vm.trace = [], []
+        vm.kit = kit = AppKit(vm)
+        text = 'a\U0001f680'
+        vm.uc.mem_write(RIGHT, text.encode('utf-32le'))
+        ptr = kit.alloc(vm.objc.cls('NSString'))
+        self.assertEqual(kit.message(ptr, 'initWithBytes:length:encoding:', RIGHT, 8, 0x9c000100), ptr)
+        self.assertEqual(kit.string(ptr), text)
+        self.assertEqual(kit.message(ptr, 'length'), 3)
+        dictionary = kit._new('NSDictionary', {text: ptr, 'second': ptr})
+        keys = kit.message(dictionary, 'keyEnumerator')
+        for expected in [text, 'second']:
+            key = kit.message(keys, 'nextObject')
+            self.assertEqual(kit.string(key), expected)
+            self.assertEqual(kit.message(dictionary, 'objectForKey:', key), ptr)
+        self.assertEqual(kit.message(keys, 'nextObject'), 0)
+        self.assertEqual(kit.message(keys, 'nextObject'), 0)
+
+    def test_appkit_mutable_collections_share_ownership_with_cf_and_menus_detach_once(self):
+        import corefoundation as cf
+        from appkit import AppKit
+        vm = self.vm
+        vm.image.binds = {}
+        vm.abi = vm.pipeline = None
+        vm.pools, vm.trace, vm.metal_labels = [], [], {}
+        vm.native_resource_type = type(None)
+        vm.kit = kit = AppKit(vm)
+        key = kit.nsstring('key')
+        value = kit.nsstring('value')
+        d = kit.message(vm.objc.cls('NSMutableDictionary'), 'dictionary')
+        a = kit.message(vm.objc.cls('NSMutableArray'), 'arrayWithCapacity:', 3)
+        cf.call(vm.extension, 'CFDictionarySetValue', d, key, value, 0, 0, 0, 0, 0)
+        self.assertEqual(kit.message(d, 'objectForKey:', key), value)
+        kit.message(d, 'setObject:forKeyedSubscript:', value, key)
+        self.assertNotIn(d, vm.extension.owned_dicts)
+        self.assertEqual(vm.objects[value][2], 2)
+        kit.message(a, 'addObject:', value)
+        kit.message(a, 'addObject:', value)
+        self.assertEqual(vm.handle(a, 'NSArray'), [value, value])
+        self.assertEqual(vm.objects[value][2], 4)
+        kit.message(a, 'removeObject:', value)
+        self.assertEqual(kit.message(a, 'count'), 0)
+        copy = kit.message(d, 'copy')
+        vm.ref(d, -1)
+        self.assertEqual(kit.message(copy, 'objectForKey:', key), value)
+        vm.ref(copy, -1)
+        vm.ref(a, -1)
+        self.assertEqual(vm.objects[value][2], 1)
+        menu, item, child = (kit._new(kind) for kind in ('NSMenu', 'NSMenuItem', 'NSMenu'))
+        kit.message(menu, 'addItem:', item)
+        kit.message(menu, 'setSubmenu:forItem:', child, item)
+        kit.message(menu, 'removeItemAtIndex:', 0)
+        self.assertNotIn(item, kit._owners)
+        kit.message(menu, 'addItem:', item)
+        vm.ref(item, -1)
+        vm.ref(menu, -1)
+        self.assertNotIn(item, kit._owners)
+        self.assertNotIn(item, vm.objects)
+        self.assertEqual(vm.objects[child][2], 1)
 
     def test_number_conversions_and_type_identifiers(self):
         import corefoundation as cf
@@ -1024,6 +1145,114 @@ class ForkTests(unittest.TestCase):
         vm.uc.reg_write(LR, RETURN)
         vm.uc.mem_write(LEFT, b'parent\0')
         vm.uc.mem_write(RIGHT, struct.pack('<QQ', LEFT, 0))
+
+    def invoke(self, name, *args):
+        return self.proc.call(name, *args, *([0]*(8-len(args))))
+
+    def test_float_vector_operations_include_strides_and_in_place_results(self):
+        write, read, call = self.vm.uc.mem_write, self.vm.uc.mem_read, self.invoke
+        write(LEFT, struct.pack('<5f', 1, 99, 2, 98, 4))
+        write(RIGHT, struct.pack('<3f', 4, 6, 8))
+        out = RIGHT+40
+        for name, result in [('vDSP_vsub', (3, 4, 4)), ('vDSP_vdiv', (4, 3, 2)),
+                             ('vDSP_vmul', (4, 12, 32)), ('vDSP_vadd', (5, 8, 12))]:
+            self.assertEqual(call(name, LEFT, 2, RIGHT, 1, out+8, (1 << 64)-1, 3), 0)
+            self.assertEqual(struct.unpack('<3f', read(out, 12)), result[::-1])
+        for name, value in [('vDSP_sve', 7), ('vDSP_maxv', 4), ('vDSP_measqv', 7)]:
+            call(name, LEFT+16, (1 << 64)-2, out, 3)
+            self.assertEqual(struct.unpack('<f', read(out, 4))[0], value)
+        call('vDSP_vsmsa', LEFT, 2, RIGHT, RIGHT+4, LEFT, 2, 3)
+        self.assertEqual(struct.unpack('<5f', read(LEFT, 20)), (10, 99, 14, 98, 22))
+        call('vDSP_vsmul', RIGHT, 1, RIGHT, RIGHT, 1, 3)
+        call('vDSP_vsadd', RIGHT, 1, RIGHT, RIGHT, 1, 3)
+        self.assertEqual(struct.unpack('<3f', read(RIGHT, 12)), (32, 40, 48))
+        for stride, n in ((0, 1), (1, 0), (1, (1 << 22)+1), (1 << 48, 3)):
+            with self.assertRaises(ValueError):
+                call('vDSP_maxv', LEFT, stride, out, n)
+
+    def test_stream_fileno_shares_offsets_and_releases_guest_descriptor(self):
+        vm, system, call = self.vm, self.proc, self.invoke
+        system.threads.current = SimpleNamespace(errno=RIGHT+400)
+        system.stdin, vm.stdout_file, system.stderr = 100, 101, 102
+        vm.alloc = lambda n: LEFT+1024
+        vm.uc.mem_write(LEFT, b'worker\0')
+        vm.uc.mem_write(RIGHT, b'rb\0')
+        stream = call('fopen$DARWIN_EXTSN', LEFT, RIGHT)
+        fd = call('fileno', stream)
+        self.assertEqual(fd, 3)
+        self.assertEqual(call('fileno', stream), fd)
+        from unicorn.arm64_const import UC_ARM64_REG_SP as SP
+        vm.uc.reg_write(SP, RIGHT+48)
+        system.put(RIGHT+48, 'Q', 1)
+        self.assertEqual(call('fcntl', fd, 1), 0)
+        self.assertEqual(call('fcntl', fd, 2), 0)
+        self.assertEqual(call('fcntl', fd, 1), 1)
+        self.assertEqual(call('read', fd, RIGHT+16, 8), 8)
+        self.assertEqual(call('ftell', stream), 8)
+        self.assertEqual(call('tcgetattr', fd, RIGHT+16), -1)
+        self.assertEqual(system.get(system.errno, 'I'), 25)
+        self.assertEqual(call('fclose', stream), 0)
+        self.assertNotIn(fd, system.fds)
+        self.assertEqual(call('fileno', stream), -1)
+        self.assertEqual(system.get(system.errno, 'I'), 9)
+        fd = call('open', LEFT)
+        self.assertEqual(call('fcntl', fd, 1), 0)
+        stream = call('fdopen', fd, RIGHT)
+        self.assertEqual(call('fileno', stream), fd)
+        self.assertEqual(call('close', fd), 0)
+        self.assertNotIn(stream, system.streams)
+        self.assertEqual(system.stream_fds, {})
+
+    def test_guest_vm_ownership_and_private_readonly_no_copy_subranges(self):
+        import ctypes as ct
+        vm, system, call = self.vm, self.proc, self.invoke
+        system.threads.current = SimpleNamespace(errno=RIGHT+400)
+        vm.page = 0x500000000
+        self.assertEqual(call('vm_allocate', 0, RIGHT, 16, 1), 4)
+        self.assertEqual(call('vm_allocate', 0x101, RIGHT, 32769, 1), 0)
+        base = system.get(RIGHT)
+        self.assertEqual(system.map_live, 49152)
+        self.assertEqual(call('posix_madvise', base, 32769, 2), 0)
+        self.assertEqual(call('posix_madvise', base+1, 7, 2), 22)
+        self.assertEqual(call('posix_madvise', base, 49153, 2), 12)
+        api = MetalABI.__new__(MetalABI)
+        api.vm, api.page_size, api.no_copy_buffers = vm, 16384, 0
+        api.buffers, api.placements, api.devices = {}, {}, {9: 1}
+        native = ct.create_string_buffer(16384)
+        vm.metal = SimpleNamespace(checked=lambda p: p, destroy=lambda h: None)
+        vm.ref = lambda p, delta: p
+        vm.callbacks.copy_block = lambda block: (block, 0)
+        api.lib = SimpleNamespace(rm_contents=lambda h: ct.addressof(native))
+        def allocate(dev, size, options, source):
+            api.buffer_bytes = size
+            api.buffers[9] = dict(size=size, handle=7)
+            vm.objects[9] = ['MTLBuffer', dict(length=size), 1]
+            native.raw = bytes(vm.uc.mem_read(source, size))
+            return 9
+        api._buffer = allocate
+        addr = base+16384
+        vm.uc.mem_write(addr-4, b'edgeDATA')
+        vm.uc.mem_write(addr+16380, b'tailNEXT')
+        vm.uc.mem_protect(base, 49152, 1)
+        self.assertEqual(api._borrow(1, addr+1, 64, 0, 0), 0)
+        self.assertEqual(api._borrow(1, addr, 32769, 0, 0), 0)
+        self.assertEqual(api._borrow(1, addr, 511, 0, 5), 9)
+        self.assertEqual(vm.handle(9, 'MTLBuffer')['length'], 511)
+        self.assertEqual(native.raw[:4]+native.raw[-4:], b'DATAtail')
+        self.assertEqual(api._borrow(1, base, 32768, 0, 0), 0)
+        self.assertEqual(call('vm_deallocate', 0x101, base, 49152), 1)
+        def protection():
+            return next(mode for lo, hi, mode in vm.uc.mem_regions() if lo <= addr <= hi)
+        self.assertEqual(protection(), 1)
+        native[2] = b'X'
+        api.release_buffer(9)
+        self.assertEqual(protection(), 1)
+        self.assertEqual(vm.uc.mem_read(addr-4, 8), b'edgeDAXA')
+        self.assertEqual(vm.uc.mem_read(addr+16380, 8), b'tailNEXT')
+        self.assertEqual(vm.callbacks.deallocators, [(5, addr, 511)])
+        self.assertFalse(system.borrowed)
+        self.assertEqual(call('vm_deallocate', 0x101, base, 32769), 0)
+        self.assertEqual(system.map_live, 0)
 
     def test_guest_foundation_directories_and_copies(self):
         from foundation import Foundation
@@ -2327,6 +2556,23 @@ class BindingRangeTests(unittest.TestCase):
         self.assertFalse(self.state['uniforms'])
         self.enc.send(20, 'setVertexBufferOffset:atIndex:', (12, 7))
 
+    def test_sparse_sampler_slots_are_opt_in_and_render_only(self):
+        vm = self.enc.vm
+        vm.objects[20] = ('MTLRenderCommandEncoder', 10, 1)
+        op = 'setVertexSamplerStates:withRange:'
+        with self.assertRaisesRegex(ValueError, 'binding range'):
+            self.enc.send(20, op, (32, 16, 1))
+        vm.extension = SimpleNamespace(experimental_family=4)
+        self.enc.send(20, op, (32, 16, 1))
+        self.enc.send(20, 'setFragmentSamplerState:atIndex:', (5, 31))
+        self.assertEqual([(r.op, r.slot, r.a) for r in self.state['records']],
+                         [(27, 16, 304), (32, 31, 305)])
+        with self.assertRaisesRegex(ValueError, 'binding range'):
+            self.enc.send(20, op, (32, 31, 2))
+        vm.objects[20] = ('MTLComputeCommandEncoder', 10, 1)
+        with self.assertRaisesRegex(ValueError, 'binding range'):
+            self.enc.send(20, 'setSamplerStates:withRange:', (32, 16, 1))
+
     def test_dynamic_strides_use_vertex_slots_and_validate_whole_range(self):
         from encoder_abi import STRIDED_RANGE, STRIDED
         from metal_selectors import supports
@@ -2503,6 +2749,45 @@ class CommandQueueTests(unittest.TestCase):
         self.assertEqual(p.depth_record(s), (7, 0, 0x00070607, 0xffffffff, 0xff00,
                                             0x04070600, 0xffffffff, 0xff00))
 
+    def test_queue_reservations_preserve_order_and_implicit_enqueue(self):
+        queue = self.enc.queues.create(1, 4)
+        send = lambda cmd, op: self.enc.send(cmd, op, ())
+        a, b, c, d = [send(queue, 'commandBuffer') for _ in range(4)]
+        order, called = [], []
+        self.vm.callbacks = SimpleNamespace(group_handlers=lambda groups: called.extend(groups))
+        def submit(ptr, state):
+            self.assertEqual(state['status'], 0)
+            order.append(ptr)
+            state['status'] = 4
+            if 'queueCallbacks' in state:
+                state['queueCallbacks'].append((ptr, [ptr+8]))
+            self.enc._cancel(ptr)
+            return 0
+        self.enc._submit = submit
+        for cmd in (a, b, c):
+            self.assertEqual(send(cmd, 'enqueue'), 0)
+            self.assertEqual(send(cmd, 'status'), 1)
+            with self.assertRaisesRegex(ValueError, 'enqueue'):
+                send(cmd, 'enqueue')
+        send(d, 'commit')
+        send(b, 'commit')
+        self.assertEqual(send(b, 'status'), 2)
+        with self.assertRaisesRegex(ValueError, 'commit'):
+            send(b, 'commit')
+        self.assertFalse(order)
+        send(a, 'commit')
+        self.assertEqual(order, [a, b])
+        self.assertEqual(send(c, 'status'), 1)
+        self.assertEqual(send(d, 'status'), 2)
+        send(c, 'commit')
+        self.assertEqual(order, [a, b, c, d])
+        self.assertEqual(called, [(p, [p+8]) for p in order])
+        self.assertTrue(all(send(p, 'status') == 4 for p in order))
+        self.assertEqual(self.enc.queues.queues[queue].active, 0)
+        self.assertFalse(self.enc.queues.deferred)
+        for ptr in (b, d):
+            self.assertEqual([delta for p, delta in self.refs if p == ptr], [1, -1])
+
     def test_unretained_resource_dies_before_commit(self):
         queue = self.enc.queues.create(1, 1)
         cmd = self.enc.send(queue, 'commandBufferWithUnretainedReferences', ())
@@ -2591,6 +2876,19 @@ class EventTests(unittest.TestCase):
 
 
 class BufferTests(unittest.TestCase):
+    def test_live_handle_and_byte_limits_fail_independently_before_allocation(self):
+        api = MetalABI.__new__(MetalABI)
+        api.max_buffer, api.page_size = 1 << 20, 4096
+        api.buffer_bytes, api.buffer_limit = 4096, 8192
+        api.buffers, api.buffer_handle_limit = {1: {}}, 1
+        with self.assertRaisesRegex(ValueError, 'buffer handle limit'):
+            api._buffer(1, 1, 0)
+        api.buffer_handle_limit = 2
+        with self.assertRaisesRegex(ValueError, 'buffer byte limit'):
+            api._buffer(1, 4097, 0)
+        self.assertEqual(api.buffer_bytes, 4096)
+        self.assertEqual(len(api.buffers), 1)
+
     def test_opt_in_family_checks_limits_and_required_operations(self):
         from unittest.mock import Mock
         lib = SimpleNamespace(rm_device_compute_limit=Mock(return_value=32768),

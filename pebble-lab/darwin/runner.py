@@ -11,7 +11,7 @@ import time
 
 from bundle import Program, guest_inputs
 from image import require
-from guest_errors import EventLoopReady
+from guest_errors import EventLoopReady, PreviewClosed
 from metal_device import Metal
 from readback import GRID_RUN_LIMIT
 
@@ -218,6 +218,7 @@ def counters(vm):
         managedSha256=enc.readback_hash.hexdigest() if enc.hashed_buffers else None,
         peakStagingBytes=metal.managed_peak, diskCacheHits=sum(bool(r.get('diskCacheHit')) for r in vm.compilations),
         noCopyBuffers=metal.no_copy_buffers, peakBufferBytes=metal.buffer_peak,
+        peakBufferHandles=metal.peak_buffer_handles,
         peakMappedBytes=system.map_peak, heapBytes=vm.heap_size,
         largeAllocations=system.large_count, largeAllocationFailures=system.large_failures,
         largestLargeRequestBytes=system.largest_request, peakLargeAllocationBytes=system.large_peak,
@@ -433,6 +434,11 @@ class Launcher:
             system.native_imports = options.native_imports
             system.experimental_family = getattr(options, 'experimental_family', 0)
             system.executable = path
+            if not parent:
+                system.env.update(getattr(options, 'guest_variables', {}))
+            if not parent and getattr(options, 'key_tap', None):
+                system.key_events = key_events(options.key_tap)
+                system.keys_sent = 0
             system.preloads = {item.preload: item.image for item in libraries if item.preload}
             if system.preloads:
                 record['preloadedFrameworks'] = len(system.preloads)
@@ -441,6 +447,8 @@ class Launcher:
                 identity = [record['arm64Sha256'], record.get('linkedSha256', []),
                             self.report.get('backendSha256'), options.gpu, options.guest_macos,
                             system.experimental_family, options.msl23]
+                if getattr(options, 'guest_variables', None):
+                    identity.append(sorted(options.guest_variables.items()))
                 shader_cache = ShaderCache(options.godot_shader_cache, json.dumps(identity).encode())
                 shader_cache.load(system)
                 record['godotShaderCache'] = shader_cache.stats
@@ -515,8 +523,17 @@ class Launcher:
             vm.metal_abi.buffer_limit = options.buffer_mib << 20
             vm.metal_abi.texture_limit = 1 << 30
             vm.metal_abi.texture_handle_limit = options.texture_handles
+            vm.metal_abi.buffer_handle_limit = options.buffer_handles
             vm.metal_abi.heap_limit = 1 << 30
             vm.metal_abi.inherit_linear_storage = options.inherit_linear_storage
+            if not parent and getattr(options, 'capture_frames', None):
+                vm.encoder.on_present = frame_capture(options.capture_frames, options.capture_at, record)
+            if not parent and getattr(options, 'swapchain', False):
+                from drawable_preview import DrawablePreview
+                preview = DrawablePreview(vm, record, options.capture_at, read_all=bool(options.frame),
+                                          keyboard=not options.key_tap)
+                system.drawable_preview = preview
+                vm.encoder.present_gpu = preview.present_gpu
             if self.observer is not None:
                 self.observer.started(vm)
             limited = False
@@ -532,6 +549,9 @@ class Launcher:
                 code = 0
             require(parent or not options.mtk_frames or limited, 'guest exited before reaching the AppKit loop')
             system.check_exit()
+            if hasattr(system, 'drawable_preview') and code == 0:
+                require(record['swapchain']['frames'] == vm.encoder.presented > 0,
+                        'no completed Vulkan presentations')
             if self.observer is not None:
                 self.observer.finished(vm, None if limited else code)
             if vm.encoder.frame:
@@ -544,6 +564,9 @@ class Launcher:
             if not limited:
                 record['exitCode'] = code
             return code
+        except PreviewClosed:
+            record['closedBy'] = 'host'
+            raise
         except Exception as exc:
             if self.stop is None:
                 self.stop = failure(vm, exc)
@@ -554,6 +577,9 @@ class Launcher:
         finally:
             if vm is not None:
                 record.update(counters(vm))
+                if hasattr(system, 'keys_sent'):
+                    record['keyEventsSent'] = system.keys_sent
+                    record['keyEventsPending'] = len(system.key_events)
                 try:
                     if shader_cache is not None:
                         shader_cache.save(system)
@@ -582,6 +608,10 @@ class Launcher:
                 self.report['exitCode'] = code
                 self.report['status'] = 'guest-exited'
             return code
+        except PreviewClosed:
+            self.report['status'] = 'window-closed'
+            print('Congeal | Vulkan preview closed by host', file=sys.stderr)
+            return 0
         except Exception as exc:
             self.report['status'] = 'blocked'
             self.report['stop'] = self.stop or failure(None, exc)
@@ -630,6 +660,66 @@ def backend_option(command):
     command.add_argument('--backend', type=Path, default=BACKEND, help='path to a trusted Congeal Vulkan DLL')
 
 
+def frame_capture(folder, numbers, info):
+    """Capture completed drawables only. Filenames never depend on guest data."""
+    from capture_directory import new_directory
+    from PIL import Image
+    root = new_directory(folder)
+    selected = set(numbers)
+    info['capturedFrames'] = rows = []
+    total = 0
+
+    def save(frame, raw):
+        nonlocal total
+        n = frame['presented']
+        if n not in selected:
+            return
+        w, h = frame['width'], frame['height']
+        require(raw is not None and len(raw) == w*h*4 and 0 < w <= 8192 and 0 < h <= 8192,
+                'frame capture needs BGRA8 pixels')
+        total += len(raw)
+        require(total <= 256 << 20, 'frame capture budget exceeded')
+        with (root/f'frame-{n:06d}.png').open('xb') as f:
+            Image.frombytes('RGBA', (w, h), raw, 'raw', 'BGRA').save(f, format='PNG')
+        rows.append(dict(present=n, width=w, height=h, sha256=hashlib.sha256(raw).hexdigest()))
+        selected.remove(n)
+
+    return save
+
+
+def guest_environment(values):
+    """Opt-in guest values only. Never import the invoking process environment."""
+    require(len(values) <= 64, 'too many guest variables')
+    result = {}
+    for pair in values:
+        key, eq, value = pair.partition('=')
+        require(eq and re.fullmatch('[A-Za-z_][A-Za-z0-9_]{0,126}', key)
+                and '\0' not in value and len(value.encode()) <= 4096, 'invalid guest variable')
+        require(key not in result and key not in ('HOME', 'TMPDIR', 'LANG'), 'duplicate or reserved guest variable')
+        result[key] = value
+    return result
+
+
+def key_events(taps):
+    """Expand unmodified keys into down/up pairs at presentation boundaries."""
+    keys = {'return': (36, '\r'), 'space': (49, ' '), 'escape': (53, '\x1b'),
+            'left': (123, '\uf702'), 'right': (124, '\uf703'),
+            'up': (126, '\uf700'), 'down': (125, '\uf701')}
+    require(len(taps) <= 128, 'too many key taps')
+    events = []
+    for tap in taps:
+        stamp, _, key = tap.lower().partition(':')
+        require(re.fullmatch('[0-9]{1,6}(-[0-9]{1,6})?', stamp) and key in keys,
+                'expected PRESENT:KEY or DOWN-UP:KEY')
+        first, _, last = stamp.partition('-')
+        start = int(first)
+        end = int(last) if last else start+1
+        require(start < end and (not events or start > events[-1][0]), 'overlapping or unordered key taps')
+        code, text = keys[key]
+        events.extend([(start, True, code, text), (end, False, code, text)])
+    return events
+
+
 def parser():
     p = argparse.ArgumentParser(prog='congeal',
         description='Inspect or run trusted macOS ARM64 command-line programs on Windows x64.')
@@ -651,8 +741,13 @@ def parser():
         c.add_argument('--no-libcxx', action='store_true', help='skip the locally built guest libc++')
         if name == 'run':
             execution_options(c)
+            c.add_argument('--guest-env', action='append', default=[], metavar='NAME=VALUE',
+                           help='set an explicit guest-only variable, repeatable (no host inheritance)')
             c.add_argument('--input', type=Path, action='append', default=[], metavar='FILE',
                            help='read-only data at /Inputs/<filename>, repeatable')
+            c.add_argument('--key-tap', action='append', default=[], metavar='PRESENT:KEY',
+                           help='send Return, Space, Escape or an arrow to the guest AppKit view '
+                                'after a presentation, release after the next or use DOWN-UP:KEY')
             c.add_argument('--godot-shader-cache', type=Path, metavar='DIR',
                            help='retain only Godot Metal shader variants across runs in a trusted local directory')
             c.add_argument('--timeout', type=int, default=900, help='shared guest execution budget in seconds')
@@ -661,6 +756,8 @@ def parser():
             c.add_argument('--buffer-mib', type=int, default=2048, help='Metal buffer budget in MiB')
             c.add_argument('--large-mib', type=int, default=3072,
                            help='separate guest malloc budget for requests above 512 MiB (default 3072)')
+            c.add_argument('--buffer-handles', type=int, default=2048,
+                           help='maximum live Metal buffers, independent of the byte budget')
             c.add_argument('--texture-handles', type=int, default=1024,
                            help='maximum live textures plus views (default 1024)')
             c.add_argument('--guest-macos', choices=('13.0', '14.0'), default='13.0',
@@ -668,6 +765,8 @@ def parser():
             c.add_argument('--experimental-family', type=int, choices=(1, 4), default=0,
                            help='opt in to a partial Apple GPU family profile after checking Vulkan limits')
             c.add_argument('--msl23', action='store_true', help='opt in to an MSL 2.3 language ceiling')
+            c.add_argument('--swapchain', action='store_true',
+                           help='present one app-driven CAMetalLayer via Win32 Vulkan, read only requested frames')
             c.add_argument('--mtk-frames', type=int, default=0, metavar='COUNT',
                            help='capture a bounded MTKView delegate loop after NSApplication.run')
             c.add_argument('--mtk-window', action='store_true',
@@ -713,6 +812,10 @@ def parser():
             c.add_argument('--grid-runs', action='store_true',
                            help='include transfer digests and bounded run-length encoded compute grid dimensions')
             c.add_argument('--report', type=Path, help='write a local JSON execution report')
+            c.add_argument('--capture-frames', type=Path, metavar='NEW_DIR',
+                           help='save selected guest presentations to a new local directory')
+            c.add_argument('--capture-at', type=int, action='append', default=[], metavar='PRESENT',
+                           help='one-based presentation to capture, repeat up to 32 times')
             c.add_argument('--frame', type=Path, help='save the last presented frame to a PNG')
     return p
 
@@ -768,8 +871,12 @@ def main(argv=None, *, observer=None):
             print(json.dumps(result, indent=2))
             return 0
         opts.inputs = guest_inputs(opts.input)
+        opts.guest_variables = guest_environment(opts.guest_env)
+        key_events(opts.key_tap)
         require(1 <= opts.timeout <= 86400, 'timeout must be 1 to 86400 seconds')
         require(0 <= opts.mtk_frames <= 10000, 'Metal view frame count must be 0 to 10000')
+        require(not opts.swapchain or not (opts.mtk_frames or opts.mtk_window or observer),
+                '--swapchain requires the application-driven loop without another presenter')
         require(not opts.mtk_window or opts.mtk_frames, '--mtk-window requires a positive --mtk-frames count')
         if opts.mtk_work_items is not None:
             require(opts.mtk_frames, '--mtk-work-items requires a positive --mtk-frames count')
@@ -778,6 +885,7 @@ def main(argv=None, *, observer=None):
         require(1 <= opts.buffer_mib <= 6144, 'buffer budget must be 1 to 6144 MiB')
         require(0 <= opts.compute_cache_size <= 256, 'compute cache size must be 0 to 256')
         require(0 <= opts.large_mib <= 6144, 'large allocation budget must be 0 to 6144 MiB')
+        require(1 <= opts.buffer_handles <= 32768, 'buffer handle limit must be 1 to 32768')
         require(1 <= opts.texture_handles <= 16384, 'texture handle limit must be 1 to 16384')
         require((opts.metal_manifest is None) == (opts.manifest_sha256 is None),
                 'supply --metal-manifest and --manifest-sha256 together')
@@ -799,8 +907,13 @@ def main(argv=None, *, observer=None):
         if opts.capture_readbacks is not None:
             opts.digest_transfers = True
             require(opts.report is not None, 'readback capture needs a JSON report')
+        require(bool(opts.capture_frames) == bool(opts.capture_at),
+                'supply --capture-frames and --capture-at together')
+        require(len(opts.capture_at) == len(set(opts.capture_at)) <= 32 and
+                all(1 <= n <= 999999 for n in opts.capture_at), 'invalid presentation selection')
         captures = []
-        for folder in (opts.capture_msl, opts.capture_readbacks, opts.capture_replay, opts.capture_replay_prefixes):
+        for folder in (opts.capture_msl, opts.capture_readbacks, opts.capture_replay,
+                       opts.capture_replay_prefixes, opts.capture_frames):
             if folder is None:
                 continue
             from capture_directory import checked_directory

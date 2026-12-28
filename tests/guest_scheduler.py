@@ -185,6 +185,65 @@ class RunLoopTests(unittest.TestCase):
         pump(vm)
         self.assertEqual(vm.exit_status, 0)
 
+    def test_key_event_pairs_reach_guest_responder_at_present_boundaries(self):
+        from cf_loop import pump
+        from guest_errors import EventLoopReady
+        from runner import key_events
+        self.assertEqual(key_events(['3-7:up']), [(3, True, 126, '\uf700'), (7, False, 126, '\uf700')])
+        for bad in [['1:quit'], ['1:return', '2:space'], ['-2:down'], ['4:left', '0:up'],
+                    ['2-1:up'], ['3-3:space'], ['1-7:left', '6:right']]:
+            with self.assertRaises(ValueError):
+                key_events(bad)
+        vm, system = self.vm, self.vm.extension
+        vm.abi.functions = set()
+        vm.encoder = SimpleNamespace(presented=1)
+        system.key_events, system.keys_sent = key_events(['2:Return']), 0
+        vm.kit.message = lambda p, name: dict(keyWindow=LEFT, firstResponder=RIGHT)[name]
+        vm.objc.resolve = lambda p, op: CODE+64 if p == RIGHT else 0
+        vm.objc.sel = lambda op: {'keyDown:': 55, 'keyUp:': 56}[op]
+        with self.assertRaises(EventLoopReady):
+            pump(vm)
+        self.assertEqual(system.keys_sent, 0)
+        for n in (2, 3):
+            vm.encoder.presented = n
+            pump(vm)
+            self.assertEqual(vm.uc.reg_read(X0), RIGHT)
+            self.assertEqual(vm.uc.reg_read(X0+1), 53+n)
+            event = vm.uc.reg_read(X0+2)
+            data = vm.handle(event, 'NSEvent')
+            self.assertEqual((data['keyCode'], data['type']), (36, n+8))
+            with self.assertRaises(EventLoopReady):
+                pump(vm)
+            self.assertNotIn(event, vm.objects)
+        self.assertEqual(system.keys_sent, 2)
+        self.assertFalse(system.key_events)
+
+    def test_live_keyboard_events_reach_the_guest_outside_win32_callbacks(self):
+        from cf_loop import pump
+        from drawable_preview import DrawablePreview
+        from guest_errors import EventLoopReady
+        from collections import deque
+        vm, system = self.vm, self.vm.extension
+        vm.abi.functions = set()
+        vm.encoder = SimpleNamespace(presented=1)
+        vm.kit.message = lambda p, name: dict(keyWindow=LEFT, firstResponder=RIGHT)[name]
+        vm.objc.resolve = lambda p, op: CODE+64 if p == RIGHT else 0
+        vm.objc.sel = lambda op: {'keyDown:': 55, 'keyUp:': 56}[op]
+        record = {}
+        preview = system.drawable_preview = DrawablePreview(vm, record, [])
+        preview.window = SimpleNamespace(events=deque([
+            ('flagsChanged:', 1 << 17, 0), ('keyDown:', 36, 0),
+            ('keyUp:', 36, 0), ('keyDown:', 0, dict(characters='A', modifierFlags=1 << 17))]))
+        for op, code, text, flags in ((55, 36, '\r', 0), (56, 36, '\r', 0), (55, 0, 'A', 1 << 17)):
+            pump(vm)
+            self.assertEqual(vm.uc.reg_read(X0), RIGHT)
+            self.assertEqual(vm.uc.reg_read(X0+1), op)
+            state = vm.handle(vm.uc.reg_read(X0+2), 'NSEvent')
+            self.assertEqual((state['keyCode'], state['characters'], state['modifierFlags']), (code, text, flags))
+        self.assertEqual(record['swapchain']['keyEvents'], 3)
+        with self.assertRaises(EventLoopReady):
+            pump(vm)
+
     def test_null_dictionary_callbacks_preserve_pointer_keys_and_borrow_values(self):
         vm = self.vm
         key = vm.obj('NSString', 'family')

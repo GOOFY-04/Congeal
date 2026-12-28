@@ -75,6 +75,31 @@ def call(system, name, a, b, c, d, e):
     return 0
 
 
+def deliver_key(vm, loop, app, live=None):
+    system = vm.extension
+    if live:
+        down, code, text, flags = live
+    else:
+        _, down, code, text = system.key_events[0]
+        flags = 0
+    window = vm.kit.message(app, 'keyWindow')
+    require(window, 'no key window for scheduled input')
+    view = vm.kit.message(window, 'firstResponder') or vm.kit.message(window, 'contentView')
+    op = 'keyDown:' if down else 'keyUp:'
+    addr = vm.objc.resolve(view, op)
+    require(addr, 'no guest key responder')
+    pool = vm.service('objc_autoreleasePoolPush', *([0]*8))
+    event = vm.obj('NSEvent', dict(window=window, keyCode=code, type=10 if down else 11,
+                                    characters=text, charactersIgnoringModifiers=text, modifierFlags=flags), True)
+    loop['callback'] = ('input', pool)
+    if live:
+        system.drawable_preview.stats['keyEvents'] += 1
+    else:
+        system.key_events.pop(0)
+        system.keys_sent += 1
+    return vm.branch(addr, view, vm.objc.sel(op), event)
+
+
 def pump(vm):
     """Resume guest code from the import gate, never re-enter the CPU emulator."""
     system = vm.extension
@@ -86,6 +111,8 @@ def pump(vm):
     vm.uc.reg_write(LR, vm.event_gate)
     if isinstance(stage, int):
         vm.ref(stage, -1)
+    elif isinstance(stage, tuple) and stage[0] == 'input':
+        vm.service('objc_autoreleasePoolPop', stage[1], *([0]*7))
     if stage == 'willTerminate':
         state['running'] = False
         vm.exit_status = 0
@@ -113,6 +140,11 @@ def pump(vm):
                                                        object=app, userInfo=0))
                 return vm.branch(addr, delegate, vm.objc.sel(op), note)
             return vm.branch(vm.event_gate)
+    if getattr(system, 'key_events', None) and system.key_events[0][0] <= vm.encoder.presented:
+        return deliver_key(vm, loop, app)
+    preview = getattr(system, 'drawable_preview', None)
+    if preview and (live := preview.next_key()):
+        return deliver_key(vm, loop, app, live)
     sources = {ptr: kind for (ptr, _), kind in loop.get('sources', {}).items()}
     timers = sorted((vm.handle(p, k)['deadline'], vm.handle(p, k)['order'], p)
                     for p, k in sources.items() if k == TIMER)

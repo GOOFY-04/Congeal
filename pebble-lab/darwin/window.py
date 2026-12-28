@@ -124,6 +124,7 @@ class Window:
         self._frame = None
         self._position = None
         self.closed = False
+        self.interrupt_on_close = False
         self.input_enabled = False
         self.events = deque(maxlen=256)
         self._pressed = None
@@ -456,6 +457,9 @@ class Window:
             user.TranslateMessage(ct.byref(event))
             user.DispatchMessageW(ct.byref(event))
             self._thread()
+        if self.closed and self.interrupt_on_close:
+            from guest_errors import PreviewClosed
+            raise PreviewClosed()
 
     def run(self, seconds=0):
         self._thread()
