@@ -190,6 +190,28 @@ class AppLaunchTests(unittest.TestCase):
         kit._class(vm.objc.cls('NSEvent'), 'NSEvent', 'mouseLocation')
         self.assertEqual(tuple(kit._doubles(2)), (131., 647.))
 
+    def test_quartz_mouse_event_is_a_snapshot_without_cursor_side_effects(self):
+        from appkit import AppKit
+        from coregraphics import CoreGraphics
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace = {}, [], []
+        kit = vm.kit = AppKit(vm)
+        kit.screen = vm.obj('NSScreen', dict(frame=(0, 0, 960, 540)))
+        cg = vm.cg = CoreGraphics(vm)
+        kit._return_doubles(120.5, 300.25)
+        e = cg.call('CGEventCreateMouseEvent', 0, 5, 0, *([0]*5))
+        self.assertTrue(e)
+        self.assertEqual(cg.cursor, (0., 0.))
+        cls = vm.objc.cls('NSEvent')
+        ns = kit._class(cls, 'NSEvent', 'eventWithCGEvent:', e)
+        self.assertEqual(kit.message(ns, 'type'), 5)
+        self.assertEqual(kit.message(ns, 'window'), 0)
+        kit.message(ns, 'locationInWindow')
+        self.assertEqual(tuple(kit._doubles(2)), (120.5, 239.75))
+        cg.call('CGEventGetLocation', e, *([0]*7))
+        self.assertEqual(tuple(kit._doubles(2)), (120.5, 300.25))
+        self.assertEqual(cg.call('CGEventCreateMouseEvent', 0, 10, *([0]*6)), 0)
+
     def test_keyboard_uses_utf16_units_and_event_timestamp_is_stable(self):
         from appkit import AppKit
         vm = self.vm

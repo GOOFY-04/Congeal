@@ -322,6 +322,17 @@ class AppKit:
             return 0
         if name == 'NSEvent' and op == 'isMouseCoalescingEnabled':
             return int(getattr(self, 'mouse_coalescing', True))
+        if name == 'NSEvent' and op == 'eventWithCGEvent:':
+            if not a:
+                return 0
+            event = self.vm.handle(a, 'CGEvent')
+            if not event['type']:
+                return 0
+            screen = self._class(self.objc.cls('NSScreen'), 'NSScreen', 'mainScreen')
+            x, y = event['point']
+            location = (x, self.vm.handle(screen, 'NSScreen')['frame'][3] - y)
+            return self._new('NSEvent', dict(type=event['type'], timestamp=event['timestamp'],
+                                             buttonNumber=event['buttonNumber'], locationInWindow=location), True)
         if name == 'NSEvent' and op == 'mouseLocation':
             x, y = self.vm.cg.cursor
             if getattr(self.vm.cg, 'cursor_moved', False):

@@ -17,7 +17,7 @@ class CoreGraphics:
                            'CGDisplayRegisterReconfigurationCallback', 'CGDisplayRemoveReconfigurationCallback',
                            'CGEventSourceCreate', 'CGEventSourceSetLocalEventsSuppressionInterval',
                            'CGEventSourceKeyState', 'CGEventSourceButtonState', 'CGEventSourceFlagsState',
-                           'CGEventCreate', 'CGEventGetLocation', 'CGWarpMouseCursorPosition', 'CGDisplayMoveCursorToPoint',
+                           'CGEventCreate', 'CGEventCreateMouseEvent', 'CGEventGetLocation', 'CGWarpMouseCursorPosition', 'CGDisplayMoveCursorToPoint',
                            'CGDisplayBounds', 'CGDisplayScreenSize', 'CGDisplayHideCursor', 'CGDisplayShowCursor',
                            'CGDirectDisplayCopyCurrentMetalDevice', 'CGGetActiveDisplayList', 'CGDisplayIsBuiltin', 'CGDisplayIOServicePort',
                            'CGDisplayCopyDisplayMode', 'CGDisplayCopyAllDisplayModes', 'CGDisplayModeRelease',
@@ -57,12 +57,22 @@ class CoreGraphics:
             return 0
         if name in ('CGEventSourceKeyState', 'CGEventSourceButtonState', 'CGEventSourceFlagsState'):
             return 0  # No keyboard events on an offscreen display.
-        if name == 'CGEventCreate':
-            return vm.obj('CGEvent', self.cursor)
+        if name in ('CGEventCreate', 'CGEventCreateMouseEvent'):
+            import clocks
+            if a:
+                vm.handle(a, 'CGEventSource')
+            # CGPoint is a homogeneous pair in d0/d1 on ARM64. Constructing
+            # an event neither posts it nor moves the virtual or host cursor.
+            point, event_type, button = self.cursor, 0, 0
+            if name == 'CGEventCreateMouseEvent':
+                event_type, button = b & 0xffffffff, c & 0xffffffff
+                if event_type not in (1, 2, 3, 4, 5, 6, 7, 25, 26, 27):
+                    return 0
+                point = tuple(vm.kit._doubles(2))
+            return vm.obj('CGEvent', dict(point=point, type=event_type, buttonNumber=button,
+                                           timestamp=clocks.uptime_ns() / 1e9))
         if name == 'CGEventGetLocation':
-            for i, value in enumerate(vm.handle(a, 'CGEvent')):
-                vm.uc.reg_write(D0+i, struct.unpack('<Q', struct.pack('<d', value))[0])
-            return 0
+            return vm.kit._return_doubles(*vm.handle(a, 'CGEvent')['point'])
         if name in ('CGWarpMouseCursorPosition', 'CGDisplayMoveCursorToPoint'):
             # Only the virtual primary display exists. Keep Quartz's top-left origin.
             if name == 'CGDisplayMoveCursorToPoint' and a & 0xffffffff != 1:
