@@ -160,6 +160,7 @@ class LibSystem:
         malloc calloc free _Znwm _Znam _ZdlPv _ZdaPv __error getuid getcwd getenv setenv unsetenv
         __memcpy_chk __memset_chk __strcat_chk __strcpy_chk realloc memchr strcpy strncpy strcat strchr strrchr
         strncmp strstr strtol strtoll strtoul strtoull strtoll_l strtoull_l time
+        objc_storeWeak objc_loadWeak objc_loadWeakRetained objc_initWeak objc_destroyWeak objc_copyWeak objc_moveWeak
         objc_storeStrong objc_retainAutorelease objc_retainAutoreleaseReturnValue
         objc_unsafeClaimAutoreleasedReturnValue objc_opt_new objc_alloc_init objc_opt_respondsToSelector
         stat lstat mkdir chdir fopen fopen$DARWIN_EXTSN fclose fread fwrite fseek ftell fseeko ftello rewind
@@ -194,6 +195,7 @@ class LibSystem:
         marker = cwd.find('.app/Contents')
         self.bundle = cwd[:marker+4] if marker >= 0 else None
         self.bundle_info = {}
+        self.guest_cpus = 1
         self.utf8_strings = {}
         self.owned_dicts = set()
         self.pointer_dicts = set()
@@ -226,6 +228,7 @@ class LibSystem:
         self.stream_fds = {}
         self.fd_flags = {}
         self.mapped = {}
+        self.anonymous_maps = set()
         self.guest_jit = False
         self.jit_ranges = set()
         self.jit_maps = self.jit_flushes = 0
@@ -807,7 +810,7 @@ class LibSystem:
                 key = text(a)
             if d:
                 return self.fail(1)
-            # Only one translated CPU context can execute at any instant.
+            # Guest-visible topology is independent of the cooperative scheduler.
             props = {
                 'kern.osrelease': '%d.0.0' % (self.macos_version[0]+9),
                 'hw.cachelinesize': 128,
@@ -816,10 +819,15 @@ class LibSystem:
                 'hw.machine': 'arm64',
                 'hw.memsize': vm.heap_limit,
                 'machdep.cpu.brand_string': 'Translated ARM64',
-                'hw.ncpu': 1,
-                'hw.logicalcpu': 1,
-                'hw.physicalcpu': 1,
-                'hw.activecpu': 1,
+                'hw.ncpu': self.guest_cpus,
+                'hw.logicalcpu': self.guest_cpus,
+                'hw.physicalcpu': self.guest_cpus,
+                'hw.logicalcpu_max': self.guest_cpus,
+                'hw.physicalcpu_max': self.guest_cpus,
+                'hw.activecpu': self.guest_cpus,
+                'hw.nperflevels': 1,
+                'hw.perflevel0.logicalcpu': self.guest_cpus,
+                'hw.perflevel0.physicalcpu': self.guest_cpus,
                 'hw.pagesize': 16384,
                 'hw.optional.arm64': 1,
                 'hw.optional.neon': 1,
@@ -1013,6 +1021,20 @@ class LibSystem:
                 return self.fail(13)
             if jit:
                 d = 0x1002
+            if d == 0x1012:  # MAP_ANON | MAP_PRIVATE | MAP_FIXED
+                # A collector can discard and later recommit pages *inside*
+                # an existing anonymous reservation. Never replace code, file
+                # mappings, borrowed GPU storage or unrelated guest memory.
+                if a % 16384 or not 0 < b <= min(512 << 20, self.map_limit) or c & ~3:
+                    return self.fail(22)
+                length = (b+16383) & -16384
+                if not any(p <= a and a+length <= p+self.mapped[p] for p in self.anonymous_maps):
+                    return self.fail(12)
+                if any(a < p+n and p < a+length for p, n in self.borrowed.items()):
+                    return self.fail(16)
+                vm.uc.mem_unmap(a, length)
+                vm.uc.mem_map(a, length, c)
+                return a
             # Non-fixed addresses are placement hints. The bounded arena
             # chooses an available address and never overwrites a mapping.
             if not 0 < b <= min(512 << 20, self.map_limit) or (c & ~3 and not jit) or d not in (1, 2, 0x1002):
@@ -1056,6 +1078,8 @@ class LibSystem:
                     write(base + i, data)
                 file.seek(pos)
             self.mapped[base] = length
+            if not jit and d == 0x1002:
+                self.anonymous_maps.add(base)
             self.map_live += length
             self.map_peak = max(self.map_peak, self.map_live)
             return base
@@ -1071,6 +1095,12 @@ class LibSystem:
                 return self.fail(16)  # EBUSY
             jit = start in self.jit_ranges
             self.jit_ranges.discard(start)
+            if start in self.anonymous_maps:
+                self.anonymous_maps.remove(start)
+                if start < a:
+                    self.anonymous_maps.add(start)
+                if a+length < start+self.mapped[start]:
+                    self.anonymous_maps.add(a+length)
             end = start + self.mapped.pop(start)
             if start < a:
                 self.mapped[start] = a - start
@@ -1289,6 +1319,16 @@ class LibSystem:
             if not -(1 << 63) <= value < 1 << 63:
                 self.put(self.errno, 'I', 34)
             return min(max(value, -(1 << 63)), (1 << 63) - 1)
+        if name in ('objc_storeWeak', 'objc_initWeak', 'objc_destroyWeak'):
+            return vm.objc.store_weak(a, 0 if name == 'objc_destroyWeak' else b)
+        if name in ('objc_loadWeak', 'objc_loadWeakRetained'):
+            value = vm.ref(vm.objc.weak_slots.get(a, 0), 1)
+            return vm.autorelease(value) if name == 'objc_loadWeak' else value
+        if name in ('objc_copyWeak', 'objc_moveWeak'):
+            vm.objc.store_weak(a, vm.objc.weak_slots.get(b, 0))
+            if name == 'objc_moveWeak':
+                vm.objc.store_weak(b, 0)
+            return 0
         if name == 'objc_storeStrong':
             old = self.get(a)
             self.put(a, 'Q', vm.ref(b, 1))

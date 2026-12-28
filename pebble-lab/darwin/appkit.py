@@ -3,6 +3,7 @@
 All object addresses are guest addresses. The menu graph is built exclusively by
 guest messages. No application resources, host environment or clipboard are read.
 """
+import cf_loop
 import hashlib
 import math
 import posixpath
@@ -91,7 +92,7 @@ class AppKit:
         NSApplication NSMenu NSMenuItem NSString NSWindow NSAlert NSButton NSTextField NSNotification
         NSProcessInfo NSLock NSBundle NSDictionary NSMutableDictionary NSArray NSMutableArray NSEnumerator NSNumber AVAudioEngine
         NSSet NSMutableSet NSTrackingArea NSAttributedString NSMutableAttributedString
-        NSDate NSDateFormatter NSRunLoop NSRegularExpression NSTextCheckingResult NSEvent NSCursor
+        NSDate NSDateFormatter NSRunLoop NSTimer NSAppleEventManager NSRegularExpression NSTextCheckingResult NSEvent NSCursor
         NSRunningApplication NSScreen NSNotificationCenter NSDistributedNotificationCenter NSWorkspace NSLocale NSAppearance NSView GCController CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions NSBitmapImageRep NSImage
     """.split())
@@ -99,7 +100,7 @@ class AppKit:
     def __init__(self, vm):
         self.vm = vm
         self.objc = vm.objc
-        self.application = self.process = self.bundle = self.loop = 0
+        self.application = self.process = self.bundle = 0
         self.run_callback = None
         self.launch_notification = 0
         self.cursor_hides = 0
@@ -144,6 +145,7 @@ class AppKit:
             '_kTISPropertyUnicodeKeyLayoutData': 'TISPropertyUnicodeKeyLayoutData',
             '_kTISTypeKeyboardInputMode': 'TISTypeKeyboardInputMode',
             '_kTISTypeKeyboardLayout': 'TISTypeKeyboardLayout',
+            '_kCFBundleVersionKey': 'CFBundleVersion',
             '_kCAFilterLinear': 'linear',
             '_kCAFilterNearest': 'nearest',
             '_NSApplicationDidChangeScreenParametersNotification': 'NSApplicationDidChangeScreenParametersNotification',
@@ -157,12 +159,15 @@ class AppKit:
         for key in ('GCControllerDidConnectNotification', 'GCControllerDidDisconnectNotification',
                     'NSBundleResourceRequestLowDiskSpaceNotification',
                     'NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification',
+                    'NSURLIsAliasFileKey', 'NSURLIsReadableKey', 'NSURLIsWritableKey',
                     'NSURLIsHiddenKey', 'NSURLIsSystemImmutableKey', 'NSURLVolumeSupportsCaseSensitiveNamesKey',
                     'NSURLVolumeURLKey'):
             string_globals['_' + key] = key
         imports = set(getattr(getattr(vm, 'image', None), 'binds', {}).values())
-        if '_NSZeroRect' in imports:
-            self.stubs['_NSZeroRect'] = vm.bytes(bytes(32))
+        for symbol in ('_NSZeroRect', '_CGRectZero', '_CGSizeZero', '_CGPointZero',
+                       '_NSZeroPoint', '_NSZeroSize'):
+            if symbol in imports and symbol not in self.stubs:
+                self.stubs[symbol] = vm.bytes(bytes(32 if symbol.endswith(('ZeroRect', 'RectZero')) else 16))
         for attribute in ('FamilyNameAttribute', 'TraitsAttribute', 'SymbolicTrait',
                           'WeightTrait', 'WidthTrait', 'URLAttribute'):
             string_globals['_kCTFont' + attribute] = 'kCTFont' + attribute
@@ -340,6 +345,7 @@ class AppKit:
         if name=='CAMetalLayer' and op=='layer':return self._new(name,auto=True)
         if (name,op) in (('NSRunningApplication','currentApplication'),
                          ('NSWorkspace','sharedWorkspace'), ('NSNotificationCenter','defaultCenter'),
+                         ('NSAppleEventManager','sharedAppleEventManager'),
                          ('NSDistributedNotificationCenter','defaultCenter')):
             if not hasattr(self,'singletons'):self.singletons={}
             if name not in self.singletons:self.singletons[name]=self._new(name,{})
@@ -383,9 +389,7 @@ class AppKit:
                 self.bundle = self._new(name)
             return self.bundle
         if name == 'NSRunLoop' and op in ('mainRunLoop', 'currentRunLoop'):
-            if not self.loop:
-                self.loop = self._new(name)
-            return self.loop
+            return cf_loop.current(self.vm.extension, op == 'mainRunLoop')
         if name == 'NSDictionary' and op == 'dictionary':
             return self._new(name, auto=True)
         if name == 'NSArray' and op == 'array':
@@ -591,6 +595,17 @@ class AppKit:
                 if bundle_id and a in self.vm.objects and self.string(a) == bundle_id:
                     apps.append(self.vm.ref(self._class(p, name, 'currentApplication'), 1))
                 return self.vm.autorelease(self.objc.array_taking_ownership(apps))
+            if name == 'NSTimer' and op in (
+                    'scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:',
+                    'timerWithTimeInterval:target:selector:userInfo:repeats:'):
+                interval, = self._doubles(1)
+                require(math.isfinite(interval) and a and b and rest, 'invalid timer parameters')
+                state = cf_loop.selector_timer(self.vm, interval, a, b, c, rest[0] & 255)
+                timer = self._new(name, state, True)
+                if op.startswith('scheduled'):
+                    cf_loop.add_timer(self.vm, cf_loop.current(self.vm.extension), timer,
+                                      'kCFRunLoopDefaultMode')
+                return timer
             if name == 'NSTextField' and op == 'labelWithString:':
                 return self._new(name, dict(text=self.string(a)), True)
             if name == 'NSNumber' and op.startswith('numberWith') and op.endswith(':'):
@@ -783,6 +798,16 @@ class AppKit:
                       'accessibilityDisplayShouldReduceMotion',
                       'accessibilityDisplayShouldReduceTransparency', 'accessibilityDisplayShouldInvertColors'):
                 return 0
+        if kind == 'NSAppleEventManager':
+            # Guest-only handlers. No external Apple events or Windows messages.
+            if op == 'setEventHandler:andSelector:forEventClass:andEventID:':
+                key = (c & 0xffffffff, rest[0] & 0xffffffff)
+                require(a and b, 'invalid Apple event handler')
+                v[key] = (a, self.objc.selector_name(b))
+                return 0
+            if op == 'removeEventHandlerForEventClass:andEventID:':
+                v.pop((a & 0xffffffff, b & 0xffffffff), None)
+                return 0
         if kind in ('NSNotificationCenter', 'NSDistributedNotificationCenter'):
             if op in ('postNotificationName:object:', 'postNotificationName:object:userInfo:'):
                 key = self.string(a)
@@ -899,6 +924,9 @@ class AppKit:
             if op in ('setKeyEquivalentModifierMask:', 'setEnabled:', 'setHidden:', 'setTag:', 'setState:'):
                 v[op[3].lower()+op[4:-1]] = a
                 return 0
+            if op in ('setTitle:', 'setKeyEquivalent:'):
+                v[op[3].lower()+op[4:-1]] = self.string(a)
+                return 0
             if op in ('keyEquivalentModifierMask', 'tag', 'state'):
                 return v.get(op, 1 << 20 if op == 'keyEquivalentModifierMask' else 0)
             if op in ('isHidden', 'isEnabled'):
@@ -951,7 +979,7 @@ class AppKit:
             if op == 'physicalMemory' and self.vm.extension:
                 return self.vm.heap_limit
             if op in ('processorCount', 'activeProcessorCount') and self.vm.extension:
-                return 1  # Guest threads run cooperatively.
+                return self.vm.extension.guest_cpus
             if getattr(self.vm.extension, 'process_files', False):
                 if op == 'arguments':
                     items = (self.nsstring(arg) for arg in self.vm.argv)
@@ -997,7 +1025,8 @@ class AppKit:
                 return int(bool(part) and (v.startswith(part) if op == 'hasPrefix:' else v.endswith(part)))
             if op == 'substringWithRange:':
                 return self.nsstring(_nsrange(v, a, b), True)
-            if op == 'initWithBytes:length:encoding:':
+            if op == 'initWithBytes:length:encoding:' or (
+                    op == 'initWithBytesNoCopy:length:encoding:freeWhenDone:' and not (rest[0] & 255)):
                 encoding = {1: 'ascii', 4: 'utf-8', 5: 'latin-1', 10: 'utf-16',
                             0x90000100: 'utf-16be', 0x94000100: 'utf-16le',
                             0x8c000100: 'utf-32', 0x98000100: 'utf-32be',
@@ -1105,9 +1134,15 @@ class AppKit:
                 return self._dictionary(v, False)
             kind = 'NSDictionary'
         if kind == 'NSMutableArray':
-            if op == 'addObject:':
-                require(a and len(v) < 65536, 'invalid mutable array insert')
-                v.append(self.vm.ref(a, 1))
+            if op in ('addObject:', 'setObject:atIndexedSubscript:', 'insertObject:atIndex:'):
+                index = len(v) if op == 'addObject:' else b
+                require(a and 0 <= index <= len(v) and index < 65536, 'invalid mutable array index')
+                if index < len(v) and op == 'setObject:atIndexedSubscript:':
+                    old, v[index] = v[index], self.vm.ref(a, 1)
+                    self.vm.ref(old, -1)
+                else:
+                    require(len(v) < 65536, 'oversized mutable array')
+                    v.insert(index, self.vm.ref(a, 1))
                 self.objc.owned_arrays[p] = v
                 return 0
             if op in ('removeObject:', 'removeAllObjects'):
@@ -1158,6 +1193,13 @@ class AppKit:
                 v['locked'] = False
                 return 0
         if kind == 'NSNumber':
+            if op == 'objCType':
+                if not hasattr(self, 'number_types'):
+                    self.number_types = {}
+                enc = 'c' if type(v) is bool else 'd' if isinstance(v, float) else 'i' if -(1<<31) <= v < 1<<31 else 'q'
+                if enc not in self.number_types:
+                    self.number_types[enc] = self.vm.bytes(enc.encode() + bytes(1))
+                return self.number_types[enc]
             if op=='doubleValue':return self._return_doubles(float(v))
             if op in ('integerValue','longLongValue','intValue','longValue'):return int(v)
             if op in ('unsignedIntegerValue', 'unsignedLongValue', 'unsignedLongLongValue'):
@@ -1184,12 +1226,20 @@ class AppKit:
                 if v['timeStyle']:
                     parts.append(date.strftime('%H:%M'))
                 return self.nsstring(' '.join(parts), True)
+        if kind == 'NSTimer':
+            if op == 'invalidate':
+                cf_loop.invalidate(self.vm, p, v)
+                return 0
+            if op == 'isValid':
+                return int(v['valid'])
+            if op == 'userInfo':
+                return v['info']
+            if op == 'timeInterval':
+                return self._return_doubles(v['interval'])
+        if kind == 'NSRunLoop' and op == 'run':
+            return cf_loop.run(self.vm, p)
         if kind == 'NSRunLoop' and op == 'addTimer:forMode:':
-            self.vm.handle(a, 'NSTimer')
-            mode = self.string(b)
-            registrations = v['timers'].setdefault(mode, set())
-            if a not in registrations:
-                registrations.add(self.vm.ref(a, 1))
+            cf_loop.add_timer(self.vm, p, a, self.string(b))
             return 0
         if kind == 'AVAudioEngine':
             if op == 'isRunning':
@@ -1200,6 +1250,16 @@ class AppKit:
                 return 0
         if kind == 'NSColor' and op == 'CGColor':
             return p
+        if kind == 'NSWindow':
+            if op in ('convertRectToBacking:', 'convertRectFromBacking:'):
+                return self._return_doubles(*self._doubles(4))
+            if op in ('convertPointToBacking:', 'convertPointFromBacking:',
+                      'convertSizeToBacking:', 'convertSizeFromBacking:'):
+                return self._return_doubles(*self._doubles(2))
+        if kind in ('NSView', 'NSWindow', 'NSApplication', 'NSMenu', 'NSMenuItem') and op == 'isEqual:':
+            return int(a == p)
+        if kind in ('NSView', 'NSWindow') and op == 'inLiveResize':
+            return 0
         if kind in ('NSView', 'NSWindow') and op in ('registerForDraggedTypes:', 'unregisterDraggedTypes'):
             v['dragTypes'] = tuple(self.string(x) for x in self.vm.handle(a, 'NSArray')) if op.endswith(':') else ()
             return 0
@@ -1357,6 +1417,11 @@ class AppKit:
                     if 'frame' in v and self.vm.extension:
                         new[1]['frame']=(0.,0.,*v['frame'][2:])
                 return 0
+            if op == 'invalidateCursorRectsForView:':
+                require(a in self.vm.objects and self.objc.inherits(self.vm.objects[a][0], 'NSView'),
+                        'invalid cursor view')
+                self.vm.objects[a][1].pop('cursorRects', None)
+                return 0
             if op == 'setInitialFirstResponder:':
                 require(not a or a in self.vm.objects, 'invalid initial first responder')
                 v['initialFirstResponder'] = a
@@ -1384,6 +1449,18 @@ class AppKit:
             v.update(rect=tuple(self._doubles(4)), options=a, owner=b, userInfo=c)
             return p
         if kind=='NSView':
+            if op in ('convertPoint:fromView:', 'convertPoint:toView:',
+                      'convertRect:fromView:', 'convertRect:toView:'):
+                # Axis-aligned, unflipped content views use window coordinates.
+                here = v.get('frame', (0, 0))
+                there = (0, 0)
+                if a:
+                    other = self.vm.objects[a]
+                    require(self.objc.inherits(other[0], 'NSView'), 'invalid source view')
+                    there = other[1].get('frame', (0, 0))
+                sign = 1 if op.endswith('toView:') else -1
+                x, y, *size = self._doubles(4 if op.startswith('convertRect') else 2)
+                return self._return_doubles(x+sign*(here[0]-there[0]), y+sign*(here[1]-there[1]), *size)
             if op in ('convertRectToBacking:', 'convertRectFromBacking:'):
                 return self._return_doubles(*self._doubles(4))
             if op in ('convertPointToBacking:', 'convertPointFromBacking:',
@@ -1427,6 +1504,14 @@ class AppKit:
             if op in ('window','layer','wantsLayer','allowedTouchTypes','acceptsTouchEvents','wantsRestingTouches'):
                 return v.get(op,0)
         if kind=='CAMetalLayer':
+            if op in ('setMagnificationFilter:', 'setMinificationFilter:'):
+                v[op[3].lower()+op[4:-1]] = self.string(a)
+                return 0
+            if op in ('magnificationFilter', 'minificationFilter'):
+                return self.nsstring(v.get(op, 'linear'), True)
+            if op == 'setEDRMetadata:' and not a:
+                v['EDRMetadata'] = 0
+                return 0
             if op in ('setBackgroundColor:', 'setColorspace:'):
                 self._set_object(v, 'backgroundColor' if op == 'setBackgroundColor:' else 'colorspace', a)
                 return 0
@@ -1434,7 +1519,7 @@ class AppKit:
                 v.pop('animations', None)
                 return 0
             if op in ('setEdgeAntialiasingMask:', 'setMasksToBounds:', 'setAutoresizingMask:', 'setDelegate:',
-                      'setNeedsDisplayOnBoundsChange:'):
+                      'setDrawsAsynchronously:', 'setNeedsDisplayOnBoundsChange:'):
                 v[op[3].lower()+op[4:-1]] = a
                 return 0
             if op=='setDevice:':

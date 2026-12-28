@@ -262,7 +262,8 @@ class Threads:
 
     def start(self, pc, arg, size=512 << 10, service_queue=None):
         ident = len(self.threads) + 1
-        if ident > 32:
+        # Keep all worker stacks below 0x351000000 and the import arena.
+        if ident > 64:
             return None
         base = 0x310000000 + ident * 0x1000000
         self.vm.uc.mem_map(base, size, 3)
@@ -779,6 +780,9 @@ class Threads:
                         gate.collect()
             else:
                 uc.emu_start(pc, stop, timeout=remaining, count=2_000_000 if quantum else 0)
+            if getattr(self, 'present_limit_reached', False):
+                from guest_errors import PresentLimit
+                raise PresentLimit
             if self.vm.exit_status is not None:
                 return
             pc = uc.reg_read(LR if self.yielded else PC)

@@ -11,7 +11,7 @@ import time
 
 from bundle import Program, guest_inputs
 from image import require
-from guest_errors import EventLoopReady, PreviewClosed
+from guest_errors import EventLoopReady, PreviewClosed, PresentLimit
 from metal_device import Metal
 from readback import GRID_RUN_LIMIT
 
@@ -146,6 +146,7 @@ def counters(vm):
         implicitStdlib=sum(bool(r.get('implicitStdlib')) for r in vm.compilations),
         versionFallbacks=sum(bool(r.get('compatibilityMode')) for r in vm.compilations),
         computePipelines=vm.pipeline.compute_count, pipelineFailures=len(vm.pipeline_failures),
+        unusedVertexLayouts=getattr(vm.pipeline, 'unused_layouts', 0),
         computeCacheSize=vm.pipeline.cache_capacity, computeCacheHits=vm.pipeline.cache_hits,
         computeCacheEvictions=vm.pipeline.cache_evictions, idleComputePipelines=len(vm.pipeline.idle_compute),
         submissions=enc.submissions, backendBatches=enc.vulkan_submissions,
@@ -384,6 +385,7 @@ class Launcher:
                            timer=time.get_clock_info('perf_counter').implementation,
                            tickNanoseconds=clocks.resolution_ns)
         self.report['guestMacOS'] = options.guest_macos
+        self.report['guestCPUs'] = getattr(options, 'guest_cpus', 1)
         if getattr(options, 'experimental_family', 0):
             self.report['experimentalFamily'] = ('Metal3Compute' if options.experimental_family == 5001
                                                  else 'Mac2Graphics' if options.experimental_family == 2002
@@ -453,6 +455,7 @@ class Launcher:
             system.thread_start_ns = time.thread_time_ns()
             system.native_imports = options.native_imports
             system.guest_jit = getattr(options, 'guest_jit', False)
+            system.guest_cpus = self.report['guestCPUs']
             system.experimental_family = getattr(options, 'experimental_family', 0)
             system.executable = path
             if libraries:
@@ -559,6 +562,9 @@ class Launcher:
             if not parent and getattr(options, 'capture_frames', None):
                 vm.encoder.on_present = frame_capture(options.capture_frames, options.capture_at, record,
                                                       started=start)
+            limit = 0 if parent else getattr(options, 'stop_after_present', 0)
+            if limit:
+                vm.encoder.on_present = limit_presentations(vm, limit, vm.encoder.on_present)
             if not parent and getattr(options, 'swapchain', False):
                 from drawable_preview import DrawablePreview
                 preview = DrawablePreview(vm, record, options.capture_at, read_all=bool(options.frame),
@@ -570,6 +576,11 @@ class Launcher:
             limited = False
             try:
                 code = vm.main(args) & 255
+            except PresentLimit:
+                require(limit and vm.encoder.presented == limit, 'unexpected presentation limit')
+                record['presentLimit'] = limit
+                limited = True
+                code = 0
             except EventLoopReady:
                 if not options.mtk_frames or parent:
                     raise
@@ -578,6 +589,7 @@ class Launcher:
                 record['viewCapture'] = FrameLoop(vm).run(options.mtk_frames, options.mtk_window, work_items)
                 limited = True
                 code = 0
+            require(not limit or limited, 'guest exited before presentation limit')
             require(parent or not options.mtk_frames or limited, 'guest exited before reaching the AppKit loop')
             system.check_exit()
             if hasattr(system, 'drawable_preview') and code == 0:
@@ -632,7 +644,11 @@ class Launcher:
                 if policy is not None:
                     self.report['cpuPlacement'] = policy
                 code = self.run(self.program.entry, [self.program.entry, *args])
-            if self.options.mtk_frames:
+            if getattr(self.options, 'stop_after_present', 0):
+                self.report['status'] = 'frame-limit'
+                print('Congeal | frame limit reached |', self.options.stop_after_present,
+                      'application presentations', file=sys.stderr)
+            elif self.options.mtk_frames:
                 capture = self.report['processes'][0]['viewCapture']
                 closed = capture.get('closedBy')
                 self.report['status'] = 'window-closed' if closed else 'frame-limit'
@@ -715,6 +731,19 @@ def export_png(system, guest, output):
     with output.open('xb') as stream:
         stream.write(data)
     return dict(width=width, height=height, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+
+def limit_presentations(vm, limit, capture):
+    """Stop at a completed presentation, after capture and before another guest instruction."""
+    def observe(frame, raw):
+        if capture:
+            capture(frame, raw)
+        if frame['presented'] == limit:
+            # Yield out of Unicorn first, so the active host command can finish
+            # and the native import bridge can flush its per-slice counters.
+            vm.extension.threads.present_limit_reached = True
+            vm.uc.emu_stop()
+    return observe
 
 
 def frame_capture(folder, numbers, info, *, started=None):
@@ -826,6 +855,8 @@ def parser():
                            help='maximum live Metal buffers, independent of the byte budget')
             c.add_argument('--texture-handles', type=int, default=1024,
                            help='maximum live textures plus views (default 1024)')
+            c.add_argument('--guest-cpus', type=int, choices=range(1, 9), default=1,
+                           help='logical CPUs reported to guest worker pools (cooperative execution, default 1)')
             c.add_argument('--guest-macos', choices=('13.0', '14.0'), default='13.0',
                            help='version for guest availability checks and NSProcessInfo (default 13.0)')
             c.add_argument('--experimental-family', type=int, choices=(1, 4, 2002, 5001), default=0,
@@ -834,6 +865,8 @@ def parser():
             c.add_argument('--msl23', action='store_true', help='opt in to an MSL 2.3 language ceiling')
             c.add_argument('--swapchain', action='store_true',
                            help='present one app-driven CAMetalLayer via Win32 Vulkan, read only requested frames')
+            c.add_argument('--stop-after-present', type=int, default=0, metavar='COUNT',
+                           help='stop after COUNT completed app-driven drawables, without claiming guest exit')
             c.add_argument('--mtk-frames', type=int, default=0, metavar='COUNT',
                            help='capture a bounded MTKView delegate loop after NSApplication.run')
             c.add_argument('--mtk-window', action='store_true',
@@ -944,6 +977,10 @@ def main(argv=None, *, observer=None):
         opts.guest_variables = guest_environment(opts.guest_env)
         key_events(opts.key_tap)
         require(1 <= opts.timeout <= 86400, 'timeout must be 1 to 86400 seconds')
+        require(0 <= opts.stop_after_present <= 999999, 'invalid presentation limit')
+        if opts.stop_after_present:
+            require(not (opts.mtk_frames or opts.export_png), 'presentation limit conflicts with MTKView or PNG export')
+            require(all(n <= opts.stop_after_present for n in opts.capture_at), 'capture after presentation limit')
         require(0 <= opts.mtk_frames <= 10000, 'Metal view frame count must be 0 to 10000')
         require(not opts.swapchain or not (opts.mtk_frames or opts.mtk_window or observer),
                 '--swapchain requires the application-driven loop without another presenter')

@@ -329,7 +329,7 @@ class EncoderABI:
         if pixel == 115:
             require(not self.present_gpu, 'RGBA16Float drawables require SDR readback presentation')
         require(depth_format in (0, 250, 252, 260), 'unsupported view depth/stencil format')
-        key = info['device'], width, height, pixel, samples, depth_format
+        key = info['device'], width, height, pixel, samples, depth_format, bool(info.get('framebufferOnly', 1))
         current = self.drawables.get(view)
         if current and current['key'] != key:
             self._discard(view)
@@ -346,6 +346,7 @@ class EncoderABI:
 
             with ExitStack() as cleanup:
                 target = texture(pixel, 1, False)
+                vm.handle(target, 'MTLTexture')['framebufferOnly'] = int(key[-1])
                 drawable = vm.obj(DRAWABLE, dict(texture=target, view=view))
                 vm.objc.owned_arrays[drawable] = (target,)
                 cleanup.callback(vm.ref, drawable, -1)
@@ -457,15 +458,17 @@ class EncoderABI:
             vm.objc.owned_arrays[new] = held
         return new
 
-    def _pass(self, p):
+    def _pass(self, p, source=None):
         vm = self.vm
-        color = self._attachment_copy(COLOR, 0)
-        colors = vm.obj(COLOR+'Array', [color])
-        depth = self._attachment_copy(DEPTH, 0)
-        stencil = self._attachment_copy(STENCIL, 0)
-        vm.objects[p][1] = dict(colorAttachments=colors, depthAttachment=depth,stencilAttachment=stencil)
+        source = source or {}
+        items = vm.handle(source['colorAttachments'], COLOR+'Array') if source else [0]
+        copies = [self._attachment_copy(COLOR, item) for item in items]
+        colors = vm.obj(COLOR+'Array', copies)
+        depth = self._attachment_copy(DEPTH, source.get('depthAttachment', 0))
+        stencil = self._attachment_copy(STENCIL, source.get('stencilAttachment', 0))
+        vm.objects[p][1] = dict(source, colorAttachments=colors, depthAttachment=depth, stencilAttachment=stencil)
         vm.objc.owned_arrays[p] = (colors, depth, stencil)
-        vm.objc.owned_arrays[colors] = (color,)
+        vm.objc.owned_arrays[colors] = tuple(copies)
         return p
 
     def _begin(self, cmd, state, rpd):
@@ -486,11 +489,12 @@ class EncoderABI:
         require(any(targets) or z, 'missing render target')
         dimensions, samples = set(), set()
         resolves, outputs = [], set()
+        deferred, stores = {}, {}
         attachments = [(i, value) for i, value in enumerate(colors)] + [(8, depth), (9, stencil)]
         for slot, attachment in attachments:
             ptr = attachment.get('texture', 0)
             action = attachment.get('storeAction', 0)
-            require(action in (0, 1, 2, 3), 'unsupported attachment store action')
+            require(action in (0, 1, 2, 3, 4), 'unsupported attachment store action')
             if action in (2, 3):
                 require(ptr, 'missing multisample attachment')
             if not ptr:continue
@@ -506,9 +510,9 @@ class EncoderABI:
             require(0 <= layer < slices(tex), 'invalid attachment slice')
             size = max(1, tex['width'] >> level), max(1, tex['height'] >> level)
             dimensions.add(size)
-            if action not in (2, 3):
-                continue
             destination = attachment.get('resolveTexture', 0)
+            if action not in (2, 3) and not (action == 4 and destination):
+                continue
             require(destination and tex.get('sampleCount', 1) > 1, 'missing resolve texture or samples')
             dst = vm.handle(destination, 'MTLTexture')
             require(dst['device'] == state['device'] and dst.get('sampleCount', 1) == 1 and
@@ -520,8 +524,11 @@ class EncoderABI:
                     'resolve dimensions differ')
             rec = Record(op=57, slot=slot, a=vm.metal_abi.textures[destination])
             rec.args[:3] = mip, layer, attachment.get('depthResolveFilter', 0)
-            resolves.append(rec)
-            outputs.add(destination)
+            if action == 4:
+                deferred[slot] = (rec, destination)
+            else:
+                resolves.append(rec)
+                outputs.add(destination)
         require(len(dimensions)==1, 'attachment dimensions differ')
         width, height = next(iter(dimensions))
         # The runtime clips each nonzero axis to the selected mip. Preserve
@@ -535,10 +542,11 @@ class EncoderABI:
         require(len(samples)==1, 'attachment sample counts differ')
         # Complete validation first. A failed descriptor must not leave prefix
         # records or retained resources on a reusable command buffer.
-        for ptr in [*targets, z, *outputs]:
+        for ptr in [*targets, z, *outputs, *(pair[1] for pair in deferred.values())]:
             if ptr:
                 self._hold(cmd, ptr)
         state['targets'].update(outputs)
+        state['storePrefix'] = len(state['records'])
         state['records'].extend(resolves)
         start = Record(op=3, b=vm.metal_abi.textures.get(z))
         for slot, target in enumerate(targets):
@@ -549,6 +557,8 @@ class EncoderABI:
             record = Record(op=47, slot=slot) if slot else start
             record.a = vm.metal_abi.textures[target]
             record.args[:2] = color['loadAction'], color['storeAction']
+            if color['storeAction'] == 4:
+                stores[slot] = (record, 1)
             record.args[2] = color.get('level', 0)
             record.args[11] = color.get('slice', 0)
             record.floats[:4] = color['clearColor']
@@ -560,8 +570,14 @@ class EncoderABI:
             start.slot = depth.get('level', 0) | (depth.get('slice', 0) << 16)
             start.args[3:7] = depth['loadAction'], depth['storeAction'], 7, 0
             start.floats[4] = depth['clearDepth']
+            if depth['storeAction'] == 4:
+                stores[8] = (start, 4)
             if stencil.get('texture'):
                 start.args[7:11]=1,stencil['loadAction'],stencil['storeAction'],stencil['clearStencil']
+                if stencil['storeAction'] == 4:
+                    stores[9] = (start, 9)
+        state['deferredStores'] = stores
+        state['deferredResolves'] = deferred
         viewport = Record(op=33)
         viewport.floats[:] = (0, 0, *area, 0, 1)
         state['records'].extend([start, viewport])
@@ -1029,7 +1045,35 @@ class EncoderABI:
             pipeline = vm.handle(state['pipeline'], 'MTLRenderPipelineState')
             records.append(record)
             self._record_draw(state, pipeline, op.startswith(INDEXED), primitive, first, count, instances)
+        elif op in ('setColorStoreAction:atIndex:', 'setDepthStoreAction:', 'setStencilStoreAction:'):
+            if op == 'setColorStoreAction:atIndex:':
+                slot = args[1]
+                require(0 <= slot < 8, 'invalid color store index')
+            else:
+                slot = 8 if op == 'setDepthStoreAction:' else 9
+            require(slot in state.get('deferredStores', {}), 'attachment store action already specified')
+            action = args[0]
+            require(action in (0, 1) or (action in (2, 3) and slot in state['deferredResolves']),
+                    'unsupported deferred attachment store action')
+            record, index = state['deferredStores'][slot]
+            record.args[index] = action
+            return 0
         elif op == 'endEncoding':
+            # MTLStoreActionUnknown must become concrete before submission.
+            prefix = []
+            for slot, (record, index) in state.get('deferredStores', {}).items():
+                action = record.args[index]
+                require(action != 4, 'unresolved attachment store action')
+                if action in (2, 3):
+                    resolve, target = state['deferredResolves'][slot]
+                    prefix.append(resolve)
+                    state['targets'].add(target)
+            if prefix:
+                require(len(records)+len(prefix) < 65536, 'too many resolve records')
+                i = state['storePrefix']
+                records[i:i] = prefix
+            state.pop('deferredStores', None)
+            state.pop('deferredResolves', None)
             records.append(Record(op=4))
             state['encoder'] = 0
         else:
@@ -1595,6 +1639,10 @@ class EncoderABI:
         if kind == PASS and value and op in ('setVisibilityResultBuffer:', 'visibilityResultBuffer'):
             require(op == 'visibilityResultBuffer' or not args[0], 'visibility queries unavailable')
             return 0
+        if kind == PASS and value and op in ('copy', 'copyWithZone:'):
+            return self._pass(self.vm.objc.alloc_instance(self.vm.objc.cls(PASS)), value)
+        if kind in (COLOR, DEPTH, STENCIL) and value and op in ('copy', 'copyWithZone:'):
+            return self._attachment_copy(kind, p)
         if kind == PASS and value and op == 'renderTargetArrayLength':
             return value.get('renderTargetArrayLength', 1)
         if kind == PASS and value and op == 'setRenderTargetArrayLength:':

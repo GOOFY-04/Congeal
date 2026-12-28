@@ -40,7 +40,7 @@ METHODS = {
         newSamplerStateWithDescriptor: newDepthStencilStateWithDescriptor:
     """.split()),
     'MTLLibrary': {'newFunctionWithName:'},
-    'MTLFunction': {'name'},
+    'MTLFunction': {'name', 'patchType', 'patchControlPointCount'},
     'MTLFunctionConstant': {'name', 'type', 'index', 'required'},
     'MTLComputePipelineReflection': {'bindings', 'arguments'},
     'MTLRenderPipelineReflection': {'vertexBindings', 'fragmentBindings', 'vertexArguments', 'fragmentArguments'},
@@ -68,7 +68,8 @@ METHODS = {
         memoryBarrierWithResources:count: memoryBarrierWithScope:
     """.split()),
     ENC: set("""
-        device endEncoding setRenderPipelineState: setDepthStencilState: setDepthBias:slopeScale:clamp:
+        device endEncoding setColorStoreAction:atIndex: setDepthStoreAction: setStencilStoreAction:
+        setRenderPipelineState: setDepthStencilState: setDepthBias:slopeScale:clamp:
         setTriangleFillMode: setDepthClipMode: setStencilReferenceValue: setViewport:
         setStencilFrontReferenceValue:backReferenceValue: setBlendColorRed:green:blue:alpha:
         memoryBarrierWithScope:afterStages:beforeStages:
@@ -188,5 +189,6 @@ def supports(vm, kind, value, name):
     if kind == 'MTLComputePipelineState':
         return name in value
     if kind == 'MTLTexture':
-        return name in TEXTURE_DEFAULTS or (name == 'device' and bool(value and name in value))
+        return (name in TEXTURE_DEFAULTS or name in ('isFramebufferOnly', 'framebufferOnly')
+                or (name == 'device' and bool(value and name in value)))
     return False

@@ -6,6 +6,7 @@ host files exposed are fixed read-only resources in the supplied application.
 import os
 from pathlib import Path
 import posixpath
+import plistlib
 import re
 import sqlite3
 import stat
@@ -558,6 +559,23 @@ class Foundation:
             if not getattr(self, 'null', 0):
                 self.null = self._new('NSNull', {})
             return self.null
+        if obj[:2] == ['Class', 'NSDictionary'] and vm.extension and op in (
+                'dictionaryWithContentsOfURL:', 'dictionaryWithContentsOfFile:'):
+            path = vm.handle(a, 'NSURL' if op.endswith('URL:') else 'NSString') if a else ''
+            file = vm.extension.readonly.get(path)
+            if not file or file.stat().st_size > 2 << 20:
+                return 0
+            try:
+                items = plistlib.loads(file.read_bytes())
+            except (plistlib.InvalidFileException, ValueError):
+                return 0
+            if not isinstance(items, dict) or len(items) > 4096:
+                return 0
+            if not all(isinstance(x, (str, int, float)) for x in items.values()):
+                return NotImplemented
+            return vm.kit._dictionary({
+                k: self._new('NSString' if isinstance(x, str) else 'NSNumber', x, True)
+                for k, x in items.items()}, True)
         if obj[:2] == ['Class', 'NSUserDefaults'] and op == 'standardUserDefaults':
             if not self.defaults:
                 self.defaults = self._new('NSUserDefaults', {})
@@ -685,6 +703,34 @@ class Foundation:
                 return len(obj[1])
             if op == 'bytes':
                 return self._data_ptr(p)
+        if (obj[0] == 'NSURL' and vm.extension and op ==
+                'initFileURLWithFileSystemRepresentation:isDirectory:relativeToURL:'):
+            base = vm.handle(c, 'NSURL') if c else vm.extension.cwd
+            obj[1] = posixpath.normpath(posixpath.join(base, vm.text(a)))
+            return p
+        if obj[0] == 'NSURL' and vm.extension and op in (
+                'getResourceValue:forKey:error:', 'resourceValuesForKeys:error:'):
+            path = obj[1]
+            system = vm.extension
+            props = {'NSURLIsAliasFileKey': False, 'NSURLIsReadableKey': True,
+                     'NSURLIsWritableKey': path in system.files or path.startswith(('/tmp/', system.env['HOME']+'/')),
+                     'NSURLIsHiddenKey': posixpath.basename(path).startswith('.')}
+            exists = path in system.dirs or path in system.readonly or path in system.files
+            if op == 'resourceValuesForKeys:error:':
+                if b:
+                    system.put(b, 'Q', 0 if exists else vm.obj('NSError', {'code': 4}, True))
+                if not exists:
+                    return 0
+                keys = {vm.handle(k, 'NSString') for k in vm.handle(a, 'NSArray')}
+                return vm.kit._dictionary({k: self._new('NSNumber', props[k], True)
+                                           for k in keys if k in props}, True)
+            key = vm.handle(b, 'NSString')
+            found = key in props and exists
+            if a:
+                system.put(a, 'Q', self._new('NSNumber', props[key], True) if found else 0)
+            if c:
+                system.put(c, 'Q', 0 if found else vm.obj('NSError', {'code': 4}, True))
+            return int(found)
         if obj[0] == 'NSURL' and op == 'fileSystemRepresentation':
             return vm.bytes(obj[1].encode()+bytes(1)) if obj[1].startswith('/') else 0
         if obj[0] == 'NSURL' and op == 'isFileURL':

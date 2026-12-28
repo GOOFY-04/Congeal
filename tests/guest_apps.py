@@ -66,6 +66,49 @@ class ModuleTests(unittest.TestCase):
                 app.embedded_dylib(bad)
 
 
+class AppLaunchTests(unittest.TestCase):
+    setUp = launcher.SelectorTests.setUp
+
+    def test_sample_then_stop_without_claiming_guest_exit(self):
+        from runner import limit_presentations
+        calls = []
+        vm = SimpleNamespace(extension=SimpleNamespace(threads=SimpleNamespace()),
+                             uc=SimpleNamespace(emu_stop=lambda: calls.append('stop')))
+        handle = limit_presentations(vm, 2, lambda frame, raw: calls.append(raw))
+        handle(dict(presented=1), None)
+        self.assertEqual(calls, [None])
+        handle(dict(presented=2), b'frame')
+        self.assertEqual(calls, [None, b'frame', 'stop'])
+        self.assertTrue(vm.extension.threads.present_limit_reached)
+
+    def test_main_nib_resolves_guest_delegate_and_rejects_invalid_uid(self):
+        import plistlib
+        from plistlib import UID
+        from main_nib import MenuArchive
+        from appkit import AppKit
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace = {}, [], []
+        kit = vm.kit = AppKit(vm)
+        vm.objc.registered = True
+        cls = vm.objc.allocate_pair(vm.objc.cls('NSObject'), 'LocalDelegate', 0)
+        vm.objc.register_pair(cls)
+        app = kit.message(vm.objc.cls('NSApplication'), 'sharedApplication')
+        objects = ['$null', {'$class': UID(2), 'NSRoot': UID(3), 'NSObjectsKeys': UID(4),
+                             'NSConnections': UID(5)}, {'$classname': 'NSIBObjectData'}, {},
+                   {'$class': UID(6), 'NS.objects': [UID(7)]}, {'$class': UID(6), 'NS.objects': [UID(8)]},
+                   {'$classname': 'NSArray'}, {'$class': UID(9), 'NSClassName': UID(10)},
+                   {'$class': UID(11), 'NSSource': UID(3), 'NSDestination': UID(7), 'NSLabel': UID(12)},
+                   {'$classname': 'NSCustomObject'}, 'LocalDelegate',
+                   {'$classname': 'NSNibOutletConnector'}, 'delegate']
+        payload = plistlib.dumps({'$objects': objects, '$archiver': 'NSKeyedArchiver',
+                                  '$top': {'IB.objectdata': UID(1)}}, fmt=plistlib.FMT_BINARY)
+        archive = MenuArchive(payload)
+        delegate = archive.connect(vm, app)
+        self.assertEqual(vm.objc.class_of(delegate), cls)
+        with self.assertRaises(ValueError):
+            archive.get(UID(999))
+
+
 class GuestServices(unittest.TestCase):
     invoke = launcher.ForkTests.invoke
 
@@ -226,6 +269,65 @@ class GuestServices(unittest.TestCase):
         self.assertEqual(call('strtok_r', 0, delimiter, RIGHT), 0)
         self.assertEqual(call('div', -9, 4), 0xfffffffffffffffe)
 
+    def test_fixed_recommit_only_in_private_data(self):
+        vm, system, call = self.vm, self.proc, self.invoke
+        page = 16384
+        start = call('mmap', 0, page*3, 3, 0x1002, -1)
+        vm.uc.mem_write(start, b'x'*(page*3))
+        mid = start+page
+        live = system.map_live
+        system.borrowed[mid+8] = 8
+        self.assertEqual(call('mmap', mid, page, 0, 0x1012, -1), -1)
+        system.borrowed.clear()
+        for addr, prot in ((LEFT, 3), (mid+1, 3), (mid, 7), (start+3*page, 3)):
+            self.assertEqual(call('mmap', addr, page, prot, 0x1012, -1), -1)
+        self.assertEqual(call('mmap', mid, page, 0, 0x1012, -1), mid)
+        self.assertEqual(call('mmap', mid, page, 3, 0x1012, -1), mid)
+        self.assertEqual(system.map_live, live)
+        self.assertEqual(vm.uc.mem_read(mid-1, page+2), b'x'+bytes(page)+b'x')
+        self.assertEqual(call('munmap', mid, page), 0)
+        self.assertEqual(system.anonymous_maps, {start, start+2*page})
+        self.assertEqual(call('mmap', mid, page, 3, 0x1012, -1), -1)
+        system.guest_jit = True
+        self.assertEqual(call('mmap', 0, page, 7, 0x1802, -1), mid)
+        self.assertEqual(call('mmap', mid, page, 3, 0x1012, -1), -1)
+
+    def test_scan_short_hex_usage_and_cpu_count(self):
+        from posix_abi import _scan_integers
+        system, vm = self.proc, self.vm
+        vm.uc.mem_write(RIGHT, b'x'*256)
+        system.put(LEFT, '4Q', RIGHT+1, RIGHT+5, RIGHT+7, RIGHT+8)
+        self.assertEqual(_scan_integers(system, b'1234-cafe-ff83', b'%8x-%4hx-%2hhx%2hhx', LEFT), 4)
+        self.assertEqual(vm.uc.mem_read(RIGHT, 10), b'x'+struct.pack('<IHBB', 0x1234, 0xcafe, 255, 131)+b'x')
+        self.assertEqual(self.invoke('getrusage', -1, RIGHT+1), 0)
+        self.assertEqual(vm.uc.mem_read(RIGHT, 146), b'x'+bytes(144)+b'x')
+        self.assertEqual(self.invoke('getrusage', 0, RIGHT+1), 0)
+        self.assertLess(system.get(RIGHT+9, 'I'), 1_000_000)
+        self.assertEqual(self.invoke('getrusage', 1, RIGHT+1), -1)
+        vm.heap_limit = 2 << 20
+        self.assertEqual(self.invoke('sysconf', 58), 1)
+        system.guest_cpus = 2
+        self.assertEqual(self.invoke('sysconf', 57), 2)
+        system.put(LEFT, 'Q', 4)
+        key = vm.bytes(b'hw.perflevel0.logicalcpu\0')
+        self.assertEqual(self.invoke('sysctlbyname', key, RIGHT, LEFT), 0)
+        self.assertEqual(system.get(RIGHT, 'I'), 2)
+
+    def test_weak_references_clear_on_last_release(self):
+        vm, call = self.vm, self.invoke
+        vm.objc = obj = ObjCRegistry(vm)
+        first, second = (obj.alloc_instance(obj.cls('NSObject')) for _ in range(2))
+        self.assertEqual(call('objc_storeWeak', RIGHT, first), first)
+        call('objc_copyWeak', RIGHT+8, RIGHT)
+        call('objc_moveWeak', RIGHT+16, RIGHT+8)
+        self.assertEqual(call('objc_loadWeakRetained', RIGHT+8), 0)
+        call('objc_storeWeak', RIGHT, second)
+        obj.drop_refs(first)
+        self.assertEqual(self.proc.get(RIGHT+16), 0)
+        self.assertEqual(self.proc.get(RIGHT), second)
+        call('objc_destroyWeak', RIGHT)
+        self.assertFalse(obj.weak_slots or obj.weak_targets)
+
     def test_dynamic_objc_classes_and_static_defaults(self):
         vm = self.vm
         obj = vm.objc = ObjCRegistry(vm)
@@ -345,6 +447,57 @@ class GraphicsTests(unittest.TestCase):
         self.assertEqual(vm.objects[tex][2], 1)
         with self.assertRaises(ValueError):
             m(colors, 'setObject:atIndexedSubscript:', (child, 8))
+
+    def test_deferred_store_and_pass_snapshot(self):
+        from encoder_abi import PASS, COLOR
+        m, vm = self.enc.send, self.vm
+        vm.obj = lambda kind, value=None, auto=False: self.make(kind, value)
+        vm.objc.cls = lambda kind: kind
+        vm.objc.alloc_instance = lambda kind: self.make(kind, None)
+        dev = self.make('MTLDevice', 1)
+        def texture(samples):
+            return self.make('MTLTexture', dict(usage=4, pixelFormat=80, device=dev, width=16,
+                                                height=16, sampleCount=samples))
+        source, dest = texture(4), texture(1)
+        vm.metal_abi = SimpleNamespace(textures={source: 100, dest: 200})
+        desc = self.enc._pass(self.make(PASS, None))
+        colors = m(desc, 'colorAttachments', ())
+        color = m(colors, 'objectAtIndexedSubscript:', (0,))
+        for selector, arg in (('setTexture:', source), ('setResolveTexture:', dest), ('setStoreAction:', 4)):
+            m(color, selector, (arg,))
+        snapshot = m(desc, 'copy', ())
+        m(color, 'setStoreAction:', (1,))
+        m(color, 'setResolveTexture:', (0,))
+        copied = m(m(snapshot, 'colorAttachments', ()), 'objectAtIndexedSubscript:', (0,))
+        self.assertEqual(vm.handle(copied, COLOR)['storeAction'], 4)
+        cmd = self.enc._command(dev)
+        state = vm.objects[cmd][1]
+        enc = self.enc._begin(cmd, state, snapshot)
+        with self.assertRaisesRegex(ValueError, 'unresolved'):
+            m(enc, 'endEncoding', ())
+        with self.assertRaisesRegex(ValueError, 'invalid color'):
+            m(enc, 'setColorStoreAction:atIndex:', (1, 8))
+        m(enc, 'setColorStoreAction:atIndex:', (2, 0))
+        m(enc, 'endEncoding', ())
+        self.assertEqual([r.op for r in state['records']], [57, 3, 33, 4])
+        self.assertEqual(state['records'][1].args[1], 2)
+        self.assertIn(dest, state['targets'])
+        self.assertEqual(vm.handle(copied, COLOR)['storeAction'], 4)
+
+    def test_vertex_pulling_only_ignores_unreferenced_stride_on_mac_profile(self):
+        from pipeline_abi import VERTEX
+        vm, pipe = self.vm, self.pipe
+        vm.extension = SimpleNamespace(experimental_family=0)
+        vertex = self.make(VERTEX, {})
+        state = dict(vertexDescriptor=vertex)
+        entries = {'layouts': {0: dict(stride=28, stepFunction=1, stepRate=1)}}
+        pipe._entries = lambda desc, name, kind: entries.get(name, {})
+        self.assertEqual(pipe._graphics(state)[0].layouts[0][0], 28)
+        vm.extension.experimental_family = 2002
+        self.assertEqual(pipe._graphics(state)[0].layouts[0][0], 0)
+        entries['attributes'] = {0: dict(format=30, offset=0, bufferIndex=0)}
+        self.assertEqual(pipe._graphics(state)[0].layouts[0][0], 28)
+        self.assertEqual(pipe.unused_layouts, 1)
 
     def test_pipeline_reset_and_vertex_descriptor(self):
         from pipeline_abi import PIPELINE

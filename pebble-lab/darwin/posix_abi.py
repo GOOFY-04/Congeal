@@ -25,7 +25,7 @@ _os_log_impl _os_signpost_emit_with_name_impl
 CC_MD5 CC_SHA1 CC_SHA256 CC_SHA512 strncat div ldiv abs labs
 CC_MD5_Init CC_MD5_Update CC_MD5_Final CC_SHA1_Init CC_SHA1_Update CC_SHA1_Final
 CC_SHA256_Init CC_SHA256_Update CC_SHA256_Final
-NSSearchPathForDirectoriesInDomains NSHomeDirectory NSTemporaryDirectory _tlv_bootstrap
+NSSearchPathForDirectoriesInDomains NSHomeDirectory NSTemporaryDirectory listxattr getxattr _tlv_bootstrap
 _NSGetEnviron _NSGetArgv _NSGetArgc getprogname
 CFPreferencesCopyAppValue CFPreferencesGetAppBooleanValue CFPreferencesGetAppIntegerValue
 proc_pidpath _NSGetExecutablePath access isatty tcgetattr tcsetattr ioctl fileno getc fgetc realpath realpath$DARWIN_EXTSN
@@ -246,7 +246,7 @@ def _compare(system, name, a, b, c, d, e):
 
 def _scan_integers(system, data, fmt, ap):
     """Small ARM64 sscanf subset. All destination pointers are guest stack arguments."""
-    parts = re.findall(rb'%%|%[duxX]|%[0-9]{0,4}[sc]|\s+|[^%\s]+', fmt)
+    parts = re.findall(rb'%%|%[0-9]{0,4}(?:h{0,2}[duxX]|[sc])|\s+|[^%\s]+', fmt)
     require(b''.join(parts) == fmt and len(parts) <= 128, 'unsupported sscanf format')
     pos = written = 0
     for token in parts:
@@ -276,14 +276,18 @@ def _scan_integers(system, data, fmt, ap):
                 continue
             base = 16 if kind in (b'x', b'X') else 10
             pattern = rb'[+-]?(?:0[xX])?[0-9a-fA-F]+' if base == 16 else rb'[+-]?[0-9]+'
-            match = re.compile(pattern).match(data, pos)
+            digits = token[1:-1].rstrip(b'h')
+            size = 4 >> (len(token) - 2 - len(digits))
+            width = int(digits or 4096)
+            require(0 < width <= 4096, 'invalid sscanf width')
+            match = re.compile(pattern).match(data, pos, pos+width)
             if not match:
                 return written
             require(match.end()-pos <= 64, 'oversized sscanf integer')
             value = int(match[0], base)
             dest = system.get(ap+8*written)
-            require(dest and dest <= (1 << 64)-4, 'invalid sscanf destination')
-            system.put(dest, 'I', value & 0xffffffff)
+            require(dest and dest <= (1 << 64)-size, 'invalid sscanf destination')
+            system.put(dest, {4: 'I', 2: 'H', 1: 'B'}[size], value & ((1 << (8 * size)) - 1))
             written += 1
             pos = match.end()
         else:
@@ -667,6 +671,12 @@ def call(system, name, a, b, c, d, e, f, g, h):
             return -1
         write(a, path)
         return 0
+    if name in ('listxattr', 'getxattr'):
+        # This virtual filesystem exposes no extended attributes from the host.
+        path = system.path(a)
+        if path not in system.dirs and path not in system.readonly and path not in system.files:
+            return system.fail(2)
+        return 0 if name == 'listxattr' else system.fail(93)  # ENOATTR
     if name == 'access':
         path = system.path(a)
         if path not in system.dirs and path not in system.readonly and path not in system.files:
@@ -916,7 +926,7 @@ def call(system, name, a, b, c, d, e, f, g, h):
         if who == 0:
             micros = max(0, time.process_time_ns() - system.cpu_start_ns)//1000
             struct.pack_into('<qi', raw, 0, *divmod(micros, 1_000_000))
-        write(b, raw)
+        write(b, bytes(raw))
         return 0
     if name in ('getrlimit', 'setrlimit'):
         # Darwin RLIMIT_NOFILE. Keep guest descriptors independent from
@@ -936,7 +946,7 @@ def call(system, name, a, b, c, d, e, f, g, h):
         system.nofile = (soft, hard)
         return 0
     if name == 'sysconf':
-        props = {5: system.nofile[0], 29: 16384, 57: 1, 58: 1, 200: vm.heap_limit // 16384}
+        props = {5: system.nofile[0], 29: 16384, 57: system.guest_cpus, 58: system.guest_cpus, 200: vm.heap_limit // 16384}
         return props[a] if a in props else system.fail(22)
     if name in ('newlocale', 'setlocale'):
         supported = ('', 'C', 'POSIX', 'C.UTF-8', 'en_US.UTF-8')

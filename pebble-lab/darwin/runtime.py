@@ -135,7 +135,7 @@ class Darwin:
             self.kit=AppKit(self)
             self.abi=SwiftABI(self)
             self.kit.run_callback=self._launch
-            syms+=['NSClassFromString','NSSelectorFromString','NSStringFromClass','NSStringFromSelector',
+            syms+=['NSApplicationMain','lab_nib_ready','NSClassFromString','NSSelectorFromString','NSStringFromClass','NSStringFromSelector',
                    'objc_opt_class','objc_opt_isKindOfClass',
                    'objc_allocWithZone','objc_alloc','objc_opt_self','objc_msgSendSuper2','objc_getProtocol',
                    'CACurrentMediaTime','CFAbsoluteTimeGetCurrent','bzero','malloc_size']
@@ -177,6 +177,7 @@ class Darwin:
             stubs['_matrix_identity_float4x4']=self.bytes(struct.pack('<16f',*(float(i%5==0) for i in range(16))))
             stubs['_matrix_identity_float3x3']=self.bytes(struct.pack('<12f',*(float(i%5==0) for i in range(12))))
             self.event_gate=stubs['_lab_event_loop']
+            self.nib_gate=stubs['_lab_nib_ready']
             self.layer_gate=stubs['_lab_layer_ready']
             self.display_gate=stubs['_lab_display_tick']
             if self.foundation:stubs.update(self.foundation.data)
@@ -370,6 +371,9 @@ class Darwin:
             kind=ob[0]
             if kind=='NSAutoreleasePool' and ob[1]:
                 self.service('objc_autoreleasePoolPop',ob[1],0,0,0)
+            if kind=='NSTimer' and ob[1]:
+                self.ref(ob[1]['target'],-1)
+                self.ref(ob[1]['info'],-1)
             if kind in ('CFRunLoopTimer','CFRunLoopObserver'):
                 self.callbacks.discard_handlers([ob[1]['block']])
             if kind=='CFURLEnumerator':
@@ -607,6 +611,9 @@ class Darwin:
             # in x0. An Objective-C implementation always needs self and _cmd.
             return self.branch(imp,p,self.objc.sel(op) if isinstance(sel,str) else sel)
         self.recent.append('msg '+op+' '+hex(p))
+        if kind == 'MTLFunction' and op in ('patchType', 'patchControlPointCount'):
+            # Only ordinary vertex functions are accepted by the raster path.
+            return 0
         if op == 'conformsToProtocol:':
             name = self.objc.protocols.get(args[0])
             if not name:
@@ -689,6 +696,13 @@ class Darwin:
                 self.handle(a,'CAMetalLayer')
                 self.kit._set_object(self.objects[view][1],'layer',a)
                 return 0
+            if name == 'NSApplicationMain':
+                from main_nib import launch
+                return launch(self)
+            if name == 'lab_nib_ready':
+                require(getattr(self, 'nib_launching', False), 'unexpected main nib callback')
+                self.nib_launching = False
+                return self.kit.message(self.kit.application, 'run')
             if name == 'NSClassFromString':
                 return self.objc.cls(self.handle(a, 'NSString')) if a else 0
             if name == 'NSSelectorFromString':

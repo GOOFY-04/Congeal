@@ -5,6 +5,7 @@ import cf_loop
 from image import require
 
 FUNCTIONS = cf_loop.FUNCTIONS | set("""
+IORegisterForSystemPower IONotificationPortGetRunLoopSource CFRunLoopAddSource CFRunLoopRemoveSource
 CFURLEnumeratorCreateForMountedVolumes CFURLEnumeratorGetNextURL CFURLCopyResourcePropertyForKey
 CFURLCopyFileSystemPath CFURLGetFileSystemRepresentation CFURLCreateWithFileSystemPath
 CFBundleGetMainBundle CFBundleCreate CFBundleGetIdentifier CFBundleCopyExecutableURL CFBundleCopyPrivateFrameworksURL
@@ -133,6 +134,32 @@ def call(system, name, a, b, c, d, e, f, g, h):
                 state['stop'] = True
         else:
             state['wake'] = True
+        return 0
+    if name == 'IORegisterForSystemPower':
+        # Guest-local registration. No host power transitions are forwarded.
+        if not (b and c and d):
+            return 0
+        source = vm.obj('CFRunLoopSource', dict(callback=c, context=a, loops=set()))
+        port = vm.obj('IONotificationPort', source)
+        if not hasattr(system, 'power_ports'):
+            system.power_ports = {}
+        handle = 0x7800 + len(system.power_ports)*2
+        system.power_ports[handle] = port
+        system.put(b, 'Q', port)
+        system.put(d, 'I', handle+1)
+        return handle
+    if name == 'IONotificationPortGetRunLoopSource':
+        return vm.handle(a, 'IONotificationPort')
+    if name in ('CFRunLoopAddSource', 'CFRunLoopRemoveSource'):
+        vm.handle(a, 'NSRunLoop')
+        loops = vm.handle(b, 'CFRunLoopSource')['loops']
+        key = (a, vm.handle(c, 'NSString'))
+        if name == 'CFRunLoopAddSource' and key not in loops:
+            loops.add(key)
+            vm.ref(b, 1)
+        elif name == 'CFRunLoopRemoveSource' and key in loops:
+            loops.remove(key)
+            vm.ref(b, -1)
         return 0
     if name == 'IOHIDManagerCreate':
         # No physical devices are forwarded from the host. Enumerate a

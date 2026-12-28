@@ -23,6 +23,24 @@ def current(system, main=False):
     return thread.cf_run_loop
 
 
+def selector_timer(vm, seconds, target, selector, info, repeat):
+    interval = seconds if seconds > 0 else .0001
+    op = vm.objc.selector_name(selector)
+    return dict(valid=True, order=0, interval=interval if repeat else 0., repeat=bool(repeat),
+                registrations=set(), deadline=time.monotonic()+interval, op=op,
+                target=vm.ref(target, 1), info=vm.ref(info, 1))
+
+
+def add_timer(vm, loop, ptr, mode):
+    state = vm.handle(loop, 'NSRunLoop')
+    source = vm.handle(ptr, 'NSTimer')
+    require(mode in MODES, 'unsupported run-loop mode')
+    if source['valid'] and (loop, mode) not in source['registrations']:
+        require(all(p == loop for p, _ in source['registrations']), 'timer belongs to another loop')
+        source['registrations'].add((loop, mode))
+        state.setdefault('sources', {})[(vm.ref(ptr, 1), mode)] = 'NSTimer'
+
+
 def remove(vm, ptr, source, loop, mode):
     state = vm.handle(loop, 'NSRunLoop')
     key = (ptr, mode)
@@ -100,13 +118,23 @@ def deliver_key(vm, loop, app, live=None):
     return vm.branch(addr, view, vm.objc.sel(op), event)
 
 
+def run(vm, ptr):
+    require(ptr == current(vm.extension, True), 'non-main NSRunLoop.run')
+    state = vm.handle(ptr, 'NSRunLoop')
+    require('returnAddress' not in state and 'callback' not in state, 'nested NSRunLoop.run')
+    if not state.get('sources'):
+        return 0
+    state['returnAddress'] = vm.uc.reg_read(LR)
+    return vm.branch(vm.event_gate)
+
+
 def pump(vm):
     """Resume guest code from the import gate, never re-enter the CPU emulator."""
     system = vm.extension
     require(system.threads.current is system.threads.main, 'application loop outside main thread')
     loop = vm.handle(current(system), 'NSRunLoop')
     app = vm.kit.application
-    state = vm.objects[app][1]
+    state = vm.objects[app][1] if app else {}
     stage = loop.pop('callback', None)
     vm.uc.reg_write(LR, vm.event_gate)
     if isinstance(stage, int):
@@ -147,7 +175,7 @@ def pump(vm):
         return deliver_key(vm, loop, app, live)
     sources = {ptr: kind for (ptr, _), kind in loop.get('sources', {}).items()}
     timers = sorted((vm.handle(p, k)['deadline'], vm.handle(p, k)['order'], p)
-                    for p, k in sources.items() if k == TIMER)
+                    for p, k in sources.items() if k in (TIMER, 'NSTimer'))
     if timers and timers[0][0] <= time.monotonic():
         ptr = timers[0][2]
         args = ()
@@ -165,11 +193,23 @@ def pump(vm):
             if timers:
                 system.threads.pause('sleep', timers[0][0])
                 return 0
+            if 'returnAddress' in loop and not sources:
+                vm.uc.reg_write(LR, loop.pop('returnAddress'))
+                return 0
             raise EventLoopReady('NSApplication.run waiting for an external input source')
         ptr, args = cycle.pop(0), (BEFORE_WAITING,)
     source = vm.handle(ptr, sources[ptr])
     loop['callback'] = vm.ref(ptr, 1)
     if not source['repeat']:
         invalidate(vm, ptr, source)
+    if sources[ptr] == 'NSTimer':
+        if source['repeat']:
+            interval = source['interval']
+            now = time.monotonic()
+            source['deadline'] = now + interval - (now-source['deadline']) % interval
+        receiver, op = source['target'], source['op']
+        addr = vm.objc.resolve(receiver, op)
+        require(addr, 'missing guest timer selector ' + op)
+        return vm.branch(addr, receiver, vm.objc.sel(op), ptr)
     block = source['block']
     return vm.branch(vm.abi.get(block+16), block, ptr, *args)

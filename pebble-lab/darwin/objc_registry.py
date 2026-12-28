@@ -55,6 +55,7 @@ class ObjCRegistry:
     bridged = frozenset("""
         NSObject _TtCs12_SwiftObject MTKView NSOpenGLView NSString NSData MTLRenderPipelineDescriptor
         MTLDepthStencilDescriptor MTLStencilDescriptor MTLSamplerDescriptor MTLVertexDescriptor
+        MTLVertexAttributeDescriptor MTLVertexBufferLayoutDescriptor MTLRenderPipelineColorAttachmentDescriptor
         MTLRenderPassColorAttachmentDescriptor MTLRenderPassDepthAttachmentDescriptor MTLRenderPassStencilAttachmentDescriptor
         MTLRenderPassDescriptor MTLTextureDescriptor NSApplication NSMenu NSMenuItem NSWindow NSAlert NSTextField NSButton
         NSProcessInfo NSNotification NSLock NSBundle NSDictionary NSMutableDictionary NSArray NSMutableArray NSEnumerator NSNumber
@@ -62,7 +63,7 @@ class ObjCRegistry:
         NSSet NSMutableSet NSTrackingArea NSAttributedString NSMutableAttributedString
         NSAutoreleasePool AVAudioEngine NSFileManager NSUserDefaults NSOperationQueue NSURL OS_dispatch_queue OS_dispatch_data NSError NSDate
         NSURLRequest NSMutableURLRequest NSURLConnection NSMutableData
-        NSRunLoop NSDateFormatter NSRegularExpression NSTextCheckingResult
+        NSRunLoop NSTimer NSAppleEventManager NSDateFormatter NSRegularExpression NSTextCheckingResult
         AVAudioOutputNode AVAudioMixerNode AVAudioFormat AVAudioSourceNode
         NSJSONSerialization NSEvent NSCursor NSNull
         NSRunningApplication NSScreen NSWorkspace NSLocale NSAppearance NSView GCController NSNotificationCenter NSDistributedNotificationCenter CAMetalLayer NSColor NSColorSpace
@@ -102,6 +103,8 @@ class ObjCRegistry:
     def __init__(self, vm):
         self.vm = vm
         self.records = {}
+        self.weak_slots = {}
+        self.weak_targets = {}
         self.selectors = vm.selectors
         self._selector_names = {}
         self._implementations = {}
@@ -554,8 +557,26 @@ class ObjCRegistry:
         self.owned_arrays[array] = items
         return array
 
+    def store_weak(self, slot, target):
+        require(slot and not slot % 8, 'invalid Objective-C weak slot')
+        require(not target or target in self.vm.objects or target in self.records, 'invalid weak object')
+        self._pack(slot, 'Q', target)
+        previous = self.weak_slots.pop(slot, 0)
+        if previous:
+            group = self.weak_targets[previous]
+            group.remove(slot)
+            if not group:
+                del self.weak_targets[previous]
+        if target:
+            self.weak_slots[slot] = target
+            self.weak_targets.setdefault(target, set()).add(slot)
+        return target
+
     def drop_refs(self, receiver):
         """Drop out-of-line host state before the last reference disappears."""
+        for slot in self.weak_targets.pop(receiver, ()):
+            self.weak_slots.pop(slot)
+            self._pack(slot, 'Q', 0)
         for child in self.owned_arrays.pop(receiver, ()):
             self.vm.ref(child, -1)
         obj = self.vm.objects.get(receiver)

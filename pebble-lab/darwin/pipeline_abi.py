@@ -132,6 +132,7 @@ class PipelineABI:
         self.compute_keys = {}
         self.idle_compute = OrderedDict()
         self.samplers = {}
+        self.unused_layouts = 0
         self._owned = {}
 
     def _bind(self):
@@ -276,9 +277,17 @@ class PipelineABI:
             mrt = (ColorAttachment * 8)(*(snapshot(i) for i in range(8)))
         if desc['vertexDescriptor']:
             vertex = self.vm.handle(desc['vertexDescriptor'], VERTEX)
-            for i, a in self._entries(vertex, 'attributes', ATTR).items():
+            attributes = self._entries(vertex, 'attributes', ATTR)
+            for i, a in attributes.items():
                 g.attributes[i][:] = a['format'], a['offset'], a['bufferIndex']
             for i, layout in self._entries(vertex, 'layouts', LAYOUT).items():
+                # Some vertex-pulling pipelines configure shared buffer strides
+                # without any fixed-function attributes. No VkVertexInputBinding
+                # can be consumed in that case. Keep the guest descriptor intact.
+                if (layout['stride'] and not any(a['format'] for a in attributes.values()) and
+                        getattr(getattr(self.vm, 'extension', None), 'experimental_family', 0) == 2002):
+                    self.unused_layouts += 1
+                    continue
                 # The 64-bit dynamic sentinel has a reserved word in RMGraphics.
                 stride = layout['stride']
                 g.layouts[i][:] = (0xffffffff if stride == (1 << 64)-1 else stride,
@@ -586,6 +595,14 @@ class PipelineABI:
         if kind in (ATTR + 'Array', LAYOUT + 'Array', COLOR + 'Array'):
             if op in ('objectAtIndexedSubscript:', 'objectAtIndex:'):
                 return self._entry(value, args[0])
+            if op == 'setObject:atIndexedSubscript:':
+                child, index = args[:2]
+                element = value['element']
+                source = vm.handle(child, element) if child else DEFAULTS[element]
+                require(source is not None, 'uninitialized descriptor subscript')
+                entry = self._entry(value, index)
+                vm.objects[entry][1] = source.copy()
+                return 0
             return NotImplemented
         if kind not in DEFAULTS:
             return NotImplemented
@@ -594,6 +611,8 @@ class PipelineABI:
             vm.objects[p][1] = DEFAULTS[kind].copy()
             return p
         require(value is not None, 'uninitialized ' + kind)
+        if kind in (ATTR, LAYOUT, COLOR) and op in ('copy', 'copyWithZone:'):
+            return vm.obj(kind, value.copy())
         if kind in (PIPELINE, VERTEX, COMPUTE) and op == 'reset':
             for child in self._owned.pop(p, {}).values():
                 vm.ref(child, -1)

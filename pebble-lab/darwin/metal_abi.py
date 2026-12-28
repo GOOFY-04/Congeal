@@ -49,8 +49,8 @@ TEXTURE_SETTERS = {
     'setAllowGPUOptimizedContents:': ('allowGPUOptimizedContents', (1,)),
     'setTextureType:': ('textureType', tuple(range(9))),
     'setPixelFormat:': ('pixelFormat', FORMATS),
-    'setMipmapLevelCount:': ('mipmapLevelCount', range(1, 15)),
-    'setWidth:': ('width', range(1, 8193)), 'setHeight:': ('height', range(1, 8193)),
+    'setMipmapLevelCount:': ('mipmapLevelCount', range(1, 16)),
+    'setWidth:': ('width', range(1, 16385)), 'setHeight:': ('height', range(1, 16385)),
     'setArrayLength:': ('arrayLength', range(1, 2049)),
 }
 
@@ -1018,7 +1018,7 @@ class MetalABI:
         if kind in (0, 1):
             require(h == 1 and depth == 1 and desc['mipmapLevelCount'] == 1, 'invalid 1D texture')
         require(kind not in (5,6) or w==h,'cube faces must be square')
-        require(1 <= w <= 8192 and 1 <= h <= 8192 and w*h <= 2**26, 'invalid texture size')
+        require(1 <= w <= 16384 and 1 <= h <= 16384 and w*h <= 2**26, 'invalid texture size')
         require(desc['pixelFormat'] in FORMATS, 'unsupported texture format')
         require(1<=desc['mipmapLevelCount']<=max(w,h,depth).bit_length(),'invalid mipmap count')
         managed = not linear and desc['storageMode'] == 1
@@ -1753,6 +1753,8 @@ class MetalABI:
             if op in value and op != '_storageSource':
                 return value[op]
         if kind == 'MTLTexture':
+            if op in ('isFramebufferOnly', 'framebufferOnly'):
+                return value.get('framebufferOnly', 0)
             if op == 'newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:':
                 # A pair of NSRanges consumes x4..x7. Darwin packs the four
                 # one-byte channel enums in the next stack argument.

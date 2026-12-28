@@ -157,6 +157,35 @@ class RunLoopTests(unittest.TestCase):
         self.assertNotIn(ptr, vm.objects)
         self.assertEqual(self.discarded, [LEFT])
 
+    def test_objc_timer_runs_once_per_tick_and_owns_its_target(self):
+        import cf_loop
+        import time
+        vm = self.vm
+        target = vm.obj('NSObject')
+        vm.objc.selector_name = lambda op: 'step:'
+        vm.objc.resolve = lambda receiver, op: CODE+64 if (receiver, op) == (target, 'step:') else 0
+        vm.objc.sel = lambda name: RIGHT
+        obj = cf_loop.selector_timer(vm, .25, target, RIGHT, 0, True)
+        ptr = vm.obj('NSTimer', obj)
+        for mode in (*cf_loop.MODES, cf_loop.MODES[0]):
+            cf_loop.add_timer(vm, self.loop, ptr, mode)
+        self.assertEqual(vm.objects[ptr][2], 3)
+        vm.ref(target, -1)
+        vm.ref(ptr, -1)
+        vm.uc.reg_write(LR, CODE+96)
+        cf_loop.run(vm, self.loop)
+        for _ in range(2):
+            obj['deadline'] = time.monotonic() - 1
+            cf_loop.pump(vm)
+            self.assertEqual(vm.uc.reg_read(X0), target)
+            self.assertEqual(vm.uc.reg_read(X0+2), ptr)
+            self.assertGreater(obj['deadline'], time.monotonic()-.01)
+        cf_loop.invalidate(vm, ptr, obj)
+        self.assertEqual(cf_loop.pump(vm), 0)
+        self.assertEqual(vm.uc.reg_read(LR), CODE+96)
+        self.assertNotIn(ptr, vm.objects)
+        self.assertNotIn(target, vm.objects)
+
     def test_expired_timer_fires_once_and_delegate_controls_exit(self):
         from cf_loop import pump
         from guest_compares import PC
