@@ -129,7 +129,9 @@ def exercise(vm):
     print('PASS Depth32Float sample zero over', size, 'pixels')
 
     combined = make(260, 4)
-    resolved = make(260, 1)
+    combined_desc = descriptor(260, 1)
+    send(combined_desc, 'setUsage:', 4 | 1 | 16)
+    resolved = send(dev, 'newTextureWithDescriptor:', combined_desc)
     both = send(vm.objc.cls('MTLRenderPassDescriptor'), 'new')
     z, s = (send(both, field+'Attachment') for field in ('depth', 'stencil'))
     for a in (z, s):
@@ -149,6 +151,17 @@ def exercise(vm):
         for y in range(height):
             require(raw[y*256:y*256+width*unit] == value*width, 'combined aspect differs')
     print('PASS combined depth and stencil sample zero, separate aspect readbacks')
+
+    view = 'newTextureViewWithPixelFormat:'
+    reject(lambda: send(single, view, 261), 'stencil view requires')
+    charged = abi.texture_bytes
+    stencil = send(resolved, view, 261)
+    require(send(stencil, 'pixelFormat') == 261 and send(stencil, 'parentTexture') == resolved,
+            'incorrect stencil aspect view')
+    require(abi.texture_bytes == charged, 'stencil alias double charged')
+    require(abi.blit_readback(stencil) == b'e'*size, 'stencil aspect view differs')
+    vm.ref(stencil, -1)
+    print('PASS X32_Stencil8 view matched the resolved D32S8 stencil aspect')
 
     api = abi.lib
     q = vm.metal.checked(api.rm_object(native, 1, 64))

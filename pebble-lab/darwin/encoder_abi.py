@@ -503,7 +503,8 @@ class EncoderABI:
             # runtime has already checked the actual format and Vulkan usage.
             require(tex['device'] == state['device'] and (not tex['usage'] or tex['usage'] & 4),
                     'invalid render target')
-            require((slot >= 8) == (tex['pixelFormat'] in (250,252,260)), 'wrong attachment format')
+            require(tex['pixelFormat'] != 261 and (slot >= 8) == (tex['pixelFormat'] in (250,252,260)),
+                    'wrong attachment format')
             samples.add(tex.get('sampleCount', 1))
             level, layer = attachment.get('level', 0), attachment.get('slice', 0)
             require(0 <= level < tex.get('mipmapLevelCount', 1), 'invalid attachment level')

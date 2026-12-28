@@ -29,6 +29,8 @@ PIXEL_BYTES={fmt:size for size,values in (
 BLOCK_BYTES={k:8 if k in (130,131,140,141) else 16 for k in
              (130,131,132,133,134,135,140,141,142,143,150,151,152,153)}
 FORMATS=PIXEL_BYTES | BLOCK_BYTES
+# X32_Stencil8 reads one byte per texel from the stencil aspect of D32S8.
+VIEW_FORMATS = FORMATS | {261: 1}
 OPTION_FIELDS = {'cpuCacheMode': (0, 15), 'storageMode': (4, 15), 'hazardTrackingMode': (8, 3)}
 STORAGE_SOURCES = ('default', 'storageMode', 'resourceOptions')
 TEX_2D = 'texture2DDescriptorWithPixelFormat:width:height:mipmapped:'
@@ -80,7 +82,7 @@ def layout(fmt,w,h):
     # Region coordinates stay in pixels. Pitches and allocations count
     # whole compression blocks, including the tail of the mip chain.
     block=4 if fmt in BLOCK_BYTES else 1
-    return ((w+block-1)//block)*FORMATS[fmt],(h+block-1)//block,block
+    return ((w+block-1)//block)*VIEW_FORMATS[fmt],(h+block-1)//block,block
 
 def blit_layout(desc, w, h, option):
     """Packed row, row count, block width and offset alignment for a buffer transfer."""
@@ -91,7 +93,7 @@ def blit_layout(desc, w, h, option):
         unit = 4 if option == 1 else 1
         return w * unit * desc.get('sampleCount', 1), h, 1, unit
     require(fmt != 260, 'combined depth/stencil blit requires an aspect')
-    return (*layout(fmt, w, h), FORMATS[fmt])
+    return (*layout(fmt, w, h), VIEW_FORMATS[fmt])
 
 
 def transfer_bytes(row, rows, pitch, depth, image_pitch):
@@ -1082,7 +1084,9 @@ class MetalABI:
         src = vm.handle(parent, 'MTLTexture')
         require(parent in self.textures, 'invalid texture view parent')
         require(len(self.textures) < self.texture_handle_limit, 'lab texture handle limit')
-        require(pixel in FORMATS and kind in (0, 1, 2, 3, 4, 5, 6, 8), 'unsupported view format or type')
+        require(pixel in VIEW_FORMATS and kind in (0, 1, 2, 3, 4, 5, 6, 8), 'unsupported view format or type')
+        if pixel == 261:
+            require(src['pixelFormat'] in (260, 261), 'stencil view requires Depth32Float_Stencil8')
         require((kind in (4, 8)) == (src.get('sampleCount', 1) > 1), 'view sample count differs')
         # ARM64 NSRange members are 64-bit. Validate before narrowing to the C ABI.
         require(0 <= level and 0 < levels and level + levels <= src['mipmapLevelCount'],
