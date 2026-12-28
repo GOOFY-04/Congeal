@@ -1497,11 +1497,13 @@ if ($LASTEXITCODE) { throw 'Windowed benchmark did not complete' }
 .\run-gravitymark.ps1 @options -Window -VerifyOnly
 ```
 
-Loading runs offscreen. When the first benchmark scene arrives, Congeal opens a Win32 window for the guest's visible `NSWindow`. Vulkan renders at 1920 × 1080. GDI displays the same BGRA pixels used for validation, scaled to fit the window. This path includes readback and window drawing costs and does not use a Vulkan swapchain. The benchmark controls the camera. The window closes at the end of the run. Closing it early cancels the run without a verified score.
+Loading runs offscreen. At the first benchmark scene, Congeal creates a Win32 window for the guest's visible `NSWindow`. Vulkan renders at 1920 × 1080. GDI displays the same BGRA pixels used for validation, scaled to fit the window. This path includes readback and window drawing costs and does not use a Vulkan swapchain. The benchmark controls the camera. The window closes at the end of the run. Closing it early cancels the run without a verified score.
 
 `-Window -VerifyOnly` rechecks the saved evidence without opening a window. It requires one successful Win32 presentation call per scene frame. This count does not measure physical monitor refreshes. The published offscreen comparisons exclude windowed runs.
 
-Use `-RevealAt 5` with either `-Window` or `-Swapchain` to open the preview after presentation 5. Keep this option on the verification command. The host still renders and submits every scene from presentation 1. Only the HWND is initially hidden. The observer checks its visibility before and after showing it and records the first visible scene. This flag accepts 1 through 120 and defaults to 1. It avoids showing the measured opening flash on this machine. No shader, timer or frame selection changes are involved. The ordinary `scene.png` remains the first qualifying drawable and may precede the visible window. For a still of the first shown scene, also specify `-CaptureAt 5` on a matching readback cadence.
+By default both window paths use the time from the start message to the first synchronous scene capture. At four seconds or more, Congeal keeps the window hidden until presentation 5. Faster launches show presentation 1. This heuristic avoids showing a brief [opening flash](../GRAVITYMARK.md#开场亮度突变) seen after slow startup. It changes only when the host window is shown. The guest still renders, submits and times every scene. The threshold was chosen for the preview. The guest's exposure behavior around four seconds has not been measured.
+
+For a fixed opening use `-RevealAt` with a scene number from 1 to 120. Use `-RevealAt 1` to inspect the original transition or reproduce the nine-run controls. Keep the same option on the verification command. For automatic runs omit it from both commands. Verification checks the recorded opening against the original milestones. Earlier records without an automatic marker still use their original fixed behavior. The ordinary `scene.png` remains the first qualifying drawable and may precede the window. For a still at the fifth presentation use `-CaptureAt 5` on a matching readback cadence.
 
 ##### Vulkan swapchain
 
@@ -1552,6 +1554,7 @@ foreach ($tag in 'n1','g1','v1','g2','v2','n2','v3','n3','g3') {
     } else {
         $options.Save = $dir
         $preview = if ($tag.StartsWith('g')) { @{ Window = $true } } else { @{ Swapchain = $true; SampleEvery = 64 } }
+        $preview.RevealAt = 1
         .\run-gravitymark.ps1 @options @preview
         if ($LASTEXITCODE) { throw 'Metal benchmark failed' }
         .\run-gravitymark.ps1 @options @preview -VerifyOnly

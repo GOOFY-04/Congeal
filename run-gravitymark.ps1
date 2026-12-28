@@ -91,7 +91,7 @@ try {
         if ($ReferenceImage) { $flags += '--reference' }
         foreach ($frame in $CaptureAt) { $flags += @('--capture-at', $frame) }
         if ($Window) { $flags += '--window' }
-        if ($RevealAt -ne 1) { $flags += @('--reveal-at', $RevealAt) }
+        if ($PSBoundParameters.ContainsKey('RevealAt')) { $flags += @('--reveal-at', $RevealAt) }
         if ($Swapchain) { $flags += @('--swapchain', '--sample-every', $SampleEvery) }
         if ($HighQoS) { $flags += '--high-qos' }
         if ($PreferPerformanceCores) { $flags += '--prefer-performance-cores' }

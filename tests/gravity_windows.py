@@ -93,7 +93,7 @@ def collect(folders, install, app, monitors):
             work = scene_work(s)
             check(all(result[key] == s[key] for key in result)
                   and s['windowFrames'] == work['scenePresents'] and s.get('windowRevealAt', 1) == 1
-                  and not {'referenceSha256', 'exportPresents', 'capturedScenes'}.intersection(s)
+                  and not {'referenceSha256', 'exportPresents', 'capturedScenes', 'windowAutoReveal'}.intersection(s)
                   and (s.get('sampleEvery') == 64 if mode == 'vulkan' else 'sampleEvery' not in s)
                   and s['deferredCommands'] == s['windowFrames']-1,
                   'unexpected window settings or incomplete frames')

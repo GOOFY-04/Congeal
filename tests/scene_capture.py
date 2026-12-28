@@ -374,6 +374,70 @@ class SceneEvidence(unittest.TestCase):
                 self.assertEqual(obs.data['windowRevealAt'], 5)
                 self.assertEqual((preview.present_gpu if vulkan else preview.present).call_count, 8)
 
+    def test_automatic_reveal_applies_to_both_paths_after_first_readback(self):
+        from general_graphics import check_window
+        from unittest.mock import Mock, patch
+        import sys
+        for vulkan in (False, True):
+            for first, show in ((1.081, 1), (3.9999, 1), (4., 5), (5.338, 5)):
+                with self.subTest(vulkan=vulkan, first=first):
+                    obs = Evidence(window=True, swapchain=vulkan, sample_every=64 if vulkan else 1)
+                    obs.capture = SimpleNamespace(started=True, candidates=[])
+                    obs.log.times['Starting 1920x1080 Metal Benchmark'] = 20.375
+                    vm = SimpleNamespace(objects={5: ('NSWindow', dict(visible=True, frame=()), 1)},
+                                         objc=SimpleNamespace(inherits=lambda *a: True), window=None,
+                                         handle=lambda *args: 1)
+                    obs.capture.vm = vm
+                    preview = Mock(closed=False)
+                    preview.preview_visible.return_value = False
+                    factory = Mock(return_value=preview)
+
+                    def observe(cap, frame, raw):
+                        cap.candidates.append(dict(elapsedSeconds=20.375+first+.04*len(cap.candidates)))
+
+                    def snapshot(frame):
+                        return dict(elapsedSeconds=20.375+first+.04*len(obs.capture.candidates))
+
+                    obs.capture.snapshot = snapshot
+                    obs.capture.publish = lambda stats, pixels: obs.capture.candidates.append(stats)
+                    with patch.dict(sys.modules, window=SimpleNamespace(Window=factory)), \
+                            patch.object(obs, 'observe_scene', observe):
+                        for i in range(1, 7):
+                            frame = dict(self.frame, presented=i)
+                            read = True
+                            if vulkan:
+                                preview.present_gpu.return_value = dict(frame=i, mode='immediate',
+                                                                         width=1280, height=720)
+                                info, read = obs.present_gpu(vm, dict(device=1), 2)
+                                self.assertEqual(read, i <= 2)
+                                frame.update(swapchain=info, readback=read)
+                                if not read:
+                                    del frame['blitStatus']
+                            obs.present(frame, self.varied if read else None)
+                            shown = preview.show_presented_preview.call_count + preview.reveal_preview.call_count
+                            self.assertEqual(shown, int(i >= show))
+                    self.assertEqual(factory.call_args.kwargs['visible'], show == 1 and not vulkan)
+                    self.assertEqual((preview.present_gpu if vulkan else preview.present).call_count, 6)
+                    data = dict(obs.data, milestones=obs.log.times, windowFrames=6,
+                                scenePresentations=obs.capture.candidates)
+                    self.assertIs(data['windowAutoReveal'], True)
+                    self.assertEqual(data.get('windowRevealAt', 1), show)
+                    check_window(data, required=True)
+                    with self.assertRaisesRegex(ValueError, 'visible'):
+                        check_window(dict(data, windowRevealAt=6))
+                    with self.assertRaisesRegex(ValueError, 'conflicting'):
+                        check_window(data, reveal_at=1)
+
+    def test_automatic_reveal_rejects_invalid_timing_and_offscreen_metadata(self):
+        from general_graphics import check_window, opening_reveal
+        for a, b in [(None, 1), (1, False), (-1, 3), (1, 0), (0, float('nan')), (3, float('inf'))]:
+            with self.assertRaisesRegex(ValueError, 'invalid opening'):
+                opening_reveal({'Starting 1920x1080 Metal Benchmark': a}, [dict(elapsedSeconds=b)])
+        with self.assertRaisesRegex(ValueError, 'reveal'):
+            check_window(dict(windowAutoReveal=True))
+        with self.assertRaisesRegex(ValueError, 'reveal'):
+            check_window(dict(windowAutoReveal=1, windowFrames=1, scenePresentations=[{}]))
+
     def test_export_presents_are_outside_timing(self):
         from general_graphics import total_presents
         self.assertEqual(total_presents(dict(presented=30)), 30)

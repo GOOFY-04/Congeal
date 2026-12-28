@@ -47,6 +47,9 @@ try {
     & $scriptFile @base @exact -Swapchain -SampleEvery 64 -OverlapPresent
     Assert-GravityMarkFlag ($probe.Sent -ccontains '--swapchain' -and $probe.Sent -ccontains '--window' -and
         $probe.Sent -ccontains '--sample-every' -and $probe.Sent -contains '64') 'Missing Vulkan sampling'
+    Assert-GravityMarkFlag ($probe.Sent -notcontains '--reveal-at') 'Expected automatic reveal'
+    & $scriptFile @base @exact -Window -RevealAt 1
+    Assert-GravityMarkFlag ($probe.Sent -ccontains '--reveal-at' -and $probe.Sent -contains '1') 'Missing immediate reveal'
     & $scriptFile @base @exact -Swapchain -SampleEvery 64 -RevealAt 5 -CaptureAt 1,2,65
     Assert-GravityMarkFlag ($probe.Sent -ccontains '--reveal-at' -and $probe.Sent -contains '5') 'Missing reveal scene'
     Assert-GravityMarkFlag ((@($probe.Sent | Where-Object { $_ -ceq '--capture-at' })).Count -eq 3 -and
