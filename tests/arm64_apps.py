@@ -466,20 +466,25 @@ def verify_swarm_exit(opts, report, log):
 
 
 TOUR_MENU = ('01_main_menu', '01b_new_game', '01c_load_game', '01d_settings', '01e_controls')
+TOUR_PLAY = ('02_start_camp', '02b_midday', '03_inventory_crafting', '04_build_menu',
+             '05_placement_ghost', '06_infected')
 
 
 def tour_images(opts):
-    return TOUR_MENU + (('02_start_camp',) if opts.test == 'afterfall-camp' else ())
+    if opts.test == 'afterfall-play-bc':
+        return TOUR_MENU + TOUR_PLAY
+    return TOUR_MENU + (TOUR_PLAY[:1] if opts.test == 'afterfall-camp' else ())
 
 
 def afterfall(opts):
     cmd = unity_options(opts)
-    if opts.test == 'afterfall-camp':
+    if opts.test in ('afterfall-camp', 'afterfall-play-bc'):
         cmd.extend(['--relaxed-debug-groups', '--texture-handles', '4096', '--buffer-handles', '8192'])
     for name in tour_images(opts):
         cmd.extend(['--stop-after-png', f'/tmp/Tour/{name}.png', str(opts.out/(name+'.png'))])
     return [*cmd, '--capture-frames', str(opts.out/'frames'), '--capture-last', '8', *player(opts),
-            '-afterfall-tour', '/tmp/Tour', '-afterfall-tour-patience', '4']
+            '-afterfall-tour', '/tmp/Tour', '-afterfall-tour-patience',
+            '8' if opts.test == 'afterfall-play-bc' else '4']
 
 
 def verify_afterfall(opts, report, log):
@@ -524,16 +529,51 @@ def verify_afterfall(opts, report, log):
     matched = [row['present'] for row in rows if frame(opts, row).convert('RGB').tobytes() == pixels]
     check(matched, 'last screenshot did not match the completed drawables')
     result = dict(menuHighlights=highlights, screenshotMatches=matched)
-    if opts.test == 'afterfall-camp':
+    if opts.test in ('afterfall-camp', 'afterfall-play-bc'):
         check('[Tour] New game ready' in log and '[Tour] NavMesh ready: True' in log
               and p['draws'] >= 10000 and p['acceptedLibraries'] >= 70, 'incomplete camp load')
         # Life bars, selected quick slot and clock overlay around a detailed landscape.
-        hud = [bright(-1, rect) for rect in ((10, 440, 155, 495), (333, 497, 624, 534), (735, 10, 953, 56))]
-        colors = len(set(images[-1].crop((240, 110, 702, 415)).getdata()))
+        camp = len(TOUR_MENU)
+        hud = [bright(camp, rect) for rect in ((10, 440, 155, 495), (333, 497, 624, 534), (735, 10, 953, 56))]
+        colors = len(set(images[camp].crop((240, 110, 702, 415)).getdata()))
         check(hud[0] >= 3000 and hud[1] >= 170 and hud[2] >= 100 and colors >= 10000,
               'missing camp world or HUD')
         result.update(hudHighlights=hud, worldColors=colors,
                       unmatchedPops=p['unmatchedDebugPops'], unclosedGroups=p['unclosedDebugGroups'])
+    if opts.test == 'afterfall-play-bc':
+        check(p['bcTextureAllocations'].get('130', 0) >= 2 and p['draws'] >= 80000,
+              'missing gameplay or BC1 texture path')
+        for previous, event, following in (
+                ('02b_midday', 'Harvest branch pile: wood 0 -> 2', '03_inventory_crafting'),
+                ('04_build_menu', 'Placement preview for foundation: has position True, valid True',
+                 '05_placement_ghost')):
+            check(log.index('[Tour] Captured '+previous) < log.index('[Tour] '+event)
+                  < log.index('[Tour] Captured '+following), 'unexpected gameplay transition')
+
+        def count(name, rect, predicate):
+            return sum(predicate(*px) for px in images[names.index(name)].crop(rect).getdata())
+
+        def gold(red, green, blue):
+            return red > 148 and red > green+15 and green > blue*1.45 and green > 97
+
+        def green_text(red, green, blue):
+            return green > 135 and green > red+28 and green > blue+30
+
+        # Craft button and readiness, placement buttons, translucent foundation
+        # and placement status. The last frame should be back in the world.
+        craft = count('03_inventory_crafting', (389, 330, 879, 352), gold)
+        ready = count('03_inventory_crafting', (389, 287, 482, 326), green_text)
+        buttons = count('04_build_menu', (800, 112, 862, 455), gold)
+        ghost = count('05_placement_ghost', (305, 192, 638, 329),
+                      lambda r, g, b: g > 175 and g > r+20 and b > 130 and g > b+16)
+        valid = count('05_placement_ghost', (350, 450, 600, 468), green_text)
+        last = len(images)-1
+        check(craft >= 500 and ready >= 60 and buttons >= 500 and ghost >= 120 and valid >= 140
+              and bright(last, (10, 440, 155, 495)) >= 3000
+              and len(set(images[last].crop((240, 110, 702, 415)).getdata())) >= 10000,
+              'missing crafting, construction, placement preview or gameplay HUD')
+        result.update(craftButton=craft, craftReady=ready, placeButtons=buttons, preview=ghost,
+                      validPlacement=valid, bcTextures=p['bcTextureAllocations'], paddedBlits=p['bcPaddedBlits'])
     return p, result
 
 
@@ -550,7 +590,7 @@ def run_or_load(opts, launch):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('test', choices=(*RENDERERS, *GUI_FRAMES, 'swarm', 'swarm-exit', 'swarm-exit-bc',
-                                          'afterfall', 'afterfall-camp'))
+                                          'afterfall', 'afterfall-camp', 'afterfall-play-bc'))
     for key in ('app', 'engine', 'backend', 'out'):
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--font', type=Path, action='append', default=[])
@@ -562,7 +602,8 @@ def main():
              'swarm-exit': (SWARM_FILES, swarm_exit, verify_swarm_exit),
              'swarm-exit-bc': (SWARM_FILES, swarm_exit, verify_swarm_exit),
              'afterfall': (AFTERFALL_FILES, afterfall, verify_afterfall),
-             'afterfall-camp': (AFTERFALL_FILES, afterfall, verify_afterfall)}
+             'afterfall-camp': (AFTERFALL_FILES, afterfall, verify_afterfall),
+             'afterfall-play-bc': (AFTERFALL_FILES, afterfall, verify_afterfall)}
     if opts.test in unity:
         manifest, launch, verify = unity[opts.test]
         check(bundle_digest(opts.app) == manifest, 'unexpected Unity release files')

@@ -62,6 +62,12 @@ This run took 901.22 seconds, with 222 presentations, 520 submissions, 16,210 dr
 
 This longer test increases the live texture and buffer handle limits to 4,096 and 8,192. It explicitly enables `--relaxed-debug-groups`. Congeal counted 15 unmatched debug pops and four unclosed groups. Draw and pipeline checks stay enabled. The shorter menu test uses the default limits and strict debug nesting.
 
+### Gathering and building
+
+The `afterfall-play-bc` test continues to midday, harvests fallen branches, opens the backpack and crafting UI, selects construction mode and previews a wooden foundation. The guest reported two logs collected and a valid preview. The eleventh screenshot showed two approaching enemies. It matched presentation 413 of 414 pixel for pixel. Tests check the event order, crafting and placement controls, green preview, HUD, eleven distinct image digests and the final image against completed Vulkan drawables. The enemy count is a visual observation.
+
+The Mac2Graphics run allocated two BC1 and two BC3 textures and used three padded blits. Unity reported no software decompression. The run took 901.80 seconds, issued 154,738 draws in 971 submissions and read 22,809,600 bytes back through managed textures. All 84 MSL 2.3 requests succeeded. Timed GPU work totaled 2.75 seconds. The game's six-frame camp sample averaged 1,020.9 ms per frame. The tour uses an eightfold timeout allowance, the same resource limits as the camp test and relaxed debug markers (178 unmatched pops, 55 unclosed groups). The run stops at `06_infected.png`. It does not test placing a completed building, combat, the remaining tour or shutdown. Audio initialization still fails.
+
 ### Reproduce the tour
 
 Use the same build as above. Verify `AFTERFALL-v0.1.1-macOS-universal.zip` against SHA-256 `568bff3f5d61b2f27f1f83e40be139d316fc3b3934d3195cb709545dcef91913` and extract the complete app. The harness checks all 176 relative filenames and file contents before and after execution. No game files or screenshots are distributed here.
@@ -69,6 +75,7 @@ Use the same build as above. Verify `AFTERFALL-v0.1.1-macOS-universal.zip` again
 ```powershell
 python -I -B tests/arm64_apps.py afterfall --app target/apps/AFTERFALL.app --engine target/guest-engine/vectors --backend target/multi-draw/release/reverse_molten.dll --gpu 4060 --timeout 1300 --out target/apps/afterfall-1
 python -I -B tests/arm64_apps.py afterfall-camp --app target/apps/AFTERFALL.app --engine target/guest-engine/vectors --backend target/multi-draw/release/reverse_molten.dll --gpu 4060 --timeout 2250 --out target/apps/camp-1
+python -I -B tests/arm64_apps.py afterfall-play-bc --app target/apps/AFTERFALL.app --engine target/guest-engine/vectors --backend target/multi-draw/release/reverse_molten.dll --gpu 4060 --timeout 3000 --out target/apps/play-bc-1
 ```
 
 Add `--verify-only` to recheck an existing run. The guest writes PNGs into its virtual filesystem. The launcher exports only the requested files and the last eight completed frames.
