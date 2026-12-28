@@ -395,6 +395,9 @@ class LibSystem:
         stubs['_kCFAllocatorDefault'] = vm.alloc(8)
         stubs['_kIOMasterPortDefault'] = stubs['_kIOMainPortDefault'] = vm.alloc(4)
         stubs['_mach_task_self_'] = vm.bytes(struct.pack('<I', 0x101))
+        # Darwin arm64 exposes fenv_t objects directly, in FPSR, FPCR order.
+        stubs['__FE_DFL_ENV'] = vm.bytes(struct.pack('<QQ', 0, 0))
+        stubs['__FE_DFL_DISABLE_DENORMS_ENV'] = vm.bytes(struct.pack('<QQ', 0, 1 << 24))
         stubs['_bootstrap_port'] = vm.alloc(4)  # MACH_PORT_NULL
         for value in (True, False):
             symbol = '_kCFBoolean' + str(value)

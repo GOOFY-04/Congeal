@@ -1898,6 +1898,28 @@ class MathTests(unittest.TestCase):
             bits = vm.uc.reg_read(S0).to_bytes(4, 'little')
             self.assertEqual(struct.unpack('<f', bits)[0], expected)
 
+    def test_darwin_fenv_objects(self):
+        vm = Guest(False)
+        cursor = LEFT
+
+        def store(data):
+            nonlocal cursor
+            addr = cursor
+            cursor += (len(data)+7) & ~7
+            vm.uc.mem_write(addr, data)
+            return addr
+
+        vm.bytes = store
+        vm.extension.bind(vm.stubs)
+        for symbol, control in (('__FE_DFL_ENV', 0), ('__FE_DFL_DISABLE_DENORMS_ENV', 1 << 24)):
+            vm.uc.reg_write(FPCR, 1 << 22)
+            vm.uc.reg_write(FPSR, 0x08000003)
+            self.assertEqual(math_abi.call(vm, 'fesetenv', vm.stubs[symbol]), 0)
+            self.assertEqual(vm.uc.reg_read(FPSR), 0)
+            self.assertEqual(vm.uc.reg_read(FPCR), control)
+            self.assertEqual(math_abi.call(vm, 'fegetenv', RIGHT), 0)
+            self.assertEqual(vm.uc.mem_read(RIGHT, 16), struct.pack('<QQ', 0, control))
+
     def test_fp_state(self):
         vm = Guest(False)
         vm.uc.reg_write(FPCR, 0x01000000)
