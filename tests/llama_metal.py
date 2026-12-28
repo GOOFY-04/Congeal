@@ -34,6 +34,27 @@ QUANTIZED = {
         '33d7300c6fee4b7f0c4ac5cc32ad5b0ac3eb3385cbf4bed3ad5bf57c88f0eb9f',
         14, 222805936, '172080dd381ef4377148cdb78b5913e8b797a9d52e509495897033743110959b'),
 }
+# Single-turn release prompts. Each trace pins pipelines, dispatches, direct
+# invocations, submissions, direct buffers, mirrored subranges, compute
+# submissions and the ordered per-submission function digest.
+INSTRUCT = {
+    'SmolLM2-135M-Instruct-Q4_K_M.gguf': dict(
+        sha='2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d',
+        prompt='The capital of France is', inputs=14, predictions=8,
+        answer='e84cd42073eb58da2e3cb99f74ddc05f6880f6c8c6e33c7aa20d31ae25af6280',
+        shared=(7, 1944, 1241680, 1448, 63, 0, 1448,
+                'a87bc1b2d949a3ac7abc2c3f212fee28f1e72d013117f5ea1500c015b2fae37b'),
+        simd=(15, 4832, 94508288, 48, 11, 0, 40,
+              '628dd8ba2d66b0598054c347aecefca425f8a2f86b49abd9673a1561247c06a4')),
+    'qwen2.5-0.5b-instruct-q4_k_m.gguf': dict(
+        sha='74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db',
+        prompt='Count from one to twenty in words, separated by commas.', inputs=20, predictions=16,
+        answer='535180de106f86fdae7b6e77564dd7f2da6054e4cc17ec9ce025e70f3bec0cc6',
+        shared=(7, 4656, 2861088, 3856, 99, 384, 3088,
+                '1ba54adb442c06b4f06f587fbf58ad0d459196c5e8d67574c1f988b840b0be83'),
+        simd=(15, 8896, 327503136, 80, 20, 0, 64,
+              '0d4cdc156fd7f6d1f830325145cc95d999dca1c7a0179a49d0c731bdd5fac768')),
+}
 SHARED_FUNCTIONS = 'b9462a251e8b237208d36e18a05b1a15d08cdfa9f3ed40841d877d2d5e35e55b'
 
 
@@ -50,6 +71,7 @@ def digest(path):
 def prepare(archive, model, folder, verify):
     check(digest(archive) == ARCHIVE, 'expected b13743 macOS arm64 archive')
     expected = MODEL if model.name == SMALL else QUANTIZED.get(model.name, (None,))[0]
+    expected = INSTRUCT.get(model.name, {}).get('sha', expected)
     check(expected and digest(model) == expected, 'unexpected GGUF name or digest')
     if not verify:
         folder.mkdir(parents=True, exist_ok=False)
@@ -78,26 +100,43 @@ def launch(opts, mode):
                '--digest-transfers', '--grid-runs']
     for lib in LIBS:
         command.extend(['--library', str(directory/lib)])
-    if opts.model.name in QUANTIZED:
+    chat = INSTRUCT.get(opts.model.name)
+    if opts.model.name in QUANTIZED or chat:
         command.extend(['--guest-env', 'GGML_METAL_BF16_DISABLE=1'])
     if mode == 'simd':
         command.extend(['--experimental-family', '5001'])
     if mode in ('shared', 'simd'):
         command.extend(['--guest-env', 'GGML_METAL_SHARED_BUFFERS_ENABLE=1'])
-    command.extend([str(directory/CLI), '--', '-m', '/Inputs/' + opts.model.name, '-p', PROMPT,
-                    '-n', '64', '-ngl', '0' if mode == 'cpu' else '99', '-t', '1', '--temp', '0',
+    command.extend([str(directory/CLI), '--', '-m', '/Inputs/' + opts.model.name, '-p', chat['prompt'] if chat else PROMPT,
+                    '-n', '16' if chat else '64', '-ngl', '0' if mode == 'cpu' else '99', '-t', '1', '--temp', '0',
                     '--seed', '42', '--no-warmup'])
-    if opts.model.name in QUANTIZED:
+    if opts.model.name in QUANTIZED or chat:
         command.extend(['-fa', 'off'])
+    if chat:
+        command.extend(['-c', '128', '--single-turn'])
     with (opts.out/(mode+'.log')).open('xb') as log:
         result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=700)
     check(result.returncode == 0, f'{mode} run failed, see local log')
 
 
-def completion(log, expected=OUTPUT):
+def completion(log, expected=OUTPUT, chat=None):
     text = log.read_text(encoding='utf-8')
     check('Validation Error' not in text and 'VUID-' not in text and 'Congeal stopped' not in text,
           'validation or launcher error')
+    if chat:
+        marker = '\nuser\n' + chat['prompt'] + '\nassistant\n'
+        check(text.count(marker) == 1 and 'n_predict = 16,' in text, 'unexpected chat prompt')
+        prompt, count = chat['inputs'], chat['predictions']
+        check(re.search(rf'prompt eval time\s*=.*?/\s*{prompt} tokens', text) and
+              re.search(rf'samplers time\s*=.*?/\s*{prompt+count} tokens', text), 'wrong chat length')
+        speed = re.search(rf'\sI common_perf_print:\s+eval time\s*=[^\n]*/\s*{count-1} runs\s*'
+                          r'\(.*?,\s*([0-9.]+) tokens per second\)', text)
+        body, sep, tail = text.split('\nuser\n', 1)[1].partition('\n\n')
+        check(speed and float(speed[1]) > 0 and sep and 'common_perf_print:' in tail,
+              'incomplete chat generation')
+        data = body.encode('utf-8')
+        check(hashlib.sha256(data).hexdigest() == chat['answer'], 'chat answer differs from the CPU reference')
+        return data, float(speed[1])
     check(text.count('\n '+PROMPT) == 1 and 'n_predict = 64,' in text, 'missing or ambiguous prompt')
     check(re.search(r'prompt eval time\s*=.*?/\s*5 tokens', text) and
           re.search(r'samplers time\s*=.*?/\s*69 tokens', text), 'missing token counts')
@@ -115,7 +154,8 @@ def completion(log, expected=OUTPUT):
 
 def process(report, hashes, backend, engine, mode, model=SMALL):
     quant = QUANTIZED.get(model)
-    check(mode in (('cpu', 'shared', 'simd') if quant else MODES) and (quant or model == SMALL),
+    chat = INSTRUCT.get(model)
+    check(mode in (('cpu', 'shared', 'simd') if quant or chat else MODES) and (quant or chat or model == SMALL),
           'unsupported control')
     expected_family = 'Metal3Compute' if mode == 'simd' else None
     check(report.get('experimentalFamily') == expected_family and report['guestMacOS'] == '14.0',
@@ -144,8 +184,12 @@ def process(report, hashes, backend, engine, mode, model=SMALL):
               p['computePipelines'] == p['gpuNanoseconds'] == 0, 'unexpected GPU work in CPU control')
         return p
     pipelines, dispatches, invocations, batches = 7, 2752, 84864, 1984
-    if quant:
-        if mode == 'simd':
+    if quant or chat:
+        if chat:
+            pipelines, dispatches, invocations, submits, buffers, mirrored, batches, functions = chat[mode]
+            check(p['mirroredBuffers'] == mirrored and p['mirroredUploadBytes'] == p['mirroredDownloadBytes']
+                  and p['mirroredUploadBytes'] == (3010560 if mirrored else 0), 'unexpected mirrored transfers')
+        elif mode == 'simd':
             pipelines, invocations, functions = quant[2:]
             dispatches, batches, submits, buffers = 7936, 64, 128, 67
         else:
@@ -185,23 +229,25 @@ def main():
     backend, engine = digest(opts.backend), digest(opts.engine/'unicorn.dll')
     runs, outputs, identities = {}, set(), set()
     quant = QUANTIZED.get(opts.model.name)
-    modes = ('cpu', 'shared', 'simd') if quant else MODES
+    chat = INSTRUCT.get(opts.model.name)
+    modes = ('cpu', 'shared', 'simd') if quant or chat else MODES
     for mode in modes[opts.rotate:] + modes[:opts.rotate]:
         if not opts.verify_only:
             launch(opts, mode)
         report = json.loads((opts.out/(mode+'.json')).read_bytes())
         p = runs[mode] = process(report, hashes, backend, engine, mode, opts.model.name)
-        data, speed = completion(opts.out/(mode+'.log'), quant[1] if quant else OUTPUT)
+        data, speed = completion(opts.out/(mode+'.log'), quant[1] if quant else OUTPUT, chat)
         outputs.add(data)
         identities.add((p['device'], report['nativeImportsSha256'], report['guestMacOS']))
         print(f"{mode:7} {speed:6.2f} tokens/s, {p['submissions']} submissions, "
               f"{p['dispatches']} dispatches, {p['gpuNanoseconds']/1e6:.3f} ms GPU")
     check(len(identities) == len(outputs) == 1, 'control mismatch')
-    if quant:
+    if quant or chat:
         check(runs['shared']['submissions'] > runs['simd']['submissions']
               and runs['shared']['dispatches'] < runs['simd']['dispatches'],
               'expected increased GPU work and fewer submissions')
-        print('PASS release files,', opts.model.name, 'CPU and Metal outputs, 64 tokens, two kernel traces')
+        print('PASS release files,', opts.model.name, 'CPU and Metal outputs,',
+              chat['predictions'] if chat else 64, 'tokens, two kernel traces')
         return
     a, b = runs['private'], runs['shared']
     check(a['submissions'] > b['submissions'] and a['noCopyBuffers'] > b['noCopyBuffers'],

@@ -127,3 +127,35 @@ python -B tests/volume_texture.py --gpu 4060 --reduction target/simd.metallib `
 - `newBufferWithBytesNoCopy` keeps the same guest address while Vulkan owns the backing. The bridge migrates the covered pages at bind and release, retains guest permissions, checks overlaps and reports the requested length to the deallocator.
 - The bridge provides a subset of Accelerate float32 vector arithmetic and reductions. It also supports selected private VM, read-only file and terminal queries. Unimplemented imports remain in the release.
 - These tests do not require a Mac at run time. The model and Apple or third-party binaries are separate inputs.
+
+## Instruction models on the ARM64 CLI
+
+The same [harness](../tests/llama_metal.py) also covers two Q4_K_M instruction models. Download [SmolLM2 135M Instruct](https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/blob/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q4_K_M.gguf) and [Qwen2.5 0.5B Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/blob/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf) into the same input folder as the b13743 archive. File names and digests are checked before launch.
+
+```powershell
+$inputs = 'target/llama'
+foreach ($model in @('SmolLM2-135M-Instruct-Q4_K_M.gguf', 'qwen2.5-0.5b-instruct-q4_k_m.gguf')) {
+  $opts = @(
+    '--archive', "$inputs/llama-b13743-bin-macos-arm64.tar.gz",
+    '--model', "$inputs/$model",
+    '--engine', 'target/guest-engine/vectors',
+    '--backend', 'target/multi-draw/release/reverse_molten.dll',
+    '--gpu', '4060', '--out', "$inputs/test-$model"
+  )
+  python -I -B tests/llama_metal.py @opts
+  if ($LASTEXITCODE) { throw 'Launch or verification failed' }
+  python -I -B tests/llama_metal.py @opts --verify-only
+  if ($LASTEXITCODE) { throw 'Report verification failed' }
+}
+```
+
+Each model ran in single-turn mode with a 128-token context, greedy decoding, one guest CPU thread, Flash Attention and BF16 disabled and a 16-token limit. Each of the following is a single instrumented compatibility run on an RTX 4060 Laptop GPU during development. Times depend on host contention. Decode rates exclude setup and prompt evaluation.
+
+| Model | ARM64 CPU tok/s | Shared tok/s | Shared submissions / dispatches | SIMD32 tok/s | SIMD32 submissions / dispatches |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SmolLM2 135M | 3.16 | 1.16 | 1,448 / 1,944 | 4.45 | 48 / 4,832 |
+| Qwen2.5 0.5B | 1.18 | 0.75 | 3,856 / 4,656 | 4.59 | 80 / 8,896 |
+
+The CPU and both Metal configurations emitted byte-identical text within each row. SmolLM2 completed the capital-of-France prompt with Paris in eight sampled tokens including the stop token. Qwen counted through “eight,” before reaching the token limit. The release warns that it overrides the type of token 128247 in this Qwen file on all three paths. No model bytes were changed.
+
+The test checks the transcript digest, token counts, guest and backend identities and ordered kernel traces. It does not compare logits. GPU routes still use the guest CPU for some operations. The shared Qwen run mirrored 384 subranges, copying 3,010,560 bytes in each direction at synchronous boundaries. The experimental SIMD32 run required no such transfers.
