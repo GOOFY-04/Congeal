@@ -19,7 +19,8 @@ P, Q, U, I = ct.c_void_p, ct.c_uint64, ct.c_uint32, ct.c_int
 SINGLE, BINARY, MATH, UNARY, SERVICE, HASH, NIL_ARC, STORE = 1, 2, 4, 8, 16, 32, 64, 128
 ARC_OFFER, TLV, LDEXP, SINCOS = 256, 512, 1024, 2048
 MUTEX, UNFAIR, RESIZE, ZEROED = 4096, 8192, 16384, 32768
-NON_MATH = (TLV, MUTEX, UNFAIR, RESIZE, ZEROED)
+TSD = 65536
+NON_MATH = (TLV, MUTEX, UNFAIR, RESIZE, ZEROED, TSD)
 LOCK_OPS = {'pthread_mutex_lock': (MUTEX, 1), 'pthread_mutex_unlock': (MUTEX, -1),
             'os_unfair_lock_lock': (UNFAIR, 1), 'os_unfair_lock_unlock': (UNFAIR, -1)}
 # Restrict direct Swift exports to scalar arguments. The raw-buffer
@@ -235,14 +236,15 @@ class Gate(ct.Structure):
                 ('attachment', ct.POINTER(AttachmentRun)), ('tlv', ct.POINTER(Q)), ('inline_tlv', Q),
                 ('cosine', P), ('inline_math', Q), ('mutex_slots', ct.POINTER(Q)),
                 ('unfair_slots', ct.POINTER(Q)), ('thread', Q), ('lock_calls', Q), ('unfair_calls', Q), ('pending', Q),
-                ('inline_realloc', Q), ('inline_calloc', Q), ('texture', ct.POINTER(TextureRun))]
+                ('inline_realloc', Q), ('inline_calloc', Q), ('texture', ct.POINTER(TextureRun)),
+                ('tsd', Q), ('tsd_keys', ct.POINTER(ct.c_ubyte)), ('tsd_calls', Q)]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(Gate) == 344 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
+                and ct.sizeof(Gate) == 368 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208
                 and ct.sizeof(BindingRun) == 85104,
                 'native import ABI mismatch')
@@ -285,6 +287,9 @@ class NativeGate:
                 table[index].kind, table[index].reg = LOCK_OPS[name]
             elif name == '_tlv_bootstrap' and self.ownership is not None:
                 table[index].kind = TLV
+            elif name in ('pthread_getspecific', 'pthread_setspecific') and self.ownership is not None:
+                table[index].kind = TSD
+                table[index].reg = int(name == 'pthread_setspecific')
             elif self.arena and self.ownership is not None and name in ('realloc', 'calloc'):
                 table[index].kind = RESIZE if name == 'realloc' else ZEROED
             elif name in vm.unary_imports:
@@ -399,7 +404,7 @@ class NativeGate:
         """Select predicates, never implementations. Misses keep the ordinary trap."""
         if kind == SERVICE:
             return 3 if self.inline_data else 1
-        if kind in (STORE, TLV, UNFAIR, RESIZE, ZEROED):
+        if kind in (STORE, TLV, UNFAIR, RESIZE, ZEROED, TSD):
             return 2 if self.inline_data else 0
         if kind & (MATH | LDEXP | SINCOS):
             return 4 if self.inline_fp else 0
@@ -769,6 +774,13 @@ class NativeGate:
                 self._bind_locks(self.vm.extension.threads)
             self.state.thread = thread.ident
             self.state.tlv = getattr(thread, '_tlv_cache', None)
+            # Key creation and deletion synchronously update the shared table.
+            # Only the published guest base changes on a context switch.
+            scheduler = self.vm.extension.threads
+            self.state.tsd = 0
+            if getattr(scheduler, 'publish_tsd', False) and thread.tsd and hasattr(scheduler, 'active_keys'):
+                self.state.tsd_keys = scheduler.active_keys
+                self.state.tsd = thread.tsd
             self.ownership.stack, self.ownership.stack_size = thread.stack, thread.size
             self.ownership.heap_size = self.vm.heap_size
         self.refresh()

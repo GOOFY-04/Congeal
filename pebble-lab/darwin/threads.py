@@ -112,6 +112,7 @@ class Threads:
         self.mutex_attributes = {}
         self.mutex_depth = {}
         self.tls_keys = {}
+        self.active_keys = (ctypes.c_ubyte * 512)()
         self.publish_tsd = False
         self.pthread_ids = {}
         # Darwin reserves the low TSD slots for the pthread and system libraries.
@@ -577,11 +578,13 @@ class Threads:
                 key = 256 + (key-255) % 512
             self.next_key = 256 + (key-255) % 512
             self.tls_keys[key] = b
+            self.active_keys[key-256] = 1
             vm.abi.put(a, 'Q', key)
         elif name == 'pthread_key_delete':
             if a not in self.tls_keys:
                 return 22
             del self.tls_keys[a]
+            self.active_keys[a-256] = 0
             for worker in self.threads.values():
                 worker.specific.pop(a, None)
                 if self.publish_tsd and worker.tsd:

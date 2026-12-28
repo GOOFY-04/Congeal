@@ -37,6 +37,7 @@ class SchedulerGuest(Guest):
             'objc_autoreleaseReturnValue', 'objc_retainAutoreleasedReturnValue',
             'swift_bridgeObjectRetain', 'swift_bridgeObjectRelease', 'swift_beginAccess', 'swift_endAccess',
             DATA_INDEX, STRING_COMPARE, *HASH_ARITY, '_tlv_bootstrap',
+            'pthread_getspecific', 'pthread_setspecific',
             'pthread_join', 'pthread_exit', 'pthread_cond_timedwait', 'pthread_cond_timedwait_relative_np',
             'dispatch_time', 'dispatch_walltime', 'dispatch_semaphore_wait', 'dispatch_semaphore_signal',
         ))
@@ -514,6 +515,49 @@ class SchedulerTests(unittest.TestCase):
                                 self.assertEqual(fast.native_gate.state.inline_math, before)
                 self.assertEqual(control.events[name], fast.events[name])
         self.assertEqual(fast.native_gate.state.inline_math > 0, fast.native_gate.inline_fp)
+
+    def test_checked_pthread_words_follow_key_and_thread_lifetimes(self):
+        from swift_abi import SwiftABI
+        vm = SchedulerGuest(native=True, resources=True)
+        vm.heap_size = 4096
+        vm.abi.get = SwiftABI.get.__get__(vm)
+        sched = vm.scheduler
+        sched.publish_tsd = True
+        one, two = sched.main, Thread(2, 0, 0, 0)
+        sched.threads[2] = two
+        one.tsd, two.tsd = LEFT-256*8, RIGHT-256*8
+        gate = vm.native_gate
+        sched.slice_end = time.monotonic() + 10
+
+        def invoke(thread, key, value=None):
+            sched.current = thread
+            op = '_pthread_getspecific' if value is None else '_pthread_setspecific'
+            vm.uc.reg_write_batch([(X0, key), (X0+1, value or 0), (LR, RETURN)])
+            gate.begin_slice()
+            try:
+                vm.uc.emu_start(vm.stubs[op], RETURN)
+                return vm.uc.reg_read(X0)
+            finally:
+                gate.collect()
+
+        self.assertEqual(invoke(one, 256, 7), 22)
+        self.assertEqual(invoke(one, 255), 0)
+        self.assertEqual(invoke(one, 768), 0)
+        self.assertEqual(sched.call('pthread_key_create', LEFT+128, CODE, 0, 0), 0)
+        self.assertEqual(vm.abi.get(LEFT+128), 256)
+        self.assertEqual(invoke(one, 256, CODE+12), 0)
+        self.assertEqual(vm.abi.get(LEFT), CODE+12)
+        self.assertEqual(invoke(two, 256), 0)
+        vm.abi.put(RIGHT, 'Q', RIGHT)
+        self.assertEqual(invoke(two, 256), RIGHT)
+        self.assertEqual(invoke(one, 256), CODE+12)
+        self.assertEqual(gate.state.tsd_calls, 4 if gate.inline_data else 0)
+        self.assertEqual(sched.call('pthread_key_delete', 256, 0, 0, 0), 0)
+        self.assertEqual((vm.abi.get(LEFT), vm.abi.get(RIGHT)), (0, 0))
+        self.assertEqual(invoke(two, 256, CODE), 22)
+        self.assertEqual(gate.state.tsd_calls, 4 if gate.inline_data else 0)
+        self.assertEqual((vm.events['pthread_getspecific'], vm.events['pthread_setspecific']), (5, 3))
+        self.assertEqual(gate.math_calls, 0)
 
     def test_native_tlv_rechecks_offset_and_switches_threads(self):
         vm = SchedulerGuest(native=True, resources=True)

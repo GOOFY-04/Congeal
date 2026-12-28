@@ -170,6 +170,7 @@ def counters(vm):
         nativeImports=bool(vm.native_gate),
         inlineImportCalls=vm.native_gate.state.inline_calls if vm.native_gate else 0,
         inlineMathCalls=vm.native_gate.state.inline_math if vm.native_gate else 0,
+        inlinePthreadSpecificCalls=vm.native_gate.state.tsd_calls if vm.native_gate else 0,
         inlineLockCalls=vm.native_gate.state.lock_calls if vm.native_gate else 0,
         inlineUnfairLockCalls=vm.native_gate.state.unfair_calls if vm.native_gate else 0,
         directAllocatorCalls=system.arena.state.direct if system.arena else 0,

@@ -121,6 +121,9 @@ typedef struct {
     uint64_t thread, lock_calls, unfair_calls, pending;
     uint64_t inline_realloc, inline_calloc;
     TextureRun *texture;
+    uint64_t tsd;
+    const uint8_t *tsd_keys;
+    uint64_t tsd_calls;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -129,11 +132,11 @@ _Static_assert(sizeof(BindingRun) == 85104, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
-_Static_assert(sizeof(Gate) == 344 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 368 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
-       MUTEX = 4096, UNFAIR = 8192, RESIZE = 16384, ZEROED = 32768 };
+       MUTEX = 4096, UNFAIR = 8192, RESIZE = 16384, ZEROED = 32768, TSD = 65536 };
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -762,6 +765,24 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
         return arena_move(gate, entry, x, uc, access);
     if (entry->kind == UNFAIR)
         return simple_lock(gate, entry, x, uc, access);
+    if (entry->kind == TSD) {
+        // Only public live pthread keys. Use the engine's checked guest word
+        // access so direct TPIDRRO_EL0 readers and destructors see the same data.
+        uint64_t key = x[0];
+        if (!gate->tsd || !gate->tsd_keys || key < 256 || key >= 768 ||
+            !gate->tsd_keys[key - 256] || gate->tsd > UINT64_MAX - key * 8 - 7 ||
+            gate->pending || !gate->draws || gate->draws->limit ||
+            (gate->bindings && gate->bindings->limit) || descriptor_active(gate))
+            return 0;
+        int write = entry->reg;
+        uint64_t value = write ? x[1] : 0;
+        if (!access(uc, gate->tsd + key * 8, &value, 1, write))
+            return 0;
+        x[0] = write ? 0 : value;
+        ++gate->tsd_calls;
+        ++entry->calls;
+        return 1;
+    }
     if (entry->kind == TLV) {
         if (!gate->tlv || !x[0] || x[0] > UINT64_MAX - 23 ||
             gate->draws->limit || (gate->bindings && gate->bindings->limit) ||
