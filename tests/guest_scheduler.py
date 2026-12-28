@@ -498,6 +498,7 @@ class SchedulerTests(unittest.TestCase):
         snapshot = read()
         self.assertEqual(snapshot, dict(allocatorImports=5, nativeAllocatorCalls=3,
                                        nativeMathCalls=5, nativeObjCCalls=7, nativeNilArcCalls=7, inlineThreadLocalCalls=0,
+                                       inlineReallocCalls=0, inlineCallocCalls=0,
                                        nativeSwiftCalls=0, reusedAllocationBytes=0))
         self.assertEqual(read(), snapshot)
         self.assertTrue(gate.state.enabled)

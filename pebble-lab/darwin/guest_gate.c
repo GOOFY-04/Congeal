@@ -49,7 +49,9 @@ enum {
     VERTEX_BUFFER, FRAGMENT_BUFFER, OBJECT_BUFFER, MESH_BUFFER,
     VERTEX_TEXTURE, FRAGMENT_TEXTURE, VERTEX_SAMPLER, FRAGMENT_SAMPLER,
     OBJECT_TEXTURE, MESH_TEXTURE, OBJECT_SAMPLER, MESH_SAMPLER,
-    RENDER_PIPELINE, DEPTH_STENCIL, TRIANGLE_FILL, CULL, WINDING, DEPTH_CLIP, STENCIL_REF, STENCIL_REFS, OPS
+    RENDER_PIPELINE, DEPTH_STENCIL, TRIANGLE_FILL, CULL, WINDING, DEPTH_CLIP, STENCIL_REF, STENCIL_REFS,
+    VERTEX_BYTES, FRAGMENT_BYTES, INDEXED_DRAW, VERTEX_BUFFERS, FRAGMENT_BUFFERS,
+    VERTEX_TEXTURES, FRAGMENT_TEXTURES, VERTEX_SAMPLERS, FRAGMENT_SAMPLERS, OPS
 };
 // Fixed-width scalar part of RMRecord. No pointer-valued field is ever
 // populated here. The host resolves handles after draining pending holds.
@@ -66,6 +68,9 @@ typedef struct {
     uint32_t used, limit, index, pipeline, valid_slots, render;
     uint64_t device, pending_count, pending[MAX_BINDINGS];
     BindingRecord records[MAX_BINDINGS];
+    uint32_t message_count, byte_count;
+    uint8_t messages[MAX_BINDINGS];
+    uint64_t payload[MAX_BINDINGS * 16];
 } BindingRun;
 
 // Only immutable selector identities and host-checked attachment tokens.
@@ -110,7 +115,7 @@ typedef struct {
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
 _Static_assert(OPS <= 256, "binding code overflow");
-_Static_assert(sizeof(BindingRun) == 52000, "binding run ABI mismatch");
+_Static_assert(sizeof(BindingRun) == 85104, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(Gate) == 336 && sizeof(Entry) == 24, "native import ABI mismatch");
@@ -310,10 +315,16 @@ static void binding_record(BindingRecord *r, unsigned op, uint64_t a, uint64_t b
     // Object and mesh bindings on a vertex pipeline affect state only.
     static const uint32_t codes[OPS] = {12, 14, 11, 15, 16, 19, 18, 20, 21, 21,
                                         23, 28, 0, 0, 26, 31, 27, 32, 0, 0, 0, 0,
-                                        22, 43, 51, 35, 36, 52, 54, 54};
+                                        22, 43, 51, 35, 36, 52, 54, 54, 24, 29, 38};
     memset(r, 0, sizeof(*r));
     r->op = codes[op];
-    if (op >= TRIANGLE_FILL && op <= DEPTH_CLIP) {
+    if (op == VERTEX_BYTES || op == FRAGMENT_BYTES) {
+        r->slot = (uint32_t)c;
+        r->reserved[7] = b;  // RMRecord.length, data is fixed up after the copy
+    } else if (op == INDEXED_DRAW) {
+        r->slot = (uint32_t)a;
+        memcpy(r->args, grid, 6 * sizeof(uint64_t));
+    } else if (op >= TRIANGLE_FILL && op <= DEPTH_CLIP) {
         r->slot = (uint32_t)a;
     } else if (op == STENCIL_REF || op == STENCIL_REFS) {
         r->args[0] = (uint32_t)a;
@@ -334,6 +345,68 @@ static void binding_record(BindingRecord *r, unsigned op, uint64_t a, uint64_t b
     }
 }
 
+// Ranged sends return as one Objective-C message, even when they expand
+// to multiple bindings. All pointed-to values and resource holds have to
+// be valid before the first command is published. A new resource takes
+// the ordinary path and teaches the bridge its descriptor and lifetime.
+static int append_range(void *uc, Gate *gate, const uint64_t *x, unsigned op, Transfer access)
+{
+    BindingRun *run = gate->bindings;
+    unsigned single = op <= FRAGMENT_BUFFERS ? VERTEX_BUFFER + op - VERTEX_BUFFERS :
+                      VERTEX_TEXTURE + op - VERTEX_TEXTURES;
+    unsigned kind = single <= FRAGMENT_BUFFER ? BUFFER :
+                    single <= FRAGMENT_TEXTURE ? TEXTURE : SAMPLER;
+    unsigned limit = kind == BUFFER ? SLOTS : kind == TEXTURE ? 128 : 16;
+    unsigned at = kind == BUFFER ? 4 : 3;
+    uint64_t start = x[at], n = x[at + 1], tokens[16], offsets[16];
+    if (!access || !n || n > 16 || start >= limit || n > limit - start ||
+        n > run->limit - run->used || n > MAX_BINDINGS - run->used ||
+        !words(uc, gate, x[2], tokens, (unsigned)n, access) ||
+        (kind == BUFFER && !words(uc, gate, x[3], offsets, (unsigned)n, access)))
+        return 0;
+    for (unsigned i = 0; i < n; ++i) {
+        if (!tokens[i])
+            continue;
+        Owner *slot = held(gate, tokens[i], kind);
+        if (!slot || (kind == BUFFER && offsets[i] >= slot->length))
+            return 0;
+    }
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t row = run->used++;
+        run->tokens[row] = tokens[i];
+        run->codes[row] = (uint8_t)single;
+        binding_record(run->records + row, single, tokens[i],
+                       kind != BUFFER ? start + i : tokens[i] ? offsets[i] : 0, start + i, NULL);
+    }
+    run->messages[run->message_count++] = (uint8_t)op;
+    ++gate->inline_calls;
+    return 1;
+}
+
+// Both baseVertex and baseInstance live on the Darwin ARM64 stack. Only
+// the translated import receives all 32 registers. The synchronous trap
+// has just x0..x7 and always goes through the normal checked draw path.
+static int indexed_args(void *uc, Gate *gate, const uint64_t *x, Owner *buf,
+                        uint64_t *grid, Transfer access)
+{
+    uint64_t primitive = x[2], count = x[3], type = x[4], offset = x[6], instances = x[7];
+    unsigned topology = gate->bindings->pipeline;
+    if (!access || !buf || primitive > 4 || count > (1u << 24) || type > 1 ||
+        instances > (1u << 20) || offset > buf->length ||
+        (offset & ((2u << type) - 1)) || (count << (1 + type)) > buf->length - offset ||
+        (topology != 1 && topology != (primitive + 1) / 2 + 2))
+        return 0;
+    if (!words(uc, gate, x[31], grid + 4, 2, access) ||
+        (int64_t)grid[4] < INT32_MIN || (int64_t)grid[4] > INT32_MAX)
+        return 0;
+    grid[0] = count;
+    grid[1] = type;
+    grid[2] = offset;
+    grid[3] = instances;
+    grid[4] &= UINT32_MAX;
+    return 1;
+}
+
 static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *args, Transfer access)
 {
     BindingRun *run = gate->bindings;
@@ -344,13 +417,30 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     unsigned end = run->render ? OPS : VERTEX_BUFFER;
     while (op < end && args[1] != run->selectors[op])
         ++op;
-    if (op == end || (access && op != GROUPS && op != THREADS && op != INDIRECT && op != BARRIER))
+    if (op == end || (access && op < VERTEX_BYTES &&
+                      op != GROUPS && op != THREADS && op != INDIRECT && op != BARRIER))
         return 0;
+    if (op >= VERTEX_BUFFERS)
+        return append_range(uc, gate, args, op, access);
     uint64_t grid[6], a = args[2], b = args[3], c = args[4];
     Owner *buf, *binding = NULL;
     if (run->pending_count >= MAX_BINDINGS)
         return 0;
     switch (op) {
+    case VERTEX_BYTES:
+    case FRAGMENT_BYTES:
+        if (!access || !a || !b || b > 128 || c >= SLOTS ||
+            !access(uc, a, run->payload + run->byte_count / 8, 0x10000u + (uint32_t)b, 0))
+            return 0;
+        run->byte_count += ((uint32_t)b + 7) & ~7u;
+        break;
+    case INDEXED_DRAW:
+        if (!access)
+            return 0;
+        binding = known(gate, args[5], BUFFER);
+        if (!indexed_args(uc, gate, args, binding, grid, access))
+            return 0;
+        break;
     case BUFFER:
         buf = binding = known(gate, a, BUFFER);
         if (!buf || c >= SLOTS || b >= buf->length)
@@ -423,6 +513,8 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         // A nil depth state resets depth testing. A pipeline is mandatory.
         if ((op == RENDER_PIPELINE || a) && !(binding = known(gate, a, op)))
             return 0;
+        if (op == RENDER_PIPELINE)
+            run->pipeline = 0;  // revalidate topology on the next checked draw
         break;
     case TRIANGLE_FILL:
     case CULL:
@@ -447,12 +539,15 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         binding->pending = 1;
         run->pending[run->pending_count++] = binding->token;
     }
+    run->messages[run->message_count++] = (uint8_t)op;
     run->codes[run->used] = (uint8_t)op;
     run->tokens[run->used] = binding ? binding->token : 0;
     binding_record(run->records + run->used, op, a, b, c, grid);
     ++run->used;
     if (access) {
-        if (op == BARRIER)
+        if (run->render)
+            ++gate->inline_calls;
+        else if (op == BARRIER)
             ++gate->inline_barriers;
         else
             ++gate->inline_dispatches;

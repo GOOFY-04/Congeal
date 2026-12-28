@@ -79,7 +79,13 @@ RENDER_OPS = ('setVertexBuffer:offset:atIndex:', 'setFragmentBuffer:offset:atInd
 RASTER_OPS = ('setRenderPipelineState:', 'setDepthStencilState:', 'setTriangleFillMode:',
               'setCullMode:', 'setFrontFacingWinding:', 'setDepthClipMode:', 'setStencilReferenceValue:',
               'setStencilFrontReferenceValue:backReferenceValue:')
-ENCODER_OPS = COMPUTE_OPS + RENDER_OPS + RASTER_OPS
+INDEXED_DRAW = ('drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:'
+                'instanceCount:baseVertex:baseInstance:')
+PAYLOAD_OPS = ('setVertexBytes:length:atIndex:', 'setFragmentBytes:length:atIndex:', INDEXED_DRAW)
+RANGE_OPS = tuple('set' + stage + suffix
+                  for suffix in ('Buffers:offsets:withRange:', 'Textures:withRange:', 'SamplerStates:withRange:')
+                  for stage in ('Vertex', 'Fragment'))
+ENCODER_OPS = COMPUTE_OPS + RENDER_OPS + RASTER_OPS + PAYLOAD_OPS + RANGE_OPS
 ENCODER_EVENTS = tuple('msg.'+name for name in ENCODER_OPS)
 RECENT_MESSAGES = tuple('msg '+name+' ' for name in ENCODER_OPS)
 ENCODER_INDEX = {name: i for i, name in enumerate(ENCODER_OPS)}
@@ -102,7 +108,9 @@ class BindingRun(ct.Structure):
                 ('used', U), ('limit', U), ('index', U),
                 ('pipeline', U), ('valid_slots', U), ('render', U),
                 ('device', Q), ('pending_count', Q), ('pending', Q * MAX_BINDINGS),
-                ('records', ct.c_ubyte * (184 * MAX_BINDINGS))]
+                ('records', ct.c_ubyte * (184 * MAX_BINDINGS)),
+                ('message_count', U), ('byte_count', U), ('messages', ct.c_ubyte * MAX_BINDINGS),
+                ('payload', Q * (16 * MAX_BINDINGS))]
 
 
 ARC_SLOTS = 16384
@@ -218,7 +226,7 @@ class NativeGate:
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
                 and ct.sizeof(Gate) == 336 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(AttachmentRun) == 360
-                and ct.sizeof(BindingRun) == 52000,
+                and ct.sizeof(BindingRun) == 85104,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
@@ -226,6 +234,7 @@ class NativeGate:
         self.arena = install(vm, self.dll)
         self.crt = ct.CDLL('ucrtbase.dll')
         self.math_calls = self.unary_calls = self.objc_calls = self.swift_calls = 0
+        self.indexed_draws = self.inline_bytes = self.range_calls = self.range_records = 0
         self.render_calls = self.render_bindings = self.render_states = self.nil_arc_calls = 0
         self.ownership = Ownership() if getattr(vm.extension, 'native_resource_refs', False) else None
         self.collected_arc = (0, 0, 0, 0, 0, 0)
@@ -434,7 +443,7 @@ class NativeGate:
         self.render_calls += count
         self._messages(state, op, count)
 
-    def capture_encoder(self, cmd, state, op, token=0, slot=0, *, render=False):
+    def capture_encoder(self, cmd, state, op, token=0, slot=0, *, render=False, resources=()):
         """Learn only from a checked send on a retained, host-owned encoder."""
         index, code = self.message_index, ENCODER_INDEX.get(op)
         if (index is None or code is None or self.ownership is None or
@@ -460,7 +469,9 @@ class NativeGate:
         if self.slot_owner is not bindings or run.epoch != epoch or run.receiver != receiver:
             self.slot_owner = bindings
             run.valid_slots = 0
-        if token:
+        for token in (token,) if token else resources:
+            if not token:
+                continue
             obj = vm.objects[token]
             if type(obj) is NativeResource and obj.slot is not None:
                 obj.slot.binding_epoch = epoch
@@ -475,7 +486,13 @@ class NativeGate:
         run.device = state['device']
         run.selectors[code] = selector
         run.receiver, run.index, run.epoch = receiver, index, epoch
-        run.pipeline = int(bool(state['pipeline']))
+        if render and state['pipeline']:
+            # 0 means no checked pipeline, 1 means unrestricted, 2..4
+            # encode point, line and triangle topology classes.
+            topology = vm.objects[state['pipeline']][1].get('topology', 0)
+            run.pipeline = 1 + topology if topology in (0, 1, 2, 3) else 0
+        else:
+            run.pipeline = int(bool(state['pipeline']))
         run.render = render
         self.binding_context = state, cmd
         run.limit = min(MAX_BINDINGS, 65536 - len(state['records']))
@@ -484,8 +501,8 @@ class NativeGate:
         state, cmd = self.binding_context
         self.binding_context = None
         run = self.bindings
-        count = run.used
-        run.used = run.limit = 0
+        count, sends, size = run.used, run.message_count, run.byte_count
+        run.used = run.limit = run.message_count = run.byte_count = 0
         if not count:
             return
         vm = self.vm
@@ -506,12 +523,25 @@ class NativeGate:
         # fields, and host code resolves handles after all holds are live.
         from metal_abi import Record
         rows = list((Record * count).from_buffer_copy(run.records))
-        codes = bytes(run.codes)[:count]
+        codes = bytes(run.messages)[:sends]
         selectors, events, dispatches, barriers = _binding_layout(codes)
         tokens = run.tokens[:count]
         if run.render:
-            states = vm.encoder.retained_render_bindings(state, rows, selectors, tokens)
-            self.render_bindings += count - states
+            payload = None
+            if size:
+                payload = (ct.c_ubyte * size).from_buffer_copy(run.payload)
+                state['data'].append(payload)
+            # Range messages expand to scalar rows but remain one event.
+            row_ops = bytes(run.codes)[:count]
+            row_selectors = selectors if row_ops == codes else _binding_layout(row_ops)[0]
+            states = vm.encoder.retained_render_bindings(state, rows, row_selectors, tokens, payload)
+            indexed = events['msg.'+INDEXED_DRAW]
+            ranges = sum(events['msg.'+op] for op in RANGE_OPS)
+            self.indexed_draws += indexed
+            self.inline_bytes += sum(events['msg.'+op] for op in PAYLOAD_OPS[:2])
+            self.range_calls += ranges
+            self.range_records += count - sends + ranges
+            self.render_bindings += sends - states - indexed
             self.render_states += states
         else:
             self._compute_records(state, rows, codes, tokens)
@@ -519,12 +549,12 @@ class NativeGate:
             self.barrier_calls += barriers
             self.binding_calls += count - dispatches - barriers
         if len(events) == 1:
-            self._messages(state, selectors[0], count)
+            self._messages(state, selectors[0], sends)
         else:
             # A mixed batch can be longer than either bounded history. Keep
             # the exact chronological tail and count even discarded events.
-            self.objc_calls += count
-            vm.events['objc_msgSend'] += count
+            self.objc_calls += sends
+            vm.events['objc_msgSend'] += sends
             vm.events.update(events)
             vm.last_selectors.extend(selectors[-vm.last_selectors.maxlen:])
             suffix = hex(state['encoder'])

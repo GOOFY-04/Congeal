@@ -30,6 +30,14 @@ def check_fast_imports(row, *, draws=None):
     bindings = row.get('batchedComputeBindings', 0)
     render = row.get('batchedRenderBindings', 0)
     states = row.get('batchedRenderStates', 0)
+    indexed = row.get('batchedIndexedDraws', 0)
+    details = ('batchedIndexedDraws', 'batchedInlineBytesCalls', 'batchedRenderRanges', 'batchedRangeRecords')
+    if any(k in row for k in details):
+        if (not all(type(row.get(k)) is int and row[k] >= 0 for k in details)
+                or type(render) is not int
+                or row['batchedInlineBytesCalls'] + row['batchedRenderRanges'] > render
+                or not row['batchedRenderRanges'] <= row['batchedRangeRecords'] <= 16 * row['batchedRenderRanges']):
+            raise ValueError('inconsistent render message totals')
     attachments = row.get('batchedAttachmentCalls', 0)
     reuse = row.get('reusedBindingChecks', 0)
     dispatches = row.get('batchedComputeDispatches', 0)
@@ -48,9 +56,9 @@ def check_fast_imports(row, *, draws=None):
             or ('batchedComputeDispatches' in row) != ('batchedComputeBarriers' in row)
             or not all(type(v) is int and v >= 0 for v in
                        (nil, refs, stores, inline, draws, bindings, render, states, attachments, total, dispatches, barriers, reuse))
-            or reuse > bindings + render + states + dispatches
-            or stores > refs or nil + refs + draws + bindings + render + states + attachments + dispatches + barriers > total
-            or inline > (nil + refs - stores + draws + bindings + render + states + attachments + barriers
+            or reuse > bindings + render + states + dispatches + indexed
+            or stores > refs or nil + refs + draws + indexed + bindings + render + states + attachments + dispatches + barriers > total
+            or inline > (nil + refs - stores + draws + indexed + bindings + render + states + attachments + barriers
                          - row.get('inlineComputeBarriers', 0))
             or (not row.get('nativeImports', True) and total)):
         raise ValueError('inconsistent native import totals')

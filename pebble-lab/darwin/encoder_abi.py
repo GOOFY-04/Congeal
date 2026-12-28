@@ -587,6 +587,24 @@ class EncoderABI:
                 desc = self.vm.handle(ptr, kind)
                 require(desc['device'] == state['device'] and (not buffer or offset < desc['length']),
                         'invalid ranged resource device or offset')
+        if not compute and not strided:
+            # The entire array is already validated. Install each slot
+            # without recursively going through selector dispatch.
+            vm = self.vm
+            for slot, (ptr, offset) in enumerate(zip(pointers, offsets), start):
+                if ptr:
+                    self._hold(cmd, ptr)
+                if buffer:
+                    handle = vm.metal_abi.buffers[ptr]['handle'] if ptr else None
+                    self.bind_render_buffer(state, single, ptr, offset if ptr else 0, slot, handle)
+                else:
+                    handle = None
+                    if ptr:
+                        handle = vm.metal_abi.textures[ptr] if kind == 'MTLTexture' else vm.pipeline.native(ptr)
+                    self.bind_render_image(state, single, ptr, slot, handle)
+            if gate := getattr(vm, 'native_gate', None):
+                gate.capture_encoder(cmd, state, op, render=True, resources=pointers)
+            return 0
         encode = self._compute if compute else self._encode
         for slot, (ptr, offset) in enumerate(zip(pointers, offsets), start):
             values = (ptr, offset if ptr else 0, slot) if buffer else (ptr, slot)
@@ -737,19 +755,40 @@ class EncoderABI:
         state['textures' if kind == 'MTLTexture' else 'samplers'][code, slot] = ptr
         state['records'].append(Record(code, slot, native))
 
-    def retained_render_bindings(self, state, rows, selectors, tokens):
+    def _record_draw(self, state, pipeline, indexed, primitive, first, count, instances):
+        vm = self.vm
+        state['draws'].append(dict(vertex=vm.metal_functions[pipeline['vertexFunction']],
+                                   indexed=indexed,
+                                   fragment=vm.metal_functions.get(pipeline['fragmentFunction']),
+                                   primitive=primitive, start=first, count=count, instances=instances,
+                                   vertexBuffer=state['buffers'].get((23, 0), 0),
+                                   texture=state['textures'].get((31, 0), 0),
+                                   sampler=state['samplers'].get((32, 0), 0)))
+
+    def retained_render_bindings(self, state, rows, selectors, tokens, payload=None):
         """Resolve only host handles after acquiring every resource in the batch."""
         vm = self.vm
         append = state['records'].append
-        states = 0
+        states = offset = 0
         for record, op, ptr in zip(rows, selectors, tokens):
-            if op in BUFFERS:
+            if op in BYTES:
+                n = record.length
+                record.data = ct.addressof(payload) + offset
+                state['uniforms'][record.op, record.slot] = ct.string_at(record.data, n)
+                state['buffers'].pop((record.op-1, record.slot), None)
+                offset += (n+7) & -8
+            elif op == INDEXED + 'instanceCount:baseVertex:baseInstance:':
                 record.a = vm.metal_abi.buffers[ptr]['handle']
+                pipeline = vm.objects[state['pipeline']][1]
+                self._record_draw(state, pipeline, True, record.slot, 0, record.args[0], record.args[3])
+            elif op in BUFFERS:
+                record.a = vm.metal_abi.buffers[ptr]['handle'] if ptr else None
                 state['buffers'][record.op, record.slot] = ptr
                 state['uniforms'].pop((record.op+1, record.slot), None)
             elif op in BINDINGS:
                 tex = BINDINGS[op][1] == 'MTLTexture'
-                record.a = vm.metal_abi.textures[ptr] if tex else vm.pipeline.native(ptr)
+                if ptr:
+                    record.a = vm.metal_abi.textures[ptr] if tex else vm.pipeline.native(ptr)
                 state['textures' if tex else 'samplers'][record.op, record.slot] = ptr
             elif op == 'setRenderPipelineState:':
                 record.a = vm.pipeline.native(ptr)
@@ -762,8 +801,7 @@ class EncoderABI:
                 states += 1
             else:
                 stage, kind = EXTRA_STAGES[op]
-                slot, offset = record.slot, record.args[0]
-                state.setdefault('extraStages', {})[stage, kind, slot] = (ptr, offset)
+                state.setdefault('extraStages', {})[stage, kind, record.slot] = (ptr, record.args[0])
                 continue
             append(record)
         return states
@@ -971,13 +1009,7 @@ class EncoderABI:
                     'unsupported primitive or draw size')
             pipeline = vm.handle(state['pipeline'], 'MTLRenderPipelineState')
             records.append(record)
-            state['draws'].append(dict(vertex=vm.metal_functions[pipeline['vertexFunction']],
-                                       indexed=op.startswith(INDEXED),
-                                       fragment=vm.metal_functions.get(pipeline['fragmentFunction']),
-                                       primitive=primitive, start=first, count=count, instances=instances,
-                                       vertexBuffer=state['buffers'].get((23, 0), 0),
-                                       texture=state['textures'].get((31, 0), 0),
-                                       sampler=state['samplers'].get((32, 0), 0)))
+            self._record_draw(state, pipeline, op.startswith(INDEXED), primitive, first, count, instances)
         elif op == 'endEncoding':
             records.append(Record(op=4))
             state['encoder'] = 0
@@ -986,8 +1018,10 @@ class EncoderABI:
         if (gate := getattr(vm, 'native_gate', None)) and gate.message_index is not None:
             if op in BUFFERS or op in BINDINGS or op in EXTRA_STAGES or op in RASTER_RESOURCES:
                 gate.capture_encoder(cmd, state, op, args[0], render=True)
-            elif op in RASTER_SCALARS:
+            elif op in RASTER_SCALARS or op in BYTES:
                 gate.capture_encoder(cmd, state, op, render=True)
+            elif op == INDEXED + 'instanceCount:baseVertex:baseInstance:':
+                gate.capture_encoder(cmd, state, op, args[3], render=True)
         return 0
 
     def _digest_transfer(self, direction, address, size, offset=0, cumulative=None):

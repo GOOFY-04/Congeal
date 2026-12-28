@@ -721,6 +721,7 @@ class Darwin:
         if name in ('objc_getClass','objc_lookUpClass'):return self.cls(self.text(a))
         if name=='sel_registerName':
             s=self.text(a)
+            if self.objc and self.objc.registered:return self.objc.register_name(s,a)
             if s not in self.selectors:self.selectors[s]=self.bytes(s.encode()+b'\0')
             return self.selectors[s]
         if name=='sel_getName':return a

@@ -210,8 +210,9 @@ class ObjCRegistry:
                 raise ValueError('missing superclass layout')
         # Only trust canonical strings wholly inside read-only mapped file
         # bytes, including the terminator. Other pointers stay live reads.
-        immutable = [(s.address, s.address + s.filesz) for s in self.vm.image.segments
-                     if (s.prot & 1 and not s.prot & 2) or s.name == '__DATA_CONST']
+        immutable = self._constant_strings = [
+            (s.address, s.address + s.filesz) for s in self.vm.image.segments
+            if (s.prot & 1 and not s.prot & 2) or s.name == '__DATA_CONST']
         for name, address in self.selectors.items():
             end = address + len(name.encode('utf-8')) + 1
             if any(lo <= address and end <= hi for lo, hi in immutable):
@@ -276,6 +277,21 @@ class ObjCRegistry:
 
     def name(self, cls):
         return self.records[cls].name if cls in self.records else None
+
+    def register_name(self, name, address):
+        """Intern a validated UTF-8 literal, retaining existing selector identity."""
+        if name in self.selectors:
+            return self.selectors[name]
+        raw = name.encode('utf-8') + b'\0'
+        if name and any(lo <= address and address + len(raw) <= hi
+                        for lo, hi in self._constant_strings):
+            self._selector_names[address] = name
+        else:
+            # The caller may reuse writable input immediately. Keep the
+            # selector itself on live reads if backed by writable memory.
+            address = self.vm.bytes(raw)
+        self.selectors[name] = address
+        return address
 
     def sel(self, name):
         if name not in self.selectors:

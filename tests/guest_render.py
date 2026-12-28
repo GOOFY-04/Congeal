@@ -553,6 +553,102 @@ def raster_fixture(native=True, retained=True, *, cpu_model=None):
     return vm, state
 
 
+class RenderPayloads(unittest.TestCase):
+    @staticmethod
+    def fixture(native=True, retained=True):
+        from guest_scheduler import SP, struct
+        from native_gate import PAYLOAD_OPS, RANGE_OPS
+        vm, state = raster_fixture(native, retained)
+        vm.objc._selector_names.update(dict(enumerate(PAYLOAD_OPS + RANGE_OPS, 380)))
+        state['data'] = []
+        vm.uc.reg_write(SP, 0x1800)
+        vm.uc.mem_write(0x1800, struct.pack('<qQ', -17, 70000))
+        vm.uc.mem_write(0x1880, struct.pack('<9Q', BUF_A, 0, BUF_B, 19, 42, 1, TEX, SAMP, 0))
+        vm.uc.mem_write(0x1bfc, bytes(range(128)))
+        return vm, state
+
+    @staticmethod
+    def contents(state):
+        import ctypes as ct
+        from metal_abi import Record
+        rows = []
+        for record in state['records']:
+            r = Record.from_buffer_copy(record)
+            data = ct.string_at(r.data, r.length) if r.data else b''
+            r.data = None
+            rows.append((bytes(r), data))
+        return rows
+
+    def test_draws_and_ranges_across_flush_boundaries(self):
+        import struct
+        calls = ((383, 0x1880, 0x1898, 0, 3), (384, 0x1880, 0x1898, 1, 3),
+                 (385, 0x18b0, 1, 1), (386, 0x18b0, 0, 1),
+                 (387, 0x18b8, 1, 2), (388, 0x18b8, 0, 2),
+                 (380, 0x1bfc, 19, 2), (381, 0x1bfc, 128, 6), (382, 3, 54, 1, BUF_A, 16, 5))
+        for retained in (True, False):
+            ref, control = self.fixture(False, retained)
+            vm, state = self.fixture(True, retained)
+            for guest in (vm, ref):
+                self.assertEqual(invoke(guest, calls, 160), 0)
+                guest.uc.mem_write(0x1bfc, b'Z'*128)
+                guest.uc.mem_write(0x1800, struct.pack('<qQ', 27, 333))
+                guest.uc.mem_write(0x1880, struct.pack('<Q', BUF_C))
+                self.assertEqual(invoke(guest, calls, 4), 0)
+            self.assertEqual(self.contents(state), self.contents(control))
+            for key in ('draws', 'buffers', 'textures', 'samplers', 'uniforms'):
+                self.assertEqual(state[key], control[key])
+            self.assertEqual(state['draws'][0]['vertexBuffer'], BUF_A)
+            self.assertEqual(state['draws'][-1]['vertexBuffer'], BUF_C)
+            self.assertEqual(state['records'][-1].args[4:6], [27, 333])
+            self.assertEqual(vm.encoder.active, ref.encoder.active)
+            self.assertEqual(vm.events, ref.events)
+            self.assertEqual(vm.last_selectors, ref.last_selectors)
+            self.assertEqual([v[2] for v in vm.objects.values()], [v[2] for v in ref.objects.values()])
+            gate = vm.native_gate
+            self.assertEqual(gate.objc_calls, 164 * len(calls))
+            if retained and gate.inline_data:
+                self.assertGreater(gate.indexed_draws, 100)
+                self.assertGreater(gate.range_calls, 700)
+                self.assertGreater(gate.range_records, gate.range_calls)
+            if not retained or not gate.inline_data:
+                self.assertEqual((gate.range_calls, gate.inline_bytes, gate.indexed_draws), (0, 0, 0))
+
+    def test_invalid_message_drains_only_valid_prefix(self):
+        import struct
+        draw = (382, 3, 30, 0, BUF_A, 10, 1)
+        for bad, reason in (
+                ((382, 3, 30, 0, BUF_A, 11, 1), 'bad index buffer range'),
+                ((382, 1, 30, 0, BUF_A, 10, 1), 'primitive topology mismatch'),
+                ((382, 3, 65535, 0, BUF_A, 10, 1), 'bad index buffer range'),
+                ((380, 0x1bfc, 1, 31), 'invalid inline shader'),
+                ((383, 0x1880, 0x1898, 29, 3), 'invalid binding range')):
+            vm, state = self.fixture()
+            with self.assertRaisesRegex(ValueError, reason):
+                invoke(vm, ((380, 0x1bfc, 16, 4), (383, 0x1880, 0x1898, 0, 3), draw, draw, bad))
+            self.assertEqual(len(state['records']), 6)
+            self.assertEqual(len(state['draws']), 2)
+        vm, state = self.fixture()
+        invoke(vm, (draw,))
+        vm.uc.mem_write(0x1800, struct.pack('<qQ', 1 << 31, 0))
+        with self.assertRaisesRegex(ValueError, 'invalid base vertex'):
+            invoke(vm, ((380, 0x1bfc, 15, 2), draw))
+        self.assertEqual(len(state['draws']), 1)
+        self.assertEqual(state['uniforms'][24, 2], bytes(range(15)))
+
+    def test_register_name_only_freezes_terminated_literals(self):
+        vm, state = self.fixture()
+        obj = vm.objc
+        obj._constant_strings = [(0x1500, 0x1506)]
+        vm.bytes = lambda raw: 0x1550
+        self.assertEqual(obj.register_name('open:', 0x1500), 0x1500)
+        self.assertEqual(obj.register_name('open:', 0x1600), 0x1500)
+        self.assertEqual(obj.selector_name(0x1500), 'open:')
+        self.assertEqual(obj.register_name('longer', 0x1501), 0x1550)
+        self.assertNotIn(0x1550, obj._selector_names)
+        self.assertEqual(obj.register_name('item', 0x1600), 0x1550)
+        self.assertNotIn(0x1600, obj._selector_names)
+
+
 class RasterBindings(unittest.TestCase):
     def test_state_batches_match_checked_arm64_calls(self):
         from metal_abi import pack_records
