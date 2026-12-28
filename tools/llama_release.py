@@ -1,0 +1,81 @@
+"""Pinned upstream ARM64 llama.cpp archive and shared launcher arguments."""
+import hashlib
+from pathlib import Path
+import tarfile
+
+ROOT = Path(__file__).resolve().parents[1]
+ARCHIVE = 'fb427cec41ab9f33b0be11c321cf532b4e469b486a2db37fcaff3ae5c09f313d'
+CLI = 'llama-completion'
+LIBS = [f'lib{x}.dylib' for x in ('llama-completion-impl', 'llama-common.1', 'llama.1', 'ggml.1',
+                                'ggml-cpu.1', 'ggml-blas.1', 'ggml-metal.1', 'ggml-rpc.1', 'ggml-base.1')]
+SMALL = 'stories260K.gguf'
+MODEL_SHA = {
+    'stories260K.gguf':
+        '270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d',
+    'stories15M-q4_0.gguf':
+        '66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739',
+    'stories15M-q8_0.gguf':
+        '2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6',
+    'SmolLM2-135M-Instruct-Q4_K_M.gguf':
+        '2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d',
+    'qwen2.5-0.5b-instruct-q4_k_m.gguf':
+        '74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db',
+}
+
+
+def check(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def libraries(cli):
+    if cli == 'llama-cli':
+        return ['libllama-cli-impl.dylib', 'libllama-server-impl.dylib', 'libmtmd.1.dylib', *LIBS[1:]]
+    check(cli in (CLI, 'llama-perplexity', 'llama-bench'), 'unexpected llama utility')
+    return [name.replace(CLI, cli) for name in LIBS]
+
+
+def prepare(archive, model, folder, verify, cli=CLI):
+    check(digest(archive) == ARCHIVE, 'expected b13743 macOS arm64 archive')
+    expected = MODEL_SHA.get(model.name)
+    check(expected and digest(model) == expected, 'unexpected GGUF name or digest')
+    if not verify:
+        folder.mkdir(parents=True, exist_ok=False)
+    result = []
+    with tarfile.open(archive, 'r:gz') as tar:
+        for name in [cli, *libraries(cli)]:
+            # The hashed upstream release contains versioned symlinks. Read
+            # their in-archive targets and materialize regular files on Windows.
+            with tar.extractfile('llama-b13743/' + name) as src:
+                data = src.read()
+            if not verify:
+                with (folder/name).open('xb') as dst:
+                    dst.write(data)
+            sha = hashlib.sha256(data).hexdigest()
+            check(sha == digest(folder/name), 'guest file differs from release')
+            result.append(sha)
+    return [*result, digest(ROOT/'pebble-lab/build/libc++.1.dylib')]
+
+
+def options(opts, mode, cli=CLI, *, trace=True, timeout=600):
+    directory = opts.out/'bin'
+    command = ['run', '--gpu', opts.gpu,
+               '--engine', str(opts.engine), '--backend', str(opts.backend), '--native-imports',
+               '--guest-macos', '14.0', '--timeout', str(timeout), '--high-qos', '--prefer-performance-cores',
+               '--input', str(opts.model)]
+    if trace:
+        command.extend(['--report', str(opts.out/(mode+'.json')), '--digest-transfers', '--grid-runs'])
+    for lib in libraries(cli):
+        command.extend(['--library', str(directory/lib)])
+    if opts.model.name != SMALL:
+        command.extend(['--guest-env', 'GGML_METAL_BF16_DISABLE=1'])
+    if mode == 'simd':
+        command.extend(['--experimental-family', '5001'])
+    if mode in ('shared', 'simd'):
+        command.extend(['--guest-env', 'GGML_METAL_SHARED_BUFFERS_ENABLE=1'])
+    return [*command, str(directory/cli), '--', '-m', '/Inputs/' + opts.model.name]

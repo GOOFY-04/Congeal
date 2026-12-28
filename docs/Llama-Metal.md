@@ -2,6 +2,23 @@
 
 The original [llama.cpp b13743 macOS ARM64 release](https://github.com/ggml-org/llama.cpp/releases/tag/b13743) generated text on Windows with [stories260K.gguf](https://huggingface.co/ggml-org/models/tree/main/tinyllamas). Congeal loads the original CLI, nine of its bundled dynamic libraries and a locally built Darwin libc++. The Metal backend sends compute work to Vulkan. The guest CPU still executes part of the graph, including operations that need unsupported SIMD-group features. Flash Attention was disabled by the guest.
 
+## Run a local chat
+
+Complete [launcher setup](Launcher.md#setup) including the guest libc++ build, NumPy, the vector engine and the multi-draw backend commands [below](#reproduce-the-three-controls). Place `llama-b13743-bin-macos-arm64.tar.gz` from the [upstream release](https://github.com/ggml-org/llama.cpp/releases/tag/b13743) and [Qwen2.5 0.5B Instruct Q4_K_M](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/blob/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf) in `target/llama` with their published names. From the repository root, run one of these commands.
+
+```powershell
+python -I -B tools/run_llama.py --interactive --cache
+python -I -B tools/run_llama.py --prompt "The capital of France is" --cache
+```
+
+- Type a message at the `>` prompt. Type `/exit` on its own line to quit. For a script, use `--stdin-file turns.txt` with UTF-8 lines and a final `/exit`. The input limit is 1 MiB.
+- Use `--model target/llama/SmolLM2-135M-Instruct-Q4_K_M.gguf` for the [smaller model](https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/blob/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q4_K_M.gguf). The [runner](../tools/run_llama.py) verifies the archive, model, executable and eleven bundled libraries on every launch. It stages the release once under `target/llama/console/bin`. It never downloads inputs.
+- The defaults are `--mode simd --context 256 --tokens 32 --timeout 900`. The limit includes waiting for input. Use `--mode shared` to disable the experimental SIMD32 profile or `--mode cpu` for the translated CPU control. The guest is single-threaded for inference. Flash Attention and BF16 are disabled.
+- The optional `--cache` stores compiled libraries and Vulkan pipeline state under the trusted local output directory. Existing cache environment variables take priority. On this laptop the same single-turn Qwen prompt took 82.36 seconds inside the guest with empty caches and 22.45 seconds on the next launch. Both produced the same Paris answer with 5,004 dispatches and 45 submissions. Other applications ran concurrently. These timings include startup.
+- The host does not expose a network port. The guest CLI uses process-local loopback. No transcript or report is saved by default. Use `--report new-report.json` for counters. Command-line prompts can appear in command history and process listings. Use trusted inputs and keep session data private.
+
+An interactive test waited for the CLI prompt before each input. Qwen2.5 answered a question in Chinese about the capital of France, then interpreted a short follow-up about Italy in context. The answers named Paris and Rome respectively. The test sent `/exit` and observed exit code zero, three input lines, 8,896 dispatches and 80 submissions. A separate SmolLM2 file-input run completed two English turns with 10,872 dispatches and 108 submissions.
+
 ## Reproduce the three controls
 
 Complete the [launcher setup](Launcher.md#setup), build guest libc++ and install NumPy for the float32 vDSP subset. Use a trusted local directory containing the unmodified release tarball and the model. The test checks their SHA-256 digests before staging the files and never runs a host copy of the CLI.

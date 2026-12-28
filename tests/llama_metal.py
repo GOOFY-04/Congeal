@@ -10,27 +10,20 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tarfile
 
-ROOT = Path(__file__).resolve().parents[1]
-ARCHIVE = 'fb427cec41ab9f33b0be11c321cf532b4e469b486a2db37fcaff3ae5c09f313d'
-MODEL = '270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d'
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
+from llama_release import ROOT, SMALL, check, digest, options, prepare  # noqa: E402
+
 OUTPUT = '414980ecaae54b16f6494706863db761dd03a86828be70272bcb968ac4b75b88'
-CLI = 'llama-completion'
-LIBS = [f'lib{x}.dylib' for x in ('llama-completion-impl', 'llama-common.1', 'llama.1', 'ggml.1',
-                                'ggml-cpu.1', 'ggml-blas.1', 'ggml-metal.1', 'ggml-rpc.1', 'ggml-base.1')]
 MODES = ('cpu', 'private', 'shared')
 PROMPT = 'Once upon a time'
-SMALL = 'stories260K.gguf'
-# GGUF, CPU greedy text (including the prompt), SIMD32 pipeline count,
+# CPU greedy text (including the prompt), SIMD32 pipeline count,
 # launched invocations, and ordered per-submission function digest.
 QUANTIZED = {
     'stories15M-q4_0.gguf': (
-        '66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739',
         '71e62f13f8a8bf01d6789846b88eec0eb1bc83aa8211c5129103d18bc77f72a6',
         15, 155622064, '9c0caf8a2c3f183b58faeaff060d841628b780ad968c8ab077f42123c701c4d5'),
     'stories15M-q8_0.gguf': (
-        '2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6',
         '33d7300c6fee4b7f0c4ac5cc32ad5b0ac3eb3385cbf4bed3ad5bf57c88f0eb9f',
         14, 222805936, '172080dd381ef4377148cdb78b5913e8b797a9d52e509495897033743110959b'),
 }
@@ -39,7 +32,6 @@ QUANTIZED = {
 # submissions and the ordered per-submission function digest.
 INSTRUCT = {
     'SmolLM2-135M-Instruct-Q4_K_M.gguf': dict(
-        sha='2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d',
         prompt='The capital of France is', inputs=14, predictions=8,
         answer='e84cd42073eb58da2e3cb99f74ddc05f6880f6c8c6e33c7aa20d31ae25af6280',
         shared=(7, 1944, 1241680, 1448, 63, 0, 1448,
@@ -47,7 +39,6 @@ INSTRUCT = {
         simd=(15, 4832, 94508288, 48, 11, 0, 40,
               '628dd8ba2d66b0598054c347aecefca425f8a2f86b49abd9673a1561247c06a4')),
     'qwen2.5-0.5b-instruct-q4_k_m.gguf': dict(
-        sha='74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db',
         prompt='Count from one to twenty in words, separated by commas.', inputs=20, predictions=16,
         answer='535180de106f86fdae7b6e77564dd7f2da6054e4cc17ec9ce025e70f3bec0cc6',
         shared=(7, 4656, 2861088, 3856, 99, 384, 3088,
@@ -56,65 +47,6 @@ INSTRUCT = {
               '0d4cdc156fd7f6d1f830325145cc95d999dca1c7a0179a49d0c731bdd5fac768')),
 }
 SHARED_FUNCTIONS = 'b9462a251e8b237208d36e18a05b1a15d08cdfa9f3ed40841d877d2d5e35e55b'
-
-
-def check(ok, reason):
-    if not ok:
-        raise ValueError(reason)
-
-
-def digest(path):
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
-
-
-def libraries(cli):
-    if cli == 'llama-cli':
-        return ['libllama-cli-impl.dylib', 'libllama-server-impl.dylib', 'libmtmd.1.dylib', *LIBS[1:]]
-    check(cli in (CLI, 'llama-perplexity', 'llama-bench'), 'unexpected llama utility')
-    return [name.replace(CLI, cli) for name in LIBS]
-
-
-def prepare(archive, model, folder, verify, cli=CLI):
-    check(digest(archive) == ARCHIVE, 'expected b13743 macOS arm64 archive')
-    expected = MODEL if model.name == SMALL else QUANTIZED.get(model.name, (None,))[0]
-    expected = INSTRUCT.get(model.name, {}).get('sha', expected)
-    check(expected and digest(model) == expected, 'unexpected GGUF name or digest')
-    if not verify:
-        folder.mkdir(parents=True, exist_ok=False)
-    result = []
-    with tarfile.open(archive, 'r:gz') as tar:
-        for name in [cli, *libraries(cli)]:
-            # The hashed upstream release contains versioned symlinks. Read
-            # their in-archive targets and materialize regular files on Windows.
-            with tar.extractfile('llama-b13743/' + name) as src:
-                data = src.read()
-            if not verify:
-                with (folder/name).open('xb') as dst:
-                    dst.write(data)
-            sha = hashlib.sha256(data).hexdigest()
-            check(sha == digest(folder/name), 'guest file differs from release')
-            result.append(sha)
-    return [*result, digest(ROOT/'pebble-lab/build/libc++.1.dylib')]
-
-
-def options(opts, mode, cli=CLI):
-    directory = opts.out/'bin'
-    command = ['run', '--gpu', opts.gpu,
-               '--engine', str(opts.engine), '--backend', str(opts.backend), '--native-imports',
-               '--guest-macos', '14.0', '--timeout', '600', '--high-qos', '--prefer-performance-cores',
-               '--report', str(opts.out/(mode+'.json')), '--input', str(opts.model),
-               '--digest-transfers', '--grid-runs']
-    for lib in libraries(cli):
-        command.extend(['--library', str(directory/lib)])
-    chat = INSTRUCT.get(opts.model.name)
-    if opts.model.name in QUANTIZED or chat:
-        command.extend(['--guest-env', 'GGML_METAL_BF16_DISABLE=1'])
-    if mode == 'simd':
-        command.extend(['--experimental-family', '5001'])
-    if mode in ('shared', 'simd'):
-        command.extend(['--guest-env', 'GGML_METAL_SHARED_BUFFERS_ENABLE=1'])
-    return [*command, str(directory/cli), '--', '-m', '/Inputs/' + opts.model.name]
 
 
 def launch(opts, mode):
@@ -207,7 +139,7 @@ def process(report, hashes, backend, engine, mode, model=SMALL, *, trace_spec=No
             check(p['mirroredBuffers'] == mirrored and p['mirroredUploadBytes'] == p['mirroredDownloadBytes']
                   and p['mirroredUploadBytes'] == (3010560 if mirrored else 0), 'unexpected mirrored transfers')
         elif mode == 'simd':
-            pipelines, invocations, functions = quant[2:]
+            pipelines, invocations, functions = quant[1:]
             dispatches, batches, submits, buffers = 7936, 64, 128, 67
         else:
             dispatches, invocations, batches = 3264, 816656, 2368
@@ -254,7 +186,7 @@ def main():
             launch(opts, mode)
         report = json.loads((opts.out/(mode+'.json')).read_bytes())
         p = runs[mode] = process(report, hashes, backend, engine, mode, opts.model.name)
-        data, speed = completion(opts.out/(mode+'.log'), quant[1] if quant else OUTPUT, chat)
+        data, speed = completion(opts.out/(mode+'.log'), quant[0] if quant else OUTPUT, chat)
         outputs.add(data)
         identities.add((p['device'], report['nativeImportsSha256'], report['guestMacOS']))
         print(f"{mode:7} {speed:6.2f} tokens/s, {p['submissions']} submissions, "
