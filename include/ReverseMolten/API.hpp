@@ -158,6 +158,8 @@ RMHandle *rm_sampler(RMRef, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 // Zero layers selects a plain 2D texture, positive selects 2D array (including one layer).
 RMHandle *rm_texture_layers(RMRef, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t layers);
 bool rm_region_slice(RMRef, bool, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, void *, size_t, uint32_t slice);
+bool rm_region_volume(RMRef, bool, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t,
+                      void *, size_t, uint32_t slice, uint32_t z, uint32_t depth, uint64_t imagePitch);
 RMHandle *rm_sampler_compare(RMRef, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t compare);
 RMHandle *rm_sampler_ex(RMRef, uint32_t min, uint32_t mag, uint32_t mip, uint32_t s,
                         uint32_t t, uint32_t r, uint32_t compare, uint32_t anisotropy,

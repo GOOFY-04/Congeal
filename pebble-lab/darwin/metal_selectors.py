@@ -82,16 +82,16 @@ METHODS = {
         INDEXED + 'instanceCount:baseVertex:baseInstance:'}),
     BLIT: {UPLOAD, COPY_IMAGE, DOWNLOAD, COPY_ALL, COPY_RANGE, UPLOAD+'options:', DOWNLOAD+'options:',
            'device', 'endEncoding', 'synchronizeResource:',
-           'synchronizeTexture:slice:level:',
+           'synchronizeTexture:slice:level:', 'optimizeContentsForGPUAccess:', 'optimizeContentsForCPUAccess:',
            'copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:',
            'fillBuffer:range:value:', 'generateMipmapsForTexture:'},
     'MTLBuffer': set("""
-        allocatedSize
+        allocatedSize heap heapOffset
         device length storageMode resourceOptions cpuCacheMode contents didModifyRange:
         newTextureWithDescriptor:offset:bytesPerRow:
     """.split()),
     'MTLTexture': set("""
-        allocatedSize
+        allocatedSize heap heapOffset
         resourceOptions cpuCacheMode storageMode hazardTrackingMode buffer bufferOffset
         bufferBytesPerRow parentTexture parentRelativeLevel parentRelativeSlice arrayLength
         swizzle newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:

@@ -313,7 +313,8 @@ fn record(
             CopyTexture => b.copy_from_texture(
                 resource!(Texture, r.a),
                 r.place(0)?,
-                [r.n(10)?, r.n(11)?, 1],
+                // The original two-dimensional record left slot at zero.
+                [r.n(10)?, r.n(11)?, i.max(1)],
                 resource!(Texture, r.b),
                 r.place(5)?,
             ),

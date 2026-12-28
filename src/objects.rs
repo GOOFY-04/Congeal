@@ -811,7 +811,7 @@ pub unsafe extern "C" fn rm_texture_swizzle(
         let h = get(h)?;
         let mut desc = texture_desc(pixel, width, height, usage, storage, levels, layers, kind, samples)?;
         if kind == 7 {
-            if layers != 1 || storage == 1 || !(1..=2048).contains(&depth) {
+            if layers != 1 || !(1..=2048).contains(&depth) {
                 return Err("invalid or unsupported volume texture".into());
             }
         } else if depth != 1 {
@@ -920,6 +920,13 @@ pub unsafe extern "C" fn rm_region_slice(
     h: H, write: bool, level: u32, x: u32, y: u32, w: u32, height: u32, pitch: u64,
     data: *mut u8, len: usize, slice: u32,
 ) -> bool {
+    rm_region_volume(h, write, level, x, y, w, height, pitch, data, len, slice, 0, 1, 0)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_region_volume(
+    h: H, write: bool, level: u32, x: u32, y: u32, w: u32, height: u32, pitch: u64,
+    data: *mut u8, len: usize, slice: u32, z: u32, depth: u32, image_pitch: u64,
+) -> bool {
     ffi(false, || {
         let Object::Texture(t, _) = &get(h)?.obj else {
             return Err("texture required".into());
@@ -928,16 +935,16 @@ pub unsafe extern "C" fn rm_region_slice(
             return Err("invalid host texture range".into());
         }
         let r = rt::Region {
-            origin: [x, y, 0],
-            size: [w, height, 1],
+            origin: [x, y, z],
+            size: [w, height, depth],
         };
         if write {
-            t.replace_region(r, level, slice, rt::HostBytes::from_raw(data, len), pitch, 0)
+            t.replace_region(r, level, slice, rt::HostBytes::from_raw(data, len), pitch, image_pitch)
         } else {
             t.get_bytes(
                 std::slice::from_raw_parts_mut(data, len),
                 pitch,
-                0,
+                image_pitch,
                 r,
                 level,
                 slice,

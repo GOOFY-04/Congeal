@@ -89,6 +89,38 @@ def probe_extent(lib, check, own, device, queue):
     print('PASS partial render area and preservation of adjacent tiles')
 
 
+def probe_managed_volume(lib, check, own, device, queue):
+    # Verify both named CPU storage and the separate GPU copy. The second
+    # level is 4 x 3 x 4. Leave a guard plane before and after the transfer.
+    def texture():
+        return own(lib.rm_texture_with_depth(device, 70, 8, 6, 1, 1, 2, 1, 7, 1, 8))
+    src, dst = texture(), texture()
+    n = 256
+    data = bytes((i * 13 + 7) % 251 for i in range(n))
+    buf = (ct.c_uint8 * n)(*([255]*n))
+    check(lib.rm_region_volume(src, True, 1, 1, 0, 3, 3, 24, data, n, 0, 1, 2, 96))
+    init = bytes([253]*192)
+    check(lib.rm_region_volume(dst, True, 1, 0, 0, 4, 3, 16, init, len(init), 0, 0, 4, 48))
+    records = (Record * 4)(Record(1), Record(7, 2, src, dst), Record(49, 0, dst), Record(4))
+    records[1].args[:] = 1, 0, 1, 1, 0, 0, 0, 1, 1, 0, 3, 3
+    records[2].args[:2] = 0, 1
+    cmd = own(lib.rm_record(queue, records, 4))
+    check(commit_for_wait(lib, cmd))
+    check(lib.rm_wait(cmd, False))
+    check(lib.rm_region_volume(dst, False, 1, 0, 0, 4, 3, 20, buf, n, 0, 0, 4, 64))
+    expected = bytearray([255]*n)
+    for z in range(4):
+        for y in range(3):
+            at = z*64 + y*20
+            expected[at:at+16] = bytes([253])*16
+            if 1 <= z <= 2:
+                start = (z-1)*96 + y*24
+                expected[at:at+12] = data[start:start+12]
+    assert bytes(buf) == expected, 'managed volume copy, guard texels or padding changed'
+    assert not lib.rm_region_volume(dst, False, 1, 0, 0, 4, 3, 20, buf, n, 0, 2, 3, 64)
+    print('PASS managed mip volume upload, GPU copy, synchronization and pitched readback')
+
+
 def test(dll, gpu, shader=None, reduction=None):
     metal = Metal(dll.resolve())
     check, lib = metal.checked, metal.lib
@@ -108,6 +140,7 @@ def test(dll, gpu, shader=None, reduction=None):
         assert not abi.supports_family(device, 1005)
         queue = own(lib.rm_object(device, 1, 8))
         probe_extent(lib, check, own, device, queue)
+        probe_managed_volume(lib, check, own, device, queue)
         if reduction:
             assert not abi.supports_family(device, 5001)
             vm.extension.experimental_family = 5001

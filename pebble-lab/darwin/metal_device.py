@@ -17,6 +17,7 @@ ZERO_QUERIES = frozenset("""
     supportsDynamicLibraries supportsRenderDynamicLibraries
     supportsPlacementSparse supportsPullModelInterpolation supportsBCTextureCompression
     supportsRasterOrderGroups supportsCounterSampling: supportsFamily:
+    supportsRasterizationRateMapWithLayerCount: supportsFunctionPointersFromRender
     supportsFeatureSet: areProgrammableSamplePositionsSupported
     argumentBuffersSupport readWriteTextureSupport barycentricCoordsSupported
     isDepth24Stencil8PixelFormatSupported isProgrammableSamplePositionsSupported

@@ -18,6 +18,8 @@ pub(crate) struct Managed {
 
 fn layout(d: &TextureDescriptor, bytes: u64) -> Result<(u32, Vec<BytesPlace>, u64)> {
     let slices = match d.texture_type {
+        TextureType::Type3D if d.array_length == 1 && (1..=2048).contains(&d.depth)
+            && d.width.max(d.height) <= 2048 => 1,
         TextureType::Type2D if d.array_length == 1 => 1,
         TextureType::Type2DArray => d.array_length,
         TextureType::Cube if d.array_length == 1 => 6,
@@ -29,7 +31,8 @@ fn layout(d: &TextureDescriptor, bytes: u64) -> Result<(u32, Vec<BytesPlace>, u6
         || d.height == 0
         || d.width.max(d.height) > 16384
         || levels == 0
-        || levels > 32 - d.width.max(d.height).leading_zeros()
+        || (d.texture_type != TextureType::Type3D && d.depth != 1)
+        || levels > 32 - d.width.max(d.height).max(d.depth).leading_zeros()
         || !(1..=2048).contains(&slices)
         || !matches!(bytes, 1 | 2 | 4 | 8 | 16)
         || translator::metal::format::is_depth_stencil(d.pixel_format)
@@ -44,6 +47,7 @@ fn layout(d: &TextureDescriptor, bytes: u64) -> Result<(u32, Vec<BytesPlace>, u6
         let h = (d.height >> level).max(1);
         let row = u64::from(w.div_ceil(bw)) * bytes;
         let image = row * u64::from(h.div_ceil(bh));
+        let volume = image * u64::from((d.depth >> level).max(1));
         for _ in 0..slices {
             places.push(BytesPlace {
                 offset,
@@ -51,7 +55,7 @@ fn layout(d: &TextureDescriptor, bytes: u64) -> Result<(u32, Vec<BytesPlace>, u6
                 bytes_per_image: image,
             });
             offset = offset
-                .checked_add(image)
+                .checked_add(volume)
                 .filter(|&n| n <= rt::MAX_BUFFER_LENGTH)
                 .ok_or("managed texture backing exceeds the maximum buffer length")?;
         }
@@ -133,7 +137,7 @@ impl Managed {
             return Err("invalid managed texture slice or level".into());
         }
         let place = self.places[(level * self.slices + slice) as usize];
-        let size = [(d.width >> level).max(1), (d.height >> level).max(1), 1];
+        let size = [d.width, d.height, d.depth].map(|n| (n >> level).max(1));
         blit.copy_from_texture_to_buffer(
             texture,
             rt::TexturePlace {
@@ -156,6 +160,22 @@ impl Managed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_uses_one_place_per_level_with_a_shrinking_depth() {
+        let mut d = TextureDescriptor::new(TextureType::Type3D, rt::PixelFormat::R8Unorm, 3, 2);
+        d.depth = 5;
+        d.mipmap_level_count = 3;
+        let (slices, places, len) = layout(&d, 1).unwrap();
+        assert_eq!((slices, places.len(), len), (1, 3, 33));
+        assert_eq!(places[0].bytes_per_image, 6);
+        assert_eq!((places[1].offset, places[2].offset), (30, 32));
+        d.array_length = 2;
+        assert!(layout(&d, 1).is_err());
+        d.array_length = 1;
+        d.depth = 0;
+        assert!(layout(&d, 1).is_err());
+    }
 
     #[test]
     fn named_places_are_level_major_and_block_rounded() {

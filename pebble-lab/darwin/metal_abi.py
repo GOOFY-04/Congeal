@@ -21,7 +21,7 @@ from image import require
 P, U, Q, B = ct.c_void_p, ct.c_uint32, ct.c_uint64, ct.c_bool
 Done = ct.CFUNCTYPE(None, P)
 PIXEL_BYTES={fmt:size for size,values in (
-    (1,(10,11,12,13,14)),
+    (1,(1,10,11,12,13,14)),
     (2,(20,22,23,24,25,30,31,32,33,34,250)),
     (4,(53,54,55,60,62,63,64,65,70,71,72,73,74,80,81,90,91,92,93,94,252)),
     (8,(103,104,105,110,112,113,114,115,260)),
@@ -521,6 +521,7 @@ class MetalABI:
         for name, result, args in (
             ('texture_with_samples', P, [P]+[U]*9),
             ('texture_with_depth', P, [P]+[U]*10),
+            ('region_volume', B, [P, B, U, U, U, U, U, Q, P, Q, U, U, U, Q]),
             ('texture_view_swizzle', P, [P]+[U]*7),
             ('texture_swizzle', P, [P]+[U]*11),
             ('texture_requirements_with_samples', B, [P]+[U]*9+[ct.POINTER(Q)]),
@@ -977,7 +978,7 @@ class MetalABI:
             require(not linear and not placement and requirements is None and
                     hasattr(self.lib, 'rm_texture_swizzle'), 'unsupported swizzled texture backing')
         if kind == 7:
-            require(not linear and not placement and requirements is None and desc['storageMode'] != 1
+            require(not linear and not placement and requirements is None and layers == 1
                     and 1 <= depth <= 2048 and max(w, h) <= 2048, 'unsupported volume texture')
             require(hasattr(self.lib, 'rm_texture_with_depth'), 'volume textures require a newer backend')
         else:
@@ -1141,16 +1142,23 @@ class MetalABI:
         require(level < desc['mipmapLevelCount'], 'invalid texture level')
         require(0<=layer<slices(desc),'invalid texture slice')
         x, y, z, w, h, depth = region
-        require(z == 0 and depth == 1 and w and h and
+        volume = desc.get('textureType') == 7
+        require(min(x, y, z) >= 0 and min(w, h, depth) > 0 and
                 x+w <= max(1, desc['width'] >> level) and
-                y+h <= max(1, desc['height'] >> level), 'invalid 2D region')
+                y+h <= max(1, desc['height'] >> level) and
+                z+depth <= (max(1, desc.get('depth', 1) >> level) if volume else 1),
+                'invalid texture region')
         row,nrows,block=layout(desc['pixelFormat'],w,h)
         require(x%block==y%block==0,'unaligned texture region')
         length = (nrows-1)*pitch + row
         linear = self.buffer_textures.get(texture)
         limit = self.texture_limit if linear else 2**25
         require(row <= pitch <= 2**21 and length <= limit, 'invalid texture pitch')
-        require(not image_pitch or image_pitch >= length, 'invalid bytes per image')
+        require((not image_pitch and depth == 1) or image_pitch >= length, 'invalid bytes per image')
+        if depth > 1 or z:
+            require(volume and hasattr(self.lib, 'rm_region_volume'), '3D regions require a newer backend')
+            length += (depth-1)*image_pitch
+            require(length <= self.texture_limit and address, 'invalid volume span')
         require(address or not write, 'missing source bytes')
         if linear:
             # CPU access goes through the buffer's CPU side. A managed
@@ -1182,23 +1190,30 @@ class MetalABI:
         # of at most 2 MiB rather than mirroring the entire image in Python.
         rows = (2 << 20) // pitch
         result = bytearray() if not address else None
-        for start in range(0, nrows, rows):
+        stripes = (nrows+rows-1)//rows
+        for stripe in range(depth*stripes):
+            plane, index = divmod(stripe, stripes)
+            start = index*rows
+            offset = plane*image_pitch + start*pitch
             n = min(rows, nrows-start)
             size = (n-1)*pitch + row
             if address:
                 # Preserve the caller's row padding on getBytes:.
-                data = vm.uc.mem_read(address + start*pitch, size)
+                data = vm.uc.mem_read(address + offset, size)
             else:
                 data = bytearray(size)
             ptr = (ct.c_ubyte * size).from_buffer(data)
             args = (self.textures[texture], write, level, x, y+start*block, w,
                     min(h-start*block,n*block), pitch, ptr, size)
-            vm.metal.checked(self.lib.rm_region_slice(*args, layer)
-                             if desc.get('textureType') in (3,5,6) else self.lib.rm_region(*args))
+            if z or depth > 1:
+                vm.metal.checked(self.lib.rm_region_volume(*args, layer, z+plane, 1, 0))
+            else:
+                vm.metal.checked(self.lib.rm_region_slice(*args, layer)
+                                 if desc.get('textureType') in (3,5,6) else self.lib.rm_region(*args))
             if result is not None:
                 result.extend(data)
             elif not write:
-                vm.uc.mem_write(address + start*pitch, bytes(data))
+                vm.uc.mem_write(address + offset, bytes(data))
         if write:
             self.uploads.append((texture, level, address, pitch, length))
             if not layer:
@@ -1340,7 +1355,8 @@ class MetalABI:
                 'incompatible blit textures')
 
         def extent(desc, level):
-            return max(1, desc['width'] >> level), max(1, desc['height'] >> level)
+            return (max(1, desc['width'] >> level), max(1, desc['height'] >> level),
+                    max(1, desc.get('depth', 1) >> level))
 
         if op == COPY_ALL:
             s = t = m = n = 0
@@ -1377,9 +1393,10 @@ class MetalABI:
         vm.encoder._hold(cmd, src)
         vm.encoder._hold(cmd, dst)
         for i in range(levels):
-            w, h = extent(a, m+i)
+            w, h, depth = extent(a, m+i)
+            require(depth == 1 or hasattr(self.lib, 'rm_region_volume'), '3D copies require a newer backend')
             for j in range(count):
-                record = Record(op=7, a=self.textures[src], b=self.textures[dst])
+                record = Record(op=7, slot=depth if depth > 1 else 0, a=self.textures[src], b=self.textures[dst])
                 record.args[:] = 0, 0, 0, m+i, s+j, 0, 0, 0, n+i, t+j, w, h
                 state['records'].append(record)
         # A completed blit to level zero may be the drawable's last writer.
@@ -1401,6 +1418,12 @@ class MetalABI:
             require(not state.get('encoderDebugDepth'), 'unclosed blit debug group')
             records.append(Record(op=4))
             state['encoder'] = 0
+            return 0
+        if op in ('optimizeContentsForGPUAccess:', 'optimizeContentsForCPUAccess:'):
+            # These are placement advice. The Vulkan allocator already selected
+            # a tiling and memory type, and transitions happen on first use.
+            texture = vm.handle(args[0], 'MTLTexture')
+            require(texture['device'] == state['device'], 'blit hint for another device')
             return 0
         if op in ('synchronizeResource:', 'synchronizeTexture:slice:level:'):
             ptr = args[0]
@@ -1506,10 +1529,10 @@ class MetalABI:
 
             src = place(tex, level, layer, xyz)
             if op == COPY_IMAGE:
-                require(depth == 1, 'multiplane texture copy requires individual z slices')
+                require(depth == 1 or hasattr(self.lib, 'rm_region_volume'), '3D copies require a newer backend')
                 dst_layer, dst_level, dst_origin = tail
                 dst = place(target, dst_level, dst_layer, struct.unpack('<3Q', vm.uc.mem_read(dst_origin, 24)))
-                rec = Record(op=7, a=self.textures[tex], b=self.textures[target])
+                rec = Record(op=7, slot=depth if depth > 1 else 0, a=self.textures[tex], b=self.textures[target])
                 rec.args[:] = *src, *dst, w, h
             else:
                 off, pitch, image_pitch = tail
@@ -1643,6 +1666,8 @@ class MetalABI:
         if kind == 'MTLDevice' and op == 'newBufferWithBytes:length:options:':
             require(args[0], 'missing buffer contents')
             return self._buffer(receiver, args[1], args[2], args[0])
+        if kind in ('MTLTexture', 'MTLBuffer') and op in ('heap', 'heapOffset'):
+            return value.get(op, 0)
         if op == 'allocatedSize' and kind == 'MTLTexture':
             # Report the resource bytes charged by this ABI, not driver-private
             # metadata. Texture views and buffer aliases share their backing.
