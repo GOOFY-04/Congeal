@@ -237,3 +237,39 @@ The vector build of the guest engine supports short, checked writes into ordinar
 On this laptop a two-turn Qwen2.5 0.5B SIMD32 session used one thread, 256 context tokens, a 32-token limit, `--simple-io`, `--checkpoints` and a warm shader cache. In the order previous engine, updated engine, updated engine, previous engine, guest process times were 37.984, 19.750, 18.954 and 39.375 seconds. The mean time to the CLI banner fell from 34.64 to 15.67 seconds. The two new runs each served 1,519,602 small reads inline. This mainly measures startup and token vocabulary loading. It does not demonstrate faster steady-state generation.
 
 The two Chinese prompts asked for the capital of France and then followed up with Italy. All four runs returned Paris and Rome in Chinese and exited normally. They matched on 8,896 dispatches, 80 submissions, kernel sequence, grids, binding layouts and specialization constants. One run differed in the raw inline argument digests on 64 submissions. The tests make no claim of byte-identical argument payloads.
+
+## ARM64 llama-bench
+
+The [benchmark harness](../tests/llama_bench.py) runs the original [llama-bench](https://github.com/ggml-org/llama.cpp/blob/b13743/tools/llama-bench/llama-bench.cpp) on the RTX 4060 Laptop GPU. Each entry below combines two launches with three measured repetitions each. Values are mean ± sample standard deviation in tokens per second, recomputed from the six raw nanosecond samples. The first order was CPU, shared, SIMD32. The second was SIMD32, CPU, shared. Runs were sequential with warm shader caches and no other Congeal workload.
+
+| GGUF | Execution | Prompt processing pp32 | Generation tg16 | Submissions / dispatches per process |
+| --- | --- | ---: | ---: | ---: |
+| Stories 15M Q4_0 | ARM64 CPU | 71.78 ± 1.89 | 28.89 ± 0.89 | 0 / 0 |
+| Stories 15M Q4_0 | Shared | 66.51 ± 1.39 | 11.14 ± 0.72 | 1,961 / 2,703 |
+| Stories 15M Q4_0 | SIMD32 | 793.12 ± 27.09 | 31.49 ± 1.91 | 106 / 6,572 |
+| Qwen2.5 0.5B Q4_K_M | ARM64 CPU | 4.43 ± 0.09 | 1.24 ± 0.03 | 0 / 0 |
+| Qwen2.5 0.5B Q4_K_M | Shared | 3.99 ± 0.07 | 0.73 ± 0.01 | 12,869 / 15,423 |
+| Qwen2.5 0.5B Q4_K_M | SIMD32 | 70.40 ± 6.22 | 5.68 ± 0.16 | 265 / 29,468 |
+
+The guest measures a 32-token prompt and a separate 16-token generation test with a single inference thread, warmup, Flash Attention off and GPU layers set to 0 or 99. Rates exclude model loading. Command counts cover the entire process including warmup. The Qwen SIMD32 decode mean was 4.59 times the translated CPU mean. Shared alone was slower than CPU on both models. This is a small synthetic workload with tracing enabled. It gives no native Windows or native Apple Silicon baseline.
+
+The harness checks both JSONL rows against the requested settings, build ID, model size, sample times, throughput statistics, kernel sequence, transfer counts and launch totals. Use the same archive, engine and backend as the previous tests.
+
+```powershell
+$inputs = 'target/llama'
+foreach ($first in 'cpu', 'simd') {
+  foreach ($model in 'stories15M-q4_0.gguf', 'qwen2.5-0.5b-instruct-q4_k_m.gguf') {
+    $opts = @(
+      '--archive', "$inputs/llama-b13743-bin-macos-arm64.tar.gz",
+      '--model', "$inputs/$model", '--gpu', '4060', '--first', $first,
+      '--engine', 'target/guest-engine/vectors',
+      '--backend', 'target/multi-draw/release/reverse_molten.dll',
+      '--out', "$inputs/bench-$first-$model"
+    )
+    python -I -B tests/llama_bench.py @opts
+    if ($LASTEXITCODE) { throw 'Benchmark failed' }
+    python -I -B tests/llama_bench.py @opts --verify-only
+    if ($LASTEXITCODE) { throw 'Benchmark verification failed' }
+  }
+}
+```
