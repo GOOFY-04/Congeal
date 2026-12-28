@@ -180,19 +180,23 @@ class PreviewClosed(Exception):
     """The user closed the host window before the benchmark finished."""
 
 
-def check_window(summary, required=False):
+def check_window(summary, required=False, reveal_at=1):
     """Keep a visible run distinct from the offscreen control series."""
     if not required and 'windowFrames' not in summary:
+        check('windowRevealAt' not in summary and reveal_at == 1, 'reveal requires a window')
         return
     displayed = summary.get('windowFrames')
     check(type(displayed) is int and displayed == len(summary['scenePresentations']) > 0,
           'incomplete Win32 presentation')
-    print('PASS Win32 window', displayed, 'scene frames')
+    reveal = summary.get('windowRevealAt', 1)
+    check(type(reveal) is int and reveal == reveal_at and 1 <= reveal <= min(120, displayed),
+          'unexpected first visible scene')
+    print('PASS Win32 window', displayed, 'presentations, first visible scene', reveal)
 
 
 class Evidence:
     def __init__(self, native_pixels=False, parallel=False, *, parallel_readback=False, overlap_present=False,
-                 window=False, swapchain=False, sample_every=1):
+                 window=False, swapchain=False, sample_every=1, reveal_at=1):
         check(not parallel or native_pixels, 'parallel validation requires native pixel statistics')
         self.native_pixels = native_pixels
         self.parallel_readback = parallel_readback or overlap_present
@@ -202,6 +206,9 @@ class Evidence:
         self.swapchain = swapchain
         self.sample_every = sample_every
         self.window = window or swapchain
+        check(type(reveal_at) is int and 1 <= reveal_at <= 120 and (self.window or reveal_at == 1),
+              'invalid window reveal')
+        self.reveal_at = reveal_at
         self.preview = None
         self.window_frames = 0
         self.transfer = None
@@ -292,8 +299,9 @@ class Evidence:
                           if isinstance(obj, dict) and obj.get('visible') and 'frame' in obj
                           and vm.objc.inherits(kind, 'NSWindow')]
             check(len(candidates) == 1 and vm.window is None, 'expected one visible guest window')
-            self.preview = vm.window = (Window(vm, visible=True, vulkan=True) if self.swapchain
-                                        else Window(vm, visible=True))
+            visible = self.reveal_at == 1
+            self.preview = vm.window = (Window(vm, visible=visible, vulkan=True) if self.swapchain
+                                        else Window(vm, visible=visible))
             self.preview.attach(candidates[0])
             # Only local host controls. The benchmark supplies its own camera.
             self.preview.input_enabled = False
@@ -301,12 +309,21 @@ class Evidence:
         if self.preview.closed:
             raise PreviewClosed()
 
+    def note_presentation(self):
+        self.window_frames += 1
+        if self.reveal_at > 1 and self.window_frames <= self.reveal_at:
+            check(not self.preview.preview_visible(), 'preview was shown before the selected scene')
+            if self.window_frames == self.reveal_at:
+                self.preview.show_presented_preview()
+                self.data['windowRevealAt'] = self.window_frames
+                print('Congeal | opening preview at scene', self.window_frames, flush=True)
+
     def present_gpu(self, vm, desc, texture):
         if not self.capture.started:
             return None
         self.prepare_window(vm)
         info = self.preview.present_gpu(vm.handle(desc['device'], 'MTLDevice'), texture)
-        self.window_frames += 1
+        self.note_presentation()
         check(info['frame'] == self.window_frames, 'unexpected Vulkan presentation sequence')
         if self.window_frames == 1:
             print('Congeal | Win32 Vulkan swapchain |', info['mode'], info['width'], 'x', info['height'],
@@ -317,9 +334,10 @@ class Evidence:
         self.prepare_window(vm)
         self.preview.present(raw, 1920, 1080)
         if not self.window_frames:
-            self.preview.reveal_preview()
+            if self.reveal_at == 1:
+                self.preview.reveal_preview()
             print('Congeal | Win32 window | 1920x1080 Metal scene', flush=True)
-        self.window_frames += 1
+        self.note_presentation()
 
     def present(self, frame, raw):
         cap = self.capture
@@ -621,7 +639,7 @@ def verify_saved(opts):
               and (worker['nativeImports'] or not total), 'inconsistent indirect draw batches')
         work['batchedIndirectDraws'] = end_n-start_n
     scenes = summary['scenePresentations']
-    check_window(summary, getattr(opts, 'window', False))
+    check_window(summary, getattr(opts, 'window', False), getattr(opts, 'reveal_at', 1))
     if getattr(opts, 'swapchain', False):
         check(summary.get('sampleEvery') == opts.sample_every, 'unexpected swapchain sampling')
     if 'sampleEvery' in summary:
@@ -681,7 +699,7 @@ def run(opts):
                         parallel_readback=getattr(opts, 'parallel_readback', False),
                         overlap_present=getattr(opts, 'overlap_present', False),
                         window=getattr(opts, 'window', False), swapchain=getattr(opts, 'swapchain', False),
-                        sample_every=getattr(opts, 'sample_every', 1))
+                        sample_every=getattr(opts, 'sample_every', 1), reveal_at=getattr(opts, 'reveal_at', 1))
     observer.export_image = getattr(opts, 'reference', False)
     observer.capture_at = capture_selection(getattr(opts, 'capture_at', []), observer.sample_every)
     with tempfile.TemporaryDirectory() as temp:
@@ -755,6 +773,8 @@ if __name__ == '__main__':
     parser.add_argument('--window', action='store_true', help='show each benchmark scene in a Win32 window')
     parser.add_argument('--swapchain', action='store_true', help='present on the Metal device with Vulkan WSI')
     parser.add_argument('--sample-every', type=int, default=1, help='read back the first two scenes and every Nth interval')
+    parser.add_argument('--reveal-at', type=int, default=1,
+                        help='show the window at this presentation without dropping earlier scenes')
     parser.add_argument('--capture-at', type=int, action='append', default=[],
                         help='save an additional read-back scene by 1-based index, repeat up to 32 times')
     parser.add_argument('--capture-msl', type=Path, help='collect original shader requests in a new private directory')
@@ -782,6 +802,8 @@ if __name__ == '__main__':
     try:
         opts = parser.parse_args()
         opts.window |= opts.swapchain
+        if not 1 <= opts.reveal_at <= 120 or (opts.reveal_at != 1 and not opts.window):
+            parser.error('--reveal-at requires a window and a scene between 1 and 120')
         if not 1 <= opts.sample_every <= 128 or (not opts.swapchain and opts.sample_every != 1):
             parser.error('--sample-every requires --swapchain and a stride of 1 to 128')
         capture_selection(opts.capture_at, opts.sample_every)

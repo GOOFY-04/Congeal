@@ -352,6 +352,28 @@ class SceneEvidence(unittest.TestCase):
                 obs.present(dict(self.frame, presented=3), self.varied)
             self.assertEqual((preview.present.call_count, obs.window_frames), (2, 2))
 
+    def test_window_reveal_keeps_every_frame_for_both_paths(self):
+        from unittest.mock import Mock, patch
+        for vulkan in (False, True):
+            obs = Evidence(window=True, swapchain=vulkan, reveal_at=5)
+            obs.capture = SimpleNamespace(started=True)
+            preview = obs.preview = Mock()
+            preview.preview_visible.return_value = False
+            vm = Mock()
+            with patch.object(obs, 'prepare_window'):
+                for n in range(1, 9):
+                    if vulkan:
+                        preview.present_gpu.return_value = dict(frame=n, mode='fifo', width=32, height=18)
+                        _, read = obs.present_gpu(vm, dict(device=1), 2)
+                        self.assertTrue(read)
+                    else:
+                        obs.display(vm, self.varied)
+                    self.assertEqual(obs.window_frames, n)
+                    self.assertEqual(preview.show_presented_preview.call_count, int(n >= 5))
+                preview.reveal_preview.assert_not_called()
+                self.assertEqual(obs.data['windowRevealAt'], 5)
+                self.assertEqual((preview.present_gpu if vulkan else preview.present).call_count, 8)
+
     def test_export_presents_are_outside_timing(self):
         from general_graphics import total_presents
         self.assertEqual(total_presents(dict(presented=30)), 30)
@@ -400,6 +422,15 @@ class SceneEvidence(unittest.TestCase):
         data = dict(scenePresentations=[{}, {}])
         check_window(data)
         check_window(dict(data, windowFrames=2), required=True)
+        check_window(dict(data, windowFrames=2, windowRevealAt=2), required=True, reveal_at=2)
+        for n in (1, 3, False, 2.0):
+            with self.assertRaisesRegex(ValueError, 'visible'):
+                check_window(dict(data, windowFrames=2, windowRevealAt=n), required=True, reveal_at=2)
+        with self.assertRaisesRegex(ValueError, 'reveal'):
+            check_window(dict(data, windowRevealAt=2))
+        for args in (dict(reveal_at=2), dict(reveal_at=0, window=True), dict(reveal_at=121, swapchain=True)):
+            with self.assertRaisesRegex(ValueError, 'reveal'):
+                Evidence(**args)
         from graphics_summary import summarize
         with self.assertRaisesRegex(ValueError, 'offscreen'):
             summarize(dict(data, windowFrames=2), {}, {}, '', '')

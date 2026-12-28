@@ -47,7 +47,8 @@ try {
     & $scriptFile @base @exact -Swapchain -SampleEvery 64 -OverlapPresent
     Assert-GravityMarkFlag ($probe.Sent -ccontains '--swapchain' -and $probe.Sent -ccontains '--window' -and
         $probe.Sent -ccontains '--sample-every' -and $probe.Sent -contains '64') 'Missing Vulkan sampling'
-    & $scriptFile @base @exact -Swapchain -SampleEvery 64 -CaptureAt 1,2,65
+    & $scriptFile @base @exact -Swapchain -SampleEvery 64 -RevealAt 5 -CaptureAt 1,2,65
+    Assert-GravityMarkFlag ($probe.Sent -ccontains '--reveal-at' -and $probe.Sent -contains '5') 'Missing reveal scene'
     Assert-GravityMarkFlag ((@($probe.Sent | Where-Object { $_ -ceq '--capture-at' })).Count -eq 3 -and
         $probe.Sent -contains '65') 'Missing selected captures'
     & $scriptFile @base @exact -ParallelReadback
@@ -62,6 +63,9 @@ try {
         Assert-GravityMarkFlag ($probe.Sent -ccontains $arg) "Missing combined option $arg"
     }
     $invalid = @(
+        ($exact + @{ RevealAt = 5 }),
+        ($exact + @{ Window = $true; RevealAt = 0 }),
+        ($exact + @{ Swapchain = $true; RevealAt = 121 }),
         ($exact + @{ CaptureAt = 1,2,2 }),
         ($exact + @{ CaptureAt = 0 }),
         ($exact + @{ CaptureAt = 1..33 }),

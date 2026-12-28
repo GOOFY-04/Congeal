@@ -26,6 +26,7 @@ param(
     [switch]$Swapchain,
     [switch]$ReferenceImage,
     [int[]]$CaptureAt = @(),
+    [ValidateRange(1,120)][int]$RevealAt = 1,
     [ValidateRange(1, 128)][int]$SampleEvery = 1,
     [switch]$HighQoS,
     [switch]$PreferPerformanceCores,
@@ -43,6 +44,7 @@ try {
         throw "Supply the extracted, original GravityMark 1.89 macOS bundle with -App. See GRAVITYMARK.md."
     }
     if ($Swapchain) { $Window = $true }
+    if ($RevealAt -ne 1 -and !$Window) { throw '-RevealAt needs -Window or -Swapchain.' }
     if ($SampleEvery -ne 1 -and !$Swapchain) { throw '-SampleEvery needs -Swapchain.' }
     if ($CaptureAt.Count -gt 32 -or ($CaptureAt.Count -and
         (($CaptureAt | Sort-Object -Unique | Measure-Object).Count -ne $CaptureAt.Count -or
@@ -89,6 +91,7 @@ try {
         if ($ReferenceImage) { $flags += '--reference' }
         foreach ($frame in $CaptureAt) { $flags += @('--capture-at', $frame) }
         if ($Window) { $flags += '--window' }
+        if ($RevealAt -ne 1) { $flags += @('--reveal-at', $RevealAt) }
         if ($Swapchain) { $flags += @('--swapchain', '--sample-every', $SampleEvery) }
         if ($HighQoS) { $flags += '--high-qos' }
         if ($PreferPerformanceCores) { $flags += '--prefer-performance-cores' }

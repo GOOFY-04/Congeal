@@ -1500,6 +1500,8 @@ Loading runs offscreen. When the first benchmark scene arrives, Congeal opens a 
 
 `-Window -VerifyOnly` rechecks the saved evidence without opening a window. It requires one successful Win32 presentation call per scene frame. This count does not measure physical monitor refreshes. The published offscreen comparisons exclude windowed runs.
 
+Use `-RevealAt 5` with either `-Window` or `-Swapchain` to open the preview after presentation 5. Keep this option on the verification command. The host still renders and submits every scene from presentation 1. Only the HWND is initially hidden. The observer checks its visibility before and after showing it and records the first visible scene. This flag accepts 1 through 120 and defaults to 1. It avoids showing the measured opening flash on this machine. No shader, timer or frame selection changes are involved. The ordinary `scene.png` remains the first qualifying drawable and may precede the visible window. For a still of the first shown scene, also specify `-CaptureAt 5` on a matching readback cadence.
+
 ##### Vulkan swapchain
 
 `-Swapchain` implies `-Window` and uses the runtime's Vulkan device, Win32 surface and presentation queue. Use a current backend with the swapchain exports. The guest's drawable stays at 1920 × 1080. A GPU copy transfers it to an equally sized swapchain image, or a filtered blit scales and letterboxes it to the client area. Present mode preference is immediate, mailbox, then FIFO. The CPU no longer supplies window pixels. The first two scenes and every Nth interval from the first scene are read back for checks. The default stride is 1, so all frames are checked unless you explicitly request sampling.

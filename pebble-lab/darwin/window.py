@@ -82,6 +82,7 @@ bind(user, 'CreateWindowExW', w.HWND, w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD,
 bind(user, 'SetWindowPos', B, w.HWND, w.HWND, I, I, I, I, U)
 bind(user, 'SetLayeredWindowAttributes', B, w.HWND, w.DWORD, w.BYTE, w.DWORD)
 bind(user, 'ShowWindow', B, w.HWND, I)
+bind(user, 'IsWindowVisible', B, w.HWND)
 bind(user, 'DestroyWindow', B, w.HWND)
 bind(user, 'GetClientRect', B, w.HWND, ct.POINTER(w.RECT))
 bind(user, 'SetMenu', B, w.HWND, w.HMENU)
@@ -256,6 +257,23 @@ class Window:
         if self.visible and self._alpha:
             checked(user.UpdateWindow(self.hwnd))
             self._thread()
+
+    def preview_visible(self):
+        self._thread()
+        require(self.hwnd and not self.closed, 'no live preview')
+        return bool(user.IsWindowVisible(self.hwnd))
+
+    def show_presented_preview(self):
+        """Reveal a previously hidden HWND after submitting its first visible frame."""
+        self._thread()
+        require(self.hwnd and not self.closed and not self.visible and
+                (self._chain if self.vulkan else self._frame), 'no presented preview to show')
+        self.visible = self._preview = True
+        self._sync()
+        if not self.vulkan:
+            checked(user.UpdateWindow(self.hwnd))
+        self._thread()
+        require(self.preview_visible(), 'failed to show the presented preview')
 
     def reveal_preview(self):
         """Opt in to showing a captured frame even during a guest fullscreen fade."""

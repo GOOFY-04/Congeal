@@ -30,7 +30,7 @@ def test(dll, gpu):
         stack.callback(abi._release_readback)
         queue = check(lib.rm_object(device, 1, 16))
         stack.callback(metal.destroy, queue)
-        window = Window(vm, visible=True, vulkan=True)
+        window = Window(vm, visible=False, vulkan=True)
         stack.callback(window.close)
         window.attach(3)
         window.input_enabled = False
@@ -47,6 +47,12 @@ def test(dll, gpu):
                 check(commit_for_wait(lib, cmd))
                 check(lib.rm_wait(cmd, True))
                 info = window.present_gpu(device, tex)
+                if window.preview_visible() != (i >= 5):
+                    raise ValueError('unexpected HWND visibility')
+                if i == 4:
+                    window.show_presented_preview()
+                    if not window.preview_visible():
+                        raise ValueError('failed to reveal Vulkan preview')
                 if info['frame'] != i+1:
                     raise ValueError('missed Vulkan presentation')
                 if i % 7 == 0 or i == 63:
