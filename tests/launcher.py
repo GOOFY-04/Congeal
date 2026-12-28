@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 
 from guest_compares import Guest, LEFT, RIGHT, LR, PC, RETURN, X0
-from bundle import Program, entry_path
+from bundle import Program, entry_path, guest_inputs
 from loader import initialization_order
 from dyld_info import fixups
 from encoder_abi import EncoderABI, command_interval, compute_batches
@@ -628,6 +628,42 @@ class BundleTests(unittest.TestCase):
         (self.root/'Info.plist').write_bytes(plistlib.dumps(dict(CFBundleExecutable='tool')))
         self.tool = self.root/'MacOS/tool'
         self.tool.write_bytes(thin())
+
+    def test_readonly_inputs_are_data_and_do_not_expose_siblings(self):
+        from runner import parser
+        root = self.app.parent
+        data = root/'model data.gguf'
+        data.write_bytes(b'GGUF')
+        extra = root/'config.txt'
+        extra.write_bytes(b'value')
+        opts = parser().parse_args(['run', '--input', str(data), '--input', str(extra), str(self.app)])
+        app = Program.open(self.app)
+        files = guest_inputs(opts.input)
+        self.assertEqual(files, {'/Inputs/model data.gguf': data.resolve(), '/Inputs/config.txt': extra.resolve()})
+        self.assertFalse(any(g.startswith('/Inputs/') for g in app.files))
+        system = GuestProcess('/', files, run_child=None, pid=1, ppid=0)
+        self.assertEqual(system.readonly, files)
+        self.assertIn('/Inputs', system.dirs)
+        self.assertNotIn('/Inputs/Hello World.app', system.dirs)
+        self.assertNotIn('/Inputs/Hello World.app/Contents/MacOS/tool', system.readonly)
+        self.assertNotIn('/Inputs/model data.gguf', system.files)
+
+    def test_reject_input_directories_duplicates_and_output_conflicts(self):
+        import contextlib
+        import io
+        import runner
+        data = self.app.parent/'data.json'
+        data.write_bytes(b'{}')
+        other = self.root/'Resources/data.json'
+        other.write_bytes(b'second')
+        for paths in ([self.root], [data, other], [data, data], [self.root/'missing']):
+            with self.assertRaises((OSError, ValueError)):
+                guest_inputs(paths)
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            code = runner.main(['run', '--input', str(data), '--report', str(data), str(self.app)])
+        self.assertEqual(code, 125)
+        self.assertIn('outputs must be separate', log.getvalue())
+        self.assertEqual(data.read_bytes(), b'{}')
 
     def test_discovery_and_explicit_entry(self):
         for name, contents in {

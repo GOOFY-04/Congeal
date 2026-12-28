@@ -50,6 +50,19 @@ def entry_path(value):
     return name
 
 
+def guest_inputs(paths):
+    """Explicit read-only data, separate from the bundle and executable search paths."""
+    inputs = {}
+    for path in paths:
+        require(path.is_file() and _regular(path), 'expected a regular input file')
+        name = entry_path(path.name)
+        require('/' not in name and len(name.encode()) <= 255, 'invalid input filename')
+        target = '/Inputs/' + name
+        require(target not in inputs, 'duplicate guest input filename')
+        inputs[target] = path.resolve(strict=True)
+    return inputs
+
+
 @dataclass
 class Program:
     entry: str

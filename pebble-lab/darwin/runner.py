@@ -9,7 +9,7 @@ import re
 import sys
 import time
 
-from bundle import Program
+from bundle import Program, guest_inputs
 from image import require
 from guest_errors import EventLoopReady
 from metal_device import Metal
@@ -420,7 +420,8 @@ class Launcher:
                 used = {lib.path.name for lib in libraries}
                 require(all(p.name in used for p in options.library), 'unmatched --library')
             cwd = parent.cwd if parent else posixpath.dirname(path)
-            system = GuestProcess(cwd, program.files, run_child=self.run if program.bundle else None,
+            resources = program.files | getattr(options, 'inputs', {})
+            system = GuestProcess(cwd, resources, run_child=self.run if program.bundle else None,
                                   pid=pid, ppid=parent.pid if parent else 1, timed_slices=True)
             system.macos_version = (int(options.guest_macos.split('.')[0]), 0, 0)
             system.bundle, system.bundle_info = program.bundle, program.info
@@ -628,6 +629,8 @@ def parser():
         c.add_argument('--no-libcxx', action='store_true', help='skip the locally built guest libc++')
         if name == 'run':
             execution_options(c)
+            c.add_argument('--input', type=Path, action='append', default=[], metavar='FILE',
+                           help='read-only data at /Inputs/<filename>, repeatable')
             c.add_argument('--timeout', type=int, default=900, help='shared guest execution budget in seconds')
             c.add_argument('--progress', type=int, default=0, metavar='SECONDS',
                            help='print cumulative counters to stderr periodically (0 disables)')
@@ -738,6 +741,7 @@ def main(argv=None, *, observer=None):
                 result['dependencies'] = dependencies(image, libs)
             print(json.dumps(result, indent=2))
             return 0
+        opts.inputs = guest_inputs(opts.input)
         require(1 <= opts.timeout <= 86400, 'timeout must be 1 to 86400 seconds')
         require(0 <= opts.mtk_frames <= 10000, 'Metal view frame count must be 0 to 10000')
         require(not opts.mtk_window or opts.mtk_frames, '--mtk-window requires a positive --mtk-frames count')
@@ -788,7 +792,7 @@ def main(argv=None, *, observer=None):
                 continue
             dest = output.resolve()
             require(dest.suffix.lower() == suffix, 'expected output suffix ' + suffix)
-            require(dest not in program.files.values() and
+            require(dest not in opts.inputs.values() and dest not in program.files.values() and
                     (opts.metal_manifest is None or dest != opts.metal_manifest.resolve()) and not any(
                 ancestor.suffix.lower() == '.app' for ancestor in dest.parents),
                 'outputs must be separate from guest files and bundles')
