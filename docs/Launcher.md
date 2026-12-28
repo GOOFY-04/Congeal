@@ -373,6 +373,8 @@ A positive result means the bridge implements the method for some inputs. Applic
 
 ## Geekbench Metal
 
+[Per-workload measurements for 7.1.2 and 6.7.1](Metal-Workloads.md) include dispatch counts, direct invocations, elapsed intervals, Vulkan timestamps and reproduction commands.
+
 The [local validation summary](Geekbench-Metal.json) includes SHA-256 digests of the macOS archives, ARM64 executables, workload files and runtime components. All three tested versions listed the selected RTX 4060 Laptop GPU and exited with code 0 in device enumeration mode.
 
 **7.1.2 completed all eleven [GPU workloads](https://www.geekbench.com/blog/2026/07/geekbench-7/)** in a local offline run. The original macOS CLI launched its bundled ARM64 worker. The worker completed 14,249 Metal command buffers and 347,183 dispatches, with 6,821 compute pipelines and 1,370 accepted MSL 2.3 library requests across 15 distinct sources. The run recorded 1,640 synchronized readbacks with no pipeline failures or MSL version fallback. The guest reached result handling, attempted a network request and exited with code 255. No score was obtained or submitted.
