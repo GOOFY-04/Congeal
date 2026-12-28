@@ -11,11 +11,17 @@ from msl import local_directory
 
 
 def mode(args):
+    if getattr(args, 'highlights', False):
+        return 'highlights'
     return 'gbuffer' if args.gbuffer else 'strided' if args.strided else 'indirect' if args.indirect else 'direct'
 
 
+def library_count(args):
+    return {'gbuffer': 3, 'highlights': 4}.get(mode(args), 2)
+
+
 def source_hash(args):
-    name = 'dual_gbuffer.m' if args.gbuffer else 'dual_render.m'
+    name = {'gbuffer': 'dual_gbuffer.m', 'highlights': 'dual_highlights.m'}.get(mode(args), 'dual_render.m')
     return digest((Path(__file__).resolve().parents[1]/'tests'/name).read_bytes())
 
 
@@ -36,7 +42,7 @@ def save(args, model, source, binary, pixels, archive, libraries):
     pin = archive['sha256']
     libs, _ = load_archive(libraries/'manifest.json', pin)
     index = (libraries/'manifest.json').read_bytes()
-    require(digest(index) == pin and len(libs) == (3 if args.gbuffer else 2)
+    require(digest(index) == pin and len(libs) == library_count(args)
             and all(row['file'] == f'library-{i:04d}.metallib'
                     for i, row in enumerate(json.loads(index)['libraries'])), 'changed reference libraries')
     directory = new_directory(args.save_reference)
@@ -80,7 +86,7 @@ def restore(args):
     pin = doc['archiveSha256']
     manifest = _read(root, 'manifest.json', 2 << 20, pin)
     items = json.loads(manifest)['libraries']
-    require(type(items) is list and len(items) == (3 if args.gbuffer else 2), 'wrong reference library count')
+    require(type(items) is list and len(items) == library_count(args), 'wrong reference library count')
     for i, item in enumerate(items):
         name = f'library-{i:04d}.metallib'
         require(type(item) is dict and item.get('file') == name, 'unexpected reference filename')

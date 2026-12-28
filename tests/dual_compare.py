@@ -267,6 +267,48 @@ class DeferredChecks(unittest.TestCase):
                 compute.native('local', 1, render=True, gbuffer=True)
 
 
+class HighlightChecks(unittest.TestCase):
+    def test_ramp_detects_wrong_transfer_function_alpha_and_language(self):
+        import highlight_readback as hdr
+        a, b = hdr.reference(300), hdr.reference(230)
+        self.assertTrue(hdr.compare(a, a, b)['byteIdentical'])
+        for offset, mask in ((0, 1), (8*hdr.PIXELS, 8), (12*hdr.PIXELS+3, 1)):
+            wrong = bytearray(a)
+            wrong[offset] ^= mask
+            with self.assertRaises(ValueError):
+                hdr.validate(wrong, 300)
+        with self.assertRaises(ValueError):
+            hdr.validate(a, 230)
+        with self.assertRaises(ValueError):
+            hdr.validate(a[:-1], 300)
+        changed = bytearray(a)
+        changed[12*hdr.PIXELS] = 1
+        row = hdr.compare(a, changed, b)['nativeToTranslated']['explicitSRGB']
+        self.assertEqual((row['brighter'], row['darker'], row['maxDelta']), (1, 0, 1))
+
+    def test_pin_covers_all_three_pipelines_and_their_formats(self):
+        import ast
+        import highlight_readback as hdr
+        from metal_requests import Capture
+        text = (render.ROOT/'tests/dual_highlights.m').read_text(encoding='utf8')
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)/'capture'
+            capture = Capture(root)
+            for key in ('rampSource', 'vertexSource', 'linearSource', 'encodedSource'):
+                body = text.split(f'static const char {key}[] =\n', 1)[1].split('";\n', 1)[0] + '"'
+                capture.add(ast.literal_eval('('+body+')').encode(), '3.0', False, [])
+            for i, name, fmt in hdr.PASSES:
+                capture.links[str(i)] = dict(vertex=1, fragment=i, vertexSha256=render.digest(b'cover'),
+                    fragmentSha256=render.digest(name), colors=[fmt], samples=1, depth=0, stencil=0)
+            meta = capture.finish()
+            self.assertEqual(meta['sha256'], hdr.PIN)
+            self.assertEqual(len(render.validate_pair(root/'requests.json', meta, highlights=True)), 4)
+            with self.assertRaises(ValueError):
+                render.validate_pair(root/'requests.json', meta)
+            with self.assertRaises(ValueError):
+                compute.native('local', 1, highlights=True, gbuffer=True)
+
+
 class ReadbackTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

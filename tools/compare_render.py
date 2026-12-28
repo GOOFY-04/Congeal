@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tools'))
 from compare_compute import digest, native  # noqa: E402
 import deferred_readback as deferred  # noqa: E402
+import highlight_readback as hdr  # noqa: E402
 import render_reference as saved  # noqa: E402
 from compile_archive import build  # noqa: E402
 from image import require  # noqa: E402
@@ -39,7 +40,16 @@ def reference(msl3, indirect=False, strided=False):
     return bytes(pixels)
 
 
-def validate_pair(index, meta, gbuffer=False):
+def validate_pair(index, meta, gbuffer=False, highlights=False):
+    if highlights:
+        require(not gbuffer and meta == dict(requests=4, sources=4, bytes=1012, sha256=hdr.PIN),
+                'unrecognized highlight capture')
+        requests, links = read_requests(index, hdr.PIN, include_links=True)
+        expected = [dict(vertex=1, fragment=i, vertexSha256=digest(b'cover'), fragmentSha256=digest(name),
+                         colors=[fmt], samples=1, depth=0, stencil=0) for i, name, fmt in hdr.PASSES]
+        require([key[1:] for key in requests] == [(0x30000, False, None)]*4 and links == expected,
+                'unexpected highlight render pairs')
+        return requests
     count, size, pin = (3, 1361, DEFERRED_PIN) if gbuffer else (2, 593, PIN)
     require(meta == dict(requests=count, sources=count, bytes=size, sha256=pin), 'unrecognized render capture')
     requests, links = read_requests(index, pin, include_links=True)
@@ -50,11 +60,13 @@ def validate_pair(index, meta, gbuffer=False):
     return requests
 
 
-def verify_libraries(index, pin, requests, gbuffer=False):
+def verify_libraries(index, pin, requests, gbuffer=False, highlights=False):
     libs = load(index, pin)
     require(list(libs) == list(requests), 'library order differs from request order')
     tables = [inspect_archive(data, '3.0', False)[1] for data in libs.values()]
     expected = [{'shade': 1}, {'cover': 0}, {'readSurface': 2}] if gbuffer else [{'shade': 1}, {'tile': 0}]
+    if highlights:
+        expected = [{'ramp': 1}, {'cover': 0}, {'linear_out': 1}, {'encode_out': 1}]
     require(tables == expected, 'unexpected extra stages in a render library')
 
 
@@ -89,13 +101,16 @@ def launch(directory, args, original, archive=None):
     if args.engine:
         require(info['engineSha256'] == digest((args.engine/'unicorn.dll').read_bytes()), 'changed CPU engine')
     proc, = info['processes']
-    count, size = (3, deferred.SIZE) if args.gbuffer else (2, 8192)
+    highlights = saved.mode(args) == 'highlights'
+    count = saved.library_count(args)
+    size = hdr.SIZE if highlights else deferred.SIZE if args.gbuffer else 8192
+    draws = 3 if highlights else 2048 if args.indirect else 4 if args.strided else 2 if args.gbuffer else 1
     require(proc['architecture'] == 'arm64' and proc['enteredMain'] and proc['arm64Sha256'] == digest(original)
             and proc['device'] and proc['nativeImports'] is args.native_imports and not proc['unboundImports']
             and proc['outputBytes'] == len(run.stdout) == size and not proc['pipelineFailures']
             and proc['mslRequests'] == proc['acceptedLibraries'] == proc['distinctSources'] == count
             and not proc['manifestMisses'] and not proc['diskCacheHits']
-            and proc['draws'] == (2048 if args.indirect else 4 if args.strided else 2 if args.gbuffer else 1)
+            and proc['draws'] == draws
             and proc['dispatches'] == proc['computePipelines'] == int(args.gbuffer)
             and proc['submissions'] == proc['backendBatches'] == 1,
             'unexpected guest output or render setup')
@@ -106,7 +121,9 @@ def launch(directory, args, original, archive=None):
     batches = proc['batchedIndirectDraws']
     require(type(batches) is int and (0 < batches <= 2046 if args.indirect and args.native_imports else batches == 0),
             'unexpected batched indirect draws')
-    if args.gbuffer:
+    if highlights:
+        hdr.validate(run.stdout, 300 if archive else 230)
+    elif args.gbuffer:
         deferred.validate(run.stdout, 300 if archive else 230)
     else:
         require(run.stdout == reference(bool(archive), args.indirect, args.strided), 'incorrect BGRA pixels')
@@ -114,7 +131,8 @@ def launch(directory, args, original, archive=None):
 
 
 def run(args):
-    pin = DEFERRED_PIN if args.gbuffer else PIN
+    highlights = saved.mode(args) == 'highlights'
+    pin = hdr.PIN if highlights else DEFERRED_PIN if args.gbuffer else PIN
     saved.options(args)
     offline = bool(args.reuse_reference)
     reference_pin = args.reference_sha256
@@ -122,9 +140,12 @@ def run(args):
         (model, source_hash, binary, apple), manifest, manifest_pin = saved.restore(args)
     else:
         args.host = args.host or os.getenv('CONGEAL_MAC')
-        model, source_hash, binary, apple = native(args.host, args.timeout, render=not args.gbuffer,
-                                                  indirect=args.indirect, strided=args.strided, gbuffer=args.gbuffer)
-    if args.gbuffer:
+        model, source_hash, binary, apple = native(args.host, args.timeout, render=not (args.gbuffer or highlights),
+                                                  indirect=args.indirect, strided=args.strided,
+                                                  gbuffer=args.gbuffer, highlights=highlights)
+    if highlights:
+        hdr.validate(apple, 300)
+    elif args.gbuffer:
         deferred.validate(apple, 300)
     else:
         require(apple == reference(True, args.indirect, args.strided), 'unexpected native pixels')
@@ -133,7 +154,7 @@ def run(args):
         (root/'RenderProbe').write_bytes(binary)
         first, capped = launch(root, args, binary)
         index = root/'requests/requests.json'
-        requests = validate_pair(index, first['metalCapture'], args.gbuffer)
+        requests = validate_pair(index, first['metalCapture'], args.gbuffer, highlights)
         if offline:
             archive = build(index, pin, root/'libraries', None, args.timeout, offline=True,
                             reuse=manifest, reuse_digest=manifest_pin)
@@ -141,15 +162,17 @@ def run(args):
                     and archive['reused'] == len(requests), 'reference did not replay exactly')
         else:
             archive = build(index, pin, root/'libraries', args.host, args.timeout)
-        verify_libraries(root/'libraries/manifest.json', archive['sha256'], requests, args.gbuffer)
+        verify_libraries(root/'libraries/manifest.json', archive['sha256'], requests, args.gbuffer, highlights)
         second, translated = launch(root, args, binary, archive)
-        require((args.gbuffer or apple == translated) and capped != translated, 'unexpected differential')
+        require((args.gbuffer or highlights or apple == translated) and capped != translated, 'unexpected differential')
         proc = second['processes'][0]
         require(first['processes'][0]['device'] == proc['device']
                 and all(first.get(k) == second.get(k)
                         for k in ('engineSha256', 'backendSha256', 'nativeImportsSha256')),
                 'different runtime or GPU')
-        if args.gbuffer:
+        if highlights:
+            comparison = hdr.compare(apple, translated, capped)
+        elif args.gbuffer:
             comparison = deferred.compare(apple, translated, capped)
         if args.save_reference:
             reference_pin = saved.save(args, model, source_hash, binary, apple, archive, root/'libraries')
@@ -161,8 +184,9 @@ def run(args):
                 manifestHits=proc['manifestHits'], versionFallbacks=proc['versionFallbacks'])
     if reference_pin:
         result.update(referenceSha256=reference_pin, offlineReference=offline)
-    if args.gbuffer:
-        result.update(deferred=comparison, nativeSha256=digest(apple),
+    if args.gbuffer or highlights:
+        result['highlights' if highlights else 'deferred'] = comparison
+        result.update(nativeSha256=digest(apple),
                       translatedSha256=digest(translated), cappedSha256=digest(capped))
     else:
         result.update(pixels=len(apple)//4, bgraSha256=digest(apple), cappedBgraSha256=digest(capped))
@@ -182,6 +206,7 @@ def main():
     p.add_argument('--native-imports', action='store_true')
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--indirect', action='store_true', help='encode 1024 draws of each indirect form')
+    mode.add_argument('--highlights', action='store_true', help='compare HDR, explicit and hardware sRGB')
     mode.add_argument('--gbuffer', action='store_true', help='check four color targets, depth and a compute read')
     mode.add_argument('--strided', action='store_true', help='verify four dynamic vertex stride setters')
     p.add_argument('--timeout', type=int, default=180)
@@ -199,6 +224,11 @@ def main():
     if args.save_reference:
         print('Reference SHA256', result['referenceSha256'])
     label = ('stored ' if result.get('offlineReference') else '') + result['native']
+    if args.highlights:
+        report = result['highlights']
+        print('PASS', label, 'and', result['gpu'], report['pixels'], 'exact HDR pixels,',
+              report['nativeToTranslated'])
+        return
     if args.gbuffer:
         report = result['deferred']
         print('PASS bounded comparison', label, 'and', result['gpu'], report['pixels'], 'pixels,',

@@ -135,6 +135,29 @@ On 2026-12-27 the same ARM64 executable ran on an Apple M3 and two Windows GPUs 
 
 NVIDIA stored 32767 and 511 at the halfway inputs where Apple and Intel stored 32768 and 512. Both Windows GPUs differed from the M3 by one ULP at 36 curve samples. The NVIDIA result repeated with the Python import path. These are bounded comparisons. Neither Windows result was byte-identical to the entire native output. The probe verifies a format combination, leaving full scene lighting and native benchmark parity open.
 
+## HDR highlights and sRGB
+
+[dual_highlights.m](../tests/dual_highlights.m) draws a 256 × 16 ramp spanning −8 through 1012. All RGB inputs are exactly representable as half floats. Two further draws read the same RGBA16Float texture. Both clamp negative channels to zero and apply `x / (1 + x)`. One outputs linear color to BGRA8Unorm_sRGB. The other applies the sRGB transfer function explicitly and writes BGRA8Unorm. Alpha carries a language version marker. A blit returns all 65,536 bytes.
+
+```powershell
+python -I -B tools/compare_render.py --highlights --gpu 4060 --native-imports --save-reference target/hdr-m3 --save target/hdr-m3.json
+$pin = (Get-Content -Raw target/hdr-m3.json | ConvertFrom-Json).referenceSha256
+python -I -B tools/compare_render.py --highlights --gpu Intel --native-imports --reuse-reference target/hdr-m3 --reference-sha256 $pin
+```
+
+The live test uses the configured SSH host. The offline command needs only the saved reference and trusted digest. [The independent calculation](../tools/highlight_readback.py) requires exact half-float and alpha results, and at most one code of error in each RGB channel. A local MSL 2.3 control also checks the version marker. Each MSL 3.0 replay used four original libraries with no version fallback.
+
+All 4,096 raw HDR pixels matched the Apple M3 on both Windows adapters. Counts below are individual RGB channel differences out of 12,288 per path. The mean is the signed difference from the M3 in 8-bit codes. Replaying the same saved reference on NVIDIA reproduced the live results.
+
+| Device | Conversion | Brighter | Darker | Max absolute difference | Mean |
+| --- | --- | ---: | ---: | ---: | ---: |
+| RTX 4060 Laptop GPU | Hardware sRGB | 453 | 415 | 1 | +0.0031 |
+| RTX 4060 Laptop GPU | Explicit sRGB | 0 | 310 | 1 | −0.0252 |
+| Intel integrated graphics | Hardware sRGB | 468 | 968 | 1 | −0.0407 |
+| Intel integrated graphics | Explicit sRGB | 0 | 18 | 1 | −0.0015 |
+
+The ramp tests the render target and conversion stages. It does not reproduce a game's exposure adaptation, lighting, bloom, temporal history or the desktop compositor.
+
 ## Results
 
 On 2026-12-15 an Apple M3 and an NVIDIA GeForce RTX 4060 Laptop GPU passed 83 source-based checks. With the shared Xcode 16.4 MSL 3.0 library they passed all 89 checks. The shader returned 230 for MSL 2.3 and 300 for MSL 3.0. The 1920 × 1080 BGRA8 image SHA-256 was `fc2dd5f17c2c19387e8d5981b7a94eaed205aa3bbc073d39a0b4366cb7c1c6b1` on both devices in every run.
