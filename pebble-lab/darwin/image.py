@@ -256,6 +256,7 @@ class Image:
         require(self.dylib and self.style in ('chained','dyld') and delta>=0 and not delta%16384,
                 'unsupported slide')
         for s in self.segments:s.address+=delta
+        self.load_slide=getattr(self,'load_slide',0)+delta
         self.base+=delta
         self.sections={k:(a+delta,n) for k,(a,n) in self.sections.items()}
         self.symbols={k:a+delta for k,a in self.symbols.items()}

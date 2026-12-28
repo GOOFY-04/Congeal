@@ -164,7 +164,7 @@ def counters(vm):
         inlineSliceClock=bool(system.threads.clock and system.threads.clock.inline),
         **(dict(blockProfile=system.threads.block_profile.snapshot(final=True))
            if system.threads.block_profile else {}),
-        clockCalls=sum(vm.events[n] for n in ('clock_gettime', 'mach_absolute_time', 'mach_continuous_time',
+        clockCalls=sum(vm.events[n] for n in ('clock', 'clock_gettime', 'clock_gettime_nsec_np', 'mach_absolute_time', 'mach_continuous_time',
                                               'gettimeofday', 'CACurrentMediaTime')),
         nativeImports=bool(vm.native_gate),
         inlineImportCalls=vm.native_gate.state.inline_calls if vm.native_gate else 0,
@@ -448,6 +448,9 @@ class Launcher:
             system.native_imports = options.native_imports
             system.experimental_family = getattr(options, 'experimental_family', 0)
             system.executable = path
+            if libraries:
+                virtual = {file: guest for guest, file in program.files.items()}
+                system.image_paths = {item.image: virtual[item.path] for item in libraries if item.path in virtual}
             if not parent:
                 system.env.update(getattr(options, 'guest_variables', {}))
             if not parent and getattr(options, 'key_tap', None):

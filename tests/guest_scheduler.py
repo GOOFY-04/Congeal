@@ -27,6 +27,7 @@ STRING_COMPARE = '$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_
 class SchedulerGuest(Guest):
     def __init__(self, timed=True, fast=True, native=False, resources=False, *, cpu_model=None):
         super().__init__(fast, timed=timed, native=native, resources=resources, cpu_model=cpu_model, symbols=(
+            '_dyld_register_func_for_add_image', 'lab_image_added',
             'probe', 'usleep', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
             'sin', 'sinf', 'pow', 'powf', 'ldexp', 'ldexpf', '__sincos_stret', '__sincosf_stret',
             'pthread_mutex_lock', 'pthread_mutex_unlock', 'pthread_mutex_trylock',
@@ -839,6 +840,18 @@ class SchedulerTests(unittest.TestCase):
         self.assertGreaterEqual(len(ticks), 2)
         self.assertLess(ticks[-1] - ticks[0], .25)
 
+    def test_dyld_add_image_visits_all_headers_and_restores_caller(self):
+        vm = SchedulerGuest()
+        vm.image = SimpleNamespace(images=[SimpleNamespace(base=0x100000000),
+                                           SimpleNamespace(base=0x140000000, load_slide=0x2000)],
+                                   segments=[SimpleNamespace(address=CODE, filesz=4096, prot=5)])
+        vm.code(2048, 0xa8810660, 0xd65f03c0)  # stp x0,x1,[x19],#16 / ret
+        vm.uc.reg_write_batch([(X0, CODE+2048), (X19, LEFT), (LR, RETURN)])
+        vm.scheduler.run(vm.stubs['__dyld_register_func_for_add_image'], RETURN, 1_000_000)
+        self.assertEqual(struct.unpack('<4Q', vm.uc.mem_read(LEFT, 32)), (0x100000000, 0, 0x140000000, 0x2000))
+        self.assertEqual(vm.uc.reg_read(LR), RETURN)
+        self.assertFalse(vm.scheduler.current.image_callbacks)
+
     def test_thread_attributes_and_disposition_are_copied(self):
         vm = SchedulerGuest()
         sched = vm.scheduler
@@ -846,10 +859,15 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(sched.call('pthread_attr_init', LEFT, 0, 0, 0), 0)
         self.assertEqual(sched.call('pthread_attr_set_qos_class_np', LEFT, 0x19, 0xffffffff, 0), 0)
         self.assertEqual(sched.call('pthread_attr_set_qos_class_np', LEFT, 0x19, 1, 0), 22)
+        vm.uc.mem_write(RIGHT, struct.pack('<ii', 28, 0))
+        self.assertEqual(sched.call('pthread_attr_setschedpolicy', LEFT, 3, 0, 0), 22)
+        self.assertEqual(sched.call('pthread_attr_setschedpolicy', LEFT, 4, 0, 0), 0)
+        self.assertEqual(sched.call('pthread_attr_setschedparam', LEFT, RIGHT, 0, 0), 0)
         self.assertEqual(sched.call('pthread_attr_setdetachstate', LEFT, 2, 0, 0), 0)
         self.assertEqual(sched.call('pthread_create', RIGHT, LEFT, CODE + 64, 11), 0)
         self.assertEqual(sched.call('pthread_attr_destroy', LEFT, 0, 0, 0), 0)
         self.assertEqual(sched.threads[2].qos, (0x19, -1))
+        self.assertEqual(sched.threads[2].schedule, (4, 28))
         self.assertTrue(sched.threads[2].detached)
         self.assertEqual(sched.call('pthread_join', 2, 0, 0, 0), 22)
 

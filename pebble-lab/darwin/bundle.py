@@ -7,7 +7,7 @@ import posixpath
 import stat
 
 from image import FAT_MAGIC, MACH_MAGIC, Image, arm_executable, executable, require
-from loader import GuestLibrary, initialization_order
+from loader import GuestLibrary, MAX_LIBRARIES, initialization_order
 
 MAGIC = {MACH_MAGIC, *FAT_MAGIC}
 
@@ -201,7 +201,7 @@ class Program:
         resolved = {}
         pending = [(image, base, ())]
         for key in preloads:
-            require(len(resolved) < 16, 'too many guest libraries')
+            require(len(resolved) < MAX_LIBRARIES, 'too many guest libraries')
             item = self.framework(key)
             ref = item.image.install_name
             require(ref not in resolved, 'duplicate preloaded framework')
@@ -228,7 +228,7 @@ class Program:
                 if ref in resolved:
                     require(path == resolved[ref].path, 'ambiguous guest library')
                     continue
-                require(len(resolved) < 16, 'too many guest libraries')
+                require(len(resolved) < MAX_LIBRARIES, 'too many guest libraries')
                 if path in indexed:
                     require(_regular(path) and path.resolve(strict=True) == path, 'bundle library changed')
                 item = GuestLibrary.read(path)

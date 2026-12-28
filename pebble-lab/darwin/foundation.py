@@ -159,7 +159,7 @@ class Foundation:
         self.data.update(self.world.data)
         # Opaque identities consumed only by _format. Never call through these.
         self.data.update({name: vm.alloc(8) for name in VARARG.values()})
-        self.manager = self.main_queue = 0
+        self.manager = self.main_queue = self.defaults = 0
         system = getattr(vm, 'extension', None)
         if not getattr(system, 'process_files', False):
             system = None
@@ -547,6 +547,44 @@ class Foundation:
                 return size
             if op in ('bytes', 'mutableBytes'):
                 return address
+        if obj[:2] == ['Class', 'NSUserDefaults'] and op == 'standardUserDefaults':
+            if not self.defaults:
+                self.defaults = self._new('NSUserDefaults', {})
+            return self.defaults
+        if obj[0] == 'NSUserDefaults':
+            # Application-local volatile preferences, confined to this VM.
+            values = obj[1]
+            if op in ('objectForKey:', 'stringForKey:', 'boolForKey:', 'integerForKey:'):
+                value = values.get(vm.handle(a, 'NSString'))
+                if value is None:
+                    return 0
+                if op == 'boolForKey:':
+                    return int(value.lower() in ('true', 'yes', '1') if isinstance(value, str) else bool(value))
+                if op == 'integerForKey:':
+                    try:
+                        return int(value)
+                    except ValueError:
+                        return 0
+                if isinstance(value, str) or op == 'stringForKey:':
+                    return self._new('NSString', str(value), True)
+                return self._new('NSNumber', value, True)
+            if op == 'removeObjectForKey:':
+                values.pop(vm.handle(a, 'NSString'), None)
+                return 0
+            if op in ('setObject:forKey:', 'setBool:forKey:', 'setInteger:forKey:'):
+                key = vm.handle(b, 'NSString')
+                if op == 'setObject:forKey:':
+                    if not a:
+                        values.pop(key, None)
+                        return 0
+                    if vm.objects[a][0] not in ('NSString', 'NSNumber'):
+                        return NotImplemented
+                    values[key] = vm.objects[a][1]
+                else:
+                    values[key] = bool(a & 255) if op == 'setBool:forKey:' else (a ^ (1 << 63)) - (1 << 63)
+                return 0
+            if op == 'synchronize':
+                return 1
         if obj[:2] == ['Class', 'NSFileManager'] and op == 'defaultManager':
             if not self.manager:
                 self.manager = self._new('NSFileManager', {})
@@ -637,6 +675,12 @@ class Foundation:
             return NotImplemented
         if getattr(vm.extension, 'process_files', False):
             system = vm.extension
+            if op == 'changeCurrentDirectoryPath:':
+                path = self._path(vm.handle(a, 'NSString')) if a else None
+                if path not in system.dirs:
+                    return 0
+                system.cwd = path
+                return 1
             if op == 'currentDirectoryPath':
                 return self._new('NSString', system.cwd, True)
             if op in ('fileExistsAtPath:', 'fileExistsAtPath:isDirectory:'):

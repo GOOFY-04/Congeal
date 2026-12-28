@@ -9,7 +9,7 @@ import unittest
 
 from guest_compares import Guest, LEFT, RIGHT, LR, PC, RETURN, X0
 from bundle import Program, entry_path, guest_inputs
-from loader import initialization_order
+from loader import MAX_LIBRARIES, initialization_order
 from dyld_info import fixups
 from encoder_abi import EncoderABI, command_interval, compute_batches
 from guest_exec import GuestProcess
@@ -991,14 +991,41 @@ class BundleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'ambiguous'):
             p.libraries(p.entry, image)
 
+    def test_flat_and_main_imports_respect_two_level_bindings(self):
+        from loader import GuestLibrary, LinkedImage
+
+        class Image:
+            def __init__(self, name, base):
+                self.style = "chained"
+                self.base = self.entry = base
+                self.install_name = name
+                self.sections, self.symbols, self.exports, self.binds, self.ordinals = {}, {}, {}, {}, {}
+                self.initializers, self.libs, self.weak_imports = [], [], set()
+                self.segments = [SimpleNamespace(address=base, size=4096)]
+
+            def slide(self, delta):
+                assert not delta
+
+        main, plugin = Image('main', 0x100000000), Image('plugin', 0x140000000)
+        main.libs.append('plugin')
+        main.exports['_shared'] = main.base + 4
+        plugin.exports['_shared'] = plugin.base + 4
+        main.binds[0] = '_shared'
+        main.ordinals[0] = 1
+        plugin.binds = dict.fromkeys(range(4), '_shared')
+        plugin.ordinals = dict(enumerate([-1, -2, -3, 0]))
+        linked = LinkedImage(main, [GuestLibrary(Path('plugin'), plugin, '')])
+        self.assertEqual(linked.resolved[main][0], plugin.base+4)
+        self.assertEqual(linked.resolved[plugin], {0: main.base+4, 1: main.base+4, 2: main.base+4, 3: plugin.base+4})
+
     def test_transitive_limits_and_host_scope(self):
-        refs = ['@loader_path/lib%d.dylib' % i for i in range(17)]
+        refs = ['@loader_path/lib%d.dylib' % i for i in range(MAX_LIBRARIES + 1)]
         for i, ref in enumerate(refs):
             (self.root/'MacOS'/f'lib{i}.dylib').write_bytes(dylib(ref, refs[i+1:i+2]))
         p = Program.open(self.app)
         with self.assertRaisesRegex(ValueError, 'too many'):
             p.libraries(p.entry, SimpleNamespace(libs=refs[:1], rpaths=[]))
-        self.assertEqual(len(p.libraries(p.entry, SimpleNamespace(libs=refs[1:2], rpaths=[]))), 16)
+        self.assertEqual(len(p.libraries(p.entry, SimpleNamespace(libs=refs[1:2], rpaths=[]))), MAX_LIBRARIES)
         outside = self.app.parent/'lib.dylib'
         external = '@loader_path/../../../lib.dylib'
         outside.write_bytes(dylib(external))
@@ -1214,6 +1241,56 @@ class ForkTests(unittest.TestCase):
         self.assertNotIn(stream, system.streams)
         self.assertEqual(system.stream_fds, {})
 
+    def test_guest_private_protection_and_atfork(self):
+        vm, system, call = self.vm, self.proc, self.invoke
+        system.threads.current = SimpleNamespace(errno=RIGHT+400)
+        vm.page = 0x500000000
+        base = call('mmap', 0, 32768, 0, 0x1002, -1)
+        self.assertEqual(base, 0x500000000)
+        self.assertEqual(call('mprotect', base, 1, 3), 0)
+        self.assertIn((base, base+16383, 3), list(vm.uc.mem_regions()))
+        self.assertEqual(call('mprotect', base+16384, 4, (1 << 32) | 1), 0)
+        for p, size, prot, err in ((base+1, 1, 3, 22), (base, 32769, 1, 12),
+                                    (base, 8, 4, 13), (LEFT, 16, 3, 12)):
+            self.assertEqual(call('mprotect', p, size, prot), -1)
+            self.assertEqual(system.get(RIGHT+400, 'I'), err)
+        system.borrowed[base+4096] = 4
+        self.assertEqual(call('mprotect', base, 1, 0), -1)
+        self.assertEqual(system.get(RIGHT+400, 'I'), 16)
+        system.borrowed.clear()
+        self.assertEqual(call('munmap', base, 32768), 0)
+        vm.image = SimpleNamespace(segments=[SimpleNamespace(address=LEFT, filesz=64, prot=5)])
+        self.assertEqual(call('pthread_atfork', 0, RIGHT, 0), 22)
+        self.assertEqual(call('pthread_atfork', LEFT, 0, LEFT+4), 0)
+        self.assertEqual(call('fork'), -1)
+        self.assertEqual(system.get(RIGHT+400, 'I'), 35)
+        self.assertFalse(self.calls)
+
+    def test_guest_identity_limits_and_case_comparison(self):
+        vm, system, call = self.vm, self.proc, self.invoke
+        system.threads.current = SimpleNamespace(errno=RIGHT+400)
+        write, read = vm.uc.mem_write, vm.uc.mem_read
+        self.assertEqual(call('getrlimit', 8, LEFT), 0)
+        self.assertEqual(struct.unpack('<QQ', read(LEFT, 16)), (256, 4096))
+        for soft, hard, rc in ((100, 12, -1), (4096, 8192, -1), (4, 32, 0)):
+            write(LEFT, struct.pack('<QQ', soft, hard))
+            self.assertEqual(call('setrlimit', 8, LEFT), rc)
+        self.assertEqual(system.nofile, (4, 32))
+        self.assertEqual(call('getpwuid_r', 501, LEFT, RIGHT, 3, LEFT+128), 34)
+        self.assertEqual(system.get(LEFT+128), 0)
+        self.assertEqual(call('getpwuid_r', 501, LEFT, RIGHT, 200, LEFT+128), 0)
+        self.assertEqual(system.get(LEFT+128), LEFT)
+        self.assertEqual(system.get(LEFT+16, 'I'), 501)
+        self.assertEqual(vm.text(system.get(LEFT+48)), system.env['HOME'])
+        self.assertEqual(call('getpwuid_r', 999, LEFT, RIGHT, 200, LEFT+128), 0)
+        self.assertEqual(system.get(LEFT+128), 0)
+        write(LEFT+4092, b'Qyz\0')
+        write(RIGHT, b'qYX\0')
+        self.assertEqual(call('strncasecmp', LEFT+4092, RIGHT, 2), 0)
+        self.assertGreater(call('strcasecmp', LEFT+4092, RIGHT), 0)
+        write(RIGHT, b'qYZ\0')
+        self.assertEqual(call('strcasecmp', LEFT+4092, RIGHT), 0)
+
     def test_guest_vm_ownership_and_private_readonly_no_copy_subranges(self):
         import ctypes as ct
         vm, system, call = self.vm, self.proc, self.invoke
@@ -1281,6 +1358,10 @@ class ForkTests(unittest.TestCase):
         manager = new('NSFileManager', {})
         def call(*arguments):
             return fs.message(manager, *arguments)
+        self.assertFalse(call('changeCurrentDirectoryPath:', new('NSString', 'worker')))
+        self.assertTrue(call('changeCurrentDirectoryPath:', new('NSString', '..')))
+        self.assertEqual(system.cwd, self.cwd.rsplit('/', 1)[0])
+        self.assertTrue(call('changeCurrentDirectoryPath:', new('NSString', 'Resources')))
         folder = '/tmp/example/sub'
         url = new('NSURL', folder)
         mkdir = 'createDirectoryAtURL:withIntermediateDirectories:attributes:error:'
@@ -1725,6 +1806,8 @@ class MathTests(unittest.TestCase):
         self.assertEqual(invoke('mach_timebase_info', LEFT), 0)
         self.assertEqual(bytes(vm.uc.mem_read(LEFT, 8)), struct.pack('<II', 1, 1))
         start = invoke('mach_absolute_time')
+        self.assertLessEqual(start, invoke('clock_gettime_nsec_np', 6))
+        self.assertGreaterEqual(invoke('clock'), 0)
         self.assertEqual(invoke('clock_gettime', 6, LEFT), 0)
         sec, ns = struct.unpack('<qq', vm.uc.mem_read(LEFT, 16))
         self.assertLessEqual(start, sec*10**9 + ns)

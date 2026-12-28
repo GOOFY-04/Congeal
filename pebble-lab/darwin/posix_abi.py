@@ -29,9 +29,9 @@ proc_pidpath _NSGetExecutablePath access isatty tcgetattr tcsetattr ioctl fileno
 lseek pread fstat fcntl bsearch qsort lab_compare_done getopt_long
 socket connect getaddrinfo freeaddrinfo
 wcslen wmemchr wmemcmp wmemcpy wmemset
-clock_gettime clock_getres mach_timebase_info mach_absolute_time mach_continuous_time
+clock clock_gettime clock_gettime_nsec_np clock_getres mach_timebase_info mach_absolute_time mach_continuous_time
 mach_thread_self mach_host_self mach_port_deallocate host_statistics host_processor_info
-geteuid getegid getgid getppid sysconf getpagesize uname gethostname getentropy task_info
+geteuid getegid getgid getpwuid_r getppid sysconf getrlimit setrlimit getpagesize uname gethostname getentropy task_info
 malloc_create_zone malloc_destroy_zone malloc_default_zone malloc_set_zone_name malloc_zone_malloc
 malloc_zone_free malloc_zone_realloc malloc_zone_calloc malloc_zone_size malloc_zone_valloc
 posix_memalign aligned_alloc dladdr
@@ -39,7 +39,7 @@ mbtowc mbtowc_l mbrtowc mbrtowc_l mbrlen_l btowc_l wctob_l mbsrtowcs_l mbsnrtowc
 wcsrtombs_l wcsnrtombs_l
 wctomb wcrtomb_l ___mb_cur_max ___mb_cur_max_l
 __tolower __toupper ___tolower_l ___toupper_l __maskrune_l
-newlocale freelocale setlocale nl_langinfo nl_langinfo_l localeconv localeconv_l strcoll_l strxfrm_l asprintf_l
+newlocale freelocale setlocale nl_langinfo nl_langinfo_l localeconv localeconv_l strcasecmp strncasecmp strcoll_l strxfrm_l asprintf_l
 strcspn strspn strnlen strdup strndup strlcpy strlcat __strlcpy_chk __strlcat_chk
 strtod strtof strtold strtod_l strtof_l strtold_l atof atoi atol atoll
 asprintf vasprintf vasprintf_l sscanf
@@ -601,7 +601,7 @@ def call(system, name, a, b, c, d, e, f, g, h):
         # the Windows CRT descriptor. In-memory streams have no host file.
         if a not in system.streams or system.streams[a][2] not in system.readonly:
             return system.fail(9)
-        fd = next((n for n in range(3, 256) if n not in system.fds), None)
+        fd = next((n for n in range(3, system.nofile[0]) if n not in system.fds), None)
         if fd is None:
             return system.fail(24)
         system.fds[fd] = system.streams[a][0]
@@ -626,6 +626,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
     if name == 'mach_timebase_info':
         write(a, struct.pack('<II', 1, 1))
         return 0
+    if name == 'clock':
+        return (time.process_time_ns() - system.cpu_start_ns) // 1000  # Darwin UNIX03 counts microseconds
     if name in ('mach_absolute_time', 'mach_continuous_time'):
         return clocks.uptime_ns()
     if name == 'mach_host_self':
@@ -636,12 +638,15 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return 46  # KERN_NOT_SUPPORTED, no host CPU or VM accounting
     if name == 'mach_thread_self':
         return system.threads.current.ident
-    if name in ('clock_gettime', 'clock_getres'):
+    if name in ('clock_gettime', 'clock_gettime_nsec_np', 'clock_getres'):
+        a &= 0xffffffff
         fn = {0: clocks.realtime_ns, 4: clocks.uptime_ns, 5: clocks.uptime_ns,
               6: clocks.uptime_ns, 8: clocks.uptime_ns, 9: clocks.uptime_ns,
               12: time.process_time_ns, 16: time.thread_time_ns}.get(a)
         if fn is None:
-            return system.fail(22)
+            return system.fail(22, 0 if name == 'clock_gettime_nsec_np' else -1)
+        if name == 'clock_gettime_nsec_np':
+            return fn()
         if name == 'clock_getres':
             if b:
                 tick = clocks.utc_resolution_ns if a == 0 else clocks.resolution_ns
@@ -671,12 +676,51 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return 20
     if name == 'geteuid':
         return 501
+    if name == 'getpwuid_r':
+        # One synthetic account. The caller owns both the 72-byte Darwin
+        # passwd struct and the storage for its six strings.
+        if not e or not b:
+            return 22
+        system.put(e, 'Q', 0)
+        if a & 0xffffffff != 501:
+            return 0
+        fields = (b'guest', b'*', b'', b'Guest', system.env['HOME'].encode(), b'/bin/sh')
+        raw = bytearray()
+        strings = []
+        for value in fields:
+            strings.append(c + len(raw))
+            raw.extend(value + bytes(1))
+        if len(raw) > d:
+            return 34
+        if not c:
+            return 22
+        write(c, bytes(raw))
+        system.put(b, 'QQIIQQQQQQ', *strings[:2], 501, 20, 0, *strings[2:], 0)
+        system.put(e, 'Q', b)
+        return 0
     if name == 'getppid':
         return getattr(system, 'ppid', 1)
     if name == 'getpagesize':
         return 16384
+    if name in ('getrlimit', 'setrlimit'):
+        # Darwin RLIMIT_NOFILE. Keep guest descriptors independent from
+        # Windows handles. Reducing the limit never closes existing files.
+        if (a & 0x7fffffff) != 8:
+            return system.fail(22)
+        if not b:
+            return system.fail(14)
+        if name == 'getrlimit':
+            write(b, struct.pack('<QQ', *system.nofile))
+            return 0
+        soft, hard = struct.unpack('<QQ', read(b, 16))
+        if soft > hard:
+            return system.fail(22)
+        if hard > system.nofile[1]:
+            return system.fail(1)
+        system.nofile = (soft, hard)
+        return 0
     if name == 'sysconf':
-        props = {5: 256, 29: 16384, 57: 1, 58: 1, 200: vm.heap_limit // 16384}
+        props = {5: system.nofile[0], 29: 16384, 57: 1, 58: 1, 200: vm.heap_limit // 16384}
         return props[a] if a in props else system.fail(22)
     if name in ('newlocale', 'setlocale'):
         supported = ('', 'C', 'POSIX', 'C.UTF-8', 'en_US.UTF-8')
@@ -707,6 +751,22 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return system.lconv
     if name == '__maskrune_l':
         return system.get(system.runes + 60 + 4*a, 'I') & b if a < 256 else 0
+    if name in ('strcasecmp', 'strncasecmp'):
+        # C locale compares ASCII bytes. Never read past the requested
+        # length, or the next guest page after a mismatch or terminator.
+        n = c if name == 'strncasecmp' else 1 << 64
+        offset = 0
+        while offset < n:
+            require(offset < 4 << 20, 'oversized case-insensitive comparison')
+            size = min(n-offset, 1024-((a+offset) & 1023), 1024-((b+offset) & 1023))
+            left = read(a+offset, size).lower()
+            right = read(b+offset, size).lower()
+            if left != right or 0 in left:
+                for x, y in zip(left, right):
+                    if not x or x != y:
+                        return x-y
+            offset += size
+        return 0
     if name == 'strcoll_l':
         left, right = vm.cstring(a), vm.cstring(b)
         return (left > right) - (left < right)

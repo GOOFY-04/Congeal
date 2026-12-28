@@ -115,6 +115,9 @@ class AppKit:
             '_kCFRunLoopDefaultMode': 'kCFRunLoopDefaultMode',
             '_NSRunLoopCommonModes': 'kCFRunLoopCommonModes',
             '_NSDefaultRunLoopMode': 'kCFRunLoopDefaultMode',
+            '_NSPasteboardTypeString': 'public.utf8-plain-text',
+            '_AVMediaTypeAudio': 'soun',
+            '_AVMediaTypeVideo': 'vide',
             '_NSBundleDidLoadNotification': 'NSBundleDidLoadNotification',
             '_NSLoadedClasses': 'NSLoadedClasses',
             '_NSLocalizedDescriptionKey': 'NSLocalizedDescription',
@@ -140,6 +143,10 @@ class AppKit:
             '_NSProcessInfoThermalStateDidChangeNotification': 'NSProcessInfoThermalStateDidChangeNotification',
             '_NSProcessInfoPowerStateDidChangeNotification': 'NSProcessInfoPowerStateDidChangeNotification',
         }
+        # String identities only. Capture devices are not exposed to the guest.
+        for preset in ('Low', 'Medium', 'High', '320x240', '640x480', '960x540', '1280x720', '1920x1080'):
+            name = 'AVCaptureSessionPreset' + preset
+            string_globals['_' + name] = name
         for key in ('GCControllerDidConnectNotification', 'GCControllerDidDisconnectNotification',
                     'NSBundleResourceRequestLowDiskSpaceNotification',
                     'NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification',
@@ -905,8 +912,15 @@ class AppKit:
                 return p
             if op == 'length':
                 return len(v.encode('utf-16le')) // 2
-            if op == 'UTF8String':
-                return self.vm.bytes(v.encode() + b'\0')
+            if op in ('UTF8String', 'fileSystemRepresentation', 'cStringUsingEncoding:'):
+                codec = ({1: 'ascii', 4: 'utf-8', 5: 'latin-1', 30: 'mac-roman'}.get(a)
+                         if op == 'cStringUsingEncoding:' else 'utf-8')
+                if not codec:
+                    return 0
+                try:
+                    return self.vm.bytes(v.encode(codec) + b'\0')
+                except UnicodeEncodeError:
+                    return 0
             if op in ('isEqualToString:', 'isEqual:'):
                 return int(self.vm.objects.get(a, [None, None])[:2] == ['NSString', v])
             if op in ('copy', 'copyWithZone:'):

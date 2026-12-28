@@ -124,7 +124,9 @@ class GuestProcess(LibSystem):
 
     def _fork(self):
         t = self.threads
-        if (self.run_child is None or self.child or len(t.threads) != 1 or self.vm.metal
+        # A speculative fork cannot safely replay registered callbacks across
+        # the snapshot. Decline it before any child or callback can run.
+        if (self.atfork or self.run_child is None or self.child or len(t.threads) != 1 or self.vm.metal
                 or self.vm.window or getattr(self.vm.audio, 'blocks', ()) or self.next_child >= 8):
             return self.fail(35)  # EAGAIN
         require(self.timed_slices, 'guest exec requires synchronous import traps')

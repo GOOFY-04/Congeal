@@ -14,6 +14,7 @@ from image import require
 from threads import Threads
 import clocks
 import posix_abi
+import dyld_images
 import corefoundation
 from unicorn.arm64_const import (
     UC_ARM64_REG_SP as SP,
@@ -113,7 +114,7 @@ class LibSystem:
     functions = (
         set(
             """
-        __cxa_atexit atexit _tlv_atexit __cxa_guard_acquire __cxa_guard_release __cxa_guard_abort setjmp longjmp
+        __cxa_atexit atexit _tlv_atexit pthread_atfork __cxa_guard_acquire __cxa_guard_release __cxa_guard_abort setjmp longjmp
         malloc calloc free _Znwm _Znam _ZdlPv _ZdaPv __error getuid getcwd getenv setenv unsetenv
         __memcpy_chk __memset_chk __strcat_chk __strcpy_chk realloc memchr strcpy strncpy strcat strchr strrchr
         strncmp strstr strtol strtoll strtoul strtoull strtoll_l strtoull_l time
@@ -124,13 +125,15 @@ class LibSystem:
         feof ferror fputs fputc fflush remove rename
         vsnprintf snprintf snprintf_l vsnprintf_l sprintf __sprintf_chk fprintf
         localtime localtime_r gmtime gmtime_r strftime strftime_l mktime sysctl sysctlbyname popen system strerror strerror_r
-        open close mmap munmap posix_madvise madvise vm_allocate vm_deallocate read fdopen dlopen dlsym dlclose dlerror
+        open close mmap munmap mprotect posix_madvise madvise vm_allocate vm_deallocate read fdopen dlopen dlsym dlclose dlerror
         IOServiceMatching IOServiceGetMatchingServices IOIteratorNext IOObjectRelease
-        IORegistryEntryFromPath IOMasterPort IOServiceGetMatchingService IORegistryEntryIDMatching
+        alcIsExtensionPresent alcOpenDevice
+        IORegistryEntryFromPath IORegistryEntryCreateCFProperty IOMasterPort IOServiceGetMatchingService IORegistryEntryIDMatching
         dispatch_time dispatch_walltime dispatch_semaphore_create dispatch_semaphore_signal dispatch_semaphore_wait
     """.split()
         )
         | Threads.functions
+        | dyld_images.FUNCTIONS
         | posix_abi.FUNCTIONS
         | corefoundation.FUNCTIONS
     )
@@ -149,6 +152,9 @@ class LibSystem:
         self.pointer_dicts = set()
         self.env = {'HOME': '/Users/guest', 'TMPDIR': '/tmp/', 'LANG': 'en_US.UTF-8'}
         self.atexit = []
+        self.cpu_start_ns = time.process_time_ns()
+        self.atfork = []
+        self.image_names = {}
         self.guards = set()
         self.dirs = {'/', '/Users', '/Users/guest', '/tmp', cwd, posixpath.dirname(cwd)}
         self.dirs.update('/Users/guest/' + suffix for suffix in (
@@ -167,6 +173,7 @@ class LibSystem:
         self.streams = {}
         self.paths = []
         self.fds = {}
+        self.nofile = (256, 4096)  # (soft, hard), guest descriptors only
         self.stream_fds = {}
         self.fd_flags = {}
         self.mapped = {}
@@ -318,7 +325,9 @@ class LibSystem:
         stubs['_bootstrap_port'] = vm.alloc(4)  # MACH_PORT_NULL
         for value in (True, False):
             symbol = '_kCFBoolean' + str(value)
-            stubs[symbol] = vm.bytes(struct.pack('<Q', vm.obj('NSNumber', value)))
+            boolean = vm.obj('NSNumber', value)
+            stubs[symbol] = vm.bytes(struct.pack('<Q', boolean))
+            stubs['__' + symbol] = boolean
         self.cf_array_callbacks = stubs['_kCFTypeArrayCallBacks'] = vm.alloc(40)
         self.cf_callbacks = tuple(vm.alloc(64) for _ in range(2))
         stubs['_kCFTypeDictionaryKeyCallBacks'], stubs['_kCFTypeDictionaryValueCallBacks'] = self.cf_callbacks
@@ -417,6 +426,8 @@ class LibSystem:
     def call(self, name, a, b, c, d, e, f, g, h):
         if name in corefoundation.FUNCTIONS:
             return corefoundation.call(self, name, a, b, c, d, e, f, g, h)
+        if name in dyld_images.FUNCTIONS:
+            return dyld_images.call(self, name, a)
         if name in posix_abi.FUNCTIONS:
             return posix_abi.call(self, name, a, b, c, d, e, f, g, h)
         vm = self.vm
@@ -445,6 +456,15 @@ class LibSystem:
             for reg, value in zip(PRESERVED, values):
                 vm.uc.reg_write(reg, value)
             return (b & 0xFFFFFFFF) or 1
+        if name == 'pthread_atfork':
+            for fn in (a, b, c):
+                if fn and (fn % 4 or not any(s.prot & 4 and s.address <= fn < s.address + s.filesz
+                                             for s in vm.image.segments)):
+                    return 22
+            if len(self.atfork) >= 1024:
+                return 12
+            self.atfork.append((a, b, c))
+            return 0
         if name in ('__cxa_atexit', 'atexit', '_tlv_atexit'):
             require(
                 any(s.address <= a < s.address + s.filesz and s.prot & 4 for s in vm.image.segments),
@@ -594,7 +614,9 @@ class LibSystem:
             return 0
         if name == 'IORegistryEntryIDMatching':
             return vm.obj('NSDictionary', dict(IORegistryEntryID=a))
-        if name == 'IORegistryEntryFromPath':
+        if name in ('alcIsExtensionPresent', 'alcOpenDevice'):
+            return 0  # No OpenAL device in this runtime.
+        if name in ('IORegistryEntryFromPath', 'IORegistryEntryCreateCFProperty'):
             return 0  # No host registry is exposed.
         if name == 'IOServiceGetMatchingService':
             vm.handle(b, 'NSDictionary')
@@ -681,7 +703,7 @@ class LibSystem:
                 return self.fail(2)
             if b:
                 return self.fail(13)
-            fd = next((n for n in range(3, 256) if n not in self.fds), None)
+            fd = next((n for n in range(3, self.nofile[0]) if n not in self.fds), None)
             if fd is None:
                 return self.fail(24)
             self.fds[fd] = self.readonly[path].open('rb')
@@ -716,6 +738,24 @@ class LibSystem:
             self.streams[handle] = [self.fds[a], False, '', False]
             self.stream_fds[handle] = a
             return handle
+        if name == 'mprotect':
+            # Only guest-private mmap spans can change here. Never change
+            # the image, JIT, allocator, stacks or in-flight Metal aliases.
+            prot = c & 0xffffffff
+            if a % 16384 or prot & ~7:
+                return self.fail(22)
+            if prot & 4:
+                return self.fail(13)
+            if not b:
+                return 0
+            length = (b + 16383) & -16384
+            end = a + length
+            if not any(start <= a and end <= start+n for start, n in self.mapped.items()):
+                return self.fail(12)
+            if any(a < p+n and p < end for p, n in self.borrowed.items()):
+                return self.fail(16)
+            vm.uc.mem_protect(a, length, prot)
+            return 0
         if name in ('posix_madvise', 'madvise'):
             # Anonymous/private guest mappings are already resident copies.
             # Only accept advisory access patterns, never discard guest data.

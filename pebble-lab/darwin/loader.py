@@ -9,6 +9,10 @@ import hashlib
 from pathlib import Path
 from image import Image, executable, require
 
+# Count only resolved guest providers. The slide limit below independently
+# bounds their combined mapped extent, including gaps between images.
+MAX_LIBRARIES = 64
+
 
 @dataclass
 class GuestLibrary:
@@ -78,7 +82,7 @@ class LinkedImage:
             main.style in ('chained', 'dyld') and max(s.address + s.size for s in main.segments) <= start,
             'expected a relocatable executable below the dylib range',
         )
-        require(len(libraries) <= 16, 'too many guest libraries')
+        require(len(libraries) <= MAX_LIBRARIES, 'too many guest libraries')
         providers = {}
         preloads = []
         for source in libraries:
@@ -95,12 +99,13 @@ class LinkedImage:
                 preloads.append(name)
         for img in initialization_order(main, providers, preloads):
             self.initializers.extend(img.initializers)
-        # Weak definitions are coalesced in load order, including a library's
-        # own weak exports. Normal two-level imports never use this fallback.
-        weak = {}
+        # Only dynamic lookup (-2) and coalesced weak imports (-3) can
+        # consult every image, in main-first load order. A dependency
+        # ordinal must still bind to its named provider.
+        global_exports = {}
         for img in self.images:
             for symbol in img.exports:
-                weak.setdefault(symbol, img)
+                global_exports.setdefault(symbol, img)
         for i, img in enumerate(self.images):
             self.segments.extend(img.segments)
             for (seg, section), v in img.sections.items():
@@ -118,9 +123,10 @@ class LinkedImage:
                     runtime = providers.get('/usr/lib/libc++.1.dylib')
                     if runtime and name in runtime.exports:
                         provider = runtime
-                shared = ordinal == -3
-                if shared:
-                    provider = weak.get(name)
+                if ordinal in (-2, -3):
+                    provider = global_exports.get(name)
+                elif ordinal == -1 and name in main.exports:
+                    provider = main
                 if ordinal == 0 and name in img.exports:
                     provider = img
                 if provider is None:

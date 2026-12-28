@@ -48,6 +48,7 @@ class Thread:
     tlv_destructors: list = field(default_factory=list)
     finishing: bool = False
     once_stack: list = field(default_factory=list)
+    image_callbacks: list = field(default_factory=list)
     comparisons: list = field(default_factory=list)
     # A cooperative thread can yield between returning a +1 object and its
     # caller claiming it. The import gate borrows only the running thread's
@@ -55,6 +56,7 @@ class Thread:
     _arc_return: object = field(default_factory=ctypes.c_uint64, init=False, repr=False, compare=False)
     service_queue: object = None
     qos: tuple = (0, 0)
+    schedule: tuple = (1, 31)
     thread_name: bytes = b''
 
     @property
@@ -70,6 +72,9 @@ class Threads:
     functions = set(
         """
         pthread_attr_init pthread_attr_destroy pthread_attr_setstacksize pthread_attr_set_qos_class_np
+        pthread_attr_setschedpolicy pthread_attr_setschedparam pthread_attr_setscope
+        pthread_getschedparam pthread_setschedparam sched_yield sched_get_priority_min sched_get_priority_max
+        pthread_mutexattr_setprotocol pthread_mutexattr_setpshared
         pthread_attr_setdetachstate pthread_getname_np pthread_setname_np pthread_main_np
         pthread_create pthread_detach pthread_exit pthread_join pthread_self pthread_threadid_np
         pthread_cond_timedwait pthread_cond_timedwait_relative_np
@@ -317,8 +322,56 @@ class Threads:
                 return 34
             vm.uc.mem_write(b, target.thread_name + b'\0')
             return 0
+        if name == 'sched_yield':
+            self.reschedule()
+            return 0
+        if name in ('sched_get_priority_min', 'sched_get_priority_max'):
+            if a & 0xffffffff not in (1, 2, 4):
+                return vm.extension.fail(22)
+            return 15 if name.endswith('_min') else 47
+        if name in ('pthread_getschedparam', 'pthread_setschedparam'):
+            # Scheduling parameters are hints on cooperative guest threads.
+            # Neither the Windows priority nor a host policy is changed.
+            target = self.threads.get(a)
+            if not target or target.exited:
+                return 3
+            if not c:
+                return 22
+            if name == 'pthread_getschedparam':
+                if not b:
+                    return 22
+                vm.abi.put(b, 'I', target.schedule[0])
+                vm.abi.put(c, 'iI', target.schedule[1], 0)
+            else:
+                policy = b & 0xffffffff
+                if policy not in (1, 2, 4):
+                    return 22
+                priority = vm.extension.get(c, 'i')
+                if not 0 <= priority <= 63:
+                    return 22
+                target.schedule = policy, priority
+            return 0
         if name == 'pthread_attr_init':
-            self.attrs[a] = dict(size=512 << 10, qos=(0, 0), detached=False)
+            self.attrs[a] = dict(size=512 << 10, qos=(0, 0), detached=False, schedule=(1, 31))
+        elif name == 'pthread_attr_setscope':
+            if a not in self.attrs or b not in (1, 2):
+                return 22
+            return 0 if b == 1 else 45
+        elif name in ('pthread_attr_setschedpolicy', 'pthread_attr_setschedparam'):
+            if a not in self.attrs:
+                return 22
+            policy, priority = self.attrs[a]['schedule']
+            if name == 'pthread_attr_setschedpolicy':
+                policy = b & 0xffffffff
+                if policy not in (1, 2, 4):
+                    return 22
+            else:
+                if not b:
+                    return 22
+                priority = vm.extension.get(b, 'i')
+                if not 0 <= priority <= 63:
+                    return 22
+            self.attrs[a]['schedule'] = policy, priority
         elif name == 'pthread_attr_set_qos_class_np':
             # QoS is a hint. Keep it on the virtual thread without changing host priorities.
             level, relative = b & 0xffffffff, ctypes.c_int32(c).value
@@ -344,6 +397,7 @@ class Threads:
                 return 35
             if b:
                 thread.qos = self.attrs[b]['qos']
+                thread.schedule = self.attrs[b]['schedule']
                 thread.detached = self.attrs[b]['detached']
             vm.abi.put(a, 'Q', thread.ident)
             self.pause()
@@ -404,6 +458,12 @@ class Threads:
             setattr(t, key, a)
         elif name == 'pthread_mutexattr_init':
             self.mutex_attributes[a] = 0
+        elif name in ('pthread_mutexattr_setprotocol', 'pthread_mutexattr_setpshared'):
+            if a not in self.mutex_attributes:
+                return 22
+            if name == 'pthread_mutexattr_setpshared':
+                return 0 if b == 2 else 45 if b == 1 else 22
+            return 0 if b == 0 else 45 if b in (1, 2) else 22
         elif name == 'pthread_mutexattr_settype':
             if a not in self.mutex_attributes or b not in (0, 1, 2):
                 return 22
