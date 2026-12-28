@@ -1447,6 +1447,27 @@ class SchedulerTests(unittest.TestCase):
         self.assertGreater(len(traces[0]), 10)
         self.assertEqual(*traces)
 
+    def test_long_loaded_block_resumes_at_first_instruction(self):
+        from slice_clock import SliceClock
+        from unicorn.arm64_const import UC_ARM64_REG_PC as PC
+        # Keep the poll target out of short-branch range. A pending
+        # timeout must not execute the head load, any of the adds or
+        # the last store until the exact same PC is resumed.
+        for inline in (False, True):
+            vm = SchedulerGuest()
+            entry = CODE + 512
+            body = [0xf9400022] + [0x91000442]*40 + [0xf9000022, 0xf1000400]
+            vm.code(512, *body, 0x54000001 | ((-len(body) & 0x7ffff) << 5), 0xd65f03c0)
+            vm.uc.reg_write_batch([(X0, 4097), (X0+1, LEFT), (LR, RETURN)])
+            vm.uc.mem_write(LEFT, bytes(8))
+            clock = SliceClock(vm.uc, inline=inline)
+            clock.run(vm.uc, entry, RETURN, 0)
+            self.assertEqual(vm.uc.reg_read_batch([PC, X0]), (entry, 2))
+            self.assertEqual(int.from_bytes(vm.uc.mem_read(LEFT, 8), 'little'), 40*4095)
+            clock.run(vm.uc, entry, RETURN, 1_000_000)
+            self.assertEqual(vm.uc.reg_read_batch([PC, X0]), (RETURN, 0))
+            self.assertEqual(int.from_bytes(vm.uc.mem_read(LEFT, 8), 'little'), 40*4097)
+
     def test_clock_preserves_other_block_hooks(self):
         from slice_clock import SliceClock
         import unicorn as u

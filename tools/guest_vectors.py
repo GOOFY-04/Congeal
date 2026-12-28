@@ -79,7 +79,7 @@ DEF(congeal_tick, 0, 1, 1, TCG_OPF_SIDE_EFFECTS | TCG_OPF_BB_END)''')
     x86 = x86.replace('    case INDEX_op_brcond_i32:\n        tcg_out_brcond32(', '''    case INDEX_op_congeal_tick:
         tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_SUB, a0, 0);
         tcg_out8(s, 1);
-        tcg_out_jxx(s, JCC_JNE, arg_label(a1), 0);
+        tcg_out_jxx(s, JCC_JE, arg_label(a1), 0);
         break;
     case INDEX_op_brcond_i32:
         tcg_out_brcond32(''')
@@ -92,27 +92,43 @@ DEF(congeal_tick, 0, 1, 1, TCG_OPF_SIDE_EFFECTS | TCG_OPF_BB_END)''')
         return;
     }
 ''' + ops[pos:]
-    # A TCG conditional branch would terminate the basic block while
-    # instruction-local temporaries are live. Test the bit in host code.
-    # On the common path no live GPR or vector register is touched. The
-    # conditional call can only exit via cpu_loop_exit[_restore].
+    # Place asynchronous exits after the block, as TCG does for MMU
+    # misses. The signed check still runs at the original guest PC. Pass
+    # the address just after that check, not the out-of-line call site,
+    # for precise fault and context restoration. Keep registers intact
+    # unless the exit is actually taken.
+    ldst = base/'tcg/tcg-ldst.inc.c'
+    template = read(ldst, '06f233911ebea8c7122928d3a3b972f112947ab1d33208f5bbd327c0666498d5')
+    template = template.replace('    bool is_ld;', '''    tcg_insn_unit *congeal_exit;
+    bool is_ld;''')
+    template = template.replace('        if (lb->is_ld', '''        if (lb->congeal_exit) {
+            tcg_patch32(lb->label_ptr[0], s->code_ptr - lb->label_ptr[0] - 4);
+            tcg_out_movi(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], (uintptr_t)s->uc);
+            tcg_out_movi(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[1], (uintptr_t)lb->raddr);
+            tcg_out_call(s, lb->congeal_exit);
+        } else if (lb->is_ld''')
+    template = template.replace('    QSIMPLEQ_INSERT_TAIL(&s->ldst_labels, l, next);',
+                                '''    l->congeal_exit = NULL;
+    QSIMPLEQ_INSERT_TAIL(&s->ldst_labels, l, next);''')
+    if template.count('congeal_exit') != 4:
+        raise SystemExit('unexpected TCG slow-path layout')
+    ldst.write_text(template, encoding='utf-8', newline='\n')
     x86 = x86.replace('    case INDEX_op_mb:', '''    case INDEX_op_congeal_exit: {
         ptrdiff_t off = (ptrdiff_t)offsetof(ArchCPU, neg.icount_decr.u32)
                       - (ptrdiff_t)offsetof(ArchCPU, env);
+        TCGLabelQemuLdst *lb = new_ldst_label(s);
         tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0, off);
         tcg_out8(s, 0);
-        tcg_out8(s, OPC_JCC_short + JCC_JNS);
-        tcg_insn_unit *skip = s->code_ptr;
-        tcg_out8(s, 0);
-        tcg_out_movi(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], (uintptr_t)s->uc);
-        tcg_out_call(s, (tcg_insn_unit *)a0);
-        tcg_debug_assert(s->code_ptr - skip - 1 < 128);
-        tcg_patch8(skip, s->code_ptr - skip - 1);
+        tcg_out_opc(s, OPC_JCC_long + JCC_JS, 0, 0, 0);
+        lb->label_ptr[0] = s->code_ptr;
+        tcg_out32(s, 0);
+        lb->raddr = s->code_ptr;
+        lb->congeal_exit = (tcg_insn_unit *)a0;
         break;
     }
     case INDEX_op_mb:''')
-    # Take GETPC at the generated call site in both wrappers. Share the
-    # pinned implementation of nested execution, PC restore and JIT unlock.
+    # Share the pinned implementation of nested execution, PC restore
+    # and JIT unlock with the standard entry point.
     pos = impl.index('void HELPER(check_exit_request)(')
     start = impl.index('        if (uc->nested_level == 1)', pos)
     end = impl.index('\n    }\n}', start)
@@ -122,13 +138,13 @@ DEF(congeal_tick, 0, 1, 1, TCG_OPF_SIDE_EFFECTS | TCG_OPF_BB_END)''')
 ''' + body.replace('GETPC()', 'pc') + '''
 }
 
-void HELPER(congeal_exit_request)(void *p)
+void HELPER(congeal_exit_request)(void *p, void *pc)
 {
-    congeal_unwind(p, GETPC());
+    congeal_unwind(p, (uintptr_t)pc);
 }
 
 ''' + impl[pos:start] + '        congeal_unwind(uc, GETPC());' + impl[end:]
-    header += '\nDEF_HELPER_1(congeal_exit_request, noreturn, ptr)\n'
+    header += '\nDEF_HELPER_2(congeal_exit_request, noreturn, ptr, ptr)\n'
     for name, text in zip(files, (opc, tcg, ops, x86, impl, header), strict=True):
         if 'congeal_' not in text:
             raise SystemExit('missing exit guard in ' + name)
@@ -408,37 +424,51 @@ int congeal_import_data_v1(uc_engine *uc, uc_hook hh,
     return 1;
 }
 '''
-    # Keep PC synchronization before the counter and the exit test after
-    # the callback. An expired slice can therefore stop this very block.
-    # The size placeholder patched by translator_loop must remain the
-    # first operation after prev_op on both paths.
+    # Fall through on a normal block. Move the periodic block callback
+    # after the unconditional guest exits and return to the same entry
+    # guard. Keep the original PC synchronization, size, count and exit
+    # test. Calls to emu_stop from inside the callback must still stop
+    # before the first guest instruction in the block.
     t = t.replace('    bool block_hook = false;', '''    bool block_hook = false;
-    TCGLabel *congeal_skip = NULL;''')
-    t = t.replace('        prev_op = tcg_last_op(tcg_ctx);', '''        struct list_item *item = uc->hook[UC_HOOK_BLOCK_IDX].head;
+    TCGLabel *congeal_poll = NULL, *congeal_resume = NULL;''')
+    trace = '''        prev_op = tcg_last_op(tcg_ctx);
+        block_hook = true;
+        gen_uc_tracecode(tcg_ctx, 0xf8f8f8f8, UC_HOOK_BLOCK_IDX, uc, db->pc_first);'''
+    if t.count(trace) != 1:
+        raise SystemExit('unexpected block callback layout')
+    t = t.replace(trace, '''        struct list_item *item = uc->hook[UC_HOOK_BLOCK_IDX].head;
         struct hook *hk = item && !item->next ? item->data : NULL;
         if (hk && hk->congeal_blocks && !hk->to_delete) {
             TCGv_ptr counter = tcg_const_ptr(tcg_ctx, hk->congeal_blocks);
-            congeal_skip = gen_new_label(tcg_ctx);
-            congeal_skip->refs++;
+            congeal_resume = gen_new_label(tcg_ctx);
+            congeal_poll = gen_new_label(tcg_ctx);
+            congeal_poll->refs++;
             tcg_gen_op2(tcg_ctx, INDEX_op_congeal_tick, tcgv_ptr_arg(tcg_ctx, counter),
-                        label_arg(congeal_skip));
+                        label_arg(congeal_poll));
             tcg_temp_free_ptr(tcg_ctx, counter);
-        }
-        prev_op = tcg_last_op(tcg_ctx);''')
+        } else {
+            prev_op = tcg_last_op(tcg_ctx);
+            block_hook = true;
+            gen_uc_tracecode(tcg_ctx, 0xf8f8f8f8, UC_HOOK_BLOCK_IDX, uc, db->pc_first);
+        }''')
     anchor = '\n    gen_tb_start(tcg_ctx, db->tb);\n'
-    if t.count(anchor) != 1 or t.count('congeal_skip') != 4:
+    tail = '    gen_tb_end(tcg_ctx, db->tb, db->num_insns - bp_insn);'
+    if t.count(anchor) != 1 or t.count(tail) != 1:
         raise SystemExit('unexpected block translation layout')
-    # This AArch64-only build has no delayed branch slots. Use the same
-    # signed test and unwind as the memory exit guard. Preserve explicit
-    # emu_stop requests (including those made by the clock itself).
     t = t.replace(anchor, '''
-    if (congeal_skip) {
-        gen_set_label(tcg_ctx, congeal_skip);
+    if (congeal_resume) {
+        gen_set_label(tcg_ctx, congeal_resume);
         tcg_gen_op1(tcg_ctx, INDEX_op_congeal_exit, (uintptr_t)HELPER(congeal_exit_request));
     } else {
         gen_tb_start(tcg_ctx, db->tb);
     }
 ''')
+    t = t.replace(tail, tail + '''
+    if (congeal_poll) {
+        gen_set_label(tcg_ctx, congeal_poll);
+        gen_uc_tracecode(tcg_ctx, db->pc_next - db->pc_first, UC_HOOK_BLOCK_IDX, uc, db->pc_first);
+        tcg_gen_br(tcg_ctx, congeal_resume);
+    }''')
     for path, content in ((header, h), (api, c), (loop, t)):
         path.write_text(content, encoding='utf-8', newline='\n')
 
