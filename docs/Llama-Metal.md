@@ -24,7 +24,7 @@ python -I -B tests/llama_metal.py @opts --verify-only
 
 Use a fresh output directory for each run. The [harness](../tests/llama_metal.py) materializes versioned library aliases as regular files with the target bytes. The guest gets one read-only file at `/Inputs/stories260K.gguf`. No host environment is inherited by the guest. Keep local logs private, as the application may print internal build paths, model data and prompts.
 
-The prompt was `Once upon a time` with greedy decoding, seed 42, 64 generated tokens, one thread and no warmup. The CPU control requests `-ngl 0`. The two Metal runs request `-ngl 99`. The last uses [the release's shared-buffer option](https://github.com/ggml-org/llama.cpp/blob/b13743/ggml/src/ggml-metal/ggml-metal-device.m) via `--guest-env GGML_METAL_SHARED_BUFFERS_ENABLE=1`. The default device profile is unchanged. In a verbose diagnostic run the guest reported 6 of 6 layers offloaded. That placement decision does not guarantee GPU support for every operation.
+The prompt was `Once upon a time` with greedy decoding, the CLI option `--seed 42`, 64 generated tokens, one thread and no warmup. The CPU control requests `-ngl 0`. The two Metal runs request `-ngl 99`. The last uses [the release's shared-buffer option](https://github.com/ggml-org/llama.cpp/blob/b13743/ggml/src/ggml-metal/ggml-metal-device.m) via `--guest-env GGML_METAL_SHARED_BUFFERS_ENABLE=1`. The default device profile is unchanged. In a verbose diagnostic run the guest reported 6 of 6 layers offloaded. That placement decision does not guarantee GPU support for every operation.
 
 ## Measurements
 
