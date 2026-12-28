@@ -394,6 +394,7 @@ int congeal_slice_v1(uc_engine *uc, uc_hook hh, uint32_t *blocks)
     int (*congeal_fp)(void *, uint32_t, uint64_t, uint64_t *, uint64_t *);
     int (*congeal_data)(void *, uint32_t, uint64_t *, void *,
                          int (*)(void *, uint64_t, uint64_t *, uint32_t, int));
+    const uint8_t *congeal_routes;
     uint64_t congeal_base;
     uint32_t congeal_count;''')
     c += '''
@@ -452,6 +453,33 @@ int congeal_import_data_v1(uc_engine *uc, uc_hook hh,
         return 0;
     }
     hk->congeal_data = attempt;
+    return 1;
+}
+
+/* One host-owned byte per registered stub. Bits 0..2 select the normal,
+ * checked-copy and FP predicates. Each predicate still validates the entry
+ * type, register state and runtime guards on every call. */
+UNICORN_EXPORT
+int congeal_import_routes_v1(uc_engine *uc, uc_hook hh,
+                             const uint8_t *routes, uint32_t count)
+{
+    struct list_item *item = uc->hook[UC_HOOK_INTR_IDX].head;
+    if (uc->arch != UC_ARCH_ARM64 || uc->nested_level || !item || item->next ||
+        (uc_hook)item->data != hh || !routes) {
+        return 0;
+    }
+    struct hook *hk = item->data;
+    if (!hk->congeal_import || hk->to_delete || hk->congeal_routes ||
+        !count || count != hk->congeal_count) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (routes[i] > 7 || ((routes[i] & 2) && !hk->congeal_data) ||
+            ((routes[i] & 4) && !hk->congeal_fp)) {
+            return 0;
+        }
+    }
+    hk->congeal_routes = routes;
     return 1;
 }
 '''
@@ -695,7 +723,21 @@ static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
     if (!p) {
         return 0;
     }
-    if (write) {
+    /* Single-word reads dominate thread-local and ARC accesses. Let the
+     * compiler use a scalar copy for these, even across unaligned raw data. */
+    if (bytes == 8) {
+        if (write) {
+            memcpy(p, words, 8);
+        } else {
+            memcpy(words, p, 8);
+        }
+    } else if (bytes == 4) {
+        if (write) {
+            memcpy(p, words, 4);
+        } else {
+            memcpy(words, p, 4);
+        }
+    } else if (write) {
         memcpy(p, words, bytes);
     } else {
         memcpy(words, p, bytes);
@@ -714,16 +756,18 @@ void HELPER(congeal_import)(CPUARMState *env, uint32_t syndrome, uint32_t target
         !HOOK_EXISTS(uc, UC_HOOK_CODE) && !HOOK_EXISTS(uc, UC_HOOK_EDGE_GENERATED) &&
         !HOOK_EXISTS(uc, UC_HOOK_TCG_OPCODE)) {
         uint64_t offset = env->pc - 4 - hk->congeal_base;
-        if (!(offset & 7) && (offset >> 3) < hk->congeal_count &&
-            (hk->congeal_import(hk->user_data, (uint32_t)(offset >> 3), env->xregs) ||
-             (hk->congeal_data &&
-              hk->congeal_data(hk->user_data, (uint32_t)(offset >> 3), env->xregs,
-                                uc, congeal_access)) ||
-             (hk->congeal_fp &&
-              hk->congeal_fp(hk->user_data, (uint32_t)(offset >> 3), env->xregs[0],
-                             &env->vfp.zregs[0].d[0], &env->vfp.zregs[1].d[0])))) {
-            cpu->exception_index = -1;
-            return;
+        if (!(offset & 7) && (offset >> 3) < hk->congeal_count) {
+            uint32_t index = offset >> 3;
+            unsigned mask = hk->congeal_routes ? hk->congeal_routes[index] : 7;
+            if (((mask & 1) && hk->congeal_import(hk->user_data, index, env->xregs)) ||
+                ((mask & 2) && hk->congeal_data &&
+                 hk->congeal_data(hk->user_data, index, env->xregs, uc, congeal_access)) ||
+                ((mask & 4) && hk->congeal_fp &&
+                 hk->congeal_fp(hk->user_data, index, env->xregs[0],
+                                &env->vfp.zregs[0].d[0], &env->vfp.zregs[1].d[0]))) {
+                cpu->exception_index = -1;
+                return;
+            }
         }
     }
     cpu_loop_exit(cpu);

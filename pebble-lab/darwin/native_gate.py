@@ -384,6 +384,29 @@ class NativeGate:
             floating.restype = I
             self.inline_fp = bool(floating(vm.uc._uch, hook, ct.cast(self.dll.try_fp, P)))
 
+        # Older engines simply try each registered predicate in order.
+        # This array is owned by the gate for the full hook lifetime.
+        self.routes = None
+        route = getattr(uclib, 'congeal_import_routes_v1', None)
+        if self.inline and route:
+            routes = (ct.c_uint8 * count)(*(self._route(entry.kind) for entry in table))
+            route.argtypes = [P, ct.c_size_t, P, U]
+            route.restype = I
+            if route(vm.uc._uch, hook, routes, count):
+                self.routes = routes
+
+    def _route(self, kind):
+        """Select predicates, never implementations. Misses keep the ordinary trap."""
+        if kind == SERVICE:
+            return 3 if self.inline_data else 1
+        if kind in (STORE, TLV, UNFAIR, RESIZE, ZEROED):
+            return 2 if self.inline_data else 0
+        if kind & (MATH | LDEXP | SINCOS):
+            return 4 if self.inline_fp else 0
+        if kind in (NIL_ARC, ARC_OFFER, UNARY, MUTEX):
+            return 1
+        return 0
+
     def forget(self, ptr):
         obj = self.vm.objects.get(ptr)
         if type(obj) is NativeResource:

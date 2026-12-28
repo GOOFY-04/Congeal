@@ -1063,6 +1063,31 @@ class SchedulerTests(unittest.TestCase):
                 self.assertFalse(vm.native_gate.state.enabled)
                 self.assertEqual(vm.uc.reg_read(X0), values[0])
 
+    def test_import_routes_only_filter_irrelevant_predicates(self):
+        from unicorn.unicorn_py3.unicorn import uclib
+        import native_gate as ng
+        for resources in (False, True):
+            vm = SchedulerGuest(native=True, resources=resources)
+            gate = vm.native_gate
+            active = gate.inline and hasattr(uclib, 'congeal_import_routes_v1')
+            self.assertEqual(gate.routes is not None, active)
+            if not active:
+                continue
+            for address, symbol in vm.imports.items():
+                i = (address - gate.state.gate) // 8
+                kind, mask = gate.state.entries[i].kind, gate.routes[i]
+                with self.subTest(symbol=symbol, resources=resources):
+                    if kind & (ng.MATH | ng.SINCOS | ng.LDEXP):
+                        self.assertEqual(mask, 4 * int(gate.inline_fp))
+                    if kind in (ng.TLV, ng.STORE, ng.RESIZE, ng.ZEROED, ng.UNFAIR):
+                        self.assertEqual(mask, 2 * int(gate.inline_data))
+                    if symbol == '_objc_msgSend':
+                        self.assertEqual(mask, 3 if gate.inline_data else 1)
+                    if symbol == '_objc_release':
+                        self.assertEqual(mask, 1)
+                    if not kind:
+                        self.assertEqual(mask, 0)
+
     def test_translated_trap_observers_and_replacement(self):
         import unicorn as u
         from unicorn.unicorn_py3.unicorn import uclib
