@@ -5,7 +5,7 @@ import cf_loop
 from image import require
 
 FUNCTIONS = cf_loop.FUNCTIONS | set("""
-IORegisterForSystemPower IONotificationPortGetRunLoopSource CFRunLoopAddSource CFRunLoopRemoveSource
+UpdateSystemActivity IORegisterForSystemPower IONotificationPortGetRunLoopSource CFRunLoopAddSource CFRunLoopRemoveSource
 CFURLEnumeratorCreateForMountedVolumes CFURLEnumeratorGetNextURL CFURLCopyResourcePropertyForKey
 CFURLCopyFileSystemPath CFURLGetFileSystemRepresentation CFURLCreateWithFileSystemPath
 CFBundleGetMainBundle CFBundleCreate CFBundleGetIdentifier CFBundleCopyExecutableURL CFBundleCopyPrivateFrameworksURL
@@ -134,6 +134,11 @@ def call(system, name, a, b, c, d, e, f, g, h):
                 state['stop'] = True
         else:
             state['wake'] = True
+        return 0
+    if name == 'UpdateSystemActivity':
+        # Refresh only the guest idle clock. Do not alter Windows power policy.
+        import time
+        system.last_system_activity = time.monotonic()
         return 0
     if name == 'IORegisterForSystemPower':
         # Guest-local registration. No host power transitions are forwarded.

@@ -6,6 +6,7 @@ environment, subprocesses or network traffic.
 
 import io
 import os
+from datetime import datetime, timedelta
 import posixpath
 import re
 import struct
@@ -475,6 +476,57 @@ class LibSystem:
         self.put(self.errno, 'I', n)
         return ret
 
+    def _write_calendar(self, seconds, p, local):
+        try:
+            t = (time.localtime if local else time.gmtime)(seconds)
+        except (OSError, OverflowError, ValueError):
+            # The Windows CRT rejects pre-epoch dates and years above
+            # 3000. Preserve Gregorian dates with the standard UTC offset
+            # when the host has no daylight-saving rules for this range.
+            try:
+                stamp = datetime(1970, 1, 1) + timedelta(seconds=seconds - (time.timezone if local else 0))
+            except OverflowError:
+                return self.fail(84, 0)  # EOVERFLOW
+            t = time.struct_time((*stamp.timetuple()[:8], 0))
+        offset = -(time.altzone if t.tm_isdst else time.timezone) if local else 0
+        zone = 'UTC' if not offset else time.tzname[t.tm_isdst]
+        if not hasattr(self, 'zone_names'):
+            self.zone_names = {}
+        if zone not in self.zone_names:
+            self.zone_names[zone] = self.vm.bytes(zone.encode() + bytes(1))
+        self.put(
+            p,
+            '9i4xqQ',
+            t.tm_sec,
+            t.tm_min,
+            t.tm_hour,
+            t.tm_mday,
+            t.tm_mon - 1,
+            t.tm_year - 1900,
+            (t.tm_wday + 1) % 7,
+            t.tm_yday - 1,
+            t.tm_isdst,
+            offset,
+            self.zone_names[zone],
+        )
+        return p
+
+    def _covered(self, start, end, anonymous=False):
+        """Validate a gap-free interval. Adjacent reservations keep independent lifetimes."""
+        allowed = self.anonymous_maps if anonymous else self.mapped
+        if end <= start:
+            return False
+        base = start if start in allowed else next(
+            (p for p in allowed if p < start < p+self.mapped[p]), None)
+        while base is not None:
+            nxt = base + self.mapped[base]
+            if nxt >= end:
+                return True
+            if nxt not in allowed or nxt <= base:
+                return False
+            base = nxt
+        return False
+
     def path(self, addr):
         p = posixpath.normpath(posixpath.join(self.cwd, self.vm.text(addr)))
         if len(self.paths) < 256:
@@ -638,25 +690,8 @@ class LibSystem:
                 self.put(a, 'Q', now)
             return now
         if name in ('localtime', 'localtime_r', 'gmtime', 'gmtime_r'):
-            t = (time.localtime if name.startswith('localtime') else time.gmtime)(self.get(a, 'q'))
-            p = b if name.endswith('_r') else self.tm
-            offset = 0 if name.startswith('gmtime') else -(time.altzone if t.tm_isdst else time.timezone)
-            self.put(
-                p,
-                '9i4xqQ',
-                t.tm_sec,
-                t.tm_min,
-                t.tm_hour,
-                t.tm_mday,
-                t.tm_mon - 1,
-                t.tm_year - 1900,
-                (t.tm_wday + 1) % 7,
-                t.tm_yday - 1,
-                t.tm_isdst,
-                offset,
-                vm.bytes(('UTC' if not offset else time.tzname[t.tm_isdst]).encode() + bytes(1)),
-            )
-            return p
+            return self._write_calendar(self.get(a, 'q'), b if name.endswith('_r') else self.tm,
+                                        name.startswith('localtime'))
         if name in ('strftime', 'strftime_l'):
             sec, minute, hour, day, mon, y, wd, yd, dst = struct.unpack('<9i', read(d, 36))
             parts = (y + 1900, mon + 1, day, hour, minute, sec, (wd+6) % 7, yd+1, dst)
@@ -671,7 +706,21 @@ class LibSystem:
             return len(data)
         if name == 'mktime':
             s, m, h, day, mon, y, wd, yd, dst = struct.unpack('<9i', read(a, 36))
-            return int(time.mktime((y + 1900, mon + 1, day, h, m, s, (wd + 6) % 7, yd + 1, dst)))
+            try:
+                stamp = int(time.mktime((y + 1900, mon + 1, day, h, m, s, (wd + 6) % 7, yd + 1, dst)))
+            except (OSError, OverflowError, ValueError):
+                years, month = divmod(mon, 12)
+                try:
+                    base = datetime(y+1900+years, month+1, 1)
+                    when = base + timedelta(days=day-1, hours=h, minutes=m, seconds=s)
+                except (ValueError, OverflowError):
+                    return self.fail(84)
+                stamp = int((when-datetime(1970, 1, 1)).total_seconds()) + time.timezone
+            # mktime normalizes its input struct in place. In particular Mono
+            # compares tm_gmtoff here with later localtime values to find DST.
+            if not self._write_calendar(stamp, a, True):
+                return -1
+            return stamp
         if name == 'getuid':
             return 501
         if name == 'dispatch_time':
@@ -971,7 +1020,7 @@ class LibSystem:
                 return 0
             length = (b + 16383) & -16384
             end = a + length
-            if not any(start <= a and end <= start+n for start, n in self.mapped.items()):
+            if not self._covered(a, end):
                 return self.fail(12)
             if any(a < p+self.mapped[p] and p < end for p in self.jit_ranges):
                 return self.fail(13)
@@ -1023,12 +1072,12 @@ class LibSystem:
                 d = 0x1002
             if d == 0x1012:  # MAP_ANON | MAP_PRIVATE | MAP_FIXED
                 # A collector can discard and later recommit pages *inside*
-                # an existing anonymous reservation. Never replace code, file
+                # adjacent anonymous reservations. Never replace code, file
                 # mappings, borrowed GPU storage or unrelated guest memory.
                 if a % 16384 or not 0 < b <= min(512 << 20, self.map_limit) or c & ~3:
                     return self.fail(22)
                 length = (b+16383) & -16384
-                if not any(p <= a and a+length <= p+self.mapped[p] for p in self.anonymous_maps):
+                if not self._covered(a, a+length, anonymous=True):
                     return self.fail(12)
                 if any(a < p+n and p < a+length for p, n in self.borrowed.items()):
                     return self.fail(16)

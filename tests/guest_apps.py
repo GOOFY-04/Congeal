@@ -69,6 +69,22 @@ class ModuleTests(unittest.TestCase):
 class AppLaunchTests(unittest.TestCase):
     setUp = launcher.SelectorTests.setUp
 
+    def test_guest_class_alloc_uses_full_instance_layout(self):
+        from collections import Counter, deque
+        vm, obj = self.vm, self.vm.objc
+        obj.registered = True
+        cls = obj.allocate_pair(obj.cls('NSObject'), 'LargeDelegate', 0)
+        obj.register_pair(cls)
+        obj.records[cls].instance_size = 192
+        vm.events, vm.recent, vm.last_selectors = Counter(), deque(), deque()
+        vm.extension = None
+        sel = obj.sel('alloc')
+        instance = vm.dispatch(False, cls, sel, *([0]*6))
+        other = vm.dispatch(False, cls, sel, *([0]*6))
+        self.assertGreaterEqual(other-instance, 192)
+        self.assertEqual(vm.uc.mem_read(instance+8, 184), bytes(184))
+        self.assertEqual(obj.class_of(instance), cls)
+
     def test_sample_then_stop_without_claiming_guest_exit(self):
         from runner import limit_presentations
         calls = []
@@ -291,6 +307,43 @@ class GuestServices(unittest.TestCase):
         system.guest_jit = True
         self.assertEqual(call('mmap', 0, page, 7, 0x1802, -1), mid)
         self.assertEqual(call('mmap', mid, page, 3, 0x1012, -1), -1)
+
+    def test_darwin_time_pre_epoch_and_windows_cutoff(self):
+        vm, call = self.vm, self.invoke
+        for seconds, date in ((-1, (31, 11, 69)), (-2208988800, (1, 0, 0)), (32503680000, (1, 0, 1100))):
+            self.proc.put(LEFT, 'q', seconds)
+            self.assertEqual(call('gmtime_r', LEFT, RIGHT), RIGHT)
+            self.assertEqual(struct.unpack('<3i', vm.uc.mem_read(RIGHT+12, 12)), date)
+            self.assertEqual(call('localtime_r', LEFT, RIGHT), RIGHT)
+            self.assertEqual(call('mktime', RIGHT), seconds)
+        self.proc.put(LEFT, 'q', 2**63-1)
+        self.assertEqual(call('gmtime_r', LEFT, RIGHT), 0)
+        self.assertEqual(self.proc.get(self.proc.errno, 'I'), 84)
+
+    def test_mktime_normalizes_date_and_returns_local_zone_in_place(self):
+        self.proc.put(LEFT, '9i4xqQ', 0, 0, 12, 0, 12, 124, 0, 0, -1, 123456, 0)
+        stamp = self.invoke('mktime', LEFT)
+        self.assertGreater(stamp, 0)
+        self.assertEqual(struct.unpack('<8i', self.vm.uc.mem_read(LEFT, 32)), (0, 0, 12, 31, 11, 124, 2, 365))
+        self.assertNotEqual(self.proc.get(LEFT+48, 'Q'), 0)
+        self.proc.put(RIGHT, 'q', stamp)
+        self.assertEqual(self.invoke('localtime_r', RIGHT, RIGHT), RIGHT)
+        self.assertEqual(self.vm.uc.mem_read(LEFT, 56), self.vm.uc.mem_read(RIGHT, 56))
+
+    def test_combined_gc_range_excludes_holes_and_executable_pages(self):
+        call, page = self.invoke, 16384
+        a, b, c = [call('mmap', 0, page, 3, 0x1002, -1) for _ in range(3)]
+        self.assertEqual(c, a + 2*page)
+        self.vm.uc.mem_write(b, b'sentinel')
+        self.assertEqual(call('mmap', a, page*3, 0, 0x1012, -1), a)
+        self.assertEqual(call('mprotect', a, page*3, 3), 0)
+        self.assertEqual(self.vm.uc.mem_read(b, 8), bytes(8))
+        self.assertEqual(call('munmap', b, page), 0)
+        self.assertEqual(call('mmap', a, page*3, 3, 0x1012, -1), -1)
+        self.proc.guest_jit = True
+        self.assertEqual(call('mmap', 0, page, 7, 0x1802, -1), b)
+        self.assertEqual(call('mmap', a, page*3, 3, 0x1012, -1), -1)
+        self.assertEqual(call('mprotect', a, page*3, 3), -1)
 
     def test_scan_short_hex_usage_and_cpu_count(self):
         from posix_abi import _scan_integers

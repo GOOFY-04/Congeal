@@ -633,6 +633,14 @@ class Darwin:
         if op=='respondsToSelector:':
             self.events['msg.'+op]+=1
             return self.objc.responds(p,args[0])
+        if (kind == 'Class' and op in ('alloc', 'allocWithZone:', 'new')
+                and p in self.objc.records and not self.objc.records[p].is_host):
+            # The NSObject allocation fallback must honor the complete guest
+            # instance layout. Opaque host wrapper storage has no guest ivars.
+            instance = self.objc.alloc_instance(p)
+            if op == 'new':
+                return self.dispatch(False, instance, 'init', 0, 0, 0, 0, 0, 0)
+            return instance
         if op == 'performSelector:withObject:' and kind == 'MTLBlitCommandEncoder':
             # The blit encoder accepts one object in these void methods.
             target = self.objc.selector_name(args[0])

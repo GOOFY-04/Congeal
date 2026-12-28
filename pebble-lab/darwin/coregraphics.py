@@ -16,7 +16,8 @@ class CoreGraphics:
                            'CGAssociateMouseAndMouseCursorPosition', 'NSEqualRects', 'NSPointInRect', 'NSMouseInRect',
                            'CGDisplayRegisterReconfigurationCallback', 'CGDisplayRemoveReconfigurationCallback',
                            'CGEventSourceCreate', 'CGEventSourceSetLocalEventsSuppressionInterval',
-                           'CGEventSourceKeyState', 'CGEventCreate', 'CGEventGetLocation', 'CGWarpMouseCursorPosition',
+                           'CGEventSourceKeyState', 'CGEventSourceButtonState', 'CGEventSourceFlagsState',
+                           'CGEventCreate', 'CGEventGetLocation', 'CGWarpMouseCursorPosition',
                            'CGDisplayBounds', 'CGDisplayScreenSize', 'CGDisplayHideCursor', 'CGDisplayShowCursor',
                            'CGDirectDisplayCopyCurrentMetalDevice', 'CGGetActiveDisplayList', 'CGDisplayIsBuiltin', 'CGDisplayIOServicePort',
                            'CGDisplayCopyDisplayMode', 'CGDisplayCopyAllDisplayModes', 'CGDisplayModeRelease',
@@ -53,7 +54,7 @@ class CoreGraphics:
         if name == 'CGEventSourceSetLocalEventsSuppressionInterval':
             vm.handle(a, 'CGEventSource')['suppression'] = struct.unpack('<d', struct.pack('<Q', vm.uc.reg_read(D0)))[0]
             return 0
-        if name == 'CGEventSourceKeyState':
+        if name in ('CGEventSourceKeyState', 'CGEventSourceButtonState', 'CGEventSourceFlagsState'):
             return 0  # No keyboard events on an offscreen display.
         if name == 'CGEventCreate':
             return vm.obj('CGEvent', self.cursor)
