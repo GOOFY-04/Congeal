@@ -568,21 +568,12 @@ void *HELPER(congeal_dynamic_target)(CPUARMState *env)
 /* The synchronous import uses physical uc_mem_read/write. Resolve that
  * same address space anew for every transfer. Do not fill a guest TLB,
  * trigger an I/O callback, or expose a pointer to the mapped RAM. */
-static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
-                          uint32_t count, int write)
+static inline uint8_t *congeal_ram(struct uc_struct *uc, uint64_t addr,
+                                    hwaddr bytes, int write)
 {
-    struct uc_struct *uc = opaque;
-    // UINT32_MAX requests a single aligned 32-bit transaction. Old
-    // engines reject this sentinel and keep the normal interrupt path.
-    bool narrow = count == UINT32_MAX;
-    hwaddr offset = 0, bytes = narrow ? 4u : 8u * count, len = bytes;
-    if ((!narrow && (!count || count > 32 || (write && count != 1))) ||
-        (addr & (narrow ? 3 : 7)) ||
-        (addr & uc->target_page_align) + bytes > uc->target_page_size ||
-        uc->snapshot_level || uc->no_exit_request ||
-        HOOK_EXISTS(uc, UC_HOOK_TLB_FILL) || HOOK_EXISTS(uc, UC_HOOK_MEM_READ) ||
-        HOOK_EXISTS(uc, UC_HOOK_MEM_WRITE) || HOOK_EXISTS(uc, UC_HOOK_MEM_READ_AFTER)) {
-        return 0;
+    hwaddr offset = 0, len = bytes;
+    if (unlikely(!bytes || addr > UINT64_MAX - bytes)) {
+        return NULL;
     }
     MemoryRegion *mr = address_space_translate(&uc->address_space_memory,
         addr, &offset, &len, write != 0, MEMTXATTRS_UNSPECIFIED);
@@ -590,17 +581,63 @@ static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
         mr->readonly || mr->is_iommu || mr->container != uc->system_memory ||
         mr->perms != (UC_PROT_READ | UC_PROT_WRITE) ||
         addr < mr->addr || addr - mr->addr != offset) {
-        return 0;
+        return NULL;
     }
     RAMBlock *ram = mr->ram_block;
     if (!ram || !ram->host || ram->mr != mr || (ram->flags & RAM_PREALLOC) ||
         offset >= ram->used_length || bytes > ram->used_length - offset) {
+        return NULL;
+    }
+    return (uint8_t *)ram->host + offset;
+}
+
+static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
+                          uint32_t count, int write)
+{
+    struct uc_struct *uc = opaque;
+    if (uc->snapshot_level || uc->no_exit_request ||
+        HOOK_EXISTS(uc, UC_HOOK_TLB_FILL) || HOOK_EXISTS(uc, UC_HOOK_MEM_READ) ||
+        HOOK_EXISTS(uc, UC_HOOK_MEM_WRITE) || HOOK_EXISTS(uc, UC_HOOK_MEM_READ_AFTER)) {
+        return 0;
+    }
+    /* Older engines reject both extensions before touching memory. For
+     * an arena move, validate BOTH complete spans in owned RW RAM before
+     * writing. Neither mapping nor a host pointer escapes this helper. */
+    if (write && count == UINT32_MAX - 1) {
+        uint64_t src = words[0], n = words[1];
+        if (!n || n > (1u << 20)) {
+            return 0;
+        }
+        uint8_t *out = congeal_ram(uc, addr, n, 1);
+        uint8_t *in = src ? congeal_ram(uc, src, n, 0) : NULL;
+        if (!out || (src && !in)) {
+            return 0;
+        }
+        if (in) {
+            memmove(out, in, n);
+        } else {
+            memset(out, 0, n);
+        }
+        return 1;
+    }
+    /* Read a short byte string without widening or aligning either end.
+     * Word transfers retain the original alignment and page limits. */
+    bool raw = !write && count > 0x10000 && count <= 0x10080;
+    bool narrow = count == UINT32_MAX;
+    hwaddr bytes = raw ? count - 0x10000 : narrow ? 4u : 8u * count;
+    if ((!narrow && !raw && (!count || count > 32 || (write && count != 1))) ||
+        (!raw && ((addr & (narrow ? 3 : 7)) ||
+                  (addr & uc->target_page_align) + bytes > uc->target_page_size))) {
+        return 0;
+    }
+    uint8_t *p = congeal_ram(uc, addr, bytes, write);
+    if (!p) {
         return 0;
     }
     if (write) {
-        memcpy(ram->host + offset, words, bytes);
+        memcpy(p, words, bytes);
     } else {
-        memcpy(words, ram->host + offset, bytes);
+        memcpy(words, p, bytes);
     }
     return 1;
 }

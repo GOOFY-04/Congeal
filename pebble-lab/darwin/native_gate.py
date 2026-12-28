@@ -17,7 +17,8 @@ from slice_clock import build
 P, Q, U, I = ct.c_void_p, ct.c_uint64, ct.c_uint32, ct.c_int
 SINGLE, BINARY, MATH, UNARY, SERVICE, HASH, NIL_ARC, STORE = 1, 2, 4, 8, 16, 32, 64, 128
 ARC_OFFER, TLV, LDEXP, SINCOS = 256, 512, 1024, 2048
-MUTEX, UNFAIR = 4096, 8192
+MUTEX, UNFAIR, RESIZE, ZEROED = 4096, 8192, 16384, 32768
+NON_MATH = (TLV, MUTEX, UNFAIR, RESIZE, ZEROED)
 LOCK_OPS = {'pthread_mutex_lock': (MUTEX, 1), 'pthread_mutex_unlock': (MUTEX, -1),
             'os_unfair_lock_lock': (UNFAIR, 1), 'os_unfair_lock_unlock': (UNFAIR, -1)}
 # Restrict direct Swift exports to scalar arguments. The raw-buffer
@@ -207,14 +208,15 @@ class Gate(ct.Structure):
                 ('inline_stores', Q), ('inline_dispatches', Q), ('inline_barriers', Q),
                 ('attachment', ct.POINTER(AttachmentRun)), ('tlv', ct.POINTER(Q)), ('inline_tlv', Q),
                 ('cosine', P), ('inline_math', Q), ('mutex_slots', ct.POINTER(Q)),
-                ('unfair_slots', ct.POINTER(Q)), ('thread', Q), ('lock_calls', Q), ('unfair_calls', Q), ('pending', Q)]
+                ('unfair_slots', ct.POINTER(Q)), ('thread', Q), ('lock_calls', Q), ('unfair_calls', Q), ('pending', Q),
+                ('inline_realloc', Q), ('inline_calloc', Q)]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(Gate) == 320 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
+                and ct.sizeof(Gate) == 336 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(AttachmentRun) == 360
                 and ct.sizeof(BindingRun) == 52000,
                 'native import ABI mismatch')
@@ -254,6 +256,8 @@ class NativeGate:
                 table[index].kind, table[index].reg = LOCK_OPS[name]
             elif name == '_tlv_bootstrap' and self.ownership is not None:
                 table[index].kind = TLV
+            elif self.arena and self.ownership is not None and name in ('realloc', 'calloc'):
+                table[index].kind = RESIZE if name == 'realloc' else ZEROED
             elif name in vm.unary_imports:
                 table[index].kind = UNARY
                 handler = self.handlers[index] = vm.unary_imports[name]
@@ -769,7 +773,7 @@ class NativeGate:
                 nil_arc += entry.calls
             elif entry.kind == HASH:
                 swift += entry.calls
-            elif entry.kind not in (TLV, MUTEX, UNFAIR):
+            elif entry.kind not in NON_MATH:
                 math += entry.calls
         return math, unary, swift, nil_arc
 
@@ -802,6 +806,6 @@ class NativeGate:
                     self.objc_calls += entry.calls
                 elif entry.kind == HASH:
                     self.swift_calls += entry.calls
-                elif entry.kind not in (TLV, MUTEX, UNFAIR):
+                elif entry.kind not in NON_MATH:
                     self.math_calls += entry.calls
                 entry.calls = 0

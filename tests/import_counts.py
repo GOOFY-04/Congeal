@@ -12,6 +12,11 @@ def check_fast_imports(row, *, draws=None):
             or not all(type(v) is int for v in (direct, jit, native))
             or not 0 <= jit <= direct <= native or (not row.get('nativeImports', True) and native)):
         raise ValueError('inconsistent allocator import totals')
+    moves = ('inlineReallocCalls', 'inlineCallocCalls')
+    if any(k in row for k in moves):
+        if (not all(type(row.get(k)) is int and row[k] >= 0 for k in moves)
+                or (not row.get('nativeImports', True) and any(row[k] for k in moves))):
+            raise ValueError('inconsistent inline allocator transfer counters')
     if 'inlineLockCalls' in row or 'inlineUnfairLockCalls' in row:
         locks, unfair = row.get('inlineLockCalls'), row.get('inlineUnfairLockCalls')
         if not (type(locks) is int and type(unfair) is int and 0 <= unfair <= locks

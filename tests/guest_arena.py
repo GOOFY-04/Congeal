@@ -32,7 +32,7 @@ def fixture(native, *, size=64 << 20, limit=128 << 20, alloc_limit=64 << 20, bef
     vm.uc.mem_map(CODE, 4096, 5)
     vm.uc.mem_write(RETURN, struct.pack('<I', 0xD503201F))
     vm._argument_batch()
-    vm.stubs = vm._import_stubs(tuple(system.unary_imports))
+    vm.stubs = vm._import_stubs((*system.unary_imports, 'calloc', 'realloc'))
     system.threads = Threads(vm, 0)
     if before:
         system._malloc(16)
@@ -40,8 +40,8 @@ def fixture(native, *, size=64 << 20, limit=128 << 20, alloc_limit=64 << 20, bef
     return vm
 
 
-def call(vm, name, n):
-    vm.uc.reg_write_batch([(X0, n), (LR, RETURN)])
+def call(vm, name, n, size=0):
+    vm.uc.reg_write_batch([(X0, n), (X0+1, size), (LR, RETURN)])
     vm.extension.threads.run(vm.stubs['_'+name], RETURN, 2_000_000)
     return vm.uc.reg_read(X0)
 
@@ -167,6 +167,74 @@ class ArenaTests(unittest.TestCase):
         self.assertEqual(s.free_by_size, [((1 << 20) + 48, HEAP)])
         with self.assertRaisesRegex(ValueError, 'invalid guest free'):
             call(vm, 'free', q)
+
+    def test_realloc_calloc_exact_bytes_and_placement(self):
+        reference, fast = fixture(False), fixture(True)
+        rng = random.Random(11042)
+        live = {}
+        for step in range(350):
+            ptr = rng.choice(list(live)) if live and rng.randrange(3) else 0
+            n = rng.choice([0, 1, 15, 17, 1021, 2051, rng.randrange(6000)])
+            name = 'realloc' if ptr or step % 2 else 'calloc'
+            args = (ptr, n) if name == 'realloc' else (1, n)
+            expected, actual = [call(vm, name, *args) for vm in (reference, fast)]
+            self.assertEqual(expected, actual)
+            if ptr:
+                data = live.pop(ptr)[:n]
+                self.assertEqual(fast.uc.mem_read(actual, len(data)), data)
+            if name == 'calloc':
+                self.assertEqual(fast.uc.mem_read(actual, max(1, n)), bytes(max(1, n)))
+            self.assertEqual(fast.sizes[actual], max(1, n))
+            self.assertEqual(fast.top, reference.top)
+            self.assertEqual(fast.extension.reused_bytes, reference.extension.reused_bytes)
+            self.assertEqual(fast.extension.free_by_size, reference.extension.free_by_size)
+            data = live[actual] = rng.randbytes(max(1, n))
+            for vm in reference, fast:
+                vm.uc.mem_write(actual, data)
+            if step % 7 == 0:
+                p = rng.choice(list(live))
+                del live[p]
+                for vm in reference, fast:
+                    call(vm, 'free', p)
+        self.assertEqual(fast.events, reference.events)
+        self.assertEqual(fast.uc.mem_read(HEAP, fast.top-HEAP), reference.uc.mem_read(HEAP, fast.top-HEAP))
+        counts = host_counters(fast)
+        self.assertEqual(counts['nativeMathCalls'], 0)
+        for kind in ('Calloc', 'Realloc'):
+            inline = counts['inline'+kind+'Calls']
+            self.assertLessEqual(inline, fast.events[kind.lower()])
+            if fast.native_gate.inline_data:
+                self.assertGreater(inline, 0)
+
+    def test_resize_misses_are_atomic(self):
+        vm = fixture(True)
+        system = vm.extension
+        p = call(vm, 'malloc', 513)
+        vm.uc.mem_write(p, b'x' * 513)
+        top = vm.top
+        system.borrowed[p] = 1
+        with self.assertRaisesRegex(ValueError, 'realloc while borrowed'):
+            call(vm, 'realloc', p, 23)
+        del system.borrowed[p]
+        with self.assertRaisesRegex(ValueError, 'invalid guest realloc'):
+            call(vm, 'realloc', p + 16, 32)
+        system.large_limit = 0
+        system.fail = lambda errno, result: result
+        self.assertEqual(call(vm, 'calloc', 1 << 63, 2), 0)
+        self.assertEqual(call(vm, 'realloc', p, 1 << 40), 0)
+        self.assertEqual(vm.top, top)
+        self.assertEqual(vm.sizes[p], 513)
+        self.assertEqual(vm.uc.mem_read(p, 513), b'x' * 513)
+        hook = vm.uc.hook_add(u.UC_HOOK_MEM_READ, lambda *args: None)
+        q = call(vm, 'realloc', p, 123)
+        self.assertEqual(vm.uc.mem_read(q, 123), b'x' * 123)
+        self.assertEqual(q, top)
+        self.assertNotIn(p, system.live)
+        self.assertEqual(call(vm, 'calloc', 7, 3), p)
+        self.assertEqual(vm.uc.mem_read(p, 22), bytes(21) + b'x')
+        vm.uc.hook_del(hook)
+        self.assertEqual(host_counters(vm)['inlineCallocCalls'], 0)
+        self.assertEqual(host_counters(vm)['inlineReallocCalls'], 0)
 
     def test_existing_pool_keeps_python_allocator(self):
         vm = fixture(True, before=True)

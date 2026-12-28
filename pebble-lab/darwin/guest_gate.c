@@ -105,6 +105,7 @@ typedef struct {
     uint64_t inline_math;
     uint64_t *mutex_slots, *unfair_slots;
     uint64_t thread, lock_calls, unfair_calls, pending;
+    uint64_t inline_realloc, inline_calloc;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -112,11 +113,11 @@ _Static_assert(OPS <= 256, "binding code overflow");
 _Static_assert(sizeof(BindingRun) == 52000, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
-_Static_assert(sizeof(Gate) == 320 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 336 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
-       MUTEX = 4096, UNFAIR = 8192 };
+       MUTEX = 4096, UNFAIR = 8192, RESIZE = 16384, ZEROED = 32768 };
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -481,6 +482,68 @@ static int arena_import(Gate *gate, Entry *entry, uint64_t *value)
     return 1;
 }
 
+// Resize in the same order as GuestProcess: allocate a distinct block,
+// preserve exactly min(old, requested) bytes and only then release old.
+// Reserve metadata for both operations before making an observable write.
+// No guest callbacks or map changes are possible between reservation and
+// commit. A 16-byte allocation needs no split node, and free needs at most
+// one. No copy uses guest-supplied host addresses.
+static int arena_move(Gate *gate, Entry *entry, uint64_t *x, void *uc, Transfer access)
+{
+    Arena *a = gate->arena;
+    int clear = entry->kind == ZEROED;
+    uint64_t old = clear ? 0 : x[0], n = x[1];
+    if (!a || !a->can_free || gate->pending || !gate->draws || gate->draws->limit ||
+        (gate->bindings && gate->bindings->limit) ||
+        (gate->attachment && gate->attachment->child))
+        return 0;
+    if (clear) {
+        if (n && x[0] > a->limit / n)
+            return 0;
+        n *= x[0];
+    }
+    if (n > a->limit)
+        return 0;
+    uint32_t size = old ? arena_size(a, old) : 0;
+    if (old && !size)
+        return 0;
+    uint64_t copy = n < size ? n : size;
+    if (!n)
+        n = 1;
+    uint32_t units = ((uint32_t)n + 15) >> 4;
+    Span *fit = best_span(a->root, units);
+    uint64_t p = fit ? a->base + (uint64_t)fit->start * 16 : (a->top + 15) & ~UINT64_C(15);
+    uint32_t i = (uint32_t)((p - a->base) >> 4);
+    if (p + (uint64_t)units * 16 > a->end || !prepare(a, i) ||
+        (fit && fit->units > units && !prepare(a, i + units)))
+        return 0;
+    if (old) {
+        if (!prepare(a, (uint32_t)((old - a->base + size - 1) >> 4)))
+            return 0;
+        if (!a->spare) {
+            Span *spare = acquire_span(a);
+            if (!spare)
+                return 0;
+            recycle(a, spare);
+        }
+    }
+    // The untouched high-water region is already zero, as in Arena.allocate.
+    if (clear && fit)
+        copy = n;
+    uint64_t args[] = { old, copy };
+    if (copy && !access(uc, p, args, UINT32_MAX - 1, 1))
+        return 0;
+    x[0] = arena_alloc(a, n, 16, NULL);
+    if (old)
+        arena_free(a, old);
+    ++entry->calls;
+    if (clear)
+        ++gate->inline_calloc;
+    else
+        ++gate->inline_realloc;
+    return 1;
+}
+
 // A slot contains a checked address and an owner, or zero for unlocked.
 // LockOwners handles the same slots on every Python access. Only an
 // uncontended release installs a slot. A waiter always invalidates it.
@@ -559,6 +622,8 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
         (gate->arc_return && *gate->arc_return))
         return 0;
     Entry *entry = gate->entries + index;
+    if (entry->kind == RESIZE || entry->kind == ZEROED)
+        return arena_move(gate, entry, x, uc, access);
     if (entry->kind == UNFAIR)
         return simple_lock(gate, entry, x, uc, access);
     if (entry->kind == TLV) {
