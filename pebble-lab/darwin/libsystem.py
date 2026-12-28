@@ -5,6 +5,7 @@ environment, subprocesses or network traffic.
 """
 
 import io
+from itertools import count
 import os
 from datetime import datetime, timedelta
 import posixpath
@@ -20,7 +21,8 @@ import local_streams
 import dyld_images
 import directories
 import corefoundation
-from memory_file import FileData, MemoryFile, open_memory, MODES, MAX_SIZE, CLOEXEC, APPEND
+from memory_file import (MemoryFile, open_memory, file_data, change_name, remove_name,
+                         MODES, MAX_SIZE, CLOEXEC, APPEND)
 from unicorn.arm64_const import (
     UC_ARM64_REG_SP as SP,
     UC_ARM64_REG_X19 as X19,
@@ -232,6 +234,8 @@ class LibSystem:
         self.fds = {}
         self.loopback = None
         self.dir_fds, self.dir_streams, self.inodes = {}, {}, {}
+        self.inode_ids = count(2)
+        self.hard_links = 0
         self.bulk_cursors = {}
         self.nofile = (256, 4096)  # (soft, hard), guest descriptors only
         self.stream_fds = {}
@@ -1318,12 +1322,11 @@ class LibSystem:
             if path in self.dirs:
                 self.directory_modes[path] = b & 0o777
             else:
-                data = self.files[path]
-                if not isinstance(data, FileData):
-                    self.files[path] = data = FileData(data)
-                data.mode = b & 0o777
+                file_data(self, path).mode = b & 0o777
             return 0
-        if name in ('stat', 'lstat', 'mkdir', 'chdir', 'fopen', 'fopen$DARWIN_EXTSN', 'remove', 'unlink', 'rename'):
+        if name in ('link', 'rename'):
+            return change_name(self, self.path(a), self.path(b), link=name == 'link')
+        if name in ('stat', 'lstat', 'mkdir', 'chdir', 'fopen', 'fopen$DARWIN_EXTSN', 'remove', 'unlink'):
             path = self.path(a)
             isdir = path in self.dirs
             exists = isdir or path in self.files or path in self.readonly
@@ -1345,22 +1348,12 @@ class LibSystem:
                     return self.fail(2)
                 self.cwd = path
                 return 0
-            if name in ('remove', 'unlink', 'rename'):
+            if name in ('remove', 'unlink'):
                 if path not in self.files:
                     return self.fail(2)
-                if name == 'rename':
-                    dest = self.path(b)
-                    if dest in self.readonly or not dest.startswith((self.env['HOME']+'/', '/tmp/')):
-                        return self.fail(13)
-                    if dest in self.dirs:
-                        return self.fail(21)
-                    if posixpath.dirname(dest) not in self.dirs:
-                        return self.fail(2)
-                    self.files[dest] = self.files.pop(path)
-                    self.inodes[dest] = self.inodes.pop(path, len(self.inodes)+2)
-                else:
-                    del self.files[path]
-                    self.inodes.pop(path, None)
+                if not writable:
+                    return self.fail(13)
+                remove_name(self, path)
                 return 0
             mode = text(b).replace('b', '')
             require(mode in ('r', 'w', 'a', 'r+', 'w+', 'a+'), 'file mode ' + mode)

@@ -4,6 +4,8 @@ import secrets
 import struct
 from dataclasses import dataclass
 
+from memory_file import inode_for
+
 FUNCTIONS = {
     'opendir', 'closedir', 'fdopendir', 'readdir', 'readdir_r', 'rewinddir', 'dirfd', 'fchdir',
     'telldir', 'seekdir', 'getattrlistbulk', 'fstatat', 'alphasort', 'scandir', 'mkdtemp', 'rmdir', 'readlink', 'readlinkat',
@@ -51,11 +53,11 @@ def stat(system, path, out):
         return system.fail(14)
     size = system.readonly[path].stat().st_size if path in system.readonly else len(system.files.get(path, b''))
     buf = bytearray(144)
-    # Give each path a stable identity inside the process, never a host file ID.
-    inode = system.inodes.setdefault(path, len(system.inodes)+2)
+    inode = inode_for(system, path)
+    links = getattr(system.files.get(path), 'links', 1)
     mode = (0o40000 | system.directory_modes.get(path, 0o755) if folder else
             0o100000 | getattr(system.files.get(path), 'mode', 0o644))
-    struct.pack_into('<IHHQII', buf, 0, 1, mode, 1, inode, 501, 20)
+    struct.pack_into('<IHHQII', buf, 0, 1, mode, links, inode, 501, 20)
     struct.pack_into('<qqi', buf, 96, size, (size + 511) // 512, 4096)
     system.vm.uc.mem_write(out, bytes(buf))
     return 0
@@ -66,7 +68,7 @@ def _record(system, path, entry, index, kind):
     if len(raw) > 1023:
         return None
     path = posixpath.normpath(posixpath.join(path, entry))
-    inode = system.inodes.setdefault(path, len(system.inodes)+2)
+    inode = inode_for(system, path)
     size = (21+len(raw)+1+7) & -8
     buf = struct.pack('<QQHHB', inode, index, size, len(raw), kind) + raw
     return buf.ljust(size, bytes(1))
@@ -98,7 +100,7 @@ def _bulk_entry(system, path, entry, kind, common, files):
     if common & _FLAGS:
         out.extend(bytes(4))
     if common & _FILEID:
-        inode = system.inodes.setdefault(full, len(system.inodes)+2)
+        inode = inode_for(system, full)
         out.extend(struct.pack('<Q', inode))
     if files:
         size = system.readonly[full].stat().st_size if full in system.readonly else len(system.files.get(full, b''))

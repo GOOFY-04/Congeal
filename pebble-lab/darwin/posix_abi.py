@@ -503,12 +503,14 @@ def call(system, name, a, b, c, d, e, f, g, h):
         buf = bytearray(144)
         stream = system.fds.get(a)
         regular = stream is not None and stream.seekable()
+        inode, links = a+1, 1
         if isinstance(stream, MemoryFile):
+            inode, links = stream.data.inode, stream.data.links
             size, mode = len(stream.data), 0o100000 | getattr(stream.data, 'mode', 0o644)
         else:
             size = os.fstat(stream.fileno()).st_size if regular else 0
             mode = 0o100444 if regular else (0o20444 if stream and not hasattr(stream, 'writer') else 0o10600)
-        struct.pack_into('<IHHQII', buf, 0, 1, mode, 1, a+1, 501, 20)
+        struct.pack_into('<IHHQII', buf, 0, 1, mode, links, inode, 501, 20)
         struct.pack_into('<qqi', buf, 96, size, (size + 511) // 512, 4096)
         write(b, bytes(buf))
         return 0

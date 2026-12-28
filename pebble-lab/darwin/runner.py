@@ -243,7 +243,7 @@ def counters(vm):
         mirroredDownloadBytes=metal.shadow_download,
         peakBufferHandles=metal.peak_buffer_handles,
         peakMappedBytes=system.map_peak, heapBytes=vm.heap_size,
-        guestJitMaps=system.jit_maps, guestJitFlushes=system.jit_flushes,
+        guestJitMaps=system.jit_maps, guestJitFlushes=system.jit_flushes, guestHardLinks=system.hard_links,
         largeAllocations=system.large_count, largeAllocationFailures=system.large_failures,
         largestLargeRequestBytes=system.largest_request, peakLargeAllocationBytes=system.large_peak,
         forkRequests=vm.events['fork']+vm.events['vfork'],
@@ -590,6 +590,7 @@ class Launcher:
             system.large_limit = options.large_mib << 20
             if parent:
                 system.files = parent.files
+                system.inodes, system.inode_ids = parent.inodes, parent.inode_ids
                 system.directory_modes = parent.directory_modes
                 system.env = parent.env.copy()
                 system.dirs = parent.dirs

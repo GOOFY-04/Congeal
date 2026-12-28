@@ -13,6 +13,66 @@ MODES = {'r': 0, 'w': WRONLY | CREAT | TRUNC, 'a': WRONLY | CREAT | APPEND,
 class FileData(bytearray):
     """Virtual inode attributes follow rename and existing open handles."""
     mode = 0o644
+    links = 1
+    inode = None
+
+
+def inode_for(system, path):
+    if path not in system.inodes:
+        system.inodes[path] = next(system.inode_ids)
+    return system.inodes[path]
+
+
+def file_data(system, path):
+    """Promote raw cache and Foundation bytes once, before they can be shared."""
+    data = system.files[path]
+    if not isinstance(data, FileData):
+        system.files[path] = data = FileData(data)
+    if data.inode is None:
+        data.inode = inode_for(system, path)
+    return data
+
+
+def remove_name(system, path):
+    data = system.files.pop(path)
+    if isinstance(data, FileData):
+        data.links -= 1
+    system.inodes.pop(path, None)
+
+
+def change_name(system, src, dst, *, link):
+    """Link or rename a virtual file without exposing host filesystem objects."""
+    roots = ('/tmp/', system.env['HOME']+'/')
+    if src in system.dirs:
+        return system.fail(1 if link else 21)
+    if src in system.readonly or not src.startswith(roots):
+        return system.fail(13)
+    if src not in system.files:
+        return system.fail(2)
+    if link and (dst in system.dirs or dst in system.files or dst in system.readonly):
+        return system.fail(17)
+    if dst in system.readonly or not dst.startswith(roots):
+        return system.fail(13)
+    if dst in system.dirs:
+        return system.fail(21)
+    if posixpath.dirname(dst) not in system.dirs:
+        return system.fail(2)
+    data = file_data(system, src)
+    if link:
+        if data.links >= 32767:
+            return system.fail(31)
+        data.links += 1
+        system.hard_links += 1
+    else:
+        if system.files.get(dst) is data:
+            return 0
+        if dst in system.files:
+            remove_name(system, dst)
+        del system.files[src]
+        system.inodes.pop(src, None)
+    system.files[dst] = data
+    system.inodes[dst] = data.inode
+    return 0
 
 
 class MemoryFile(io.RawIOBase):
@@ -93,9 +153,7 @@ def open_memory(system, path, flags):
         system.files[path] = FileData()
     elif flags & CREAT and flags & EXCL:
         return system.fail(17, None)
-    data = system.files[path]
-    if not isinstance(data, FileData):
-        system.files[path] = data = FileData(data)
+    data = file_data(system, path)
     needed = (0o400, 0o200, 0o600)[flags & 3]
     if data.mode & needed != needed:
         return system.fail(13, None)

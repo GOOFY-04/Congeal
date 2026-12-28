@@ -801,6 +801,64 @@ class GuestServices(unittest.TestCase):
         self.assertNotIn('/tmp/pixels.bin', system.files)
         self.assertNotIn('/tmp/moved.bin', system.files)
 
+    def test_link_preserves_inode_across_atomic_save_and_unlink(self):
+        from runner import guest_writer_open
+        vm, fs, call = self.vm, self.proc, self.invoke
+        put = lambda s: vm.bytes(s.encode()+bytes(1))
+        src, bak, new = map(put, ('/tmp/save', '/tmp/backup', '/tmp/temp'))
+        old = call('open', src, 0x202)
+        self.assertEqual(call('write', old, put('abc'), 3), 3)
+        self.assertEqual(call('fstat', old, LEFT), 0)
+        inode = fs.get(LEFT+8)
+        self.assertEqual(call('link', src, bak), 0)
+        self.assertTrue(guest_writer_open(fs, '/tmp/backup'))
+        self.assertEqual(call('rename', bak, src), 0)  # Two names of one file.
+        self.assertEqual(call('chmod', bak, 0o600), 0)
+        for name in (src, bak):
+            self.assertEqual(call('stat', name, RIGHT), 0)
+            self.assertEqual(fs.get(RIGHT+4, 'H'), 0o100600)
+            self.assertEqual(fs.get(RIGHT+6, 'H'), 2)
+            self.assertEqual(fs.get(RIGHT+8), inode)
+        self.assertEqual(call('write', old, put('d'), 1), 1)
+        self.assertEqual(fs.files['/tmp/backup'], b'abcd')
+        current = call('open', new, 0x202)
+        self.assertEqual(call('write', current, put('new'), 3), 3)
+        self.assertEqual(call('rename', new, src), 0)
+        self.assertEqual(fs.files['/tmp/save'], b'new')
+        self.assertEqual(call('stat', src, RIGHT), 0)
+        self.assertNotEqual(fs.get(RIGHT+8), inode)
+        self.assertEqual(call('stat', bak, RIGHT), 0)
+        self.assertEqual(fs.get(RIGHT+6, 'H'), 1)
+        self.assertEqual(fs.get(RIGHT+8), inode)
+        self.assertEqual(call('unlink', bak), 0)
+        self.assertEqual(call('fstat', old, LEFT), 0)
+        self.assertEqual(fs.get(LEFT+6, 'H'), 0)
+        self.assertEqual(fs.get(LEFT+8), inode)
+        self.assertEqual(call('pread', old, RIGHT, 4, 0), 4)
+        self.assertEqual(bytes(vm.uc.mem_read(RIGHT, 4)), b'abcd')
+        self.assertEqual(fs.hard_links, 1)
+        for fd in (current, old):
+            self.assertEqual(call('close', fd), 0)
+
+    def test_link_only_in_virtual_writable_namespace(self):
+        fs, call = self.proc, self.invoke
+        put = lambda s: self.vm.bytes(s.encode()+bytes(1))
+        fs.files.update({'/tmp/a': b'same', '/tmp/b': b'same'})
+        fs.readonly['/tmp/input'] = object()
+        for src, dst, error in (
+                ('/tmp/a', '/tmp/b', 17), ('/tmp/a', '/tmp/a', 17),
+                ('/tmp/a', '/tmp/input', 17), ('/tmp/input', '/tmp/c', 13),
+                ('/tmp', '/tmp/c', 1), ('/tmp/not-found', '/tmp/c', 2),
+                ('/tmp/a', '/tmp/no/parent', 2), ('/tmp/a', '/tmp/../outside', 13)):
+            self.assertEqual(call('link', put(src), put(dst)), -1)
+            self.assertEqual(fs.get(fs.errno, 'I'), error)
+        self.assertEqual(fs.hard_links, 0)
+        self.assertEqual(call('link', put('/tmp/a'), put('/tmp/c')), 0)
+        self.assertIs(fs.files['/tmp/a'], fs.files['/tmp/c'])
+        self.assertIsNot(fs.files['/tmp/a'], fs.files['/tmp/b'])
+        self.assertEqual(call('unlink', put('/tmp/a')), 0)
+        self.assertEqual(fs.files['/tmp/c'], b'same')
+
     def test_chmod_tracks_guest_file_lifetime_without_host_changes(self):
         vm, system, call = self.vm, self.proc, self.invoke
         import tempfile
