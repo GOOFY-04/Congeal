@@ -42,6 +42,19 @@ The `edit` probe sends **Tab → S → 2 → Return → Tab** to Blender. Its [C
 
 Blender reported a change from Object Mode to mesh editing and back. The final cube dimensions were (4, 4, 4), up from (2, 2, 2), with object scale unchanged at (1, 1, 1). The harness checks ten events, the selection toolbar and the orange outline in presentations 5, 8, 18 and 26. The measured widths were 57, 59, 117 and 115 pixels. All 209 library requests succeeded. This run also stopped at its frame limit.
 
+### Selecting and zooming in the viewport
+
+[The pointer test](../tests/pointer_apps.py) posts Win32 mouse events to its own hidden window. The guest receives Cocoa events through its normal application loop. A timer observes the selection and requests redraws. The test clicks empty space, clicks the cube and sends one wheel step. Blender reported selected, unselected and selected again. In four sampled frames, the horizontal span of orange pixels in the cube region measured 57, 20, 57 and 69 pixels. The 3D cursor remains visible when the cube is unselected.
+
+All 20 linear RGBA16Float drawables reached a Vulkan swapchain through GPU blits to sRGB. Only the four verification frames were read back. This run recorded 3,467 draws, 110 compute dispatches, 267 submissions and 349 accepted shader requests in 79.31 seconds. All eight input events had a guest responder. The harness closed the host window. The [separate save test](#reopening-a-window-edit) checks normal guest exit.
+
+Use the `$opts` from [Reproduce](#reproduce) below. The second command opens a visible window with no scripted events or frame sampling. The visible session ends when you close the window or the launcher timeout expires. Unsaved changes and guest-local files are temporary.
+
+```powershell
+python -I -B tests/pointer_apps.py blender @opts --out target/apps/blender-pointer-1
+python -I -B tests/pointer_apps.py blender @opts --interactive --out target/apps/blender-live-1
+```
+
 ### Saving and reopening a project
 
 ![EEVEE render of the saved box on frame eleven](media/blender-project.png)

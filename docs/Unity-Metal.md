@@ -17,11 +17,17 @@ The [universal release](https://github.com/futuredo/swarm-ecs-sandbox/releases/t
 * **Keyboard input.** The launcher sends Space, 2 and Space as six key events. The test checks the highlighted Overview and Navigation tabs, the pause label and motion in a fixed 182 × 119 region. It counts pixels where at least one RGB channel changed by more than 20. The region changed by 3,417 pixels before pause, zero during pause, zero after the view switch while paused, and 3,712 after resume.
 * **Readback and exit.** The player's [built-in capture mode](https://github.com/futuredo/swarm-ecs-sandbox/blob/v0.4.0/Assets/SwarmSandbox/Runtime/SwarmAutomatedCapture.cs) synchronized 2,073,600 bytes and wrote a PNG to the guest filesystem. After the application exited normally, the harness decoded that PNG and compared all 518,400 RGB pixels with the last four independently captured drawables. Presentation 117 matched exactly in the default run and 118 in the BC run. The check allows a different matching frame within that range on another run.
 
+### Mouse input
+
+The [window test](../tests/pointer_apps.py) waits for the player's deterministic probe to pass before scheduling input. Its hidden Win32 window receives nine pointer messages, including a press and release on separate frames. The test clicks Pause, Navigation and Resume and checks the tab highlight and agent movement. It uses the same 182 × 119 image region as the keyboard test. Changed pixel counts were 3,266 before pause, zero while paused, zero after switching tabs and 3,005 after resume.
+
+The Vulkan swapchain presented 63 frames and read back only eight. All nine pointer messages reached guest responders and no key events were sent. The player issued 1,559 draws and 169 submissions. The run took 100.72 seconds including startup. It ended when the harness posted a close message to its own window. The number of splash frames varies between runs.
+
 ### Compressed textures
 
 The optional `swarm-exit-bc` test selects the partial Mac 2 graphics profile. The same backend handled two BC3 sRGB textures and three block-padded mip copies without Unity's software decompression warning. The peak texture staging allocation fell from 15,376,032 bytes to 11,597,860 bytes (24.6%). This counter covers temporary texture uploads. Total GPU memory and frame rate are separate measurements.
 
-The active simulation ran slowly. Frames 102 to 105 took 16.78 seconds (about 0.18 FPS). Other development work ran concurrently. GPU time sums timed batches and excludes CPU translation and other host work. The timings are individual observations. Audio initialization failed. The default profile uses software texture decompression. Networking, live mouse interaction and other Unity releases are outside these checks.
+The active simulation ran slowly. Frames 102 to 105 took 16.78 seconds (about 0.18 FPS). Other development work ran concurrently. GPU time sums timed batches and excludes CPU translation and other host work. The timings are individual observations. Audio initialization failed. The default profile uses software texture decompression. Networking and other Unity releases are outside these checks.
 
 ### Reproduce
 
@@ -44,9 +50,10 @@ $opts = @(
 python -I -B tests/arm64_apps.py swarm @opts --out target/apps/input-1
 python -I -B tests/arm64_apps.py swarm-exit @opts --out target/apps/exit-1
 python -I -B tests/arm64_apps.py swarm-exit-bc @opts --out target/apps/exit-bc-1
+python -I -B tests/pointer_apps.py swarm @opts --out target/apps/swarm-pointer-1
 ```
 
-Each run retains its report, launcher log and sampled frames. The exit test also writes `swarm.png`. Repeat a command with `--verify-only` to check saved results. The interactive test uses a fixed input schedule. A slow startup can miss that schedule and will fail the visual checks.
+Each run retains its report, launcher log and sampled frames. The exit test also writes `swarm.png`. Repeat a command with `--verify-only` to check saved results. The keyboard test uses a fixed input schedule. A slow startup can miss that schedule and will fail the visual checks. For manual input, run `python -I -B tests/pointer_apps.py swarm @opts --interactive --out target/apps/swarm-live-1`. This opens a visible Vulkan window without automated input or frame capture. Close the window to end the session.
 
 ## Afterfall v0.1.1
 
