@@ -1566,6 +1566,28 @@ python -I -B tests/gravity_windows.py --collect @dirs --app $options.App --insta
 
 The last command checks scene archives, result text, timing, counter deltas, readback cadence and consistent binary identities. Its default output omits the optional machine telemetry. The published build used High QoS, performance cores and native imports throughout the Metal tests.
 
+##### Two swapchain runtimes
+
+A second nine-run experiment checked the runtime changes for the game and inference tests. Windows Vulkan scored **7,787 at 46.6 FPS**, the previous runtime **3,655 at 21.9 FPS** and the updated runtime **3,626 at 21.7 FPS**. Each value is the median of three runs. The updated build scored 53.44% below native Vulkan. Its score changed by -0.79% relative to the earlier build in the same experiment. Within-block changes were -1.52%, -1.78%, +1.57% in time order.
+
+| Run | Path | Score | FPS | First (s) | P95 (ms) | P99 (ms) | Readbacks/presents | GPU busy | °C |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Previous WSI | 3,751 | 22.4 | 5.720 | 57.37 | 61.35 | 60/3,750 | 67% | 70 |
+| 2 | Current WSI | 3,694 | 22.1 | 5.864 | 58.06 | 63.03 | 59/3,693 | 66% | 70 |
+| 3 | Windows Vulkan | 7,815 | 46.8 | 1.044 | 31.16 | 36.20 | — | 100% | 77 |
+| 4 | Current WSI | 3,590 | 21.5 | 6.523 | 58.03 | 62.93 | 58/3,589 | 64% | 70 |
+| 5 | Windows Vulkan | 7,780 | 46.6 | 1.000 | 31.14 | 35.99 | — | 100% | 79 |
+| 6 | Previous WSI | 3,655 | 21.9 | 6.332 | 57.84 | 62.42 | 59/3,654 | 66% | 70 |
+| 7 | Windows Vulkan | 7,787 | 46.6 | 1.005 | 30.98 | 36.03 | — | 100% | 79 |
+| 8 | Previous WSI | 3,570 | 21.3 | 6.319 | 58.36 | 61.38 | 57/3,569 | 64% | 70 |
+| 9 | Current WSI | 3,626 | 21.7 | 5.935 | 57.14 | 61.31 | 58/3,625 | 64% | 69 |
+
+The two versions used the same preview code, manifest and performance settings. Automatic reveal opened on scene 5 in all six Metal runs. The verifier read back the first two frames and then frames 65, 129 and so on. The previous build used the ARM64 engine, import bridge, Vulkan backend and Darwin implementation from the first experiment. The current build used the same three binaries as the [full Geekbench retest](Metal-Workloads.md#full-runs-with-the-updated-arm64-engine), [GoKart launcher run](Godot-Metal.md#launcher-confirmation) and final llama.cpp checks. The previous code was staged separately with the updated test harness. Both runs of each pair used the original guest. Each accepted 294 shader requests with no language fallback. No additional image export or capture was enabled.
+
+The earlier runtime's median score moved from 4,261 to 3,655 between experiments, and native Vulkan moved from 8,286 to 7,787. Clock, power and other system activity were uncontrolled. Compare versions within this second series only. Three samples cannot isolate the effects of individual code changes.
+
+Run `python -I -B tests/gravity_windows.py --runtimes` to verify the [second set of measurements](GravityMark-Runtimes.json), or add `--table` to print the rows above. To reconstruct it, follow the previous experiment with both Metal builds using `-Swapchain -SampleEvery 64`, omit `-RevealAt` and use the order shown here. Pass `--runtimes --collect` with nine verified directories, followed by the same installation and application flags. The collector checks that the two builds use different runtime fingerprints and the same Metal archive, that each automatic reveal agrees with its first sample time and that every timing report is distinct.
+
 ##### Verify the pixels presented by Vulkan
 
 In a separate instrumented run the guest made 4,177 distinct scene presentations. We paired 25 saved drawables with the **same** frames on the swapchain before desktop composition. No camera matching was involved. This tests the last display operation, including the 1920 × 1080 to 1691 × 951 filtered blit, independently of the guest's exposure. Do not include this pass in the timing comparison.

@@ -475,6 +475,41 @@ class WindowComparison(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'fields'):
             self.test.validate(self.doc)
 
+    def test_two_runtime_series(self):
+        import json
+        doc = json.loads(self.test.RUNTIMES.read_bytes())
+        results = self.test.summary(doc)
+        self.assertEqual(doc['guest']['previous'], self.doc['guest'])
+        self.assertEqual(doc['exeSha256'], self.doc['exeSha256'])
+        self.assertEqual(doc['preview'], self.doc['preview'])
+        self.assertFalse({r['timesSha256'] for r in self.rows} &
+                         {r['timesSha256'] for r in doc['runs']})
+        guide = self.test.PUBLIC.with_name('Launcher.md').read_text(encoding='utf-8')
+        self.assertEqual(guide.count('\n'.join(self.test.table(doc))), 1)
+        for name in ('current', 'previous'):
+            rows = [r for r in doc['runs'] if r['mode'] == name]
+            mode = results['modes'][name]
+            self.assertEqual(mode['score'], sorted(r['score'] for r in rows)[1])
+            self.assertEqual(mode['hostMs'], round(sorted(
+                r['postFirstHostNs'] / (r['presents'] - 1) for r in rows)[1] / 1e6, 3))
+        previous, current, native = (results['modes'][k]['score'] for k in ('previous', 'current', 'native'))
+        self.assertEqual(results['versusPreviousPercent'], round(100*(current/previous-1), 2))
+        self.assertEqual(results['gapPercent'], round(100*(1-current/native), 2))
+
+    def test_runtime_and_preview_evidence(self):
+        import json
+        doc = json.loads(self.test.RUNTIMES.read_bytes())
+        row = doc['runs'][0]
+        for key, value in (('revealAt', 2), ('firstObserved100us', row['firstObserved100us']+3000),
+                           ('mode', 'vulkan'), ('readbacks', row['presents']), ('firstObserved100us', True)):
+            doc['runs'][0] = dict(row, **{key: value})
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.test.validate(doc)
+        doc['runs'][0] = row
+        for guest in (doc['guest']['previous'], dict(doc['guest']['current'], metalManifestSha256='0'*64)):
+            with self.assertRaisesRegex(ValueError, 'distinct runtimes'):
+                self.test.validate(dict(doc, guest=dict(doc['guest'], current=guest)))
+
     def test_monitor_requires_uninterrupted_mains_power(self):
         entries = [dict(active=True, ac=1, saver=0, s=2*i, cpuBusy=7, gpuBusy=90, gpuMHz=2000,
                         tempC=67, watts=45) for i in range(84)]

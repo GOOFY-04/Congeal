@@ -1,7 +1,8 @@
-"""Recompute the nine interleaved GravityMark 1.89 controls without a GPU.
+"""Recompute interleaved GravityMark 1.89 controls without a GPU.
 
 Run with no arguments to check the public aggregate. Pass --collect with
 the private directories in measurement order to reconstruct that aggregate.
+Use --runtimes for the separate previous/current swapchain comparison.
 On a fresh machine use the individual launchers first to verify the original
 executables, libraries, binary fingerprints and scene captures.
 """
@@ -22,11 +23,14 @@ from gravitymark_result import (  # noqa: E402
 from native_gravitymark import DEVICE, inventory, verify as native_run  # noqa: E402
 
 PUBLIC = HERE.parent/'docs/GravityMark-Windows.json'
+RUNTIMES = PUBLIC.with_name('GravityMark-Runtimes.json')
 ORDER = ('native', 'gdi', 'vulkan', 'gdi', 'vulkan', 'native', 'vulkan', 'native', 'gdi')
+BUILD_ORDER = ('previous', 'current', 'native', 'current', 'native', 'previous', 'native', 'previous', 'current')
 CONFIG = dict(schema=1, application='GravityMark 1.89', width=1920, height=1080,
               asteroids=1000000, antialiasing='Temporal', device=DEVICE, windowed=True,
               nativeAPI='Vulkan', guestAPI='Metal', translatedBackend='Vulkan',
               sceneFiles=313, shaderRequests={'1.2': 4, '3.0': 290})
+BUILD_CONFIG = dict(CONFIG, schema=2, guestPreview='Vulkan', sampleEvery=64, autoReveal=True)
 IDENTITIES = ('engineSha256', 'backendSha256', 'nativeImportsSha256', 'metalManifestSha256')
 BASE = ('mode', 'score', 'fps', 'benchmarkSeconds', 'firstUs', 'p95Us', 'p99Us',
         'maxUs', 'atLeast250ms', 'atLeast1s', 'intervals', 'timesSha256')
@@ -34,6 +38,7 @@ EXTRA = ('presents', 'readbacks', 'postFirstCopyWaitNs', 'timedBatches',
          'postFirstGpuNs', 'postFirstHostNs', 'firstHostNs', 'firstGpuNs', 'firstBlockVisits',
          'draws', 'dispatches', 'executionSha256')
 MONITOR = ('samples', 'gpuMHz', 'gpuBusy', 'tempC', 'watts', 'cpuBusy')
+OPENING = ('firstObserved100us', 'revealAt')
 
 
 def sha(value):
@@ -53,16 +58,18 @@ def telemetry(obj, mode):
     return dict(samples=len(active), **{k: median(s[k] for s in active) for k in MONITOR[1:]})
 
 
-def collect(folders, install, app, monitors):
+def collect(folders, install, app, monitors, *, runtimes=False):
+    order = BUILD_ORDER if runtimes else ORDER
     exe = install/'bin/GravityMark.exe'
     check(inventory(install/'data.zip') == inventory(app/'Contents/data.zip'), 'scene assets differ')
     files = ('MacOS/GravityMark', 'MacOS/libTellusim_arm64.dylib', 'data.zip', 'browser.zip')
     input_hashes = {name: hashlib.sha256((app/'Contents'/name).read_bytes()).hexdigest() for name in files}
-    identifiers, rows, displays = set(), [], set()
+    identifiers, rows, displays = {}, [], set()
     if monitors is not None:
-        check(len(monitors) == len(ORDER) == len({p.resolve() for p in monitors}),
+        check(len(monitors) == len(order) == len({p.resolve() for p in monitors}),
               'expected one monitor file per run')
-    for i, (mode, folder) in enumerate(zip(ORDER, folders, strict=True)):
+    for i, (mode, folder) in enumerate(zip(order, folders, strict=True)):
+        path = 'vulkan' if mode in ('previous', 'current') else mode
         raw = (folder/'times.txt').read_bytes()
         timing = frame_times(raw)
         check(timing['passIndices'] == list(range(6)), 'need all six segments')
@@ -88,16 +95,27 @@ def collect(folders, install, app, monitors):
                   and w['mslRequests'] == w['acceptedLibraries'] == w['manifestHits'] == 294
                   and w['versionFallbacks'] == w['pipelineFailures'] == w['manifestMisses'] == 0,
                   'unexpected Metal execution')
-            identifiers.add(tuple(sha(e[key]) for key in IDENTITIES))
+            group = mode if runtimes else 'guest'
+            identity = {key: sha(e[key]) for key in IDENTITIES}
+            check(identifiers.setdefault(group, identity) == identity,
+                  'guest engine, backend, bridge or Metal archive changed')
             result = verified_metrics(s, messages, raw)
             work = scene_work(s)
             check(all(result[key] == s[key] for key in result)
-                  and s['windowFrames'] == work['scenePresents'] and s.get('windowRevealAt', 1) == 1
-                  and not {'referenceSha256', 'exportPresents', 'capturedScenes', 'windowAutoReveal'}.intersection(s)
-                  and (s.get('sampleEvery') == 64 if mode == 'vulkan' else 'sampleEvery' not in s)
+                  and s['windowFrames'] == work['scenePresents']
+                  and not {'referenceSha256', 'exportPresents', 'capturedScenes'}.intersection(s)
+                  and (s.get('sampleEvery') == 64 if path == 'vulkan' else 'sampleEvery' not in s)
                   and s['deferredCommands'] == s['windowFrames']-1,
                   'unexpected window settings or incomplete frames')
-            if mode == 'vulkan':
+            if runtimes:
+                start = s['milestones']['Starting 1920x1080 Metal Benchmark']
+                elapsed = s['scenePresentations'][0]['elapsedSeconds'] - start
+                check(s.get('windowAutoReveal') is True and start >= 0 and math.isfinite(elapsed),
+                      'expected automatic preview')
+                row.update(firstObserved100us=round(round(elapsed, 4)*10000), revealAt=s.get('windowRevealAt', 1))
+            else:
+                check('windowAutoReveal' not in s and s.get('windowRevealAt', 1) == 1, 'expected immediate preview')
+            if path == 'vulkan':
                 for frame in s['scenePresentations']:
                     window = frame['swapchain']
                     check(window['generation'] == 1 and window['mode'] == 'immediate',
@@ -119,34 +137,44 @@ def collect(folders, install, app, monitors):
                        draws=work['draws'], dispatches=work['dispatches'], executionSha256=s['executionSha256'])
         row.update((key, result[key]) for key in ('score', 'fps', 'benchmarkSeconds'))
         if monitors is not None:
-            row['monitor'] = telemetry(json.loads(monitors[i].read_bytes()), mode)
+            row['monitor'] = telemetry(json.loads(monitors[i].read_bytes()), path)
         rows.append(row)
-    check(len(identifiers) == 1, 'guest engine, backend, bridge or Metal archive changed')
     check(len(displays) == 1, 'swapchain dimensions changed')
     width, height = displays.pop()
-    return dict(config=CONFIG, preview=dict(width=width, height=height, mode='immediate'),
+    return dict(config=BUILD_CONFIG if runtimes else CONFIG, preview=dict(width=width, height=height, mode='immediate'),
                 exeSha256=hashlib.sha256(exe.read_bytes()).hexdigest(),
-                guest=dict(zip(IDENTITIES, identifiers.pop())), runs=rows)
+                guest=identifiers if runtimes else identifiers['guest'], runs=rows)
 
 
 def validate(doc):
-    check(set(doc) == {'config', 'preview', 'exeSha256', 'guest', 'runs'} and doc['config'] == CONFIG,
+    runtimes = doc.get('config') == BUILD_CONFIG
+    order = BUILD_ORDER if runtimes else ORDER
+    check(set(doc) == {'config', 'preview', 'exeSha256', 'guest', 'runs'} and (runtimes or doc['config'] == CONFIG),
           'unexpected comparison')
     display = doc['preview']
     check(set(display) == {'width', 'height', 'mode'} and display['mode'] == 'immediate'
           and all(type(display[k]) is int and display[k] > 0 for k in ('width', 'height')),
           'bad swapchain metadata')
     sha(doc['exeSha256'])
-    check(set(doc['guest']) == set(IDENTITIES), 'missing guest build identities')
-    for value in doc['guest'].values():
-        sha(value)
+    groups = doc['guest']
+    if runtimes:
+        check(set(groups) == {'previous', 'current'}, 'expected two guest runtimes')
+    for guest in (groups.values() if runtimes else [groups]):
+        check(set(guest) == set(IDENTITIES), 'missing guest build identities')
+        for value in guest.values():
+            sha(value)
+    if runtimes:
+        check(groups['previous'] != groups['current'] and
+              groups['previous']['metalManifestSha256'] == groups['current']['metalManifestSha256'],
+              'need distinct runtimes using the same Metal archive')
     rows = doc['runs']
-    check([r['mode'] for r in rows] == list(ORDER), 'need three rotated blocks')
+    check([r['mode'] for r in rows] == list(order), 'need three rotated blocks')
     times, executions = set(), set()
     monitor = {'monitor'} if 'monitor' in rows[0] else set()
     for row in rows:
         native = row['mode'] == 'native'
-        check(set(row) == set(BASE).union(monitor, [] if native else EXTRA), 'wrong run fields')
+        extra = () if native else (EXTRA+OPENING if runtimes else EXTRA)
+        check(set(row) == set(BASE).union(monitor, extra), 'wrong run fields')
         times.add(sha(row['timesSha256']))
         for key in set(row) - {'mode', 'timesSha256', 'executionSha256', 'monitor', 'fps', 'benchmarkSeconds'}:
             lower = 0 if key in ('atLeast250ms', 'atLeast1s') else 1
@@ -171,7 +199,12 @@ def validate(doc):
             check(row['postFirstCopyWaitNs'] <= row['benchmarkSeconds']*1e9
                   and row['firstHostNs'] < (row['firstUs']+100000)*1000
                   and row['firstGpuNs'] < (row['firstUs']+100000)*1000, 'impossible host or GPU timing')
-            stride = 64 if row['mode'] == 'vulkan' else 1
+            if runtimes:
+                observed = row['firstObserved100us']
+                expected = 5 if observed >= 40000 else 1
+                check(abs(observed*100 - row['firstUs']) <= 250000 and row['revealAt'] == expected <= n,
+                      'invalid automatic preview time or scene')
+            stride = 1 if row['mode'] == 'gdi' else 64
             check(row['readbacks'] == sum(needs_pixels(i, stride) for i in range(1, n+1)),
                   'wrong readback count')
         if monitor:
@@ -187,7 +220,8 @@ def summary(doc):
     validate(doc)
     rows = doc['runs']
     modes = {}
-    for mode in ORDER[:3]:
+    runtimes = doc['config'] == BUILD_CONFIG
+    for mode in (BUILD_ORDER if runtimes else ORDER)[:3]:
         group = [r for r in rows if r['mode'] == mode]
         item = dict(scores=[r['score'] for r in group])
         for key in ('score', 'fps', 'p95Us', 'p99Us', 'firstUs'):
@@ -197,6 +231,14 @@ def summary(doc):
                         readbacks=sum(r['readbacks'] for r in group),
                         copyWaitSeconds=round(median(r['postFirstCopyWaitNs'] for r in group)/1e9, 4))
         modes[mode] = item
+    if runtimes:
+        previous, current, native = (modes[k] for k in BUILD_ORDER[:3])
+        for mode in ('previous', 'current'):
+            group = [r for r in rows if r['mode'] == mode]
+            for label, key in [('hostMs', 'postFirstHostNs'), ('gpuMs', 'postFirstGpuNs')]:
+                modes[mode][label] = round(median(r[key]/r['intervals']/1e6 for r in group), 3)
+        return dict(modes=modes, gapPercent=round(100*(1-current['score']/native['score']), 2),
+                    versusPreviousPercent=round(100*(current['score']/previous['score']-1), 2))
     native, gdi, vulkan = (modes[k] for k in ORDER[:3])
     return dict(modes=modes, gapPercent=round(100*(1-vulkan['score']/native['score']), 2),
                 versusGdiPercent=round(100*(vulkan['score']/gdi['score']-1), 2),
@@ -206,7 +248,8 @@ def summary(doc):
 def table(doc):
     """One printable row per observation, in execution order."""
     validate(doc)
-    names = dict(native='Windows Vulkan', gdi='Metal + GDI', vulkan='Metal + Vulkan WSI')
+    names = dict(native='Windows Vulkan', gdi='Metal + GDI', vulkan='Metal + Vulkan WSI',
+                 previous='Previous WSI', current='Current WSI')
     for i, row in enumerate(doc['runs']):
         values = [str(i+1), names[row['mode']], f"{row['score']:,}", f"{row['fps']:.1f}",
                   f"{row['firstUs']/1e6:.3f}", f"{row['p95Us']/1000:.2f}", f"{row['p99Us']/1000:.2f}"]
@@ -227,16 +270,18 @@ def main():
     parser.add_argument('--install', type=Path)
     parser.add_argument('--app', type=Path)
     parser.add_argument('--save', type=Path)
+    parser.add_argument('--runtimes', action='store_true', help='compare two swapchain runtimes with native Vulkan')
     parser.add_argument('--table', action='store_true', help='print Markdown rows instead of JSON')
     args = parser.parse_args()
     if args.collect:
         if not args.app or not args.install:
             parser.error('supply --install and --app for private runs')
-        doc = collect(args.collect, args.install, args.app, args.monitors)
+        doc = collect(args.collect, args.install, args.app, args.monitors, runtimes=args.runtimes)
     else:
         if any((args.app, args.install, args.monitors, args.save)):
             parser.error('these flags require --collect')
-        doc = json.loads(PUBLIC.read_bytes())
+        doc = json.loads((RUNTIMES if args.runtimes else PUBLIC).read_bytes())
+    check(doc['config'] == (BUILD_CONFIG if args.runtimes else CONFIG), 'different experiment requested')
     result = summary(doc)
     if args.save:
         with args.save.open('x', encoding='utf-8', newline='\n') as f:
