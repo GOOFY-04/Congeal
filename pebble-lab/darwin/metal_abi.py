@@ -1425,7 +1425,7 @@ class MetalABI:
         records = state['records']
         require(len(records) < 65536, 'too many blit records')
         if op == 'endEncoding':
-            require(not state.get('encoderDebugDepth'), 'unclosed blit debug group')
+            vm.encoder.finish_debug_groups(state, 'blit')
             records.append(Record(op=4))
             state['encoder'] = 0
             return 0

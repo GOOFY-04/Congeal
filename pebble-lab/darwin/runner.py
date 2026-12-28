@@ -157,6 +157,8 @@ def counters(vm):
         dispatchQueueJobs=system.queues.completed, pendingDispatchJobs=system.queues.pending,
         dispatchApplyIterations=system.queues.iterations,
         debugGroups=enc.debug_groups, debugSignposts=enc.debug_signposts, peakDebugDepth=enc.debug_peak,
+        **(dict(unmatchedDebugPops=enc.unmatched_debug_pops, unclosedDebugGroups=enc.unclosed_debug_groups)
+           if enc.relaxed_debug_groups else {}),
         gpuNanoseconds=enc.gpu_nanoseconds, gpuTimedBatches=enc.gpu_timed_batches,
         backendSeconds=round(enc.backend_seconds, 6), longestBatchSeconds=round(enc.longest_batch_seconds, 6),
         sleepSeconds=round(system.threads.sleep_seconds, 6),
@@ -496,6 +498,7 @@ class Launcher:
                             frameworks=True, gpu=options.gpu, backend=options.backend, timeout=options.timeout,
                             deadline=self.deadline, msl_ceiling=0x20003 if options.msl23 else None,
                             retry=options.retry_optimization)
+            vm.encoder.relaxed_debug_groups = getattr(options, 'relaxed_debug_groups', False)
             vm.manifest_cache = self.manifest_cache
             vm.msl_capture = self.msl_capture
             vm.pipeline.cache_capacity = options.compute_cache_size
@@ -943,6 +946,8 @@ def parser():
                            help='opt in to a partial family after Vulkan checks (Apple 1/4, Mac 2 graphics or Metal 3 '
                                 'SIMD32 compute selection only, no BF16 or matrix support)')
             c.add_argument('--msl23', action='store_true', help='opt in to an MSL 2.3 language ceiling')
+            c.add_argument('--relaxed-debug-groups', action='store_true',
+                           help='count unmatched Metal debug markers instead of stopping at a nesting error')
             c.add_argument('--swapchain', action='store_true',
                            help='present one app-driven CAMetalLayer via Win32 Vulkan, read only requested frames')
             c.add_argument('--stop-after-present', type=int, default=0, metavar='COUNT',

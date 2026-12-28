@@ -140,6 +140,8 @@ class EncoderABI:
         self.fence_count = self.fence_updates = self.fence_waits = 0
         self.event_signals = self.event_waits = self.event_count = 0
         self.debug_groups = self.debug_signposts = self.debug_peak = 0
+        self.relaxed_debug_groups = False
+        self.unmatched_debug_pops = self.unclosed_debug_groups = 0
         self.frame = None
         self.last_view = 0
         self.presented = 0
@@ -424,12 +426,23 @@ class EncoderABI:
         self.vm.objc.owned_arrays[encoder] = (self.vm.ref(cmd, 1),)
         return encoder
 
+    def finish_debug_groups(self, state, kind):
+        key = 'commandDebugDepth' if kind == 'command' else 'encoderDebugDepth'
+        depth = state.get(key, 0)
+        if depth:
+            require(self.relaxed_debug_groups, f'unclosed {kind} debug group')
+            self.unclosed_debug_groups += depth
+            state[key] = 0
+
     def debug_marker(self, state, op, args, encoder=True):
         """Keep command and encoder nesting separate. Never log guest strings."""
         require(not state['status'], 'debug marker on submitted command buffer')
         key = 'encoderDebugDepth' if encoder else 'commandDebugDepth'
         depth = state.get(key, 0)
         if op == 'popDebugGroup':
+            if not depth and self.relaxed_debug_groups:
+                self.unmatched_debug_pops += 1
+                return 0
             require(depth, 'empty Metal debug group stack')
             state[key] = depth - 1
             return 0
@@ -1235,7 +1248,7 @@ class EncoderABI:
         require(not getattr(vm, 'pending_graphics', None), 'previous command still scheduled')
         # A command buffer may carry completion handlers and no encoders.
         require(not state['status'] and not state['encoder'], 'invalid render commit')
-        require(not state.get('commandDebugDepth'), 'unclosed command debug group')
+        self.finish_debug_groups(state, 'command')
         # A later write cannot overtake a pending blit on the same logical
         # queue. Drain before any other queue, including recycled guest IDs.
         if self._presenting is not None and (self._present_queue is None or
@@ -1578,7 +1591,7 @@ class EncoderABI:
             if op in ENCODER_MARKERS:
                 return self.debug_marker(state, op, args)
             if op == 'endEncoding':
-                require(not state.get('encoderDebugDepth'), 'unclosed encoder debug group')
+                self.finish_debug_groups(state, 'encoder')
             if op in BINDING_RANGES:
                 return self._range(value, state, op, args, kind == COMPUTE)
             if kind==COMPUTE:return self._compute(value,state,op,args)

@@ -2734,6 +2734,30 @@ class BindingRangeTests(unittest.TestCase):
         self.enc._cancel(10)
         self.assertEqual(self.refs, [(4, 1), (4, -1)])
 
+    def test_relaxed_debug_markers_report_imbalance_without_leaking_scope(self):
+        self.state['status'] = 0
+        self.enc.vm.objects[10] = ('MTLCommandBuffer', self.state, 1)
+        self.enc.vm.objects[20] = ('MTLRenderCommandEncoder', 10, 1)
+        self.enc.relaxed_debug_groups = True
+        send = self.enc.send
+        send(10, 'pushDebugGroup:', (4,))
+        send(20, 'popDebugGroup', ())
+        send(20, 'pushDebugGroup:', (4,))
+        send(20, 'pushDebugGroup:', (4,))
+        self.enc.finish_debug_groups(self.state, 'encoder')
+        self.assertEqual(self.state['encoderDebugDepth'], 0)
+        self.assertEqual(self.state['commandDebugDepth'], 1)
+        self.enc.finish_debug_groups(self.state, 'command')
+        send(10, 'popDebugGroup', ())
+        self.assertEqual((self.enc.unmatched_debug_pops, self.enc.unclosed_debug_groups), (2, 3))
+        self.assertEqual(self.state['records'], [])
+        self.state['encoderDebugDepth'] = 256
+        with self.assertRaisesRegex(ValueError, 'nested'):
+            send(20, 'pushDebugGroup:', (4,))
+        self.state['status'] = 4
+        with self.assertRaisesRegex(ValueError, 'submitted'):
+            send(10, 'popDebugGroup', ())
+
     def test_debug_groups_are_scoped_bounded_and_not_render_records(self):
         self.state['status'] = 0
         self.enc.vm.objects[10] = ('MTLCommandBuffer', self.state, 1)
