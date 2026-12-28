@@ -1562,6 +1562,39 @@ python -I -B tests/gravity_windows.py --collect @dirs --app $options.App --insta
 
 The last command checks scene archives, result text, timing, counter deltas, readback cadence and consistent binary identities. Its default output omits the optional machine telemetry. The published build used High QoS, performance cores and native imports throughout the Metal tests.
 
+##### Verify the pixels presented by Vulkan
+
+In a separate instrumented run the guest made 4,177 distinct scene presentations. We paired 25 saved drawables with the **same** frames on the swapchain before desktop composition. No camera matching was involved. This tests the last display operation, including the 1920 × 1080 to 1691 × 951 filtered blit, independently of the guest's exposure. Do not include this pass in the timing comparison.
+
+With the Vulkan SDK screenshot layer installed, use fresh directories and the same benchmark options as above. The screenshot layer numbers scenes from zero. Keep all PNG and PPM files private.
+
+```powershell
+$options.Save = 'target/present-drawables'
+$shots = New-Item -ItemType Directory -Path 'target/present-surface'
+$frames = 1,2,3,4,5,6,7,8,12,20,32,64,128,256,512,800,1024,1280,1550,1800,2050,2300,2560,2870,3050
+$preview = @{Swapchain=$true; SampleEvery=1; RevealAt=5; CaptureAt=$frames}
+$vars = 'VK_INSTANCE_LAYERS','VK_LAYER_PATH','VK_SCREENSHOT_DIR','VK_SCREENSHOT_FRAMES'
+$was = @{}
+foreach ($v in $vars) { $was[$v] = [Environment]::GetEnvironmentVariable($v, 'Process') }
+try {
+    $env:VK_INSTANCE_LAYERS = 'VK_LAYER_LUNARG_screenshot'
+    $env:VK_LAYER_PATH = Join-Path $env:VK_SDK_PATH 'Bin'
+    $env:VK_SCREENSHOT_DIR = $shots.FullName + '/'
+    $env:VK_SCREENSHOT_FRAMES = ($frames | ForEach-Object { $_ - 1 }) -join ','
+    .\run-gravitymark.ps1 @options @preview
+    if ($LASTEXITCODE) { throw 'Capture failed' }
+} finally {
+    foreach ($v in $vars) { [Environment]::SetEnvironmentVariable($v, $was[$v], 'Process') }
+}
+.\run-gravitymark.ps1 @options @preview -VerifyOnly
+if ($LASTEXITCODE) { throw 'Drawable verification failed' }
+python -I -B tests/gravity_present.py $options.Save $shots.FullName --check-bgra8
+```
+
+The [comparison](../tests/gravity_present.py) checks drawable hashes, ordinals, sizes and capture coverage. It reconstructs the letterboxed image using double-precision bilinear sampling at pixel centers. The mean absolute difference was 0.02607 on an 8-bit scale. Only 24 of 120,610,575 RGB samples differed by more than one level, with a maximum difference of two. Across the 25 pairs, the near-white fraction in the interior changed by −0.00582 to 0 percentage points. The opening highlight spike was already present in the source drawable.
+
+`--check-bgra8` rejects any frame outside the observed RTX regression envelope for BGRA8Unorm (peak error 2, mean absolute error 0.05, absolute near-white change 0.01 percentage points). Omit the switch to measure other implementations or sRGB filtering. These are local checks, not Vulkan conformance criteria or measurements of a monitor's color output.
+
 ##### Compare the final image
 
 Add `-ReferenceImage` to a fresh `-Benchmark` run and again to `-VerifyOnly`. This requests the application's own 1920 × 1080 PNG via `-image`. The launcher keeps the guest file in memory and saves only that file as `reference.png` in the private results directory. It records the one extra presentation after timing separately. With the original manifest this path makes 316 requests for 244 sources, including the 22 additional MSL 3.0 requests used at export. The ordinary run still requires exactly 294 requests.
