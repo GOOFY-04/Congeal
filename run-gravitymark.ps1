@@ -20,6 +20,8 @@ param(
     [switch]$NativeImports,
     [switch]$NativePixelStats,
     [switch]$ParallelValidation,
+    [switch]$ParallelReadback,
+    [switch]$OverlapPresent,
     [switch]$HighQoS,
     [switch]$PreferPerformanceCores,
     [switch]$ProfileBlocks,
@@ -37,7 +39,8 @@ try {
     }
     $general = $Save -or $MetalManifest -or $ManifestSha256 -or $CaptureMsl -or $VerifyOnly -or
         $CheckPublished -or $NativeImports -or $NativePixelStats -or $ParallelValidation -or $HighQoS -or $PreferPerformanceCores -or $Engine -or
-        $Backend -or $NativeBridge -or $ProfileBlocks -or $PSBoundParameters.ContainsKey('Gpu')
+        $Backend -or $NativeBridge -or $ProfileBlocks -or $ParallelReadback -or $OverlapPresent -or
+        $PSBoundParameters.ContainsKey('Gpu')
     if ($general) {
         if (!$Benchmark -or !$Save -or $RetryOptimization -or $PSBoundParameters.ContainsKey('SceneLimit')) {
             throw 'Use -Benchmark -Save DIR for the general launcher. Omit -RetryOptimization and -SceneLimit.'
@@ -67,6 +70,8 @@ try {
         if ($NativeImports) { $flags += '--native-imports' }
         if ($NativePixelStats) { $flags += '--native-pixel-stats' }
         if ($ParallelValidation) { $flags += '--parallel-validation' }
+        if ($ParallelReadback) { $flags += '--parallel-readback' }
+        if ($OverlapPresent) { $flags += '--overlap-present' }
         if ($HighQoS) { $flags += '--high-qos' }
         if ($PreferPerformanceCores) { $flags += '--prefer-performance-cores' }
         if ($ProfileBlocks) { $flags += '--profile-blocks' }

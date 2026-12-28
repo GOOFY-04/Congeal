@@ -543,6 +543,19 @@ class Threads:
             if self.vm.exit_status is not None:
                 return
             pc = uc.reg_read(LR if self.yielded else PC)
+            pending = getattr(self.vm, 'pending_graphics', None)
+            if pending is not None:
+                require(t is self.main and not self.yielded,
+                        'cannot suspend a scheduled graphics handler')
+                # Complete on the submitting thread before switching to
+                # another guest or returning from main. A timer can stop
+                # between imports, so resume the exact interrupted PC.
+                if t.metal_stack:
+                    require(pc != stop, 'unfinished scheduled graphics handler')
+                    continue
+                if pending.interrupt('', pc):
+                    pc = uc.reg_read(PC)
+                    continue
             if not self.yielded and pc == stop:
                 if t is self.main:
                     return

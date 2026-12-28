@@ -38,6 +38,7 @@ U=ct.c_uint32
 
 class Darwin:
     native_resource_type = None
+    pending_graphics = None
 
     def __init__(self,path,*,diagnostic=False,frameworks=None,libraries=(),extension=None,
                  runtime_compilation=False,msl_ceiling=None,heap_limit=None,allocation_limit=64<<20,
@@ -871,6 +872,10 @@ class Darwin:
             if err:raise u.UcError(err)
             pc=self._gate_reg.value
         else:pc=uc.reg_read(PC)
+        if self.pending_graphics is not None and no == 2:
+            name = self.imports.get(pc-4, '')[1:]
+            if self.pending_graphics.interrupt(name, pc-4):
+                return
         if self.timed_slices and no==2 and pc-4 in self.imports:
             self._service(uc,pc-4,4,user)
             # Stop at a completed trap (or the callback's redirected PC).

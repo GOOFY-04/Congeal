@@ -21,6 +21,28 @@ def check(condition, message):
 
 
 WORKER_TIMES = ('validationWorkerFrames', 'validationWorkerCpuNanoseconds', 'validationWaitNanoseconds')
+READBACK_TIMES = ('readbackWorkerFrames', 'readbackWorkerNanoseconds', 'readbackWaitNanoseconds')
+DEFERRED_TIMES = ('deferredCommands', 'deferredNanoseconds', 'deferredWaitNanoseconds')
+
+
+def readback_times(counts, frames, seconds, required=False, overlap=False):
+    """All presentations after the synchronous first must have been joined."""
+    overlap = overlap or any(k in counts for k in DEFERRED_TIMES)
+    if not required and not overlap and not any(k in counts for k in READBACK_TIMES):
+        return {}
+    values = [counts.get(k) for k in READBACK_TIMES]
+    check(all(type(v) is int and v >= 0 for v in values) and values[0] == frames - 1
+          and max(values[1:]) < (seconds + 1)*1e9
+          and (min(values[1:]) > 0 if values[0] else not any(values[1:])),
+          'invalid parallel readback')
+    result = dict(zip(READBACK_TIMES, values))
+    if overlap:
+        deferred = [counts.get(k) for k in DEFERRED_TIMES]
+        check(all(type(v) is int and v >= 0 for v in deferred)
+              and 0 < deferred[0] <= values[0] and min(deferred[1:]) > 0
+              and sum(deferred[1:]) < (seconds+1)*1e9, 'invalid scheduled presentation timing')
+        result.update(zip(DEFERRED_TIMES, deferred))
+    return result
 
 
 def worker_times(counts, frames, native, seconds, required=False):
@@ -163,6 +185,14 @@ def measured(row):
         check(isinstance(row['pixelStatsSha256'], str) and re.fullmatch('[0-9a-f]{64}', row['pixelStatsSha256']),
               'invalid pixel statistics digest')
     worker_times(counts, counts['scenePresents'], 'pixelStatsSha256' in row, row['benchmarkSeconds'])
+    if readback_times(counts, counts['scenePresents'], row['benchmarkSeconds']):
+        check(counts['readbackWaitNanoseconds'] <=
+              counts['drawableReadbackNanoseconds'] - counts['firstFrameDrawableReadbackNanoseconds'],
+              'invalid drawable readback wait')
+        if 'deferredCommands' in counts:
+            check(counts['deferredWaitNanoseconds'] <=
+                  counts['waitNanoseconds'] - counts['firstFrameWaitNanoseconds'],
+                  'invalid scheduled command wait')
     if ('pixelStatsSha256' in row or 'validationNanoseconds' in counts or
             'firstFrameValidationNanoseconds' in counts):
         check(0 < counts.get('firstFrameValidationNanoseconds', 0) <= counts.get('validationNanoseconds', 0)

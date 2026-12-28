@@ -8,6 +8,7 @@ import hashlib
 import operator
 import posixpath
 import struct
+import time
 from array import array
 from collections.abc import Sequence
 from contextlib import ExitStack
@@ -125,6 +126,17 @@ def commit_for_wait(lib, cmd):
     # on the launch thread after the explicit wait as before.
     commit = getattr(lib, 'rm_commit_unobserved', None)
     return commit(cmd) if commit is not None else lib.rm_commit(cmd, _completed, None)
+
+
+def _copy_download(metal, lib, cmd, dst, n, row, pitch):
+    """Use native handles only. Guest objects stay on the translated thread."""
+    started = time.perf_counter_ns()
+    metal.checked(lib.rm_wait(cmd, False))
+    require(lib.rm_status(cmd) == 4, 'GPU download failed')
+    raw = ct.string_at(metal.checked(lib.rm_contents(dst)), n)
+    if pitch != row:
+        raw = b''.join(raw[i:i+row] for i in range(0, n, pitch))
+    return raw, time.perf_counter_ns() - started
 
 
 class Record(ct.Structure):
@@ -445,6 +457,7 @@ class MetalABI:
         self.uploads = []
         self.blit_status = None
         self._readback = None
+        self._transfer = None
 
     def _bind(self):
         if self.lib is not None:
@@ -522,6 +535,8 @@ class MetalABI:
             fn.restype, fn.argtypes = result, args
 
     def close(self):
+        if self._transfer is not None:
+            self.finish_download()
         self._release_readback()
         # Release views before their parent textures, including nested views.
         for ptr in reversed(tuple(self.textures)):
@@ -972,6 +987,8 @@ class MetalABI:
     def _region(self, texture, region, level, address, pitch, write, layer=0, image_pitch=0):
         # MTLRegion is a six-word aggregate passed indirectly on Darwin ARM64.
         vm = self.vm
+        if self._transfer is not None:
+            vm.encoder.finish_present()
         desc = vm.handle(texture, 'MTLTexture')
         require(texture in self.textures, 'unknown Metal texture')
         require(desc['storageMode'] in (0, 1), 'private texture needs a blit')
@@ -1048,7 +1065,7 @@ class MetalABI:
         row,_,_=layout(desc['pixelFormat'],w,h)
         return self._region(texture, (0, 0, 0, w, h, 1), 0, 0, row, False, layer)
 
-    def blit_readback(self, texture, layer=0, *, reuse=False):
+    def blit_readback(self, texture, layer=0, *, reuse=False, executor=None):
         """A host verification transfer, independent of the guest's replaceRegion."""
         vm = self.vm
         desc = vm.handle(texture, 'MTLTexture')
@@ -1064,9 +1081,12 @@ class MetalABI:
             r.args[:6] = (0, pitch, n, w, h, 1)
             r.args[10] = layer
 
-        raw = self._download(device, n, encode, drawable=desc['device'] if reuse else None)
+        raw = self._download(device, n, encode, drawable=desc['device'] if reuse else None,
+                             row=row, pitch=pitch, executor=executor)
+        if executor is not None:
+            return None
         vm.trace.append('GPU texture download completed %dx%d' % (w, h))
-        return raw if pitch == row else b''.join(raw[i:i+row] for i in range(0, n, pitch))
+        return raw
 
     def blit_buffer(self, buffer, offset, size):
         """Verify a bounded slice by copying it through a GPU blit encoder."""
@@ -1086,8 +1106,25 @@ class MetalABI:
         if current is not None:
             current[-1].close()
 
-    def _download(self, device, n, encode, *, drawable=None):
+    def finish_download(self):
+        """Join the private transfer before recycling its storage or handles."""
+        future, cmd, cache, slot = self._transfer
+        self._transfer = None
+        with slot[-1] as resources:
+            try:
+                raw, elapsed = future.result()
+            finally:
+                self.vm.metal.destroy(cmd)
+            if cache:
+                self._readback = (*slot[:3], resources.pop_all())
+            self.blit_status = 4
+            return raw, elapsed
+
+    def _download(self, device, n, encode, *, drawable=None, row=0, pitch=0, executor=None):
         vm, lib = self.vm, self.lib
+        if getattr(self, '_transfer', None) is not None:
+            vm.encoder.finish_present()
+        require(executor is None or drawable is not None, 'only a drawable may use deferred readback')
         self.blit_status = None
         # Keep one same-size host transfer slot for regularly presented
         # drawables. The queue and destination own their device context.
@@ -1108,20 +1145,33 @@ class MetalABI:
                 cleanup.callback(vm.metal.destroy, queue)
                 dst = vm.metal.checked(lib.rm_buffer(device, n, 0, None))
                 cleanup.callback(vm.metal.destroy, dst)
-            # Guest command buffers cannot reference this private staging
-            # buffer. Wait and copy into immutable bytes before reusing it.
+            # Submit here to order the blit after rendering. The guest has no
+            # references to the private buffer, queue or command. The slot
+            # remains unavailable until the worker has copied immutable bytes.
             records = (Record * 3)()
             records[0].op, records[2].op = 1, 4
             encode(records[1], dst)
             cmd = vm.metal.checked(lib.rm_record(queue, records, len(records)))
             try:
                 vm.metal.checked(commit_for_wait(lib, cmd))
-                vm.metal.checked(lib.rm_wait(cmd, False))
-                self.blit_status = lib.rm_status(cmd)
-                require(self.blit_status == 4, 'GPU download failed')
-                raw = ct.string_at(vm.metal.checked(lib.rm_contents(dst)), n)
+                args = (vm.metal, lib, cmd, dst, n, row, pitch)
+                if executor is not None:
+                    try:
+                        # The runtime has one physical queue. Require the blit
+                        # to reach vkQueueSubmit before another commit can
+                        # enqueue a write to the same drawable.
+                        vm.metal.checked(lib.rm_wait(cmd, True))
+                        task = executor.submit(_copy_download, *args)
+                    except BaseException:
+                        vm.metal.checked(lib.rm_wait(cmd, False))
+                        raise
+                    self._transfer = task, cmd, cache, (key, queue, dst, cleanup.pop_all())
+                    return None
+                raw, _ = _copy_download(*args)
+                self.blit_status = 4
             finally:
-                vm.metal.destroy(cmd)
+                if getattr(self, '_transfer', None) is None:
+                    vm.metal.destroy(cmd)
             if cache:
                 self._readback = key, queue, dst, cleanup.pop_all()
             return raw

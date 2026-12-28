@@ -1,0 +1,235 @@
+"""Exercise GPU lifetimes and ARM64 callback continuations with a controlled backend."""
+from concurrent.futures import ThreadPoolExecutor
+import ctypes as ct
+import struct
+from threading import Event, get_ident
+from types import SimpleNamespace
+import unittest
+
+from guest_render import CODE, COMMAND, PIPELINE, RETURN, fixture, invoke
+from blocks_abi import Blocks
+from command_queue import Queue
+from metal_abi import MetalABI, Record
+from pending_graphics import eligible
+from runtime import PC, SP
+
+
+class Readback(unittest.TestCase):
+    def test_private_staging_lifetime_padding_and_failure(self):
+        owner = get_ident()
+        entered, release = Event(), Event()
+        log, destroyed, issued = [], [], []
+        data = ct.create_string_buffer(b'ab12cd34')
+
+        def make(*args):
+            self.assertEqual(get_ident(), owner)
+            issued.append(len(issued) + 1)
+            return issued[-1]
+
+        def wait(cmd, scheduled):
+            log.append((cmd, scheduled, get_ident() == owner))
+            if not scheduled:
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return True
+
+        def encode(r, dst):
+            r.op, r.b = 9, dst
+
+        abi = MetalABI.__new__(MetalABI)
+        abi._readback = abi._transfer = None
+        abi.vm = SimpleNamespace(metal=SimpleNamespace(checked=lambda h: h, destroy=destroyed.append))
+        abi.lib = SimpleNamespace(rm_object=make, rm_buffer=make, rm_record=make, rm_wait=wait,
+                                  rm_commit_unobserved=lambda cmd: True, rm_status=lambda cmd: 4,
+                                  rm_contents=lambda dst: ct.addressof(data))
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            def submit():
+                return abi._download(70, 8, encode, drawable=1, row=2, pitch=4, executor=worker)
+            try:
+                self.assertIsNone(submit())
+                self.assertTrue(entered.wait(5))
+                self.assertIsNone(abi._readback)
+                self.assertIsNone(abi.blit_status)
+                self.assertFalse(destroyed)
+                self.assertEqual(log, [(3, True, True), (3, False, False)])
+            finally:
+                release.set()
+            first, elapsed = abi.finish_download()
+            self.assertGreater(elapsed, 0)
+            self.assertEqual(abi.blit_status, 4)
+            self.assertEqual(destroyed, [3])
+            data[0] = b'X'
+            submit()
+            self.assertEqual(abi.finish_download()[0], b'Xbcd')
+            self.assertEqual(first, b'abcd')
+            self.assertEqual(destroyed, [3, 4])
+            abi.lib.rm_status = lambda cmd: 5
+            submit()
+            with self.assertRaisesRegex(ValueError, 'GPU download failed'):
+                abi.finish_download()
+            self.assertIsNone(abi._readback)
+            self.assertIsNone(abi._transfer)
+            self.assertIsNone(abi.blit_status)
+            self.assertCountEqual(issued, destroyed)
+        with self.assertRaisesRegex(RuntimeError, 'shutdown'):
+            submit()
+        self.assertCountEqual(issued, destroyed)
+
+
+COMMIT, STATUS, WAIT, CONTENTS, ENCODE = range(300, 305)
+CALLBACK, COMPLETE = 0x1000, 0x1040
+QUEUE = 501
+
+
+def prepared(native):
+    vm, state = fixture(native)
+    # The callback stores both the command and its stack position. Clobber
+    # caller-saved registers deliberately before returning via the trampoline.
+    vm.code(352, 0x910003E2, 0xA9000801, 0xD28005A0, 0xD28005A1, 0xD65F03C0)
+    vm.uc.mem_map(0x1000, 4096, 3)
+    vm.uc.mem_map(vm.scheduler.main.stack, 4096, 3)
+    vm.uc.reg_write(SP, vm.scheduler.main.stack + 4096)
+    vm.objc._selector_names.update({
+        COMMIT: 'commit', STATUS: 'status', WAIT: 'waitUntilCompleted',
+        CONTENTS: 'contents', ENCODE: 'computeCommandEncoder'})
+    state.update(commandQueue=QUEUE, status=0, encoder=0, targets={201}, present=0,
+                 records=[Record(op=3), Record(op=4)], draws=[1],
+                 scheduled=[CALLBACK], completed=[COMPLETE])
+    vm.objects[1] = ['MTLDevice', 10, 1]
+    vm.objects[QUEUE] = ['MTLCommandQueue', 1, 1]
+    vm.encoder.queues.queues[QUEUE] = Queue(64, handle=21, active=1)
+    vm.encoder.queues.commands[COMMAND] = QUEUE
+    vm.encoder.readback_executor = object()
+    vm.encoder.overlap_present = True
+    vm.trace = []
+    log = []
+    def wait(cmd, scheduled):
+        log.append(('scheduled' if scheduled else 'completed', cmd))
+        return True
+    cb = Blocks(vm)
+    cb.next_handler = vm.stubs['_probe']
+    # Use an existing synthetic import as the Metal callback return stub.
+    cb._release = lambda block: log.append(('release', block)) or 0
+    vm.callbacks = cb
+    vm.scheduler.main.metal_stack = cb.metal_stack
+    vm.abi.get = lambda p: CODE + 352
+    orig = vm.service
+    def service(name, *args):
+        if name == 'probe':
+            return cb._advance()
+        return orig(name, *args)
+    vm.service = service
+    vm.metal_abi.buffer_textures = {}
+    vm.metal_abi.pending_uploads = lambda active: ([], [])
+    vm.metal_abi.command_times = None
+    vm.metal_abi.synchronized_buffers = vm.metal_abi.downloaded_bytes = 0
+    vm.metal_abi.lib = SimpleNamespace(
+        rm_record=lambda *args: 17, rm_commit_unobserved=lambda cmd: True, rm_wait=wait,
+        rm_status=lambda cmd: 4 if ('completed', cmd) in log else 3)
+    vm.metal = SimpleNamespace(checked=lambda v: v, destroy=lambda h: log.append(('drop', h)))
+    vm.encoder.on_complete = lambda item: log.append(('notify', item['status']))
+    return vm, state, log
+
+
+class Scheduled(unittest.TestCase):
+    def test_callbacks_resume_once_and_preserve_the_red_zone(self):
+        for native in (False, True):
+            with self.subTest(native=native):
+                vm, state, log = prepared(native)
+                stack = vm.uc.reg_read(SP)
+                vm.uc.mem_write(stack-128, b'Z'*128)
+                result = invoke(vm, ((COMMIT,), (STATUS,), (WAIT,)),
+                                receivers=(COMMAND,)*3)
+                self.assertEqual(result, 4)
+                self.assertEqual(vm.uc.reg_read(PC), RETURN)
+                self.assertEqual(vm.uc.reg_read(SP), stack)
+                self.assertEqual(vm.uc.mem_read(stack-128, 128), b'Z'*128)
+                self.assertEqual(struct.unpack('<QQ', vm.uc.mem_read(CALLBACK, 16)), (COMMAND, stack))
+                self.assertEqual(struct.unpack('<QQ', vm.uc.mem_read(COMPLETE, 16)), (COMMAND, stack-128))
+                self.assertEqual(vm.events['objc_msgSend'], 3)
+                self.assertEqual(log, [('scheduled', 17), ('release', CALLBACK), ('completed', 17),
+                                       ('drop', 17), ('notify', 4), ('release', COMPLETE)])
+                self.assertEqual(state['status'], 4)
+                self.assertIsNone(vm.pending_graphics)
+                self.assertEqual(vm.encoder.submissions, 1)
+                self.assertEqual(vm.encoder.deferred_commands, 1)
+                self.assertEqual(vm.objects[COMMAND][2], 1)
+                self.assertEqual(vm.objects[PIPELINE][2], 1)
+                self.assertEqual(vm.encoder.queues.queues[QUEUE].active, 0)
+                self.assertFalse(vm.callbacks.metal_stack)
+
+    def test_return_completes_pending_commands_without_another_import(self):
+        for native in (False, True):
+            vm, state, log = prepared(native)
+            self.assertEqual(invoke(vm, ((COMMIT,),), receivers=(COMMAND,)), 0)
+            self.assertEqual(state['status'], 4)
+            self.assertIsNone(vm.pending_graphics)
+            self.assertEqual(log[-1], ('release', COMPLETE))
+            self.assertEqual(vm.uc.reg_read(PC), RETURN)
+
+    def test_completion_failure_is_not_published(self):
+        vm, state, log = prepared(True)
+        vm.metal_abi.lib.rm_status = lambda cmd: 5 if ('completed', cmd) in log else 3
+        with self.assertRaisesRegex(ValueError, 'GPU command did not complete'):
+            invoke(vm, ((COMMIT,), (WAIT,)), receivers=(COMMAND,)*2)
+        self.assertEqual(log, [('scheduled', 17), ('release', CALLBACK),
+                               ('completed', 17), ('drop', 17)])
+        self.assertEqual(vm.encoder.submissions, 0)
+        self.assertEqual(vm.encoder.deferred_commands, 0)
+        self.assertIsNone(vm.pending_graphics)
+        self.assertNotEqual(state['status'], 4)
+
+    def test_teardown_drains_both_handles_even_when_wait_fails(self):
+        vm, _, log = prepared(True)
+        vm.encoder._presenting = ({}, None)
+        def fail():
+            log.append('abandon')
+            raise ValueError('wait failed')
+        vm.pending_graphics = SimpleNamespace(abandon=fail)
+        vm.metal_abi.finish_download = lambda: log.append('join')
+        vm.encoder._release_resources = lambda: log.append('cleanup')
+        with self.assertRaisesRegex(ValueError, 'wait failed'):
+            vm.encoder.close()
+        self.assertEqual(log, ['abandon', 'join', 'cleanup'])
+        self.assertIsNone(vm.encoder._presenting)
+
+    def test_fallbacks_and_semaphore_tokens(self):
+        from pending_graphics import Submission
+        vm, state, _ = prepared(True)
+        enc = vm.encoder
+        self.assertTrue(eligible(enc, COMMAND, state))
+        for patch in (dict(scheduled=[]), dict(retainedReferences=0), dict(events=[1]),
+                      dict(records=[Record(op=39)]), dict(downloads=[1]), dict(textureDownloads=[1]),
+                      dict(targets=set()), dict(indirect={1: True})):
+            self.assertFalse(eligible(enc, COMMAND, dict(state, **patch)), patch)
+        enc.queues.queues[QUEUE].limit = 1
+        self.assertFalse(eligible(enc, COMMAND, state))
+        enc.queues.queues[QUEUE].limit = 64
+        vm.metal_abi.buffers[PIPELINE] = dict(borrowed=True)
+        self.assertFalse(eligible(enc, COMMAND, state))
+        vm.metal_abi.buffers.pop(PIPELINE)
+        sub = Submission(enc, COMMAND, state, 17, 0, 0)
+        vm.pending_graphics = sub
+        sem = 550
+        vm.objects[sem] = ['OS_dispatch_semaphore', dict(count=1), 1]
+        self.assertFalse(sub.boundary('dispatch_semaphore_wait', [sem]))
+        self.assertEqual(vm.objects[sem][1]['count'], 1)
+        vm.objects[sem][1]['count'] = 0
+        self.assertTrue(sub.boundary('dispatch_semaphore_wait', [sem]))
+        self.assertTrue(sub.boundary('objc_msgSend', [PIPELINE, CONTENTS]))
+        self.assertFalse(sub.boundary('objc_msgSend', [CALLBACK, CONTENTS]))
+        self.assertTrue(sub.boundary('objc_msgSend', [COMMAND, WAIT]))
+        self.assertFalse(sub.boundary('objc_msgSend', [QUEUE, ENCODE]))
+        self.assertTrue(sub.boundary('pthread_cond_signal', [sem]))
+        self.assertTrue(sub.boundary('unknown_import', []))
+        vm.objc._selector_names[777] = 'unknownSelector:'
+        self.assertTrue(sub.boundary('objc_msgSend', [QUEUE, 777]))
+        self.assertTrue(sub.boundary('objc_msgSendSuper2', [QUEUE, ENCODE]))
+        self.assertFalse(sub.boundary('objc_msgSend', [0, 777]))
+        sub.abandon()
+        self.assertIsNone(vm.pending_graphics)
+        self.assertEqual(vm.objects[COMMAND][2], 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

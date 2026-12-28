@@ -17,6 +17,7 @@ from metal_abi import DrawCommands, Record, commit_for_wait, pack_records, pack_
 from readback import GRID_RUN_LIMIT, record_digests, record_widths
 import indirect_compute
 import command_queue
+import pending_graphics
 import shared_event
 
 RENDERER = '_$s6Pebble13WorldRendererC'
@@ -146,6 +147,11 @@ class EncoderABI:
         self.vulkan_submissions=0
         self.backend_seconds=0.0
         self.readback_ns = 0
+        self.readback_executor = None
+        self.readback_worker_ns = self.readback_wait_ns = self.readback_frames = 0
+        self._presenting = None
+        self.overlap_present = False
+        self.deferred_commands = self.deferred_ns = self.deferred_wait_ns = 0
         self.pack_ns = self.record_ns = self.commit_ns = self.wait_ns = 0
         self.multi_draws = self.multi_calls = 0
         self.packed_draw_savings = 0
@@ -174,6 +180,18 @@ class EncoderABI:
         self.drawables = {}
 
     def close(self):
+        # Drain both native handles on errors even if an earlier wait failed.
+        # Never publish a frame as the guest and observer are being dismantled.
+        with ExitStack() as cleanup:
+            cleanup.callback(self._release_resources)
+            if self._presenting is not None:
+                self._presenting = None
+                cleanup.callback(self.vm.metal_abi.finish_download)
+            pending = getattr(self.vm, 'pending_graphics', None)
+            if pending is not None:
+                cleanup.callback(pending.abandon)
+
+    def _release_resources(self):
         for cmd in list(self.active):
             self._cancel(cmd)
         for view in list(self.drawables):
@@ -1092,6 +1110,7 @@ class EncoderABI:
 
     def _submit(self, cmd, state):
         vm, lib = self.vm, self.vm.metal_abi.lib
+        require(not getattr(vm, 'pending_graphics', None), 'previous command still scheduled')
         # A command buffer may carry completion handlers and no encoders.
         require(not state['status'] and not state['encoder'], 'invalid render commit')
         require(not state.get('commandDebugDepth'), 'unclosed command debug group')
@@ -1100,6 +1119,8 @@ class EncoderABI:
         event_values = self._event_values(state)
         records, indirect_count = indirect_compute.expand(self, cmd, state)
         uploads, pending = vm.metal_abi.pending_uploads(self.active[cmd])
+        overlap = (self.overlap_present and self._presenting is None and not uploads and not indirect_count
+                   and pending_graphics.eligible(self, cmd, state))
         if self.transfer_log is not None:
             self._digest_launches(records)
             for transfer in uploads:
@@ -1136,41 +1157,36 @@ class EncoderABI:
                     profile = runs
                     args = (queue, raw, len(raw), lengths)
                 started = time.perf_counter_ns()
+                grouped = None
                 if profile is not None:
                     grouped = (ct.c_uint64 * 2)()
                     cb = vm.metal.checked(profile(*args, grouped))
                 else:
                     cb = vm.metal.checked(lib.rm_record(*args))
+                handoff = None
                 try:
                     recorded = time.perf_counter_ns()
                     vm.metal.checked(commit_for_wait(lib, cb))
                     committed = time.perf_counter_ns()
-                    vm.metal.checked(lib.rm_wait(cb, False))
-                    completed = time.perf_counter_ns()
-                    require(lib.rm_status(cb) == 4, 'GPU command did not complete')
-                    if vm.metal_abi.command_times is not None:
-                        times = (ct.c_uint64 * 4)()
-                        vm.metal.checked(vm.metal_abi.command_times(cb, times))
-                        samples.append(tuple(times))
-                        if 0 < times[2] <= times[3]:
-                            self.gpu_nanoseconds += times[3] - times[2]
-                            self.gpu_timed_batches += 1
+                    self.pack_ns += started - packing
+                    self.record_ns += recorded - started
+                    self.commit_ns += committed - recorded
+                    saved = len(batch) + len(uploads) - len(raw) if packed is not None else 0
+                    if overlap and batch is records:
+                        vm.metal.checked(lib.rm_wait(cb, True))
+                        require(lib.rm_status(cb) in (3, 4), 'GPU command was not scheduled')
+                        handoff = pending_graphics.Submission(
+                            self, cmd, state, cb, started, committed, saved, grouped)
+                        vm.pending_graphics = handoff
+                        state['status'] = 3
+                        if state['present']:
+                            self._present(state['present'], state)
+                        return vm.callbacks.handlers(cmd, state.pop('scheduled', []))
+                    completed = self._wait_batch(cb, samples)
                 finally:
-                    vm.metal.destroy(cb)
-                if packed is not None:
-                    self.packed_draw_savings += len(batch) + len(uploads) - len(raw)
-                if profile is not None:
-                    self.multi_draws += grouped[0]
-                    self.multi_calls += grouped[1]
-                self.vulkan_submissions += 1
-                elapsed = (time.perf_counter_ns() - started) * 1e-9
-                self.pack_ns += started - packing
-                self.record_ns += recorded - started
-                self.commit_ns += committed - recorded
-                self.wait_ns += completed - committed
-                self.backend_seconds += elapsed
-                self.longest_batch_seconds = max(self.longest_batch_seconds, elapsed)
-                self._completed_batch(batch)
+                    if handoff is None:
+                        vm.metal.destroy(cb)
+                self._retire_batch(batch, started, completed - committed, saved, grouped)
                 if uploads:
                     vm.metal_abi.uploaded_bytes += sum(r.args[2] for r in uploads if r.op == 5)
                     for entry in pending:
@@ -1178,6 +1194,40 @@ class EncoderABI:
                     uploads = []
             if replay is not None:
                 replay.finish(compute_batches(records))
+        return self._complete(cmd, state, samples, event_values, records, indirect_count)
+
+    def _retire_batch(self, batch, started, wait, saved, grouped):
+        self.packed_draw_savings += saved
+        if grouped is not None:
+            self.multi_draws += grouped[0]
+            self.multi_calls += grouped[1]
+        self.vulkan_submissions += 1
+        elapsed = (time.perf_counter_ns() - started) * 1e-9
+        self.wait_ns += wait
+        self.backend_seconds += elapsed
+        self.longest_batch_seconds = max(self.longest_batch_seconds, elapsed)
+        self._completed_batch(batch)
+
+    def _wait_batch(self, cb, samples):
+        vm, lib = self.vm, self.vm.metal_abi.lib
+        vm.metal.checked(lib.rm_wait(cb, False))
+        completed = time.perf_counter_ns()
+        require(lib.rm_status(cb) == 4, 'GPU command did not complete')
+        if vm.metal_abi.command_times is not None:
+            times = (ct.c_uint64 * 4)()
+            vm.metal.checked(vm.metal_abi.command_times(cb, times))
+            samples.append(tuple(times))
+            if 0 < times[2] <= times[3]:
+                self.gpu_nanoseconds += times[3] - times[2]
+                self.gpu_timed_batches += 1
+        return completed
+
+    def _complete(self, cmd, state, samples, event_values, records, indirect_count, *, resume=None):
+        vm, lib = self.vm, self.vm.metal_abi.lib
+        # Join a previous offscreen transfer before advancing the observer's
+        # scene counters. Its immutable copy can run during this GPU batch.
+        if self._presenting is not None and not state.get('displayed'):
+            self.finish_present()
         # Only publish values after every batch has completed successfully.
         for ptr, value in event_values.items():
             info = self._event_info(ptr)
@@ -1214,11 +1264,15 @@ class EncoderABI:
         self.completed_draws+=len(state['draws'])
         if self.on_complete:
             self.on_complete(state)
-        if state['present']:self._present(state['present'],state)
+        if state['present'] and not state.get('displayed'):
+            self._present(state['present'],state)
         self._cancel(cmd)
         vm.trace.append('Metal GPU completed %d records, %d guest draws' %
                         (len(records), len(state['draws'])))
-        return vm.callbacks.handlers(cmd,state.pop('scheduled',[])+state.pop('completed',[]))
+        blocks = state.pop('scheduled', []) + state.pop('completed', [])
+        if resume is not None:
+            return vm.callbacks.handlers(cmd, blocks, resume=resume)
+        return vm.callbacks.handlers(cmd, blocks)
 
     @staticmethod
     def _target_clear(records, target):
@@ -1236,36 +1290,62 @@ class EncoderABI:
 
     def _present(self,drawable,state):
         vm=self.vm
+        if self._presenting is not None:
+            self.finish_present()
         records=state['records']
         display = vm.handle(drawable, DRAWABLE)
         target = display['texture']
-        require(state['status']==4 and target in state['targets'] and not state.get('displayed'),
+        pending = getattr(vm, 'pending_graphics', None)
+        scheduled = state['status'] == 3 and pending is not None and pending.state is state
+        require((state['status']==4 or scheduled) and target in state['targets'] and not state.get('displayed'),
                 'drawable is not a completed target')
         state['displayed']=True
         desc = vm.handle(target, 'MTLTexture')
         start = time.perf_counter_ns()
-        raw = vm.metal_abi.blit_readback(target, reuse=True)
+        raw = vm.metal_abi.blit_readback(target, reuse=True, executor=self.readback_executor)
         self.readback_ns += time.perf_counter_ns() - start
-        require(len(raw) == desc['width'] * desc['height'] * 4, 'incomplete drawable')
-        self.frame = raw
-        self.presented += 1
-        self.last_view = display.get('view', 0)
         passes = []
         previous = None
         for r in state_records(records):
             if r.op == 3:
                 passes.append(dict(color=bool(r.a or previous == 47), depth=bool(r.b)))
             previous = r.op
-        self.last = dict(width=desc['width'], height=desc['height'], pixelFormat=desc['pixelFormat'],
-                         draws=state['draws'],
-                         records=len(records), status=state['status'], presented=self.presented,
-                         passes=passes,
-                         blitStatus=vm.metal_abi.blit_status,
-                         clearColor=self._target_clear(records, vm.metal_abi.textures[target]))
-        vm.trace.append('CAMetalDrawable presented %dx%d' % (desc['width'], desc['height']))
+        frame = dict(width=desc['width'], height=desc['height'], pixelFormat=desc['pixelFormat'],
+                     draws=state['draws'], records=len(records), status=state['status'],
+                     presented=self.presented + 1, passes=passes,
+                     clearColor=self._target_clear(records, vm.metal_abi.textures[target]))
+        view = display.get('view', 0)
+        if self.readback_executor is not None:
+            self._presenting = frame, view
+        else:
+            self._publish_present(frame, view, raw)
+        return 0
+
+    def finish_present(self):
+        if self._presenting is None:
+            return
+        require(not getattr(self.vm, 'pending_graphics', None), 'unfinished drawable command')
+        frame, view = self._presenting
+        self._presenting = None
+        started = time.perf_counter_ns()
+        raw, elapsed = self.vm.metal_abi.finish_download()
+        waited = time.perf_counter_ns() - started
+        self.readback_ns += waited
+        self.readback_wait_ns += waited
+        self.readback_worker_ns += elapsed
+        self.readback_frames += 1
+        self._publish_present(frame, view, raw)
+
+    def _publish_present(self, frame, view, raw):
+        vm = self.vm
+        require(vm.metal_abi.blit_status == 4 and len(raw) == frame['width'] * frame['height'] * 4,
+                'incomplete drawable')
+        self.frame, self.last, self.last_view = raw, frame, view
+        self.presented += 1
+        frame.update(blitStatus=vm.metal_abi.blit_status, status=4)
+        vm.trace.append('CAMetalDrawable presented %dx%d' % (frame['width'], frame['height']))
         if self.on_present:
             self.on_present(self.last, raw)
-        return 0
 
     def send(self, p, op, args):
         obj = self.vm.objects.get(p)

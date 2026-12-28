@@ -120,11 +120,14 @@ def phase_counts(summary, worker):
     return result
 
 
-def validation_counts(summary, require_native=False, require_parallel=False):
+def validation_counts(summary, require_native=False, require_parallel=False, require_readback=False,
+                      require_overlap=False):
     """Validate observer time separately from translation, readback and GPU timing."""
-    from graphics_summary import worker_times
+    from graphics_summary import readback_times, worker_times
     work = worker_times(summary, len(summary.get('scenePresentations', ())), 'pixelStatsSha256' in summary,
                         summary.get('benchmarkSeconds', 0), require_parallel)
+    work.update(readback_times(summary, len(summary.get('scenePresentations', ())),
+                               summary.get('benchmarkSeconds', 0), require_readback, require_overlap))
     names = ('firstFrameValidationNanoseconds', 'validationNanoseconds')
     if require_native or 'pixelStatsSha256' in summary:
         digest = summary.get('pixelStatsSha256')
@@ -151,9 +154,12 @@ def analyze_readback(raw, pixel_stats):
 
 
 class Evidence:
-    def __init__(self, native_pixels=False, parallel=False):
+    def __init__(self, native_pixels=False, parallel=False, *, parallel_readback=False, overlap_present=False):
         check(not parallel or native_pixels, 'parallel validation requires native pixel statistics')
         self.native_pixels = native_pixels
+        self.parallel_readback = parallel_readback or overlap_present
+        self.overlap_present = overlap_present
+        self.transfer = None
         self.parallel = parallel
         self.executor = self.pending = None
         self.worker_frames = self.worker_cpu_ns = self.wait_ns = 0
@@ -196,11 +202,14 @@ class Evidence:
         def observe(data, size):
             if checkpoint:
                 checkpoint(data, size)
+            if self.parallel_readback and vm.pending_graphics is None:
+                vm.encoder.finish_present()
             self.log.extend(data)
             for stage, key in (('Starting 1920x1080 Metal Benchmark', 'startCounters'),
                                ('Benchmark Finished', 'finishCounters')):
                 if stage in self.log.times and key not in self.data:
                     if key == 'finishCounters':
+                        vm.encoder.finish_present()
                         self.drain()
                     self.data[key] = self.counters(vm.encoder)
 
@@ -243,6 +252,11 @@ class Evidence:
             self.data['firstFrameValidationNanoseconds'] = self.observer_ns
             if 'startCounters' in self.data:
                 self.data['firstFrameCounters'] = self.counters(cap.vm.encoder)
+            if self.parallel_readback:
+                from concurrent.futures import ThreadPoolExecutor
+                self.transfer = ThreadPoolExecutor(max_workers=1, thread_name_prefix='gpu-readback')
+                cap.vm.encoder.readback_executor = self.transfer
+                cap.vm.encoder.overlap_present = self.overlap_present
         cap.candidates[-1]['pixelFormat'] = frame['pixelFormat']
         self.keep(raw)
 
@@ -264,6 +278,9 @@ class Evidence:
         try:
             self.drain()
         finally:
+            if self.transfer is not None:
+                self.transfer.shutdown(wait=True)
+                self.transfer = None
             if self.executor is not None:
                 self.executor.shutdown(wait=True)
                 self.executor = None
@@ -283,7 +300,17 @@ class Evidence:
             self.next_sample = item['elapsedSeconds'] + SAMPLE_GAP
 
     def finished(self, vm, code):
+        check(vm.pending_graphics is None, 'unfinished GPU work at guest exit')
+        vm.encoder.finish_present()
         self.drain()
+        if self.parallel_readback:
+            self.data.update(readbackWorkerFrames=vm.encoder.readback_frames,
+                             readbackWorkerNanoseconds=vm.encoder.readback_worker_ns,
+                             readbackWaitNanoseconds=vm.encoder.readback_wait_ns)
+        if self.overlap_present:
+            self.data.update(deferredCommands=vm.encoder.deferred_commands,
+                             deferredNanoseconds=vm.encoder.deferred_ns,
+                             deferredWaitNanoseconds=vm.encoder.deferred_wait_ns)
         if self.parallel:
             self.data.update(validationWorkerFrames=self.worker_frames,
                              validationWorkerCpuNanoseconds=self.worker_cpu_ns,
@@ -432,7 +459,9 @@ def verify_saved(opts):
     check(work.get('batchedComputeBarriers', 0) <= work['computeBarriers']
           and work.get('batchedComputeDispatches', 0) <= work['dispatches'], 'inconsistent compute batches')
     work.update(validation_counts(summary, getattr(opts, 'native_pixel_stats', False),
-                                  getattr(opts, 'parallel_validation', False)))
+                                  getattr(opts, 'parallel_validation', False),
+                                  getattr(opts, 'parallel_readback', False),
+                                  getattr(opts, 'overlap_present', False)))
     if any('batchedIndirectDraws' in mark for mark in (start, finish, worker)):
         start_n, end_n, total = [mark.get('batchedIndirectDraws') for mark in (start, finish, worker)]
         check(all(type(n) is int for n in (start_n, end_n, total))
@@ -479,7 +508,9 @@ def run(opts):
     check(not dest.exists() and not any(p.suffix.lower() == '.app' for p in [dest, *dest.parents]),
           'choose a new output directory outside application bundles')
     dest.mkdir(parents=True)
-    observer = Evidence(getattr(opts, 'native_pixel_stats', False), getattr(opts, 'parallel_validation', False))
+    observer = Evidence(getattr(opts, 'native_pixel_stats', False), getattr(opts, 'parallel_validation', False),
+                        parallel_readback=getattr(opts, 'parallel_readback', False),
+                        overlap_present=getattr(opts, 'overlap_present', False))
     with tempfile.TemporaryDirectory() as temp:
         report = Path(temp)/'run.json'
         try:
@@ -544,6 +575,10 @@ if __name__ == '__main__':
     parser.add_argument('--native-pixel-stats', action='store_true', help='use the C pixel observer')
     parser.add_argument('--parallel-validation', action='store_true',
                         help='check one completed readback concurrently with guest execution')
+    parser.add_argument('--parallel-readback', action='store_true',
+                        help='overlap one host drawable readback with guest encoding')
+    parser.add_argument('--overlap-present', action='store_true',
+                        help='prepare the next guest encoder while one scheduled draw completes')
     parser.add_argument('--high-qos', action='store_true', help='request Windows HighQoS during emulation')
     parser.add_argument('--prefer-performance-cores', action='store_true')
     parser.add_argument('--profile-blocks', action='store_true')

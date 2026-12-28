@@ -657,6 +657,11 @@ class NativeGate:
         elif self.attachment_context:
             self._flush_attachments()
         name, swift = self.services[index]
+        pending = vm.pending_graphics
+        if pending is not None and pending.interrupt(name, args=state.args):
+            # No part of this import (including event accounting) has run.
+            self.refresh()
+            return
         vm.events[name] += 1
         if swift:
             self.swift_calls += 1

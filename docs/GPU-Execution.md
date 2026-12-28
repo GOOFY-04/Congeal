@@ -56,3 +56,39 @@ Use `-Dynamic` for the control. Both variants compare all output words and a
 trailing guard with a CPU reference and inspect which module the GPU ran.
 The tests cover direct thread counts, whole groups, indirect arguments,
 ragged groups, one- and three-dimensional grids and observable partitions.
+
+## Scheduling and drawable readback
+
+The offscreen GravityMark launcher keeps synchronous execution by default.
+Add `-ParallelReadback` to submit the drawable blit to the same physical
+Vulkan queue after rendering and move its completion wait and immutable
+copy to one worker. Only one staging slot may be outstanding. The guest
+thread reclaims it before reuse and publishes the previous frame before the
+next submission's completion counters advance. The first scene frame stays
+synchronous. `-ParallelValidation` independently checks one immutable frame
+at a time with the native pixel observer.
+
+`-OverlapPresent` implies `-ParallelReadback`. It also lets the main ARM64
+thread prepare the next command after one eligible render command reaches
+scheduled status. The queue slot and retained references stay live. The
+runtime runs scheduled handlers on the submitting thread, waits for actual
+completion before reporting success, then invokes completion handlers once.
+A suspended import resumes before its first side effect. A timer interruption
+preserves the complete CPU context, the Darwin red zone and the pending ARC
+return. Other guest threads cannot run until the scheduled command drains.
+
+This experimental policy assumes a single submitting guest thread, a
+nonblocking scheduled handler and normal Metal ownership of mapped memory.
+A program writing through a previously obtained shared pointer must still
+honor GPU lifetimes. Unknown service calls, a blocking semaphore wait, queue
+pressure, GPU observation, a new commit or a scheduler boundary drain the
+pending command. Managed aliases, unretained resources, synchronization
+events, fences, and replay paths remain synchronous. A failed submission
+cannot publish a successful completion.
+
+`deferredNanoseconds` counts the time between scheduling and joining,
+including guest work and any GPU idle time. `deferredWaitNanoseconds` is
+the remaining main-thread GPU wait at that join. `readbackWorkerNanoseconds`
+includes the transfer wait and copy. `readbackWaitNanoseconds` measures the
+join visible to the main thread. These intervals may overlap. Do not sum
+them or interpret the entire deferral as time saved.

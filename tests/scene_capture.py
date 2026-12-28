@@ -24,6 +24,25 @@ def scene():
 
 
 class SceneEvidence(unittest.TestCase):
+    def test_readback_worker_and_scheduled_commands_require_complete_evidence(self):
+        from general_graphics import validation_counts
+        base = dict(firstFrameValidationNanoseconds=7, validationNanoseconds=14,
+                    readbackWorkerFrames=2, readbackWorkerNanoseconds=220, readbackWaitNanoseconds=5,
+                    deferredCommands=1, deferredNanoseconds=120, deferredWaitNanoseconds=9)
+        valid = dict(base, benchmarkSeconds=1.0, scenePresentations=[{}, {}, {}])
+        self.assertEqual(validation_counts(valid, require_overlap=True), base)
+        for k in base:
+            if k.startswith(('readback', 'deferred')):
+                for bad in (None, -1, True, 2_000_000_000):
+                    with self.assertRaisesRegex(ValueError, 'parallel readback|scheduled presentation'):
+                        validation_counts(dict(valid, **{k: bad}), require_overlap=True)
+                with self.assertRaisesRegex(ValueError, 'parallel readback|scheduled presentation'):
+                    validation_counts({a: v for a, v in valid.items() if a != k}, require_overlap=True)
+        with self.assertRaisesRegex(ValueError, 'parallel readback'):
+            validation_counts(dict(valid, readbackWorkerFrames=1))
+        with self.assertRaisesRegex(ValueError, 'scheduled presentation'):
+            validation_counts(dict(valid, deferredCommands=3))
+
     def test_worker_counts(self):
         from general_graphics import validation_counts
         data = dict(firstFrameValidationNanoseconds=7, validationNanoseconds=14,

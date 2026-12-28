@@ -8,6 +8,7 @@ import time
 from collections import Counter, deque
 from image import require
 from unicorn.arm64_const import UC_ARM64_REG_LR as LR, UC_ARM64_REG_X20 as SELF
+from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_SP as SP
 
 AFTER = ('$sSo17OS_dispatch_queueC8DispatchE10asyncAfter8deadline3qos5flags7executey'
          'AC0D4TimeV_AC0D3QoSVAC0D13WorkItemFlagsVyyXBtF')
@@ -98,12 +99,24 @@ class Blocks:
         vm.uc.context_restore(context)
         return None
 
-    def handlers(self,cmd,blocks):
-        # The Vulkan work has completed. Run both queues in registration
-        # order on the translated thread, never from a driver callback.
-        if not blocks:return 0
-        self.metal_stack.append((self.vm.uc.reg_read(LR),self.vm.ref(cmd,1),
-                                 deque((fn,ptr) for ptr in blocks for fn in ('invoke','release'))))
+    def handlers(self,cmd,blocks,*,resume=None):
+        # Invoke scheduled or completed handlers in registration order on
+        # the translated thread. A deferred completion can interrupt a guest
+        # import before it starts. Restore its entire CPU state afterwards.
+        if not blocks:
+            return 0
+        work = deque((fn, ptr) for ptr in blocks for fn in ('invoke', 'release'))
+        if resume is not None:
+            # A slice can end inside a leaf function. Its Darwin red zone
+            # remains live even when it is interrupted between imports.
+            vm = self.vm
+            sp = vm.uc.reg_read(SP)
+            thread = vm.extension.threads.current
+            require(thread.stack + 128 <= sp <= thread.stack + thread.size, 'invalid graphics callback stack')
+            vm.uc.reg_write(SP, sp - 128)
+            saved, thread.pending_return = thread.pending_return, 0
+            work.append(('resume', (*resume, saved)))
+        self.metal_stack.append((self.vm.uc.reg_read(LR), self.vm.ref(cmd, 1), work))
         return self._advance()
 
     def _advance(self):
@@ -111,6 +124,14 @@ class Blocks:
         lr,cmd,work=self.metal_stack[-1]
         while work:
             action,block=work.popleft()
+            if action == 'resume':
+                self.metal_stack.pop()
+                vm.ref(cmd, -1)
+                context, pc, pending = block
+                vm.uc.context_restore(context)
+                vm.uc.reg_write(PC, pc)
+                vm.extension.threads.current.pending_return = pending
+                return None
             vm.uc.reg_write(LR,self.next_handler)
             if action=='invoke':return vm.branch(vm.abi.get(block+16),block,cmd)
             if self._release(block) is None:return None
