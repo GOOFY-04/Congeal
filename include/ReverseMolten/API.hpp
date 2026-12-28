@@ -56,6 +56,7 @@ uint32_t rm_device_type(RMRef);
 bool rm_supports_texture_sample_count(RMRef device, uint32_t count);
 // Workgroup size X, Y, Z, shared memory bytes, maximum invocations.
 uint32_t rm_device_compute_limit(RMRef, uint32_t);
+bool rm_device_bc_textures(RMRef);
 bool rm_device_cube_and_quad(RMRef);
 bool rm_device_mac_graphics(RMRef);
 bool rm_device_simd32_compute(RMRef);

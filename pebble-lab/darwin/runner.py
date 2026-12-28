@@ -221,6 +221,8 @@ def counters(vm):
         inheritLinearStorage=metal.inherit_linear_storage, linearStorageOverrides=metal.linear_storage_overrides,
         linearStorageOverrideSources=metal.linear_override_sources.copy(),
         managedTextures=metal.managed_textures, synchronizedTextures=metal.synchronized_textures,
+        bcTextureAllocations=getattr(metal, 'bc_textures', {}),
+        bcPaddedBlits=getattr(metal, 'bc_padded_blits', 0),
         peakTextureStagingBytes=metal.managed_texture_peak, managedTextureReadbackBytes=metal.texture_downloaded_bytes,
         linearReadsBytes=metal.linear_read, linearSynchronizations=metal.linear_syncs,
         managedBuffers=metal.managed_buffers, synchronizedBuffers=metal.synchronized_buffers,

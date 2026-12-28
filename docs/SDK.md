@@ -35,6 +35,8 @@ The C++ front end supports 2D, 2D array, cube and cube array textures. Use `Text
 
 For normalized render targets, `PixelFormatRGB10A2Unorm` packs the red, green, blue and alpha channels into one 32-bit word with red in the low 10 bits. `PixelFormatRGBA16Unorm` uses four 16-bit unsigned channels. Use 4 and 8 bytes per pixel respectively for host transfers. A larger row pitch can include padding, which `getBytes` leaves untouched.
 
+Use `device->supportsBCTextureCompression()` before allocating BC1 through BC7 textures. The device enables [Vulkan BC compression](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFeatures.html) when the selected adapter reports the full family. Pitch is measured in bytes per row of 4 × 4 blocks. A block occupies eight bytes for BC1 and BC4 or sixteen bytes for the other formats. The smallest mip levels still occupy one full block. [The C++ test](https://github.com/GOOFY-04/Congeal/blob/main/tests/mrt.cpp) checks transfers over all 14 format variants, including padded rows and 1 × 1 mips.
+
 Use `TextureDescriptor::textureCubeDescriptor(format, size, mipmapped)` for a cube. The array length is one and each level contains six square faces. The C++ `BlitCommandEncoder::copyFromTexture(src, dst)` overload finds the matching base size and copies all common mip levels and slices. Its eight-argument overload copies explicit ranges. The texture formats and starting dimensions must match, and source and destination subresources must not overlap.
 
 ```cpp

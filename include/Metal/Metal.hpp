@@ -89,6 +89,20 @@ enum PixelFormat : uint32_t {
     PixelFormatRGBA16Unorm = 110,
     PixelFormatRGBA16Float = 115,
     PixelFormatRGBA32Float = 125,
+    PixelFormatBC1_RGBA = 130,
+    PixelFormatBC1_RGBA_sRGB = 131,
+    PixelFormatBC2_RGBA = 132,
+    PixelFormatBC2_RGBA_sRGB = 133,
+    PixelFormatBC3_RGBA = 134,
+    PixelFormatBC3_RGBA_sRGB = 135,
+    PixelFormatBC4_RUnorm = 140,
+    PixelFormatBC4_RSnorm = 141,
+    PixelFormatBC5_RGUnorm = 142,
+    PixelFormatBC5_RGSnorm = 143,
+    PixelFormatBC6H_RGBFloat = 150,
+    PixelFormatBC6H_RGBUfloat = 151,
+    PixelFormatBC7_RGBAUnorm = 152,
+    PixelFormatBC7_RGBAUnorm_sRGB = 153,
     PixelFormatDepth32Float = 252,
     PixelFormatDepth32Float_Stencil8 = 260
 };
@@ -736,6 +750,7 @@ class Device final : public ResourceObject {
   public:
     explicit Device(RMHandle *h) : ResourceObject(h), name_(new NS::String(rm_name(h))) {}
     NS::String *name() const { return name_.get(); }
+    bool supportsBCTextureCompression() const { return rm_device_bc_textures(native()); }
     bool supportsTextureSampleCount(UInteger count) const {
         return count <= UINT32_MAX && rm_supports_texture_sample_count(native(), uint32_t(count));
     }

@@ -27,6 +27,7 @@ METHODS = {
     COLOR + 'Array': {'objectAtIndexedSubscript:'},
     'MTLDevice': ZERO_QUERIES.union("""
         name registryID supportsTextureSampleCount: maxBufferLength recommendedMaxWorkingSetSize
+        supportsBCTextureCompression isBCTextureCompressionSupported
         shouldMaximizeConcurrentCompilation setShouldMaximizeConcurrentCompilation: maximumConcurrentCompilationTaskCount
         currentAllocatedSize newCommandQueue newEvent newFence newHeapWithDescriptor:
         newCommandQueueWithMaxCommandBufferCount:

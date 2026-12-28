@@ -3191,6 +3191,24 @@ class BufferTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'invalid blit'):
                 transfer_bytes(20, 4, 64, 3, pitch)
 
+    def test_bc_copy_matches_only_the_common_mip_edge(self):
+        from metal_abi import bc_copy_extent
+        tex = dict(width=2048, height=1024, pixelFormat=134)
+        origin = (0, 0, 0)
+        for level, extent in ((8, (8, 4)), (9, (4, 2)), (10, (2, 1)), (11, (1, 1))):
+            self.assertEqual(bc_copy_extent(tex, level, origin, tex, level, origin,
+                                            max(4, extent[0]), 4), extent)
+        odd = dict(width=14, height=9, pixelFormat=130)
+        point = (8, 4, 0)
+        self.assertEqual(bc_copy_extent(odd, 0, point, odd, 0, point, 8, 8), (6, 5))
+        self.assertEqual(bc_copy_extent(odd, 0, point, odd, 0, point, 6, 5), (6, 5))
+        self.assertEqual(bc_copy_extent(tex, 10, origin, tex, 8, origin, 4, 4), (4, 4))
+        linear = dict(tex, pixelFormat=70)
+        self.assertEqual(bc_copy_extent(linear, 11, origin, linear, 11, origin, 4, 4), (4, 4))
+        for pos, w in ((origin, 3), ((2, 0, 0), 4), (origin, 6)):
+            with self.assertRaisesRegex(ValueError, 'unaligned BC'):
+                bc_copy_extent(odd, 0, pos, odd, 0, origin, w, 4)
+
     def test_aspect_and_sample_layout(self):
         from metal_abi import blit_layout, texture_size
         desc = dict(pixelFormat=260, width=13, height=7, arrayLength=2,

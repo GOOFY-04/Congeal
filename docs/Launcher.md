@@ -801,6 +801,12 @@ For each successful override, `linearStorageOverrideSources` counts the last exp
 
 ## Graphics through the same launcher
 
+### Block-compressed textures
+
+Both Objective-C spellings of the [Metal BC query](https://developer.apple.com/documentation/metal/mtldevice/supportsbctexturecompression) use the selected Vulkan adapter's BC feature. Older backends without the query return false. The process report counts successful texture allocations by Metal pixel format in `bcTextureAllocations`. The counter excludes views. It does not measure resident memory.
+
+Some callers specify the padded block width and height for a copy between BC mip levels. For matching formats, aligned origins and equal remaining source and destination dimensions, the bridge converts an exact final padded block to the [Vulkan image edge](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdCopyImage.html). It reports each adjusted copy in `bcPaddedBlits`. The ordinary bounds checks still reject any extra block. [The GPU check](../tests/bc_samples.py) copies BC1 and BC3 mip chains into private textures, samples each mip including 1 × 1 and checks all color and alpha components.
+
 ### Samplers in argument buffers
 
 A function can create an `MTLArgumentEncoder` for a top-level table of samplers. The bridge uses the specialized function's AIR layout for argument indices, offsets, array strides, size and alignment. Set `supportArgumentBuffers` on the sampler descriptor, then write individual states or a range into a shared or managed buffer. Keep the sampler states alive while the GPU uses them. A shader may select a different sampler per lane while reading a single texture slot. Layouts mixing samplers with other member types and simultaneous switches over several texture slots are outside this path.

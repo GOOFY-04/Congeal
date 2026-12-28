@@ -457,6 +457,8 @@ class Darwin:
             if op=='shouldMaximizeConcurrentCompilation':return int(getattr(self,'maximize_compilation',False))
             if op=='maximumConcurrentCompilationTaskCount':return 1  # synchronous compiler
             if op=='supportsFamily:':return int(self.metal_abi.supports_family(value,a))
+            if op in ('supportsBCTextureCompression', 'isBCTextureCompressionSupported'):
+                return int(self.metal_abi.supports_bc(value))
             if op in ('argumentBuffersSupport', 'supportsShaderBarycentricCoordinates',
                       'areBarycentricCoordsSupported', 'barycentricCoordsSupported'):
                 # MTLArgumentBuffersTier2 has raw value 1. Gate the entire

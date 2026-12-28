@@ -20,20 +20,20 @@ fn main() {
     let raw = fs::read_to_string(&lib).unwrap();
     fs::write(lib, &raw[raw.find("mod alias;").expect("crate header")..]).unwrap();
 
+    let floor = src.join("floor.rs");
+    let mut raw = fs::read_to_string(&floor).unwrap().replace("\r\n", "\n");
+    let anchor = "    let indirect_commands = indirect_commands(device, &mut features);";
+    // The device query is true only if this adapter supports the entire BC family.
+    // Enable the matching core feature at device creation, even without multi-draw.
+    let mut extra = String::from(
+        "\n    features.core.texture_compression_bc = reported.core.texture_compression_bc;",
+    );
     if std::env::var_os("CARGO_FEATURE_MULTI_DRAW").is_some() {
-        // Upstream only requests this core Vulkan feature with mesh shaders.
-        // Ordinary indirect ranges need it even on devices without mesh stages.
-        // Keep the original extension and stage checks for mesh pipelines.
-        let floor = src.join("floor.rs");
-        let mut raw = fs::read_to_string(&floor).unwrap().replace("\r\n", "\n");
-        let anchor = "    let indirect_commands = indirect_commands(device, &mut features);";
-        replace(
-            &mut raw,
-            anchor,
-            &format!("{anchor}\n    features.core.multi_draw_indirect = reported.core.multi_draw_indirect;"),
-        );
-        fs::write(floor, raw).unwrap();
+        // Ordinary indirect ranges need this feature even without mesh stages.
+        extra.push_str("\n    features.core.multi_draw_indirect = reported.core.multi_draw_indirect;");
     }
+    replace(&mut raw, anchor, &format!("{anchor}{extra}"));
+    fs::write(floor, raw).unwrap();
     println!("cargo:rerun-if-changed=src/present.rs");
     let texture = src.join("texture.rs");
     let mut raw = fs::read_to_string(&texture).unwrap().replace("\r\n", "\n");

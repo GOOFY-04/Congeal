@@ -50,6 +50,7 @@ pub(crate) struct Context {
     device_type: u32,
     compute_limits: [u32; 5],
     cube_and_quad: bool,
+    bc_textures: bool,
     simd32_compute: bool,
     samplers: Arc<Pool>,
     textures: Arc<Pool>,
@@ -129,6 +130,7 @@ impl Context {
                 && subgroup.supported_operations.contains(ash::vk::SubgroupFeatureFlags::QUAD);
             return Ok(Self {
                 cube_and_quad,
+                bc_textures: features.texture_compression_bc != 0,
                 simd32_compute,
                 device_type: props.device_type.as_raw() as u32,
                 compute_limits: [
@@ -222,6 +224,10 @@ pub unsafe extern "C" fn rm_device_type(h: H) -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn rm_supports_texture_sample_count(h: H, count: u32) -> bool {
     ffi(false, || Ok(get(h)?.ctx.dev.supports_texture_sample_count(count)))
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_device_bc_textures(h: H) -> bool {
+    ffi(false, || Ok(get(h)?.ctx.bc_textures))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rm_device_cube_and_quad(h: H) -> bool {

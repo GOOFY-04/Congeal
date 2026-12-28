@@ -15,13 +15,13 @@ ZERO_QUERIES = frozenset("""
     supports32BitFloatFiltering supports32BitMSAA supportsQueryTextureLOD
     supportsRaytracing supportsRaytracingFromRender supportsFunctionPointers
     supportsDynamicLibraries supportsRenderDynamicLibraries
-    supportsPlacementSparse supportsPullModelInterpolation supportsBCTextureCompression
+    supportsPlacementSparse supportsPullModelInterpolation
     supportsRasterOrderGroups supportsCounterSampling: supportsFamily:
     supportsRasterizationRateMapWithLayerCount: supportsFunctionPointersFromRender
     supportsFeatureSet: areProgrammableSamplePositionsSupported
     argumentBuffersSupport readWriteTextureSupport barycentricCoordsSupported
     isDepth24Stencil8PixelFormatSupported isProgrammableSamplePositionsSupported
-    isBCTextureCompressionSupported isRasterOrderGroupsSupported
+    isRasterOrderGroupsSupported
 """.split())
 
 class Metal:

@@ -49,7 +49,8 @@ void checkRange(NS::Range range, UInteger total) {
     if (!range.length || range.location >= total || range.length > total - range.location)
         throw std::out_of_range("texture view subresource range");
 }
-uint64_t texelBytes(PixelFormat format) {
+// One texel in a linear pixel format or one 4x4 block in a BC format.
+uint64_t unitBytes(PixelFormat format) {
     switch (format) {
     case PixelFormatR8Unorm:
         return 1;
@@ -65,10 +66,24 @@ uint64_t texelBytes(PixelFormat format) {
     case PixelFormatBGRA8Unorm_sRGB:
     case PixelFormatRGB10A2Unorm:
         return 4;
+    case PixelFormatBC1_RGBA:
+    case PixelFormatBC1_RGBA_sRGB:
+    case PixelFormatBC4_RUnorm:
+    case PixelFormatBC4_RSnorm:
     case PixelFormatRG32Float:
     case PixelFormatRGBA16Unorm:
     case PixelFormatRGBA16Float:
         return 8;
+    case PixelFormatBC2_RGBA:
+    case PixelFormatBC2_RGBA_sRGB:
+    case PixelFormatBC3_RGBA:
+    case PixelFormatBC3_RGBA_sRGB:
+    case PixelFormatBC5_RGUnorm:
+    case PixelFormatBC5_RGSnorm:
+    case PixelFormatBC6H_RGBFloat:
+    case PixelFormatBC6H_RGBUfloat:
+    case PixelFormatBC7_RGBAUnorm:
+    case PixelFormatBC7_RGBAUnorm_sRGB:
     case PixelFormatRGBA32Float:
         return 16;
     default:
@@ -77,7 +92,7 @@ uint64_t texelBytes(PixelFormat format) {
 }
 void checkTextureFormat(PixelFormat f) {
     if (f != PixelFormatDepth32Float && f != PixelFormatDepth32Float_Stencil8)
-        texelBytes(f);
+        unitBytes(f);
 }
 void args(RMRecord &r, std::initializer_list<uint64_t> values) {
     std::copy(values.begin(), values.end(), r.args);
@@ -323,7 +338,10 @@ void Texture::transfer(bool write, void *data, UInteger pitch, Region r, UIntege
     if (mode_ != StorageModeShared && mode_ != StorageModeManaged)
         throw std::invalid_argument("use a blit encoder for private textures");
     auto w = detail::small(r.size.width), h = detail::small(r.size.height);
-    auto row = texelBytes(format_) * w;
+    const auto unit = unitBytes(format_);
+    const bool bc = format_ >= PixelFormatBC1_RGBA && format_ <= PixelFormatBC7_RGBAUnorm_sRGB;
+    const uint64_t row = unit * (bc ? (uint64_t(w) + 3) / 4 : w);
+    const uint32_t rows = bc ? h / 4 + (h % 4 != 0) : h;
     if (level >= levels_ || level >= 32)
         throw std::out_of_range("texture mip level");
     if (slice >= layers_ * faces(type_))
@@ -331,17 +349,20 @@ void Texture::transfer(bool write, void *data, UInteger pitch, Region r, UIntege
     auto width = std::max<UInteger>(1, w_ >> level), height = std::max<UInteger>(1, h_ >> level);
     if (r.origin.x > width || r.origin.y > height || w > width - r.origin.x || h > height - r.origin.y)
         throw std::out_of_range("texture region outside mip level");
+    if (bc && (r.origin.x % 4 || r.origin.y % 4 || (w % 4 && r.origin.x + w != width) ||
+               (h % 4 && r.origin.y + h != height)))
+        throw std::invalid_argument("unaligned compressed texture region");
     if (!data || !w || !h || level >= levels_ || r.size.depth != 1 || r.origin.z != 0 || pitch < row ||
-        pitch > (SIZE_MAX - row) / std::max(1u, h - 1))
+        pitch > (SIZE_MAX - row) / std::max(1u, rows - 1))
         throw std::invalid_argument("invalid 2D texture transfer");
-    auto n = pitch * (h - 1) + row;
+    auto n = pitch * (rows - 1) + row;
     if (image && image < n)
         throw std::invalid_argument("texture image stride too small");
     // Rust's writable slice requires initialized bytes. Preserve caller-owned
     // padding between rows by reading into a tightly packed scratch image.
     std::vector<uint8_t> scratch;
     if (!write) {
-        scratch.resize(row * h);
+        scratch.resize(row * rows);
         n = scratch.size();
     }
     if (!rm_region_slice(native(), write, detail::small(level), detail::small(r.origin.x),
@@ -349,7 +370,7 @@ void Texture::transfer(bool write, void *data, UInteger pitch, Region r, UIntege
                          n, detail::small(slice)))
         throw std::runtime_error(rm_last_error());
     if (!write)
-        for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t y = 0; y < rows; ++y)
             std::memcpy(static_cast<uint8_t *>(data) + y * pitch, scratch.data() + y * row, row);
 }
 SamplerState *Device::newSamplerState(const SamplerDescriptor *d) {

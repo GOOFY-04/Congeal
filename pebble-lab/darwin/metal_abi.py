@@ -84,6 +84,24 @@ def layout(fmt,w,h):
     block=4 if fmt in BLOCK_BYTES else 1
     return ((w+block-1)//block)*VIEW_FORMATS[fmt],(h+block-1)//block,block
 
+def bc_copy_extent(src, level, origin, dst, dst_level, dst_origin, w, h):
+    """Turn a full padded final block into the common Vulkan mip edge."""
+    fmt = src['pixelFormat']
+    if fmt not in BLOCK_BYTES or dst['pixelFormat'] != fmt:
+        return w, h
+
+    def axis(size, key, pos):
+        a = max(1, src[key] >> level) - origin[pos]
+        b = max(1, dst[key] >> dst_level) - dst_origin[pos]
+        require(origin[pos] % 4 == 0 and dst_origin[pos] % 4 == 0, 'unaligned BC blit origin')
+        if a == b and a > 0 and size == (a+3)//4*4:
+            return a
+        require(size % 4 == 0 or a == b == size, 'unaligned BC blit extent')
+        return size
+
+    return axis(w, 'width', 0), axis(h, 'height', 1)
+
+
 def blit_layout(desc, w, h, option):
     """Packed row, row count, block width and offset alignment for a buffer transfer."""
     fmt = desc['pixelFormat']
@@ -421,6 +439,8 @@ class MetalABI:
         vm.abi.ref_offsets[staged] = (0,)
         self.textures = {}
         self.texture_sizes = {}
+        self.bc_textures = {}
+        self.bc_padded_blits = 0
         self.buffer_textures = {}
         self.linear_created = 0
         self.inherit_linear_storage = False
@@ -577,6 +597,13 @@ class MetalABI:
             limits = (1024, 1024, 1, 32768, 1024)
         return (all(query(device, i) >= n for i, n in enumerate(limits))
                 and self.supports_samples(device, 1) and self.supports_samples(device, 4))
+
+    def supports_bc(self, device):
+        query = getattr(self.vm.metal.lib, 'rm_device_bc_textures', None)
+        if not query:
+            return False
+        query.restype, query.argtypes = B, [P]
+        return bool(query(device))
 
     def supports_samples(self, device, count):
         if count not in (1, 2, 4, 8, 16, 32, 64):
@@ -1068,6 +1095,9 @@ class MetalABI:
             self.textures[ptr] = handle
             self.texture_sizes[ptr] = charge
             self.texture_bytes += charge
+            fmt = desc['pixelFormat']
+            if fmt in BLOCK_BYTES:
+                self.bc_textures[fmt] = self.bc_textures.get(fmt, 0) + 1
             if linear:
                 self.buffer_textures[ptr] = vm.ref(buf, 1)
                 self.linear_created += 1
@@ -1541,11 +1571,18 @@ class MetalABI:
                         'bad blit extent')
                 return (*pos, m, s)
 
+            if op == COPY_IMAGE:
+                dst_layer, dst_level, dst_origin = tail
+                dst_pos = struct.unpack('<3Q', vm.uc.mem_read(dst_origin, 24))
+                original = w, h
+                w, h = bc_copy_extent(vm.handle(tex, 'MTLTexture'), level, xyz,
+                                      vm.handle(target, 'MTLTexture'), dst_level, dst_pos, w, h)
             src = place(tex, level, layer, xyz)
             if op == COPY_IMAGE:
                 require(depth == 1 or hasattr(self.lib, 'rm_region_volume'), '3D copies require a newer backend')
-                dst_layer, dst_level, dst_origin = tail
-                dst = place(target, dst_level, dst_layer, struct.unpack('<3Q', vm.uc.mem_read(dst_origin, 24)))
+                dst = place(target, dst_level, dst_layer, dst_pos)
+                if (w, h) != original:
+                    self.bc_padded_blits += 1
                 rec = Record(op=7, slot=depth if depth > 1 else 0, a=self.textures[tex], b=self.textures[target])
                 rec.args[:] = *src, *dst, w, h
             else:

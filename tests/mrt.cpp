@@ -51,6 +51,37 @@ template <typename T> void normalizedAttachment(Device *dev, CommandQueue *queue
                 throw std::runtime_error("Normalized clear conversion or row padding");
 }
 
+void compressedMips(Device *dev) {
+    if (!dev->supportsBCTextureCompression()) return;
+    for (auto format : {PixelFormatBC1_RGBA, PixelFormatBC1_RGBA_sRGB, PixelFormatBC2_RGBA,
+                        PixelFormatBC2_RGBA_sRGB, PixelFormatBC3_RGBA, PixelFormatBC3_RGBA_sRGB,
+                        PixelFormatBC4_RUnorm, PixelFormatBC4_RSnorm, PixelFormatBC5_RGUnorm,
+                        PixelFormatBC5_RGSnorm, PixelFormatBC6H_RGBFloat, PixelFormatBC6H_RGBUfloat,
+                        PixelFormatBC7_RGBAUnorm, PixelFormatBC7_RGBAUnorm_sRGB}) {
+        auto td = TextureDescriptor::texture2DDescriptor(format, 8, 8, true);
+        td->setUsage(TextureUsageShaderRead);
+        td->setStorageMode(StorageModeManaged);
+        auto tex = NS::TransferPtr(dev->newTexture(td));
+        const unsigned block = (format == PixelFormatBC1_RGBA || format == PixelFormatBC1_RGBA_sRGB ||
+                                format == PixelFormatBC4_RUnorm || format == PixelFormatBC4_RSnorm) ? 8 : 16;
+        for (unsigned level = 0, w = 8; level < 4; ++level, w >>= 1) {
+            const auto side = (w+3)/4, stride = (side+1)*block;
+            std::array<uint8_t, 96> in{}, out{};
+            for (unsigned y = 0; y < side; ++y)
+                for (unsigned x = 0; x < side * block; ++x)
+                    in[y*stride+x] = uint8_t(y*stride+x+level+1);
+            tex->replaceRegion({0,0,w,w}, level, in.data(), stride);
+            tex->getBytes(out.data(), stride, {0,0,w,w}, level);
+            if (in != out) throw std::runtime_error("BC mip bytes or row padding changed");
+            reject([&] { tex->getBytes(out.data(), side*block-1, {0,0,w,w}, level); });
+        }
+        std::array<uint8_t, 64> out{};
+        reject([&] { tex->getBytes(out.data(), 32, {1,0,4,4}, 0); });
+        reject([&] { tex->getBytes(out.data(), 32, {0,0,3,4}, 0); });
+    }
+    std::puts("PASS 14 BC formats, padded block rows, tail mips and transfer bounds");
+}
+
 void cubeFaces(Device *dev) {
     constexpr auto format = PixelFormatRGBA8Unorm;
     auto td = TextureDescriptor::texture2DDescriptor(format, 8, 8, true);
@@ -365,6 +396,7 @@ int main(int argc, char **argv) {
                                        1023u | (256u << 10) | (767u << 20) | (3u << 30));
         normalizedAttachment<uint64_t>(dev.get(), queue.get(), PixelFormatRGBA16Unorm, 0xffffbfff4000ffffULL);
         std::puts("PASS RGB10A2Unorm and RGBA16Unorm packed uploads, views, clears and padded readback");
+        compressedMips(dev.get());
         cubeFaces(dev.get());
         managedTexture(dev.get(), queue.get());
         copyMipChains(dev.get(), queue.get());
