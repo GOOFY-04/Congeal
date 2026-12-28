@@ -5,7 +5,7 @@ import cf_loop
 from image import require
 
 FUNCTIONS = cf_loop.FUNCTIONS | set("""
-CFUUIDCreate CFUUIDCreateString CFRelease CFRetain
+CFUUIDCreate CFUUIDCreateString CFRelease CFRetain TISCopyCurrentKeyboardInputSource
 CTFontManagerCopyAvailableFontFamilyNames CTFontDescriptorCreateWithAttributes
 CTFontCreateWithFontDescriptor CTFontDescriptorCopyAttribute
 CFRunLoopGetCurrent CFRunLoopGetMain CFRunLoopRunInMode CFRunLoopStop CFRunLoopWakeUp
@@ -39,6 +39,10 @@ def codec(n):
 
 def call(system, name, a, b, c, d, e, f, g, h):
     vm, write = system.vm, system.vm.uc.mem_write
+    if name == 'TISCopyCurrentKeyboardInputSource':
+        # No macOS keyboard layout service. Physical keys and explicit
+        # characters are provided on NSEvent, independently of host layouts.
+        return 0
     if name == 'CFNotificationCenterGetDistributedCenter':
         if not hasattr(system, 'cf_center'):
             system.cf_center = vm.obj('CFNotificationCenter', [])
@@ -221,7 +225,10 @@ def call(system, name, a, b, c, d, e, f, g, h):
             obj[key] = vm.ref(c, 1)
             if old:
                 vm.ref(old, -1)
-            system.owned_dicts.add(a)
+            if vm.objects[a][0] == 'NSMutableDictionary':
+                vm.objc.owned_arrays[a] = obj.values()
+            else:
+                system.owned_dicts.add(a)
             return 0
         value = obj.get(key, 0)
         if isinstance(value, str):

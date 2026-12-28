@@ -88,7 +88,7 @@ class AppKit:
 
     classes = frozenset("""
         NSApplication NSMenu NSMenuItem NSString NSWindow NSAlert NSButton NSTextField NSNotification
-        NSProcessInfo NSLock NSBundle NSDictionary NSArray NSNumber AVAudioEngine
+        NSProcessInfo NSLock NSBundle NSDictionary NSMutableDictionary NSArray NSMutableArray NSEnumerator NSNumber AVAudioEngine
         NSSet NSMutableSet NSTrackingArea NSAttributedString NSMutableAttributedString
         NSDate NSDateFormatter NSRunLoop NSRegularExpression NSTextCheckingResult NSEvent NSCursor
         NSRunningApplication NSScreen NSNotificationCenter NSDistributedNotificationCenter NSWorkspace NSLocale NSView GCController CAMetalLayer NSColor NSColorSpace
@@ -180,7 +180,7 @@ class AppKit:
             value = dict(title='', keyEquivalent='', action=0, submenu=0, separator=False)
         elif kind in ('NSString', 'NSAttributedString', 'NSMutableAttributedString'):
             value = ''
-        elif kind in ('NSArray', 'NSSet', 'NSMutableSet'):
+        elif kind in ('NSArray', 'NSMutableArray', 'NSSet', 'NSMutableSet'):
             value = []
         elif kind == 'NSLock':
             value = dict(locked=False)
@@ -269,6 +269,12 @@ class AppKit:
         require(item not in self._owners, 'item already belongs to a menu')
         self._owners[item] = menu
         m['items'].append(self.vm.ref(item, 1))
+
+    def detach_items(self, menu, items):
+        for item in items:
+            require(self._owners.get(item) == menu, 'unexpected menu owner')
+            del self._owners[item]
+            self.vm.ref(item, -1)
 
     def _menu_item(self, p, title, action, key):
         d = self.vm.handle(p, 'NSMenuItem')
@@ -547,6 +553,17 @@ class AppKit:
         if name not in self.classes:
             return NotImplemented
         if kind == 'Class':
+            if (name, op) in (('NSMutableDictionary', 'dictionary'), ('NSMutableArray', 'array'),
+                              ('NSMutableDictionary', 'dictionaryWithCapacity:'),
+                              ('NSMutableArray', 'arrayWithCapacity:')):
+                return self._new(name, auto=True)
+            if name == 'NSRunningApplication' and op == 'runningApplicationsWithBundleIdentifier:':
+                # Expose only this guest process. Never inspect host applications.
+                bundle_id = getattr(self.vm.extension, 'bundle_info', {}).get('CFBundleIdentifier')
+                apps = []
+                if bundle_id and a in self.vm.objects and self.string(a) == bundle_id:
+                    apps.append(self.vm.ref(self._class(p, name, 'currentApplication'), 1))
+                return self.vm.autorelease(self.objc.array_taking_ownership(apps))
             if name == 'NSTextField' and op == 'labelWithString:':
                 return self._new(name, dict(text=self.string(a)), True)
             if name == 'NSNumber' and op.startswith('numberWith') and op.endswith(':'):
@@ -793,6 +810,17 @@ class AppKit:
                 self._attach(p, item)
                 self.vm.ref(item, -1)
                 return item
+            if op == 'removeAllItems':
+                items, v['items'] = v['items'], []
+                self.detach_items(p, items)
+                return 0
+            if op in ('removeItemAtIndex:', 'removeItem:'):
+                if op == 'removeItem:':
+                    require(a in v['items'], 'unknown NSMenu item')
+                    a = v['items'].index(a)
+                require(0 <= a < len(v['items']), 'invalid NSMenu index')
+                self.detach_items(p, [v['items'].pop(a)])
+                return 0
             if op == 'numberOfItems':
                 return len(v['items'])
             if op == 'itemAtIndex:':
@@ -911,6 +939,48 @@ class AppKit:
                         self.vm.ref(v.pop(), -1)
                 self.objc.owned_arrays[p] = v
                 return 0
+        if kind in ('NSMutableDictionary', 'NSMutableArray') and op == 'initWithCapacity:':
+            return p
+        if kind == 'NSMutableDictionary':
+            if op in ('setObject:forKey:', 'setObject:forKeyedSubscript:', 'removeObjectForKey:'):
+                key = self.string(a if op == 'removeObjectForKey:' else b)
+                item = 0 if op == 'removeObjectForKey:' else a
+                require(item or op != 'setObject:forKey:', 'nil dictionary value')
+                if item:
+                    require(key in v or len(v) < 65536, 'dictionary entry limit')
+                    self.vm.ref(item, 1)
+                old = v.pop(key, 0)
+                if item:
+                    v[key] = item
+                if old:
+                    self.vm.ref(old, -1)
+                self.objc.owned_arrays[p] = v.values()
+                return 0
+            if op == 'removeAllObjects':
+                while v:
+                    self.vm.ref(v.popitem()[1], -1)
+                return 0
+            if op in ('copy', 'copyWithZone:'):
+                return self._dictionary(v, False)
+            kind = 'NSDictionary'
+        if kind == 'NSMutableArray':
+            if op == 'addObject:':
+                require(a and len(v) < 65536, 'invalid mutable array insert')
+                v.append(self.vm.ref(a, 1))
+                self.objc.owned_arrays[p] = v
+                return 0
+            if op in ('removeObject:', 'removeAllObjects'):
+                for i in reversed(range(len(v))):
+                    if op == 'removeAllObjects' or a == v[i]:
+                        self.vm.ref(v.pop(i), -1)
+                return 0
+            kind = 'NSArray'
+        if kind == 'NSDictionary' and op == 'keyEnumerator':
+            require(all(isinstance(key, str) for key in v), 'non-string dictionary enumeration')
+            return self._new('NSEnumerator', iter(tuple(v)), True)
+        if kind == 'NSEnumerator' and op == 'nextObject':
+            key = next(v, None)
+            return self.nsstring(key, True) if key is not None else 0
         if kind in ('NSDictionary', 'NSArray', 'NSSet', 'NSMutableSet') and op == 'count':
             return len(v)
         if kind in ('NSArray', 'NSDictionary', 'NSSet', 'NSMutableSet') and op=='countByEnumeratingWithState:objects:count:':

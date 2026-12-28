@@ -56,7 +56,7 @@ class ObjCRegistry:
         NSObject _TtCs12_SwiftObject MTKView NSOpenGLView NSString NSData MTLRenderPipelineDescriptor
         MTLDepthStencilDescriptor MTLStencilDescriptor MTLSamplerDescriptor MTLVertexDescriptor
         MTLRenderPassDescriptor MTLTextureDescriptor NSApplication NSMenu NSMenuItem NSWindow NSAlert NSTextField NSButton
-        NSProcessInfo NSNotification NSLock NSBundle NSDictionary NSArray NSNumber
+        NSProcessInfo NSNotification NSLock NSBundle NSDictionary NSMutableDictionary NSArray NSMutableArray NSEnumerator NSNumber
         NSSet NSMutableSet NSTrackingArea NSAttributedString NSMutableAttributedString
         NSAutoreleasePool AVAudioEngine NSFileManager NSURL OS_dispatch_queue OS_dispatch_data NSError NSDate
         NSURLRequest NSMutableURLRequest NSURLConnection NSMutableData
@@ -75,6 +75,8 @@ class ObjCRegistry:
     parents = {
         'NSObject': None,
         'NSMutableSet': 'NSSet',
+        'NSMutableDictionary': 'NSDictionary',
+        'NSMutableArray': 'NSArray',
         'NSMutableAttributedString': 'NSAttributedString',
         'NSMutableURLRequest': 'NSURLRequest',
         'NSMutableData': 'NSData',

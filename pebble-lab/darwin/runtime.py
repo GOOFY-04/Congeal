@@ -367,6 +367,10 @@ class Darwin:
                 self.service('objc_autoreleasePoolPop',ob[1],0,0,0)
             if kind in ('CFRunLoopTimer','CFRunLoopObserver'):
                 self.callbacks.discard_handlers([ob[1]['block']])
+            if kind=='NSMenu' and ob[1]:
+                self.kit.detach_items(p, ob[1].get('items', []))
+            if kind=='NSMenuItem' and ob[1]:
+                self.ref(ob[1].get('submenu',0),-1)
             if kind=='NSImage':
                 for rep in ob[1].get('reps',[]):self.ref(rep,-1)
             if kind in ('NSData','NSMutableData') and self.foundation:
@@ -406,7 +410,8 @@ class Darwin:
         return p
     def handle(self,p,typ):
         obj=self.objects.get(p)
-        if obj is None or obj[0]!=typ:
+        if obj is None or (obj[0]!=typ and (obj[0],typ) not in (
+                ('NSMutableArray','NSArray'), ('NSMutableDictionary','NSDictionary'))):
             raise ValueError('wrong receiver, expected '+typ)
         return obj[1]
     def message(self,p,selector,a,b,c=0):

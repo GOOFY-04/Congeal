@@ -13,8 +13,9 @@ import time
 
 from image import require
 import clocks
+import accelerate
 
-FUNCTIONS = set("""
+FUNCTIONS = accelerate.FUNCTIONS | set("""
 CCRandomGenerateBytes arc4random arc4random_buf SecTrustCopyAnchorCertificates
 clGetPlatformIDs MPSSupportsMTLDevice _dyld_find_unwind_sections
 sigaction signal sbrk OSAtomicCompareAndSwap32Barrier OSAtomicCompareAndSwap64Barrier
@@ -24,8 +25,8 @@ CC_MD5 CC_SHA1 CC_SHA256 CC_SHA512 strncat
 NSSearchPathForDirectoriesInDomains NSHomeDirectory NSTemporaryDirectory _tlv_bootstrap
 _NSGetEnviron _NSGetArgv _NSGetArgc getprogname
 CFPreferencesCopyAppValue CFPreferencesGetAppBooleanValue CFPreferencesGetAppIntegerValue
-proc_pidpath _NSGetExecutablePath access isatty fileno getc fgetc realpath realpath$DARWIN_EXTSN
-lseek pread fstat bsearch qsort lab_compare_done getopt_long
+proc_pidpath _NSGetExecutablePath access isatty tcgetattr tcsetattr ioctl fileno getc fgetc realpath realpath$DARWIN_EXTSN
+lseek pread fstat fcntl bsearch qsort lab_compare_done getopt_long
 socket connect getaddrinfo freeaddrinfo
 wcslen wmemchr wmemcmp wmemcpy wmemset
 clock_gettime clock_getres mach_timebase_info mach_absolute_time mach_continuous_time
@@ -271,6 +272,8 @@ def _scan_integers(system, data, fmt, ap):
 
 
 def call(system, name, a, b, c, d, e, f, g, h):
+    if name in accelerate.FUNCTIONS:
+        return accelerate.call(system.vm, name, a, b, c, d, e, f, g)
     from unicorn.arm64_const import UC_ARM64_REG_SP as SP
     vm = system.vm
     text, read, write = vm.text, vm.uc.mem_read, vm.uc.mem_write
@@ -357,6 +360,19 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return _getopt(system, a, b, c, d, e)
     if name in ('bsearch', 'qsort', 'lab_compare_done'):
         return _compare(system, name, a, b, c, d, e)
+    if name == 'fcntl':
+        if a not in (0, 1, 2) and a not in system.fds:
+            return system.fail(9)
+        # Darwin F_GETFD / F_SETFD. Variadic arguments start on the
+        # guest stack. Never apply the flags to a host file descriptor.
+        if b == 1:
+            return system.fd_flags.get(a, 0)
+        if b == 2:
+            system.fd_flags[a] = system.get(vm.uc.reg_read(SP), 'I') & 1
+            return 0
+        if b == 3:  # F_GETFL. Guest inputs are read-only.
+            return int(a in (1, 2))
+        return system.fail(22)
     if name == 'fstat':
         if a not in (0, 1, 2) and a not in system.fds:
             return system.fail(9)
@@ -547,8 +563,10 @@ def call(system, name, a, b, c, d, e, f, g, h):
                     return 1 if left > right else -1
             return 0
         return a
-    if name == 'isatty':
-        return system.fail(25, 0)  # captured pipes
+    if name in ('isatty', 'tcgetattr', 'tcsetattr', 'ioctl'):
+        # Captured streams and plain guest files have no terminal device.
+        valid = a in (0, 1, 2) or a in system.fds
+        return system.fail(25 if valid else 9, 0 if name == 'isatty' else -1)
     if name in ('lseek','pread'):
         if a in (0, 1, 2):
             return system.fail(29)
@@ -574,7 +592,21 @@ def call(system, name, a, b, c, d, e, f, g, h):
         finally:
             file.seek(saved)
     if name == 'fileno':
-        return {system.stdin: 0, vm.stdout_file: 1, system.stderr: 2}.get(a, -1)
+        standard = {system.stdin: 0, vm.stdout_file: 1, system.stderr: 2}
+        if a in standard:
+            return standard[a]
+        if a in system.stream_fds:
+            return system.stream_fds[a]
+        # Expose a guest descriptor sharing the stream and offset, never
+        # the Windows CRT descriptor. In-memory streams have no host file.
+        if a not in system.streams or system.streams[a][2] not in system.readonly:
+            return system.fail(9)
+        fd = next((n for n in range(3, 256) if n not in system.fds), None)
+        if fd is None:
+            return system.fail(24)
+        system.fds[fd] = system.streams[a][0]
+        system.stream_fds[a] = fd
+        return fd
     if name in ('getc', 'fgetc'):
         raw = system.stream(a).read(1)
         return raw[0] if raw else -1

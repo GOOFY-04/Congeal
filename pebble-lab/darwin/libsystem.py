@@ -119,12 +119,12 @@ class LibSystem:
         strncmp strstr strtol strtoll strtoul strtoull strtoll_l strtoull_l time
         objc_storeStrong objc_retainAutorelease objc_retainAutoreleaseReturnValue
         objc_unsafeClaimAutoreleasedReturnValue objc_opt_new objc_alloc_init objc_opt_respondsToSelector
-        stat mkdir chdir fopen fclose fread fwrite fseek ftell fseeko ftello rewind
+        stat lstat mkdir chdir fopen fopen$DARWIN_EXTSN fclose fread fwrite fseek ftell fseeko ftello rewind
         _availability_version_check __assert_rtn
         feof ferror fputs fputc fflush remove rename
         vsnprintf snprintf snprintf_l vsnprintf_l sprintf __sprintf_chk fprintf
         localtime localtime_r gmtime gmtime_r strftime strftime_l mktime sysctl sysctlbyname popen system strerror strerror_r
-        open close mmap munmap read fdopen dlopen dlsym dlclose dlerror
+        open close mmap munmap posix_madvise madvise vm_allocate vm_deallocate read fdopen dlopen dlsym dlclose dlerror
         IOServiceMatching IOServiceGetMatchingServices IOIteratorNext IOObjectRelease
         IORegistryEntryFromPath IOMasterPort IOServiceGetMatchingService IORegistryEntryIDMatching
         dispatch_time dispatch_walltime dispatch_semaphore_create dispatch_semaphore_signal dispatch_semaphore_wait
@@ -167,6 +167,8 @@ class LibSystem:
         self.streams = {}
         self.paths = []
         self.fds = {}
+        self.stream_fds = {}
+        self.fd_flags = {}
         self.mapped = {}
         self.borrowed = {}
         self.map_free = []
@@ -272,6 +274,8 @@ class LibSystem:
         for stream in self.fds.values():
             stream.close()
         self.fds.clear()
+        self.stream_fds.clear()
+        self.fd_flags.clear()
 
     def attach(self, vm):
         self.vm = vm
@@ -677,13 +681,21 @@ class LibSystem:
                 return self.fail(2)
             if b:
                 return self.fail(13)
-            fd = next(n for n in range(3, 256) if n not in self.fds)
+            fd = next((n for n in range(3, 256) if n not in self.fds), None)
+            if fd is None:
+                return self.fail(24)
             self.fds[fd] = self.readonly[path].open('rb')
             return fd
         if name == 'close':
             if a not in self.fds:
                 return self.fail(9)
-            self.fds.pop(a).close()
+            self.fd_flags.pop(a, None)
+            stream = self.fds.pop(a)
+            for ptr, fd in list(self.stream_fds.items()):
+                if fd == a:
+                    del self.stream_fds[ptr]
+                    self.streams.pop(ptr, None)
+            stream.close()
             return 0
         if name == 'read':
             if a not in self.fds:
@@ -698,9 +710,41 @@ class LibSystem:
                 return self.fail(9, 0)
             if text(b) not in ('r', 'rb'):
                 return self.fail(13, 0)
+            if a in self.stream_fds.values():
+                return self.fail(22, 0)
             handle = vm.alloc(160)
-            self.streams[handle] = [self.fds.pop(a), False, '', False]
+            self.streams[handle] = [self.fds[a], False, '', False]
+            self.stream_fds[handle] = a
             return handle
+        if name in ('posix_madvise', 'madvise'):
+            # Anonymous/private guest mappings are already resident copies.
+            # Only accept advisory access patterns, never discard guest data.
+            error = 0
+            if a % 16384 or c not in (0, 1, 2, 3, 4):
+                error = 22
+            elif not any(start <= a and a+b <= start+n for start, n in self.mapped.items()):
+                error = 12
+            if name == 'posix_madvise':
+                return error
+            return self.fail(error) if error else 0
+        if name in ('vm_allocate', 'vm_deallocate'):
+            # Only the guest task port and non-executable private VM are mapped.
+            if (a & 0xffffffff) != 0x101:
+                return 4  # KERN_INVALID_ARGUMENT
+            if name == 'vm_deallocate':
+                return 0 if not c or self.call('munmap', b, c, 0, 0, 0, 0, 0, 0) == 0 else 1
+            if not b or (d & 0xffffffff) != 1:  # VM_FLAGS_ANYWHERE
+                return 4
+            address = self.call('mmap', 0, c, 3, 0x1002, 0, 0, 0, 0) if c else 0
+            if address < 0:
+                return 3  # KERN_NO_SPACE
+            try:
+                self.put(b, 'Q', address)
+            except Exception:
+                if address:
+                    self.call('munmap', address, c, 0, 0, 0, 0, 0, 0)
+                raise
+            return 0
         if name == 'mmap':
             # Map a guest-private copy. Changes never reach the resource.
             if a or not 0 < b <= min(512 << 20, self.map_limit) or c & ~3 or d not in (1, 2, 0x1002):
@@ -784,12 +828,13 @@ class LibSystem:
             if b:
                 write(a, raw[: b - 1] + b'\0')
             return len(raw)
-        if name in ('stat', 'mkdir', 'chdir', 'fopen', 'remove', 'rename'):
+        if name in ('stat', 'lstat', 'mkdir', 'chdir', 'fopen', 'fopen$DARWIN_EXTSN', 'remove', 'rename'):
             path = self.path(a)
             isdir = path in self.dirs
             exists = isdir or path in self.files or path in self.readonly
             writable = path.startswith(('/Users/guest/', '/tmp/')) and path not in self.readonly
-            if name == 'stat':
+            # Indexed guest files and in-memory files have no symlinks.
+            if name in ('stat', 'lstat'):
                 if not exists:
                     return self.fail(2)
                 size = (
@@ -850,7 +895,13 @@ class LibSystem:
                     self.files[path] = stream.getvalue()
             return 0
         if name == 'fclose':
+            if a not in self.streams:
+                return self.fail(9)
             stream, writable, path, _ = self.streams.pop(a)
+            if a in self.stream_fds:
+                fd = self.stream_fds.pop(a)
+                self.fd_flags.pop(fd, None)
+                self.fds.pop(fd)
             if writable:
                 self.files[path] = stream.getvalue()
             stream.close()
