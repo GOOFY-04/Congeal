@@ -130,6 +130,9 @@ def counters(vm):
         unboundImports=len(vm.missing), device=vm.adapter_name,
         deviceEnumerations=vm.events['MTLCopyAllDevices'],
         deviceRequests=vm.events['MTLCreateSystemDefaultDevice'],
+        **(dict(simd32Queries=getattr(metal, 'simd32_queries', 0),
+                simd32Accepted=getattr(metal, 'simd32_accepted', 0))
+           if getattr(system, 'experimental_family', 0) == 5001 else {}),
         mslRequests=len(vm.compilations), mslVersions=versions, fileLibraries=metal.file_libraries,
         dataLibraries=metal.data_libraries,
         dispatchDataBytes=system.dispatch_data.live, peakDispatchDataBytes=system.dispatch_data.peak,
@@ -369,7 +372,8 @@ class Launcher:
                            tickNanoseconds=clocks.resolution_ns)
         self.report['guestMacOS'] = options.guest_macos
         if getattr(options, 'experimental_family', 0):
-            self.report['experimentalFamily'] = f'Apple{options.experimental_family}'
+            self.report['experimentalFamily'] = ('Metal3Compute' if options.experimental_family == 5001
+                                                 else f'Apple{options.experimental_family}')
         if options.backend.is_file():
             with options.backend.open('rb') as binary:
                 self.report['backendSha256'] = hashlib.file_digest(binary, 'sha256').hexdigest()
@@ -762,8 +766,9 @@ def parser():
                            help='maximum live textures plus views (default 1024)')
             c.add_argument('--guest-macos', choices=('13.0', '14.0'), default='13.0',
                            help='version for guest availability checks and NSProcessInfo (default 13.0)')
-            c.add_argument('--experimental-family', type=int, choices=(1, 4), default=0,
-                           help='opt in to a partial Apple GPU family profile after checking Vulkan limits')
+            c.add_argument('--experimental-family', type=int, choices=(1, 4, 5001), default=0,
+                           help='opt in to a partial family after Vulkan checks (Apple 1/4 or Metal 3 '
+                                'SIMD32 compute selection only, no BF16 or matrix support)')
             c.add_argument('--msl23', action='store_true', help='opt in to an MSL 2.3 language ceiling')
             c.add_argument('--swapchain', action='store_true',
                            help='present one app-driven CAMetalLayer via Win32 Vulkan, read only requested frames')

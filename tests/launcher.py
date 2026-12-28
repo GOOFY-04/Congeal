@@ -2909,6 +2909,30 @@ class BufferTests(unittest.TestCase):
         self.assertTrue(api.supports_family(1, 1001))
         self.assertFalse(api.supports_family(1, 1002))
 
+    def test_simd32_profile_is_explicit_isolated_and_checks_each_limit(self):
+        from unittest.mock import Mock
+        lib = SimpleNamespace()
+        api = MetalABI.__new__(MetalABI)
+        vm = api.vm = SimpleNamespace(metal=SimpleNamespace(lib=lib), extension=SimpleNamespace())
+        for profile in (0, 1, 4):
+            vm.extension.experimental_family = profile
+            self.assertFalse(api.supports_family(1, 5001))
+        vm.extension.experimental_family = 5001
+        self.assertFalse(api.supports_family(1, 5001))
+        lib.rm_device_simd32_compute = Mock(return_value=False)
+        limits = [1024, 1024, 64, 32768, 1024]
+        lib.rm_device_compute_limit = Mock(side_effect=lambda dev, i: limits[i])
+        self.assertFalse(api.supports_family(1, 5001))
+        lib.rm_device_simd32_compute.return_value = True
+        for i, value in enumerate(limits):
+            limits[i] = 0
+            self.assertFalse(api.supports_family(1, 5001))
+            limits[i] = value
+        self.assertTrue(api.supports_family(1, 5001))
+        for family in (0, 1001, 1004, 1007, 2001, 5000, 5002):
+            self.assertFalse(api.supports_family(1, family))
+        self.assertEqual((api.simd32_queries, api.simd32_accepted), (8, 1))
+
     def test_volume_pitch_and_mips(self):
         from metal_abi import texture_size, transfer_bytes
         volume = dict(width=4, height=2, depth=8, mipmapLevelCount=4,

@@ -21,6 +21,20 @@ LIBS = [f'lib{x}.dylib' for x in ('llama-completion-impl', 'llama-common.1', 'll
                                 'ggml-cpu.1', 'ggml-blas.1', 'ggml-metal.1', 'ggml-rpc.1', 'ggml-base.1')]
 MODES = ('cpu', 'private', 'shared')
 PROMPT = 'Once upon a time'
+SMALL = 'stories260K.gguf'
+# GGUF, CPU greedy text (including the prompt), SIMD32 pipeline count,
+# launched invocations, and ordered per-submission function digest.
+QUANTIZED = {
+    'stories15M-q4_0.gguf': (
+        '66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739',
+        '71e62f13f8a8bf01d6789846b88eec0eb1bc83aa8211c5129103d18bc77f72a6',
+        15, 155622064, '9c0caf8a2c3f183b58faeaff060d841628b780ad968c8ab077f42123c701c4d5'),
+    'stories15M-q8_0.gguf': (
+        '2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6',
+        '33d7300c6fee4b7f0c4ac5cc32ad5b0ac3eb3385cbf4bed3ad5bf57c88f0eb9f',
+        14, 222805936, '172080dd381ef4377148cdb78b5913e8b797a9d52e509495897033743110959b'),
+}
+SHARED_FUNCTIONS = 'b9462a251e8b237208d36e18a05b1a15d08cdfa9f3ed40841d877d2d5e35e55b'
 
 
 def check(ok, reason):
@@ -35,7 +49,8 @@ def digest(path):
 
 def prepare(archive, model, folder, verify):
     check(digest(archive) == ARCHIVE, 'expected b13743 macOS arm64 archive')
-    check(model.name == 'stories260K.gguf' and digest(model) == MODEL, 'expected stories260K.gguf')
+    expected = MODEL if model.name == SMALL else QUANTIZED.get(model.name, (None,))[0]
+    check(expected and digest(model) == expected, 'unexpected GGUF name or digest')
     if not verify:
         folder.mkdir(parents=True, exist_ok=False)
     result = []
@@ -63,17 +78,23 @@ def launch(opts, mode):
                '--digest-transfers', '--grid-runs']
     for lib in LIBS:
         command.extend(['--library', str(directory/lib)])
-    if mode == 'shared':
+    if opts.model.name in QUANTIZED:
+        command.extend(['--guest-env', 'GGML_METAL_BF16_DISABLE=1'])
+    if mode == 'simd':
+        command.extend(['--experimental-family', '5001'])
+    if mode in ('shared', 'simd'):
         command.extend(['--guest-env', 'GGML_METAL_SHARED_BUFFERS_ENABLE=1'])
-    command.extend([str(directory/CLI), '--', '-m', '/Inputs/stories260K.gguf', '-p', PROMPT,
+    command.extend([str(directory/CLI), '--', '-m', '/Inputs/' + opts.model.name, '-p', PROMPT,
                     '-n', '64', '-ngl', '0' if mode == 'cpu' else '99', '-t', '1', '--temp', '0',
                     '--seed', '42', '--no-warmup'])
+    if opts.model.name in QUANTIZED:
+        command.extend(['-fa', 'off'])
     with (opts.out/(mode+'.log')).open('xb') as log:
         result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=700)
     check(result.returncode == 0, f'{mode} run failed, see local log')
 
 
-def completion(log):
+def completion(log, expected=OUTPUT):
     text = log.read_text(encoding='utf-8')
     check('Validation Error' not in text and 'VUID-' not in text and 'Congeal stopped' not in text,
           'validation or launcher error')
@@ -88,11 +109,17 @@ def completion(log):
     output, sep, rest = text.split('\n '+PROMPT, 1)[1].partition('\n\n')
     check(sep and 'common_perf_print:' in rest.splitlines()[0], 'partial completion')
     data = (PROMPT + output).encode('utf-8')
-    check(hashlib.sha256(data).hexdigest() == OUTPUT, 'output differs from greedy CPU reference')
+    check(hashlib.sha256(data).hexdigest() == expected, 'output differs from greedy CPU reference')
     return data, float(match[1])
 
 
-def process(report, hashes, backend, engine, mode):
+def process(report, hashes, backend, engine, mode, model=SMALL):
+    quant = QUANTIZED.get(model)
+    check(mode in (('cpu', 'shared', 'simd') if quant else MODES) and (quant or model == SMALL),
+          'unsupported control')
+    expected_family = 'Metal3Compute' if mode == 'simd' else None
+    check(report.get('experimentalFamily') == expected_family and report['guestMacOS'] == '14.0',
+          'incorrect guest profile')
     check(report['backend'] == 'Vulkan' and report['guestNetwork'] is False
           and report['backendSha256'] == backend and report['engineSha256'] == engine,
           'unexpected backend or engine')
@@ -107,17 +134,36 @@ def process(report, hashes, backend, engine, mode):
           and p['versionFallbacks'] == p['pipelineFailures'] == 0, 'shader failure or substitution')
     rows = p['dispatchDigests']
     check(not p['dispatchDigestsTruncated'] and not p['draws'] and not p['presents'], 'incomplete compute run')
+    if mode == 'simd':
+        check(p.get('simd32Queries', 0) > 0 and p['simd32Queries'] == p['simd32Accepted'],
+              'the guest did not select SIMD32 compute')
+    else:
+        check('simd32Queries' not in p and 'simd32Accepted' not in p, 'unexpected profile counters')
     if mode == 'cpu':
         check(not rows and p['submissions'] == p['dispatches'] == p['backendBatches'] ==
               p['computePipelines'] == p['gpuNanoseconds'] == 0, 'unexpected GPU work in CPU control')
         return p
+    pipelines, dispatches, invocations, batches = 7, 2752, 84864, 1984
+    if quant:
+        if mode == 'simd':
+            pipelines, invocations, functions = quant[2:]
+            dispatches, batches, submits, buffers = 7936, 64, 128, 67
+        else:
+            dispatches, invocations, batches = 3264, 816656, 2368
+            functions, submits, buffers = SHARED_FUNCTIONS, 2368, 15
+        trace = ''.join(r['functionSha256'] for r in rows)
+        check(p['submissions'] == submits and p['noCopyBuffers'] == buffers
+              and hashlib.sha256(trace.encode('ascii')).hexdigest() == functions,
+              'unexpected quantized transfers or kernel sequence')
     check(p['gpuNanoseconds'] > 0 and p['submissions'] == p['backendBatches'] == p['gpuTimedBatches']
-          and p['computePipelines'] == 7 and p['dispatches'] == 2752 and p['directInvocations'] == 84864,
+          and p['computePipelines'] == pipelines and p['dispatches'] == dispatches
+          and p['directInvocations'] == invocations,
           'missing or unexpected Metal dispatches')
     order = [row['submission'] for row in rows]
     check(order and order == sorted(set(order)) and 0 < order[0] <= order[-1] <= p['submissions']
-          and len(rows) == 1984 and all(row['gridRuns'] and row['unknownFunctions'] == 0
-                                        and row['functionSha256'] for row in rows)
+          and len(rows) == batches and all(row['gridRuns'] and row['unknownFunctions'] == 0
+                                           and row['functionSha256'] and not row['indirectGridDispatches']
+                                           and sum(g[0] for g in row['gridRuns']) == row['count'] for row in rows)
           and sum(row['count'] for row in rows) == p['dispatches']
           and sum(row['directInvocations'] for row in rows) == p['directInvocations'],
           'invalid per-submission launch records')
@@ -130,23 +176,33 @@ def main():
         ap.add_argument('--'+field, type=Path, required=True)
     ap.add_argument('--gpu', default='4060')
     ap.add_argument('--verify-only', action='store_true')
+    ap.add_argument('--rotate', type=int, choices=(0, 1, 2), default=0,
+                    help='rotate launch order to reduce warm-cache bias across repetitions')
     opts = ap.parse_args()
     if not opts.verify_only:
         check(not opts.out.exists(), 'use a fresh output directory')
     hashes = prepare(opts.archive, opts.model, opts.out/'bin', opts.verify_only)
     backend, engine = digest(opts.backend), digest(opts.engine/'unicorn.dll')
     runs, outputs, identities = {}, set(), set()
-    for mode in MODES:
+    quant = QUANTIZED.get(opts.model.name)
+    modes = ('cpu', 'shared', 'simd') if quant else MODES
+    for mode in modes[opts.rotate:] + modes[:opts.rotate]:
         if not opts.verify_only:
             launch(opts, mode)
         report = json.loads((opts.out/(mode+'.json')).read_bytes())
-        p = runs[mode] = process(report, hashes, backend, engine, mode)
-        data, speed = completion(opts.out/(mode+'.log'))
+        p = runs[mode] = process(report, hashes, backend, engine, mode, opts.model.name)
+        data, speed = completion(opts.out/(mode+'.log'), quant[1] if quant else OUTPUT)
         outputs.add(data)
         identities.add((p['device'], report['nativeImportsSha256'], report['guestMacOS']))
         print(f"{mode:7} {speed:6.2f} tokens/s, {p['submissions']} submissions, "
               f"{p['dispatches']} dispatches, {p['gpuNanoseconds']/1e6:.3f} ms GPU")
     check(len(identities) == len(outputs) == 1, 'control mismatch')
+    if quant:
+        check(runs['shared']['submissions'] > runs['simd']['submissions']
+              and runs['shared']['dispatches'] < runs['simd']['dispatches'],
+              'expected increased GPU work and fewer submissions')
+        print('PASS release files,', opts.model.name, 'CPU and Metal outputs, 64 tokens, two kernel traces')
+        return
     a, b = runs['private'], runs['shared']
     check(a['submissions'] > b['submissions'] and a['noCopyBuffers'] > b['noCopyBuffers'],
           'expected fewer transfers with shared buffers')

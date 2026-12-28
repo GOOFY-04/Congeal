@@ -41,6 +41,32 @@ def probe_swizzle(lib, check, own, device, queue, path):
     print('PASS sampled texture and view swizzles, including BGRA, repeated red and alpha one')
 
 
+def probe_simd32(lib, check, own, device, queue, path):
+    import struct
+    lib.rm_pipeline_compute.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_uint32, ct.c_bool] + [ct.c_uint32]*3
+    lib.rm_pipeline_compute.restype = ct.c_void_p
+    data = path.read_bytes()
+    library = own(lib.rm_library(device, data, len(data), 0))
+    fn = own(lib.rm_function(library, b'probe_simd32'))
+    pipeline = own(lib.rm_pipeline_compute(device, fn, 0, False, 0, 0, 0))
+    size = 4 * 96 * 32
+    buf = own(lib.rm_buffer(device, size, 0, None))
+    ct.memset(check(lib.rm_contents(buf)), 0xcd, size)
+    commands = (Record * 5)(Record(2), Record(11, 0, pipeline), Record(12, 0, buf),
+                            Record(19), Record(4))
+    commands[3].args[:6] = 4, 1, 1, 96, 1, 1
+    cmd = own(lib.rm_record(queue, commands, 5))
+    check(commit_for_wait(lib, cmd))
+    check(lib.rm_wait(cmd, False))
+    values = ct.string_at(check(lib.rm_contents(buf)), size)
+    for gid, actual in enumerate(struct.iter_unpack('<8I', values)):
+        base = gid & ~31
+        expected = (32, gid % 32, sum(range(base+1, base+33)), base+32, gid ^ 17, base+7, 1, 0)
+        if actual != expected:
+            raise AssertionError((gid, actual, expected))
+    print('PASS 384 lanes, 12 SIMD groups, lane IDs, sum, max, shuffle, broadcast and votes')
+
+
 def probe_extent(lib, check, own, device, queue):
     # The first clear covers the image. A second one covers only one
     # 32-pixel tile. Verify every pixel after the transfer to shared memory.
@@ -63,7 +89,7 @@ def probe_extent(lib, check, own, device, queue):
     print('PASS partial render area and preservation of adjacent tiles')
 
 
-def test(dll, gpu, shader=None):
+def test(dll, gpu, shader=None, reduction=None):
     metal = Metal(dll.resolve())
     check, lib = metal.checked, metal.lib
     with ExitStack() as stack:
@@ -82,6 +108,13 @@ def test(dll, gpu, shader=None):
         assert not abi.supports_family(device, 1005)
         queue = own(lib.rm_object(device, 1, 8))
         probe_extent(lib, check, own, device, queue)
+        if reduction:
+            assert not abi.supports_family(device, 5001)
+            vm.extension.experimental_family = 5001
+            if not abi.supports_family(device, 5001) or abi.supports_family(device, 1004):
+                raise ValueError('requires the isolated, fixed-width SIMD32 compute profile')
+            probe_simd32(lib, check, own, device, queue, reduction)
+            vm.extension.experimental_family = 4
         if shader:
             probe_swizzle(lib, check, own, device, queue, shader)
         tex = own(lib.rm_texture_with_depth(device, 70, 16, 16, 1, 2, 2, 1, 7, 1, 8))
@@ -113,5 +146,6 @@ if __name__ == '__main__':
     parser.add_argument('--backend', type=Path, required=True)
     parser.add_argument('--gpu', default='4060')
     parser.add_argument('--swizzle', type=Path, help='compiled tests/swizzle.metal library')
+    parser.add_argument('--reduction', type=Path, help='compiled tests/simd_reduction.metal library')
     options = parser.parse_args()
-    test(options.backend, options.gpu, options.swizzle)
+    test(options.backend, options.gpu, options.swizzle, options.reduction)

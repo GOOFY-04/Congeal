@@ -50,6 +50,7 @@ pub(crate) struct Context {
     device_type: u32,
     compute_limits: [u32; 5],
     cube_and_quad: bool,
+    simd32_compute: bool,
     samplers: Arc<Pool>,
     textures: Arc<Pool>,
 }
@@ -91,9 +92,34 @@ impl Context {
             // permutations in both fragment and compute shaders. Check the
             // selected device (the runtime also requires imageCubeArray).
             let mut subgroup = ash::vk::PhysicalDeviceSubgroupProperties::default();
-            let mut extended = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
+            let mut sizes = ash::vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+            let mut extended = ash::vk::PhysicalDeviceProperties2::default()
+                .push_next(&mut subgroup)
+                .push_next(&mut sizes);
             unsafe { api.raw().1.get_physical_device_properties2(gpu.raw(), &mut extended) };
-            let features = unsafe { api.raw().1.get_physical_device_features(gpu.raw()) };
+            let mut v12 = ash::vk::PhysicalDeviceVulkan12Features::default();
+            let mut v13 = ash::vk::PhysicalDeviceVulkan13Features::default();
+            let mut full = ash::vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut v12)
+                .push_next(&mut v13);
+            unsafe { api.raw().1.get_physical_device_features2(gpu.raw(), &mut full) };
+            let features = full.features;
+            // Only expose the opt-in reduction profile on fixed-width hardware.
+            // A default width of 32 alone does not guarantee that every compiled
+            // kernel uses 32 lanes. Do not claim matrix or bfloat support.
+            use ash::vk::SubgroupFeatureFlags as Ops;
+            let simd32_compute = subgroup.subgroup_size == 32
+                && sizes.min_subgroup_size == 32
+                && sizes.max_subgroup_size == 32
+                && subgroup.supported_stages.contains(ash::vk::ShaderStageFlags::COMPUTE)
+                && subgroup.supported_operations.contains(
+                    Ops::BASIC | Ops::VOTE | Ops::ARITHMETIC | Ops::BALLOT | Ops::SHUFFLE | Ops::SHUFFLE_RELATIVE,
+                )
+                && v12.shader_subgroup_extended_types != 0
+                && v12.shader_float16 != 0
+                && v12.shader_int8 != 0
+                && v13.compute_full_subgroups != 0
+                && v13.subgroup_size_control != 0;
             let cube_and_quad = features.image_cube_array != 0
                 && props.limits.max_image_dimension_cube >= 8192
                 && props.limits.max_image_array_layers >= 2048
@@ -103,6 +129,7 @@ impl Context {
                 && subgroup.supported_operations.contains(ash::vk::SubgroupFeatureFlags::QUAD);
             return Ok(Self {
                 cube_and_quad,
+                simd32_compute,
                 device_type: props.device_type.as_raw() as u32,
                 compute_limits: [
                     props.limits.max_compute_work_group_size[0],
@@ -199,6 +226,10 @@ pub unsafe extern "C" fn rm_supports_texture_sample_count(h: H, count: u32) -> b
 #[no_mangle]
 pub unsafe extern "C" fn rm_device_cube_and_quad(h: H) -> bool {
     ffi(false, || Ok(get(h)?.ctx.cube_and_quad))
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_device_simd32_compute(h: H) -> bool {
+    ffi(false, || Ok(get(h)?.ctx.simd32_compute))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rm_device_compute_limit(h: H, which: u32) -> u32 {

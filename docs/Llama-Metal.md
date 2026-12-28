@@ -44,6 +44,66 @@ Each GPU path created seven compute pipelines and ran 84,864 direct invocations.
 
 The shared-buffer setting removed 4,930 submissions without changing the compute launch sequence. The tiny workload remains slower with GPU offload than on the translated CPU. Both backend synchronization and CPU-side processing are significant. Numbers from this model do not predict performance on large or quantized language models.
 
+## Quantized models and SIMD reductions
+
+The same ARM64 CLI ran two more [TinyLlamas GGUF files](https://huggingface.co/ggml-org/models-moved/tree/main/tinyllamas). The CLI reports 24.41 million parameters including the vocabulary tensors. Use the filenames below, including case. The [harness](../tests/llama_metal.py) verifies both model digests and the release files.
+
+| File | SHA-256 |
+| --- | --- |
+| `stories15M-q4_0.gguf` | `66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739` |
+| `stories15M-q8_0.gguf` | `2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6` |
+
+The [b13743 device check](https://github.com/ggml-org/llama.cpp/blob/b13743/ggml/src/ggml-metal/ggml-metal-device.m#L1076-L1085) uses Metal family queries to select SIMD reductions, matrix operations and BF16. For these two inputs, all three controls set `-fa off` and `--guest-env GGML_METAL_BF16_DISABLE=1`. Both GPU modes also use shared buffers. Only the SIMD32 mode adds `--experimental-family 5001`. This opts into a **partial, compute-only** Metal 3 profile. Apple7 remains unavailable. No SIMD-group matrix instructions or BF16 are enabled. Do not rely on this option for untested Metal 3 features.
+
+The backend checks Vulkan compute subgroups for basic operations, vote, arithmetic, ballot and both shuffle types. It requires minimum, default and maximum widths of 32, full compute subgroups, subgroup size control, extended subgroup types, FP16 and Int8. The launcher additionally requires at least 1,024 threads per group, X and Y limits of at least 1,024 each and 32 KiB of shared memory. Missing exports or failed checks leave the family query false. The test fails if the guest does not make a successful query. It checks the ordered compute function digests in addition to the counters.
+
+```powershell
+foreach ($q in 'q4','q8') {
+    foreach ($i in 0,1,2) {
+        $argsForRun = @(
+            '--archive', "$inputs/llama-b13743-bin-macos-arm64.tar.gz",
+            '--model', "$inputs/stories15M-${q}_0.gguf",
+            '--engine', 'target/guest-engine/vectors',
+            '--backend', 'target/multi-draw/release/reverse_molten.dll',
+            '--gpu', '4060', '--out', "$inputs/quant-$q-$i", '--rotate', $i
+        )
+        python -I -B tests/llama_metal.py @argsForRun
+        if ($LASTEXITCODE) { throw 'Quantized control failed' }
+        python -I -B tests/llama_metal.py @argsForRun --verify-only
+        if ($LASTEXITCODE) { throw 'Quantized verification failed' }
+    }
+}
+```
+
+Each row is the median of three runs with rotated launch order. The engine and native import bridge were unchanged. The backend with Vulkan feature queries had SHA-256 `bf246f6d4937d80f2ae1581c4e053a23403b2727e6226f67c0115ef90fe9c553`. The GPU was an RTX 4060 Laptop. Six further runs with Vulkan validation and synchronization checks passed and are excluded from the medians.
+
+| Model | Mode | Decode tokens/s | Wall (s) | Submissions | Dispatches | GPU (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Q4_0 | ARM64 CPU | 26.21 | 7.734 | 0 | 0 | 0 |
+| Q4_0 | Metal shared | 9.86 | 12.063 | 2,368 | 3,264 | 62.306 |
+| Q4_0 | Metal shared + SIMD32 | 23.65 | 7.890 | 128 | 7,936 | 732.377 |
+| Q8_0 | ARM64 CPU | 27.02 | 7.672 | 0 | 0 | 0 |
+| Q8_0 | Metal shared | 9.91 | 12.015 | 2,368 | 3,264 | 62.389 |
+| Q8_0 | Metal shared + SIMD32 | 22.61 | 8.062 | 128 | 7,936 | 849.776 |
+
+SIMD32 increased the median decode rate by **2.40× on Q4_0** and **2.28× on Q8_0** over the default shared-buffer Metal mode. The regular shared mode executed seven compute pipelines and 816,656 invocations. The new profile used 15 pipelines and 155,622,064 invocations on Q4_0, or 14 pipelines and 222,805,936 invocations on Q8_0. It moved more work to the GPU while reducing transfers and submissions. A separate verbose Q4_0 diagnostic showed the guest loading `kernel_mul_mv_q4_0_f32`. This remains mixed execution. CPU decoding was faster for both small models.
+
+All 18 timed runs exited normally and accepted 39 of 39 MSL 2.3 libraries. Each quantization matched its own 64-token CPU output. SHA-256 of the prompt plus decoded text was `71e62f13f8a8bf01d6789846b88eec0eb1bc83aa8211c5129103d18bc77f72a6` on Q4_0 and `33d7300c6fee4b7f0c4ac5cc32ad5b0ac3eb3385cbf4bed3ad5bf57c88f0eb9f` on Q8_0. The guest warned about tokenizer metadata and a 256-token context exceeding the training length of 128. This test used only 69 tokens including the prompt.
+
+### Independent SIMD check
+
+Compile the small [MSL probe](../tests/simd_reduction.metal) with Metal Developer Tools. Run on the same physical device that will execute the application. This loads an actual metallib, translates its AIR and checks 384 lanes across twelve subgroups against a CPU reference. It covers subgroup width, lane index, float sum and maximum, XOR shuffle, broadcast and both votes.
+
+```powershell
+$env:LIBUNICORN_PATH = (Resolve-Path 'target/guest-engine/vectors').Path
+& "$env:RM_METAL_BIN/metal.exe" '-std=macos-metal2.3' -c tests/simd_reduction.metal -o target/simd.air
+if ($LASTEXITCODE) { throw 'AIR compilation failed' }
+& "$env:RM_METAL_BIN/metallib.exe" target/simd.air -o target/simd.metallib
+if ($LASTEXITCODE) { throw 'Library creation failed' }
+python -B tests/volume_texture.py --gpu 4060 --reduction target/simd.metallib `
+  --backend target/multi-draw/release/reverse_molten.dll
+```
+
 ## Scope
 
 - `newBufferWithBytesNoCopy` keeps the same guest address while Vulkan owns the backing. The bridge migrates the covered pages at bind and release, retains guest permissions, checks overlaps and reports the requested length to the deallocator.

@@ -528,6 +528,24 @@ class MetalABI:
     def supports_family(self, device, family):
         # Opt-in, partial shader-selection profile, not a conformance claim.
         profile = getattr(self.vm.extension, 'experimental_family', 0)
+        if profile == 5001:
+            # Metal 3 is an independent family. This compute-only probe must
+            # not cause a positive response to Apple GPU family queries.
+            if family != 5001:
+                return False
+            self.simd32_queries = getattr(self, 'simd32_queries', 0) + 1
+            api = self.vm.metal.lib
+            capable = getattr(api, 'rm_device_simd32_compute', None)
+            limit = getattr(api, 'rm_device_compute_limit', None)
+            if not capable or not limit:
+                return False
+            capable.argtypes, capable.restype = [P], B
+            limit.argtypes, limit.restype = [P, U], U
+            limits = (1024, 1024, 1, 32768, 1024)
+            if not capable(device) or any(limit(device, i) < n for i, n in enumerate(limits)):
+                return False
+            self.simd32_accepted = getattr(self, 'simd32_accepted', 0) + 1
+            return True
         if profile not in (1, 4) or not 1001 <= family <= 1000 + profile:
             return False
         api = self.vm.metal.lib
