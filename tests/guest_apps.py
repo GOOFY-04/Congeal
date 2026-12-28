@@ -229,6 +229,79 @@ class AppLaunchTests(unittest.TestCase):
         fs.message(defaults, 'floatForKey:', key)
         self.assertEqual(kit._float(), 0.)
 
+    def test_ordered_windows_snapshot_survives_closing_and_changing_keys(self):
+        from appkit import AppKit
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace, vm.metal_labels = {}, [], [], {}
+        vm.abi = vm.pipeline = None
+        vm.native_resource_type = type(None)
+        kit = vm.kit = AppKit(vm)
+        app = kit.alloc(vm.objc.cls('NSApplication'))
+        first, second = (kit.alloc(vm.objc.cls('NSWindow')) for _ in range(2))
+        kit.message(first, 'makeKeyAndOrderFront:')
+        kit.message(second, 'orderFront:')
+        self.assertEqual(kit.message(app, 'keyWindow'), first)
+        snapshot = kit.message(app, 'orderedWindows')
+        self.assertEqual(vm.handle(snapshot, 'NSArray'), [second, first])
+        kit.message(second, 'makeKeyWindow')
+        self.assertEqual(kit.message(app, 'keyWindow'), second)
+        kit.message(second, 'orderBack:')
+        self.assertEqual(kit.window_order, [first, second])
+        kit.message(first, 'close')
+        vm.ref(first, -1)
+        self.assertEqual(vm.handle(snapshot, 'NSArray'), [second, first])
+        self.assertIn(first, vm.objects)
+        vm.ref(snapshot, -1)
+        self.assertNotIn(first, vm.objects)
+        kit.message(second, 'orderOut:')
+        self.assertEqual(vm.handle(kit.message(app, 'orderedWindows'), 'NSArray'), [])
+        self.assertEqual(kit.message(app, 'keyWindow'), 0)
+
+    def test_planar_bitmap_custom_cursor_keeps_image_and_mask(self):
+        from appkit import AppKit
+        from unicorn.arm64_const import UC_ARM64_REG_SP as SP
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace, vm.metal_labels = {}, [], [], {}
+        vm.abi = vm.pipeline = None
+        vm.native_resource_type = type(None)
+        kit = vm.kit = AppKit(vm)
+        rep = kit.alloc(vm.objc.cls('NSBitmapImageRep'))
+        init = ('initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:'
+                'hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:')
+        vm.uc.reg_write(SP, RIGHT+512)
+        white = kit.nsstring('NSDeviceWhiteColorSpace')
+        for row, height in ((1, 6), (3, 0), (3, 1 << 26)):
+            vm.uc.mem_write(RIGHT+512, struct.pack('<4Q', 1, white, row, 1))
+            with self.assertRaisesRegex(ValueError, 'invalid planar'):
+                kit.message(rep, init, 0, 19, height, 1, 2, 1)
+        with self.assertRaisesRegex(ValueError, 'unsupported planar'):
+            kit.message(rep, init, RIGHT, 19, 6, 1, 2, 1)
+        self.assertEqual(kit.message(rep, init, 0, 19, 6, 1, 2, 1), rep)
+        self.assertEqual(kit.message(rep, 'bytesPerPlane'), 18)
+        self.assertEqual(kit.message(rep, 'numberOfPlanes'), 2)
+        pixels = kit.message(rep, 'bitmapData')
+        self.assertGreaterEqual(vm.top, pixels+36)
+        vm.uc.mem_write(pixels, b'\xaa'*18+b'\x55'*18)
+        image = kit.alloc(vm.objc.cls('NSImage'))
+        kit._return_doubles(19., 6.)
+        kit.message(image, 'initWithSize:')
+        kit.message(image, 'addRepresentation:', rep)
+        cursor = kit.alloc(vm.objc.cls('NSCursor'))
+        kit._return_doubles(4., 2.)
+        kit.message(cursor, 'initWithImage:hotSpot:', image)
+        for p in (rep, image):
+            vm.ref(p, -1)
+        kit.message(cursor, 'set')
+        vm.ref(cursor, -1)
+        self.assertEqual(kit.message(cursor, 'image'), image)
+        kit._return_doubles(0., 0.)
+        kit.message(cursor, 'hotSpot')
+        self.assertEqual(kit._doubles(2), [4., 2.])
+        self.assertEqual(vm.uc.mem_read(kit.message(rep, 'bitmapData')+18, 18), b'\x55'*18)
+        arrow = kit.message(vm.objc.cls('NSCursor'), 'arrowCursor')
+        kit.message(arrow, 'set')
+        self.assertTrue(all(x not in vm.objects for x in (cursor, image, rep)))
+
     def test_virtual_cursor_converts_display_to_cocoa_coordinates(self):
         from appkit import AppKit
         from coregraphics import CoreGraphics, D0
@@ -475,6 +548,88 @@ class GuestServices(unittest.TestCase):
         self.assertEqual(call('rewind', p.stdin), 0)
         self.assertEqual(call('getc', p.stdin), ord('a'))
 
+    def test_guest_console_lines_on_demand_and_shared_position(self):
+        import runner
+        import io
+        vm, p, call = self.vm, self.proc, self.invoke
+        p.stdin, p.stderr = LEFT+64, LEFT+128
+        src = io.BytesIO(b'A\xc3\xa9\r\nnext\nend')
+        stream = runner.LineInput(src, float('inf'))
+        p.set_stdin(stream)
+        self.assertEqual(call('read', 0, RIGHT, 0), 0)
+        self.assertEqual(src.tell(), 0)
+        self.assertEqual(call('getc', p.stdin), ord('A'))
+        self.assertEqual(src.tell(), 5)
+        self.assertEqual(call('ungetc', ord('x'), p.stdin), ord('x'))
+        self.assertEqual(call('read', 0, RIGHT, 9), 4)
+        self.assertEqual(vm.uc.mem_read(RIGHT, 4), b'x\xc3\xa9\n')
+        self.assertEqual(call('ftell', p.stdin), 4)
+        self.assertEqual(call('fseek', p.stdin, 0, 0), -1)
+        self.assertEqual(vm.syscall(3, 0, RIGHT, 8, 0), (5, 0))
+        self.assertEqual(vm.uc.mem_read(RIGHT, 5), b'next\n')
+        self.assertEqual((stream.lines, src.tell()), (2, 10))
+        self.assertEqual(call('fread', RIGHT, 1, 3, p.stdin), 3)
+        self.assertEqual(vm.uc.mem_read(RIGHT, 3), b'end')
+        self.assertEqual((stream.lines, stream.delivered), (3, 12))
+        self.assertEqual(call('fgetc', p.stdin), -1)
+        self.assertEqual(call('feof', p.stdin), 1)
+        stream.close()
+        self.assertFalse(src.closed)
+
+    def test_guest_fread_collects_multiple_lines(self):
+        import io
+        import runner
+        vm, p, call = self.vm, self.proc, self.invoke
+        p.stdin, p.stderr = LEFT+64, LEFT+128
+        src = io.BytesIO(b'ab\r\ncd\nef')
+        stream = runner.LineInput(src, float('inf'), owned=True)
+        p.set_stdin(stream)
+        self.assertEqual(call('fread', RIGHT, 2, 3, p.stdin), 3)
+        self.assertEqual(vm.uc.mem_read(RIGHT, 6), b'ab\ncd\n')
+        self.assertEqual(call('feof', p.stdin), 0)
+        self.assertEqual(call('fread', RIGHT, 1, 4, p.stdin), 2)
+        self.assertEqual(vm.uc.mem_read(RIGHT, 2), b'ef')
+        self.assertEqual(call('feof', p.stdin), 1)
+        stream.close()
+        self.assertTrue(src.closed)
+
+    def test_guest_console_idle_timeout(self):
+        import os
+        import runner
+        import time
+        read_fd, write_fd = os.pipe()
+        with open(write_fd, 'wb'), open(read_fd, 'rb') as source:
+            stream = runner.LineInput(source, time.monotonic()+0.05, owned=True)
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'execution timeout'):
+                    stream.read(1)
+                stream.close()
+                self.assertFalse(source.closed)
+            finally:
+                os.write(write_fd, b'\n')
+
+    def test_guest_console_line_errors_and_limits(self):
+        import runner
+        import io
+        for raw, message in ((b'\xff', 'UTF-8'), (b'12345', 'exceeds')):
+            stream = runner.LineInput(io.BytesIO(raw), float('inf'))
+            stream.limit = 4
+            with self.assertRaisesRegex(ValueError, message):
+                stream.read(1)
+        stream = runner.LineInput(io.BytesIO(b'ab\ncd\n'), float('inf'))
+        stream.limit = 5
+        self.assertEqual(stream.read(3), b'ab\n')
+        with self.assertRaisesRegex(ValueError, 'exceeds'):
+            stream.read(3)
+        stream = runner.LineInput(io.BytesIO(b'a'), 0)
+        with self.assertRaisesRegex(RuntimeError, 'execution timeout'):
+            stream.read(1)
+        self.assertEqual(stream.source.tell(), 0)
+        parser = runner.parser()
+        from contextlib import redirect_stderr
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(['run', '--stdin-file', 'file', '--stdin-lines', 'app'])
+
     def test_guest_console_byte_and_wide_output(self):
         vm, p, call = self.vm, self.proc, self.invoke
         vm.stdout_file, vm.stdout = LEFT+64, bytearray()
@@ -558,6 +713,50 @@ class GuestServices(unittest.TestCase):
             self.assertEqual(call('close', fd), 0)
         self.assertNotIn('/tmp/pixels.bin', system.files)
         self.assertNotIn('/tmp/moved.bin', system.files)
+
+    def test_chmod_tracks_guest_file_lifetime_without_host_changes(self):
+        vm, system, call = self.vm, self.proc, self.invoke
+        import tempfile
+        from pathlib import Path
+        put = lambda s: vm.bytes(s.encode()+bytes(1))
+        p, q = put('/tmp/first'), put('/tmp/second')
+        fd = call('open', p, 0x202)
+        self.assertGreaterEqual(fd, 3)
+        self.assertEqual(call('chmod', p, 0o444), 0)
+        self.assertEqual(call('access', p, 2), -1)
+        self.assertEqual(call('access', p, 4), 0)
+        self.assertEqual(call('open', p, 1), -1)
+        self.assertEqual(call('write', fd, put('ok'), 2), 2)
+        self.assertEqual(call('rename', p, q), 0)
+        self.assertEqual(call('stat', q, RIGHT), 0)
+        self.assertEqual(system.get(RIGHT+4, 'H'), 0o100444)
+        self.assertEqual(call('chmod', q, 0o600), 0)
+        self.assertEqual(call('fstat', fd, RIGHT), 0)
+        self.assertEqual(system.get(RIGHT+4, 'H'), 0o100600)
+        self.assertEqual(call('unlink', q), 0)
+        self.assertEqual(call('chmod', q, 0o600), -1)
+        self.assertEqual(system.get(system.errno, 'I'), 2)
+        replacement = call('open', q, 0x202)
+        self.assertEqual(call('fstat', replacement, RIGHT), 0)
+        self.assertEqual(system.get(RIGHT+4, 'H'), 0o100644)
+        self.assertEqual(call('fstat', fd, RIGHT), 0)
+        self.assertEqual(system.get(RIGHT+4, 'H'), 0o100600)
+        for f in (fd, replacement):
+            self.assertEqual(call('close', f), 0)
+        with tempfile.TemporaryDirectory() as folder:
+            host = Path(folder)/'file'
+            host.write_bytes(b'data')
+            before = host.stat().st_mode
+            system.readonly['/tmp/input'] = host
+            self.assertEqual(call('chmod', put('/tmp/input'), 0), -1)
+            self.assertEqual(system.get(system.errno, 'I'), 13)
+            self.assertEqual(host.stat().st_mode, before)
+        self.assertEqual(call('mkdir', p, 0o755), 0)
+        self.assertEqual(call('chmod', p, 0o700), 0)
+        self.assertEqual(call('stat', p, RIGHT), 0)
+        self.assertEqual(system.get(RIGHT+4, 'H'), 0o40700)
+        self.assertEqual(call('rmdir', p), 0)
+        self.assertNotIn('/tmp/first', system.directory_modes)
 
     def test_virtual_stream_and_fd_share_data_append_and_offset(self):
         vm, system, call = self.vm, self.proc, self.invoke

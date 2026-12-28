@@ -504,7 +504,7 @@ def call(system, name, a, b, c, d, e, f, g, h):
         stream = system.fds.get(a)
         regular = stream is not None and stream.seekable()
         if isinstance(stream, MemoryFile):
-            size, mode = len(stream.data), 0o100644
+            size, mode = len(stream.data), 0o100000 | getattr(stream.data, 'mode', 0o644)
         else:
             size = os.fstat(stream.fileno()).st_size if regular else 0
             mode = 0o100444 if regular else (0o20444 if stream and not hasattr(stream, 'writer') else 0o10600)
@@ -702,6 +702,9 @@ def call(system, name, a, b, c, d, e, f, g, h):
         path = system.path(a)
         if path not in system.dirs and path not in system.readonly and path not in system.files:
             return system.fail(2)
+        mode = getattr(system.files.get(path), 'mode', system.directory_modes.get(path))
+        if mode is not None and ((mode >> 6) & b) != (b & 7):
+            return system.fail(13)
         if b & 2 and path not in system.files and not path.startswith(('/tmp/', '/Users/guest/')):
             return system.fail(13)
         return 0

@@ -20,7 +20,7 @@ import local_streams
 import dyld_images
 import directories
 import corefoundation
-from memory_file import MemoryFile, open_memory, MODES, MAX_SIZE, CLOEXEC, APPEND
+from memory_file import FileData, MemoryFile, open_memory, MODES, MAX_SIZE, CLOEXEC, APPEND
 from unicorn.arm64_const import (
     UC_ARM64_REG_SP as SP,
     UC_ARM64_REG_X19 as X19,
@@ -168,7 +168,7 @@ class LibSystem:
         objc_unsafeClaimAutoreleasedReturnValue objc_opt_new objc_alloc_init objc_opt_respondsToSelector
         stat lstat mkdir chdir fopen fopen$DARWIN_EXTSN fclose fread fwrite fseek ftell fseeko ftello rewind
         _availability_version_check __assert_rtn
-        feof ferror fputs putc fputc fputwc fflush remove rename unlink fsync ftruncate
+        feof ferror fputs putc fputc fputwc fflush remove rename unlink fsync ftruncate chmod
         vsnprintf snprintf snprintf_l vsnprintf_l sprintf __sprintf_chk fprintf NSLog
         localtime localtime_r gmtime gmtime_r strftime strftime_l mktime sysctl sysctlbyname popen system strerror strerror_r
         pthread_jit_write_protect_np sys_icache_invalidate
@@ -213,6 +213,7 @@ class LibSystem:
         self.dirs.update('/Users/guest/' + suffix for suffix in (
             'Library', 'Library/Caches', 'Library/Application Support', 'Documents', 'Downloads'))
         self.files = {}
+        self.directory_modes = {}
         self.readonly = {}
         for name, path in (resources or {}).items():
             require(name.startswith('/') and path.is_file(), 'invalid resource')
@@ -598,9 +599,12 @@ class LibSystem:
         return stream.read(count)
 
     def feed_stdin(self, data):
+        self.set_stdin(io.BytesIO(data))
+
+    def set_stdin(self, stream):
         # The FILE pointer, libc read and direct Darwin read must share a cursor.
         self.pushback.pop(self.stdin, None)
-        stream = self.vm.stdin_stream = io.BytesIO(data)
+        self.vm.stdin_stream = stream
         self.streams[self.stdin] = [stream, False, '', False]
 
     def put_bytes(self, p, raw):
@@ -1305,6 +1309,20 @@ class LibSystem:
             if b:
                 write(a, raw[: b - 1] + b'\0')
             return len(raw)
+        if name == 'chmod':
+            path = self.path(a)
+            if path not in self.files and path not in self.dirs and path not in self.readonly:
+                return self.fail(2)
+            if path in self.readonly or not path.startswith(('/tmp/', self.env['HOME']+'/')):
+                return self.fail(13)
+            if path in self.dirs:
+                self.directory_modes[path] = b & 0o777
+            else:
+                data = self.files[path]
+                if not isinstance(data, FileData):
+                    self.files[path] = data = FileData(data)
+                data.mode = b & 0o777
+            return 0
         if name in ('stat', 'lstat', 'mkdir', 'chdir', 'fopen', 'fopen$DARWIN_EXTSN', 'remove', 'unlink', 'rename'):
             path = self.path(a)
             isdir = path in self.dirs
@@ -1410,6 +1428,13 @@ class LibSystem:
             if isinstance(stream, MemoryFile) and not stream.readable():
                 return self.fail(9, 0)
             raw = self.read_bytes(d, b*c)
+            if 0 < len(raw) < b*c and getattr(stream, 'line_buffered', False):
+                # A descriptor read may end at a line boundary. fread must
+                # keep filling the request until it sees EOF or an error.
+                data = bytearray(raw)
+                while len(data) < b*c and (chunk := stream.read(b*c-len(data))):
+                    data.extend(chunk)
+                raw = bytes(data)
             if raw:
                 write(a, raw)
             if len(raw) < b * c:

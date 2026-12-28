@@ -359,6 +359,95 @@ def record_lines(log, data, size, encoder, start, vm=None):
         log.append(mark)
 
 
+class LineInput:
+    """Opt-in UTF-8 console input. Read only on a guest request, never ahead of a line."""
+    limit = 1 << 20
+    line_buffered = True
+
+    @classmethod
+    def console(cls, deadline):
+        # Use a private stream so shutdown never waits for a reader that
+        # holds the interpreter's stdin lock on a silent console or pipe.
+        return cls(open(os.dup(sys.stdin.fileno()), 'rb'), deadline, owned=True)
+
+    def __init__(self, source, deadline, *, owned=False):
+        self.owned = owned
+        self.pending = False
+        self.source = source
+        self.deadline = deadline
+        self.buffer = b''
+        self.pos = self.total = self.delivered = self.lines = 0
+        self.closed = self.eof = False
+
+    def readable(self):
+        return not self.closed
+
+    def tell(self):
+        return self.delivered
+
+    def seek(self, *_):
+        raise OSError('console is not seekable')
+
+    def close(self):
+        self.closed = True
+        self.buffer = b''
+        self.pos = 0
+        if self.owned and not self.pending:
+            self.source.close()
+
+    def _readline(self):
+        import queue
+        import threading
+        result = queue.Queue()
+        size = self.limit-self.total+1
+
+        def reader():
+            try:
+                result.put(self.source.readline(size))
+            except Exception as exc:
+                result.put(exc)
+
+        self.pending = True
+        threading.Thread(target=reader, daemon=True).start()
+        remaining = max(0, self.deadline-time.monotonic())
+        try:
+            line = result.get(timeout=min(remaining, threading.TIMEOUT_MAX))
+        except queue.Empty:
+            raise RuntimeError('guest execution timeout') from None
+        self.pending = False
+        if isinstance(line, Exception):
+            raise line
+        return line
+
+    def read(self, count):
+        require(not self.closed and count >= 0, 'invalid console read')
+        if not count or self.eof:
+            return b''
+        if self.pos == len(self.buffer):
+            if time.monotonic() >= self.deadline:
+                raise RuntimeError('guest execution timeout')
+            # Use UTF-8 for both Windows consoles and redirected input.
+            line = self._readline()
+            if time.monotonic() >= self.deadline:
+                raise RuntimeError('guest execution timeout')
+            require(len(line) <= self.limit-self.total, 'standard input exceeds 1 MiB')
+            if not line:
+                self.eof = True
+                return b''
+            try:
+                line.decode('utf-8')
+            except UnicodeDecodeError:
+                raise ValueError('expected UTF-8 console input') from None
+            self.total += len(line)
+            self.lines += 1
+            self.buffer = line[:-2]+b'\n' if line.endswith(b'\r\n') else line
+            self.pos = 0
+        start = self.pos
+        self.pos = min(len(self.buffer), self.pos+count)
+        self.delivered += self.pos-start
+        return self.buffer[start:self.pos]
+
+
 class Output(bytearray):
     """Show the original guest output locally. None of it goes into the report."""
     def __init__(self, sink, on_write=None):
@@ -501,6 +590,7 @@ class Launcher:
             system.large_limit = options.large_mib << 20
             if parent:
                 system.files = parent.files
+                system.directory_modes = parent.directory_modes
                 system.env = parent.env.copy()
                 system.dirs = parent.dirs
             vm = open_guest(program.files[path], system, libraries=libraries, image=image,
@@ -509,6 +599,8 @@ class Launcher:
                             retry=options.retry_optimization)
             if not parent and getattr(options, 'stdin_file', None):
                 system.feed_stdin(options.stdin_data)
+            if not parent and getattr(options, 'stdin_lines', False):
+                system.set_stdin(LineInput.console(self.deadline))
             vm.encoder.relaxed_debug_groups = getattr(options, 'relaxed_debug_groups', False)
             vm.manifest_cache = self.manifest_cache
             vm.msl_capture = self.msl_capture
@@ -655,6 +747,10 @@ class Launcher:
         finally:
             if vm is not None:
                 record.update(counters(vm))
+                if isinstance(getattr(vm, 'stdin_stream', None), LineInput):
+                    record['consoleLines'] = vm.stdin_stream.lines
+                    record['consoleBytes'] = vm.stdin_stream.delivered
+                    vm.stdin_stream.close()
                 if hasattr(system, 'keys_sent'):
                     record['keyEventsSent'] = system.keys_sent
                     record['keyEventsPending'] = len(system.key_events)
@@ -949,8 +1045,11 @@ def parser():
         c.add_argument('--no-libcxx', action='store_true', help='skip the locally built guest libc++')
         if name == 'run':
             execution_options(c)
-            c.add_argument('--stdin-file', type=Path, metavar='FILE',
-                           help='feed a regular file up to 1 MiB to guest stdin without mounting it')
+            stdin = c.add_mutually_exclusive_group()
+            stdin.add_argument('--stdin-file', type=Path, metavar='FILE',
+                               help='feed a regular file up to 1 MiB to guest stdin without mounting it')
+            stdin.add_argument('--stdin-lines', action='store_true',
+                               help='read UTF-8 lines on demand from standard input, up to 1 MiB in total')
             c.add_argument('--guest-loopback', action='store_true',
                            help='enable in-memory IPv4 loopback within each process, without host networking')
             c.add_argument('--guest-jit', action='store_true',

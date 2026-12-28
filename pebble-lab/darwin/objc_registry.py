@@ -590,6 +590,9 @@ class ObjCRegistry:
                 self.vm.ref(area, -1)
             keys = ('layer',)
         if 'NSWindow' in hierarchy:
+            order = getattr(getattr(self.vm, 'kit', None), 'window_order', None)
+            if order and receiver in order:
+                order.remove(receiver)
             view = self.vm.objects.get(values.get('contentView', 0))
             if view and isinstance(view[1], dict) and view[1].get('window') == receiver:
                 view[1]['window'] = 0

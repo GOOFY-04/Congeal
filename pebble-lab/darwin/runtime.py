@@ -382,6 +382,8 @@ class Darwin:
                 self.kit.detach_items(p, ob[1].get('items', []))
             if kind=='NSMenuItem' and ob[1]:
                 self.ref(ob[1].get('submenu',0),-1)
+            if kind=='NSCursor' and ob[1]:
+                self.ref(ob[1].get('image',0),-1)
             if kind=='NSImage':
                 for rep in ob[1].get('reps',[]):self.ref(rep,-1)
             if kind in ('NSData','NSMutableData') and self.foundation:

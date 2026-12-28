@@ -53,7 +53,9 @@ def stat(system, path, out):
     buf = bytearray(144)
     # Give each path a stable identity inside the process, never a host file ID.
     inode = system.inodes.setdefault(path, len(system.inodes)+2)
-    struct.pack_into('<IHHQII', buf, 0, 1, 0o40755 if folder else 0o100644, 1, inode, 501, 20)
+    mode = (0o40000 | system.directory_modes.get(path, 0o755) if folder else
+            0o100000 | getattr(system.files.get(path), 'mode', 0o644))
+    struct.pack_into('<IHHQII', buf, 0, 1, mode, 1, inode, 501, 20)
     struct.pack_into('<qqi', buf, 96, size, (size + 511) // 512, 4096)
     system.vm.uc.mem_write(out, bytes(buf))
     return 0
@@ -198,6 +200,7 @@ def call(system, name, a, b, c, d, e=0):
         if len(_snapshot(system, path)) > 2:
             return system.fail(66)
         system.dirs.remove(path)
+        system.directory_modes.pop(path, None)
         system.inodes.pop(path, None)
         return 0
     if name in ('readlink', 'readlinkat'):

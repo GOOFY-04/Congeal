@@ -113,6 +113,7 @@ class AppKit:
         self._owners = {}
         self.owned_dictionaries = set()
         self.focus_stack=[]
+        self.window_order=[]
         self.window_titles=[]
         self.layer_returns = {}
         string_globals = {
@@ -243,6 +244,22 @@ class AppKit:
 
     def to_swift(self, ptr):
         return swift_words(self.vm, self.string(ptr) if ptr else '')
+
+    def _order_window(self, p, visible, front=True, key=False):
+        # Store guest handles only. Closed or released windows never appear
+        # in subsequent arrays. Each returned snapshot retains its members.
+        order = self.window_order
+        order[:] = [x for x in order if x != p and x in self.vm.objects]
+        state = self.vm.objects[p][1]
+        state['visible'] = visible
+        if not visible:
+            state['keyWindow'] = False
+            return
+        if key:
+            for other in order:
+                self.vm.objects[other][1]['keyWindow'] = False
+            state['keyWindow'] = True
+        order.insert(0 if front else len(order), p)
 
     def _set_object(self, value, key, ptr, expected=None):
         if ptr and expected:
@@ -707,6 +724,10 @@ class AppKit:
                 self.vm.trace.append('NSAlert dismissed (headless)')
                 return (1 << 64) - 1001  # NSModalResponseAbort
         if kind == 'NSApplication':
+            if op == 'orderedWindows':
+                handles = [self.vm.ref(x, 1) for x in self.window_order
+                           if x in self.vm.objects and self.vm.objects[x][1].get('visible')]
+                return self.vm.autorelease(self.objc.array_taking_ownership(handles))
             if op == 'keyWindow':
                 return next((ptr for ptr, (k, state, *_) in self.vm.objects.items()
                              if isinstance(state, dict) and state.get('keyWindow') and
@@ -730,17 +751,33 @@ class AppKit:
                 sp=self.vm.uc.reg_read(UC_ARM64_REG_SP)
                 planar,space,stride,bpp=struct.unpack('<B7xQQQ',self.vm.uc.mem_read(sp,32))
                 bits,samples,alpha=rest
-                require(not planar and bits==8 and samples in (3,4) and
+                if planar:
+                    # A custom Cocoa cursor has contiguous, packed one-bit
+                    # white and alpha planes. Keep both in guest memory.
+                    require(not a and bits==1 and samples==2 and alpha&1 and
+                            self.string(space)=='NSDeviceWhiteColorSpace', 'unsupported planar bitmap')
+                    minimum=(b+7)//8
+                    stride=stride or minimum
+                    size=stride*c
+                    require(b and c and bpp in (0,1) and minimum<=stride and size<=32<<20,
+                            'invalid planar bitmap layout')
+                    v.update(bitmapData=self.vm.alloc(2*size),bytesPerRow=stride,bytesPerPlane=size,
+                             pixelsWide=b,pixelsHigh=c,bitsPerPixel=1,bitsPerSample=1,
+                             samplesPerPixel=2,hasAlpha=1,isPlanar=1,numberOfPlanes=2)
+                    return p
+                require(bits==8 and samples in (3,4) and
                         bool(alpha&1)==(samples==4) and self.string(space)=='NSDeviceRGBColorSpace',
                         'expected interleaved RGB(A) bitmap')
                 stride=stride or b*samples
                 require(b and c and bpp in (0,samples*8) and b*samples<=stride and stride*c<=64<<20,
                         'invalid bitmap layout')
                 ptr=self.vm.abi.get(a) if a else self.vm.alloc(stride*c)
-                v.update(bitmapData=ptr,bytesPerRow=stride,pixelsWide=b,pixelsHigh=c,bitsPerPixel=samples*8)
+                v.update(bitmapData=ptr,bytesPerRow=stride,bytesPerPlane=stride*c,
+                         pixelsWide=b,pixelsHigh=c,bitsPerPixel=samples*8,bitsPerSample=bits,
+                         samplesPerPixel=samples,hasAlpha=alpha&1,isPlanar=0,numberOfPlanes=1)
                 return p
             if op=='draw':
-                if not self.focus_stack:return 0
+                if not self.focus_stack or v.get('isPlanar'):return 0
                 dest=self.vm.handle(self.focus_stack[-1],'NSImage')
                 if tuple(dest['size'])!=(v['pixelsWide'],v['pixelsHigh']):return 0
                 size=v['bytesPerRow']*v['pixelsHigh']
@@ -762,6 +799,14 @@ class AppKit:
             if op=='unlockFocus':
                 require(self.focus_stack.pop()==p,'unbalanced image focus')
                 return 0
+        if kind=='NSCursor' and op=='initWithImage:hotSpot:':
+            point=self._doubles(2)
+            require(a and all(math.isfinite(x) for x in point),'invalid cursor image or hotspot')
+            self._set_object(v,'image',a,'NSImage')
+            v['hotSpot']=point
+            return p
+        if kind=='NSCursor' and op=='image':return v.get('image',0)
+        if kind=='NSCursor' and op=='hotSpot':return self._return_doubles(*v.get('hotSpot',(0.,0.)))
         if kind=='NSCursor' and op=='set':
             self.vm.ref(p,1)
             self.vm.ref(getattr(self,'current_cursor',0),-1)
@@ -1377,11 +1422,14 @@ class AppKit:
                 v[op[3].lower()+op[4:-1]]=a
                 return 0
             if op in ('makeKeyAndOrderFront:','orderFront:','makeKeyWindow'):
-                v.update(visible=True,keyWindow=True)
+                self._order_window(p, True, key=op!='orderFront:')
                 if kind!=self.vm.objects[p][0] or self.vm.extension:return 0
+            if op=='orderBack:':
+                self._order_window(p, True, front=False)
+                return 0
             if op=='isVisible':return int(v.get('visible',False))
             if op in ('orderOut:','close') and self.vm.extension:
-                v.update(visible=False,keyWindow=False)
+                self._order_window(p, False)
                 return 0
             if op=='attachedSheet':return v.get('attachedSheet',0)
             if op in ('ignoresMouseEvents', 'level', 'hasShadow', 'oneShot', 'tabbingMode',
@@ -1391,10 +1439,10 @@ class AppKit:
                 return v.get(op[2].lower()+op[3:], int(op == 'isMovable'))
             if op in ('performMiniaturize:', 'miniaturize:', 'deminiaturize:'):
                 v['miniaturized'] = op != 'deminiaturize:'
-                v['visible'] = not v['miniaturized']
+                self._order_window(p, not v['miniaturized'])
                 return 0
             if op == 'orderWindow:relativeTo:':
-                v['visible'] = a != 0
+                self._order_window(p, a != 0, front=a == 1)
                 return 0
             if op == 'windowTitlebarLayoutDirection':
                 return 0

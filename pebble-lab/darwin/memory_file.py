@@ -10,6 +10,11 @@ MODES = {'r': 0, 'w': WRONLY | CREAT | TRUNC, 'a': WRONLY | CREAT | APPEND,
          'r+': RDWR, 'w+': RDWR | CREAT | TRUNC, 'a+': RDWR | CREAT | APPEND}
 
 
+class FileData(bytearray):
+    """Virtual inode attributes follow rename and existing open handles."""
+    mode = 0o644
+
+
 class MemoryFile(io.RawIOBase):
     """Keep an independent offset and a shared inode even after unlink."""
     def __init__(self, data, flags):
@@ -85,12 +90,15 @@ def open_memory(system, path, flags):
     if path not in system.files:
         if not flags & CREAT or posixpath.dirname(path) not in system.dirs:
             return system.fail(2, None)
-        system.files[path] = bytearray()
+        system.files[path] = FileData()
     elif flags & CREAT and flags & EXCL:
         return system.fail(17, None)
     data = system.files[path]
-    if not isinstance(data, bytearray):
-        system.files[path] = data = bytearray(data)
+    if not isinstance(data, FileData):
+        system.files[path] = data = FileData(data)
+    needed = (0o400, 0o200, 0o600)[flags & 3]
+    if data.mode & needed != needed:
+        return system.fail(13, None)
     if flags & TRUNC:
         data.clear()
     return MemoryFile(data, flags)
