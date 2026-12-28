@@ -613,6 +613,89 @@ class RenderPayloads(unittest.TestCase):
             if not retained or not gate.inline_data:
                 self.assertEqual((gate.range_calls, gate.inline_bytes, gate.indexed_draws), (0, 0, 0))
 
+    def test_queued_sends_snapshot_bytes_stack_and_arrays_at_each_call(self):
+        # All writes below run inside one guest loop. A lazy re-read at the
+        # end of the slice would make both draws use the second set of data.
+        setter = (383, 0x1880, 0x1898, 0, 3)
+        upload = (380, 0x1bfd, 15, 2)
+        draw = (382, 3, 30, 0, BUF_A, 10, 1)
+        results = []
+        for native in (False, True):
+            vm, state = self.fixture(native)
+            invoke(vm, (setter, upload, draw))
+            first = len(state['records'])
+            words = []
+
+            def send(call):
+                for i, arg in enumerate((RECEIVER, *call)):
+                    words.append(0xD2800000 | (arg << 5) | i)
+                words.append(0xD63F02C0)  # blr x22
+
+            for call in (upload, setter, draw):
+                send(call)
+            words.extend((0x3900012A,  # strb w10, [x9]
+                          0xF90003EB,  # str x11, [sp]
+                          0xF90007EC,  # str x12, [sp, #8]
+                          0xF90001AE,  # str x14, [x13]
+                          0xF9000DAF))  # str x15, [x13, #24]
+            for call in (upload, setter, draw):
+                send(call)
+            vm.code(2048, *words, 0xD65F0300)
+            new_instance = (1 << 45) + 123
+            vals = (0x1bfd, 0xBA, (1 << 64) - 2147483648, new_instance, 0x1880, BUF_B, 21)
+            vm.uc.reg_write_batch([(X0+i, v) for i, v in enumerate(vals, 9)] +
+                                  [(X0+22, vm.stubs['_objc_msgSend']), (X0+24, RETURN)])
+            vm.scheduler.run(CODE+2048, RETURN, 60_000_000)
+            content = self.contents(state)[first:]
+            self.assertEqual([data for _, data in content if data],
+                             [bytes(range(1, 16)), bytes([0xba, *range(2, 16)])])
+            self.assertEqual([d['vertexBuffer'] for d in state['draws'][-2:]], [BUF_A, BUF_B])
+            self.assertEqual(state['records'][-6].args[4:6], [0xffffffef, 70000])
+            self.assertEqual(state['records'][-1].args[4:6], [0x80000000, new_instance])
+            results.append((content, state['buffers'], vm.events, vm.last_selectors))
+            if native and vm.native_gate.inline_data:
+                self.assertGreaterEqual(vm.native_gate.indexed_draws, 2)
+                self.assertGreaterEqual(vm.native_gate.range_calls, 2)
+        self.assertEqual(*results)
+
+    def test_range_cannot_overrun_remaining_record_budget(self):
+        setter = (383, 0x1880, 0x1898, 0, 3)
+        for native in (False, True):
+            vm, state = self.fixture(native)
+            invoke(vm, (setter,))
+            state['records'] = [None] * (65536-3)
+            with self.assertRaisesRegex(ValueError, 'invalid binding range'):
+                invoke(vm, ((380, 0x1bfc, 32, 2), setter))
+            self.assertEqual(len(state['records']), 65536-2)
+            self.assertEqual(state['uniforms'][24, 2], bytes(range(32)))
+
+    def test_ranges_reuse_checked_resources_once_across_commands(self):
+        import struct
+        vm, state = self.fixture()
+        gate = vm.native_gate
+        setter = (383, 0x1880, 0x1898, 0, 3)
+        invoke(vm, (setter,))
+        prior = gate.range_calls
+        state.pop('_bindingEpoch')
+        for p in (BUF_A, BUF_B):
+            vm.encoder.active[COMMAND].remove(p)
+            vm.ref(p, -1)
+        vm.uc.mem_write(0x1880, struct.pack('<3Q', BUF_A, BUF_A, BUF_B))
+        invoke(vm, ((380, 0x1bfc, 19, 2), setter, setter))
+        self.assertEqual(gate.bindings.pending_count, 0)
+        self.assertEqual(vm.objects[BUF_A][2], 2)
+        self.assertEqual(vm.objects[BUF_B][2], 2)
+        self.assertEqual(gate.range_calls - prior, 2 * int(gate.inline_data))
+        self.assertEqual(gate.reused_bindings, 2 * int(gate.inline_data))
+        state.pop('_bindingEpoch')
+        vm.uc.mem_write(0x1898, struct.pack('<3Q', 8, 8, 4096))
+        n = len(state['records'])
+        with self.assertRaisesRegex(ValueError, 'invalid ranged resource'):
+            invoke(vm, ((380, 0x1bfc, 19, 2), setter))
+        self.assertEqual(len(state['records']), n+1)
+        self.assertFalse(vm.objects[BUF_A].slot.pending)
+        self.assertFalse(vm.objects[BUF_B].slot.pending)
+
     def test_invalid_message_drains_only_valid_prefix(self):
         import struct
         draw = (382, 3, 30, 0, BUF_A, 10, 1)
@@ -639,13 +722,14 @@ class RenderPayloads(unittest.TestCase):
         vm, state = self.fixture()
         obj = vm.objc
         obj._constant_strings = [(0x1500, 0x1506)]
-        vm.bytes = lambda raw: 0x1550
+        addresses = iter((0x1550, 0x1560))
+        vm.bytes = lambda raw: next(addresses)
         self.assertEqual(obj.register_name('open:', 0x1500), 0x1500)
         self.assertEqual(obj.register_name('open:', 0x1600), 0x1500)
         self.assertEqual(obj.selector_name(0x1500), 'open:')
         self.assertEqual(obj.register_name('longer', 0x1501), 0x1550)
         self.assertNotIn(0x1550, obj._selector_names)
-        self.assertEqual(obj.register_name('item', 0x1600), 0x1550)
+        self.assertEqual(obj.register_name('item', 0x1600), 0x1560)
         self.assertNotIn(0x1600, obj._selector_names)
 
 

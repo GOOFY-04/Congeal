@@ -102,6 +102,17 @@ def _binding_layout(codes):
     return selectors, events, dispatches, barriers
 
 
+@lru_cache(maxsize=256)
+def _render_layout(codes):
+    # Mixed row/message layouts recur across command buffers. Only cache
+    # immutable names and counter deltas, never objects or guest storage.
+    selectors, events, _, _ = _binding_layout(codes)
+    indexed = events['msg.'+INDEXED_DRAW]
+    inline_bytes = sum(events['msg.'+op] for op in PAYLOAD_OPS[:2])
+    ranges = sum(events['msg.'+op] for op in RANGE_OPS)
+    return selectors, events, indexed, inline_bytes, ranges
+
+
 class BindingRun(ct.Structure):
     _fields_ = [('receiver', Q), ('epoch', Q), ('selectors', Q * len(ENCODER_OPS)), ('buffers', Q * 31),
                 ('codes', ct.c_ubyte * MAX_BINDINGS), ('tokens', Q * MAX_BINDINGS),
@@ -524,9 +535,9 @@ class NativeGate:
         from metal_abi import Record
         rows = list((Record * count).from_buffer_copy(run.records))
         codes = bytes(run.messages)[:sends]
-        selectors, events, dispatches, barriers = _binding_layout(codes)
         tokens = run.tokens[:count]
         if run.render:
+            selectors, events, indexed, inline_bytes, ranges = _render_layout(codes)
             payload = None
             if size:
                 payload = (ct.c_ubyte * size).from_buffer_copy(run.payload)
@@ -535,15 +546,14 @@ class NativeGate:
             row_ops = bytes(run.codes)[:count]
             row_selectors = selectors if row_ops == codes else _binding_layout(row_ops)[0]
             states = vm.encoder.retained_render_bindings(state, rows, row_selectors, tokens, payload)
-            indexed = events['msg.'+INDEXED_DRAW]
-            ranges = sum(events['msg.'+op] for op in RANGE_OPS)
             self.indexed_draws += indexed
-            self.inline_bytes += sum(events['msg.'+op] for op in PAYLOAD_OPS[:2])
+            self.inline_bytes += inline_bytes
             self.range_calls += ranges
             self.range_records += count - sends + ranges
             self.render_bindings += sends - states - indexed
             self.render_states += states
         else:
+            selectors, events, dispatches, barriers = _binding_layout(codes)
             self._compute_records(state, rows, codes, tokens)
             self.dispatch_calls += dispatches
             self.barrier_calls += barriers

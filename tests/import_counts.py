@@ -56,7 +56,8 @@ def check_fast_imports(row, *, draws=None):
             or ('batchedComputeDispatches' in row) != ('batchedComputeBarriers' in row)
             or not all(type(v) is int and v >= 0 for v in
                        (nil, refs, stores, inline, draws, bindings, render, states, attachments, total, dispatches, barriers, reuse))
-            or reuse > bindings + render + states + dispatches + indexed
+            or reuse > (bindings + render + states + dispatches + indexed
+                        + row.get('batchedRangeRecords', 0) - row.get('batchedRenderRanges', 0))
             or stores > refs or nil + refs + draws + indexed + bindings + render + states + attachments + dispatches + barriers > total
             or inline > (nil + refs - stores + draws + indexed + bindings + render + states + attachments + barriers
                          - row.get('inlineComputeBarriers', 0))

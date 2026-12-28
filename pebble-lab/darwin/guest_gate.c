@@ -57,7 +57,7 @@ enum {
 // populated here. The host resolves handles after draining pending holds.
 typedef struct {
     uint32_t op, slot;
-    uint64_t a, b, args[12], reserved[8];
+    uint64_t a, b, args[12], reserved[7], length;
 } BindingRecord;
 _Static_assert(sizeof(BindingRecord) == 184, "command record ABI mismatch");
 
@@ -320,7 +320,7 @@ static void binding_record(BindingRecord *r, unsigned op, uint64_t a, uint64_t b
     r->op = codes[op];
     if (op == VERTEX_BYTES || op == FRAGMENT_BYTES) {
         r->slot = (uint32_t)c;
-        r->reserved[7] = b;  // RMRecord.length, data is fixed up after the copy
+        r->length = b;  // The data pointer is fixed up after the copy
     } else if (op == INDEXED_DRAW) {
         r->slot = (uint32_t)a;
         memcpy(r->args, grid, 6 * sizeof(uint64_t));
@@ -347,8 +347,8 @@ static void binding_record(BindingRecord *r, unsigned op, uint64_t a, uint64_t b
 
 // Ranged sends return as one Objective-C message, even when they expand
 // to multiple bindings. All pointed-to values and resource holds have to
-// be valid before the first command is published. A new resource takes
-// the ordinary path and teaches the bridge its descriptor and lifetime.
+// be valid before the first command is published. The first use of any
+// unfamiliar resource still takes the ordinary checked path.
 static int append_range(void *uc, Gate *gate, const uint64_t *x, unsigned op, Transfer access)
 {
     BindingRun *run = gate->bindings;
@@ -360,18 +360,25 @@ static int append_range(void *uc, Gate *gate, const uint64_t *x, unsigned op, Tr
     unsigned at = kind == BUFFER ? 4 : 3;
     uint64_t start = x[at], n = x[at + 1], tokens[16], offsets[16];
     if (!access || !n || n > 16 || start >= limit || n > limit - start ||
+        n > MAX_BINDINGS - run->pending_count ||
         n > run->limit - run->used || n > MAX_BINDINGS - run->used ||
         !words(uc, gate, x[2], tokens, (unsigned)n, access) ||
         (kind == BUFFER && !words(uc, gate, x[3], offsets, (unsigned)n, access)))
         return 0;
+    Owner *slots[16];
     for (unsigned i = 0; i < n; ++i) {
-        if (!tokens[i])
-            continue;
-        Owner *slot = held(gate, tokens[i], kind);
-        if (!slot || (kind == BUFFER && offsets[i] >= slot->length))
+        Owner *slot = slots[i] = known(gate, tokens[i], kind);
+        if (tokens[i] && (!slot || (kind == BUFFER && offsets[i] >= slot->length)))
             return 0;
     }
     for (unsigned i = 0; i < n; ++i) {
+        // Duplicate slots acquire just one command-wide reference.
+        Owner *slot = slots[i];
+        if (slot && slot->binding_epoch != run->epoch) {
+            slot->binding_epoch = run->epoch;
+            slot->pending = 1;
+            run->pending[run->pending_count++] = slot->token;
+        }
         uint32_t row = run->used++;
         run->tokens[row] = tokens[i];
         run->codes[row] = (uint8_t)single;
