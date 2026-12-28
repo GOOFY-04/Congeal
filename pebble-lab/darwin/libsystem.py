@@ -170,7 +170,7 @@ class LibSystem:
         objc_unsafeClaimAutoreleasedReturnValue objc_opt_new objc_alloc_init objc_opt_respondsToSelector
         stat lstat mkdir chdir fopen fopen$DARWIN_EXTSN fclose fread fwrite fseek ftell fseeko ftello rewind
         _availability_version_check __assert_rtn
-        feof ferror fputs putc fputc fputwc fflush remove rename unlink fsync ftruncate chmod
+        feof ferror fputs putc fputc fputwc fflush remove rename link unlink fsync ftruncate chmod
         vsnprintf snprintf snprintf_l vsnprintf_l sprintf __sprintf_chk fprintf NSLog
         localtime localtime_r gmtime gmtime_r strftime strftime_l mktime sysctl sysctlbyname popen system strerror strerror_r
         pthread_jit_write_protect_np sys_icache_invalidate

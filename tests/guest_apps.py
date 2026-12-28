@@ -805,6 +805,7 @@ class GuestServices(unittest.TestCase):
         from runner import guest_writer_open
         vm, fs, call = self.vm, self.proc, self.invoke
         put = lambda s: vm.bytes(s.encode()+bytes(1))
+        self.assertIn('link', fs.functions)
         src, bak, new = map(put, ('/tmp/save', '/tmp/backup', '/tmp/temp'))
         old = call('open', src, 0x202)
         self.assertEqual(call('write', old, put('abc'), 3), 3)
