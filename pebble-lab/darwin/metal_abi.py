@@ -1237,6 +1237,9 @@ class MetalABI:
                 record = Record(op=7, a=self.textures[src], b=self.textures[dst])
                 record.args[:] = 0, 0, 0, m+i, s+j, 0, 0, 0, n+i, t+j, w, h
                 state['records'].append(record)
+        # A completed blit to level zero may be the drawable's last writer.
+        if not n and not t:
+            state.setdefault('targets', set()).add(dst)
         return 0
 
     def _blit(self, receiver, cmd, op, args):
@@ -1373,6 +1376,8 @@ class MetalABI:
             vm.encoder._hold(cmd, tex)
             vm.encoder._hold(cmd, target)
             records.append(rec)
+            if op == COPY_IMAGE and not dst_level and not dst_layer:
+                state.setdefault('targets', set()).add(target)
             return 0
         if op != UPLOAD:
             return NotImplemented
@@ -1401,6 +1406,8 @@ class MetalABI:
         upload = Record(op=8, a=self.buffers[buf]['handle'], b=self.textures[tex])
         upload.args[:] = off, pitch, image_pitch, w, h, depth, x, y, z, level, layer, option
         records.append(upload)
+        if not layer and not level:
+            state.setdefault('targets', set()).add(tex)
         return 0
 
     def send(self, receiver, selector, args):

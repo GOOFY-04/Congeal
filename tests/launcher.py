@@ -2470,10 +2470,12 @@ class BufferTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'too many blit'):
             copy(COPY_ALL, (1, 3))
         self.assertEqual((held, len(state['records'])), ([], 65530))
+        self.assertFalse(state.get('targets'))
         state['records'] = []
         copy(COPY_ALL, (1, 3))
         copy(COPY_RANGE, (3, 0, 0, 1, 1, 1), 2, 2)
         copy(COPY_RANGE, (1, 0, 2, 5, 0, 0), 1, 2)
+        self.assertEqual(state['targets'], {3, 5})  # level 1, slice 1 is not the drawable
         self.assertEqual(held, [(2, k) for k in (1, 3, 3, 1, 1, 5)])
         self.assertEqual([r.op for r in state['records']], [7]*12)
         expected = [[0, 0, 0, i+1, j, 0, 0, 0, i, j, w, h]

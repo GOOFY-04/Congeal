@@ -1288,6 +1288,7 @@ class EncoderABI:
         self.submissions+=1
         self.indirect_dispatches+=indirect_count
         self.completed_draws+=len(state['draws'])
+        self._remember_drawable_writes(state)
         if self.on_complete:
             self.on_complete(state)
         if state['present'] and not state.get('displayed'):
@@ -1314,6 +1315,17 @@ class EncoderABI:
                     resolved.clear()
         return None
 
+    def _remember_drawable_writes(self, state):
+        # A scheduled handler on a later, empty command may present the
+        # previously completed drawable on the same live queue. Keep no
+        # command handles or guest pointers beyond the drawable's lifetime.
+        if not state.get('targets') or not self.drawables:
+            return
+        queue = self.queues.queues.get(state.get('commandQueue'))
+        for current in self.drawables.values():
+            if current['texture'] in state['targets']:
+                current['writer'] = queue if not state.get('displayed') else None
+
     def _present(self,drawable,state):
         vm=self.vm
         if self._presenting is not None:
@@ -1323,8 +1335,15 @@ class EncoderABI:
         target = display['texture']
         pending = getattr(vm, 'pending_graphics', None)
         scheduled = state['status'] == 3 and pending is not None and pending.state is state
-        require((state['status']==4 or scheduled) and target in state['targets'] and not state.get('displayed'),
-                'drawable is not a completed target')
+        current = self.drawables.get(display.get('view'))
+        owner = self.queues.queues.get(state.get('commandQueue'))
+        prior = (not len(records) and state['status'] == 4 and owner is not None and current is not None
+                 and current['drawable'] == drawable and current['texture'] == target
+                 and current.get('writer') is owner)
+        require((state['status']==4 or scheduled) and (target in state['targets'] or prior)
+                and not state.get('displayed'), 'drawable is not a completed target')
+        if current and current['texture'] == target:
+            current.pop('writer', None)
         deferred = self.overlap_present or self.readback_executor is not None
         queue = self.queues.queues.get(state.get('commandQueue')) if deferred else None
         if queue is not None and (not queue.handle or queue.limit < 2):

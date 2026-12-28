@@ -211,6 +211,38 @@ class Scheduled(unittest.TestCase):
                 self.assertIsNone(enc._present_queue)
                 self.assertEqual((enc.presented, enc.readback_frames), (1, 1))
 
+    def test_later_empty_handler_consumes_only_a_live_completed_writer(self):
+        vm, state, log = prepared(True)
+        enc = vm.encoder
+        enc.overlap_present = False
+        state.update(present=0, status=4, scheduled=[], completed=[])
+        vm.objects[201] = ['MTLTexture', dict(width=1, height=1, pixelFormat=80), 1]
+        vm.objects[202] = ['CAMetalDrawable', dict(texture=201, view=80), 1]
+        vm.metal_abi.textures = {201: 404}
+        vm.metal_abi.blit_status = 4
+        vm.metal_abi.blit_readback = lambda *args, **kwargs: b'BGRA'
+        enc.drawables[80] = dict(texture=201, drawable=202)
+        empty = dict(state, targets=set(), records=[], draws=[])
+        with self.assertRaisesRegex(ValueError, 'completed target'):
+            enc._present(202, dict(empty))
+        enc._remember_drawable_writes(state)
+        original = enc.queues.queues[QUEUE]
+        enc.queues.queues[QUEUE] = Queue(64, handle=21, active=1)
+        with self.assertRaisesRegex(ValueError, 'completed target'):
+            enc._present(202, dict(empty))
+        enc.queues.queues[QUEUE] = original
+        with self.assertRaisesRegex(ValueError, 'completed target'):
+            enc._present(202, dict(empty, status=0))
+        with self.assertRaisesRegex(ValueError, 'completed target'):
+            enc._present(202, dict(empty, records=[Record(op=4)]))
+        enc._present(202, dict(empty))
+        self.assertEqual((enc.frame, enc.presented), (b'BGRA', 1))
+        with self.assertRaisesRegex(ValueError, 'completed target'):
+            enc._present(202, dict(empty))
+        enc._remember_drawable_writes(dict(state, displayed=True))
+        with self.assertRaisesRegex(ValueError, 'completed target'):
+            enc._present(202, dict(empty))
+
     def test_swapchain_present_without_cpu_copy_preserves_retirement_order(self):
         vm, state, log = prepared(True)
         enc = vm.encoder
