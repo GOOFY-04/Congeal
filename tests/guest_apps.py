@@ -339,6 +339,22 @@ class GuestServices(unittest.TestCase):
         self.assertEqual(call('read', reader, RIGHT, 2), 0)
         self.assertEqual(call('close', reader), 0)
 
+    def test_getcwd_allocation_is_owned_by_the_guest(self):
+        vm, system, call = self.vm, self.proc, self.invoke
+        raw = system.cwd.encode() + bytes(1)
+        for length in (0, len(raw), 1024):
+            p = call('getcwd', 0, length)
+            self.assertEqual(vm.uc.mem_read(p, len(raw)), raw)
+            self.assertEqual(vm.sizes[p], length or len(raw))
+            self.assertEqual(call('free', p), 0)
+            self.assertNotIn(p, system.live)
+        self.assertEqual(call('getcwd', 0, len(raw)-1), 0)
+        self.assertEqual(system.get(system.errno, 'I'), 34)
+        self.assertEqual(call('getcwd', LEFT, 0), 0)
+        self.assertEqual(system.get(system.errno, 'I'), 22)
+        self.assertEqual(call('getcwd', LEFT, len(raw)), LEFT)
+        self.assertEqual(vm.uc.mem_read(LEFT, len(raw)), raw)
+
     def test_virtual_open_write_and_read_only_mounts(self):
         vm, system, call = self.vm, self.proc, self.invoke
         put = lambda s: vm.bytes(s.encode()+bytes(1))

@@ -1351,8 +1351,9 @@ class LibSystem:
             if b and b < len(raw):
                 return self.fail(34, 0)
             if not a:
-                return vm.bytes(raw)
-            if not b:
+                # A null destination transfers ownership to the caller.
+                a = self._malloc(b or len(raw))
+            elif not b:
                 return self.fail(22, 0)
             write(a, raw)
             return a
