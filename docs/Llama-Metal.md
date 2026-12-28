@@ -90,6 +90,24 @@ SIMD32 increased the median decode rate by **2.40× on Q4_0** and **2.28× on Q8
 
 All 18 timed runs exited normally and accepted 39 of 39 MSL 2.3 libraries. Each quantization matched its own 64-token CPU output. SHA-256 of the prompt plus decoded text was `71e62f13f8a8bf01d6789846b88eec0eb1bc83aa8211c5129103d18bc77f72a6` on Q4_0 and `33d7300c6fee4b7f0c4ac5cc32ad5b0ac3eb3385cbf4bed3ad5bf57c88f0eb9f` on Q8_0. The guest warned about tokenizer metadata and a 256-token context exceeding the training length of 128. This test used only 69 tokens including the prompt.
 
+### Retest with the updated ARM64 runtime
+
+The same CLI and three GGUF files ran with the [current engine, bridge and backend](Metal-Workloads.md#full-runs-with-the-updated-arm64-engine) used in the final game and benchmark tests. We rotated the three execution paths for each model with `--rotate 0`, `--rotate 1` and `--rotate 2`, using a fresh output directory for each group. Each of the 27 runs exited normally, accepted 39 original MSL 2.3 requests without fallback and matched the expected greedy text for its own model. A separate `--verify-only` pass rechecked every invocation against the original files, generated output and launch traces.
+
+| Model | Mode | Three decode rates (tokens/s) | Median | Median wall (s) | Median GPU (ms) |
+| --- | --- | --- | ---: | ---: | ---: |
+| 260K | ARM64 CPU | 90.67 / 99.61 / 96.35 | 96.35 | 3.407 | 0.000 |
+| 260K | Metal private | 4.20 / 5.45 / 5.21 | 5.21 | 15.031 | 140.739 |
+| 260K | Metal shared | 12.09 / 17.51 / 17.28 | 17.28 | 6.265 | 22.930 |
+| Q4_0 | ARM64 CPU | 23.01 / 26.95 / 24.88 | 24.88 | 9.171 | 0.000 |
+| Q4_0 | Metal shared | 6.05 / 6.21 / 5.96 | 6.05 | 17.094 | 47.777 |
+| Q4_0 | Metal shared + SIMD32 | 24.10 / 23.88 / 20.86 | 23.88 | 8.531 | 457.232 |
+| Q8_0 | ARM64 CPU | 26.06 / 27.62 / 26.62 | 26.62 | 8.421 | 0.000 |
+| Q8_0 | Metal shared | 5.83 / 6.27 / 6.30 | 6.27 | 17.094 | 47.924 |
+| Q8_0 | Metal shared + SIMD32 | 20.33 / 23.98 / 22.75 | 22.75 | 8.703 | 513.855 |
+
+Both quantizations again used 2,368 submissions and 3,264 dispatches for regular shared buffers, or 128 submissions and 7,936 dispatches with SIMD32. The SIMD32 rate was **3.95×** the regular shared rate on Q4_0 and **3.63×** on Q8_0. Median decode rates remained 4.02% and 14.54% below their respective ARM64 CPU controls. A small advantage for SIMD32 over the CPU on the first Q4_0 decode did not repeat. Wall time includes loading and prompt evaluation, so it can rank modes differently from decode rate. Do not infer a runtime speedup from the earlier series at different host load.
+
 ### Independent SIMD check
 
 Compile the small [MSL probe](../tests/simd_reduction.metal) with Metal Developer Tools. Run on the same physical device that will execute the application. This loads an actual metallib, translates its AIR and checks 384 lanes across twelve subgroups against a CPU reference. It covers subgroup width, lane index, float sum and maximum, XOR shuffle, broadcast and both votes.
