@@ -17,14 +17,15 @@ math _opcode _typing _random _sha512 _bisect _heapq _json _struct _datetime bina
 _socket select array _posixsubprocess _bz2 _lzma _pickle _contextvars
 """.split()
 RENDERERS = {'workbench': ('BLENDER_WORKBENCH', 512), 'cycles': ('CYCLES', 256),
-             'eevee': ('BLENDER_EEVEE_NEXT', 512), 'project': ('BLENDER_EEVEE_NEXT', 512)}
-EEVEE = ('eevee', 'project')
+             'eevee': ('BLENDER_EEVEE_NEXT', 512), 'project': ('BLENDER_EEVEE_NEXT', 512),
+             'edit-save': ('BLENDER_EEVEE_NEXT', 512)}
+EEVEE = ('eevee', 'project', 'edit-save')
 
 
 def guest_macos(opts):
     # Blender selects the buffer-backed atomic path for macOS 13. Its newer
     # MSL 3.1 path needs a compiler beyond the Windows toolchain used here.
-    return '13.0' if opts.test in EEVEE else '14.0'
+    return '13.0' if opts.test in EEVEE and not getattr(opts, 'gui_save', False) else '14.0'
 
 
 def check(condition, failure):
@@ -86,6 +87,19 @@ def blender(opts):
     cmd = blender_options(opts) + ['--export-png', '/tmp/cube.png', str(opts.out/'cube.png')]
     inputs = []
     expr = 'import bpy\n'
+    if opts.test == 'edit-save':
+        cmd.extend(['--input', str(opts.out/'save'/'edited.blend')])
+        inputs.append('/Inputs/edited.blend')
+        expr += """import itertools
+cube=bpy.data.objects['Cube']
+coords=sorted(tuple(v.co) for v in cube.data.vertices)
+expected=list(itertools.product((-2.,2.),repeat=3))
+if len(coords)!=8 or any(abs(a-b)>1e-5 for x,y in zip(coords,expected) for a,b in zip(x,y)):
+    raise ValueError('unexpected mesh vertices')
+if tuple(cube.scale)!=(1.,1.,1.) or len(cube.data.polygons)!=6:
+    raise ValueError('unexpected scale or topology')
+print('REOPENED EDIT',tuple(cube.dimensions),tuple(cube.scale),flush=True)
+"""
     if opts.test == 'project':
         cmd.extend(['--input', str(opts.out/'save'/'box.blend')])
         inputs.append('/Inputs/box.blend')
@@ -144,7 +158,10 @@ def cube_pixels(path, dim, renderer):
         image.load()
         check(image.getextrema()[3] == (255, 255), 'unexpected transparency')
         levels = []
-        for x, y in ((.03, .03), (.50, .38), (.40, .51), (.60, .51), (.50, .78)):
+        # The edited mesh extends beyond the factory cube on every side.
+        coords = ((.03, .03), (.55, .26), (.22, .56), (.76, .49), (.50, .98)) if renderer == 'edit-save' else (
+            (.03, .03), (.50, .38), (.40, .51), (.60, .51), (.50, .78))
+        for x, y in coords:
             pixels = [image.getpixel((round(dim*x)+dx, round(dim*y)+dy))[:3]
                       for dy in range(-3, 4) for dx in range(-3, 4)]
             rgb = [statistics.mean(channel) for channel in zip(*pixels)]
@@ -187,6 +204,8 @@ def verify_blender(opts, report, log):
     p = background_exit(opts, report)
     lines, offset = log.splitlines(), 0
     scene = ["SCENE (4, 5, 18) ['Camera', 'Cube', 'Light']"]
+    if opts.test == 'edit-save':
+        scene = ['Read blend: "/Inputs/edited.blend"', 'REOPENED EDIT (4.0, 4.0, 4.0) (1.0, 1.0, 1.0)', *scene]
     if opts.test == 'project':
         scene = ['Read blend: "/Inputs/box.blend"', 'LOADED (1.5, 0.5, 1.0) 273 11',
                  "SCENE (4, 5, 18) ['Camera', 'Light', 'TestBox']"]
@@ -209,6 +228,11 @@ def verify_blender(opts, report, log):
     path = opts.out/'cube.png'
     check(p['exportedPNG'] == dict(width=dim, height=dim, bytes=path.stat().st_size, sha256=digest(path)),
           'guest PNG missing or changed')
+    if opts.test == 'edit-save':
+        with Image.open(path) as im:
+            check(im.info.get('File') == '/Inputs/edited.blend' and im.info.get('Frame') == '001',
+                  'render metadata does not identify the edited mesh')
+        return p, {'samplesRGBMean': cube_pixels(path, dim, opts.test)}
     if opts.test == 'project':
         with Image.open(path) as im:
             check(im.info.get('File') == '/Inputs/box.blend' and im.info.get('Frame') == '011',
@@ -234,25 +258,38 @@ def viewport(opts):
     for mod in GUI_MODULES:
         cmd.extend(['--preload-module', f'Resources/4.5/python/lib/python3.11/lib-dynload/{mod}.cpython-311-darwin.so'])
     expr = 'import bpy; bpy.context.preferences.view.show_splash=False'
-    if opts.test == 'edit':
+    if opts.test in ('edit', 'edit-save'):
         for key in EDIT_KEYS:
             cmd.extend(['--key-tap', key])
-        # Place the virtual pointer in the 3D view. The timer only samples and
-        # requests redraws. The actual edit is performed by keyboard events.
-        expr += """
+        # Only keyboard events edit geometry. In edit-save, save and
+        # quit after observing the final object for several UI updates.
+        finish = "" if opts.test == 'edit' else """
+    if bpy.context.mode == 'OBJECT' and tuple(cube.dimensions) == (4,4,4):
+        observe.stable = getattr(observe,'stable',0)+1
+        if observe.stable == 6:
+            print('SAVING EDITED MESH',flush=True)
+            print(bpy.ops.wm.save_as_mainfile(filepath='/tmp/edited.blend',compress=False,check_existing=False),flush=True)
+            print('QUIT REQUEST',flush=True)
+            print(bpy.ops.wm.quit_blender(),flush=True)
+            return None
+"""
+        expr += f"""
 w = bpy.context.window_manager.windows[0]
 w.cursor_warp(262, 255)
 def observe():
     cube = bpy.data.objects['Cube']
     print('MODE', bpy.context.mode, tuple(cube.dimensions), tuple(cube.scale), flush=True)
-    for area in w.screen.areas:
+{finish}    for area in w.screen.areas:
         area.tag_redraw()
     return 0.5
 bpy.app.timers.register(observe, first_interval=1.0)
 """
-    indices = GUI_FRAMES[opts.test]
+    indices = GUI_FRAMES['edit' if opts.test == 'edit-save' else opts.test]
+    capture = captures(opts, indices[-1], indices)
+    if opts.test == 'edit-save':
+        capture[:2] = ['--export-data', '/tmp/edited.blend', str(opts.out/'edited.blend')]
     return [*cmd, '--experimental-family', '2002', '--guest-cpus', '2',
-            *captures(opts, indices[-1], indices), str(opts.app), '--',
+            *capture, str(opts.app), '--',
             '--factory-startup', '-noaudio', '--disable-autoexec', '--gpu-backend', 'metal',
             '--window-geometry', '10', '10', '640', '480', '--python-expr', expr]
 
@@ -268,11 +305,18 @@ def frame(opts, row):
 
 
 def verify_viewport(opts, report, log):
-    indices = GUI_FRAMES[opts.test]
+    saved = opts.test == 'edit-save'
+    indices = GUI_FRAMES['edit' if saved else opts.test]
     p = process(opts, report, BLENDER, GUI_LIBS)
-    check(report['status'] == 'frame-limit' and 'exitCode' not in report and 'exitCode' not in p
-          and not p.get('stop') and report['guestCPUs'] == 2 and report['experimentalFamily'] == 'Mac2Graphics'
-          and p['preloadedModules'] == len(GUI_MODULES) and p['presentLimit'] == p['presents'] == indices[-1]
+    if saved:
+        check(report['status'] == 'guest-exited' and report['exitCode'] == p['exitCode'] == 0
+              and 'presentLimit' not in p and p['presents'] >= indices[-1] and not p['activeCommandBuffers'],
+              'expected a complete window session')
+    else:
+        check(report['status'] == 'frame-limit' and 'exitCode' not in report and 'exitCode' not in p
+              and p['presentLimit'] == p['presents'] == indices[-1], 'missing viewport frame limit')
+    check(not p.get('stop') and report['guestCPUs'] == 2 and report['experimentalFamily'] == 'Mac2Graphics'
+          and p['preloadedModules'] == len(GUI_MODULES)
           and p['errorBytes'] == p['pipelineFailures'] == p['versionFallbacks'] == 0
           and p['mslRequests'] == p['acceptedLibraries'] >= 100 and p['draws'] > 200
           and p['dispatches'] > 7 and p['submissions'] > 0, 'incomplete viewport')
@@ -281,7 +325,7 @@ def verify_viewport(opts, report, log):
     frames = {row['present']: frame(opts, row) for row in rows}
     check(all(im.size == (640, 480) and im.getextrema()[3] == (255, 255) for im in frames.values()),
           'unexpected viewport size or alpha')
-    if opts.test == 'edit':
+    if saved or opts.test == 'edit':
         return p, check_mesh_edit(p, frames, log)
     im = frames[5]
     border = sum(r > 216 and g > 120 and g+15 < r and b < 160
@@ -290,6 +334,19 @@ def verify_viewport(opts, report, log):
     colors = len(set(im.getdata()))
     check(120 < border < 2000 and colors > 650, 'missing selected cube outline or UI detail')
     return p, dict(outlinePixels=border, colors=colors, unusedLayouts=p['unusedVertexLayouts'])
+
+
+def check_saved_edit(opts, report, log):
+    p, edit = verify_viewport(opts, report, log)
+    path = opts.out/'edited.blend'
+    check(p['exportedData'] == dict(bytes=path.stat().st_size, sha256=digest(path))
+          and path.read_bytes()[:12] == b'BLENDER-v405', 'missing or changed edited project')
+    lines, offset = log.splitlines(), 0
+    for marker in ('MODE OBJECT (4.0, 4.0, 4.0) (1.0, 1.0, 1.0)', 'SAVING EDITED MESH',
+                   'Info: Saved as "edited.blend"', "{'FINISHED'}", 'QUIT REQUEST', "{'FINISHED'}",
+                   'Saved session recovery to "/tmp/quit.blend"', 'Blender quit'):
+        offset = lines.index(marker, offset) + 1
+    return dict(**p['exportedData'], **edit)
 
 
 def check_mesh_edit(p, frames, log):
@@ -614,13 +671,15 @@ def main():
         launch = viewport if opts.test in GUI_FRAMES else blender
     if not opts.verify_only:
         opts.out.mkdir(parents=True, exist_ok=False)
-    if opts.test == 'project':
+    if opts.test in ('project', 'edit-save'):
         save = argparse.Namespace(**vars(opts))
+        save_edited = save.gui_save = opts.test == 'edit-save'
+        save_launch, verify_save = (viewport, check_saved_edit) if save_edited else (save_project, check_save)
         save.out = opts.out/'save'
         if not opts.verify_only:
             save.out.mkdir()
-        saved, messages = run_or_load(save, save_project)
-        meta = check_save(save, saved, messages)
+        saved, messages = run_or_load(save, save_launch)
+        meta = verify_save(save, saved, messages)
     report, log = run_or_load(opts, launch)
     if opts.test in unity:
         check(bundle_digest(opts.app) == manifest, 'Unity release files changed')
@@ -629,9 +688,13 @@ def main():
         p, result = verify_viewport(opts, report, log)
     else:
         p, result = verify_blender(opts, report, log)
-    if opts.test == 'project':
-        check(meta == check_save(save, saved, messages), 'input project changed during render')
+    if opts.test in ('project', 'edit-save'):
+        check(meta == verify_save(save, saved, messages), 'input project changed during render')
+        check(saved['nativeImportsSha256'] == report['nativeImportsSha256'], 'import bridge changed')
         result.update(projectBytes=meta['bytes'], saveSeconds=saved['elapsedSeconds'])
+        if save_edited:
+            result.update(outlineWidths=meta['outlineWidths'], keyEvents=meta['keyEvents'],
+                          viewportPresents=saved['processes'][0]['presents'])
     print(json.dumps(dict(test=opts.test, device=p['device'], submissions=p['submissions'],
                           draws=p['draws'], dispatches=p['dispatches'], presents=p['presents'],
                           elapsed=report['elapsedSeconds'], timedBatches=p['gpuTimedBatches'],

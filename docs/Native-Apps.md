@@ -8,12 +8,14 @@ See also the [Unity player tests](Unity-Metal.md) and [llama.cpp inference tests
 
 ![The fifth presented frame from Blender with the factory cube selected](media/blender-viewport.png)
 
-The image above came from a completed CAMetalLayer drawable at 640 × 480. The test starts with factory settings and disables the splash through Blender's Python interface. It captures presentations 2, 3 and 5 and ends on a **frame limit**. The edit probe below tests keyboard input. File dialogs and normal GUI shutdown remain unverified. The [project test](#saving-and-reopening-a-project) checks persistence in background mode.
+The image above came from a completed CAMetalLayer drawable at 640 × 480. The test starts with factory settings and disables the splash through Blender's Python interface. It captures presentations 2, 3 and 5 and ends on a **frame limit**. The edit probe below tests keyboard input. The [window edit and save test](#reopening-a-window-edit) also exercises normal GUI shutdown. File dialogs remain unverified. The [project test](#saving-and-reopening-a-project) checks persistence in background mode.
 
 | Probe | Output | Vulkan submissions | Draws | Compute dispatches | Timed GPU work | Wall time |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | Viewport | Five presentations | 96 | 536 | 29 | 24.04 ms | 54.14 s |
 | Edit mesh | 26 presentations | 359 | 5,260 | 121 | 141.24 ms | 73.02 s |
+| Edit and save | 30 presentations, clean exit | 402 | 5,525 | 158 | 162.73 ms | 59.94 s |
+| Reopen edit | [512 × 512 PNG](media/blender-edited.png), EEVEE | 27 | 42 | 131 | 117.17 ms | 77.83 s |
 | Workbench | [512 × 512 PNG](media/blender-workbench.png) | 20 | 25 | 25 | 9.88 ms | 70.66 s |
 | EEVEE | [512 × 512 PNG](media/blender-eevee.png), four samples | 27 | 42 | 131 | 126.45 ms | 84.31 s |
 | Cycles CPU | 256 × 256 PNG, four samples | 0 | 0 | 0 | n/a | 81.72 s |
@@ -50,6 +52,14 @@ A fresh process opens the same bytes through a read-only input mount with automa
 
 The first process took 45.05 seconds. The second took 99.49 seconds, including 27 Vulkan submissions, 42 draws, 131 compute dispatches and 124.85 ms of timed GPU work. The 512 × 512 PNG matched a separate run byte for byte. The launcher currently limits data exports to 16 MiB.
 
+### Reopening a window edit
+
+![EEVEE render after reopening the mesh edited through the GUI](media/blender-edited.png)
+
+The `edit-save` probe repeats the five key taps above without a frame limit. Only the key events change the mesh. After six observations of the enlarged cube in Object Mode, a Blender Python timer invokes Save As and Quit. This uses the guest operators with a specified filename and skips the file picker. Blender reported a saved session recovery file and exited with code zero after 30 presentations. All 210 library requests succeeded.
+
+A second process opened the exported 505,719-byte project read-only with automatic scripts disabled. It checked all eight vertices at the combinations of ±2 on each axis, six faces, dimensions (4, 4, 4) and scale (1, 1, 1). EEVEE then rendered the enlarged cube with four samples and exited with code zero. All 83 library requests succeeded. The harness checks the file digest, PNG metadata, background and face lighting. Two separate runs produced identical PNG bytes. The viewport used the macOS 14 profile and the EEVEE process used 13.
+
 ### Reproduce
 
 1. Complete [launcher setup](Launcher.md#setup), including the guest libc++ build. Install Apple Metal Developer Tools for Windows. The recorded tests used version 1.2.
@@ -66,16 +76,16 @@ $opts = @(
   '--backend', 'target/multi-draw/release/reverse_molten.dll',
   '--gpu', '4060'
 )
-foreach ($test in 'workbench', 'eevee', 'cycles', 'viewport', 'edit', 'project') {
+foreach ($test in 'workbench', 'eevee', 'cycles', 'viewport', 'edit', 'project', 'edit-save') {
   python -I -B tests/arm64_apps.py $test @opts --out "target/apps/$test-1"
   if ($LASTEXITCODE) { throw "$test failed" }
 }
 python -I -B tests/arm64_apps.py viewport @opts --out target/apps/viewport-1 --verify-only
 ```
 
-The four Metal tests use the opt-in Mac2Graphics profile (`--experimental-family 2002`). The viewport test accepted 205 library requests and recorded zero pipeline failures and zero language-version fallbacks. A vertex-pulling pipeline supplied a stride without attributes. The profile omits that unused Vulkan binding and reports it as `unusedVertexLayouts`. The profile is incomplete.
+The Metal tests use the opt-in Mac2Graphics profile (`--experimental-family 2002`). The viewport test accepted 205 library requests and recorded zero pipeline failures and zero language-version fallbacks. A vertex-pulling pipeline supplied a stride without attributes. The profile omits that unused Vulkan binding and reports it as `unusedVertexLayouts`. The profile is incomplete.
 
-Blender reserves a performance CPU for the UI when scheduling [shader compilation](https://github.com/blender/blender/blob/v4.5.18/source/blender/gpu/metal/mtl_backend.mm). Both viewport tests and EEVEE use `--guest-cpus 2` to leave a worker available. This changes guest-visible processor counts. CPU execution remains cooperative. Workbench and Cycles use the default one CPU. The harness preloads 21 Python extension modules for background rendering and 27 for the viewport.
+Blender reserves a performance CPU for the UI when scheduling [shader compilation](https://github.com/blender/blender/blob/v4.5.18/source/blender/gpu/metal/mtl_backend.mm). The viewport tests and EEVEE use `--guest-cpus 2` to leave a worker available. This changes guest-visible processor counts. CPU execution remains cooperative. Workbench and Cycles use the default one CPU. The harness preloads 21 Python extension modules for background rendering and 27 for the viewport.
 
 ### Presentation and export
 
