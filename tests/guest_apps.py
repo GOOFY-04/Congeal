@@ -205,6 +205,39 @@ class GuestServices(unittest.TestCase):
         self.assertEqual(call('read', reader, RIGHT, 2), 0)
         self.assertEqual(call('close', reader), 0)
 
+    def test_bulk_file_and_directory_attrs_paginate_rewind_and_close(self):
+        vm, system, call = self.vm, self.proc, self.invoke
+        system.dirs.add('/tmp/folder')
+        system.files['/tmp/data'] = bytearray(b'abc')
+        put = lambda s: vm.bytes(s.encode()+bytes(1))
+        fd = call('open', put('/tmp'), 0)
+        self.assertGreaterEqual(fd, 3)
+        def bulk(capacity):
+            return call('getattrlistbulk', fd, LEFT, RIGHT, capacity, 0)
+        system.put(LEFT, 'HH5I', 5, 0, 1, 0, 0, 0, 0)
+        self.assertEqual(bulk(128), -1)
+        self.assertEqual(system.get(system.errno, 'I'), 22)
+        system.put(LEFT, 'HH5I', 5, 0, 0xa0040409, 0, 0, 2, 0)
+        self.assertEqual(bulk(71), -1)
+        self.assertEqual(system.get(system.errno, 'I'), 34)
+        self.assertEqual(bulk(72), 1)
+        self.assertEqual(struct.unpack('<9I', vm.uc.mem_read(RIGHT, 36)),
+                         (72, 0x80040409, 0, 0, 2, 0, 40, 5, 1))
+        self.assertEqual(system.get(RIGHT+56), 3)
+        self.assertEqual(vm.text(RIGHT+64), 'data')
+        self.assertEqual(bulk(128), 1)
+        self.assertEqual(struct.unpack('<9I', vm.uc.mem_read(RIGHT, 36)),
+                         (64, 0x80040409, 0, 0, 0, 0, 32, 7, 2))
+        self.assertEqual(vm.text(RIGHT+56), 'folder')
+        self.assertEqual(bulk(128), 0)
+        self.assertEqual(call('lseek', fd, 0, 0), 0)
+        self.assertEqual(bulk(136), 2)
+        self.assertEqual(vm.text(RIGHT+72+56), 'folder')
+        self.assertEqual(call('close', fd), 0)
+        self.assertNotIn(fd, system.bulk_cursors)
+        self.assertEqual(bulk(72), -1)
+        self.assertEqual(system.get(system.errno, 'I'), 9)
+
     def test_directory_streams_and_temp_names(self):
         vm, system, call = self.vm, self.proc, self.invoke
         put = lambda s: vm.bytes(s.encode()+bytes(1))

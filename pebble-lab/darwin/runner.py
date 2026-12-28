@@ -9,7 +9,7 @@ import re
 import sys
 import time
 
-from bundle import Program, guest_inputs
+from bundle import Program, guest_fonts, guest_inputs
 from image import require
 from guest_errors import EventLoopReady, PreviewClosed, PresentLimit
 from metal_device import Metal
@@ -794,6 +794,8 @@ def key_events(taps):
     keys = {'return': (36, '\r'), 'space': (49, ' '), 'escape': (53, '\x1b'),
             'left': (123, '\uf702'), 'right': (124, '\uf703'),
             'up': (126, '\uf700'), 'down': (125, '\uf701')}
+    for text, code in zip('1234567890', (18, 19, 20, 21, 23, 22, 26, 28, 25, 29)):
+        keys[text] = code, text
     require(len(taps) <= 128, 'too many key taps')
     events = []
     for tap in taps:
@@ -838,10 +840,12 @@ def parser():
                            help='enable guest-only ARM64 MAP_JIT with per-thread write/execute switching')
             c.add_argument('--guest-env', action='append', default=[], metavar='NAME=VALUE',
                            help='set an explicit guest-only variable, repeatable (no host inheritance)')
+            c.add_argument('--font', type=Path, action='append', default=[], metavar='FILE',
+                           help='read-only .ttf, .otf or .ttc in /System/Library/Fonts/Supplemental, repeatable')
             c.add_argument('--input', type=Path, action='append', default=[], metavar='FILE',
                            help='read-only data at /Inputs/<filename>, repeatable')
             c.add_argument('--key-tap', action='append', default=[], metavar='PRESENT:KEY',
-                           help='send Return, Space, Escape or an arrow to the guest AppKit view '
+                           help='send Return, Space, Escape, a digit or an arrow to the guest AppKit view '
                                 'after a presentation, release after the next or use DOWN-UP:KEY')
             c.add_argument('--godot-shader-cache', type=Path, metavar='DIR',
                            help='retain only Godot Metal shader variants across runs in a trusted local directory')
@@ -973,7 +977,7 @@ def main(argv=None, *, observer=None):
                 result['dependencies'] = dependencies(image, libs)
             print(json.dumps(result, indent=2))
             return 0
-        opts.inputs = guest_inputs(opts.input)
+        opts.inputs = guest_inputs(opts.input) | guest_fonts(opts.font)
         opts.guest_variables = guest_environment(opts.guest_env)
         key_events(opts.key_tap)
         require(1 <= opts.timeout <= 86400, 'timeout must be 1 to 86400 seconds')

@@ -850,6 +850,23 @@ class BundleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'relative'):
             app.libraries(app.entry, image, preloads=[key])
 
+    def test_font_mounts_are_explicit_read_only_and_not_part_of_executable_search(self):
+        from runner import parser
+        from bundle import guest_fonts
+        file = self.app.parent/'Latin Regular.ttf'
+        file.write_bytes(b'font')
+        sibling = file.with_name('Other.otf')
+        sibling.write_bytes(b'other')
+        opts = parser().parse_args(['run', '--font', str(file), str(self.app)])
+        files = guest_fonts(opts.font)
+        self.assertEqual(files, {'/System/Library/Fonts/Supplemental/Latin Regular.ttf': file.resolve()})
+        system = GuestProcess('/', files, run_child=None, pid=1, ppid=0)
+        self.assertIn('/System/Library/Fonts', system.dirs)
+        self.assertEqual(system.readonly, files)
+        for items in ([file, file], [self.app], [self.root/'Info.plist']):
+            with self.assertRaises(ValueError):
+                guest_fonts(items)
+
     def test_readonly_inputs_are_data_and_do_not_expose_siblings(self):
         from runner import parser
         root = self.app.parent

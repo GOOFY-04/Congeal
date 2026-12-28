@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 FUNCTIONS = {
     'opendir', 'closedir', 'fdopendir', 'readdir', 'readdir_r', 'rewinddir', 'dirfd', 'fchdir',
-    'telldir', 'seekdir', 'fstatat', 'alphasort', 'scandir', 'mkdtemp', 'rmdir', 'readlink', 'readlinkat',
+    'telldir', 'seekdir', 'getattrlistbulk', 'fstatat', 'alphasort', 'scandir', 'mkdtemp', 'rmdir', 'readlink', 'readlinkat',
 }
 
 
@@ -70,7 +70,78 @@ def _record(system, path, entry, index, kind):
     return buf.ljust(size, bytes(1))
 
 
-def call(system, name, a, b, c, d):
+# Darwin packs fixed fields in bit order with 4-byte alignment. The length
+# covers padding to the next 8-byte-aligned record. A successful entry
+# omits ATTR_CMN_ERROR, even when the caller requests per-entry errors.
+_NAME, _TYPE, _MODTIME, _FLAGS = 1, 8, 0x400, 0x40000
+_FILEID, _ERROR, _RETURNED = 0x2000000, 0x20000000, 0x80000000
+_BULK_REQUIRED = _NAME | _RETURNED
+_BULK_SUPPORTED = _BULK_REQUIRED | _TYPE | _MODTIME | _FLAGS | _FILEID | _ERROR
+_TOTALSIZE, _DATALENGTH = 2, 0x200
+
+
+def _bulk_entry(system, path, entry, kind, common, files):
+    folder = kind == 4
+    full = posixpath.join(path, entry)
+    if folder:
+        files = 0
+    raw = entry.encode() + bytes(1)
+    out = bytearray(struct.pack('<6I', 0, common & ~_ERROR, 0, 0, files, 0))
+    ref = len(out)
+    out.extend(bytes(8))
+    if common & _TYPE:
+        out.extend(struct.pack('<I', 2 if folder else 1))
+    if common & _MODTIME:
+        out.extend(bytes(16))  # virtual timestamps, as in stat()
+    if common & _FLAGS:
+        out.extend(bytes(4))
+    if common & _FILEID:
+        inode = system.inodes.setdefault(full, len(system.inodes)+2)
+        out.extend(struct.pack('<Q', inode))
+    if files:
+        size = system.readonly[full].stat().st_size if full in system.readonly else len(system.files.get(full, b''))
+        for flag in (_TOTALSIZE, _DATALENGTH):
+            if files & flag:
+                out.extend(struct.pack('<q', size))
+    struct.pack_into('<iI', out, ref, len(out)-ref, len(raw))
+    out.extend(raw)
+    out.extend(bytes(-len(out) % 8))
+    struct.pack_into('<I', out, 0, len(out))
+    return out
+
+
+def _bulk(system, fd, attrs, buf, capacity, options):
+    if fd not in system.dir_fds:
+        return system.fail(20 if fd in system.fds else 9)
+    if not attrs or not buf:
+        return system.fail(14)
+    count, _, common, volume, dirs, files, fork = struct.unpack('<HH5I', system.vm.uc.mem_read(attrs, 24))
+    if (options or count != 5 or volume or dirs or fork or files & ~(_TOTALSIZE | _DATALENGTH)
+            or common & ~_BULK_SUPPORTED or common & _BULK_REQUIRED != _BULK_REQUIRED):
+        return system.fail(22)
+    path = system.dir_fds[fd]
+    if fd not in system.bulk_cursors:
+        system.bulk_cursors[fd] = Cursor(fd, _snapshot(system, path)[2:])
+    cur = system.bulk_cursors[fd]
+    output, n = bytearray(), 0
+    while cur.index+n < len(cur.entries):
+        entry, kind = cur.entries[cur.index+n]
+        row = _bulk_entry(system, path, entry, kind, common, files)
+        if len(output)+len(row) > capacity:
+            if not n:
+                return system.fail(34)  # ERANGE leaves the cursor in place
+            break
+        output.extend(row)
+        n += 1
+    if output:
+        system.vm.uc.mem_write(buf, bytes(output))
+        cur.index += n
+    return n
+
+
+def call(system, name, a, b, c, d, e=0):
+    if name == 'getattrlistbulk':
+        return _bulk(system, a, b, c, d, e)
     if name == 'alphasort':
         left, right = (system.vm.cstring(system.get(p)+21) for p in (a, b))
         return (left > right) - (left < right)
@@ -178,6 +249,7 @@ def call(system, name, a, b, c, d):
         return cur.fd
     if name == 'closedir':
         del cursors[a], system.dir_fds[cur.fd]
+        system.bulk_cursors.pop(cur.fd, None)
         system.fd_flags.pop(cur.fd, None)
         system._free(a)
         return 0

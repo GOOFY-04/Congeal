@@ -223,6 +223,8 @@ class RunLoopTests(unittest.TestCase):
         from guest_errors import EventLoopReady
         from runner import key_events
         self.assertEqual(key_events(['3-7:up']), [(3, True, 126, '\uf700'), (7, False, 126, '\uf700')])
+        self.assertEqual(key_events(['4:2', '7:6']), [(4, True, 19, '2'), (5, False, 19, '2'),
+                                                    (7, True, 22, '6'), (8, False, 22, '6')])
         for bad in [['1:quit'], ['1:return', '2:space'], ['-2:down'], ['4:left', '0:up'],
                     ['2-1:up'], ['3-3:space'], ['1-7:left', '6:right']]:
             with self.assertRaises(ValueError):

@@ -225,6 +225,7 @@ class LibSystem:
         self.paths = []
         self.fds = {}
         self.dir_fds, self.dir_streams, self.inodes = {}, {}, {}
+        self.bulk_cursors = {}
         self.nofile = (256, 4096)  # (soft, hard), guest descriptors only
         self.stream_fds = {}
         self.fd_flags = {}
@@ -338,6 +339,7 @@ class LibSystem:
             stream.close()
         self.fds.clear()
         self.dir_fds.clear()
+        self.bulk_cursors.clear()
         self.dir_streams.clear()
         self.stream_fds.clear()
         self.fd_flags.clear()
@@ -604,7 +606,7 @@ class LibSystem:
         if name in corefoundation.FUNCTIONS:
             return corefoundation.call(self, name, a, b, c, d, e, f, g, h)
         if name in directories.FUNCTIONS:
-            return directories.call(self, name, a, b, c, d)
+            return directories.call(self, name, a, b, c, d, e)
         if name in dyld_images.FUNCTIONS:
             return dyld_images.call(self, name, a, b, c)
         if name in posix_abi.FUNCTIONS:
@@ -947,6 +949,7 @@ class LibSystem:
                     return self.fail(9)
                 self.fd_flags.pop(a, None)
                 del self.dir_fds[a]
+                self.bulk_cursors.pop(a, None)
                 return 0
             if a not in self.fds:
                 return self.fail(9)

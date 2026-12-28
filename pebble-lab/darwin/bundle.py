@@ -51,6 +51,21 @@ def entry_path(value):
     return name
 
 
+def guest_fonts(paths):
+    """Mount only individually selected, read-only fonts at the guest's standard search path."""
+    fonts = {}
+    names = set()
+    for path in paths:
+        require(path.is_file() and _regular(path) and path.suffix.lower() in ('.ttf', '.otf', '.ttc'),
+                'expected a regular font file')
+        name = entry_path(path.name)
+        require('/' not in name and len(name.encode()) <= 255 and name.casefold() not in names,
+                'invalid or duplicate font filename')
+        names.add(name.casefold())
+        fonts['/System/Library/Fonts/Supplemental/' + name] = path.resolve(strict=True)
+    return fonts
+
+
 def guest_inputs(paths):
     """Explicit read-only data, separate from the bundle and executable search paths."""
     inputs = {}

@@ -746,6 +746,11 @@ def call(system, name, a, b, c, d, e, f, g, h):
         valid = a in (0, 1, 2) or a in system.fds
         return system.fail(25 if valid else 9, 0 if name == 'isatty' else -1)
     if name in ('lseek','pread'):
+        if name == 'lseek' and a in system.dir_fds:
+            if b or c:
+                return system.fail(22)
+            system.bulk_cursors.pop(a, None)
+            return 0
         if a in (0, 1, 2):
             return system.fail(29)
         if a not in system.fds:
