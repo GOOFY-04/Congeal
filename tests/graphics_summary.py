@@ -316,6 +316,7 @@ def metrics_digest(row):
 
 def summarize(summary, execution, work, description, revision, *, times=None):
     """Accept only fields already checked by general_graphics.verify_saved."""
+    check('windowFrames' not in summary, 'published comparison requires offscreen presentation')
     process, = execution['processes']
     row = dict(runtimeRevision=revision, elapsedSeconds=execution['elapsedSeconds'],
                sceneBgraSha256=summary['scenePresentations'][summary['sceneOrdinal']-1]['bgraSha256'])

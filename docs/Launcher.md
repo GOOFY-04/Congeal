@@ -1470,6 +1470,21 @@ if ($LASTEXITCODE) { throw 'Benchmark failed' }
 .\run-gravitymark.ps1 @options -VerifyOnly
 ```
 
+#### Live GravityMark window
+
+Add `-Window` to a full `-Benchmark -Save` run. With the `$options` from either example above, use a new output directory and keep the same engine, shaders and GPU settings for verification.
+
+```powershell
+$options.Save = 'target/gm-window'
+.\run-gravitymark.ps1 @options -Window
+if ($LASTEXITCODE) { throw 'Windowed benchmark did not complete' }
+.\run-gravitymark.ps1 @options -Window -VerifyOnly
+```
+
+Loading runs offscreen. When the first benchmark scene arrives, Congeal opens a Win32 window for the guest's visible `NSWindow`. Vulkan renders at 1920 × 1080. GDI displays the same BGRA pixels used for validation, scaled to fit the window. This path includes readback and window drawing costs and does not use a Vulkan swapchain. The benchmark controls the camera. The window closes at the end of the run. Closing it early cancels the run without a verified score.
+
+`-Window -VerifyOnly` rechecks the saved evidence without opening a window. It requires one successful Win32 presentation call per scene frame. This count does not measure physical monitor refreshes. The published offscreen comparisons exclude windowed runs.
+
 ## Independent smoke test
 
 The event test signals a value above 32 bits, then submits a lower value on another queue and waits for the earlier value. The storage test independently checks the 1024 × 512 RGBA8Uint result with a 4096-byte pitch. This uses the same layout and storage mismatch observed in a 7.1.2 Path Tracer run.

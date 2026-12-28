@@ -22,6 +22,7 @@ param(
     [switch]$ParallelValidation,
     [switch]$ParallelReadback,
     [switch]$OverlapPresent,
+    [switch]$Window,
     [switch]$HighQoS,
     [switch]$PreferPerformanceCores,
     [switch]$ProfileBlocks,
@@ -39,7 +40,7 @@ try {
     }
     $general = $Save -or $MetalManifest -or $ManifestSha256 -or $CaptureMsl -or $VerifyOnly -or
         $CheckPublished -or $NativeImports -or $NativePixelStats -or $ParallelValidation -or $HighQoS -or $PreferPerformanceCores -or $Engine -or
-        $Backend -or $NativeBridge -or $ProfileBlocks -or $ParallelReadback -or $OverlapPresent -or
+        $Backend -or $NativeBridge -or $ProfileBlocks -or $ParallelReadback -or $OverlapPresent -or $Window -or
         $PSBoundParameters.ContainsKey('Gpu')
     if ($general) {
         if (!$Benchmark -or !$Save -or $RetryOptimization -or $PSBoundParameters.ContainsKey('SceneLimit')) {
@@ -55,6 +56,7 @@ try {
             throw 'Choose a trusted Metal manifest or explicitly enable -Msl23.'
         }
         if ($CheckPublished -and !$VerifyOnly) { throw '-CheckPublished needs -VerifyOnly.' }
+        if ($CheckPublished -and $Window) { throw '-CheckPublished only accepts offscreen runs.' }
         if ($NativeBridge -and !$NativeImports) { throw '-NativeBridge requires -NativeImports.' }
         if ($ParallelValidation -and !$NativePixelStats) { throw '-ParallelValidation requires -NativePixelStats.' }
         if (!$SkipBuild -and !$VerifyOnly -and !$Backend) {
@@ -72,6 +74,7 @@ try {
         if ($ParallelValidation) { $flags += '--parallel-validation' }
         if ($ParallelReadback) { $flags += '--parallel-readback' }
         if ($OverlapPresent) { $flags += '--overlap-present' }
+        if ($Window) { $flags += '--window' }
         if ($HighQoS) { $flags += '--high-qos' }
         if ($PreferPerformanceCores) { $flags += '--prefer-performance-cores' }
         if ($ProfileBlocks) { $flags += '--profile-blocks' }

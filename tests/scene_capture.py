@@ -278,6 +278,93 @@ class SceneEvidence(unittest.TestCase):
         self.addCleanup(observer.close)
         return observer
 
+    def test_window_uses_scene_readbacks_and_closes_without_a_score(self):
+        from general_graphics import PreviewClosed
+        import sys
+        from unittest.mock import Mock, patch
+        obs = self.make_observer(True)
+        obs.window = True
+        self.vm.window = None
+        self.vm.objects = {
+            71: ('NSWindow', dict(visible=False, frame=()), 1),
+            72: ('TestWindow', dict(visible=True, frame=(0, 0, 1920, 1080)), 1),
+        }
+        self.vm.objc = SimpleNamespace(inherits=lambda k, base: base == 'NSWindow' and k == 'TestWindow')
+        preview = Mock(closed=False)
+        factory = Mock(return_value=preview)
+        observed = []
+        preview.poll.side_effect = lambda: observed.append(
+            len(obs.capture.candidates) + int(obs.pending is not None))
+        with patch.dict(sys.modules, window=SimpleNamespace(Window=factory)):
+            obs.present(self.frame, self.varied)
+            factory.assert_not_called()
+            self.start()
+            for i, raw in enumerate((self.varied, self.varied[::-1])):
+                obs.capture.complete(scene())
+                obs.present(dict(self.frame, presented=i+1), raw)
+                self.assertIs(preview.present.call_args.args[0], raw)
+            obs.drain()
+            factory.assert_called_once_with(self.vm, visible=True)
+            preview.attach.assert_called_once_with(72)
+            preview.reveal_preview.assert_called_once_with()
+            self.assertEqual(observed, [1, 2])
+            self.assertFalse(preview.input_enabled)
+            self.assertEqual((preview.present.call_count, obs.window_frames), (2, 2))
+            preview.closed = True
+            obs.capture.complete(scene())
+            with self.assertRaises(PreviewClosed):
+                obs.present(dict(self.frame, presented=3), self.varied)
+            self.assertEqual((preview.present.call_count, obs.window_frames), (2, 2))
+
+    def test_window_cancellation_fails_without_saving_a_score(self):
+        import general_graphics as gg
+        from unittest.mock import patch
+
+        def cancel(args, observer):
+            self.assertTrue(observer.window)
+            report = Path(args[args.index('--report')+1])
+            report.write_text('{"status":"blocked","stop":{"kind":"PreviewClosed"}}', encoding='utf-8')
+            return 125
+
+        with tempfile.TemporaryDirectory() as folder:
+            opts = SimpleNamespace(app=Path('Demo.app'), save=Path(folder)/'run', gpu='4060',
+                                   native_imports=False, backend=None, timeout=30, progress=1,
+                                   prefer_performance_cores=False, profile_blocks=False, window=True)
+            with patch.object(gg, 'hashes', return_value=gg.EXPECTED), patch.object(gg, 'launch', cancel):
+                with self.assertRaisesRegex(ValueError, 'Window closed before completion'):
+                    gg.run(opts)
+            self.assertEqual([p.name for p in opts.save.iterdir()], ['execution.json'])
+
+    def test_rejected_timing_preserves_clocks_without_a_verified_summary(self):
+        import json
+        from benchmark_result import OUTPUT, TIMING, fixture
+        from general_graphics import save_timing
+        data = fixture()
+        data['scenePresentations'][0]['elapsedSeconds'] -= 15
+        with tempfile.TemporaryDirectory() as folder:
+            dest = Path(folder)
+            with self.assertRaisesRegex(ValueError, 'align'):
+                save_timing(dest, data, 'private text\n' + OUTPUT, TIMING)
+            self.assertNotIn('private text', (dest/'messages.txt').read_text())
+            self.assertEqual((dest/'times.txt').read_bytes(), TIMING)
+            self.assertEqual(json.loads((dest/'unverified-elapsed.json').read_bytes()),
+                             [s['elapsedSeconds'] for s in data['scenePresentations']])
+            self.assertFalse((dest/'summary.json').exists())
+
+    def test_window_evidence_requires_all_scene_frames(self):
+        from general_graphics import check_window
+        data = dict(scenePresentations=[{}, {}])
+        check_window(data)
+        check_window(dict(data, windowFrames=2), required=True)
+        from graphics_summary import summarize
+        with self.assertRaisesRegex(ValueError, 'offscreen'):
+            summarize(dict(data, windowFrames=2), {}, {}, '', '')
+        with self.assertRaisesRegex(ValueError, 'incomplete Win32'):
+            check_window(data, required=True)
+        for count in (True, 0, 1, 2.0, 3, None):
+            with self.assertRaisesRegex(ValueError, 'incomplete Win32'):
+                check_window(dict(data, windowFrames=count))
+
     def test_parallel_validation_matches_synchronous_order_and_sampling(self):
         expected = None
         frames = [self.varied, self.varied[::-1], self.varied[4:]+self.varied[:4]]

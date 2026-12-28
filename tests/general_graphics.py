@@ -153,12 +153,30 @@ def analyze_readback(raw, pixel_stats):
     return pixels, time.perf_counter_ns()-started, time.thread_time_ns()-cpu
 
 
+class PreviewClosed(Exception):
+    """The user closed the host window before the benchmark finished."""
+
+
+def check_window(summary, required=False):
+    """Keep a visible run distinct from the offscreen control series."""
+    if not required and 'windowFrames' not in summary:
+        return
+    displayed = summary.get('windowFrames')
+    check(type(displayed) is int and displayed == len(summary['scenePresentations']) > 0,
+          'incomplete Win32 presentation')
+    print('PASS Win32 window', displayed, 'scene frames')
+
+
 class Evidence:
-    def __init__(self, native_pixels=False, parallel=False, *, parallel_readback=False, overlap_present=False):
+    def __init__(self, native_pixels=False, parallel=False, *, parallel_readback=False, overlap_present=False,
+                 window=False):
         check(not parallel or native_pixels, 'parallel validation requires native pixel statistics')
         self.native_pixels = native_pixels
         self.parallel_readback = parallel_readback or overlap_present
         self.overlap_present = overlap_present
+        self.window = window
+        self.preview = None
+        self.window_frames = 0
         self.transfer = None
         self.parallel = parallel
         self.executor = self.pending = None
@@ -225,6 +243,28 @@ class Evidence:
         vm.encoder.on_complete = self.capture.complete
         vm.encoder.on_present = self.present
 
+    def display(self, vm, raw):
+        # GravityMark drives its own CAMetalLayer loop. Present the same
+        # immutable scene bytes used for validation, without an MTKView tick.
+        if self.preview is None:
+            from window import Window
+            candidates = [p for p, (kind, obj, _) in vm.objects.items()
+                          if isinstance(obj, dict) and obj.get('visible') and 'frame' in obj
+                          and vm.objc.inherits(kind, 'NSWindow')]
+            check(len(candidates) == 1 and vm.window is None, 'expected one visible guest window')
+            self.preview = vm.window = Window(vm, visible=True)
+            self.preview.attach(candidates[0])
+            # Only local host controls. The benchmark supplies its own camera.
+            self.preview.input_enabled = False
+        self.preview.poll()
+        if self.preview.closed:
+            raise PreviewClosed()
+        self.preview.present(raw, 1920, 1080)
+        if not self.window_frames:
+            self.preview.reveal_preview()
+            print('Congeal | Win32 window | 1920x1080 Metal scene', flush=True)
+        self.window_frames += 1
+
     def present(self, frame, raw):
         cap = self.capture
         if not cap.started:
@@ -232,6 +272,13 @@ class Evidence:
         check((frame['width'], frame['height']) == (1920, 1080)
               and frame['status'] == frame['blitStatus'] == 4 and frame['pixelFormat'] in (80, 81),
               'invalid scene frame')
+        # Capture the readback boundary before pumping Win32 messages. A
+        # move/resize can block the window thread, even after the GPU is done.
+        self.observe_scene(cap, frame, raw)
+        if self.window:
+            self.display(cap.vm, raw)
+
+    def observe_scene(self, cap, frame, raw):
         if self.parallel and cap.candidates:
             # The first frame establishes the normal synchronous counter boundary.
             # Only one immutable, already-read-back frame may be in flight.
@@ -285,6 +332,8 @@ class Evidence:
             if self.executor is not None:
                 self.executor.shutdown(wait=True)
                 self.executor = None
+            # The guest process owns and closes the Win32 window.
+            self.preview = None
             self.capture = None
 
     def keep(self, raw):
@@ -304,6 +353,8 @@ class Evidence:
         check(vm.pending_graphics is None, 'unfinished GPU work at guest exit')
         vm.encoder.finish_present()
         self.drain()
+        if self.window:
+            self.data['windowFrames'] = self.window_frames
         if self.parallel_readback:
             self.data['readbackWaitNanoseconds'] = vm.encoder.readback_wait_ns
             if self.overlap_present:
@@ -478,6 +529,7 @@ def verify_saved(opts):
               and (worker['nativeImports'] or not total), 'inconsistent indirect draw batches')
         work['batchedIndirectDraws'] = end_n-start_n
     scenes = summary['scenePresentations']
+    check_window(summary, getattr(opts, 'window', False))
     chosen = scenes[summary['sceneOrdinal']-1]
     check(chosen['maxColors'] >= 4 and chosen['variedInterior'] and chosen['computeBarriers']
           and chosen['mrtDraws'] and chosen['dispatches'] and chosen['depthPasses'] and chosen['indirectDraws']
@@ -507,6 +559,19 @@ def verify_saved(opts):
     return summary, execution, work, description
 
 
+def save_timing(dest, data, stdout, times):
+    """Keep both clocks for diagnosis if timing checks reject a complete run."""
+    (dest/'messages.txt').write_bytes(result_lines(stdout).encode('ascii'))
+    if times:
+        (dest/'times.txt').write_bytes(times)
+    try:
+        return verified_metrics(data, stdout, times)
+    except ValueError:
+        elapsed = [s['elapsedSeconds'] for s in data['scenePresentations']]
+        (dest/'unverified-elapsed.json').write_text(json.dumps(elapsed)+'\n', encoding='utf-8')
+        raise
+
+
 def run(opts):
     contents = opts.app/'Contents'
     check(hashes(contents) == EXPECTED, 'unexpected application files')
@@ -516,7 +581,8 @@ def run(opts):
     dest.mkdir(parents=True)
     observer = Evidence(getattr(opts, 'native_pixel_stats', False), getattr(opts, 'parallel_validation', False),
                         parallel_readback=getattr(opts, 'parallel_readback', False),
-                        overlap_present=getattr(opts, 'overlap_present', False))
+                        overlap_present=getattr(opts, 'overlap_present', False),
+                        window=getattr(opts, 'window', False))
     with tempfile.TemporaryDirectory() as temp:
         report = Path(temp)/'run.json'
         try:
@@ -526,6 +592,8 @@ def run(opts):
         check(report.is_file(), 'launcher did not produce an execution report')
         execution = json.loads(report.read_bytes())
     (dest/'execution.json').write_text(json.dumps(execution, indent=2)+'\n', encoding='utf-8')
+    if observer.window and execution.get('stop', {}).get('kind') == 'PreviewClosed':
+        raise ValueError('Window closed before completion. No benchmark score recorded.')
     if opts.backend:
         check(execution['backendSha256'] == hashlib.sha256(opts.backend.read_bytes()).hexdigest(),
               'unexpected Vulkan backend digest')
@@ -542,7 +610,7 @@ def run(opts):
     check_shaders(opts, execution, worker)
     data = observer.data
     data.update(inputUnchanged=hashes(contents) == EXPECTED)
-    metrics = verified_metrics(data, observer.log.decode(errors='replace'), observer.times)
+    metrics = save_timing(dest, data, observer.log.decode(errors='replace'), observer.times)
     check(observer.scene is not None, 'missing scene')
     chosen = data['scenePresentations'][data['sceneOrdinal']-1]
     check(hashlib.sha256(observer.scene).hexdigest() == chosen['bgraSha256'], 'scene digest mismatch')
@@ -553,9 +621,6 @@ def run(opts):
         name = 'scene.png' if ordinal == data['sceneOrdinal'] else f'scene-{ordinal}.png'
         frame.save(dest/name)
         data['frameSamples'].append(dict(ordinal=ordinal, **image_stats(frame)))
-    (dest/'times.txt').write_bytes(observer.times)
-    messages = result_lines(observer.log.decode(errors='replace'))
-    (dest/'messages.txt').write_bytes(messages.encode('ascii'))
     data.update(status='benchmark-finished', inputSha256=EXPECTED,
                 executionSha256=hashlib.sha256((dest/'execution.json').read_bytes()).hexdigest(),
                 timesSha256=hashlib.sha256(observer.times).hexdigest(), **metrics)
@@ -568,6 +633,7 @@ if __name__ == '__main__':
     parser.add_argument('--app', type=Path, default=OUT/'GravityMark Installer/GravityMark_1.89.app')
     parser.add_argument('--save', type=Path, required=True)
     parser.add_argument('--gpu', default='4060')
+    parser.add_argument('--window', action='store_true', help='show each benchmark scene in a Win32 window')
     parser.add_argument('--capture-msl', type=Path, help='collect original shader requests in a new private directory')
     parser.add_argument('--metal-manifest', type=Path, help='use exact guest MSL versions via trusted libraries')
     parser.add_argument('--manifest-sha256')
@@ -597,6 +663,8 @@ if __name__ == '__main__':
             parser.error('--parallel-validation requires --native-pixel-stats')
         if opts.check_published and not opts.verify_only:
             parser.error('--check-published requires --verify-only')
+        if opts.check_published and opts.window:
+            parser.error('--check-published only accepts offscreen runs')
         (verify_saved if opts.verify_only else run)(opts)
     except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
         print('FAIL', str(exc) if type(exc) is ValueError else type(exc).__name__, file=sys.stderr)

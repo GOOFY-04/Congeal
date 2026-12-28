@@ -37,6 +37,11 @@ try {
         $probe.Sent -ccontains '--parallel-validation') 'Missing parallel validation'
     Assert-GravityMarkFlag ($probe.Sent -notcontains '--parallel-readback' -and
         $probe.Sent -notcontains '--overlap-present') 'Unexpected GPU scheduling override'
+    Assert-GravityMarkFlag ($probe.Sent -notcontains '--window') 'Unexpected Win32 preview'
+    & $scriptFile @base @exact -Window -OverlapPresent -VerifyOnly
+    Assert-GravityMarkFlag ($probe.Sent -ccontains '--window' -and
+        $probe.Sent -ccontains '--overlap-present' -and
+        $probe.Sent -ccontains '--verify-only') 'Missing windowed replay check'
     & $scriptFile @base @exact -ParallelReadback
     Assert-GravityMarkFlag ($probe.Sent -ccontains '--parallel-readback' -and
         $probe.Sent -notcontains '--overlap-present') 'Missing worker readback mode'
@@ -50,6 +55,8 @@ try {
     }
     $invalid = @(
         ($exact + @{ ParallelValidation = $true }),
+        ($exact + @{ Window = $true; VerifyOnly = $true; CheckPublished = $true }),
+        @{ Window = $true; Msl23 = $true },
         @{ Save = 'a'; MetalManifest = $manifest },
         @{ Save = 'a'; ManifestSha256 = $digest },
         @{ Save = 'a'; ManifestSha256 = ('0' * 64); MetalManifest = $manifest },
@@ -71,7 +78,7 @@ try {
     & $scriptFile @base -Msl23 -TimedSlices
     Assert-GravityMarkFlag ($probe.Sent -ccontains 'tests/gravitymark.py' -and
         $probe.Sent -ccontains '--msl23' -and $probe.Sent -ccontains '--timed-slices') 'Legacy flags changed'
-    Write-Output 'PASS GravityMark PowerShell launcher, exact replay, capture, legacy route, validation and nine rejected combinations'
+    Write-Output "PASS GravityMark PowerShell launcher, window, exact replay, capture, legacy route, validation and $($invalid.Count) rejected combinations"
 } finally {
     foreach ($file in ($manifest, $executable)) {
         if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file }
