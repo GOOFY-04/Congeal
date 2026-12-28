@@ -199,3 +199,33 @@ foreach ($model in @('stories15M-q4_0.gguf', 'stories15M-q8_0.gguf',
 ```
 
 The test verifies the archive, models, selected executable, libraries, zero exits, MSL request counts, per-submission kernel sequences and KLD digests. It checks token IDs, probability mass and perplexity reconstructed from the scored tokens. The regression limits for this input are a relative PPL difference below 3.5%, at least 26 top-1 matches, mean TV below 0.05 and mean KL below 0.007. These are local regression thresholds chosen after the first observations. They provide no accuracy guarantee on other prompts.
+
+## Console chat and the embedded server
+
+The original b13743 [llama-cli](https://github.com/ggml-org/llama.cpp/blob/b13743/tools/cli/cli-server.h) starts a server and connects to it with a [client](https://github.com/ggml-org/llama.cpp/blob/b13743/tools/cli/cli-client.cpp) in the same process. The [chat test](../tests/llama_chat.py) stages the ARM64 executable, eleven bundled libraries including the server implementation and the local guest libc++. It opts into `--guest-loopback`. Congeal passes bytes between guest threads in memory. No host port is opened, DNS is unavailable and `guestNetwork` stays false. The number of readiness checks varies with timing. The test requires matching connect and accept counts, nonzero traffic, zero denied operations and no live sockets at exit.
+
+SmolLM2 received two lines through `--stdin-file` followed by `/exit`. It answered “The capital of France is Paris.” and “The capital of Italy is Rome.” in one session. Qwen received the counting prompt from the instruction test in single-turn mode. Its response stopped after “Two” at the 16-token cap. Both models produced matching answer text across the three modes. The harness checks output separately from timing and verifies the kernel sequence including server startup.
+
+| Model | Turns | Shared submissions / dispatches | SIMD32 submissions / dispatches |
+| --- | ---: | ---: | ---: |
+| SmolLM2 135M | 2 | 3,258 / 4,374 | 108 / 10,872 |
+| Qwen2.5 0.5B | 1 | 4,121 / 4,947 | 85 / 9,452 |
+
+All six processes initialized 44 guest routines and exited with code zero. Each accepted all 39 MSL 2.3 requests. The CPU controls submitted no GPU work. Each run used one inference thread, a context of 256, greedy sampling, a 16-token limit per turn and Flash Attention off.
+
+```powershell
+$inputs = 'target/llama'
+foreach ($model in @('SmolLM2-135M-Instruct-Q4_K_M.gguf', 'qwen2.5-0.5b-instruct-q4_k_m.gguf')) {
+  $opts = @(
+    '--archive', "$inputs/llama-b13743-bin-macos-arm64.tar.gz",
+    '--model', "$inputs/$model", '--gpu', '4060',
+    '--engine', 'target/guest-engine/vectors',
+    '--backend', 'target/multi-draw/release/reverse_molten.dll',
+    '--out', "$inputs/chat-$model"
+  )
+  python -I -B tests/llama_chat.py @opts
+  if ($LASTEXITCODE) { throw 'Chat test failed' }
+  python -I -B tests/llama_chat.py @opts --verify-only
+  if ($LASTEXITCODE) { throw 'Chat verification failed' }
+}
+```

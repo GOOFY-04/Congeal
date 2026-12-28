@@ -69,7 +69,9 @@ def digest(path):
 
 
 def libraries(cli):
-    check(cli in (CLI, 'llama-perplexity'), 'unexpected llama utility')
+    if cli == 'llama-cli':
+        return ['libllama-cli-impl.dylib', 'libllama-server-impl.dylib', 'libmtmd.1.dylib', *LIBS[1:]]
+    check(cli in (CLI, 'llama-perplexity', 'llama-bench'), 'unexpected llama utility')
     return [name.replace(CLI, cli) for name in LIBS]
 
 
@@ -163,7 +165,7 @@ def completion(log, expected=OUTPUT, chat=None):
     return data, float(match[1])
 
 
-def process(report, hashes, backend, engine, mode, model=SMALL, *, trace_spec=None):
+def process(report, hashes, backend, engine, mode, model=SMALL, *, trace_spec=None, initializers=21):
     quant = QUANTIZED.get(model)
     chat = INSTRUCT.get(model)
     check(mode in (('cpu', 'shared', 'simd') if quant or chat else MODES) and (quant or chat or model == SMALL),
@@ -179,7 +181,7 @@ def process(report, hashes, backend, engine, mode, model=SMALL, *, trace_spec=No
     p = report['processes'][0]
     check(p['architecture'] == 'arm64' and p['arm64Sha256'] == hashes[0]
           and p['linkedSha256'] == hashes[1:] and p['nativeImports'] and p['enteredMain']
-          and p['initialized'] == p['initializers'] + p['libraryInitializers'] == 21
+          and p['initialized'] == p['initializers'] + p['libraryInitializers'] == initializers
           and p['exitCode'] == p['deniedNetworkCalls'] == 0, 'unexpected guest image or exit')
     check(p['acceptedLibraries'] == p['mslRequests'] == 39 and p['mslVersions'] == {'2.3': 39}
           and p['versionFallbacks'] == p['pipelineFailures'] == 0, 'shader failure or substitution')
