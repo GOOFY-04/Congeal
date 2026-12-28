@@ -234,6 +234,18 @@ class ReplayChecks(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     validate(changed)
 
+    def test_671_storage_inheritance_must_be_unused(self):
+        from replay_summary import check_public, validate
+        old, modern = check_public()['runs'][:2]
+        active = dict(old, inheritLinearStorage=True, linearTextures=0)
+        validate(active)
+        for bad in (dict(old, inheritLinearStorage=True), dict(active, linearTextures=True),
+                    dict(active, linearTextures=1), dict(active, linearStorageOverrides=1),
+                    dict(active, inheritLinearStorage=False), dict(modern, inheritLinearStorage=False),
+                    dict(modern, linearTextures=0), dict(modern, linearStorageOverrides=0)):
+            with self.assertRaises(ValueError):
+                validate(bad)
+
     def test_diagnostic_tables_do_not_mask_duplicate_or_missing_rows(self):
         from replay_summary import ROOT, check_public, verify_public, group_lines, lines
         doc = check_public()
@@ -272,6 +284,21 @@ class ReplayChecks(unittest.TestCase):
                        dict(strictIdentical=True), dict(score=1)):
             with self.assertRaises(ValueError):
                 verify_public(dict(doc, runs=[dict(a, summary=dict(a['summary'], **change)), b]), md)
+
+    def test_prefix_regression_requires_the_same_storage_flags_and_particle_width(self):
+        from prefix_summary import ROOT, PARTICLES, check_regression, verify_public
+        doc = check_regression()
+        md = (ROOT/'docs/Metal-Workloads.md').read_text(encoding='utf8')
+        with self.assertRaises(ValueError):
+            verify_public(doc, md)
+        a, b = doc['runs']
+        summary = a['summary']
+        variant = dict(summary['checks'])
+        variant[PARTICLES] = dict(variant[PARTICLES], finalDimensions=[64])
+        for change in (dict(linearTextures=1), dict(inheritLinearStorage=False), dict(checks=variant)):
+            altered = dict(a, summary=dict(summary, **change))
+            with self.assertRaises(ValueError):
+                verify_public(dict(doc, runs=[altered, b]), md, regression=True)
 
     def test_report(self):
         data, proc, row, buf = self.report()

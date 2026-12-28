@@ -216,8 +216,9 @@ def main():
     if args.prefixes:
         result = inspect_prefixes(data, args.readbacks, args.replays, args.prefixes, digest)
         if args.check_published:
-            from prefix_summary import check_public
-            check(result in check_public()['runs'], 'no matching published prefix check')
+            from prefix_summary import check_public, check_regression
+            check(result in check_public()['runs'] + check_regression()['runs'],
+                  'no matching published prefix check')
     else:
         result = inspect(data, args.readbacks, args.replays)
         if args.check_published:

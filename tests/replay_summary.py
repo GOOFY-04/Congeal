@@ -36,6 +36,11 @@ def summarize(data, checks, report_sha):
                guestReadbacks=worker['hashedBuffers'], budgetMiB=run['computeReplay']['budgetMiB'],
                inheritLinearStorage=worker['inheritLinearStorage'], linearStorageOverrides=worker['linearStorageOverrides'],
                strictIdentical=all(r['status'] == 'identical' for r in worker['computeReplays']), checks=checks)
+    # Earlier 6.7.1 runs omitted the inheritance switch. New controls use
+    # identical launcher flags for both releases. Retain the original value
+    # and require positive evidence that the switch was unused in 6.7.1.
+    if test['version'] == '6.7.1' and worker['inheritLinearStorage']:
+        row['linearTextures'] = worker['linearTextures']
     if run['computeReplay'].get('compareRecords'):
         row.update(compareRecords=True, highQoS=run.get('highQoS'))
     validate(row)
@@ -75,6 +80,10 @@ def validate(row):
         check(row['compareRecords'] is True and row['highQoS'] in (
             None, 'selected', 'inherited', 'unavailable', 'unconfirmed'), 'invalid diagnostic configuration')
     required = RUN | ({'compareRecords', 'highQoS'} if records else set())
+    unused = row['version'] == '6.7.1' and row['inheritLinearStorage'] is True
+    if unused:
+        required.add('linearTextures')
+        check(bounded(row.get('linearTextures'), 0, 0), 'expected no linear textures in 6.7.1')
     check(set(row) == required and all(type(row[k]) is str and re.fullmatch('[a-f0-9]{64}', row[k]) for k in HASHES),
           'unexpected field or digest')
     version = row['version']
@@ -82,7 +91,7 @@ def validate(row):
     newer = version == '7.1.2'
     check(row['reachedResults'] is True and row['score'] is None and row['outcome'] == 'workloads-complete-offline'
           and row['exitCode'] == 255 and row['workloads'] == (11 if newer else 8)
-          and row['guestReadbacks'] == (1640 if newer else 660) and row['inheritLinearStorage'] is newer
+          and row['guestReadbacks'] == (1640 if newer else 660) and row['inheritLinearStorage'] is (newer or unused)
           and bounded(row['linearStorageOverrides'], int(newer), int(newer))
           and bounded(row['guestDispatches'], 1, 1000000) and bounded(row['budgetMiB'], 1, 1024),
           'wrong offline workload or run settings')
@@ -164,7 +173,7 @@ def verify_public(doc, text):
         expected = []
         for row in runs[2*index:2*index+2]:
             validate(row)
-            check(('compareRecords' in row) == bool(index) and (not index or row['highQoS'] == 'selected'),
+            check('linearTextures' not in row and ('compareRecords' in row) == bool(index) and (not index or row['highQoS'] == 'selected'),
                   'wrong replay comparison settings')
             expected.extend(lines(row))
         if index:

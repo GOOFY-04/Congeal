@@ -61,7 +61,7 @@ def validate_run(row):
           'out of range candidate layout')
 
 
-def verify_public(doc, text):
+def verify_public(doc, text, *, regression=False):
     check(set(doc) == set(SETTINGS) | {'runs'}
           and all(type(doc[k]) is type(v) and doc[k] == v for k, v in SETTINGS.items()),
           'invalid prefix document')
@@ -72,6 +72,13 @@ def verify_public(doc, text):
     a, b = (entry['summary'] for entry in entries)
     check((a['version'], b['version']) == ('6.7.1', '7.1.2') and a['reportSha256'] != b['reportSha256']
           and all(a[k] == b[k] for k in HASHES[:-1]), 'changed configuration or duplicate run')
+    check(a['inheritLinearStorage'] is regression, 'incorrect storage inheritance for release pair')
+    if regression:
+        for run, count, pairs in ((a, 34, 637), (b, 29, 170)):
+            stats = run['checks']
+            check(stats[HORIZON]['countRange'] == [count, count]
+                  and stats[FEATURES]['countRange'] == [pairs, pairs]
+                  and stats[PARTICLES]['finalDimensions'] == [128], 'incorrect regression record counts')
     before, separator, rest = text.partition('### Matching feature records across buffers\n')
     check(before and separator, 'missing prefix section')
     observed = [line for line in rest.split('\n### ', 1)[0].splitlines()
@@ -85,7 +92,13 @@ def check_public():
     return doc
 
 
+def check_regression():
+    doc = json.loads((ROOT/'docs/Replay-Regression.json').read_bytes())
+    verify_public(doc, (ROOT/'docs/Metal-Workloads.md').read_text(encoding='utf-8'), regression=True)
+    return doc
+
+
 if __name__ == '__main__':
-    doc = check_public()
-    count = sum(r['capture']['files'] for r in doc['runs'])
-    print('PASS aggregate coverage of', count, 'private prefixes from 120 GPU replays')
+    for doc in (check_public(), check_regression()):
+        count = sum(r['capture']['files'] for r in doc['runs'])
+        print('PASS aggregate coverage of', count, 'private prefixes from 120 GPU replays')

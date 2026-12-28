@@ -77,3 +77,29 @@ Both workload suites were run again after the command queue, file mapping, AppKi
 The strict cumulative byte comparison failed on both versions. The rightmost column pairs individual readback ranges in order within a workload. All range counts, offsets and lengths aligned. Horizon Detection differed on 40 of 60 readbacks in both versions. Feature Matching differed on 60 of 440 in 6.7.1. Particle Physics differed on 20 of 20 in 7.1.2. Some intervals had different launch geometry, uploads or specialization constants, and others had no fresh upload or dispatch before the readback. The trace alone cannot attribute the differences to a specific GPU operation. No claim of numerical equivalence to native Metal follows from completing the workload lists.
 
 The second runs used the same ARM64 engine, native import bridge `49c9731a24c738c8d49453f4ea4d269d84d80c28f919615c2cc487abf0a6bbd7` and Vulkan backend `1516947e5f1d888c94d1570b582b70ff5117b4feaf6b5cdb10ac4a85cf0f57d1`. Other tests ran concurrently during parts of the second 7.1.2 run. Compare these as compatibility runs only.
+
+### Matching feature records across buffers
+
+A third offline run of each release repeated 20 submissions for each of three workloads, 120 replays in all. These [aggregate results](Replay-Regression.json) use the second run's backend and bridge. Both launches enabled linear storage inheritance. The 6.7.1 run used zero linear textures and no overrides. The 7.1.2 run used one override. The guests reached results after 34,550 and 347,183 dispatches respectively.
+
+| Version | Workload | Replayed dispatches | Identical submissions | Identical buffers | Identical readbacks | Oversized differences |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 6.7.1 | Horizon Detection | 200 | 0/20 | 240/260 | 20/40 | 0 |
+| 6.7.1 | Feature Matching | 2,580 | 0/20 | 860/1,000 | 380/440 | 20 |
+| 6.7.1 | Particle Physics | 4,000 | 20/20 | 80/80 | 20/20 | 0 |
+| 7.1.2 | Horizon Detection | 200 | 0/20 | 240/260 | 20/40 | 0 |
+| 7.1.2 | Feature Matching | 5,980 | 0/20 | 1,200/1,240 | 100/100 | 40 |
+| 7.1.2 | Particle Physics | 20,000 | 20/20 | 80/80 | 20/20 | 0 |
+
+The final column counts changed buffers too large to capture in full. All observed differences fit in the recorded prefixes. The [record comparison](Launcher.md#matching-feature-records-across-buffers) also tested whether the raw differences changed the associations inferred from the buffers.
+
+| Version | Matched coordinate prefix | Unmatched coordinates | Matched candidate prefix | Unmatched candidates | Selected features |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 6.7.1 | 2,535 | 244–322 | 746 | 401–507 | 242 |
+| 7.1.2 | 2,108 | 335–464 | 390 | 772–868 | 242 |
+
+- Horizon Detection produced 34 and 29 active 12-byte records respectively. The counts, active records including multiplicities and inactive tails matched within every pair. This comparison excludes a separate image readback.
+- Feature Matching preserved all 637 and 170 resolved pairs respectively, including feature and descriptor associations. Some scratch records remained unmatched. The inferred layouts do not establish equivalence of all buffer contents.
+- Particle Physics used groups of 128 threads for both releases and every replay was byte-identical. Across the three full 7.1.2 runs the widths were 128, 64 and 128. The two 128-wide runs agreed on all 20 equal-input comparisons. The 64-wide run also changed bindings, constants and launch geometry, so the difference cannot be attributed to width alone.
+
+Reproduce with the [prefix capture procedure](Launcher.md#matching-feature-records-across-buffers) and enable `--inherit-linear-storage` on **both** versions. Run `python -I -B tests/prefix_summary.py` to verify both aggregate tables without access to the application or private captures. The private verifier also accepts `--prefixes` together with `--check-published` for the exact runs.
