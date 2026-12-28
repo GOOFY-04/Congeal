@@ -125,7 +125,7 @@ python -B tests/volume_texture.py --gpu 4060 --reduction target/simd.metallib `
 ## Scope
 
 - `newBufferWithBytesNoCopy` keeps the same guest address while Vulkan owns the backing. The bridge migrates the covered pages at bind and release, retains guest permissions, checks overlaps and reports the requested length to the deallocator.
-- The bridge provides a subset of Accelerate float32 vector arithmetic and reductions. It also supports selected private VM, read-only file and terminal queries. Unimplemented imports remain in the release.
+- The bridge provides a subset of Accelerate float32 vector arithmetic and reductions. Its ILP64 `cblas_sgemm` implementation stages bounded guest matrices in NumPy, including padded row-major and column-major layouts. These CPU calls do not count as Vulkan work. It also supports selected private VM, read-only file and terminal queries. Unimplemented imports remain in the release.
 - These tests do not require a Mac at run time. The model and Apple or third-party binaries are separate inputs.
 
 ## Instruction models on the ARM64 CLI

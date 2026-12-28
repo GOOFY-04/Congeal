@@ -301,7 +301,7 @@ def _scan_integers(system, data, fmt, ap):
 
 def call(system, name, a, b, c, d, e, f, g, h):
     if name in accelerate.FUNCTIONS:
-        return accelerate.call(system.vm, name, a, b, c, d, e, f, g)
+        return accelerate.call(system.vm, name, a, b, c, d, e, f, g, h)
     from unicorn.arm64_const import UC_ARM64_REG_SP as SP
     vm = system.vm
     text, read, write = vm.text, vm.uc.mem_read, vm.uc.mem_write

@@ -1230,6 +1230,56 @@ class ForkTests(unittest.TestCase):
     def invoke(self, name, *args):
         return self.proc.call(name, *args, *([0]*(8-len(args))))
 
+    def test_ilp64_sgemm_uses_registers_stack_and_padded_leading_dimensions(self):
+        from unicorn.arm64_const import UC_ARM64_REG_SP as SP
+        uc, stack, out = self.vm.uc, LEFT+512, RIGHT+512
+        uc.reg_write(SP, stack)
+        for i, value in enumerate((2., -3.)):
+            uc.reg_write(S0+i, int.from_bytes(struct.pack('<f', value), 'little'))
+
+        def store(address, values, swap):
+            if swap:
+                values = list(zip(*values))
+            stride = len(values[0])+1
+            data = [v for row in values for v in (*row, 77.)]
+            uc.mem_write(address, struct.pack(f'<{len(data)}f', *data))
+            return stride
+
+        for order in (101, 102):
+            for ta in (111, 112, 113):
+                for tb in (111, 112, 113):
+                    col = order == 102
+                    lda = store(LEFT, [(1, 2, 3), (4, 5, 6)], col != (ta != 111))
+                    ldb = store(RIGHT, [(2, 0, 1, 0), (0, 2, 0, 1), (0, 0, 2, 2)], col != (tb != 111))
+                    ldc = store(out, [(1, 1, 1, 1), (2, 2, 2, 2)], col)
+                    uc.mem_write(stack, struct.pack('<4Q', RIGHT, ldb, out, ldc))
+                    self.assertEqual(self.invoke('cblas_sgemm$NEWLAPACK$ILP64', order, ta, tb,
+                                                 2, 4, 3, LEFT, lda), 0)
+                    expected = [(1, 5, 11, 13), (10, 14, 26, 28)]
+                    if col:
+                        expected = list(zip(*expected))
+                    for i, row in enumerate(expected):
+                        data = uc.mem_read(out + i*ldc*4, 4*ldc)
+                        self.assertEqual(struct.unpack(f'<{ldc}f', data), (*row, 77.))
+
+    def test_sgemm_skips_unused_inputs_and_rejects_invalid_spans(self):
+        from unicorn.arm64_const import UC_ARM64_REG_SP as SP
+        uc, stack, out = self.vm.uc, LEFT+512, RIGHT+512
+        uc.reg_write(SP, stack)
+        uc.mem_write(stack, struct.pack('<4Q', 0, 3, out, 3))
+        uc.mem_write(out, struct.pack('<6f', *([float('nan')]*6)))
+        name = 'cblas_sgemm$NEWLAPACK$ILP64'
+        self.invoke(name, 101, 111, 111, 2, 3, 4, 0, 4)
+        self.assertEqual(bytes(uc.mem_read(out, 24)), bytes(24))
+        uc.reg_write(S0, 0x3f800000)
+        self.invoke(name, 101, 111, 111, 2, 3, 0, 0, 1)
+        self.invoke(name, 101, 111, 111, 0, 3, 2, 0, 2)
+        for order, m, k, addr, ld in [(104, 2, 4, LEFT, 4), (101, 2, 4, LEFT, 2),
+                                      (101, 2, 4, LEFT, 1 << 30), (101, 2, 4, (1 << 64)-1, 4),
+                                      (101, 1 << 19, 4, LEFT, 4), (101, 1 << 17, 1 << 16, LEFT, 1 << 16)]:
+            with self.assertRaises(ValueError):
+                self.invoke(name, order, 111, 111, m, 3, k, addr, ld)
+
     def test_float_vector_operations_include_strides_and_in_place_results(self):
         write, read, call = self.vm.uc.mem_write, self.vm.uc.mem_read, self.invoke
         write(LEFT, struct.pack('<5f', 1, 99, 2, 98, 4))

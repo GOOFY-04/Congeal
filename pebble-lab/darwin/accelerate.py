@@ -1,9 +1,69 @@
-"""Bounded float32 vDSP operations on copied guest data, including in-place calls."""
+"""Bounded float32 Accelerate operations on copied guest data."""
+import struct
+
 from image import require
 
 BINARY = {'vDSP_vadd', 'vDSP_vsub', 'vDSP_vmul', 'vDSP_vdiv'}
 REDUCE = {'vDSP_sve', 'vDSP_measqv', 'vDSP_maxv'}
-FUNCTIONS = BINARY | REDUCE | {'vDSP_vsmul', 'vDSP_vsadd', 'vDSP_vsmsa'}
+SGEMM = 'cblas_sgemm$NEWLAPACK$ILP64'
+FUNCTIONS = BINARY | REDUCE | {'vDSP_vsmul', 'vDSP_vsadd', 'vDSP_vsmsa', SGEMM}
+
+
+def sgemm(vm, order, trans_a, trans_b, m, n, k, a, lda):
+    """Accelerate's 64-bit BLAS ABI on Darwin arm64, using copied guest buffers."""
+    import numpy as np
+    from unicorn.arm64_const import UC_ARM64_REG_S0 as S0, UC_ARM64_REG_SP as SP
+
+    # The two float arguments use S0 and S1. The first eight integer arguments
+    # use X0 through X7 and the four remaining integers occupy the caller stack.
+    uc = vm.uc
+    b, ldb, c, ldc = struct.unpack('<4Q', uc.mem_read(uc.reg_read(SP), 32))
+    alpha, beta = struct.unpack('<2f', struct.pack('<2I', uc.reg_read(S0), uc.reg_read(S0+1)))
+    order, trans_a, trans_b = (v & 0xffffffff for v in (order, trans_a, trans_b))
+    require(order in (101, 102) and trans_a in (111, 112, 113) and trans_b in (111, 112, 113),
+            'invalid SGEMM layout')
+    require(0 <= min(m, n, k) and max(m, n, k) <= 1 << 18
+            and m*n <= 1 << 23 and m*n*k <= 1 << 33, 'invalid SGEMM dimensions')
+    column = order == 102
+
+    def layout(rows, cols, ld, transpose=False):
+        swap = column != transpose
+        if swap:
+            rows, cols = cols, rows
+        require(max(1, cols) <= ld < 1 << 63, 'invalid SGEMM leading dimension')
+        return rows, cols, ld, swap
+
+    def span(address, spec):
+        rows, cols, ld, _ = spec
+        size = ((rows-1)*ld+cols)*4
+        require(0 < size <= 256 << 20 and 0 < address <= (1 << 64)-size, 'invalid SGEMM span')
+        return size
+
+    def matrix(address, spec):
+        rows, cols, ld, swap = spec
+        buf = uc.mem_read(address, span(address, spec))
+        raw = np.ndarray((rows, cols), dtype='<f4', buffer=buf, strides=(ld*4 if rows > 1 else 4, 4))
+        return raw.T if swap else raw
+
+    left = layout(m, k, lda, trans_a != 111)
+    right = layout(k, n, ldb, trans_b != 111)
+    out = layout(m, n, ldc)
+    product = k != 0 and alpha != 0
+    if not m or not n or (not product and beta == 1):
+        return
+    span(c, out)
+    result = matrix(a, left) @ matrix(b, right) if product else np.zeros((m, n), dtype='<f4')
+    if product and alpha != 1:
+        result *= np.float32(alpha)
+    if beta != 0:
+        result += np.float32(beta)*matrix(c, out)
+    if column:
+        result = result.T
+    if ldc == result.shape[1]:
+        uc.mem_write(c, result.tobytes())
+    else:
+        for i, row in enumerate(result):
+            uc.mem_write(c + i*ldc*4, row.tobytes())
 
 
 def span(address, stride, count):
@@ -16,7 +76,7 @@ def span(address, stride, count):
     return start, size, stride if count > 1 else 1
 
 
-def call(vm, name, a, b, c, d, e, f, g):
+def call(vm, name, a, b, c, d, e, f, g, h):
     import numpy as np
 
     def vector(address, step, n):
@@ -36,7 +96,9 @@ def call(vm, name, a, b, c, d, e, f, g):
                 vm.uc.mem_write(address+i*stride*4, value.tobytes())
 
     with np.errstate(all='ignore'):
-        if name in REDUCE:
+        if name == SGEMM:
+            sgemm(vm, a, b, c, d, e, f, g, h)
+        elif name in REDUCE:
             x = vector(a, b, d)
             if name == 'vDSP_maxv':
                 result = x.max()
