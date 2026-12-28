@@ -936,15 +936,22 @@ class EncoderABI:
             record = Record(op=53)
             record.args[:3] = scope, after, before
             records.append(record)
-        elif op in ('setViewport:','setViewports:count:'):
-            require(op=='setViewport:' or args[1]==1,'multiple viewports unsupported')
-            record=Record(op=33)
-            record.floats[:]=struct.unpack('<6d',vm.uc.mem_read(args[0],48))
-            records.append(record)
-        elif op in ('setScissorRect:','setScissorRects:count:'):
-            require(op=='setScissorRect:' or args[1]==1,'multiple scissor rectangles unsupported')
-            record=Record(op=34)
-            record.args[:4]=struct.unpack('<4Q',vm.uc.mem_read(args[0],32))
+        elif op in ('setViewport:', 'setViewports:count:', 'setScissorRect:', 'setScissorRects:count:'):
+            viewport = op.startswith('setViewport')
+            count = args[1] if op.endswith(':count:') else 1
+            size = count * (48 if viewport else 32)
+            require(1 <= count <= 16 and 0 < args[0] <= (1 << 64)-size, 'invalid viewport or scissor array')
+            raw = vm.uc.mem_read(args[0], size)
+            if count > 1:
+                buf = (ct.c_ubyte * size).from_buffer_copy(raw)
+                state['data'].append(buf)
+                record = Record(op=63 if viewport else 64, data=ct.addressof(buf), length=size)
+            elif viewport:
+                record = Record(op=33)
+                record.floats[:] = struct.unpack('<6d', raw)
+            else:
+                record = Record(op=34)
+                record.args[:4] = struct.unpack('<4Q', raw)
             records.append(record)
         elif op in ('setCullMode:', 'setFrontFacingWinding:'):
             cull = op == 'setCullMode:'

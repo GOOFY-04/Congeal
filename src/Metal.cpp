@@ -776,6 +776,16 @@ void RenderCommandEncoder::setDepthStencilState(const DepthStencilState *state) 
     auto &r = emit(RMOp::DepthStencil, state->device());
     std::copy(state->words_.begin(), state->words_.end(), r.args);
 }
+void RenderCommandEncoder::setViewports(const Viewport *views, UInteger count) {
+    static_assert(sizeof(Viewport) == 48);
+    if (!count || count > 16) throw std::invalid_argument("invalid viewport count");
+    bytes(RMOp::Viewports, views, sizeof(Viewport) * count, 0);
+}
+void RenderCommandEncoder::setScissorRects(const ScissorRect *rects, UInteger count) {
+    static_assert(sizeof(ScissorRect) == 32);
+    if (!count || count > 16) throw std::invalid_argument("invalid scissor count");
+    bytes(RMOp::Scissors, rects, sizeof(ScissorRect) * count, 0);
+}
 void RenderCommandEncoder::setViewport(Viewport v) {
     auto &r = emit(RMOp::Viewport);
     r.floats[0] = v.originX;

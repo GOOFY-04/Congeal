@@ -65,6 +65,23 @@ impl Record {
         d.write_mask = self.n(at + 2)?;
         Ok(d)
     }
+    // Darwin arm64 and the x64 SDK both pass arrays of 64-bit components.
+    // Inline payloads can be byte-aligned, so decode without typed casts.
+    fn raster_array<const N: usize, T>(&self, make: impl Fn([u64; N]) -> T) -> Result<Vec<T>> {
+        let stride = 8 * N;
+        if self.len % stride != 0 || !(1..=16).contains(&(self.len / stride)) {
+            return Err("invalid viewport or scissor array length".into());
+        }
+        Ok(self
+            .bytes()?
+            .chunks_exact(stride)
+            .map(|row| {
+                make(std::array::from_fn(|i| {
+                    u64::from_le_bytes(row[i * 8..][..8].try_into().unwrap())
+                }))
+            })
+            .collect())
+    }
     fn bytes(&self) -> Result<&[u8]> {
         if self.data.is_null() || !(1..=4096).contains(&self.len) {
             return Err("invalid inline argument length".into());
@@ -460,6 +477,19 @@ fn record(
             FragmentSampler => g.set_fragment_sampler_state(maybe!(Sampler), i),
             VertexBytes => g.set_vertex_bytes(r.bytes()?, i),
             FragmentBytes => g.set_fragment_bytes(r.bytes()?, i),
+            Viewports => {
+                let views = r.raster_array(|bits: [u64; 6]| {
+                    let [origin_x, origin_y, width, height, znear, zfar] = bits.map(f64::from_bits);
+                    rt::Viewport { origin_x, origin_y, width, height, znear, zfar }
+                })?;
+                g.set_viewports(&views)
+            }
+            Scissors => {
+                let rects = r.raster_array(|[x, y, width, height]| rt::ScissorRect {
+                    x, y, width, height,
+                })?;
+                g.set_scissor_rects(&rects)
+            }
             Viewport => g.set_viewport(rt::Viewport {
                 origin_x: f[0],
                 origin_y: f[1],

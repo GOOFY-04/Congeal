@@ -311,6 +311,38 @@ def exercise(vm):
     require(result == tuple(0x12340000+i for i in range(77)) + (0, 0, 0), 'buffer-only fragment output')
     print('PASS attachmentless render, all 77 fragment writes and 3 guard words')
 
+    # Use the first and last entries of a full viewport array. Only the
+    # scissored columns in the leftmost and rightmost views should change.
+    send(pd, 'setVertexFunction:', function('viewport_vertex'))
+    state = send(device, 'newRenderPipelineStateWithDescriptor:error:', pd, vm.alloc(8))
+    require(state, 'viewport array pipeline rejected')
+    views = b''.join(struct.pack('<6d', 7 if i == 15 else 0, 0, 4, 7, 0, 1) for i in range(16))
+    rects = b''.join(struct.pack('<4Q', 9 if i == 15 else 1, 1, 2 if i in (0, 15) else 0, 5)
+                     for i in range(16))
+    cmd = send(queue, 'commandBuffer')
+    enc = send(cmd, 'renderCommandEncoderWithDescriptor:', rpd)
+    send(enc, 'setRenderPipelineState:', state)
+    send(enc, 'setFragmentBuffer:offset:atIndex:', buf, 0, 0)
+    for selector, payload in (('setViewports:count:', views), ('setScissorRects:count:', rects)):
+        addr = vm.bytes(payload)
+        for count in (0, 17):
+            try:
+                send(enc, selector, addr, count)
+            except ValueError as error:
+                require('viewport or scissor' in str(error), 'unexpected raster array rejection')
+            else:
+                raise AssertionError('accepted invalid raster array size')
+        send(enc, selector, addr, 16)
+        vm.uc.mem_write(addr, bytes(len(payload)))
+    vm.uc.mem_write(address, bytes(320))
+    send(enc, 'drawPrimitives:vertexStart:vertexCount:instanceCount:', 3, 0, 3, 16)
+    submit(cmd, enc)
+    result = struct.unpack('<80I', vm.uc.mem_read(address, 320))
+    selected = {11*y+x for x in (1, 2, 9, 10) for y in range(1, 6)}
+    expected = tuple(0x12340000+i if i in selected else 0 for i in range(80))
+    require(result == expected, f'viewport array mask mismatch {[i for i, v in enumerate(result) if v]}')
+    print('PASS 16 viewports and scissors, snapshotted guest arrays, 20 fragment writes')
+
     # The private depth array has no CPU mapping. Read each chosen subresource via a GPU blit.
     def read_depth(level, layer):
         w, h = 22 >> level, 14 >> level

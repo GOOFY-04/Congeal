@@ -224,6 +224,8 @@ class RenderCommandEncoder final : public CommandEncoder {
         r.args[2] = before;
     }
     void setViewport(Viewport);
+    void setViewports(const Viewport *, UInteger count);
+    void setScissorRects(const ScissorRect *, UInteger count);
     void setScissorRect(ScissorRect);
     void setCullMode(CullMode c) { emit(RMOp::Cull, nullptr, nullptr, c); }
     void setFrontFacingWinding(Winding w) { emit(RMOp::Winding, nullptr, nullptr, w); }

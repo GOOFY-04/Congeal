@@ -336,7 +336,14 @@ int main(int argc, char **argv) {
         auto cmd = queue->commandBuffer();
         auto draw = cmd->renderCommandEncoder(pass);
         draw->setRenderPipelineState(pipeline.get());
-        draw->setViewport({0, 0, n, n, 0, 1});
+        Viewport views[] = {{0, 0, n, n, 0, 1}, {0, 0, 1, 1, 0, 1}};
+        ScissorRect rects[] = {{0, 0, n, n}, {0, 0, 1, 1}};
+        reject([&] { draw->setViewports(views, 17); });
+        reject([&] { draw->setScissorRects(rects, 0); });
+        draw->setViewports(views, 2);
+        draw->setScissorRects(rects, 2);
+        views[0] = views[1];
+        rects[0] = rects[1];
         draw->drawPrimitives(PrimitiveTypeTriangle, 0, 3);
         draw->endEncoding();
         auto blit = cmd->blitCommandEncoder();
