@@ -103,3 +103,32 @@ The final column counts changed buffers too large to capture in full. All observ
 - Particle Physics used groups of 128 threads for both releases and every replay was byte-identical. Across the three full 7.1.2 runs the widths were 128, 64 and 128. The two 128-wide runs agreed on all 20 equal-input comparisons. The 64-wide run also changed bindings, constants and launch geometry, so the difference cannot be attributed to width alone.
 
 Reproduce with the [prefix capture procedure](Launcher.md#matching-feature-records-across-buffers) and enable `--inherit-linear-storage` on **both** versions. Run `python -I -B tests/prefix_summary.py` to verify both aggregate tables without access to the application or private captures. The private verifier also accepts `--prefixes` together with `--check-published` for the exact runs.
+
+### Full runs with the updated ARM64 engine
+
+The current import bridge, vector engine and SIMD-capable Vulkan backend ran both full suites on Windows. The experimental Metal family profile was off. Both suites reached the results handler, attempted a network request, then exited with 255 in offline mode. The original score fields were empty. Every timed batch returned a GPU timestamp. The counts below exclude the earlier replay runs.
+
+| Release | Workloads | Wall seconds | Dispatches | MSL 2.3 libraries | Timed batches | GPU seconds | Matching readbacks vs first run |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 6.7.1 | 8/8 | 170.688 | 34,550 | 896/896 | 10,826 | 11.772237 | 540/660 |
+| 7.1.2 | 11/11 | 1,056.968 | 347,303 | 1,370/1,370 | 23,937 | 43.744745 | 1,580/1,640 |
+
+The comparison uses the first measurements on this page. Each readback matched the corresponding offset and size. Both releases differed in 40 Horizon Detection and 20 Particle Physics buffers. Version 6.7.1 also differed in 60 Feature Matching buffers. In each version, 20 of the differences followed an interval containing only synchronization. The remaining differences followed changes in recorded uploads or dispatch parameters. Earlier state can persist across intervals. The results do not establish equality with native Metal. The 7.1.2 worker used 93,570,454 inline math calls and 472,123 inline mutex operations. Overall times include CPU work, guest sleeps and host load. Neither run is a controlled speed comparison.
+
+The [particle probe](../tests/particle_readbacks.py) now accepts either release, one version per invocation. Each readback followed 200 dispatches of 4,096 groups in 6.7.1 or 1,000 dispatches of 4,096 groups in 7.1.2. It checks the complete recorded inputs, including bindings, functions, constants, grid geometry and uploads. We reverified seven distinct reports per version with their original executable, CPU engine, bridge and backend. Group membership below is by matching input sequence, with the width shown for reference.
+
+| Release | Threads per group | Runs | Readbacks | Distinct outputs | Matching pairs of corresponding readbacks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 6.7.1 | 64 | 3 | 60 | 1 | 60/60 |
+| 6.7.1 | 128 | 1 | 20 | 1 | No second run |
+| 6.7.1 | 256 | 3 | 60 | 1 | 60/60 |
+| 7.1.2 | 64 | 4 | 80 | 1 | 120/120 |
+| 7.1.2 | 128 | 3 | 60 | 1 | 60/60 |
+
+Each pair of runs contributes 20 comparisons. The 300 comparisons reuse observations from the 14 reports. Both latest runs selected 64 threads. Different groups in the same release produced different bytes. The traces cannot attribute this to width alone. Use the [local comparison commands](Launcher.md#paired-vector-rows-on-712) and omit `--check-published` when comparing new reports.
+
+| Component | SHA-256 |
+| --- | --- |
+| ARM64 engine | `6bd4941d6e44c5c0934edf7d2bacbf7128d613ec94cdf446b184323f3377994c` |
+| Native imports | `9560a609652c277b4022a5ff61fecf397326bef8cc99ace7553de8a3f5510dd9` |
+| Vulkan backend | `bf246f6d4937d80f2ae1581c4e053a23403b2727e6226f67c0115ef90fe9c553` |

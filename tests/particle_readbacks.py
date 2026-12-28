@@ -1,4 +1,4 @@
-"""Group original 7.1.2 Particle Physics readbacks by recorded launch inputs.
+"""Group original 6.7.1 or 7.1.2 Particle Physics readbacks by recorded launch inputs.
 
 Reverify every report with its own backend, CPU engine and native import bridge.
 No guest code runs and no input values, paths or buffer hashes are printed.
@@ -6,6 +6,7 @@ No guest code runs and no input values, paths or buffer hashes are printed.
 import argparse
 from collections import defaultdict
 from itertools import combinations
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -16,13 +17,18 @@ from verify_geekbench import (check, published_run, readback_intervals, stage_wi
                               verify, verify_grid_runs)
 
 
-def launch_width(row):
+PARTICLE_COUNTS = {'6.7.1': 200, '7.1.2': 1000}
+
+
+def launch_width(row, version='7.1.2'):
     """Recover the width only when the complete recorded grid supports it."""
-    check(row['count'] == 1000 and not row['indirectGridDispatches'] and not row['unknownFunctions'],
+    check(version in PARTICLE_COUNTS, 'unexpected workload version')
+    count = PARTICLE_COUNTS[version]
+    check(row['count'] == count and not row['indirectGridDispatches'] and not row['unknownFunctions'],
           'unexpected particle batch')
-    width, tail = divmod(row['directInvocations'], 1000 * 4096)
+    width, tail = divmod(row['directInvocations'], count * 4096)
     check(not tail and 0 < width <= 1024, 'unexpected particle thread total')
-    expected = [[1000, 19, 4096, 1, 1, width, 1, 1]]
+    expected = [[count, 19, 4096, 1, 1, width, 1, 1]]
     # Earlier reports stopped recording individual grids. Test the complete
     # hypothesis against all four digests even if the raw runs are unavailable.
     check(row['gridRuns'] is None or row['gridRuns'] == expected, 'unexpected particle launch')
@@ -31,7 +37,8 @@ def launch_width(row):
 
 
 def observation(report):
-    check(report['check']['version'] == '7.1.2', 'unexpected workload version')
+    version = report['check']['version']
+    check(version in PARTICLE_COUNTS, 'unexpected workload version')
     worker = report['execution']['processes'][1]
     spans = [span for step, span in zip(report['check']['stages'], stage_windows(report), strict=True)
              if step['workload'] == 'Particle Physics']
@@ -47,7 +54,7 @@ def observation(report):
         index = row['submission']
         check(row['size'] == 32768 and not row['offset'] and index not in work
               and work[index-2]['count'] == 2, 'unexpected particle output layout')
-        widths.add(launch_width(work[index-1]))
+        widths.add(launch_width(work[index-1], version))
         signatures.append(key)
         results.append(row['sha256'])
     check(len(widths) == 1, 'width changed during measured repetitions')
@@ -93,11 +100,19 @@ def main():
     parser.add_argument('--check-published', action='store_true')
     args = parser.parse_args()
     doc = json.loads((ROOT/'docs/Geekbench-Metal.json').read_bytes()) if args.check_published else None
-    rows, devices = {}, set()
+    rows, devices, versions, seen = {}, set(), set(), set()
     for n, (path, backend, engine, bridge) in enumerate(args.run):
-        report = json.loads(path.read_bytes())
+        raw = path.read_bytes()
+        fingerprint = hashlib.sha256(raw).digest()
+        check(fingerprint not in seen, 'duplicate report')
+        seen.add(fingerprint)
+        report = json.loads(raw)
+        del raw
         verify(report, args.app, backend, args.library, engine, bridge)
         devices.add(report['check']['device'])
+        versions.add(report['check']['version'])
+        check(len(versions) == 1, 'different workload versions')
+        check(not doc or versions == {'7.1.2'}, 'published particle group requires 7.1.2')
         index = published_run(report, doc) if doc else n
         check(index not in rows, 'duplicate measurement')
         rows[index] = observation(report)

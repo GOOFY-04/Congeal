@@ -245,6 +245,25 @@ class ReadbackChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launch_width({**row, **bad})
 
+    def test_particle_grids_are_release_specific(self):
+        from particle_readbacks import launch_width
+
+        def digest(fmt, *args):
+            return hashlib.sha256(struct.pack('<'+fmt, *args)*200).hexdigest()
+        dims = (4096, 1, 1, 256, 1, 1)
+        row = dict(count=200, directInvocations=200*4096*256, gridRuns=[[200, 19, *dims]],
+                   unknownFunctions=0, indirectGridDispatches=0,
+                   gridSha256=digest('I6Q', 19, *dims), extentSha256=digest('I3Q', 19, *dims[:3]),
+                   groupSha256=digest('3Q', *dims[3:]), threadsSha256=digest('3Q', 4096*256, 1, 1))
+        self.assertEqual(launch_width(row, '6.7.1'), 256)
+        self.assertEqual(launch_width(dict(row, gridRuns=None), '6.7.1'), 256)
+        for version in ('7.1.2', 'unknown'):
+            with self.assertRaises(ValueError):
+                launch_width(row, version)
+        for change in (dict(count=1000), dict(threadsSha256='f'*64), dict(indirectGridDispatches=1)):
+            with self.assertRaises(ValueError):
+                launch_width({**row, **change}, '6.7.1')
+
     def test_float_diagnostics_preserve_strict_differences(self):
         a = struct.pack('<9I', 0, 0x7f800000, 0xffc00000, 1, 0xbf800000, 4, 13, 33, 0x3f800000)
         b = struct.pack('<9I', 0x80000000, 0x7f800000, 0xffc00001, 0x80000001, 0xbf800001, 0, 0, 0, 0)
