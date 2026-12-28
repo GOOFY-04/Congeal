@@ -127,6 +127,37 @@ DEF(congeal_tick, 0, 1, 1, TCG_OPF_SIDE_EFFECTS | TCG_OPF_BB_END)''')
         break;
     }
     case INDEX_op_mb:''')
+    # The x86-64 L constraint excludes both call argument scratch
+    # registers from the address and store value. Compare the whole tag
+    # directly before the miss branch. Load the live addend on hits and
+    # use base+index addressing, with the unmodified guest address as
+    # the index. On misses marshal that address only in the slow path.
+    x86 = x86.replace('    /* Prepare for both the fast path add of the tlb addend, and the slow',
+                      '''#if TCG_TARGET_REG_BITS != 64 || TARGET_LONG_BITS != 64
+    /* Prepare for both the fast path add of the tlb addend, and the slow''')
+    x86 = x86.replace('    // Unicorn: fast path if hookmem is not enable',
+                      '''#endif
+    // Unicorn: fast path if hookmem is not enable''')
+    x86 = x86.replace('    /* add addend(r0), r1 */', '''#if TCG_TARGET_REG_BITS == 64 && TARGET_LONG_BITS == 64
+    tcg_out_ld(s, TCG_TYPE_PTR, r1, r0, offsetof(CPUTLBEntry, addend));
+#else
+    /* add addend(r0), r1 */''')
+    x86 = x86.replace('                         offsetof(CPUTLBEntry, addend));',
+                      '''                         offsetof(CPUTLBEntry, addend));
+#endif''')
+    x86 = x86.replace('        /* The second argument is already loaded with addrlo.  */',
+                      '''#if TCG_TARGET_REG_BITS == 64 && TARGET_LONG_BITS == 64
+        tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_L1, l->addrlo_reg);
+#endif''')
+    for op in ('ld', 'st'):
+        prefix = '    tcg_out_qemu_' + op + '_direct(s, datalo, datahi, TCG_REG_L1, '
+        x86 = x86.replace(prefix + '-1, 0, 0,', prefix.rstrip() + '''
+                           TCG_TARGET_REG_BITS == 64 && TARGET_LONG_BITS == 64 ? (int)addrlo : -1,
+                           0, 0,''')
+    if (x86.count('TCG_REG_L1, l->addrlo_reg') != 2 or x86.count('? (int)addrlo : -1') != 2
+            or x86.count('TCG_TYPE_PTR, r1, r0, offsetof(CPUTLBEntry, addend)') != 1):
+        raise SystemExit('unexpected host TLB addressing layout')
+
     # Share the pinned implementation of nested execution, PC restore
     # and JIT unlock with the standard entry point.
     pos = impl.index('void HELPER(check_exit_request)(')
