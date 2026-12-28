@@ -143,16 +143,36 @@ GUI_MODULES = MODULES + '_md5 _sha1 _sha256 _sha3 _blake2 _scproxy'.split()
 GUI_LIBS = '966786620abb3e71f5323ec466402a84f7f7de3861325cdb3153de7c73711ee4'
 
 
+GUI_FRAMES = {'viewport': [2, 3, 5], 'edit': [3, 5, 8, 11, 14, 17, 18, 21, 24, 26]}
+EDIT_KEYS = ('5:tab', '9:s', '12:2', '15:return', '19:tab')
+
+
 def viewport(opts):
     cmd = options(opts)
     for mod in GUI_MODULES:
         cmd.extend(['--preload-module', f'Resources/4.5/python/lib/python3.11/lib-dynload/{mod}.cpython-311-darwin.so'])
+    expr = 'import bpy; bpy.context.preferences.view.show_splash=False'
+    if opts.test == 'edit':
+        for key in EDIT_KEYS:
+            cmd.extend(['--key-tap', key])
+        # Place the virtual pointer in the 3D view. The timer only samples and
+        # requests redraws. The actual edit is performed by keyboard events.
+        expr += """
+w = bpy.context.window_manager.windows[0]
+w.cursor_warp(262, 255)
+def observe():
+    cube = bpy.data.objects['Cube']
+    print('MODE', bpy.context.mode, tuple(cube.dimensions), tuple(cube.scale), flush=True)
+    for area in w.screen.areas:
+        area.tag_redraw()
+    return 0.5
+bpy.app.timers.register(observe, first_interval=1.0)
+"""
+    indices = GUI_FRAMES[opts.test]
     return [*cmd, '--experimental-family', '2002', '--guest-cpus', '2',
-            '--stop-after-present', '5', '--capture-frames', str(opts.out/'frames'),
-            '--capture-at', '2', '--capture-at', '3', '--capture-at', '5', str(opts.app), '--',
+            *captures(opts, indices[-1], indices), str(opts.app), '--',
             '--factory-startup', '-noaudio', '--disable-autoexec', '--gpu-backend', 'metal',
-            '--window-geometry', '10', '10', '640', '480', '--python-expr',
-            'import bpy; bpy.context.preferences.view.show_splash=False']
+            '--window-geometry', '10', '10', '640', '480', '--python-expr', expr]
 
 
 def frame(opts, row):
@@ -165,25 +185,55 @@ def frame(opts, row):
         return im.copy()
 
 
-def verify_viewport(opts, report):
+def verify_viewport(opts, report, log):
+    indices = GUI_FRAMES[opts.test]
     p = process(opts, report, BLENDER, GUI_LIBS)
     check(report['status'] == 'frame-limit' and 'exitCode' not in report and 'exitCode' not in p
           and not p.get('stop') and report['guestCPUs'] == 2 and report['experimentalFamily'] == 'Mac2Graphics'
-          and p['preloadedModules'] == len(GUI_MODULES) and p['presentLimit'] == p['presents'] == 5
+          and p['preloadedModules'] == len(GUI_MODULES) and p['presentLimit'] == p['presents'] == indices[-1]
           and p['errorBytes'] == p['pipelineFailures'] == p['versionFallbacks'] == 0
           and p['mslRequests'] == p['acceptedLibraries'] >= 100 and p['draws'] > 200
           and p['dispatches'] > 7 and p['submissions'] > 0, 'incomplete viewport')
     rows = p['capturedFrames']
-    check([row['present'] for row in rows] == [2, 3, 5], 'missing sampled frames')
-    frames = [frame(opts, row) for row in rows]
-    im = frames[-1]
-    check(im.size == (640, 480) and im.getextrema()[3] == (255, 255), 'unexpected viewport size or alpha')
+    check([row['present'] for row in rows] == indices, 'missing sampled frames')
+    frames = {row['present']: frame(opts, row) for row in rows}
+    check(all(im.size == (640, 480) and im.getextrema()[3] == (255, 255) for im in frames.values()),
+          'unexpected viewport size or alpha')
+    if opts.test == 'edit':
+        return p, check_mesh_edit(p, frames, log)
+    im = frames[5]
     border = sum(r > 216 and g > 120 and g+15 < r and b < 160
                  for y in range(165, 273) for x in range(215, 320)
                  for r, g, b, _ in (im.getpixel((x, y)),))
     colors = len(set(im.getdata()))
     check(120 < border < 2000 and colors > 650, 'missing selected cube outline or UI detail')
     return p, dict(outlinePixels=border, colors=colors, unusedLayouts=p['unusedVertexLayouts'])
+
+
+def check_mesh_edit(p, frames, log):
+    check(p['keyEventsSent'] == len(EDIT_KEYS)*2 and p['keyEventsPending'] == 0, 'missing edit key events')
+    offset = 0
+    for message in ('MODE OBJECT (2.0, 2.0, 2.0) (1.0, 1.0, 1.0)', 'MODE EDIT_MESH',
+                    'MODE OBJECT (4.0, 4.0, 4.0) (1.0, 1.0, 1.0)'):
+        offset = log.index(message, offset) + len(message)
+
+    def span(im):
+        xs = [x for y in range(145, 309) for x in range(181, 344)
+              for r, g, b, _ in (im.getpixel((x, y)),) if r > 225 and g > 110 and r > b+66]
+        check(len(xs) > 200, 'missing selected mesh')
+        return max(xs) - min(xs) + 1
+
+    def selection_tool(im):
+        return sum(b > 155 and b > r+20 for r, _, b, _ in im.crop((147, 25, 176, 47)).getdata())
+
+    # The blue vertex-selection button is only present in Edit Mode.
+    before, small, large, after = [frames[n] for n in (5, 8, 18, 26)]
+    check([selection_tool(im) > 180 for im in (before, small, large, after)] ==
+          [False, True, True, False], 'unexpected Edit Mode toolbar')
+    widths = [span(im) for im in (before, small, large, after)]
+    check(all(50 <= w <= 65 for w in widths[:2]) and all(105 <= w <= 125 for w in widths[2:]),
+          'expected a doubled cube in the viewport')
+    return dict(outlineWidths=widths, keyEvents=p['keyEventsSent'])
 
 
 SWARM = 'fd1b6d5ea1f7edd711db7cced4fd40e0189fda0aefd0cc1750480518fac7176d'
@@ -320,7 +370,7 @@ def verify_swarm_exit(opts, report, log):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('test', choices=(*RENDERERS, 'viewport', 'swarm', 'swarm-exit'))
+    parser.add_argument('test', choices=(*RENDERERS, *GUI_FRAMES, 'swarm', 'swarm-exit'))
     for key in ('app', 'engine', 'backend', 'out'):
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--font', type=Path, action='append', default=[])
@@ -337,7 +387,7 @@ def main():
     else:
         check(not opts.font, 'unexpected font mount')
         check(digest(opts.app/'Contents/MacOS/Blender') == BLENDER, 'expected Blender 4.5.18 arm64')
-        launch = viewport if opts.test == 'viewport' else blender
+        launch = viewport if opts.test in GUI_FRAMES else blender
     log = opts.out/'launcher.log'
     cmd = launch(opts)
     if not opts.verify_only:
@@ -349,8 +399,8 @@ def main():
     if opts.test in unity:
         check(bundle_digest(opts.app) == manifest, 'Unity release files changed')
         p, result = verify(opts, report, log.read_text(encoding='utf-8'))
-    elif opts.test == 'viewport':
-        p, result = verify_viewport(opts, report)
+    elif opts.test in GUI_FRAMES:
+        p, result = verify_viewport(opts, report, log.read_text(encoding='utf-8'))
     else:
         p, result = verify_blender(opts, report, log.read_text(encoding='utf-8'))
     print(json.dumps(dict(test=opts.test, device=p['device'], submissions=p['submissions'],
