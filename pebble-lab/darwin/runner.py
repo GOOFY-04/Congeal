@@ -186,6 +186,7 @@ def counters(vm):
         batchedRenderBindings=vm.native_gate.render_bindings if vm.native_gate else 0,
         batchedRenderStates=vm.native_gate.render_states if vm.native_gate else 0,
         batchedAttachmentCalls=vm.native_gate.attachment_calls if vm.native_gate else 0,
+        batchedTextureQueries=vm.native_gate.texture_calls if vm.native_gate else 0,
         reusedBindingChecks=vm.native_gate.reused_bindings if vm.native_gate else 0,
         batchedComputeBindings=vm.native_gate.binding_calls if vm.native_gate else 0,
         batchedComputeDispatches=vm.native_gate.dispatch_calls if vm.native_gate else 0,

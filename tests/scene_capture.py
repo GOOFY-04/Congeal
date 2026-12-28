@@ -117,6 +117,26 @@ class SceneEvidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 phase_counts(report, dict(worker, **{key: 11}))
 
+    def test_render_phase_separates_messages_from_rows(self):
+        from general_graphics import PHASE_COUNTERS, phase_counts
+        worker = dict.fromkeys(PHASE_COUNTERS, 20)
+        worker['nativeObjCCalls'] = 100
+        report = dict(startCounters=dict.fromkeys(PHASE_COUNTERS, 2),
+                      firstFrameCounters=dict.fromkeys(PHASE_COUNTERS, 5),
+                      finishCounters=dict.fromkeys(PHASE_COUNTERS, 12))
+        for n, mark in enumerate((*report.values(), worker)):
+            mark.update(batchedRenderBindings=2*n, batchedRenderRanges=n, batchedRangeRecords=16*n,
+                        batchedInlineBytesCalls=n, batchedIndexedDraws=n, batchedTextureQueries=7*n)
+        result = phase_counts(report, worker)
+        self.assertEqual(result['batchedRangeRecords'], 32)
+        self.assertEqual(result['firstFrameBatchedTextureQueries'], 7)
+        for change in (dict(batchedRangeRecords=49), dict(batchedRenderBindings=5), dict(batchedTextureQueries=13)):
+            with self.assertRaises(ValueError):
+                phase_counts(report, dict(worker, **change))
+        del report['firstFrameCounters']['batchedRenderRanges']
+        with self.assertRaises(ValueError):
+            phase_counts(report, worker)
+
     def test_compact_draw_count_is_bounded_by_each_native_batch(self):
         from general_graphics import PHASE_COUNTERS, phase_counts
         worker = dict.fromkeys(PHASE_COUNTERS, 20)

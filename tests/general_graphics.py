@@ -157,6 +157,12 @@ def phase_counts(summary, worker):
         keys += ('batchedRenderBindings',)
     if any('batchedRenderStates' in mark for mark in (start, first, end, worker)):
         keys += ('batchedRenderStates',)
+    for group in (('batchedIndexedDraws', 'batchedInlineBytesCalls', 'batchedRenderRanges', 'batchedRangeRecords'),
+                  ('batchedTextureQueries',)):
+        # Older workers have no phase checkpoints for these even if they
+        # report process-wide totals. Require all phases once one is present.
+        if any(k in mark for k in group for mark in (start, first, end)):
+            keys += group
     if any('batchedAttachmentCalls' in mark for mark in (start, first, end, worker)):
         keys += ('batchedAttachmentCalls',)
     if any('drawableReadbackNanoseconds' in mark for mark in (start, first, end, worker)):
@@ -175,6 +181,14 @@ def phase_counts(summary, worker):
               'invalid submission counter ' + k)
         result[k] = c - a
         result['firstFrame' + k[0].upper() + k[1:]] = b - a
+    if 'batchedRangeRecords' in result:
+        fields = ('batchedRenderRanges', 'batchedRangeRecords', 'batchedInlineBytesCalls', 'batchedRenderBindings')
+        prev = dict.fromkeys(fields, 0)
+        for mark in (start, first, end, worker):
+            ranges, rows, uploads, bindings = (mark[k] - prev[k] for k in fields)
+            check(ranges <= rows <= ranges * 16 and ranges + uploads <= bindings,
+                  'invalid render message totals in phase')
+            prev = mark
     if 'compactIndirectRecordsSaved' in result:
         before = lost = 0
         for mark in (start, first, end, worker):
@@ -304,6 +318,11 @@ class Evidence:
                     batchedRenderBindings=gate.render_bindings if gate else 0,
                     batchedRenderStates=gate.render_states if gate else 0,
                     batchedAttachmentCalls=gate.attachment_calls if gate else 0,
+                    batchedTextureQueries=gate.texture_calls if gate else 0,
+                    batchedIndexedDraws=gate.indexed_draws if gate else 0,
+                    batchedInlineBytesCalls=gate.inline_bytes if gate else 0,
+                    batchedRenderRanges=gate.range_calls if gate else 0,
+                    batchedRangeRecords=gate.range_records if gate else 0,
                     reusedBindingChecks=gate.reused_bindings if gate else 0,
                     batchedComputeBindings=gate.binding_calls if gate else 0,
                     batchedComputeDispatches=gate.dispatch_calls if gate else 0,

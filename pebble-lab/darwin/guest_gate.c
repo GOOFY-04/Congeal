@@ -82,6 +82,15 @@ typedef struct {
     uint8_t codes[MAX_ATTACHMENT];
 } AttachmentRun;
 
+// One live host texture, no references to guest storage or driver memory.
+// The same 32-send bound as the descriptor path also bounds diagnostics.
+enum { TEXTURE_QUERIES = 10 };
+typedef struct {
+    uint64_t receiver, selectors[TEXTURE_QUERIES], values[TEXTURE_QUERIES];
+    uint32_t index, used;
+    uint8_t codes[MAX_ATTACHMENT];
+} TextureRun;
+
 typedef struct {
     int (*read)(void *, int, void *);
     int (*write)(void *, int, const void *);
@@ -111,6 +120,7 @@ typedef struct {
     uint64_t *mutex_slots, *unfair_slots;
     uint64_t thread, lock_calls, unfair_calls, pending;
     uint64_t inline_realloc, inline_calloc;
+    TextureRun *texture;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -118,7 +128,8 @@ _Static_assert(OPS <= 256, "binding code overflow");
 _Static_assert(sizeof(BindingRun) == 85104, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
-_Static_assert(sizeof(Gate) == 336 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
+_Static_assert(sizeof(Gate) == 344 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
@@ -138,6 +149,12 @@ static Owner *owner(Ownership *state, uint64_t token)
     return NULL;
 }
 
+static int descriptor_active(const Gate *gate)
+{
+    return (gate->attachment && gate->attachment->child) ||
+           (gate->texture && gate->texture->receiver);
+}
+
 // In CLI code without a pool, a +1 result can pass to the caller unchanged.
 // A mismatch must go through the original trap to abandon or consume it.
 // Neither half dereferences a guest pointer or changes the object count.
@@ -145,7 +162,7 @@ static int arc_return(Gate *gate, Entry *entry, uint64_t value)
 {
     Ownership *state = gate->ownership;
     if (!state || !gate->arc_return || !gate->draws || gate->draws->limit ||
-        (gate->bindings && gate->bindings->limit) || (gate->attachment && gate->attachment->child) ||
+        (gate->bindings && gate->bindings->limit) || descriptor_active(gate) ||
         !owner(state, value))
         return 0;
     if (*gate->arc_return) {
@@ -237,7 +254,8 @@ static int append_draw(DrawRun *run, uint32_t index, const uint64_t *args)
     if (!run || index != run->index || run->used >= run->limit || run->used >= MAX_DRAWS)
         return 0;
     const unsigned n = run->offset_reg;
-    if ((n != 4 && n != 7) || memcmp(run->prefix, args, n * sizeof(uint64_t)))
+    if (n == 7 ? memcmp(run->prefix, args, 7 * sizeof(uint64_t)) :
+        n != 4 || memcmp(run->prefix, args, 4 * sizeof(uint64_t)))
         return 0;
     uint64_t offset = args[n];
     if ((offset & 3) || offset > run->last)
@@ -249,6 +267,21 @@ static int append_draw(DrawRun *run, uint32_t index, const uint64_t *args)
     run->previous = offset;
     run->offsets[run->used++] = offset;
     return 1;
+}
+
+static int append_texture(TextureRun *run, uint32_t index, const uint64_t *args, uint64_t *result)
+{
+    if (!run || !run->receiver || args[0] != run->receiver || index != run->index ||
+        !args[1] || run->used >= MAX_ATTACHMENT)
+        return 0;
+    for (unsigned i = 0; i < TEXTURE_QUERIES; ++i) {
+        if (args[1] == run->selectors[i]) {
+            run->codes[run->used++] = (uint8_t)i;
+            *result = run->values[i];
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // Preserve all registers on a miss. Slot zero denotes a repeated getter.
@@ -597,7 +630,7 @@ static int arena_move(Gate *gate, Entry *entry, uint64_t *x, void *uc, Transfer 
     uint64_t old = clear ? 0 : x[0], n = x[1];
     if (!a || !a->can_free || gate->pending || !gate->draws || gate->draws->limit ||
         (gate->bindings && gate->bindings->limit) ||
-        (gate->attachment && gate->attachment->child))
+        descriptor_active(gate))
         return 0;
     if (clear) {
         if (n && x[0] > a->limit / n)
@@ -657,7 +690,7 @@ static int simple_lock(Gate *gate, Entry *entry, uint64_t *x, void *uc, Transfer
     uint64_t *table = unfair ? gate->unfair_slots : gate->mutex_slots;
     if (!table || !gate->thread || !p || (p & 3) || gate->pending ||
         !gate->draws || gate->draws->limit || (gate->bindings && gate->bindings->limit) ||
-        (gate->attachment && gate->attachment->child))
+        descriptor_active(gate))
         return 0;
     uint64_t *slot = table + 2 * (((p >> 2) ^ (p >> 14)) & (LOCK_SLOTS - 1));
     int unlock = entry->reg == -1;
@@ -706,7 +739,8 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     if (entry->kind == SERVICE && (append_draw(gate->draws, index, x) || append_binding(NULL, gate, index, x, NULL))) {
         x[0] = 0;
     } else if (entry->kind == SERVICE) {
-        if (!append_attachment(gate->attachment, index, x, x))
+        if (!append_attachment(gate->attachment, index, x, x) &&
+            !append_texture(gate->texture, index, x, x))
             return 0;
     } else if (entry->kind != NIL_ARC || !count_arc(gate, entry, x)) {
         return 0;
@@ -731,7 +765,7 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
     if (entry->kind == TLV) {
         if (!gate->tlv || !x[0] || x[0] > UINT64_MAX - 23 ||
             gate->draws->limit || (gate->bindings && gate->bindings->limit) ||
-            (gate->attachment && gate->attachment->child))
+            descriptor_active(gate))
             return 0;
         // The checked slow path established the thread's block and bounds.
         // Never trust a changed offset, even inside a previously seen descriptor.
@@ -763,7 +797,8 @@ static int service_import(void *uc, Gate *gate, uint32_t index)
         return 0;
     uint64_t output = 0;
     if (append_draw(gate->draws, index, gate->args) || append_binding(uc, gate, index, gate->args, NULL) ||
-        append_attachment(gate->attachment, index, gate->args, &output)) {
+        append_attachment(gate->attachment, index, gate->args, &output) ||
+        append_texture(gate->texture, index, gate->args, &output)) {
         if (gate->write(uc, gate->x0, &output))
             gate->fallback(uc, UINT32_MAX);
         return 1;
@@ -838,7 +873,7 @@ __declspec(dllexport) int try_fp(void *opaque, uint32_t index, uint64_t x0, uint
         return 0;
     // Do not reorder a mixed-ABI import past pending Objective-C operations.
     if ((gate->draws && gate->draws->limit) || (gate->bindings && gate->bindings->limit) ||
-        (gate->attachment && gate->attachment->child))
+        descriptor_active(gate))
         return 0;
 
     unsigned saved = _mm_getcsr();

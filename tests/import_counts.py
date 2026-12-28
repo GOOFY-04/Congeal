@@ -39,6 +39,7 @@ def check_fast_imports(row, *, draws=None):
                 or not row['batchedRenderRanges'] <= row['batchedRangeRecords'] <= 16 * row['batchedRenderRanges']):
             raise ValueError('inconsistent render message totals')
     attachments = row.get('batchedAttachmentCalls', 0)
+    queries = row.get('batchedTextureQueries', 0)
     reuse = row.get('reusedBindingChecks', 0)
     dispatches = row.get('batchedComputeDispatches', 0)
     barriers = row.get('batchedComputeBarriers', 0)
@@ -52,14 +53,15 @@ def check_fast_imports(row, *, draws=None):
                 raise ValueError('inconsistent inline data totals')
     inline = row.get('inlineImportCalls', 0)
     total = row.get('nativeObjCCalls', 0)
+    messages = (nil, refs, draws, indexed, bindings, render, states, attachments, queries, dispatches, barriers)
     if (('nativeResourceCalls' in row) != ('nativeStrongStores' in row)
             or ('batchedComputeDispatches' in row) != ('batchedComputeBarriers' in row)
             or not all(type(v) is int and v >= 0 for v in
-                       (nil, refs, stores, inline, draws, bindings, render, states, attachments, total, dispatches, barriers, reuse))
+                       (*messages, stores, inline, total, reuse))
             or reuse > (bindings + render + states + dispatches + indexed
                         + row.get('batchedRangeRecords', 0) - row.get('batchedRenderRanges', 0))
-            or stores > refs or nil + refs + draws + indexed + bindings + render + states + attachments + dispatches + barriers > total
-            or inline > (nil + refs - stores + draws + indexed + bindings + render + states + attachments + barriers
+            or stores > refs or sum(messages) > total
+            or inline > (sum(messages) - stores - dispatches
                          - row.get('inlineComputeBarriers', 0))
             or (not row.get('nativeImports', True) and total)):
         raise ValueError('inconsistent native import totals')

@@ -1865,6 +1865,8 @@ class BenchmarkTests(unittest.TestCase):
         check_imports(dict(record, processes=[dict(mixed, nativeObjCCalls=43, batchedRenderBindings=2,
                                                   inlineImportCalls=32)]))
         check_imports(dict(record, processes=[dict(mixed, reusedBindingChecks=4)]))
+        check_imports(dict(record, processes=[dict(mixed, nativeObjCCalls=43, batchedTextureQueries=2,
+                                                  inlineImportCalls=32)]))
         check_imports(dict(record, processes=[dict(mixed, nativeObjCCalls=43, batchedAttachmentCalls=2,
                                                   inlineImportCalls=32)]))
         check_imports(dict(record, processes=[dict(mixed, nativeObjCCalls=43, batchedRenderStates=2,
@@ -1883,7 +1885,8 @@ class BenchmarkTests(unittest.TestCase):
                        dict(batchedRenderBindings=1), dict(batchedRenderBindings=-1),
                        dict(batchedRenderStates=1), dict(batchedRenderStates=-1), dict(batchedRenderStates=True),
                        dict(batchedAttachmentCalls=1), dict(batchedAttachmentCalls=True),
-                       dict(batchedAttachmentCalls=-1),
+                       dict(batchedAttachmentCalls=-1), dict(batchedTextureQueries=True),
+                       dict(batchedTextureQueries=1), dict(batchedTextureQueries=-1),
                        dict(batchedComputeDispatches=4), dict(batchedComputeBarriers=True),
                        dict(inlineImportCalls=31), dict(batchedComputeDispatches=-1)):
             with self.assertRaises(ValueError):

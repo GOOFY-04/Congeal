@@ -12,6 +12,7 @@ from unicorn.unicorn_py3.unicorn import uclib, uccallback
 
 from image import require
 from math_abi import parameters
+from metal_abi import TEXTURE_DEFAULTS, TEXTURE_QUERIES
 from slice_clock import build
 
 P, Q, U, I = ct.c_void_p, ct.c_uint64, ct.c_uint32, ct.c_int
@@ -217,6 +218,12 @@ class AttachmentRun(ct.Structure):
                 ('values', Q * ATTACH_SLOTS), ('index', U), ('used', U), ('codes', ct.c_ubyte * ATTACH_SLOTS)]
 
 
+class TextureRun(ct.Structure):
+    _fields_ = [('receiver', Q), ('selectors', Q * len(TEXTURE_QUERIES)),
+                ('values', Q * len(TEXTURE_QUERIES)), ('index', U), ('used', U),
+                ('codes', ct.c_ubyte * ATTACH_SLOTS)]
+
+
 class Gate(ct.Structure):
     _fields_ = [('read', P), ('write', P), ('fallback', P), ('unary', P),
                 ('entries', ct.POINTER(Entry)), ('gate', Q), ('result', Q),
@@ -228,15 +235,15 @@ class Gate(ct.Structure):
                 ('attachment', ct.POINTER(AttachmentRun)), ('tlv', ct.POINTER(Q)), ('inline_tlv', Q),
                 ('cosine', P), ('inline_math', Q), ('mutex_slots', ct.POINTER(Q)),
                 ('unfair_slots', ct.POINTER(Q)), ('thread', Q), ('lock_calls', Q), ('unfair_calls', Q), ('pending', Q),
-                ('inline_realloc', Q), ('inline_calloc', Q)]
+                ('inline_realloc', Q), ('inline_calloc', Q), ('texture', ct.POINTER(TextureRun))]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(Gate) == 336 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
-                and ct.sizeof(AttachmentRun) == 360
+                and ct.sizeof(Gate) == 344 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
+                and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208
                 and ct.sizeof(BindingRun) == 85104,
                 'native import ABI mismatch')
         self.vm = vm
@@ -257,6 +264,8 @@ class NativeGate:
         self.attachment_calls = 0
         self.attachment_context = None
         self.attachment_selectors = None
+        self.texture = TextureRun()
+        self.texture_calls = self.texture_names = 0
         self.binding_context = self.slot_owner = None
         self.reused_bindings = 0
         self.binding_epoch = self.binding_calls = self.dispatch_calls = self.barrier_calls = 0
@@ -347,6 +356,7 @@ class NativeGate:
             self.state.ownership = ct.pointer(self.ownership)
             self.state.bindings = ct.pointer(self.bindings)
             self.state.attachment = ct.pointer(self.attachment)
+            self.state.texture = ct.pointer(self.texture)
         hook = ct.c_size_t()
         err = uclib.uc_hook_add(vm.uc._uch, ct.byref(hook), u.UC_HOOK_INTR,
                                ct.cast(self.dll.import_trap, P), ct.byref(self.state), 1, 0)
@@ -596,6 +606,48 @@ class NativeGate:
                 record.a = buffers[token]['handle']
         state['records'].extend(rows)
 
+    def capture_texture(self, receiver, op):
+        """Keep only a short snapshot of scalar getters on one host-owned texture."""
+        vm, run, index = self.vm, self.texture, self.message_index
+        if (index is None or not self.ownership or not vm.objc.registered or vm.pending_graphics
+                or receiver != self.state.args[0] or receiver in vm.objc.records
+                or 'MTLTexture' in vm.objc.classes or vm.callbacks.deallocators):
+            return
+        obj = vm.objects.get(receiver)
+        if (type(obj) is not NativeResource or obj.slot is None or obj.kind != 'MTLTexture'
+                or type(obj.data) is not dict):
+            return
+        frozen = vm.objc._selector_names
+        if frozen.get(self.state.args[1]) != op:
+            return
+        # Registration can add new read-only literals. A writable name or
+        # a second address for the same name always has a checked fallback.
+        if len(frozen) != self.texture_names:
+            names = {name: ptr for ptr, name in frozen.items() if name in TEXTURE_QUERIES}
+            run.selectors[:] = tuple(names.get(name, 0) for name in TEXTURE_QUERIES)
+            self.texture_names = len(frozen)
+        values = tuple(obj.data.get(name, TEXTURE_DEFAULTS[name]) for name in TEXTURE_QUERIES)
+        if all(type(v) is int and 0 <= v < 1 << 64 for v in values):
+            run.values[:] = values
+            run.index, run.receiver = index, receiver
+
+    def _flush_texture(self):
+        run = self.texture
+        count, receiver = run.used, run.receiver
+        run.receiver = run.used = 0
+        if not count:
+            return
+        self.objc_calls += count
+        self.texture_calls += count
+        vm = self.vm
+        vm.events['objc_msgSend'] += count
+        suffix = ' ' + hex(receiver)
+        for code in run.codes[:count]:
+            name = TEXTURE_QUERIES[code]
+            vm.events['msg.' + name] += 1
+            vm.last_selectors.append(name)
+            vm.recent.append('msg ' + name + suffix)
+
     def capture_attachment(self, receiver, op, child):
         """A checked host send can start a bounded run on just one attachment."""
         vm, index = self.vm, self.message_index
@@ -718,13 +770,18 @@ class NativeGate:
                                  and (not thread.pending_return or bool(self.state.arc_return))
                                  and not getattr(self.vm.callbacks, 'deallocators', None))
 
-    def _fallback(self, uc, number):
+    def _drain_messages(self):
         if self.draw_context:
             self._flush_draws()
         elif self.binding_context:
             self._flush_bindings()
         elif self.attachment_context:
             self._flush_attachments()
+        elif self.texture.receiver:
+            self._flush_texture()
+
+    def _fallback(self, uc, number):
+        self._drain_messages()
         if number == 0xffffffff:
             raise RuntimeError('failed to write an ARM64 import result')
         self.state.enabled = 0
@@ -733,12 +790,7 @@ class NativeGate:
 
     def _unary(self, uc, index, value):
         self.state.enabled = 0
-        if self.draw_context:
-            self._flush_draws()
-        elif self.binding_context:
-            self._flush_bindings()
-        elif self.attachment_context:
-            self._flush_attachments()
+        self._drain_messages()
         try:
             self.state.result = self.handlers[index](value)
         except Exception:
@@ -755,12 +807,7 @@ class NativeGate:
     def _service(self, uc, index):
         vm, state = self.vm, self.state
         state.enabled = 0
-        if self.draw_context:
-            self._flush_draws()
-        elif self.binding_context:
-            self._flush_bindings()
-        elif self.attachment_context:
-            self._flush_attachments()
+        self._drain_messages()
         name, swift = self.services[index]
         pending = vm.pending_graphics
         if pending is not None and pending.interrupt(name, args=state.args):
@@ -820,12 +867,7 @@ class NativeGate:
     def collect(self):
         # Called on every exit from the emulator including errors and yields.
         self.state.enabled = 0
-        if self.draw_context:
-            self._flush_draws()
-        elif self.binding_context:
-            self._flush_bindings()
-        elif self.attachment_context:
-            self._flush_attachments()
+        self._drain_messages()
         if self.ownership is not None:
             totals = self.all_arc_counts()
             for name, n, old in zip(('objc_retain', 'objc_release', 'objc_storeStrong',

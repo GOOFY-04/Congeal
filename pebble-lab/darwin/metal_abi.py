@@ -36,6 +36,10 @@ TEX_CUBE = 'textureCubeDescriptorWithPixelFormat:size:mipmapped:'
 TEXTURE_DEFAULTS = dict(swizzle=0x05040302, pixelFormat=70, width=1, height=1, depth=1, mipmapLevelCount=1,
                         sampleCount=1, arrayLength=1, textureType=2, storageMode=0, usage=1,
                         cpuCacheMode=0, hazardTrackingMode=0, allowGPUOptimizedContents=1)
+# Plain integer properties of an existing texture. No object-returning
+# accessors, mutable descriptors, dynamic queries or resource ownership.
+TEXTURE_QUERIES = ('pixelFormat', 'width', 'height', 'depth', 'textureType', 'mipmapLevelCount',
+                   'arrayLength', 'sampleCount', 'usage', 'storageMode')
 TEXTURE_SETTERS = {
     'setUsage:': ('usage', tuple(x for x in range(56) if not x & 8)),
     'setStorageMode:': ('storageMode', (0, 1, 2)),

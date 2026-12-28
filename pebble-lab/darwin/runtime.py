@@ -9,6 +9,7 @@ import unicorn as u
 from unicorn.arm64_const import UC_ARM64_REG_X0 as X0, UC_ARM64_REG_X16 as X16, UC_ARM64_REG_LR as LR, UC_ARM64_REG_SP as SP, UC_ARM64_REG_PC as PC, UC_ARM64_REG_NZCV as NZCV
 from image import Image, executable, require
 from metal_device import Metal, ZERO_QUERIES
+from metal_abi import TEXTURE_QUERIES
 from guest_errors import EventLoopReady
 import simd_abi
 import math_abi
@@ -585,7 +586,8 @@ class Darwin:
                 and op not in ('label','setLabel:', 'blitCommandEncoder'))
         blit=(not super_call and kind == 'MTLBlitCommandEncoder' and self.metal_abi
               and op not in ('label','setLabel:'))
-        imp=(0 if (direct or blit) and p not in self.objc.records and kind not in self.objc.classes
+        texture=(not super_call and kind == 'MTLTexture' and self.metal_abi and op in TEXTURE_QUERIES)
+        imp=(0 if (direct or blit or texture) and p not in self.objc.records and kind not in self.objc.classes
              else self.objc.resolve(p,op,current))
         if imp:
             self.transitions.append([op,hex(imp)])
@@ -611,7 +613,10 @@ class Darwin:
             if val is not NotImplemented:return val
         res=NotImplemented
         if direct:res=self.encoder.send(p,op,args)
-        elif blit:res=self.metal_abi.send(p,op,args)
+        elif blit or texture:
+            res=self.metal_abi.send(p,op,args)
+            if texture and res is not NotImplemented and getattr(self,'native_gate',None):
+                self.native_gate.capture_texture(p,op)
         if res is NotImplemented:res=self.kit.message(p,op,*args)
         if res is NotImplemented and kind=='NSError' and op in ('localizedDescription','domain','code'):
             info=self.handle(p,'NSError')
@@ -625,7 +630,7 @@ class Darwin:
                 self.window=Window(self)
             res=self.window.message(p,op,args)
         if res is NotImplemented and self.foundation:res=self.foundation.message(p,op,*args)
-        if res is NotImplemented and self.metal_abi and not blit:res=self.metal_abi.send(p,op,args)
+        if res is NotImplemented and self.metal_abi and not (blit or texture):res=self.metal_abi.send(p,op,args)
         if res is NotImplemented and self.pipeline:res=self.pipeline.send(p,op,args)
         if res is NotImplemented and self.encoder and not direct:res=self.encoder.send(p,op,args)
         if res is not NotImplemented:

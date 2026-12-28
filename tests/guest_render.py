@@ -952,6 +952,65 @@ def send_attachments(vm, calls, count=1):
     return invoke(vm, [c[1:] for c in calls], count, receivers=[c[0] for c in calls])
 
 
+class TextureQueries(unittest.TestCase):
+    @staticmethod
+    def fixture(native=True):
+        from metal_abi import MetalABI, TEXTURE_QUERIES
+        vm, state = mixed_fixture(native)
+        vm.metal_abi.send = MetalABI.send.__get__(SimpleNamespace(vm=vm))
+        vm.objc._selector_names.update(dict(enumerate(TEXTURE_QUERIES, 510)))
+        vm.objects[TEX][1].update(width=767, height=333, depth=4, pixelFormat=112)
+        return vm
+
+    def test_scalar_queries_preserve_results_and_order_across_drains(self):
+        vm, ref = self.fixture(), self.fixture(False)
+        gate = vm.native_gate
+        calls = ((TEX, 510), (TEX, 511), (TEX, 511), (TEX, 512), (TEX, 512),
+                 (TEX, 513), (TEX, 514), (TEX, 515), (TEX, 516), (TEX, 517), (TEX, 518), (TEX, 519))
+        for width in (767, 921, 110):
+            for g in (vm, ref):
+                g.objects[TEX][1]['width'] = width
+            x = send_attachments(vm, calls, 17)
+            self.assertEqual(x, send_attachments(ref, calls, 17))
+            self.assertEqual(x, 17*(112 + 2*width + 666 + 4 + 2 + 1 + 1 + 1 + 1))
+            self.assertEqual((vm.events, vm.last_selectors), (ref.events, ref.last_selectors))
+            self.assertEqual(gate.objc_calls, vm.events['objc_msgSend'])
+            self.assertEqual((gate.texture.receiver, gate.texture.used), (0, 0))
+        self.assertGreater(gate.texture_calls, 480)
+        self.assertEqual(gate.state.inline_calls, int(gate.inline)*gate.texture_calls)
+        history = ['msg ' + vm.objc._selector_names[sel] + ' ' + hex(ptr) for ptr, sel in calls*2]
+        self.assertEqual(list(vm.recent), history[-vm.recent.maxlen:])
+
+    def test_queries_do_not_cache_mutable_names_or_registered_methods(self):
+        vm = self.fixture()
+        gate = vm.native_gate
+        for op, expected in (('width', 767), ('height', 333)):
+            vm.uc.mem_write(LEFT, op.encode()+bytes(1))
+            self.assertEqual(send_attachments(vm, ((TEX, 510), (TEX, LEFT)), 3), 3*(112+expected))
+        self.assertEqual(gate.texture_calls, 0)
+        vm.objc.classes['MTLTexture'] = 500
+        vm.objc._implementations[500, 'width'] = CODE+64
+        self.assertEqual(send_attachments(vm, ((TEX, 510), (TEX, 511)), 3), 3*(112+TEX+7))
+        self.assertEqual(vm.events['imp.width'], 3)
+        self.assertEqual(gate.texture_calls, 0)
+
+    def test_switch_detach_and_late_registration(self):
+        vm = self.fixture()
+        gate = vm.native_gate
+        other = 0x1180
+        vm.alloc = lambda n: other
+        vm.obj('MTLTexture', dict(device=1, width=311))
+        del vm.objc._selector_names[511]
+        self.assertEqual(send_attachments(vm, ((TEX, 512), (other, 512))), 334)
+        vm.objc._selector_names[520] = 'width'
+        calls = ((TEX, 512), (TEX, 520), (other, 512), (other, 520))
+        self.assertEqual(send_attachments(vm, calls), 333+767+1+311)
+        self.assertEqual(gate.texture_calls, 2)
+        gate.forget(TEX)
+        self.assertEqual(send_attachments(vm, calls), 333+767+1+311)
+        self.assertEqual(gate.texture_calls, 3)
+
+
 class RenderPassImports(unittest.TestCase):
     def test_attachment_getters_return_identity_and_updates_flush_on_reads(self):
         ref, _ = attachment_fixture(False)

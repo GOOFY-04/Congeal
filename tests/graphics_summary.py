@@ -249,9 +249,15 @@ def measured(row):
               and 2*(calls-first_calls) <= grouped-prefix
               and bool(first_calls) == bool(prefix) and bool(calls-first_calls) == bool(grouped-prefix),
               'invalid multi-draw totals')
+    for key in ('batchedIndexedDraws', 'batchedInlineBytesCalls', 'batchedRenderRanges', 'batchedRangeRecords',
+                'batchedTextureQueries'):
+        if key in counts:
+            check(0 <= counts.get('firstFrame' + key[0].upper() + key[1:], -1) <= counts[key] <= row.get(key, -1),
+                  'invalid render message count')
     if 'reusedBindingChecks' in counts or 'reusedBindingChecks' in row:
         limit = sum(counts.get(k, 0) for k in
-                    ('batchedComputeBindings', 'batchedRenderBindings', 'batchedRenderStates', 'batchedComputeDispatches'))
+                    ('batchedComputeBindings', 'batchedRenderBindings', 'batchedRenderStates', 'batchedComputeDispatches',
+                     'batchedIndexedDraws', 'batchedRangeRecords')) - counts.get('batchedRenderRanges', 0)
         check(0 <= counts.get('firstFrameReusedBindingChecks', -1) <= counts.get('reusedBindingChecks', -1)
               <= min(limit, row.get('reusedBindingChecks', -1)), 'invalid resource reuse count')
     if 'batchedAttachmentCalls' in counts or 'batchedAttachmentCalls' in row:
@@ -329,7 +335,8 @@ def summarize(summary, execution, work, description, revision, *, times=None):
         (process, 'presents nativeAllocatorCalls nativeObjCCalls nativeNilArcCalls computePipelines textureViews '
                   'inlineStrongStores inlineComputeDispatches inlineComputeBarriers '
                   'inlineImportCalls nativeResourceCalls nativeStrongStores batchedComputeBindings batchedRenderBindings batchedRenderStates '
-                  'batchedAttachmentCalls '
+                  'batchedAttachmentCalls batchedTextureQueries batchedIndexedDraws batchedInlineBytesCalls '
+                  'batchedRenderRanges batchedRangeRecords inlineReallocCalls inlineCallocCalls '
                   'batchedComputeDispatches batchedComputeBarriers reusedBindingChecks directAllocatorCalls inlineAllocatorCalls '
                   'pipelineFailures acceptedLibraries mslRequests mslVersions versionFallbacks')):
         row.update({key: src[key] for key in fields.split() if key in src})
