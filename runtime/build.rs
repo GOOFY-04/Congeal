@@ -36,7 +36,26 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=src/present.rs");
     let texture = src.join("texture.rs");
-    let mut raw = fs::read_to_string(&texture).unwrap();
+    let mut raw = fs::read_to_string(&texture).unwrap().replace("\r\n", "\n");
+    // The pinned runtime creates renderable 3D images with
+    // TYPE_2D_ARRAY_COMPATIBLE, and already uses barrier_layers for the
+    // whole mip. Only the attachment view names individual depth planes.
+    // Vulkan VUIDs 02724 and 02725 bound the view by this mip's depth.
+    replace(
+        &mut raw,
+        "(TextureType::Type3D, Some(plane)) if layers == 1 => Some(plane),",
+        "(TextureType::Type3D, Some(plane)) => Some(plane),",
+    );
+    replace(
+        &mut raw,
+        "if slices(d) - slice < layers {",
+        "if plane.is_none() && slices(d) - slice < layers {",
+    );
+    replace(
+        &mut raw,
+        "plane.filter(|&plane| plane >= (d.depth >> level).max(1))",
+        "plane.filter(|&plane| layers == 0 || plane.saturating_add(layers) > (d.depth >> level).max(1))",
+    );
     raw.push('\n');
     raw.push_str(&fs::read_to_string("src/present.rs").unwrap());
     fs::write(texture, raw).unwrap();

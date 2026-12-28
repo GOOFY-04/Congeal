@@ -171,7 +171,7 @@ def exercise(vm):
             cb = api.rm_record(q, records, len(rows))
             if cb:
                 vm.metal.destroy(cb)
-                raise AssertionError('malformed resolve accepted')
+                raise AssertionError('malformed render prefix accepted')
             require(reason in vm.metal.last_error().decode(), 'wrong rejection for ' + reason)
         target = Record(op=57, a=abi.textures[dst])
         render = Record(op=3, a=abi.textures[src])
@@ -188,7 +188,13 @@ def exercise(vm):
         invalid('exceeds 32 bits', target, render)
         target.args[0], target.args[2] = 0, 1
         invalid('invalid color resolve filter', target, render)
-        print('PASS ten malformed raw attachment streams rejected before commit')
+        layered = Record(op=62)
+        invalid('missing Render', layered)
+        invalid('duplicate render extent', Record(op=61), layered, render)
+        for layers in (0, 1, 1 << 32):
+            layered.args[2] = layers
+            invalid('exceeds 32 bits' if layers > 1 else 'invalid layered render length', layered, render)
+        print('PASS fifteen malformed raw attachment streams rejected before commit')
     finally:
         vm.metal.destroy(q)
 

@@ -44,7 +44,7 @@ blit->synchronizeTexture(dst, dstSlice, dstLevel);  // For a managed destination
 
 For managed textures, `synchronizeResource(texture)` makes all levels and slices of the texture or view visible to the CPU after the command finishes. The single-subresource form above synchronizes just the selected slice and level.
 
-Call `RenderPassDescriptor::setRenderTargetArrayLength(count)` for a layered pass. A count of zero or one selects one layer. Each attachment and resolve destination must contain the entire range starting at its own slice. Shader layer indices are relative to that base. [The GPU test](../tests/render_subresources.py) writes red and green into consecutive slices of a nonzero mip in one instanced draw.
+Call `RenderPassDescriptor::setRenderTargetArrayLength(count)` for a layered pass. A count of zero or one selects one layer. Each attachment and resolve destination must contain the entire range starting at its own slice. Shader layer indices are relative to that base. The ARM64 Objective-C bridge also supports 3D color targets. Use `depthPlane` as the first plane, keep `slice` at zero and ensure that all requested planes fit the chosen mip. The Vulkan view covers those planes while barriers cover the whole mip. Depth and stencil targets and resolves still exclude 3D textures. [The GPU test](../tests/render_subresources.py) writes red and green into consecutive slices of a nonzero mip in one instanced draw.
 
 Use `setLevel` and `setSlice` on a render pass color attachment to select the destination. For example, the following code renders into one mip of the second layer of a 2D array with render-target usage.
 

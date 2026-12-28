@@ -96,6 +96,11 @@ def exercise(vm):
             all(send(attachment, key) == 0 for key in ('level', 'slice', 'depthPlane')),
             'default subresource',
         )
+        if attachment in (c0, c1):
+            send(attachment, 'setDepthPlane:', 1)
+            require(send(attachment, 'depthPlane') == 1, 'color depth plane round trip')
+            send(attachment, 'setDepthPlane:', 0)
+            continue
         try:
             send(attachment, 'setDepthPlane:', 1)
         except ValueError as error:
@@ -226,6 +231,36 @@ def exercise(vm):
     for (slot, level, layer), data in originals.items():
         require(contents(targets[slot], level, layer) == data, f'layered mip {level} slice {layer} differs')
     print('PASS layered draw, nonzero base slice, 2 x 77 pixels and untouched siblings')
+
+    # A 3D mip is one barrier subresource but has several renderable planes.
+    desc = vm.obj('MTLTextureDescriptor',
+                  dict(pixelFormat=70, width=22, height=14, depth=8, mipmapLevelCount=2,
+                       arrayLength=1, textureType=7, usage=4, storageMode=0))
+    volume = send(device, 'newTextureWithDescriptor:', desc)
+    pixels, pitch = 11*7, 11*4
+    box = (0, 0, 0, 11, 7, 4)
+    marker = bytes((71, 62, 53, 44))*pixels
+    data = vm.bytes(marker*4)
+    abi._region(volume, box, 1, data, pitch, True, 0, 4*pixels)
+    rpd = descriptor()
+    dest = color(rpd, 0)
+    bind(dest, volume, 1, 1)
+    reject(rpd, '3D color attachment')
+    bind(dest, volume, 1, 0)
+    send(rpd, 'setRenderTargetArrayLength:', 2)
+    send(dest, 'setDepthPlane:', 3)
+    reject(rpd, '3D color attachment')
+    send(dest, 'setDepthPlane:', 1)
+    cmd = send(queue, 'commandBuffer')
+    enc = send(cmd, 'renderCommandEncoderWithDescriptor:', rpd)
+    send(enc, 'setRenderPipelineState:', state)
+    send(enc, 'drawPrimitives:vertexStart:vertexCount:instanceCount:', 3, 0, 3, 2)
+    submit(cmd, enc)
+    vm.uc.mem_write(data, bytes(16*pixels))
+    abi._region(volume, box, 1, data, pitch, False, 0, 4*pixels)
+    expected = marker + originals[0, 2, 1] + originals[0, 2, 2] + marker
+    require(vm.uc.mem_read(data, len(expected)) == expected, '3D depth plane pixels differ')
+    print('PASS two 3D depth planes at mip 1 and two untouched neighbors')
 
     # The private depth array has no CPU mapping. Read each chosen subresource via a GPU blit.
     def read_depth(level, layer):

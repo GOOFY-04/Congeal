@@ -200,7 +200,8 @@ fn record(
                 if c.texture.is_some() {
                     return Err("duplicate color slot".into());
                 }
-                c.texture = Some(resource!(Texture, color.a).clone());
+                let texture = resource!(Texture, color.a);
+                c.texture = Some(texture.clone());
                 c.load_action = match color.args[0] {
                     0 => rt::LoadAction::DontCare,
                     1 => rt::LoadAction::Load,
@@ -220,7 +221,12 @@ fn record(
                 let rgba = color.floats;
                 c.clear_color = rt::ClearColor::new(rgba[0], rgba[1], rgba[2], rgba[3]);
                 c.level = color.n(2)?;
-                c.slice = color.n(11)?;
+                // The color record holds one array slice or one 3D depth plane.
+                if texture.descriptor().texture_type == rt::TextureType::Type3D {
+                    c.depth_plane = color.n(11)?;
+                } else {
+                    c.slice = color.n(11)?;
+                }
             }
             if !r.b.is_null() {
                 let z = &mut pass.depth_attachment;

@@ -522,7 +522,12 @@ class EncoderABI:
             samples.add(tex.get('sampleCount', 1))
             level, layer = attachment.get('level', 0), attachment.get('slice', 0)
             require(0 <= level < tex.get('mipmapLevelCount', 1), 'invalid attachment level')
-            require(0 <= layer <= slices(tex)-layers, 'invalid attachment slice range')
+            plane = attachment.get('depthPlane', 0)
+            if tex.get('textureType') == 7:
+                require(slot < 8 and layer == 0 and 0 <= plane <= max(1, tex['depth'] >> level)-layers,
+                        'invalid 3D color attachment plane range')
+            else:
+                require(not plane and 0 <= layer <= slices(tex)-layers, 'invalid attachment slice range')
             size = max(1, tex['width'] >> level), max(1, tex['height'] >> level)
             dimensions.add(size)
             destination = attachment.get('resolveTexture', 0)
@@ -530,7 +535,8 @@ class EncoderABI:
                 continue
             require(destination and tex.get('sampleCount', 1) > 1, 'missing resolve texture or samples')
             dst = vm.handle(destination, 'MTLTexture')
-            require(dst['device'] == state['device'] and dst.get('sampleCount', 1) == 1 and
+            require(dst.get('textureType') != 7 and dst['device'] == state['device']
+                    and dst.get('sampleCount', 1) == 1 and
                     dst['pixelFormat'] == tex['pixelFormat'], 'invalid resolve target')
             mip, layer = attachment.get('resolveLevel', 0), attachment.get('resolveSlice', 0)
             require(0 <= mip < dst.get('mipmapLevelCount', 1) and 0 <= layer <= slices(dst)-layers,
@@ -577,7 +583,7 @@ class EncoderABI:
             if color['storeAction'] == 4:
                 stores[slot] = (record, 1)
             record.args[2] = color.get('level', 0)
-            record.args[11] = color.get('slice', 0)
+            record.args[11] = color.get('depthPlane', 0) or color.get('slice', 0)
             record.floats[:4] = color['clearColor']
             if slot:
                 state['records'].append(record)
@@ -1709,7 +1715,9 @@ class EncoderABI:
             if op in ('setLevel:', 'setSlice:', 'setDepthPlane:', 'setResolveLevel:',
                       'setResolveSlice:', 'setResolveDepthPlane:'):
                 field = op[3].lower() + op[4:-1]
-                require(field not in ('depthPlane', 'resolveDepthPlane') or args[0] == 0, '3D attachments unsupported')
+                if field in ('depthPlane', 'resolveDepthPlane'):
+                    require(args[0] == 0 or (field == 'depthPlane' and kind == COLOR and 0 < args[0] < 1 << 32),
+                            'invalid 3D attachment plane')
                 value[field] = args[0]
                 if gate := getattr(self.vm, 'native_gate', None):
                     gate.capture_attachment(p, op, p)
