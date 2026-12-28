@@ -28,6 +28,7 @@ class SchedulerGuest(Guest):
     def __init__(self, timed=True, fast=True, native=False, resources=False, *, cpu_model=None):
         super().__init__(fast, timed=timed, native=native, resources=resources, cpu_model=cpu_model, symbols=(
             '_dyld_register_func_for_add_image', 'lab_image_added',
+            'fgetc', 'flockfile', 'funlockfile',
             'probe', 'usleep', 'poll', 'recv', 'accept', 'fread', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
             'sin', 'sinf', 'pow', 'powf', 'ldexp', 'ldexpf', '__sincos_stret', '__sincosf_stret',
             'pthread_mutex_lock', 'pthread_mutex_unlock', 'pthread_mutex_trylock',
@@ -1722,6 +1723,29 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(vm.native_gate.unary_calls, vm.events['free'])
         self.assertIn(vm.events['cos'] - vm.events['free'], (0, 1))
         self.assertFalse(vm.native_gate.state.enabled)
+
+    def test_file_lock_retries_the_original_read_after_unlock(self):
+        for timed in (False, True):
+            vm = SchedulerGuest(timed)
+            system = vm.extension
+            system.stdin = LEFT+128
+            system.feed_stdin(b'AB')
+            sched = vm.scheduler
+            # The worker calls fgetc, then publishes the result to the main thread.
+            vm.uc.reg_write_batch([(X19+1, vm.stubs['_fgetc']), (X19+2, vm.stubs['_funlockfile']),
+                                   (X19+3, vm.stubs['_usleep']), (X19+4, system.stdin)])
+            vm.code(320, 0xAA1E03F8, 0xD63F0280, 0xF9000260, 0xD65F0300)
+            # Yield with the file held. The worker should sleep rather than
+            # consume the first byte. Read it, unlock, and wait for the second.
+            vm.code(352, 0xD2800020, 0xD63F02C0, 0xAA1703E0, 0xD63F0280, 0xAA0003F9,
+                    0xAA1703E0, 0xD63F02A0, 0xF9400260, 0xB4FFFFE0, 0xD65F0300)
+            system.file_lock('flockfile', system.stdin)
+            vm.worker(320, system.stdin)
+            sched.run(CODE+352, RETURN, 2_000_000)
+            self.assertEqual(vm.uc.reg_read(X19+6), ord('A'))
+            self.assertEqual(vm.uc.reg_read(X0), ord('B'))
+            self.assertEqual(vm.events['fgetc'], 3)
+            self.assertFalse(system.file_locks)
 
     def test_busy_loop(self):
         for timed in (False, True):

@@ -822,6 +822,8 @@ class Threads:
             if self.vm.exit_status is not None:
                 return
             pc = uc.reg_read(LR if self.yielded else PC)
+            if self.yielded and t.wait[:1] == ('file_access',):
+                pc = t.wait[2]  # retry the blocked stdio import with its arguments intact
             pending = getattr(self.vm, 'pending_graphics', None)
             if pending is not None:
                 require(t is self.main and not self.yielded,

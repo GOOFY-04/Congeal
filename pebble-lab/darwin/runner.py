@@ -383,6 +383,9 @@ class LineInput:
     def readable(self):
         return not self.closed
 
+    def seekable(self):
+        return False
+
     def tell(self):
         return self.delivered
 
@@ -447,6 +450,9 @@ class LineInput:
         self.pos = min(len(self.buffer), self.pos+count)
         self.delivered += self.pos-start
         return self.buffer[start:self.pos]
+
+    # Each read consumes at most one line and retains a partial line.
+    readline = read
 
 
 class Output(bytearray):

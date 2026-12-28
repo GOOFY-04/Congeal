@@ -726,6 +726,62 @@ class GuestServices(unittest.TestCase):
         stream.close()
         self.assertFalse(src.closed)
 
+    def test_darwin_locked_stream_refill_positions_and_partial_lines(self):
+        vm, p, call = self.vm, self.proc, self.invoke
+        cookie = p.stdin = LEFT+64
+        p.stderr, vm.stdout_file = LEFT+256, LEFT+448
+        p.feed_stdin(b'ab\nend')
+        p.threads.current.ident = 1
+        p.threads.current.wait = ()
+        p.threads.threads = {1: p.threads.current, 2: SimpleNamespace(ident=2, wait=())}
+        p.threads.ready = []
+        with self.assertRaisesRegex(ValueError, 'invalid guest FILE'):
+            call('flockfile', 0)
+        self.assertEqual(call('flockfile', cookie), 0)
+        self.assertEqual(call('ftrylockfile', cookie), 0)
+        self.assertEqual(call('fclose', cookie), -1)
+        p.threads.current = p.threads.threads[2]
+        self.assertEqual(call('ftrylockfile', cookie), 1)
+        with self.assertRaisesRegex(ValueError, 'not owned'):
+            call('funlockfile', cookie)
+        p.threads.current.wait = ('file_lock', cookie)
+        p.threads.current = p.threads.threads[1]
+        self.assertEqual(call('funlockfile', cookie), 0)
+        self.assertEqual(p.file_locks[cookie], (1, 1))
+        vm.uc.mem_write(cookie+8, b'\xff'*4)
+        self.assertEqual(call('__srget', cookie), ord('a'))
+        self.assertEqual(vm.uc.mem_read(cookie+8, 4), bytes(4))
+        self.assertEqual(call('ungetc', ord('x'), cookie), ord('x'))
+        self.assertEqual(call('fgetpos', cookie, RIGHT+64), 0)
+        self.assertEqual(call('fgets', RIGHT, 1, cookie), RIGHT)
+        self.assertEqual(vm.uc.mem_read(RIGHT, 1), b'\0')
+        self.assertEqual(call('fgets', RIGHT, 8, cookie), RIGHT)
+        self.assertEqual(vm.uc.mem_read(RIGHT, 4), b'xb\n\0')
+        self.assertEqual(call('funlockfile', cookie), 0)
+        p.threads.current, = p.threads.ready
+        self.assertEqual(p.file_locks[cookie], (2, 1))
+        self.assertEqual(call('fgets', RIGHT, 8, cookie), RIGHT)
+        self.assertEqual(vm.uc.mem_read(RIGHT, 4), b'end\0')
+        self.assertEqual(call('feof', cookie), 1)
+        self.assertEqual(call('fgets', RIGHT, 8, cookie), 0)
+        self.assertEqual(call('fsetpos', cookie, RIGHT+64), 0)
+        self.assertEqual(call('feof', cookie), 0)
+        self.assertEqual(call('fgetc', cookie), ord('a'))
+        self.assertEqual(call('funlockfile', cookie), 0)
+        self.assertFalse(p.file_locks)
+
+    def test_console_fgets_preserves_line_boundaries_and_does_not_seek(self):
+        import io
+        import runner
+        vm, p, call = self.vm, self.proc, self.invoke
+        p.stdin, p.stderr = LEFT+64, LEFT+256
+        p.set_stdin(runner.LineInput(io.BytesIO(b'abc\r\nxyz\n'), float('inf')))
+        self.assertEqual(call('fgetpos', p.stdin, RIGHT+32), -1)
+        for raw, size in [(b'ab\0', 3), (b'c\n\0', 8), (b'xyz\n\0', 8)]:
+            self.assertEqual(call('fgets', RIGHT, size, p.stdin), RIGHT)
+            self.assertEqual(vm.uc.mem_read(RIGHT, len(raw)), raw)
+        self.assertEqual(call('fgets', RIGHT, 8, p.stdin), 0)
+
     def test_guest_fread_collects_multiple_lines(self):
         import io
         import runner

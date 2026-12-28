@@ -171,6 +171,7 @@ class LibSystem:
         objc_storeStrong objc_retainAutorelease objc_retainAutoreleaseReturnValue
         objc_unsafeClaimAutoreleasedReturnValue objc_opt_new objc_alloc_init objc_opt_respondsToSelector
         stat lstat mkdir chdir fopen fopen$DARWIN_EXTSN fclose fread fwrite fseek ftell fseeko ftello rewind
+        flockfile ftrylockfile funlockfile __srget fgetpos fsetpos fgets
         _availability_version_check __assert_rtn
         feof ferror fputs putc fputc fputwc fflush remove rename link unlink fsync ftruncate chmod
         vsnprintf snprintf snprintf_l vsnprintf_l sprintf __sprintf_chk fprintf NSLog
@@ -229,6 +230,7 @@ class LibSystem:
                     break
                 parent = posixpath.dirname(parent)
         self.streams = {}
+        self.file_locks = {}
         self.read_window = None
         self.last_small_read = 0
         self.pushback = {}
@@ -352,6 +354,7 @@ class LibSystem:
         for stream, *_ in self.streams.values():
             stream.close()
         self.streams.clear()
+        self.file_locks.clear()
         self.pushback.clear()
         for stream in self.fds.values():
             stream.close()
@@ -602,6 +605,8 @@ class LibSystem:
     def offer_read_window(self, token, stream):
         # Avoid read-ahead on one-off header reads. Only file-backed,
         # read-only buffered inputs can provide this process-wide window.
+        if token in self.file_locks:
+            return
         if self.last_small_read != token:
             self.last_small_read = token
             return
@@ -621,6 +626,58 @@ class LibSystem:
             state.file_size = len(data)
             state.file_used = 0
             state.file_token = token
+
+    def stream_busy(self, name, a, b, c, d):
+        if name in ('fread', 'fwrite'):
+            token = d
+        elif name in ('ungetc', 'fputs', 'fputc', 'putc', 'fputwc'):
+            token = b
+        elif name == 'fgets':
+            token = c
+        elif name in ('printf', 'vprintf', 'puts', 'putchar'):
+            token = self.vm.stdout_file
+        elif name in ('getc', 'fgetc', '__srget', 'fseek', 'ftell', 'fseeko', 'ftello',
+                      'fsetpos', 'fgetpos', 'rewind', 'feof', 'ferror', 'fprintf',
+                      'vfprintf', 'fflush', 'fileno'):
+            token = a
+        else:
+            return False
+        lock = self.file_locks.get(token)
+        if not lock or lock[0] == self.threads.current.ident:
+            return False
+        # No I/O or argument mutation yet. Retry this call on the original
+        # guest thread, since its stack may hold variadic arguments.
+        self.threads.pause('file_access', token, self.symbols['_'+name])
+        return True
+
+    def file_lock(self, name, token):
+        require(token and (token in self.streams or token in (self.vm.stdout_file, self.stderr)),
+                'invalid guest FILE lock')
+        threads = self.threads
+        ident = threads.current.ident
+        owner, depth = self.file_locks.get(token, (None, 0))
+        if name == 'funlockfile':
+            require(owner == ident, 'guest FILE lock not owned by caller')
+            if depth > 1:
+                self.file_locks[token] = ident, depth-1
+                return 0
+            del self.file_locks[token]
+            for waiter in threads.threads.values():
+                if waiter.wait == ('file_lock', token):
+                    self.file_locks[token] = waiter.ident, 1
+                    waiter.wait = ()
+                    threads.ready.append(waiter)
+                    break
+                if waiter.wait[:2] == ('file_access', token):
+                    waiter.wait = ()
+                    threads.ready.append(waiter)
+        elif owner is None or owner == ident:
+            self.file_locks[token] = ident, depth+1
+        elif name == 'ftrylockfile':
+            return 1
+        else:
+            threads.pause('file_lock', token)
+        return 0
 
     def stream(self, p):
         if p == self.vm.stdout_file:
@@ -721,8 +778,13 @@ class LibSystem:
     def call(self, name, a, b, c, d, e, f, g, h):
         if self.read_window is not None and name in (
                 'fread', 'fwrite', 'getc', 'fgetc', 'ungetc', 'ftell', 'ftello', 'fseek', 'fseeko',
+                'flockfile', 'ftrylockfile', 'funlockfile', '__srget', 'fgets', 'fgetpos', 'fsetpos',
                 'rewind', 'fileno', 'fclose', 'close', 'read', 'lseek', 'pread', 'mmap'):
             self.finish_read_window()
+        if name in ('flockfile', 'ftrylockfile', 'funlockfile'):
+            return self.file_lock(name, a)
+        if self.file_locks and self.stream_busy(name, a, b, c, d):
+            return None
         if name in corefoundation.FUNCTIONS:
             return corefoundation.call(self, name, a, b, c, d, e, f, g, h)
         if name in directories.FUNCTIONS:
@@ -1100,6 +1162,8 @@ class LibSystem:
                 return 0
             if a not in self.fds:
                 return self.fail(9)
+            if self.file_locks and any(ptr in self.file_locks and fd == a for ptr, fd in self.stream_fds.items()):
+                return self.fail(16)
             self.fd_flags.pop(a, None)
             stream = self.fds.pop(a)
             for ptr, fd in list(self.stream_fds.items()):
@@ -1439,6 +1503,8 @@ class LibSystem:
         if name == 'fclose':
             if a not in self.streams:
                 return self.fail(9)
+            if a in self.file_locks:
+                return self.fail(16)
             self.pushback.pop(a, None)
             stream = self.streams.pop(a)[0]
             if a in self.stream_fds:
@@ -1447,6 +1513,41 @@ class LibSystem:
                 self.fds.pop(fd)
             stream.close()
             return 0
+        if name == '__srget':
+            # Darwin's inline getc decremented FILE._r before calling us.
+            # No bytes are advertised to the guest outside the native gate.
+            require(a in self.streams, 'invalid guest FILE refill')
+            self.put(a+8, 'i', 0)
+            return posix_abi.call(self, 'fgetc', a, b, c, d, e, f, g, h)
+        if name == 'fgets':
+            count = ct.c_int32(b).value
+            if count <= 0:
+                return self.fail(22, 0)
+            require(count <= 16 << 20 and c in self.streams, 'invalid fgets request')
+            data = bytearray()
+            stream = self.stream(c)
+            if not stream.readable():
+                return self.fail(9, 0)
+            if count > 1 and c in self.pushback:
+                data.extend(self.pushback.pop(c))
+            if len(data) < count-1 and not data.endswith(b'\n'):
+                data.extend(stream.readline(count-1-len(data)))
+            if len(data) < count-1 and not data.endswith(b'\n'):
+                self.streams[c][3] = True
+                if not data:
+                    return 0
+            write(a, bytes(data)+b'\0')
+            return a
+        if name in ('fgetpos', 'fsetpos'):
+            if a not in self.streams:
+                return self.fail(9)
+            stream = self.stream(a)
+            if not stream.seekable():
+                return self.fail(29)
+            if name == 'fgetpos':
+                self.put(b, 'q', stream.tell() - int(a in self.pushback))
+                return 0
+            name, b, c = 'fseeko', self.get(b, 'Q'), 0
         if name in ('ftell', 'ftello'):
             return self.stream(a).tell() - int(a in self.pushback)
         if name in ('fseek', 'fseeko', 'rewind'):
