@@ -269,6 +269,50 @@ class SceneEvidence(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'changed diagnostic capture'):
                 check_captures(dest, report, [2])
 
+    def test_capture_ms_uses_the_first_available_readback(self):
+        from general_graphics import capture_times, check_captures, elapsed_selection
+        from PIL import Image
+
+        self.assertEqual(capture_times([950, 0, 50, 51], []), [0, 50, 51, 950])
+        for times in ([2, 2], [-1], [1000000], [False], [1.0], list(range(33))):
+            with self.assertRaisesRegex(ValueError, '32 unique'):
+                capture_times(times, [])
+        with self.assertRaisesRegex(ValueError, 'choose'):
+            capture_times([50], [2])
+
+        obs = Evidence(swapchain=True, sample_every=4)
+        obs.log.times['Starting 1920x1080 Metal Benchmark'] = 10.1
+        obs.capture_ms = [0, 50, 51, 950]
+        obs.capture = SimpleNamespace(candidates=[])
+        for i, stamp in enumerate([10.14, 10.15, 10.16, 10.5, 11.05, 11.09], 1):
+            obs.capture.candidates.append(dict(elapsedSeconds=stamp, variedInterior=False,
+                                               bgraSha256=hashlib.sha256(self.varied).hexdigest()))
+            if i in (1, 2, 5):
+                obs.keep(self.varied)
+        # Two targets can resolve to a single frame. Never introduce extra readbacks.
+        self.assertEqual(obs.capture_at, [1, 2, 5])
+        self.assertEqual(list(obs.diagnostics), [1, 2, 5])
+        report = dict(capturedScenes=obs.capture_at, captureMs=obs.capture_ms, sampleEvery=4,
+                      milestones=obs.log.times, scenePresentations=obs.capture.candidates)
+        self.assertEqual(elapsed_selection(obs.capture_ms, report), [1, 2, 5])
+        with self.assertRaisesRegex(ValueError, 'not reached'):
+            elapsed_selection([951], report)
+        with self.assertRaisesRegex(ValueError, 'timestamps'):
+            elapsed_selection([0], dict(report, milestones={}))
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory)
+            (dest/'captures').mkdir()
+            for n, raw in obs.diagnostics.items():
+                Image.frombytes('RGBA', (1920, 1080), raw, 'raw', 'BGRA').save(
+                    dest/'captures'/f'scene-{n}.png')
+            check_captures(dest, report, [], [50, 51, 950, 0])
+            with self.assertRaisesRegex(ValueError, 'capture times'):
+                check_captures(dest, report, [1, 2, 5])
+            with self.assertRaisesRegex(ValueError, 'capture times'):
+                check_captures(dest, report, [], [0, 50, 52, 950])
+            with self.assertRaisesRegex(ValueError, 'selection'):
+                check_captures(dest, dict(report, capturedScenes=[1, 5]), [], obs.capture_ms)
+
     def test_frame_selection_and_encoded_levels(self):
         from PIL import Image
         scenes = [dict(elapsedSeconds=x, variedInterior=x != 26) for x in (1, 25, 26, 27, 52, 77, 102, 127, 152, 177)]

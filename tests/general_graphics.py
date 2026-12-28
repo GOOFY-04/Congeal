@@ -61,8 +61,53 @@ def capture_selection(numbers, stride):
     return sorted(numbers)
 
 
-def check_captures(dest, summary, requested):
+def capture_times(times, numbers):
+    check(not times or not numbers, 'choose scene numbers or elapsed milliseconds')
+    check(len(times) <= 32 and all(type(t) is int and 0 <= t <= 999999 for t in times)
+          and len(set(times)) == len(times), 'request up to 32 unique elapsed milliseconds')
+    return sorted(times)
+
+
+def due_times(times, index, milestones, item):
+    """Advance all elapsed targets reached by this immutable readback."""
+    begin = milestones.get('Starting 1920x1080 Metal Benchmark')
+    end = item.get('elapsedSeconds')
+    check(all(type(t) in (int, float) and 0 <= t < float('inf') for t in (begin, end)),
+          'invalid capture timestamps')
+    # Scene times have four decimal places, log timestamps have three. Avoid
+    # postponing a frame at equality due to binary floating-point rounding.
+    ticks = round(end * 10000) - round(begin * 10000)
+    while index < len(times) and times[index] * 10 <= ticks:
+        index += 1
+    return index
+
+
+def elapsed_selection(times, summary):
+    """Replay the time selection without changing the GPU sampling schedule."""
+    frames, index = [], 0
+    stride = summary.get('sampleEvery', 1)
+    for ordinal, item in enumerate(summary['scenePresentations'], 1):
+        if not needs_pixels(ordinal, stride):
+            continue
+        seen = due_times(times, index, summary['milestones'], item)
+        if seen != index:
+            frames.append(ordinal)
+            index = seen
+        if index == len(times):
+            break
+    check(index == len(times), 'requested capture time not reached on a readback')
+    return frames
+
+
+def check_captures(dest, summary, requested, times=()):
     from PIL import Image
+    times = capture_times(times, requested)
+    if times:
+        check(summary.get('captureMs') == times
+              and all(type(t) is int for t in summary['captureMs']), 'unexpected capture times')
+        requested = elapsed_selection(times, summary)
+    else:
+        check('captureMs' not in summary, 'unexpected capture times')
     numbers = capture_selection(requested, summary.get('sampleEvery', 1))
     check(numbers == summary.get('capturedScenes', []), 'unexpected capture selection')
     scenes = summary['scenePresentations']
@@ -246,6 +291,8 @@ class Evidence:
         self.scene = None
         self.samples = {}
         self.capture_at = []
+        self.capture_ms = []
+        self.capture_index = 0
         self.diagnostics = {}
         self.next_sample = 0
 
@@ -464,6 +511,11 @@ class Evidence:
     def keep(self, raw):
         cap = self.capture
         item = cap.candidates[-1]
+        if self.capture_index < len(self.capture_ms):
+            seen = due_times(self.capture_ms, self.capture_index, self.log.times, item)
+            if seen != self.capture_index:
+                self.capture_at.append(len(cap.candidates))
+                self.capture_index = seen
         if len(cap.candidates) in self.capture_at:
             self.diagnostics[len(cap.candidates)] = bytes(raw)
         if (self.scene is None and item['variedInterior'] and item['indirectDraws']
@@ -696,7 +748,7 @@ def verify_saved(opts):
                   and all(stats[k] == chosen[k] for k in ('interiorColors', 'interiorLitPixels')),
                   'saved scene changed')
     check(chosen['interiorColors'] >= 64 and chosen['interiorLitPixels'] >= 11664, 'wrong interior statistics')
-    check_captures(dest, summary, getattr(opts, 'capture_at', []))
+    check_captures(dest, summary, getattr(opts, 'capture_at', []), getattr(opts, 'capture_ms', []))
     if opts.check_published:
         from graphics_summary import summarize, verify_public
         doc = json.loads((ROOT/'docs/GravityMark-Runs.json').read_bytes())
@@ -739,6 +791,7 @@ def run(opts):
                         sample_every=getattr(opts, 'sample_every', 1), reveal_at=getattr(opts, 'reveal_at', None))
     observer.export_image = getattr(opts, 'reference', False)
     observer.capture_at = capture_selection(getattr(opts, 'capture_at', []), observer.sample_every)
+    observer.capture_ms = capture_times(getattr(opts, 'capture_ms', []), observer.capture_at)
     with tempfile.TemporaryDirectory() as temp:
         report = Path(temp)/'run.json'
         try:
@@ -779,6 +832,10 @@ def run(opts):
             check(ref.format == 'PNG' and ref.size == (1920, 1080), 'unexpected application image')
             ref.verify()
         data['referenceSha256'] = hashlib.sha256(observer.reference).hexdigest()
+    if observer.capture_ms:
+        data['captureMs'] = observer.capture_ms
+        check(observer.capture_at == elapsed_selection(observer.capture_ms, data),
+              'inconsistent timed capture selection')
     if observer.capture_at:
         # Hold only the selected immutable frames. PNG compression must be
         # outside the benchmark interval and independent of its regular samples.
@@ -814,6 +871,8 @@ if __name__ == '__main__':
                         help='override first visible scene (auto: 5 after a slow start, 1 otherwise)')
     parser.add_argument('--capture-at', type=int, action='append', default=[],
                         help='save an additional read-back scene by 1-based index, repeat up to 32 times')
+    parser.add_argument('--capture-ms', type=int, action='append', default=[],
+                        help='capture first available readback at or after elapsed ms, repeat up to 32 times')
     parser.add_argument('--capture-msl', type=Path, help='collect original shader requests in a new private directory')
     parser.add_argument('--metal-manifest', type=Path, help='use exact guest MSL versions via trusted libraries')
     parser.add_argument('--manifest-sha256')
@@ -845,12 +904,13 @@ if __name__ == '__main__':
         if not 1 <= opts.sample_every <= 128 or (not opts.swapchain and opts.sample_every != 1):
             parser.error('--sample-every requires --swapchain and a stride of 1 to 128')
         capture_selection(opts.capture_at, opts.sample_every)
+        capture_times(opts.capture_ms, opts.capture_at)
         shader_args(opts)
         if opts.parallel_validation and not opts.native_pixel_stats:
             parser.error('--parallel-validation requires --native-pixel-stats')
         if opts.check_published and not opts.verify_only:
             parser.error('--check-published requires --verify-only')
-        if opts.check_published and (opts.window or opts.capture_at):
+        if opts.check_published and (opts.window or opts.capture_at or opts.capture_ms):
             parser.error('--check-published only accepts offscreen runs without extra captures')
         (verify_saved if opts.verify_only else run)(opts)
     except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:

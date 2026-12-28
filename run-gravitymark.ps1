@@ -26,6 +26,7 @@ param(
     [switch]$Swapchain,
     [switch]$ReferenceImage,
     [int[]]$CaptureAt = @(),
+    [int[]]$CaptureMs = @(),
     [ValidateRange(1,120)][int]$RevealAt = 1,
     [ValidateRange(1, 128)][int]$SampleEvery = 1,
     [switch]$HighQoS,
@@ -51,8 +52,13 @@ try {
         ($CaptureAt | Where-Object { $_ -lt 1 -or $_ -gt 999999 -or ($_ -gt 2 -and ($_ - 1) % $SampleEvery) } | Measure-Object).Count))) {
         throw 'Use up to 32 unique positive scene numbers on the readback cadence.'
     }
-    if ($CheckPublished -and $CaptureAt.Count) { throw '-CheckPublished excludes extra captures.' }
-    $general = $CaptureAt.Count -or $Save -or $MetalManifest -or $ManifestSha256 -or $CaptureMsl -or $VerifyOnly -or
+    if ($CaptureMs.Count -and ($CaptureAt.Count -or $CaptureMs.Count -gt 32 -or
+        ($CaptureMs | Sort-Object -Unique | Measure-Object).Count -ne $CaptureMs.Count -or
+        ($CaptureMs | Where-Object { $_ -lt 0 -or $_ -gt 999999 } | Measure-Object).Count)) {
+        throw 'Use up to 32 unique elapsed milliseconds from 0 to 999999 without -CaptureAt.'
+    }
+    if ($CheckPublished -and ($CaptureAt.Count -or $CaptureMs.Count)) { throw '-CheckPublished excludes extra captures.' }
+    $general = $CaptureAt.Count -or $CaptureMs.Count -or $Save -or $MetalManifest -or $ManifestSha256 -or $CaptureMsl -or $VerifyOnly -or
         $CheckPublished -or $NativeImports -or $NativePixelStats -or $ParallelValidation -or $HighQoS -or $PreferPerformanceCores -or $Engine -or
         $Backend -or $NativeBridge -or $ProfileBlocks -or $ParallelReadback -or $OverlapPresent -or $Window -or $ReferenceImage -or
         $PSBoundParameters.ContainsKey('Gpu')
@@ -90,6 +96,7 @@ try {
         if ($OverlapPresent) { $flags += '--overlap-present' }
         if ($ReferenceImage) { $flags += '--reference' }
         foreach ($frame in $CaptureAt) { $flags += @('--capture-at', $frame) }
+        foreach ($time in $CaptureMs) { $flags += @('--capture-ms', $time) }
         if ($Window) { $flags += '--window' }
         if ($PSBoundParameters.ContainsKey('RevealAt')) { $flags += @('--reveal-at', $RevealAt) }
         if ($Swapchain) { $flags += @('--swapchain', '--sample-every', $SampleEvery) }

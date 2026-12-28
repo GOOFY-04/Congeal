@@ -54,6 +54,10 @@ try {
     Assert-GravityMarkFlag ($probe.Sent -ccontains '--reveal-at' -and $probe.Sent -contains '5') 'Missing reveal scene'
     Assert-GravityMarkFlag ((@($probe.Sent | Where-Object { $_ -ceq '--capture-at' })).Count -eq 3 -and
         $probe.Sent -contains '65') 'Missing selected captures'
+    & $scriptFile @base @exact -Swapchain -SampleEvery 2 -CaptureMs 0,139500,141200 -VerifyOnly
+    Assert-GravityMarkFlag ((@($probe.Sent | Where-Object { $_ -ceq '--capture-ms' })).Count -eq 3 -and
+        $probe.Sent -contains '0' -and $probe.Sent -contains '141200' -and
+        $probe.Sent -notcontains '--capture-at') 'Missing timed captures'
     & $scriptFile @base @exact -ParallelReadback
     Assert-GravityMarkFlag ($probe.Sent -ccontains '--parallel-readback' -and
         $probe.Sent -notcontains '--overlap-present') 'Missing worker readback mode'
@@ -69,6 +73,12 @@ try {
         ($exact + @{ RevealAt = 5 }),
         ($exact + @{ Window = $true; RevealAt = 0 }),
         ($exact + @{ Swapchain = $true; RevealAt = 121 }),
+        ($exact + @{ CaptureMs = 1,2,2 }),
+        ($exact + @{ CaptureMs = -1 }),
+        ($exact + @{ CaptureMs = 1000000 }),
+        ($exact + @{ CaptureMs = 0..32 }),
+        ($exact + @{ CaptureMs = 0; CaptureAt = 1 }),
+        ($exact + @{ CaptureMs = 50; CheckPublished = $true; VerifyOnly = $true }),
         ($exact + @{ CaptureAt = 1,2,2 }),
         ($exact + @{ CaptureAt = 0 }),
         ($exact + @{ CaptureAt = 1..33 }),
