@@ -239,6 +239,9 @@ def check_mesh_edit(p, frames, log):
 SWARM = 'fd1b6d5ea1f7edd711db7cced4fd40e0189fda0aefd0cc1750480518fac7176d'
 SWARM_LIBS = '059eabf49f1e787eafe922a92e0f20f7afb2a8e3fe7ffb440d347233265dc752'
 SWARM_FILES = 'ec65eda30a8b96e6a81ff93f5ec26882ca2f87f04d256f442f8c057da04ecc9b'
+AFTERFALL = '8d2ef005870cf06672edca5d414ce0858fd8b1a2ddf21960d8bfdf52a57acc89'
+AFTERFALL_LIBS = '79650b7fcc6287209fa62b601f50efe52c60e22d9059fb47cb855e402d667a43'
+AFTERFALL_FILES = 'f0da7d43050894ed6ea0b101a6505433b90912c32b0f17329aaa36baca5c81d9'
 KEY_FRAMES = [102, 105, 109, 110, 113, 114, 117, 119, 120]
 MONO = ('libmonobdwgc-2.0.dylib', 'libmono-native.dylib', 'libMonoPosixHelper.dylib')
 
@@ -277,19 +280,21 @@ def swarm(opts):
 
 
 def unity_process(opts, report, log):
-    p = process(opts, report, SWARM, SWARM_LIBS)
+    after = opts.test == 'afterfall'
+    p = process(opts, report, AFTERFALL if after else SWARM, AFTERFALL_LIBS if after else SWARM_LIBS)
     check(p.get('preloadedDylibs') == len(MONO) and p['guestJitMaps'] > 0 and p['guestJitFlushes'] > 1000
           and not p.get('stop') and not p['errorBytes'] and not p['pipelineFailures'] and not p['versionFallbacks']
           and p['mslRequests'] == p['acceptedLibraries'] >= 8 and p['draws'] > 200 and p['submissions'] > 0
           and p['presents'] > 0 and p['gpuTimedBatches'] > 0 and p['gpuNanoseconds'] > 0,
           'incomplete Unity Metal workload')
     for message in ('Forcing GfxDevice: Metal', 'Initializing Metal device caps: '+p['device'],
-                    '- Loaded All Assemblies', 'Initialize engine version: 6000.3.9f1'):
+                    '- Loaded All Assemblies', 'Initialize engine version: '+('6000.3.28f1' if after else '6000.3.9f1')):
         check(message in log, 'missing Unity initialization marker')
     check('Failed to store screen shot' not in log and 'Unable to load font face' not in log,
           'guest screenshot or font failure')
-    check('[SwarmECS] deterministic twin-world probe: PASS' in log,
-          'missing deterministic simulation result')
+    if not after:
+        check('[SwarmECS] deterministic twin-world probe: PASS' in log,
+              'missing deterministic simulation result')
     return p
 
 
@@ -368,9 +373,68 @@ def verify_swarm_exit(opts, report, log):
     return p, dict(titlePixels=title, screenshotMatches=matched)
 
 
+TOUR_MENU = ('01_main_menu', '01b_new_game', '01c_load_game', '01d_settings', '01e_controls')
+
+
+def tour_images(opts):
+    return TOUR_MENU
+
+
+def afterfall(opts):
+    cmd = unity_options(opts)
+    for name in tour_images(opts):
+        cmd.extend(['--stop-after-png', f'/tmp/Tour/{name}.png', str(opts.out/(name+'.png'))])
+    return [*cmd, '--capture-frames', str(opts.out/'frames'), '--capture-last', '8', *player(opts),
+            '-afterfall-tour', '/tmp/Tour', '-afterfall-tour-patience', '4']
+
+
+def verify_afterfall(opts, report, log):
+    p = unity_process(opts, report, log)
+    names = tour_images(opts)
+    check(report['status'] == 'png-limit' and 'exitCode' not in report and 'exitCode' not in p
+          and p['pngLimit'] == p['presents'] and p['synchronizedTextures'] >= len(names)
+          and p['managedTextureReadbackBytes'] >= len(names)*960*540*4,
+          'missing guest PNG boundary or GPU readback')
+    check('[Tour] AFTERFALL tour' in log and '[Tour] FAIL' not in log, 'incomplete tour')
+    # The game prints each marker two frames after requesting its screenshot.
+    # The last image can be closed and presented before its marker is logged.
+    offset = 0
+    for name in names[:-1]:
+        marker = '[Tour] Captured ' + name
+        offset = log.index(marker, offset) + len(marker)
+    images = []
+    for name, meta in zip(names, p['capturedPNGs'], strict=True):
+        path = opts.out/(name+'.png')
+        check(meta == dict(width=960, height=540, bytes=path.stat().st_size, sha256=digest(path)),
+              'missing or changed tour image')
+        with Image.open(path) as im:
+            check(im.size == (960, 540) and im.format == 'PNG' and im.mode == 'RGB', 'unexpected Unity image')
+            images.append(im.copy())
+    check(len(set(hashlib.sha256(im.tobytes()).digest() for im in images)) == len(names),
+          'duplicate tour images')
+
+    def bright(n, rect):
+        return sum(max(px) > 164 for px in images[n].crop(rect).getdata())
+
+    # Heading, difficulty settings, empty save list, settings page and help text.
+    highlights = [bright(0, (340, 132, 606, 188)), bright(1, (290, 192, 670, 350)),
+                  bright(2, (290, 232, 670, 308)), bright(3, (110, 310, 881, 490)),
+                  bright(4, (75, 48, 350, 177))]
+    check(all(n > minimum for n, minimum in zip(highlights, (1500, 1000, 180, 2500, 1600)))
+          and bright(2, (110, 310, 881, 490)) < 50 and bright(4, (110, 310, 881, 490)) < 50,
+          'missing expected tour controls')
+    rows = p['capturedFrames']
+    check([row['present'] for row in rows] == list(range(p['presents']-7, p['presents']+1)),
+          'missing end of tour presentations')
+    pixels = images[-1].tobytes()
+    matched = [row['present'] for row in rows if frame(opts, row).convert('RGB').tobytes() == pixels]
+    check(matched, 'last screenshot did not match the completed drawables')
+    return p, dict(menuHighlights=highlights, screenshotMatches=matched)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('test', choices=(*RENDERERS, *GUI_FRAMES, 'swarm', 'swarm-exit'))
+    parser.add_argument('test', choices=(*RENDERERS, *GUI_FRAMES, 'swarm', 'swarm-exit', 'afterfall'))
     for key in ('app', 'engine', 'backend', 'out'):
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--font', type=Path, action='append', default=[])
@@ -379,11 +443,12 @@ def main():
     parser.add_argument('--verify-only', action='store_true')
     opts = parser.parse_args()
     unity = {'swarm': (SWARM_FILES, swarm, verify_swarm),
-             'swarm-exit': (SWARM_FILES, swarm_exit, verify_swarm_exit)}
+             'swarm-exit': (SWARM_FILES, swarm_exit, verify_swarm_exit),
+             'afterfall': (AFTERFALL_FILES, afterfall, verify_afterfall)}
     if opts.test in unity:
         manifest, launch, verify = unity[opts.test]
         check(bundle_digest(opts.app) == manifest, 'unexpected Unity release files')
-        check(opts.font, 'supply guest fonts')
+        check(not opts.test.startswith('swarm') or opts.font, 'supply guest fonts')
     else:
         check(not opts.font, 'unexpected font mount')
         check(digest(opts.app/'Contents/MacOS/Blender') == BLENDER, 'expected Blender 4.5.18 arm64')

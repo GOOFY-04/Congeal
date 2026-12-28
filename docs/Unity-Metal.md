@@ -41,3 +41,19 @@ python -I -B tests/arm64_apps.py swarm-exit @opts --out target/apps/exit-1
 ```
 
 Each run retains its report, launcher log and sampled frames. The exit test also writes `swarm.png`. Repeat a command with `--verify-only` to check saved results. The interactive test uses a fixed input schedule. A slow startup can miss that schedule and will fail the visual checks.
+
+## Afterfall v0.1.1
+
+The [universal release](https://github.com/Ale-Newport/AfterFall/releases/tag/v0.1.1) uses Unity 6000.3.28f1. Its [built-in tour](https://github.com/Ale-Newport/AfterFall/blob/v0.1.1/Assets/_Afterfall/Scripts/Presentation/Game/AutoTour.cs) navigates the main menu, new game, load game, settings and controls screens. The test checks the content and dimensions of the five distinct screenshots, validates the order of tour messages and requires the final guest screenshot to match a completed drawable pixel for pixel in RGB.
+
+The menu run stopped at presentation 167 with 377 submissions, 601 draws, no compute dispatches and 10,368,000 bytes of managed texture readback. All eight shader requests succeeded without a language version fallback. Presentations 160 through 167 all matched the controls screenshot. The run took 449.39 seconds on the host. Timed GPU work summed to 160.43 ms. The `png-limit` status indicates a screenshot checkpoint. It does not establish normal shutdown or gameplay. Audio initialization failed and Unity used software texture decompression.
+
+### Reproduce the menu tour
+
+Use the same build as above. Verify `AFTERFALL-v0.1.1-macOS-universal.zip` against SHA-256 `568bff3f5d61b2f27f1f83e40be139d316fc3b3934d3195cb709545dcef91913` and extract the complete app. The harness checks all 176 relative filenames and file contents before and after execution. No game files or screenshots are distributed here.
+
+```powershell
+python -I -B tests/arm64_apps.py afterfall --app target/apps/AFTERFALL.app --engine target/guest-engine/vectors --backend target/multi-draw/release/reverse_molten.dll --gpu 4060 --timeout 1300 --out target/apps/afterfall-1
+```
+
+Add `--verify-only` to recheck an existing run. The guest writes PNGs into its virtual filesystem. The launcher exports only the requested files and the last eight completed frames.
