@@ -2,6 +2,25 @@
 
 测试平台为 Windows x64 和 NVIDIA GeForce RTX 4060 Laptop GPU。原版 macOS ARM64 应用以 1920×1080、一百万颗小行星和 Metal 渲染器运行。下表按实际着色器语言版本区分测试。早期测试使用显式 MSL 2.3 兼容模式。
 
+## Windows 原生 Vulkan 对照
+
+同一台 RTX 4060 Laptop GPU，Windows x64 与 macOS ARM64 均使用 GravityMark 1.89。两个发行包中的 313 个场景文件解压后逐项 SHA-256 相同。窗口渲染均为 1920×1080、100 万颗小行星、TAA，关闭垂直同步、计算光栅化、网格着色器和光追。每轮使用程序自己的分数和计时，校验六个场景段。帧时间分位数排除了首帧。
+
+| 原生 Vulkan | 分数 | FPS | 秒 | P95 帧时间 | P99 帧时间 |
+|---|---:|---:|---:|---:|---:|
+| 1 | 7,680 | 46.0 | 167.0 | 32.83 ms | 38.36 ms |
+| 2 | 7,783 | 46.6 | 167.1 | 31.14 ms | 35.60 ms |
+| 3 | 7,816 | 46.8 | 167.1 | 30.90 ms | 35.70 ms |
+
+原生中位数为 **7,783 分、46.6 FPS**。按 `1 − 兼容层分数 / 原生中位数` 计算，之前 GDI 窗口单轮低 53.35%，离屏重叠模式中位数低 49.79%。这些是整条路径的差距，包括不同的应用二进制、图形后端、CPU 翻译和验证开销，不能单独推算任一组件的耗时。不同批次的频率没有锁定。
+
+```powershell
+python -I -B tests/native_gravitymark.py --app GravityMark_1.89.app --save target/native-1
+python -I -B tests/native_gravitymark.py --app GravityMark_1.89.app --save target/native-1 --verify-only
+```
+
+每轮使用新目录。可用 `--install` 指定 Windows 安装目录，`--device` 指定预期设备名。原生日志包含本机信息，请勿上传。
+
 ## 2026-12-28 窗口模式
 
 在同一台 RTX 4060 Laptop GPU 上，原版 ARM64 Metal 应用开启 [`-Window`](docs/Launcher.md#live-gravitymark-window) 和 `-OverlapPresent` 后，单次完整跑分为 **3,631 分，21.7 FPS，167.2 秒**。分辨率为 1920×1080，场景包含 100 万颗小行星，开启时间抗锯齿。294 次着色器库请求全部命中，渲染及计算管线均无创建失败。

@@ -31,7 +31,16 @@ def result_lines(stdout):
 
 def result_from_log(stdout):
     """Return only values printed by the application during one complete pass."""
-    start = 'Starting 1920x1080 Metal Benchmark'
+    return _result_from_log(stdout, 'Metal', 'macOS')
+
+
+def windows_result(stdout):
+    """Read a full native Vulkan pass without allowing it as Metal evidence."""
+    return _result_from_log(stdout, 'Vulkan', 'Windows')
+
+
+def _result_from_log(stdout, api, platform):
+    start = f'Starting 1920x1080 {api} Benchmark'
     check(stdout.count(start) == 1, 'missing or repeated benchmark start')
     lines = stdout.split(start)[1].splitlines()
     # Only match an entire message body. A later error mentioning "Score"
@@ -47,7 +56,7 @@ def result_from_log(stdout):
     done = lines.index('GravityMark 1.89 Done')
     check(lines.index('Count: 1') < end < done, 'invalid completion order')
     summary = lines[end+1:done]
-    for line in ('API: Metal', 'Platform: macOS', 'Resolution: 1920x1080',
+    for line in (f'API: {api}', f'Platform: {platform}', 'Resolution: 1920x1080',
                  'Antialiasing: Temporal', 'Asteroids: 1,000,000'):
         check([s for s in summary if s.startswith(line.split(':')[0] + ':')] == [line],
               'unexpected benchmark configuration')

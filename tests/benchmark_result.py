@@ -90,6 +90,17 @@ class BenchmarkResults(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'first qualifying'):
             scene_work(dict(data, sceneOrdinal=2))
 
+    def test_native_control_requires_native_messages(self):
+        from gravitymark_result import windows_result
+        control = OUTPUT.replace('Metal', 'Vulkan').replace('macOS', 'Windows')
+        self.assertEqual(windows_result(control), result_from_log(OUTPUT))
+        with self.assertRaises(ValueError):
+            result_from_log(control)
+        for invalid in (OUTPUT, control.replace('Windows', 'macOS'), control.replace('Vulkan', 'Direct3D12'),
+                        control.replace('1,000,000', '100,000'), control.replace('Temporal', 'Off')):
+            with self.assertRaises(ValueError):
+                windows_result(invalid)
+
     def test_keeps_guest_rounding(self):
         result = verified_metrics(fixture(), OUTPUT, TIMING)
         self.assertEqual(result['score'], 2)
