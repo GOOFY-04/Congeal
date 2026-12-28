@@ -61,28 +61,11 @@ HEADER = 20 + 4*CONTEXT*CHUNKS
 ROWS = (CONTEXT//2 - 1)*CHUNKS
 
 
-class Capture:
-    """Copy one fixed virtual output from the exited guest into a new host file."""
-
-    def __init__(self, dest):
-        self.dest = dest
-
-    def started(self, vm):
-        check(FILE not in vm.extension.files, 'unexpected preexisting output')
-
-    def finished(self, vm, code):
-        check(code == 0, 'guest did not exit normally')
-        data = vm.extension.files.get(FILE)
-        check(data and len(data) <= 16 << 20 and data[:8] == b'_logits_', 'missing guest logits')
-        with self.dest.open('xb') as stream:
-            stream.write(data)
-        print('Saved KLD', hashlib.sha256(data).hexdigest(), flush=True)
-
-
 def launch(opts, mode):
     args = options(opts, mode, CLI)
-    cmd = [sys.executable, '-I', '-B', '-u', str(Path(__file__).resolve()), '_capture',
-           str(opts.out/(mode+'.kld')), *args, '-p', TEXT, '-ngl', '0' if mode == 'cpu' else '99',
+    args[1:1] = ['--export-data', FILE, str(opts.out/(mode+'.kld'))]
+    cmd = [sys.executable, '-I', '-B', '-u', str(ROOT/'congeal.py'), *args,
+           '-p', TEXT, '-ngl', '0' if mode == 'cpu' else '99',
            '-c', str(CONTEXT), '-b', str(CONTEXT), '-ub', str(CONTEXT), '-t', '1', '-fa', 'off',
            '--no-warmup', '--chunks', str(CHUNKS), '--kl-divergence-base', FILE]
     with (opts.out/(mode+'.log')).open('xb') as log:
@@ -117,10 +100,10 @@ def decode(data, vocab, estimate):
     return weights/sums
 
 
-def read_result(folder, mode, vocab):
+def read_result(folder, mode, vocab, metadata):
     path = folder/(mode+'.kld')
     log = (folder/(mode+'.log')).read_text(encoding='utf-8')
-    check(path.stat().st_size <= 16 << 20 and re.findall(r'Saved KLD ([a-f0-9]{64})', log) == [digest(path)]
+    check(path.stat().st_size <= 16 << 20 and metadata == dict(bytes=path.stat().st_size, sha256=digest(path))
           and f'saving all logits to {FILE}' in log
           and 'calculating perplexity over 2 chunks, n_ctx=32, batch_size=32, n_seq=1' in log,
           'incomplete or changed KLD run')
@@ -162,7 +145,7 @@ def main():
         p = process(report, hashes, backend, engine, mode, opts.model.name, trace_spec=spec.get(mode))
         identities.add((p['device'], report['nativeImportsSha256']))
         check(opts.gpu.casefold() in p['device'].casefold(), 'unexpected GPU')
-        runs[mode] = read_result(opts.out, mode, spec['vocab'])
+        runs[mode] = read_result(opts.out, mode, spec['vocab'], p['exportedData'])
     check(len(identities) == 1, 'controls use different devices or native imports')
     metrics = {mode: compare(runs['cpu'], runs[mode]) for mode in ('shared', 'simd')}
     print(json.dumps(dict(model=opts.model.name, vocabulary=spec['vocab'], positions=ROWS,
@@ -176,8 +159,4 @@ def main():
 
 
 if __name__ == '__main__':
-    if sys.argv[1:2] == ['_capture']:
-        sys.path.insert(0, str(ROOT/'pebble-lab/darwin'))
-        from runner import main as run
-        raise SystemExit(run(sys.argv[3:], observer=Capture(Path(sys.argv[2]))))
     main()
