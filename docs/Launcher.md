@@ -1498,6 +1498,19 @@ if ($LASTEXITCODE) { throw 'Vulkan presentation failed' }
 
 The verifier checks every frame's scene work, timing and successful Vulkan presentation call. Only sampled frames have pixel statistics and hashes. The stride can range from 1 to 128. For a standalone Windows test of presentation, resize, queue ordering and texture reuse, run `python tests/win32_swapchain.py --backend PATH_TO_DLL`.
 
+##### Compare the final image
+
+Add `-ReferenceImage` to a fresh `-Benchmark` run and again to `-VerifyOnly`. This requests the application's own 1920 × 1080 PNG via `-image`. The launcher keeps the guest file in memory and saves only that file as `reference.png` in the private results directory. It records the one extra presentation after timing separately. With the original manifest this path makes 316 requests for 244 sources, including the 22 additional MSL 3.0 requests used at export. The ordinary run still requires exactly 294 requests.
+
+For the Windows control, pass `--reference` to `tests/native_gravitymark.py` for both collection and verification. On a Mac use the same benchmark settings with `-metal` and `-image` pointing to a private PNG. Give two original PNGs to the comparison below. The script needs NumPy and Pillow.
+
+```powershell
+python -I -B tests/gravity_image.py target/control/reference.png target/guest/reference.png
+python -B tests/gravity_image_stats.py
+```
+
+The output contains both file hashes, 8-bit luma statistics and RGB channel clipping fractions. The mask removes the license, controls and result panel. Block averages use 40 × 40 pixels wholly inside the mask. Compare the block correlation before interpreting brightness. TAA history and moving objects vary with timing. This comparison covers the final camera and does not establish pixel equality across all animated views.
+
 ## Independent smoke test
 
 The event test signals a value above 32 bits, then submits a lower value on another queue and waits for the earlier value. The storage test independently checks the 1024 × 512 RGBA8Uint result with a 4096-byte pitch. This uses the same layout and storage mismatch observed in a 7.1.2 Path Tracer run.

@@ -29,6 +29,8 @@ try {
     Assert-GravityMarkFlag ($sent -notcontains '--msl23' -and $sent -notcontains '--capture-msl') 'Changed shader mode'
     Assert-GravityMarkFlag ($sent -notcontains '--native-pixel-stats' -and
         $sent -notcontains '--parallel-validation') 'Unexpected validation override'
+    & $scriptFile @base @exact -ReferenceImage
+    Assert-GravityMarkFlag ($probe.Sent -ccontains '--reference') 'Missing benchmark image'
     & $scriptFile @base @exact -NativePixelStats
     Assert-GravityMarkFlag ($probe.Sent -ccontains '--native-pixel-stats' -and
         $probe.Sent -notcontains '--parallel-validation') 'Missing synchronous validation'

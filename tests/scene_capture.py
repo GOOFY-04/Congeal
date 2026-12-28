@@ -169,6 +169,8 @@ class SceneEvidence(unittest.TestCase):
             else:
                 self.assertNotIn('--backend', cmd)
             self.assertEqual(cmd[cmd.index('--') + 1:], BENCHMARK_ARGV[1:])
+            opts.reference = True
+            self.assertEqual(command(opts, Path('run.json')), cmd + ['-image', '/tmp/congeal-reference.png'])
             self.assertEqual((args.command, args.program, args.entry),
                              ('run', opts.app, 'MacOS/GravityMark'))
             self.assertEqual((args.gpu, args.native_imports, args.msl23), ('4060', native, True))
@@ -219,6 +221,15 @@ class SceneEvidence(unittest.TestCase):
                       mslVersions={'1.2': 4, '3.0': 290}, versionFallbacks=0)
         with patch('metal_manifest.load', return_value=range(244)):
             check_shaders(opts, execution, worker)
+            export = dict(worker, mslVersions={'1.2': 4, '3.0': 312}, acceptedLibraries=316,
+                          mslRequests=316, manifestHits=316)
+            with self.assertRaises(ValueError):
+                check_shaders(opts, execution, export)
+            opts.reference = True
+            check_shaders(opts, execution, export)
+            with self.assertRaises(ValueError):
+                check_shaders(opts, execution, worker)
+            opts.reference = False
             for k, v in [('manifestHits', 293), ('manifestMisses', 1), ('versionFallbacks', 1),
                          ('diskCacheHits', 1), ('distinctSources', 243), ('acceptedLibraries', 293),
                          ('mslVersions', {'2.3': 290, '1.2': 4}), ('mslVersions', {'3.0': 290})]:
@@ -315,6 +326,14 @@ class SceneEvidence(unittest.TestCase):
             with self.assertRaises(PreviewClosed):
                 obs.present(dict(self.frame, presented=3), self.varied)
             self.assertEqual((preview.present.call_count, obs.window_frames), (2, 2))
+
+    def test_export_presents_are_outside_timing(self):
+        from general_graphics import total_presents
+        self.assertEqual(total_presents(dict(presented=30)), 30)
+        self.assertEqual(total_presents(dict(presented=30, exportPresents=1)), 31)
+        for value in (-1, True, 2.0):
+            with self.assertRaisesRegex(ValueError, 'post-benchmark'):
+                total_presents(dict(presented=30, exportPresents=value))
 
     def test_window_cancellation_fails_without_saving_a_score(self):
         import general_graphics as gg

@@ -24,6 +24,7 @@ param(
     [switch]$OverlapPresent,
     [switch]$Window,
     [switch]$Swapchain,
+    [switch]$ReferenceImage,
     [ValidateRange(1, 128)][int]$SampleEvery = 1,
     [switch]$HighQoS,
     [switch]$PreferPerformanceCores,
@@ -44,7 +45,7 @@ try {
     if ($SampleEvery -ne 1 -and !$Swapchain) { throw '-SampleEvery needs -Swapchain.' }
     $general = $Save -or $MetalManifest -or $ManifestSha256 -or $CaptureMsl -or $VerifyOnly -or
         $CheckPublished -or $NativeImports -or $NativePixelStats -or $ParallelValidation -or $HighQoS -or $PreferPerformanceCores -or $Engine -or
-        $Backend -or $NativeBridge -or $ProfileBlocks -or $ParallelReadback -or $OverlapPresent -or $Window -or
+        $Backend -or $NativeBridge -or $ProfileBlocks -or $ParallelReadback -or $OverlapPresent -or $Window -or $ReferenceImage -or
         $PSBoundParameters.ContainsKey('Gpu')
     if ($general) {
         if (!$Benchmark -or !$Save -or $RetryOptimization -or $PSBoundParameters.ContainsKey('SceneLimit')) {
@@ -78,6 +79,7 @@ try {
         if ($ParallelValidation) { $flags += '--parallel-validation' }
         if ($ParallelReadback) { $flags += '--parallel-readback' }
         if ($OverlapPresent) { $flags += '--overlap-present' }
+        if ($ReferenceImage) { $flags += '--reference' }
         if ($Window) { $flags += '--window' }
         if ($Swapchain) { $flags += @('--swapchain', '--sample-every', $SampleEvery) }
         if ($HighQoS) { $flags += '--high-qos' }

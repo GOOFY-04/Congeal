@@ -26,6 +26,7 @@ from bundle import Program  # noqa: E402
 
 SAMPLE_LIMIT = 7
 SAMPLE_GAP = 25
+REFERENCE = '/tmp/congeal-reference.png'
 
 
 def image_stats(image):
@@ -191,6 +192,9 @@ class Evidence:
         self.log = ProgressLog()
         self.data = {}
         self.times = None
+        self.reference = None
+        self.measured_presents = None
+        self.export_image = False
         self.capture = None
         self.scene = None
         self.samples = {}
@@ -235,6 +239,13 @@ class Evidence:
                     if key == 'finishCounters':
                         vm.encoder.finish_present()
                         self.drain()
+                        if self.export_image:
+                            # The application draws the results overlay after timing
+                            # ends. Never count its export pass as a benchmark frame.
+                            self.measured_presents = vm.encoder.presented
+                            vm.encoder.on_complete = vm.encoder.on_present = vm.encoder.present_gpu = None
+                            vm.encoder.overlap_present = False
+                            vm.encoder.readback_executor = None
                     self.data[key] = self.counters(vm.encoder)
 
         vm.stdout.on_write = observe
@@ -414,6 +425,9 @@ class Evidence:
         enc, cap = vm.encoder, self.capture
         check(vm is cap.vm and self.log == vm.stdout, 'inconsistent observation')
         self.times = vm.extension.files.get(TIMES)
+        self.reference = vm.extension.files.get(REFERENCE)
+        if self.measured_presents is not None:
+            self.data['exportPresents'] = vm.encoder.presented - self.measured_presents
         self.data.update(
             validationNanoseconds=self.observer_ns,
             exitCode=code, status='incomplete', elapsedSeconds=round(time.monotonic()-self.log.start, 3),
@@ -425,7 +439,7 @@ class Evidence:
             creatingAsteroids=b'Creating 1,000,000 Asteroids' in self.log,
             updatingScene=b'Updating Scene' in self.log, milestones=self.log.times,
             deferredLight=deferred_light_status(vm.compilations),
-            pipelineFailures=len(vm.pipeline_failures), presented=enc.presented,
+            pipelineFailures=len(vm.pipeline_failures), presented=self.measured_presents or enc.presented,
             scenePresentations=cap.candidates, lastLoadingBgraSha256=cap.loading_hash,
         )
         # Do not retain the emulated process after the launcher closes it.
@@ -467,10 +481,12 @@ def check_shaders(opts, execution, worker):
               and worker['versionFallbacks'] == worker['mslVersions'].get('2.3', 0) > 0,
               'expected explicit MSL 2.3 compatibility mode')
         return
+    # The application issues 22 additional MSL 3.0 requests while exporting its final frame.
+    msl30 = 312 if getattr(opts, 'reference', False) else 290
     check(execution.get('metalManifestSha256') == flags[-1] and not worker['versionFallbacks']
           and worker['manifestHits'] == worker['acceptedLibraries'] == worker['mslRequests']
           and worker['manifestMisses'] == worker['diskCacheHits'] == 0
-          and worker['mslVersions'] == {'1.2': 4, '3.0': 290}
+          and worker['mslVersions'] == {'1.2': 4, '3.0': msl30}
           and sum(worker['mslVersions'].values()) == worker['mslRequests'],
           'wrong Metal language or manifest coverage')
     from metal_manifest import load
@@ -489,13 +505,26 @@ def command(opts, report):
             *(['--prefer-performance-cores'] if opts.prefer_performance_cores else []),
             *(['--profile-blocks'] if opts.profile_blocks else []),
             *(['--backend', str(opts.backend.resolve())] if opts.backend else []),
-            '--report', str(report), str(opts.app), '--', *BENCHMARK_ARGV[1:]]
+            '--report', str(report), str(opts.app), '--', *BENCHMARK_ARGV[1:],
+            *(['-image', REFERENCE] if getattr(opts, 'reference', False) else [])]
+
+
+def total_presents(summary):
+    extra = summary.get('exportPresents', 0)
+    check(type(extra) is int and extra >= 0, 'invalid post-benchmark presentation count')
+    return summary['presented'] + extra
 
 
 def verify_saved(opts):
     """Recheck file identities, frame timing, workload shape and the captured scene."""
     dest = opts.save
     summary = json.loads((dest/'summary.json').read_bytes())
+    check(('exportPresents' in summary) == ('referenceSha256' in summary) == getattr(opts, 'reference', False),
+          'inconsistent export evidence')
+    if 'referenceSha256' in summary:
+        check(summary['exportPresents'] == 1, 'expected one extra presentation for image export')
+        check(hashlib.sha256((dest/'reference.png').read_bytes()).hexdigest() == summary['referenceSha256'],
+              'changed application image')
     execution = json.loads((dest/'execution.json').read_bytes())
     check(summary['status'] == 'benchmark-finished' and execution['status'] == 'guest-exited'
           and execution['exitCode'] == 0 and execution['backend'] == 'Vulkan'
@@ -519,7 +548,7 @@ def verify_saved(opts):
           and ('blockProfile' in worker) == opts.profile_blocks, 'CPU profile or preference mismatch')
     check(worker['arm64Sha256'] == hashlib.sha256(image.raw).hexdigest()
           and worker['linkedSha256'] == [EXPECTED['MacOS/libTellusim_arm64.dylib']]
-          and worker['presents'] == summary['presented'] and worker['exitCode'] == 0
+          and worker['presents'] == total_presents(summary) and worker['exitCode'] == 0
           and worker['nativeImports'] is opts.native_imports and worker['enteredMain']
           and worker['acceptedLibraries'] == worker['mslRequests'] > 0
           and worker['pipelineFailures'] == 0 and worker['computePipelines'] and worker['textureViews'],
@@ -628,6 +657,7 @@ def run(opts):
                         overlap_present=getattr(opts, 'overlap_present', False),
                         window=getattr(opts, 'window', False), swapchain=getattr(opts, 'swapchain', False),
                         sample_every=getattr(opts, 'sample_every', 1))
+    observer.export_image = getattr(opts, 'reference', False)
     with tempfile.TemporaryDirectory() as temp:
         report = Path(temp)/'run.json'
         try:
@@ -637,6 +667,8 @@ def run(opts):
         check(report.is_file(), 'launcher did not produce an execution report')
         execution = json.loads(report.read_bytes())
     (dest/'execution.json').write_text(json.dumps(execution, indent=2)+'\n', encoding='utf-8')
+    if getattr(opts, 'reference', False) and observer.reference:
+        (dest/'reference.png').write_bytes(observer.reference)
     if observer.window and execution.get('stop', {}).get('kind') == 'PreviewClosed':
         raise ValueError('Window closed before completion. No benchmark score recorded.')
     if opts.backend:
@@ -649,7 +681,7 @@ def run(opts):
     check(worker['nativeImports'] is opts.native_imports and worker['architecture'] == 'arm64'
           and worker['linkedSha256'] == [EXPECTED['MacOS/libTellusim_arm64.dylib']]
           and worker['device'] and worker['enteredMain'] and worker['draws'] and worker['dispatches']
-          and worker['computePipelines'] and worker['presents'] == observer.data['presented']
+          and worker['computePipelines'] and worker['presents'] == total_presents(observer.data)
           and worker['acceptedLibraries'] == worker['mslRequests'] > 0
           and not worker['pipelineFailures'], 'wrong guest or pipeline')
     check_shaders(opts, execution, worker)
@@ -660,6 +692,12 @@ def run(opts):
     chosen = data['scenePresentations'][data['sceneOrdinal']-1]
     check(hashlib.sha256(observer.scene).hexdigest() == chosen['bgraSha256'], 'scene digest mismatch')
     from PIL import Image
+    if getattr(opts, 'reference', False):
+        check(observer.reference, 'missing application image')
+        with Image.open(dest/'reference.png') as ref:
+            check(ref.format == 'PNG' and ref.size == (1920, 1080), 'unexpected application image')
+            ref.verify()
+        data['referenceSha256'] = hashlib.sha256(observer.reference).hexdigest()
     data['frameSamples'] = []
     for ordinal, raw in observer.samples.items():
         frame = Image.frombytes('RGBA', (1920, 1080), raw, 'raw', 'BGRA')
@@ -678,6 +716,7 @@ if __name__ == '__main__':
     parser.add_argument('--app', type=Path, default=OUT/'GravityMark Installer/GravityMark_1.89.app')
     parser.add_argument('--save', type=Path, required=True)
     parser.add_argument('--gpu', default='4060')
+    parser.add_argument('--reference', action='store_true', help='save the original benchmark image from -image')
     parser.add_argument('--window', action='store_true', help='show each benchmark scene in a Win32 window')
     parser.add_argument('--swapchain', action='store_true', help='present on the Metal device with Vulkan WSI')
     parser.add_argument('--sample-every', type=int, default=1, help='read back the first two scenes and every Nth interval')

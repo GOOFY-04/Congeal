@@ -26,7 +26,7 @@ def inventory(path):
         return {k: hashlib.sha256(files.read(k)).digest() for k in sorted(files.namelist())}
 
 
-def verify(folder, exe, device=DEVICE):
+def verify(folder, exe, device=DEVICE, reference=False):
     run = json.loads((folder/'run.json').read_bytes())
     check(run['status'] == 0 and run['options'] == ARGS and
           run['exeSha256'] == hashlib.sha256(exe.read_bytes()).hexdigest(), 'unexpected native command')
@@ -40,6 +40,14 @@ def verify(folder, exe, device=DEVICE):
           abs(metrics['benchmarkSeconds'] - timing['measuredSpan']) <= .1 and
           abs(metrics['fps'] - timing['intervals']/timing['measuredSpan']) <= .051,
           'unexpected native workload or timing')
+    check(('referenceSha256' in run) == reference, 'unexpected image export mode')
+    if reference:
+        from gravity_image import load_rgb
+        path = folder/'reference.png'
+        check(hashlib.sha256(path.read_bytes()).hexdigest() == run['referenceSha256'],
+              'changed application image')
+        load_rgb(path)
+        metrics['referenceSha256'] = run['referenceSha256']
     return dict(**metrics, timesSha256=hashlib.sha256(raw).hexdigest(), **frame_pacing(raw))
 
 
@@ -50,6 +58,7 @@ def main():
     parser.add_argument('--save', type=Path, required=True, help='private output directory')
     parser.add_argument('--device', default=DEVICE)
     parser.add_argument('--verify-only', action='store_true')
+    parser.add_argument('--reference', action='store_true', help='also export the application benchmark image')
     opts = parser.parse_args()
     exe = (opts.install/'bin/GravityMark.exe').resolve(strict=True)
     folder = opts.save.resolve()
@@ -58,12 +67,16 @@ def main():
         check(not any(p.suffix.lower() == '.app' for p in [folder, *folder.parents]), 'choose a private directory')
         folder.mkdir(parents=True)
         digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+        image = folder/'reference.png'
+        export = ['-image', str(image)] if opts.reference else []
         with (folder/'stdout.txt').open('xb') as out, (folder/'stderr.txt').open('xb') as err:
-            result = subprocess.run([str(exe), *ARGS, str(folder/'times.txt')], cwd=exe.parent,
+            result = subprocess.run([str(exe), *ARGS, str(folder/'times.txt'), *export], cwd=exe.parent,
                                     stdin=subprocess.DEVNULL, stdout=out, stderr=err)
-        (folder/'run.json').write_text(json.dumps(dict(status=result.returncode, options=ARGS,
-                                                      exeSha256=digest)), encoding='utf-8')
-    print('PASS Windows Vulkan', json.dumps(verify(folder, exe, opts.device)))
+        record = dict(status=result.returncode, options=ARGS, exeSha256=digest)
+        if opts.reference and image.is_file():
+            record['referenceSha256'] = hashlib.sha256(image.read_bytes()).hexdigest()
+        (folder/'run.json').write_text(json.dumps(record), encoding='utf-8')
+    print('PASS Windows Vulkan', json.dumps(verify(folder, exe, opts.device, opts.reference)))
 
 
 if __name__ == '__main__':
