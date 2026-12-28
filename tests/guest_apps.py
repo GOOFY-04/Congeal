@@ -97,6 +97,29 @@ class AppLaunchTests(unittest.TestCase):
         self.assertEqual(calls, [None, b'frame', 'stop'])
         self.assertTrue(vm.extension.threads.present_limit_reached)
 
+    def test_volatile_defaults_use_arm_float_and_double_registers(self):
+        from appkit import AppKit
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace = {}, [], []
+        kit = vm.kit = AppKit(vm)
+        fs = Foundation.__new__(Foundation)
+        fs.vm, fs.registered_defaults, fs.defaults, fs.db = vm, {}, 0, None
+        vm.cls = vm.objc.cls
+        defaults = fs.message(vm.cls('NSUserDefaults'), 'standardUserDefaults')
+        key = kit.nsstring('volume')
+        kit._return_float(0.625)
+        self.assertEqual(fs.message(defaults, 'setFloat:forKey:', key), 0)
+        kit._return_doubles(0.)
+        self.assertEqual(fs.message(defaults, 'doubleForKey:', key), 0)
+        self.assertEqual(kit._doubles(1)[0], 0.625)
+        kit._return_doubles(-32.25)
+        self.assertEqual(fs.message(defaults, 'setDouble:forKey:', key), 0)
+        self.assertEqual(fs.message(defaults, 'floatForKey:', key), 0)
+        self.assertEqual(kit._float(), -32.25)
+        self.assertEqual(fs.message(defaults, 'removeObjectForKey:', key), 0)
+        fs.message(defaults, 'floatForKey:', key)
+        self.assertEqual(kit._float(), 0.)
+
     def test_keyboard_uses_utf16_units_and_event_timestamp_is_stable(self):
         from appkit import AppKit
         vm = self.vm

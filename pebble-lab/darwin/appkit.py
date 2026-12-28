@@ -261,13 +261,21 @@ class AppKit:
         self.owned_dictionaries.add(result)
         return result
 
+    def _float(self):
+        from unicorn.arm64_const import UC_ARM64_REG_S0 as S0
+        return struct.unpack('<f', struct.pack('<I', self.vm.uc.reg_read(S0)))[0]
+
+    def _return_float(self, number):
+        from unicorn.arm64_const import UC_ARM64_REG_S0 as S0
+        self.vm.uc.reg_write(S0, struct.unpack('<I', struct.pack('<f', number))[0])
+        return 0
+
     def _number(self, op, value):
         if op in ('numberWithFloat:', 'numberWithDouble:'):
             if op == 'numberWithDouble:':
                 number = self._doubles(1)[0]
             else:
-                from unicorn.arm64_const import UC_ARM64_REG_S0
-                number = struct.unpack('<f', struct.pack('<I', self.vm.uc.reg_read(UC_ARM64_REG_S0)))[0]
+                number = self._float()
         elif op == 'numberWithBool:':
             number = bool(value & 0xff)
         else:
@@ -1207,6 +1215,7 @@ class AppKit:
                 if enc not in self.number_types:
                     self.number_types[enc] = self.vm.bytes(enc.encode() + bytes(1))
                 return self.number_types[enc]
+            if op=='floatValue':return self._return_float(float(v))
             if op=='doubleValue':return self._return_doubles(float(v))
             if op in ('integerValue','longLongValue','intValue','longValue'):return int(v)
             if op in ('unsignedIntegerValue', 'unsignedLongValue', 'unsignedLongLongValue'):

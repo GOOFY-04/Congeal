@@ -902,6 +902,49 @@ class SchedulerTests(unittest.TestCase):
         self.assertTrue(sched.threads[2].detached)
         self.assertEqual(sched.call('pthread_join', 2, 0, 0, 0), 22)
 
+    def test_pthread_destructors_run_before_join_on_the_exiting_stack(self):
+        for timed in (False, True):
+            vm = SchedulerGuest(timed)
+            vm.worker(64, 6)
+            # A destructor is called with the slot value (address of LEFT).
+            vm.code(256, 0x528000e1, 0xb9000001, 0xd65f03c0)
+            sched = vm.scheduler
+            worker = sched.threads[2]
+            sched.tls_keys = {256: CODE+256, 257: 0}
+            worker.specific = {256: LEFT, 257: RIGHT}
+            vm.uc.reg_write_batch([(X0, 2), (X0+1, RIGHT), (LR, RETURN)])
+            sched.run(vm.stubs['_pthread_join'], RETURN, 1_000_000)
+            self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(RIGHT, 8))[0], 13)
+            self.assertEqual(struct.unpack('<I', vm.uc.mem_read(LEFT, 4))[0], 7)
+            self.assertFalse(worker.specific)
+            self.assertTrue(worker.exited and worker.joined)
+
+    def test_repopulated_keys_get_four_passes_and_deleted_keys_get_none(self):
+        sched = SchedulerGuest().scheduler
+        worker = sched.main
+        sched.tls_keys = {256: CODE+64, 257: CODE+128}
+        worker.specific = {256: LEFT, 257: RIGHT}
+        for _ in range(4):
+            self.assertEqual(sched._cleanup_thread(worker), (CODE+64, LEFT))
+            self.assertNotIn(256, worker.specific)
+            if 257 in sched.tls_keys:
+                self.assertEqual(sched.call('pthread_key_delete', 257, 0, 0, 0), 0)
+            self.assertEqual(sched.call('pthread_setspecific', 256, LEFT, 0, 0), 0)
+        self.assertIsNone(sched._cleanup_thread(worker))
+
+    def test_published_keys_cleared_before_destructor(self):
+        vm = SchedulerGuest()
+        sched = vm.scheduler
+        sched.publish_tsd = True
+        worker = sched.main
+        worker.tsd = LEFT-8*256
+        vm.abi.get = lambda addr: struct.unpack('<Q', vm.uc.mem_read(addr, 8))[0]
+        sched.tls_keys = {256: CODE+64}
+        vm.abi.put(LEFT, 'Q', RIGHT)
+        self.assertEqual(sched._cleanup_thread(worker), (CODE+64, RIGHT))
+        self.assertEqual(vm.abi.get(LEFT), 0)
+        self.assertIsNone(sched._cleanup_thread(worker))
+
     def test_thread_local_destructors_run_in_reverse_and_preserve_return(self):
         for timed in (False, True):
             vm = SchedulerGuest(timed)

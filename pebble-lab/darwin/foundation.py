@@ -589,6 +589,20 @@ class Foundation:
                         return NotImplemented
                     self.registered_defaults[key] = vm.objects[ptr][1]
                 return 0
+            if op in ('setFloat:forKey:', 'setDouble:forKey:'):
+                # The FP parameter uses S0/D0, so the key is in X2.
+                key = vm.handle(a, 'NSString')
+                values[key] = vm.kit._float() if op == 'setFloat:forKey:' else self._double()
+                return 0
+            if op in ('floatForKey:', 'doubleForKey:'):
+                key = vm.handle(a, 'NSString')
+                try:
+                    number = float(values.get(key, self.registered_defaults.get(key, 0)))
+                except (ValueError, OverflowError):
+                    number = 0.
+                if op == 'floatForKey:':
+                    return vm.kit._return_float(number)
+                return vm.kit._return_doubles(number)
             if op in ('objectForKey:', 'valueForKey:', 'stringForKey:', 'boolForKey:', 'integerForKey:'):
                 key = vm.handle(a, 'NSString')
                 value = values.get(key, self.registered_defaults.get(key))

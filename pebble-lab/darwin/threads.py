@@ -50,6 +50,8 @@ class Thread:
     local_blocks: dict = field(default_factory=dict)
     tlv_destructors: list = field(default_factory=list)
     finishing: bool = False
+    cleanup_round: int = 0
+    cleanup_key: int = 256
     once_stack: list = field(default_factory=list)
     image_callbacks: list = field(default_factory=list)
     comparisons: list = field(default_factory=list)
@@ -248,6 +250,34 @@ class Threads:
         if out:
             self.vm.abi.put(out, 'Q', worker.result)
         worker.joined = True
+
+    def _cleanup_thread(self, t):
+        """Pick one cleanup callback to run on the original guest stack."""
+        if t.tlv_destructors:
+            return t.tlv_destructors.pop()
+        if t.service_queue is not None:
+            return None  # reusable work-queue thread
+        # A pthread key must be cleared before invoking its destructor.
+        # A destructor may yield, delete keys or repopulate an earlier key.
+        while t.cleanup_round < 4:
+            for key in sorted(self.tls_keys):
+                if key < t.cleanup_key:
+                    continue
+                if self.publish_tsd and t.tsd:
+                    addr = t.tsd + key*8
+                    value = self.vm.abi.get(addr)
+                    if value:
+                        self.vm.abi.put(addr, 'Q', 0)
+                else:
+                    value = t.specific.pop(key, 0)
+                if value and self.tls_keys[key]:
+                    t.cleanup_key = key+1
+                    return self.tls_keys[key], value
+            if t.cleanup_key == 256:
+                break
+            t.cleanup_key = 256
+            t.cleanup_round += 1
+        return None
 
     def _reap(self, worker):
         if worker.service_queue is not None:
@@ -811,12 +841,10 @@ class Threads:
                 if self.vm.timed_slices and end < deadline:
                     continue
                 raise RuntimeError('guest execution timeout')
-            if t.exited and t.tlv_destructors:
-                # Run on the exiting thread, with its own TLS and stack. A
-                # destructor may yield or register another destructor.
+            if t.exited and (callback := self._cleanup_thread(t)):
                 t.exited = False
                 t.finishing = True
-                pc, arg = t.tlv_destructors.pop()
+                pc, arg = callback
                 uc.reg_write(X0, arg)
                 uc.reg_write(LR, stop)
                 continue
