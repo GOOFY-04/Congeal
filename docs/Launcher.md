@@ -1514,6 +1514,21 @@ python -B tests/gravity_image_stats.py
 
 The output contains both file hashes, 8-bit luma statistics and RGB channel clipping fractions. The mask removes the license, controls and result panel. Block averages use 40 × 40 pixels wholly inside the mask. Compare the block correlation before interpreting brightness. TAA history and moving objects vary with timing. This comparison covers the final camera and does not establish pixel equality across all animated views.
 
+The Apple M3 ran the same signed ARM64 executable and 1.89 resources for all six benchmark segments. It scored 2,280 at 13.6 FPS in 167.2 s. In the exported view, masked P99 was 246.78 on native Metal, 246.78 on native Windows Vulkan and 246.48 through Congeal. The share at or above 249.5 was 0.192%, 0.166% and 0.160% respectively. All three had zero pixels at or above 254.5 in weighted luma. Individual channels can still saturate. The evidence did not justify changing global exposure. See the [image comparison tables](../GRAVITYMARK.md#原生画面对照).
+
+For additional motion checks, use the Vulkan SDK screenshot layer for a separate Windows control run. Set the following environment variables only in the shell used for this test. This records application images and can change frame times. Keep the captures private.
+
+```powershell
+$dir = New-Item -ItemType Directory -Path target/native-samples
+$env:VK_INSTANCE_LAYERS = 'VK_LAYER_LUNARG_screenshot'
+$env:VK_SCREENSHOT_DIR = $dir.FullName + '/'
+$env:VK_SCREENSHOT_FRAMES = '0,1,2,3,' + ((20..216 | ForEach-Object { $_ * 40 }) -join ',')
+python -I -B tests/native_gravitymark.py --app GravityMark_1.89.app --save target/motion-control
+python -I -B tests/gravity_motion.py target/native-samples target/guest
+```
+
+The command matches interior block patterns and retains both the best and next-best correlations. A low correlation or a close tie limits the value of a direct brightness comparison. Native frame numbers include loading. The [motion checks](../GRAVITYMARK.md#动态镜头补充检查) compare six frames from each swapchain run with a sample of 198 native frames.
+
 ## Independent smoke test
 
 The event test signals a value above 32 bits, then submits a lower value on another queue and waits for the earlier value. The storage test independently checks the 1024 × 512 RGBA8Uint result with a 4096-byte pitch. This uses the same layout and storage mismatch observed in a 7.1.2 Path Tracer run.

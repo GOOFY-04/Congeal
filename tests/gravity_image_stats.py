@@ -10,6 +10,16 @@ from gravity_image import compare, load_rgb, regions
 
 
 class BenchmarkImages(unittest.TestCase):
+    def test_motion_matching_independent_of_brightness_and_overlay(self):
+        from gravity_motion import features
+        a = np.zeros((1080, 1920, 3), dtype=np.float32)
+        a[500:] = 100
+        b = a * 1.5 + 20
+        b[:72] = b[:, :96] = 255
+        self.assertAlmostEqual(float(features(a) @ features(b)), 1, places=6)
+        self.assertAlmostEqual(float(features(a) @ features(100-a)), -1, places=6)
+        self.assertFalse(features(np.zeros_like(a)).any())
+
     def test_overlay_is_excluded_and_unsigned_subtraction_is_signed(self):
         base = np.zeros((1080, 1920, 3), np.uint8)
         base[300:600, :, :] = 255
