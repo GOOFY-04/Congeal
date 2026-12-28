@@ -964,6 +964,23 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(vm.uc.reg_read(LR), RETURN)
         self.assertFalse(vm.scheduler.current.image_callbacks)
 
+    def test_worker_slots_retain_stack_and_identity_limits(self):
+        vm = SchedulerGuest()
+        sched = vm.scheduler
+        self.assertIsNone(sched.start(CODE, 0, size=0))
+        self.assertIsNone(sched.start(CODE, 0, size=(8 << 20) + 16384))
+        saved = sched.main.size
+        sched.main.size = (512 << 20) - 16384
+        self.assertIsNone(sched.start(CODE, 0, size=32768))
+        self.assertEqual(sched.start(CODE, 0, size=16384).ident, 2)
+        sched.main.size = saved
+        for ident in range(3, 129):
+            worker = sched.start(CODE + 64, ident, size=16384)
+            self.assertEqual(worker.ident, ident)
+            self.assertLess(worker.stack + worker.size, 0x400000000)
+        self.assertIsNone(sched.start(CODE, 0, size=16384))
+        self.assertEqual(len(sched.threads), 128)
+
     def test_thread_attributes_and_disposition_are_copied(self):
         vm = SchedulerGuest()
         sched = vm.scheduler

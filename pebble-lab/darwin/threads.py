@@ -293,8 +293,11 @@ class Threads:
 
     def start(self, pc, arg, size=512 << 10, service_queue=None):
         ident = len(self.threads) + 1
-        # Keep all worker stacks below 0x351000000 and the import arena.
-        if ident > 64:
+        # Keep pthread identities stable through join, even when Mono retires
+        # and recreates workers. At most 128 slots end below the import arena
+        # at 0x400000000. Retain the previous aggregate 64 x 8 MiB stack cap.
+        if (ident > 128 or not 0 < size <= 8 << 20
+                or size + sum(t.size for t in self.threads.values()) > 512 << 20):
             return None
         base = 0x310000000 + ident * 0x1000000
         self.vm.uc.mem_map(base, size, 3)
