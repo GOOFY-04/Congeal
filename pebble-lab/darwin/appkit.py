@@ -851,6 +851,8 @@ class AppKit:
                                   if item[0] != a or (key and item[2] != key) or (source and item[3] != source)]
                 return 0
         if kind == 'NSEvent':
+            if op == 'timestamp' and 'timestamp' in v:
+                return self._return_doubles(v['timestamp'])
             if op == 'window':
                 window = v.get('window', 0)
                 return window if window in self.vm.objects else 0
@@ -1053,6 +1055,11 @@ class AppKit:
                 return p
             if op == 'length':
                 return len(v.encode('utf-16le')) // 2
+            if op == 'characterAtIndex:':
+                # NSString indexes UTF-16 code units even on a 64-bit guest.
+                data = v.encode('utf-16le')
+                require(0 <= a < len(data)//2, 'character index out of range')
+                return int.from_bytes(data[2*a:2*a+2], 'little')
             if op in ('rangeOfString:', 'rangeOfString:options:'):
                 flags = 0 if op == 'rangeOfString:' else b
                 require(not flags & ~15, 'unsupported string search options')

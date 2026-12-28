@@ -1,5 +1,6 @@
 """Bounded MTKView delegate dispatch for the general launcher."""
 import time
+import clocks
 from image import require
 
 # AppKit NSEventType values. Window events carry drawable pixels measured
@@ -117,6 +118,7 @@ class FrameLoop:
             self.ignored += 1
             return
         pool = vm.service('objc_autoreleasePoolPush', *([0]*8))
+        state['timestamp'] = clocks.uptime_ns() / 1e9
         event = vm.obj('NSEvent', state, True)
         self._send(op, event, receiver=target)
         vm.service('objc_autoreleasePoolPop', pool, *([0]*7))

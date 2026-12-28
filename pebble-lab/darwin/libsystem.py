@@ -19,6 +19,7 @@ import posix_abi
 import dyld_images
 import directories
 import corefoundation
+from memory_file import MemoryFile, open_memory, MODES, MAX_SIZE, CLOEXEC, APPEND
 from unicorn.arm64_const import (
     UC_ARM64_REG_SP as SP,
     UC_ARM64_REG_X19 as X19,
@@ -166,7 +167,7 @@ class LibSystem:
         objc_unsafeClaimAutoreleasedReturnValue objc_opt_new objc_alloc_init objc_opt_respondsToSelector
         stat lstat mkdir chdir fopen fopen$DARWIN_EXTSN fclose fread fwrite fseek ftell fseeko ftello rewind
         _availability_version_check __assert_rtn
-        feof ferror fputs fputc fflush remove rename
+        feof ferror fputs fputc fflush remove rename unlink fsync ftruncate
         vsnprintf snprintf snprintf_l vsnprintf_l sprintf __sprintf_chk fprintf NSLog
         localtime localtime_r gmtime gmtime_r strftime strftime_l mktime sysctl sysctlbyname popen system strerror strerror_r
         pthread_jit_write_protect_np sys_icache_invalidate
@@ -900,15 +901,19 @@ class LibSystem:
             if path in self.dirs and not (b & ~0x1100000):  # O_DIRECTORY | O_CLOEXEC
                 return directories.open_fd(self, path)
             device = path in ('/dev/urandom', '/dev/random', '/dev/null', '/dev/zero')
-            if not device and path not in self.readonly:
-                return self.fail(2)
-            if b & ~0x1000000:
-                return self.fail(13)
             fd = directories.next_fd(self)
             if fd is None:
                 return self.fail(24)
-            self.fds[fd] = CharacterInput(path) if device else self.readonly[path].open('rb')
-            self.fd_flags[fd] = int(bool(b & 0x1000000))
+            if device or path in self.readonly:
+                if b & ~CLOEXEC:
+                    return self.fail(13)
+                stream = CharacterInput(path) if device else self.readonly[path].open('rb')
+            else:
+                stream = open_memory(self, path, b)
+                if stream is None:
+                    return -1
+            self.fds[fd] = stream
+            self.fd_flags[fd] = int(bool(b & CLOEXEC))
             return fd
         if name == 'pipe':
             if not a:
@@ -931,6 +936,15 @@ class LibSystem:
                 size, err = vm.syscall(4, a, b, c, d, e, f, g, h)
                 return self.fail(err) if err else size
             stream = self.fds.get(a)
+            if isinstance(stream, MemoryFile):
+                if not stream.writable():
+                    return self.fail(9)
+                if not c:
+                    return 0
+                start = len(stream.data) if stream.flags & APPEND else stream.tell()
+                if start+c > MAX_SIZE:
+                    return self.fail(27)
+                return stream.write(read(b, c))
             if not isinstance(stream, PipeEnd) or not stream.writer:
                 return self.fail(9)
             if not c:
@@ -943,6 +957,17 @@ class LibSystem:
             stream.buffer.extend(read(b, n))
             stream.peer.deliver(self)
             return n
+        if name in ('fsync', 'ftruncate'):
+            stream = self.fds.get(a)
+            if not isinstance(stream, MemoryFile) or not stream.writable():
+                return self.fail(9)
+            if name == 'ftruncate':
+                if b >= 1 << 63:
+                    return self.fail(22)
+                if b > MAX_SIZE:
+                    return self.fail(27)
+                stream.truncate(b)
+            return 0
         if name == 'close':
             if a in self.dir_fds:
                 if any(cur.fd == a for cur in self.dir_streams.values()):
@@ -968,6 +993,8 @@ class LibSystem:
                 return self.fail(9)
             require(c <= 64 << 20, 'oversized read')
             stream = self.fds[a]
+            if isinstance(stream, MemoryFile) and not stream.readable():
+                return self.fail(9)
             if isinstance(stream, PipeEnd):
                 if stream.writer:
                     return self.fail(9)
@@ -988,12 +1015,19 @@ class LibSystem:
         if name == 'fdopen':
             if a not in self.fds or isinstance(self.fds[a], PipeEnd):
                 return self.fail(9, 0)
-            if text(b) not in ('r', 'rb'):
-                return self.fail(13, 0)
-            if a in self.stream_fds.values():
+            mode = text(b).replace('b', '')
+            if mode not in MODES or a in self.stream_fds.values():
                 return self.fail(22, 0)
+            stream = self.fds[a]
+            if mode != 'r' and not (isinstance(stream, MemoryFile) and stream.writable()):
+                return self.fail(13, 0)
+            if isinstance(stream, MemoryFile):
+                if (mode.startswith('r') or '+' in mode) and not stream.readable():
+                    return self.fail(9, 0)
+                if mode.startswith('a'):
+                    stream.flags |= APPEND
             handle = vm.alloc(160)
-            self.streams[handle] = [self.fds[a], False, '', False]
+            self.streams[handle] = [stream, mode != 'r', '', False]
             self.stream_fds[handle] = a
             return handle
         if name == 'pthread_jit_write_protect_np':
@@ -1096,6 +1130,9 @@ class LibSystem:
                 return self.fail(12)
             if d != 0x1002 and e not in self.fds:
                 return self.fail(9)
+            if d != 0x1002 and isinstance(self.fds[e], MemoryFile):
+                if not self.fds[e].readable() or (d == 1 and c & 2):
+                    return self.fail(13)
             if d != 0x1002 and isinstance(self.fds[e], CharacterInput):
                 if self.fds[e].path != '/dev/zero':
                     return self.fail(19)
@@ -1196,7 +1233,7 @@ class LibSystem:
             if b:
                 write(a, raw[: b - 1] + b'\0')
             return len(raw)
-        if name in ('stat', 'lstat', 'mkdir', 'chdir', 'fopen', 'fopen$DARWIN_EXTSN', 'remove', 'rename'):
+        if name in ('stat', 'lstat', 'mkdir', 'chdir', 'fopen', 'fopen$DARWIN_EXTSN', 'remove', 'unlink', 'rename'):
             path = self.path(a)
             isdir = path in self.dirs
             exists = isdir or path in self.files or path in self.readonly
@@ -1218,16 +1255,22 @@ class LibSystem:
                     return self.fail(2)
                 self.cwd = path
                 return 0
-            if name in ('remove', 'rename'):
+            if name in ('remove', 'unlink', 'rename'):
                 if path not in self.files:
                     return self.fail(2)
                 if name == 'rename':
                     dest = self.path(b)
-                    if not dest.startswith(('/Users/guest/', '/tmp/')):
+                    if dest in self.readonly or not dest.startswith((self.env['HOME']+'/', '/tmp/')):
                         return self.fail(13)
+                    if dest in self.dirs:
+                        return self.fail(21)
+                    if posixpath.dirname(dest) not in self.dirs:
+                        return self.fail(2)
                     self.files[dest] = self.files.pop(path)
+                    self.inodes[dest] = self.inodes.pop(path, len(self.inodes)+2)
                 else:
                     del self.files[path]
+                    self.inodes.pop(path, None)
                 return 0
             mode = text(b).replace('b', '')
             require(mode in ('r', 'w', 'a', 'r+', 'w+', 'a+'), 'file mode ' + mode)
@@ -1238,29 +1281,25 @@ class LibSystem:
             if path in self.readonly:
                 stream = self.readonly[path].open('rb')
             else:
-                if mode.startswith('w') or path not in self.files:
-                    self.files[path] = b''
-                stream = io.BytesIO(b'' if mode.startswith('w') else self.files.get(path, b''))
+                stream = open_memory(self, path, MODES[mode])
+                if stream is None:
+                    return 0
                 if mode.startswith('a'):
                     stream.seek(0, 2)
             handle = vm.alloc(160)
             self.streams[handle] = [stream, mode != 'r', path, False]
             return handle
         if name == 'fflush':
-            for ptr, (stream, writable, path, _) in self.streams.items():
-                if writable and a in (0, ptr):
-                    self.files[path] = stream.getvalue()
+            # In-memory descriptor and stream writes are immediately visible.
             return 0
         if name == 'fclose':
             if a not in self.streams:
                 return self.fail(9)
-            stream, writable, path, _ = self.streams.pop(a)
+            stream = self.streams.pop(a)[0]
             if a in self.stream_fds:
                 fd = self.stream_fds.pop(a)
                 self.fd_flags.pop(fd, None)
                 self.fds.pop(fd)
-            if writable:
-                self.files[path] = stream.getvalue()
             stream.close()
             return 0
         if name in ('ftell', 'ftello'):
@@ -1283,9 +1322,19 @@ class LibSystem:
                 return 0
             require(b * c <= 64 << 20, 'oversized stream transfer')
             if name == 'fwrite':
+                stream = self.stream(d)
+                if isinstance(stream, MemoryFile):
+                    if not self.streams[d][1]:
+                        return self.fail(9, 0)
+                    start = len(stream.data) if stream.flags & APPEND else stream.tell()
+                    if start + b*c > MAX_SIZE:
+                        return self.fail(27, 0)
                 self.put_bytes(d, bytes(read(a, b * c)))
                 return c
-            raw = self.stream(d).read(b * c)
+            stream = self.stream(d)
+            if isinstance(stream, MemoryFile) and not stream.readable():
+                return self.fail(9, 0)
+            raw = stream.read(b * c)
             if raw:
                 write(a, raw)
             if len(raw) < b * c:

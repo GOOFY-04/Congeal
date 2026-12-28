@@ -97,6 +97,22 @@ class AppLaunchTests(unittest.TestCase):
         self.assertEqual(calls, [None, b'frame', 'stop'])
         self.assertTrue(vm.extension.threads.present_limit_reached)
 
+    def test_keyboard_uses_utf16_units_and_event_timestamp_is_stable(self):
+        from appkit import AppKit
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace = {}, [], []
+        kit = vm.kit = AppKit(vm)
+        text = kit.nsstring('X\U0001f6f0')
+        self.assertEqual(kit.message(text, 'length'), 3)
+        self.assertEqual([kit.message(text, 'characterAtIndex:', i) for i in range(3)],
+                         [ord('X'), 0xd83d, 0xdef0])
+        with self.assertRaises(ValueError):
+            kit.message(text, 'characterAtIndex:', 3)
+        event = vm.obj('NSEvent', dict(timestamp=123.75))
+        for _ in range(2):
+            self.assertEqual(kit.message(event, 'timestamp'), 0)
+            self.assertEqual(kit._doubles(1)[0], 123.75)
+
     def test_main_nib_resolves_guest_delegate_and_rejects_invalid_uid(self):
         import plistlib
         from plistlib import UID
@@ -204,6 +220,66 @@ class GuestServices(unittest.TestCase):
         self.assertEqual(call('read', reader, RIGHT, 2), 1)
         self.assertEqual(call('read', reader, RIGHT, 2), 0)
         self.assertEqual(call('close', reader), 0)
+
+    def test_virtual_open_write_and_read_only_mounts(self):
+        vm, system, call = self.vm, self.proc, self.invoke
+        put = lambda s: vm.bytes(s.encode()+bytes(1))
+        p, q = put('/tmp/pixels.bin'), put('/tmp/moved.bin')
+        for path in ('worker', '/tmp/missing/file', '/tmp/../host.bin', '/Applications/other'):
+            self.assertEqual(call('open', put(path), 0x601), -1)
+        self.assertEqual(call('open', p, 2), -1)
+        writer = call('open', p, 0x1000601)
+        self.assertEqual(call('fcntl', writer, 1), 1)
+        self.assertEqual(call('fcntl', writer, 3), 1)
+        self.assertEqual(call('read', writer, LEFT, 1), -1)
+        self.assertEqual(call('pread', writer, LEFT, 1, 0), -1)
+        self.assertEqual(call('open', p, 0xa01), -1)
+        self.assertEqual(system.get(system.errno, 'I'), 17)
+        self.assertEqual(call('write', writer, put('abcd'), 4), 4)
+        reader = call('open', p, 0)
+        self.assertEqual(call('write', reader, put('f'), 1), -1)
+        self.assertEqual(call('lseek', writer, 6, 0), 6)
+        self.assertEqual(call('write', writer, put('xy'), 2), 2)
+        self.assertEqual(call('fsync', writer), 0)
+        self.assertEqual(call('fstat', reader, LEFT), 0)
+        self.assertEqual(system.get(LEFT+96), 8)
+        self.assertEqual(call('rename', p, q), 0)
+        self.assertEqual(call('read', reader, RIGHT, 12), 8)
+        self.assertEqual(bytes(vm.uc.mem_read(RIGHT, 8)), b'abcd\0\0xy')
+        self.assertEqual(call('ftruncate', writer, 2), 0)
+        self.assertEqual(call('lseek', writer, 16 << 20, 0), 16 << 20)
+        self.assertEqual(call('write', writer, LEFT, 1), -1)
+        self.assertEqual(system.get(system.errno, 'I'), 27)
+        self.assertEqual(call('ftruncate', writer, (16 << 20)+1), -1)
+        self.assertEqual(call('unlink', q), 0)
+        self.assertEqual(call('pread', reader, RIGHT, 12, 0), 2)
+        for fd in (reader, writer):
+            self.assertEqual(call('close', fd), 0)
+        self.assertNotIn('/tmp/pixels.bin', system.files)
+        self.assertNotIn('/tmp/moved.bin', system.files)
+
+    def test_virtual_stream_and_fd_share_data_append_and_offset(self):
+        vm, system, call = self.vm, self.proc, self.invoke
+        vm.stdout_file, system.stdin, system.stderr = 100, 101, 102
+        put = lambda s: vm.bytes(s.encode()+bytes(1))
+        p = put('/tmp/file')
+        file = call('fopen', p, put('wb+'))
+        self.assertEqual(call('fwrite', put('abc'), 1, 3, file), 3)
+        fd = call('fileno', file)
+        self.assertEqual(call('lseek', fd, 0, 1), 3)
+        other = call('open', p, 9)
+        self.assertEqual(call('lseek', other, 0, 0), 0)
+        self.assertEqual(call('write', other, put('d'), 1), 1)
+        self.assertEqual(call('fread', RIGHT, 1, 1, file), 1)
+        self.assertEqual(vm.uc.mem_read(RIGHT, 1), b'd')
+        self.assertEqual(call('fclose', file), 0)
+        self.assertNotIn(fd, system.fds)
+        stream = call('fdopen', other, put('a'))
+        self.assertTrue(stream)
+        self.assertEqual(call('fwrite', put('e'), 1, 1, stream), 1)
+        self.assertEqual(call('fclose', stream), 0)
+        self.assertEqual(system.files['/tmp/file'], b'abcde')
+        self.assertNotIn(other, system.fds)
 
     def test_bulk_file_and_directory_attrs_paginate_rewind_and_close(self):
         vm, system, call = self.vm, self.proc, self.invoke

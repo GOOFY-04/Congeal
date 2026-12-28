@@ -1,6 +1,7 @@
 """Main-thread AppKit pump for default-mode Core Foundation block sources."""
 import math
 import time
+import clocks
 from unicorn.arm64_const import UC_ARM64_REG_LR as LR, UC_ARM64_REG_X0 as X0
 from guest_errors import EventLoopReady
 from image import require
@@ -108,6 +109,7 @@ def deliver_key(vm, loop, app, live=None):
     require(addr, 'no guest key responder')
     pool = vm.service('objc_autoreleasePoolPush', *([0]*8))
     event = vm.obj('NSEvent', dict(window=window, keyCode=code, type=10 if down else 11,
+                                    timestamp=clocks.uptime_ns() / 1e9,
                                     characters=text, charactersIgnoringModifiers=text, modifierFlags=flags), True)
     loop['callback'] = ('input', pool)
     if live:

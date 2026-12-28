@@ -15,6 +15,7 @@ from image import require
 import clocks
 import accelerate
 import directories
+from memory_file import MemoryFile
 
 FUNCTIONS = accelerate.FUNCTIONS | set("""
 CCRandomGenerateBytes arc4random arc4random_buf rand srand random srandom SecTrustCopyAnchorCertificates
@@ -450,6 +451,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
                     result |= events & 4
                 if not stream.writer and stream.buffer:
                     result |= events & 1
+            elif isinstance(stream, MemoryFile):
+                result = events & (int(stream.readable()) | (int(stream.writable()) << 2))
             else:
                 result = events & 1
             system.put(p+6, 'H', result)
@@ -474,6 +477,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
             if b == 4:
                 pipe.flags = int(pipe.writer) | (system.get(vm.uc.reg_read(SP), 'I') & 4)
                 return 0
+        if b == 3 and isinstance(system.fds.get(a), MemoryFile):
+            return system.fds[a].flags
         if b == 3:  # F_GETFL. Guest inputs are read-only.
             return int(a in (1, 2))
         return system.fail(22)
@@ -485,8 +490,11 @@ def call(system, name, a, b, c, d, e, f, g, h):
         buf = bytearray(144)
         stream = system.fds.get(a)
         regular = stream is not None and stream.seekable()
-        size = os.fstat(stream.fileno()).st_size if regular else 0
-        mode = 0o100444 if regular else (0o20444 if stream and not hasattr(stream, 'writer') else 0o10600)
+        if isinstance(stream, MemoryFile):
+            size, mode = len(stream.data), 0o100644
+        else:
+            size = os.fstat(stream.fileno()).st_size if regular else 0
+            mode = 0o100444 if regular else (0o20444 if stream and not hasattr(stream, 'writer') else 0o10600)
         struct.pack_into('<IHHQII', buf, 0, 1, mode, 1, a+1, 501, 20)
         struct.pack_into('<qqi', buf, 96, size, (size + 511) // 512, 4096)
         write(b, bytes(buf))
@@ -765,6 +773,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
                 return file.seek(b if b < 1 << 63 else b - (1 << 64), c)
             except (ValueError, OSError, OverflowError):
                 return system.fail(22)
+        if isinstance(file, MemoryFile) and not file.readable():
+            return system.fail(9)
         if d >= 1 << 63 or c > 64 << 20:
             return system.fail(22)
         saved = file.tell()
@@ -784,7 +794,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
             return system.stream_fds[a]
         # Expose a guest descriptor sharing the stream and offset, never
         # the Windows CRT descriptor. In-memory streams have no host file.
-        if a not in system.streams or system.streams[a][2] not in system.readonly:
+        if a not in system.streams or (system.streams[a][2] not in system.readonly
+                                       and not isinstance(system.streams[a][0], MemoryFile)):
             return system.fail(9)
         fd = directories.next_fd(system)
         if fd is None:

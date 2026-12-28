@@ -720,6 +720,9 @@ def export_png(system, guest, output):
     require(not any(path == guest and writable for _, writable, path, _ in system.streams.values()),
             'guest PNG still open for writing')
     data = system.files.get(guest)
+    from memory_file import MemoryFile
+    require(not any(isinstance(stream, MemoryFile) and stream.writable() and stream.data is data
+                    for stream in getattr(system, 'fds', {}).values()), 'guest PNG still open for writing')
     require(data and len(data) <= 128 << 20 and data.startswith(b'\x89PNG\r\n\x1a\n'),
             'missing or invalid guest PNG')
     with Image.open(BytesIO(data), formats=['PNG']) as image:

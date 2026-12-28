@@ -316,7 +316,7 @@ class Foundation:
         system = getattr(self.vm, 'extension', None)
         if getattr(system, 'process_files', False):
             if path in system.files:
-                return system.files[path]
+                return bytes(system.files[path])
             source = system.readonly.get(path)
             if source is None:
                 return None
