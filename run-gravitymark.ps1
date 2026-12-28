@@ -23,6 +23,8 @@ param(
     [switch]$ParallelReadback,
     [switch]$OverlapPresent,
     [switch]$Window,
+    [switch]$Swapchain,
+    [ValidateRange(1, 128)][int]$SampleEvery = 1,
     [switch]$HighQoS,
     [switch]$PreferPerformanceCores,
     [switch]$ProfileBlocks,
@@ -38,6 +40,8 @@ try {
     if (!(Test-Path -LiteralPath "$App/Contents/MacOS/GravityMark" -PathType Leaf)) {
         throw "Supply the extracted, original GravityMark 1.89 macOS bundle with -App. See GRAVITYMARK.md."
     }
+    if ($Swapchain) { $Window = $true }
+    if ($SampleEvery -ne 1 -and !$Swapchain) { throw '-SampleEvery needs -Swapchain.' }
     $general = $Save -or $MetalManifest -or $ManifestSha256 -or $CaptureMsl -or $VerifyOnly -or
         $CheckPublished -or $NativeImports -or $NativePixelStats -or $ParallelValidation -or $HighQoS -or $PreferPerformanceCores -or $Engine -or
         $Backend -or $NativeBridge -or $ProfileBlocks -or $ParallelReadback -or $OverlapPresent -or $Window -or
@@ -75,6 +79,7 @@ try {
         if ($ParallelReadback) { $flags += '--parallel-readback' }
         if ($OverlapPresent) { $flags += '--overlap-present' }
         if ($Window) { $flags += '--window' }
+        if ($Swapchain) { $flags += @('--swapchain', '--sample-every', $SampleEvery) }
         if ($HighQoS) { $flags += '--high-qos' }
         if ($PreferPerformanceCores) { $flags += '--prefer-performance-cores' }
         if ($ProfileBlocks) { $flags += '--profile-blocks' }

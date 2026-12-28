@@ -4,6 +4,8 @@ mod encode;
 mod managed;
 mod objects;
 mod reflection;
+#[cfg(windows)]
+mod swapchain;
 
 use objects::Handle;
 use std::{

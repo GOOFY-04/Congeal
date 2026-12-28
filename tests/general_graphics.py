@@ -18,7 +18,7 @@ from gravitymark import (  # noqa: E402
     BENCHMARK_ARGV, EXPECTED, OUT, TIMES, ProgressLog, SceneCapture,
     code_pages, deferred_light_status, hashes,
 )
-from gravitymark_result import check, result_lines, scene_work, verified_metrics  # noqa: E402
+from gravitymark_result import check, needs_pixels, result_lines, scene_work, verified_metrics  # noqa: E402
 from runner import BACKEND, host_counters, main as launch, submission_times  # noqa: E402
 from import_counts import check_fast_imports  # noqa: E402
 from verify_cpu import check_placement, check_profile  # noqa: E402
@@ -43,7 +43,7 @@ def selected(scenes):
     previous = None
     ordinals = []
     for ordinal, item in enumerate(scenes, 1):
-        if not item['variedInterior']:
+        if not item.get('variedInterior'):
             continue
         if previous is None or item['elapsedSeconds'] >= previous + SAMPLE_GAP:
             ordinals.append(ordinal)
@@ -124,10 +124,12 @@ def validation_counts(summary, require_native=False, require_parallel=False, req
                       require_overlap=False):
     """Validate observer time separately from translation, readback and GPU timing."""
     from graphics_summary import readback_times, worker_times
-    work = worker_times(summary, len(summary.get('scenePresentations', ())), 'pixelStatsSha256' in summary,
+    scenes = summary.get('scenePresentations', ())
+    samples = sum(s.get('readback', True) for s in scenes)
+    work = worker_times(summary, samples, 'pixelStatsSha256' in summary,
                         summary.get('benchmarkSeconds', 0), require_parallel)
-    work.update(readback_times(summary, len(summary.get('scenePresentations', ())),
-                               summary.get('benchmarkSeconds', 0), require_readback, require_overlap))
+    work.update(readback_times(summary, samples, summary.get('benchmarkSeconds', 0),
+                               require_readback, require_overlap, presentations=len(scenes)))
     names = ('firstFrameValidationNanoseconds', 'validationNanoseconds')
     if require_native or 'pixelStatsSha256' in summary:
         digest = summary.get('pixelStatsSha256')
@@ -169,12 +171,16 @@ def check_window(summary, required=False):
 
 class Evidence:
     def __init__(self, native_pixels=False, parallel=False, *, parallel_readback=False, overlap_present=False,
-                 window=False):
+                 window=False, swapchain=False, sample_every=1):
         check(not parallel or native_pixels, 'parallel validation requires native pixel statistics')
         self.native_pixels = native_pixels
         self.parallel_readback = parallel_readback or overlap_present
         self.overlap_present = overlap_present
-        self.window = window
+        check(type(sample_every) is int and 1 <= sample_every <= 128 and (swapchain or sample_every == 1),
+              'sparse sampling requires a swapchain and a stride from 1 to 128')
+        self.swapchain = swapchain
+        self.sample_every = sample_every
+        self.window = window or swapchain
         self.preview = None
         self.window_frames = 0
         self.transfer = None
@@ -242,23 +248,40 @@ class Evidence:
         self.capture = SceneCapture(vm, benchmark=True, verbose=False, pixel_stats=stats)
         vm.encoder.on_complete = self.capture.complete
         vm.encoder.on_present = self.present
+        if self.swapchain:
+            vm.encoder.present_gpu = self.present_gpu
 
-    def display(self, vm, raw):
-        # GravityMark drives its own CAMetalLayer loop. Present the same
-        # immutable scene bytes used for validation, without an MTKView tick.
+    def prepare_window(self, vm):
+        # GravityMark drives its own CAMetalLayer loop without an MTKView tick.
         if self.preview is None:
             from window import Window
             candidates = [p for p, (kind, obj, _) in vm.objects.items()
                           if isinstance(obj, dict) and obj.get('visible') and 'frame' in obj
                           and vm.objc.inherits(kind, 'NSWindow')]
             check(len(candidates) == 1 and vm.window is None, 'expected one visible guest window')
-            self.preview = vm.window = Window(vm, visible=True)
+            self.preview = vm.window = (Window(vm, visible=True, vulkan=True) if self.swapchain
+                                        else Window(vm, visible=True))
             self.preview.attach(candidates[0])
             # Only local host controls. The benchmark supplies its own camera.
             self.preview.input_enabled = False
         self.preview.poll()
         if self.preview.closed:
             raise PreviewClosed()
+
+    def present_gpu(self, vm, desc, texture):
+        if not self.capture.started:
+            return None
+        self.prepare_window(vm)
+        info = self.preview.present_gpu(vm.handle(desc['device'], 'MTLDevice'), texture)
+        self.window_frames += 1
+        check(info['frame'] == self.window_frames, 'unexpected Vulkan presentation sequence')
+        if self.window_frames == 1:
+            print('Congeal | Win32 Vulkan swapchain |', info['mode'], info['width'], 'x', info['height'],
+                  '| sample every', self.sample_every, flush=True)
+        return info, needs_pixels(self.window_frames, self.sample_every)
+
+    def display(self, vm, raw):
+        self.prepare_window(vm)
         self.preview.present(raw, 1920, 1080)
         if not self.window_frames:
             self.preview.reveal_preview()
@@ -270,12 +293,26 @@ class Evidence:
         if not cap.started:
             return
         check((frame['width'], frame['height']) == (1920, 1080)
-              and frame['status'] == frame['blitStatus'] == 4 and frame['pixelFormat'] in (80, 81),
-              'invalid scene frame')
+              and frame['status'] == 4 and frame['pixelFormat'] in (80, 81), 'invalid scene frame')
+        if self.swapchain:
+            self.drain()
+            ordinal = len(cap.candidates) + 1
+            check(frame['swapchain']['frame'] == ordinal and
+                  frame['readback'] is needs_pixels(ordinal, self.sample_every), 'wrong swapchain frame')
+            if not frame['readback']:
+                check(raw is None and 'blitStatus' not in frame, 'unexpected drawable bytes')
+                stats = cap.snapshot(frame)
+                stats.update(pixelFormat=frame['pixelFormat'], swapchain=frame['swapchain'], readback=False)
+                cap.publish(stats, {})
+                return
+        check(frame['blitStatus'] == 4, 'invalid scene frame')
         # Capture the readback boundary before pumping Win32 messages. A
         # move/resize can block the window thread, even after the GPU is done.
         self.observe_scene(cap, frame, raw)
-        if self.window:
+        if self.swapchain:
+            stats = self.pending[1] if self.pending is not None else cap.candidates[-1]
+            stats.update(swapchain=frame['swapchain'], readback=True)
+        elif self.window:
             self.display(cap.vm, raw)
 
     def observe_scene(self, cap, frame, raw):
@@ -355,6 +392,8 @@ class Evidence:
         self.drain()
         if self.window:
             self.data['windowFrames'] = self.window_frames
+        if self.swapchain:
+            self.data['sampleEvery'] = self.sample_every
         if self.parallel_readback:
             self.data['readbackWaitNanoseconds'] = vm.encoder.readback_wait_ns
             if self.overlap_present:
@@ -530,6 +569,11 @@ def verify_saved(opts):
         work['batchedIndirectDraws'] = end_n-start_n
     scenes = summary['scenePresentations']
     check_window(summary, getattr(opts, 'window', False))
+    if getattr(opts, 'swapchain', False):
+        check(summary.get('sampleEvery') == opts.sample_every, 'unexpected swapchain sampling')
+    if 'sampleEvery' in summary:
+        print('PASS Vulkan swapchain', len(scenes), 'presents,',
+              sum(s['readback'] for s in scenes), 'readbacks, stride', summary['sampleEvery'])
     chosen = scenes[summary['sceneOrdinal']-1]
     check(chosen['maxColors'] >= 4 and chosen['variedInterior'] and chosen['computeBarriers']
           and chosen['mrtDraws'] and chosen['dispatches'] and chosen['depthPasses'] and chosen['indirectDraws']
@@ -582,7 +626,8 @@ def run(opts):
     observer = Evidence(getattr(opts, 'native_pixel_stats', False), getattr(opts, 'parallel_validation', False),
                         parallel_readback=getattr(opts, 'parallel_readback', False),
                         overlap_present=getattr(opts, 'overlap_present', False),
-                        window=getattr(opts, 'window', False))
+                        window=getattr(opts, 'window', False), swapchain=getattr(opts, 'swapchain', False),
+                        sample_every=getattr(opts, 'sample_every', 1))
     with tempfile.TemporaryDirectory() as temp:
         report = Path(temp)/'run.json'
         try:
@@ -634,6 +679,8 @@ if __name__ == '__main__':
     parser.add_argument('--save', type=Path, required=True)
     parser.add_argument('--gpu', default='4060')
     parser.add_argument('--window', action='store_true', help='show each benchmark scene in a Win32 window')
+    parser.add_argument('--swapchain', action='store_true', help='present on the Metal device with Vulkan WSI')
+    parser.add_argument('--sample-every', type=int, default=1, help='read back the first two scenes and every Nth interval')
     parser.add_argument('--capture-msl', type=Path, help='collect original shader requests in a new private directory')
     parser.add_argument('--metal-manifest', type=Path, help='use exact guest MSL versions via trusted libraries')
     parser.add_argument('--manifest-sha256')
@@ -658,6 +705,9 @@ if __name__ == '__main__':
     parser.add_argument('--progress', type=int, default=60)
     try:
         opts = parser.parse_args()
+        opts.window |= opts.swapchain
+        if not 1 <= opts.sample_every <= 128 or (not opts.swapchain and opts.sample_every != 1):
+            parser.error('--sample-every requires --swapchain and a stride of 1 to 128')
         shader_args(opts)
         if opts.parallel_validation and not opts.native_pixel_stats:
             parser.error('--parallel-validation requires --native-pixel-stats')

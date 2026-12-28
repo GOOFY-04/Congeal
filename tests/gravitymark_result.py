@@ -124,6 +124,11 @@ def frame_times(raw, scenes=None):
                 medianSeconds=median(intervals), maxSeconds=max(intervals))
 
 
+def needs_pixels(ordinal, stride):
+    """Always include fade-in and the next scene, then a deterministic cadence."""
+    return ordinal <= 2 or (ordinal - 1) % stride == 0
+
+
 def scene_work(summary):
     """Reconcile per-presentation observations with independent launcher counters."""
     scenes = summary['scenePresentations']
@@ -131,6 +136,12 @@ def scene_work(summary):
     check(scenes and summary['presented'] >= len(scenes), 'empty scene list')
     keys = ('submissions', 'draws', 'dispatches', 'indirectDraws', 'mrtDraws', 'computeBarriers', 'depthPasses')
     totals = dict.fromkeys(keys, 0)
+    stride = summary.get('sampleEvery', 1)
+    check(type(stride) is int and 1 <= stride <= 128, 'invalid sampling cadence')
+    gpu = 'sampleEvery' in summary
+    if gpu:
+        check(type(summary.get('windowFrames')) is int and summary['windowFrames'] == len(scenes),
+              'incomplete swapchain record')
     first = None
     hashes = set()
     loading = summary['presented'] - len(scenes)
@@ -140,6 +151,20 @@ def scene_work(summary):
               and 0 < frame['submissions'] and frame['indirectDraws'] <= frame['draws']
               and frame['mrtDraws'] <= frame['draws'] and frame['maxColors'] <= 8
               and (not frame['mrtDraws'] or frame['maxColors'] > 1), 'invalid scene work')
+        for key in keys:
+            totals[key] += frame[key]
+        if gpu:
+            output = frame.get('swapchain', {})
+            check(type(output.get('frame')) is int and output['frame'] == ordinal
+                  and output.get('mode') in ('immediate', 'mailbox', 'fifo')
+                  and all(type(output.get(k)) is int and output[k] > 0 for k in ('generation', 'width', 'height'))
+                  and frame.get('readback') is needs_pixels(ordinal, stride), 'invalid swapchain record')
+            if not frame['readback']:
+                check(not any(k in frame for k in ('variedInterior', 'interiorColors', 'interiorLitPixels',
+                                                   'bgraSha256')), 'unexpected pixels without readback')
+                continue
+        else:
+            check('swapchain' not in frame and 'readback' not in frame, 'missing swapchain mode')
         check(re.fullmatch(r'[a-f0-9]{64}', frame['bgraSha256'])
               and type(frame['interiorColors']) is int and 1 <= frame['interiorColors'] <= 4097
               and type(frame['interiorLitPixels']) is int and 0 <= frame['interiorLitPixels'] <= 1440*810
@@ -150,14 +175,12 @@ def scene_work(summary):
                 and frame['dispatches'] and frame['depthPasses']
                 and frame['bgraSha256'] != summary['lastLoadingBgraSha256']):
             first = ordinal
-        for key in keys:
-            totals[key] += frame[key]
     check(first and type(summary['sceneOrdinal']) is int and first == summary['sceneOrdinal'],
           'not the first qualifying scene')
     for key in ('submissions', 'draws', 'dispatches'):
         check(totals[key] == finish[key]-start[key] > 0, 'scene totals disagree with launcher for ' + key)
     return dict(**totals, loadingPresents=loading, scenePresents=len(scenes), distinctFrames=len(hashes),
-                variedFrames=sum(s['variedInterior'] for s in scenes), maxColors=max(s['maxColors'] for s in scenes))
+                variedFrames=sum(s.get('variedInterior', False) for s in scenes), maxColors=max(s['maxColors'] for s in scenes))
 
 
 def verified_metrics(data, stdout, raw_times):
@@ -167,7 +190,7 @@ def verified_metrics(data, stdout, raw_times):
           and data['updatingScene'] and data['deferredLight']['ready']
           and not data['pipelineFailures'], 'benchmark setup or pipeline verification failed')
     scenes = data['scenePresentations']
-    check(any(s['variedInterior'] and s['indirectDraws'] and s['dispatches'] and s['mrtDraws']
+    check(any(s.get('variedInterior') and s['indirectDraws'] and s['dispatches'] and s['mrtDraws']
               and s['depthPasses'] and s['bgraSha256'] != data['lastLoadingBgraSha256'] for s in scenes),
           'no visible scene with GPU work')
     check(scenes[-1]['presented'] == data['presented'] and

@@ -90,6 +90,31 @@ class BenchmarkResults(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'first qualifying'):
             scene_work(dict(data, sceneOrdinal=2))
 
+    def test_swapchain_samples_do_not_claim_full_readback(self):
+        from gravitymark_result import needs_pixels
+        data = fixture()
+        self.assertEqual([i for i in range(1, 12) if needs_pixels(i, 4)], [1, 2, 5, 9])
+        data.update(startCounters=dict(submissions=10, dispatches=1, draws=20),
+                    finishCounters=dict(submissions=13, dispatches=4, draws=35),
+                    sceneOrdinal=1, windowFrames=3, sampleEvery=4, presented=27)
+        for i, s in enumerate(data['scenePresentations'], 1):
+            s.update(draws=5, submissions=1, computeBarriers=9, maxColors=4, readback=True,
+                     swapchain=dict(frame=i, generation=1, mode='immediate', width=1280, height=720),
+                     interiorColors=65, interiorLitPixels=11664, bgraSha256=str(i)*64)
+        blank = dict(presented=27, draws=5, submissions=1, computeBarriers=9, maxColors=4, readback=False,
+                     dispatches=1, indirectDraws=4, mrtDraws=1, depthPasses=1,
+                     swapchain=dict(frame=3, generation=2, mode='fifo', width=123, height=123))
+        data['scenePresentations'].append(blank)
+        totals = scene_work(data)
+        self.assertEqual((totals['scenePresents'], totals['distinctFrames'], totals['variedFrames']), (3, 2, 2))
+        for error in (dict(readback=True), dict(variedInterior=False), dict(bgraSha256='a'*64),
+                      dict(swapchain={}), dict(swapchain=dict(blank['swapchain'], frame=2))):
+            with self.assertRaises(ValueError):
+                scene_work(dict(data, scenePresentations=data['scenePresentations'][:2]+[dict(blank, **error)]))
+        for invalid in (0, 1, True, 2, 129):
+            with self.assertRaises(ValueError):
+                scene_work(dict(data, sampleEvery=invalid))
+
     def test_native_control_requires_native_messages(self):
         from gravitymark_result import windows_result
         control = OUTPUT.replace('Metal', 'Vulkan').replace('macOS', 'Windows')

@@ -27,8 +27,10 @@ AFTER_SUBMIT = 'readbackAfterSubmitFrames'
 DEFERRED_TIMES = ('deferredCommands', 'deferredNanoseconds', 'deferredWaitNanoseconds')
 
 
-def readback_times(counts, frames, seconds, required=False, overlap=False):
-    """All presentations after the synchronous first must have been joined."""
+def readback_times(counts, frames, seconds, required=False, overlap=False, *, presentations=None):
+    """All requested readbacks after the synchronous first must have been joined."""
+    if presentations is None:
+        presentations = frames
     inline = any(k in counts for k in (*INLINE_READBACK[:2], AFTER_SUBMIT))
     overlap = overlap or inline or any(k in counts for k in DEFERRED_TIMES)
     if not required and not overlap and not any(k in counts for k in READBACK_TIMES):
@@ -49,7 +51,7 @@ def readback_times(counts, frames, seconds, required=False, overlap=False):
     if overlap:
         deferred = [counts.get(k) for k in DEFERRED_TIMES]
         check(all(type(v) is int and v >= 0 for v in deferred)
-              and 0 < deferred[0] <= values[0] and min(deferred[1:]) > 0
+              and 0 < deferred[0] < presentations and min(deferred[1:]) > 0
               and sum(deferred[1:]) < (seconds+1)*1e9, 'invalid scheduled presentation timing')
         result.update(zip(DEFERRED_TIMES, deferred))
     return result

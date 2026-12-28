@@ -1,7 +1,7 @@
 """One optional Win32 preview of a guest NSWindow, owned by the calling thread.
 
-The host displays only supplied BGRA readbacks. Optional local window input is
-queued here and delivered by the caller between guest invocations.
+The host accepts BGRA readbacks or a Vulkan presentation surface. Local window
+input is queued here and delivered by the caller between guest invocations.
 """
 import ctypes as ct
 import math
@@ -107,8 +107,11 @@ bind(gdi, 'StretchDIBits', I, w.HDC, I, I, I, I, I, I, I, I, P, ct.POINTER(Bitma
 class Window:
     """Use visible=True only for an explicitly requested interactive preview."""
 
-    def __init__(self, vm, visible=False):
+    def __init__(self, vm, visible=False, *, vulkan=False):
         self.vm = vm
+        self.vulkan = vulkan
+        self._chain = None
+        self._style = 0 if vulkan else WS_EX_LAYERED
         self.visible = visible
         self.hwnd = self.menu = self.guest = 0
         self._menu_owner = self._proc = self._error = None
@@ -148,7 +151,7 @@ class Window:
                           width, height)
         decor = w.RECT()
         has_menu = bool(self.vm.kit.snapshot().get('mainMenu'))
-        checked(user.AdjustWindowRectEx(ct.byref(decor), WS_OVERLAPPEDWINDOW, has_menu, WS_EX_LAYERED))
+        checked(user.AdjustWindowRectEx(ct.byref(decor), WS_OVERLAPPEDWINDOW, has_menu, self._style))
         dw, dh = decor.right-decor.left, decor.bottom-decor.top
         scale = min(1., max(1, area_w-dw)/width, max(1, area_h-dh)/height)
         w1, h1 = max(1, round(width*scale))+dw, max(1, round(height*scale))+dh
@@ -172,9 +175,9 @@ class Window:
                     if action not in ('terminate:', 'miniaturize:'):
                         if user.EnableMenuItem(self.menu, ident, 1) == 0xffffffff:
                             raise ct.WinError(ct.get_last_error())
-            title = (state.get('title') or 'Congeal') + ' — ARM64 diagnostic preview'
+            title = (state.get('title') or 'Congeal') + (' — Vulkan' if self.vulkan else ' — ARM64 diagnostic preview')
             self.hwnd = checked(user.CreateWindowExW(
-                WS_EX_LAYERED, self._class, title, WS_OVERLAPPEDWINDOW,
+                self._style, self._class, title, WS_OVERLAPPEDWINDOW,
                 *self._position, None, None, instance, None))
             if self.menu:
                 checked(user.SetMenu(self.hwnd, self.menu))
@@ -189,7 +192,8 @@ class Window:
         alpha = self.vm.objects[self.guest][1]['alphaValue']
         value = 255 if self._preview else round(alpha * 255)
         if value != self._alpha:
-            checked(user.SetLayeredWindowAttributes(self.hwnd, 0, value, 2))
+            if not self.vulkan:
+                checked(user.SetLayeredWindowAttributes(self.hwnd, 0, value, 2))
             self._alpha = value
         show = bool(self.visible and value)
         if show != self._shown:
@@ -224,8 +228,22 @@ class Window:
         self._create(state)
         self.input_enabled = True
 
+    def present_gpu(self, device, texture):
+        """Submit an already scheduled Metal render target on its Vulkan queue."""
+        self._thread()
+        require(self.vulkan and self.hwnd and self._instance, 'no Vulkan window')
+        if self._chain is None:
+            from win32_swapchain import Swapchain
+            self._preview = True
+            self._sync()
+            self._chain = Swapchain(self.vm.metal, device, self.hwnd, self._instance)
+        rect = w.RECT()
+        checked(user.GetClientRect(self.hwnd, ct.byref(rect)))
+        return self._chain.present(texture, rect.right, rect.bottom)
+
     def present(self, raw, width, height):
         self._thread()
+        require(not self.vulkan, 'cannot draw GDI pixels over a Vulkan window')
         require(self.hwnd, 'no preview HWND')
         require(isinstance(width, int) and isinstance(height, int)
                 and 0 < width <= 16384 and 0 < height <= 16384
@@ -378,6 +396,9 @@ class Window:
             raise ct.WinError(ct.get_last_error())
 
     def _destroy(self):
+        if self._chain is not None:
+            self._chain.close()
+            self._chain = None
         if self.hwnd:
             if self.menu:
                 checked(user.SetMenu(self.hwnd, None))
@@ -394,7 +415,8 @@ class Window:
                 try:
                     rect = w.RECT()
                     checked(user.GetClientRect(hwnd, ct.byref(rect)))
-                    self._draw(dc, rect.right, rect.bottom)
+                    if not self.vulkan:
+                        self._draw(dc, rect.right, rect.bottom)
                 finally:
                     user.EndPaint(hwnd, ct.byref(ps))
                 return 0

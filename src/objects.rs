@@ -44,6 +44,8 @@ impl Drop for Lease {
 
 pub(crate) struct Context {
     pub dev: rt::Device,
+    #[cfg(windows)]
+    pub instance: rt::Instance,
     name: CString,
     device_type: u32,
     compute_limits: [u32; 5],
@@ -52,7 +54,10 @@ pub(crate) struct Context {
 }
 impl Context {
     fn new(index: i32) -> Result<Self> {
-        let api = rt::Instance::new(&[]).map_err(describe)?;
+        let api = rt::Instance::new(&[
+            #[cfg(windows)]
+            ash::khr::win32_surface::NAME,
+        ]).map_err(describe)?;
         let mut failures = Vec::new();
         for (i, gpu) in api
             .physical_devices()
@@ -93,6 +98,8 @@ impl Context {
                 samplers: Pool::new(&dev, IndexClass::Sampler)?,
                 textures: Pool::new(&dev, IndexClass::Texture)?,
                 dev,
+                #[cfg(windows)]
+                instance: api,
                 name,
             });
         }

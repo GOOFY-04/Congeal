@@ -179,6 +179,9 @@ class EncoderABI:
         self.grid_rows = 0
         self.on_complete = None
         self.on_present = None
+        # Optional synchronous host submission after the producer is scheduled.
+        # A successful GPU present may request an independent readback sample.
+        self.present_gpu = None
         self.drawables = {}
 
     def close(self):
@@ -187,9 +190,11 @@ class EncoderABI:
         with ExitStack() as cleanup:
             cleanup.callback(self._release_resources)
             if self._presenting is not None:
+                frame, _ = self._presenting
                 self._presenting = None
                 self._present_queue = None
-                cleanup.callback(self.vm.metal_abi.finish_download)
+                if frame.get('readback', True):
+                    cleanup.callback(self.vm.metal_abi.finish_download)
             pending = getattr(self.vm, 'pending_graphics', None)
             if pending is not None:
                 cleanup.callback(pending.abandon)
@@ -1195,12 +1200,13 @@ class EncoderABI:
                         # This command is in flight. Copy the previous drawable
                         # before adding any of this batch's completion counters.
                         # A failed observer must still wait out the new command.
+                        copied = self._presenting[0].get('readback', True)
                         try:
                             self.finish_present()
                         except BaseException:
                             vm.metal.checked(lib.rm_wait(cb, False))
                             raise
-                        self.readback_after_submit += 1
+                        self.readback_after_submit += int(copied)
                         waiting = time.perf_counter_ns()
                     completed = self._wait_batch(cb, samples)
                 finally:
@@ -1326,10 +1332,6 @@ class EncoderABI:
         require(not scheduled or queue is not None, 'scheduled drawable needs its producer queue')
         state['displayed']=True
         desc = vm.handle(target, 'MTLTexture')
-        start = time.perf_counter_ns()
-        raw = vm.metal_abi.blit_readback(target, reuse=True, executor=self.readback_executor,
-                                         defer_copy=self.overlap_present, queue=queue.handle if queue else None)
-        self.readback_ns += time.perf_counter_ns() - start
         passes = []
         previous = None
         for r in state_records(records):
@@ -1341,6 +1343,17 @@ class EncoderABI:
                      presented=self.presented + 1, passes=passes,
                      clearColor=self._target_clear(records, vm.metal_abi.textures[target]))
         view = display.get('view', 0)
+        if self.present_gpu:
+            output = self.present_gpu(vm, desc, vm.metal_abi.textures[target])
+            if output is not None:
+                frame['swapchain'], frame['readback'] = output
+                require(type(frame['readback']) is bool, 'invalid readback policy')
+        raw = None
+        if frame.get('readback', True):
+            start = time.perf_counter_ns()
+            raw = vm.metal_abi.blit_readback(target, reuse=True, executor=self.readback_executor,
+                                             defer_copy=self.overlap_present, queue=queue.handle if queue else None)
+            self.readback_ns += time.perf_counter_ns() - start
         if deferred:
             self._presenting = frame, view
             self._present_queue = queue
@@ -1355,6 +1368,9 @@ class EncoderABI:
         frame, view = self._presenting
         self._presenting = None
         self._present_queue = None
+        if not frame.get('readback', True):
+            self._publish_present(frame, view, None)
+            return
         started = time.perf_counter_ns()
         raw, elapsed = self.vm.metal_abi.finish_download()
         waited = time.perf_counter_ns() - started
@@ -1366,11 +1382,15 @@ class EncoderABI:
 
     def _publish_present(self, frame, view, raw):
         vm = self.vm
-        require(vm.metal_abi.blit_status == 4 and len(raw) == frame['width'] * frame['height'] * 4,
-                'incomplete drawable')
+        if frame.get('readback', True):
+            require(vm.metal_abi.blit_status == 4 and len(raw) == frame['width'] * frame['height'] * 4,
+                    'incomplete drawable')
+            frame['blitStatus'] = 4
+        else:
+            require(raw is None and frame.get('swapchain'), 'unpresented drawable')
         self.frame, self.last, self.last_view = raw, frame, view
         self.presented += 1
-        frame.update(blitStatus=vm.metal_abi.blit_status, status=4)
+        frame['status'] = 4
         vm.trace.append('CAMetalDrawable presented %dx%d' % (frame['width'], frame['height']))
         if self.on_present:
             self.on_present(self.last, raw)

@@ -42,6 +42,9 @@ try {
     Assert-GravityMarkFlag ($probe.Sent -ccontains '--window' -and
         $probe.Sent -ccontains '--overlap-present' -and
         $probe.Sent -ccontains '--verify-only') 'Missing windowed replay check'
+    & $scriptFile @base @exact -Swapchain -SampleEvery 64 -OverlapPresent
+    Assert-GravityMarkFlag ($probe.Sent -ccontains '--swapchain' -and $probe.Sent -ccontains '--window' -and
+        $probe.Sent -ccontains '--sample-every' -and $probe.Sent -contains '64') 'Missing Vulkan sampling'
     & $scriptFile @base @exact -ParallelReadback
     Assert-GravityMarkFlag ($probe.Sent -ccontains '--parallel-readback' -and
         $probe.Sent -notcontains '--overlap-present') 'Missing worker readback mode'
@@ -57,6 +60,10 @@ try {
         ($exact + @{ ParallelValidation = $true }),
         ($exact + @{ Window = $true; VerifyOnly = $true; CheckPublished = $true }),
         @{ Window = $true; Msl23 = $true },
+        ($exact + @{ Window = $true; SampleEvery = 4 }),
+        ($exact + @{ Swapchain = $true; SampleEvery = 0 }),
+        ($exact + @{ Swapchain = $true; SampleEvery = 129 }),
+        ($exact + @{ Swapchain = $true; CheckPublished = $true; VerifyOnly = $true }),
         @{ Save = 'a'; MetalManifest = $manifest },
         @{ Save = 'a'; ManifestSha256 = $digest },
         @{ Save = 'a'; ManifestSha256 = ('0' * 64); MetalManifest = $manifest },

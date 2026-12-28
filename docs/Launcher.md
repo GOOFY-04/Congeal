@@ -1485,6 +1485,19 @@ Loading runs offscreen. When the first benchmark scene arrives, Congeal opens a 
 
 `-Window -VerifyOnly` rechecks the saved evidence without opening a window. It requires one successful Win32 presentation call per scene frame. This count does not measure physical monitor refreshes. The published offscreen comparisons exclude windowed runs.
 
+##### Vulkan swapchain
+
+`-Swapchain` implies `-Window` and uses the runtime's Vulkan device, Win32 surface and presentation queue. Use a current backend with the swapchain exports. The guest's drawable stays at 1920 × 1080. A GPU copy transfers it to an equally sized swapchain image, or a filtered blit scales and letterboxes it to the client area. Present mode preference is immediate, mailbox, then FIFO. The CPU no longer supplies window pixels. The first two scenes and every Nth interval from the first scene are read back for checks. The default stride is 1, so all frames are checked unless you explicitly request sampling.
+
+```powershell
+$options.Save = 'target/gm-vulkan'
+.\run-gravitymark.ps1 @options -Swapchain -SampleEvery 64
+if ($LASTEXITCODE) { throw 'Vulkan presentation failed' }
+.\run-gravitymark.ps1 @options -Swapchain -SampleEvery 64 -VerifyOnly
+```
+
+The verifier checks every frame's scene work, timing and successful Vulkan presentation call. Only sampled frames have pixel statistics and hashes. The stride can range from 1 to 128. For a standalone Windows test of presentation, resize, queue ordering and texture reuse, run `python tests/win32_swapchain.py --backend PATH_TO_DLL`.
+
 ## Independent smoke test
 
 The event test signals a value above 32 bits, then submits a lower value on another queue and waits for the earlier value. The storage test independently checks the 1024 × 512 RGBA8Uint result with a 4096-byte pitch. This uses the same layout and storage mismatch observed in a 7.1.2 Path Tracer run.

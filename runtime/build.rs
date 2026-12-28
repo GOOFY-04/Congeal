@@ -34,6 +34,13 @@ fn main() {
         );
         fs::write(floor, raw).unwrap();
     }
+    println!("cargo:rerun-if-changed=src/present.rs");
+    let texture = src.join("texture.rs");
+    let mut raw = fs::read_to_string(&texture).unwrap();
+    raw.push('\n');
+    raw.push_str(&fs::read_to_string("src/present.rs").unwrap());
+    fs::write(texture, raw).unwrap();
+
     let device = src.join("device.rs");
     let mut raw = fs::read_to_string(&device).unwrap().replace("\r\n", "\n");
     replace(

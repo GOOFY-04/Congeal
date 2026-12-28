@@ -211,6 +211,35 @@ class Scheduled(unittest.TestCase):
                 self.assertIsNone(enc._present_queue)
                 self.assertEqual((enc.presented, enc.readback_frames), (1, 1))
 
+    def test_swapchain_present_without_cpu_copy_preserves_retirement_order(self):
+        vm, state, log = prepared(True)
+        enc = vm.encoder
+        state.update(present=202, scheduled=[], completed=[])
+        vm.objects[201] = ['MTLTexture', dict(width=1, height=1, pixelFormat=80), 1]
+        vm.objects[202] = ['CAMetalDrawable', dict(texture=201), 1]
+        vm.metal_abi.textures = {201: 404}
+        state['records'][0].a = 404
+        def submit(owner, desc, texture):
+            self.assertIs(owner, vm)
+            self.assertEqual((state['status'], texture, desc['pixelFormat']), (3, 404, 80))
+            return {'frame': 1}, False
+        enc.present_gpu = submit
+        enc.on_present = lambda item, raw: log.append(('present', item['status'], item['swapchain'], raw))
+        vm.metal_abi.blit_readback = lambda *a, **kw: self.fail('unrequested copy')
+        vm.metal_abi.finish_download = lambda: self.fail('unrequested wait')
+        enc._submit(COMMAND, state)
+        with self.assertRaisesRegex(ValueError, 'unfinished drawable command'):
+            enc.finish_present()
+        vm.pending_graphics.interrupt('unknown_import', CODE)
+        self.assertEqual(enc.presented, 0)
+        enc.finish_present()
+        self.assertEqual(log[-1], ('present', 4, {'frame': 1}, None))
+        self.assertIsNone(enc.frame)
+        self.assertNotIn('blitStatus', enc.last)
+        self.assertEqual((enc.presented, enc.readback_frames, enc.readback_ns), (1, 0, 0))
+        enc._presenting = (enc.last, None)
+        enc.close()
+
     def test_callbacks_resume_once_and_preserve_the_red_zone(self):
         for native in (False, True):
             with self.subTest(native=native):
