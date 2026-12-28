@@ -42,6 +42,59 @@ class ModuleTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             export_png(system, path, out)
 
+    def test_png_limit_waits_for_each_closed_guest_output(self):
+        from io import BytesIO
+        from PIL import Image as PNG
+        from runner import limit_presentations, export_pngs
+        from memory_file import MemoryFile, WRONLY
+        buf = BytesIO()
+        PNG.new('RGB', (2, 3)).save(buf, 'PNG')
+        data = bytearray(buf.getvalue())
+        a, b = '/tmp/a.png', '/tmp/screens/b.png'
+        outputs = [(a, self.app.parent/'first.png'), (b, self.app.parent/'last.png')]
+        system = SimpleNamespace(threads=SimpleNamespace(), files={a: bytes(data)}, streams={}, fds={})
+        events = []
+        vm = SimpleNamespace(extension=system, uc=SimpleNamespace(emu_stop=lambda: events.append('stop')))
+        handle = limit_presentations(vm, 0, lambda frame, raw: events.append(frame['presented']), outputs)
+        handle(dict(presented=1), None)
+        system.files[b] = data
+        system.fds[7] = MemoryFile(data, WRONLY)
+        handle(dict(presented=2), None)
+        with self.assertRaises(ValueError):
+            export_pngs(system, outputs)
+        self.assertFalse(outputs[0][1].exists())
+        system.fds[7] = MemoryFile(data, 0)
+        system.streams[2] = (None, True, a, 0)
+        handle(dict(presented=3), None)
+        system.streams.clear()
+        handle(dict(presented=4), None)
+        self.assertEqual(events, [1, 2, 3, 4, 'stop'])
+        self.assertTrue(system.threads.present_limit_reached)
+        system.files[b] = b'invalid'
+        with self.assertRaises(ValueError):
+            export_pngs(system, outputs)
+        self.assertFalse(outputs[0][1].exists())
+        system.files[b] = data
+        self.assertEqual(export_pngs(system, outputs), [
+            dict(width=2, height=3, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())]*2)
+        for _, output in outputs:
+            self.assertEqual(output.read_bytes(), data)
+
+    def test_ambiguous_png_boundaries_rejected_before_launch(self):
+        import contextlib
+        import io
+        import runner
+        part = ['--stop-after-png', '/tmp/a.png', str(self.app.parent/'out.png')]
+        for extra in (['--export-png', '/tmp/final.png', 'final.png'],
+                      ['--stop-after-present', '2'], ['--mtk-frames', '1'],
+                      ['--stop-after-png', '/tmp/b.png', part[-1]],
+                      ['--stop-after-png', '/tmp/a.png', 'second.png'],
+                      ['--stop-after-png', '/tmp/../../b.png', 'second.png'],
+                      ['--frame', part[-1]], ['--stop-after-png', '/tmp/b.png', str(self.root/'bad.png')]):
+            with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()) as log:
+                self.assertEqual(runner.main(['run', *part, *extra, str(self.app)]), 125)
+                self.assertRegex(log.getvalue(), 'PNG|outputs must be separate')
+
     def test_opt_in_libraries_and_modules(self):
         plugin = 'Frameworks/Plugin.dylib'
         module = 'Resources/Extension.so'

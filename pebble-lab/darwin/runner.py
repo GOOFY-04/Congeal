@@ -568,8 +568,9 @@ class Launcher:
                     vm.encoder.on_present = frame_capture(options.capture_frames, options.capture_at, record,
                                                           started=start)
             limit = 0 if parent else getattr(options, 'stop_after_present', 0)
-            if limit:
-                vm.encoder.on_present = limit_presentations(vm, limit, vm.encoder.on_present)
+            images = () if parent else getattr(options, 'stop_after_png', ())
+            if limit or images:
+                vm.encoder.on_present = limit_presentations(vm, limit, vm.encoder.on_present, images)
             if not parent and getattr(options, 'swapchain', False):
                 from drawable_preview import DrawablePreview
                 preview = DrawablePreview(vm, record, options.capture_at, read_all=bool(options.frame),
@@ -582,8 +583,12 @@ class Launcher:
             try:
                 code = vm.main(args) & 255
             except PresentLimit:
-                require(limit and vm.encoder.presented == limit, 'unexpected presentation limit')
-                record['presentLimit'] = limit
+                if images:
+                    require(vm.encoder.presented > 0 and pngs_ready(system, images), 'unexpected PNG boundary')
+                    record['pngLimit'] = vm.encoder.presented
+                else:
+                    require(limit and vm.encoder.presented == limit, 'unexpected presentation limit')
+                    record['presentLimit'] = limit
                 limited = True
                 code = 0
             except EventLoopReady:
@@ -595,6 +600,7 @@ class Launcher:
                 limited = True
                 code = 0
             require(not limit or limited, 'guest exited before presentation limit')
+            require(not images or limited, 'guest exited before PNG boundary')
             require(parent or not options.mtk_frames or limited, 'guest exited before reaching the AppKit loop')
             system.check_exit()
             if hasattr(system, 'drawable_preview') and code == 0:
@@ -602,6 +608,8 @@ class Launcher:
                         'no completed Vulkan presentations')
             if not parent and finish_capture:
                 finish_capture()
+            if images:
+                record['capturedPNGs'] = export_pngs(system, images)
             if not parent and not limited and code == 0 and getattr(options, 'export_png', None):
                 guest_path, output = options.export_png
                 record['exportedPNG'] = export_png(system, guest_path, output)
@@ -651,7 +659,11 @@ class Launcher:
                 if policy is not None:
                     self.report['cpuPlacement'] = policy
                 code = self.run(self.program.entry, [self.program.entry, *args])
-            if getattr(self.options, 'stop_after_present', 0):
+            if getattr(self.options, 'stop_after_png', ()):
+                self.report['status'] = 'png-limit'
+                print('Congeal | PNG boundary reached |', self.report['processes'][0]['pngLimit'],
+                      'application presentations', file=sys.stderr)
+            elif getattr(self.options, 'stop_after_present', 0):
                 self.report['status'] = 'frame-limit'
                 print('Congeal | frame limit reached |', self.options.stop_after_present,
                       'application presentations', file=sys.stderr)
@@ -717,19 +729,30 @@ def backend_option(command):
     command.add_argument('--backend', type=Path, default=BACKEND, help='path to a trusted Congeal Vulkan DLL')
 
 
-def export_png(system, guest, output):
-    """Copy one closed virtual PNG to a caller-selected new file."""
-    from io import BytesIO
-    from PIL import Image
+def check_png_path(guest):
     require(guest.startswith('/tmp/') and posixpath.normpath(guest) == guest and
             not any(ch in guest for ch in ('\\', ':', '\0')) and guest.lower().endswith('.png'),
-            'expected an absolute PNG path under guest /tmp')
-    require(not any(path == guest and writable for _, writable, path, _ in system.streams.values()),
-            'guest PNG still open for writing')
-    data = system.files.get(guest)
+            'expected an absolute PNG path in the guest temporary directory')
+
+
+def png_open(system, guest):
     from memory_file import MemoryFile
-    require(not any(isinstance(stream, MemoryFile) and stream.writable() and stream.data is data
-                    for stream in getattr(system, 'fds', {}).values()), 'guest PNG still open for writing')
+    data = system.files.get(guest)
+    return (any(path == guest and writable for _, writable, path, _ in system.streams.values())
+            or any(isinstance(stream, MemoryFile) and stream.writable() and stream.data is data
+                   for stream in getattr(system, 'fds', {}).values()))
+
+
+def pngs_ready(system, images):
+    return all(system.files.get(path) and not png_open(system, path) for path, _ in images)
+
+
+def guest_png(system, guest):
+    from io import BytesIO
+    from PIL import Image
+    check_png_path(guest)
+    require(not png_open(system, guest), 'guest PNG still open for writing')
+    data = system.files.get(guest)
     require(data and len(data) <= 128 << 20 and data.startswith(b'\x89PNG\r\n\x1a\n'),
             'missing or invalid guest PNG')
     with Image.open(BytesIO(data), formats=['PNG']) as image:
@@ -738,17 +761,29 @@ def export_png(system, guest, output):
         image.verify()
     with Image.open(BytesIO(data), formats=['PNG']) as image:
         image.load()
-    with output.open('xb') as stream:
-        stream.write(data)
-    return dict(width=width, height=height, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+    return data, dict(width=width, height=height, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
 
 
-def limit_presentations(vm, limit, capture):
+def export_pngs(system, images):
+    """Validate every image first. Only the host caller chooses output names."""
+    checked = [guest_png(system, source) for source, _ in images]
+    for (_, output), (data, _) in zip(images, checked):
+        with output.open('xb') as stream:
+            stream.write(data)
+    return [meta for _, meta in checked]
+
+
+def export_png(system, guest, output):
+    """Copy one closed virtual PNG to a caller-selected new file."""
+    return export_pngs(system, [(guest, output)])[0]
+
+
+def limit_presentations(vm, limit, capture, images=()):
     """Stop at a completed presentation, after capture and before another guest instruction."""
     def observe(frame, raw):
         if capture:
             capture(frame, raw)
-        if frame['presented'] == limit:
+        if frame['presented'] == limit or (images and pngs_ready(vm.extension, images)):
             # Yield out of Unicorn first, so the active host command can finish
             # and the native import bridge can flush its per-slice counters.
             vm.extension.threads.present_limit_reached = True
@@ -962,6 +997,9 @@ def parser():
                            help='one-based presentation to capture, repeat up to 32 times')
             c.add_argument('--capture-last', type=int, default=0, metavar='N',
                            help='save the last N presentations at exit, up to 32 without --swapchain')
+            c.add_argument('--stop-after-png', nargs=2, action='append', default=[], metavar=('GUEST', 'OUTPUT'),
+                           help='stop at the first presentation with all requested guest PNGs closed, copy to '
+                                'new files (repeat up to 16 times)')
             c.add_argument('--export-png', nargs=2, metavar=('GUEST', 'OUTPUT'),
                            help='copy one guest /tmp/*.png after successful exit to a new Windows PNG')
             c.add_argument('--frame', type=Path, help='save the last presented frame to a PNG')
@@ -1066,15 +1104,26 @@ def main(argv=None, *, observer=None):
                 'supply --capture-frames with --capture-at or --capture-last')
         require(len(opts.capture_at) == len(set(opts.capture_at)) <= 32 and
                 all(1 <= n <= 999999 for n in opts.capture_at), 'invalid presentation selection')
-        exported = None
+        if opts.stop_after_png:
+            require(not (opts.mtk_frames or opts.stop_after_present or opts.export_png),
+                    'PNG boundary conflicts with MTKView, presentation limit or PNG export')
+            require(len(opts.stop_after_png) <= 16, 'too many guest PNGs')
         if opts.export_png:
-            source, dest = opts.export_png
-            exported = Path(dest)
-            require(not exported.exists() and not exported.is_symlink() and
-                    not (opts.frame and opts.frame.resolve() == exported.resolve()),
-                    'choose a new export PNG separate from the presentation frame')
             require(not opts.mtk_frames, 'PNG export requires normal guest exit')
-            opts.export_png = (source, exported)
+        images = [(src, Path(dst)) for src, dst in ([opts.export_png] if opts.export_png else opts.stop_after_png)]
+        outputs = []
+        for source, dest in images:
+            check_png_path(source)
+            require(not dest.exists() and not dest.is_symlink() and
+                    not (opts.frame and opts.frame.resolve() == dest.resolve()),
+                    'choose a new export PNG separate from the presentation frame')
+            outputs.append(dest)
+        require(len(set(p.resolve() for p in outputs)) == len(set(s for s, _ in images)) == len(images),
+                'duplicate guest PNG or output')
+        if opts.export_png:
+            opts.export_png = images[0]
+        else:
+            opts.stop_after_png = images
         captures = []
         for folder in (opts.capture_msl, opts.capture_readbacks, opts.capture_replay,
                        opts.capture_replay_prefixes, opts.capture_frames):
@@ -1085,12 +1134,12 @@ def main(argv=None, *, observer=None):
             require(not any(cap.is_relative_to(p) or p.is_relative_to(cap) for p in captures),
                     'choose separate capture directories')
             require(not any(path and (path.resolve().is_relative_to(cap) or cap.is_relative_to(path.resolve()))
-                            for path in (opts.report, opts.frame, exported)),
+                            for path in (opts.report, opts.frame, *outputs)),
                     'keep reports and frames outside the capture')
             captures.append(cap)
         require(len(guest) <= 255 and sum(len(x.encode())+1 for x in guest) <= 128 << 10,
                 'too many argument bytes')
-        for output, suffix in ((opts.report, '.json'), (opts.frame, '.png'), (exported, '.png')):
+        for output, suffix in [(opts.report, '.json'), (opts.frame, '.png')] + [(p, '.png') for p in outputs]:
             if output is None:
                 continue
             dest = output.resolve()
