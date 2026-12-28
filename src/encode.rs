@@ -619,6 +619,10 @@ unsafe fn record_impl(
             return Err("queue required".into());
         };
         let cb = queue.command_buffer().map_err(describe)?;
+        #[cfg(feature = "gpu-profile")]
+        if GPU_PROFILE.get() && !cb.enable_gpu_trace().map_err(describe)? {
+            return Err("could not enable GPU timestamps".into());
+        }
         let mut active = Active::None;
         if count != 0 {
             if records.is_null() || count > isize::MAX as usize / std::mem::size_of::<Record>() {
@@ -712,6 +716,35 @@ unsafe fn record_impl(
 }
 
 type Done = unsafe extern "C" fn(*mut c_void);
+#[cfg(feature = "gpu-profile")]
+thread_local! {
+    static GPU_PROFILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Diagnostic builds only. Apply to recordings made on the calling thread.
+#[cfg(feature = "gpu-profile")]
+#[no_mangle]
+pub extern "C" fn rm_gpu_profile(enabled: bool) {
+    GPU_PROFILE.set(enabled)
+}
+
+/// Rows are (kind, content, nanoseconds). Negative means data unavailable.
+#[cfg(feature = "gpu-profile")]
+#[no_mangle]
+pub unsafe extern "C" fn rm_gpu_trace(h: H, out: *mut [u64; 3], capacity: usize) -> i32 {
+    ffi(-1, || {
+        let Object::Command(c) = &get(h)?.obj else {
+            return Err("command buffer required".into());
+        };
+        let rows = c.gpu_trace().ok_or("missing GPU timestamps")?;
+        if out.is_null() || capacity < rows.len() {
+            return Err("missing or short GPU profile output".into());
+        }
+        ptr::copy_nonoverlapping(rows.as_ptr(), out, rows.len());
+        Ok(rows.len() as i32)
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rm_commit(h: H, callback: Done, user: *mut c_void) -> bool {
     commit(h, Some((callback, user as usize)))

@@ -20,6 +20,7 @@ metal2vulkan-runtime = { path = "runtime" }
 
 [features]
 multi-draw = []
+gpu-profile = ["rt/gpu-profile"]
 
 [profile.release]
 opt-level = 2

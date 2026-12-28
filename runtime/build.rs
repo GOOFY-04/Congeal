@@ -68,4 +68,52 @@ fn main() {
     raw.push('\n');
     raw.push_str(&fs::read_to_string("src/range.rs").unwrap());
     fs::write(encoder, raw).unwrap();
+    if std::env::var_os("CARGO_FEATURE_GPU_PROFILE").is_some() {
+        profile(&src);
+    }
+}
+
+// Only diagnostic builds carry extra Vulkan timestamp queries. Keep the
+// normal recorder, synchronization and command ownership unchanged.
+fn profile(src: &std::path::Path) {
+    println!("cargo:rerun-if-changed=src/profile.rs");
+    let file = src.join("command.rs");
+    let mut code = fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
+    for (anchor, insertion) in [
+        ("pub(crate) struct CbState {", "    trace: Option<GpuTrace>,"),
+        ("pub(crate) struct Building {", "    trace: Option<GpuTrace>,"),
+        ("state: Mutex::new(CbState {", "                    trace: None,"),
+        ("building: Some(Box::new(Building {", "                        trace: None,"),
+        ("        self.last().command = Some(command);", "        self.gpu_begin();"),
+        ("    pub(crate) fn close_encoder(&self, mut building: Box<Building>) {",
+         "        building.gpu_mark(1, 0);"),
+        ("        (building.device.core().counters).add(&mut building.tally);\n        let Building {",
+         "            trace,"),
+        ("        state.stamps = stamps;", "        state.trace = trace;"),
+    ] {
+        replace(&mut code, anchor, &format!("{anchor}\n{insertion}"));
+    }
+    code.push('\n');
+    code.push_str(&fs::read_to_string("src/profile.rs").unwrap());
+    fs::write(file, code).unwrap();
+
+    let file = src.join("encoder.rs");
+    let mut code = fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
+    replace(
+        &mut code,
+        "        recorded\n    }",
+        r#"        if recorded.is_ok() {
+            let kind = match module {
+                Module::Whole => 2,
+                Module::Tiles => 3,
+                Module::Partial => 4,
+                Module::Emulated => 5,
+                Module::EmulatedPartial => 6,
+            };
+            recording(&mut self.building).gpu_mark(kind, inner.id);
+        }
+        recorded
+    }"#,
+    );
+    fs::write(file, code).unwrap();
 }
