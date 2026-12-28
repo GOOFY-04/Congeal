@@ -252,11 +252,12 @@ class Evidence:
             self.data['firstFrameValidationNanoseconds'] = self.observer_ns
             if 'startCounters' in self.data:
                 self.data['firstFrameCounters'] = self.counters(cap.vm.encoder)
-            if self.parallel_readback:
+            if self.overlap_present:
+                cap.vm.encoder.overlap_present = True
+            elif self.parallel_readback:
                 from concurrent.futures import ThreadPoolExecutor
                 self.transfer = ThreadPoolExecutor(max_workers=1, thread_name_prefix='gpu-readback')
                 cap.vm.encoder.readback_executor = self.transfer
-                cap.vm.encoder.overlap_present = self.overlap_present
         cap.candidates[-1]['pixelFormat'] = frame['pixelFormat']
         self.keep(raw)
 
@@ -304,9 +305,14 @@ class Evidence:
         vm.encoder.finish_present()
         self.drain()
         if self.parallel_readback:
-            self.data.update(readbackWorkerFrames=vm.encoder.readback_frames,
-                             readbackWorkerNanoseconds=vm.encoder.readback_worker_ns,
-                             readbackWaitNanoseconds=vm.encoder.readback_wait_ns)
+            self.data['readbackWaitNanoseconds'] = vm.encoder.readback_wait_ns
+            if self.overlap_present:
+                self.data.update(readbackInlineFrames=vm.encoder.readback_frames,
+                                 readbackInlineNanoseconds=vm.encoder.readback_copy_ns,
+                                 readbackAfterSubmitFrames=vm.encoder.readback_after_submit)
+            else:
+                self.data.update(readbackWorkerFrames=vm.encoder.readback_frames,
+                                 readbackWorkerNanoseconds=vm.encoder.readback_copy_ns)
         if self.overlap_present:
             self.data.update(deferredCommands=vm.encoder.deferred_commands,
                              deferredNanoseconds=vm.encoder.deferred_ns,

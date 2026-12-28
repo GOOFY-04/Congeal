@@ -68,9 +68,13 @@ next submission's completion counters advance. The first scene frame stays
 synchronous. `-ParallelValidation` independently checks one immutable frame
 at a time with the native pixel observer.
 
-`-OverlapPresent` implies `-ParallelReadback`. It also lets the main ARM64
-thread prepare the next command after one eligible render command reaches
-scheduled status. The queue slot and retained references stay live. The
+`-OverlapPresent` also overlaps one readback, and takes precedence if
+both switches are set. It submits the blit in queue order and delays the
+host copy until just after the next commit, while that GPU work is in flight.
+An earlier observer boundary or shutdown drains the transfer as needed.
+The copy runs on the submitting thread to avoid contending for the Python
+interpreter lock during command recording. The ARM64 guest can prepare the
+next command once one eligible render command reaches scheduled status. The queue slot and retained references stay live. The
 runtime runs scheduled handlers on the submitting thread, waits for actual
 completion before reporting success, then invokes completion handlers once.
 A suspended import resumes before its first side effect. A timer interruption
@@ -89,6 +93,10 @@ cannot publish a successful completion.
 `deferredNanoseconds` counts the time between scheduling and joining,
 including guest work and any GPU idle time. `deferredWaitNanoseconds` is
 the remaining main-thread GPU wait at that join. `readbackWorkerNanoseconds`
-includes the transfer wait and copy. `readbackWaitNanoseconds` measures the
-join visible to the main thread. These intervals may overlap. Do not sum
+includes the transfer wait and copy in worker mode. In inline mode
+`readbackInlineNanoseconds` includes the wait and copy, and
+`readbackAfterSubmitFrames` counts joins after a subsequent commit.
+`readbackWaitNanoseconds` measures the entire join visible to the main
+thread in either mode. The following command's `waitNanoseconds` starts
+after the join. These intervals may overlap GPU work. Do not sum
 them or interpret the entire deferral as time saved.

@@ -148,7 +148,8 @@ class EncoderABI:
         self.backend_seconds=0.0
         self.readback_ns = 0
         self.readback_executor = None
-        self.readback_worker_ns = self.readback_wait_ns = self.readback_frames = 0
+        self.readback_copy_ns = self.readback_wait_ns = self.readback_frames = 0
+        self.readback_after_submit = 0
         self._presenting = None
         self.overlap_present = False
         self.deferred_commands = self.deferred_ns = self.deferred_wait_ns = 0
@@ -1182,11 +1183,23 @@ class EncoderABI:
                         if state['present']:
                             self._present(state['present'], state)
                         return vm.callbacks.handlers(cmd, state.pop('scheduled', []))
+                    waiting = committed
+                    if self._presenting is not None and self.overlap_present:
+                        # This command is in flight. Copy the previous drawable
+                        # before adding any of this batch's completion counters.
+                        # A failed observer must still wait out the new command.
+                        try:
+                            self.finish_present()
+                        except BaseException:
+                            vm.metal.checked(lib.rm_wait(cb, False))
+                            raise
+                        self.readback_after_submit += 1
+                        waiting = time.perf_counter_ns()
                     completed = self._wait_batch(cb, samples)
                 finally:
                     if handoff is None:
                         vm.metal.destroy(cb)
-                self._retire_batch(batch, started, completed - committed, saved, grouped)
+                self._retire_batch(batch, started, completed - waiting, saved, grouped)
                 if uploads:
                     vm.metal_abi.uploaded_bytes += sum(r.args[2] for r in uploads if r.op == 5)
                     for entry in pending:
@@ -1302,7 +1315,8 @@ class EncoderABI:
         state['displayed']=True
         desc = vm.handle(target, 'MTLTexture')
         start = time.perf_counter_ns()
-        raw = vm.metal_abi.blit_readback(target, reuse=True, executor=self.readback_executor)
+        raw = vm.metal_abi.blit_readback(target, reuse=True, executor=self.readback_executor,
+                                         defer_copy=self.overlap_present)
         self.readback_ns += time.perf_counter_ns() - start
         passes = []
         previous = None
@@ -1315,7 +1329,7 @@ class EncoderABI:
                      presented=self.presented + 1, passes=passes,
                      clearColor=self._target_clear(records, vm.metal_abi.textures[target]))
         view = display.get('view', 0)
-        if self.readback_executor is not None:
+        if self.overlap_present or self.readback_executor is not None:
             self._presenting = frame, view
         else:
             self._publish_present(frame, view, raw)
@@ -1332,7 +1346,7 @@ class EncoderABI:
         waited = time.perf_counter_ns() - started
         self.readback_ns += waited
         self.readback_wait_ns += waited
-        self.readback_worker_ns += elapsed
+        self.readback_copy_ns += elapsed
         self.readback_frames += 1
         self._publish_present(frame, view, raw)
 

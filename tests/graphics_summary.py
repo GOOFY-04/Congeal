@@ -22,20 +22,30 @@ def check(condition, message):
 
 WORKER_TIMES = ('validationWorkerFrames', 'validationWorkerCpuNanoseconds', 'validationWaitNanoseconds')
 READBACK_TIMES = ('readbackWorkerFrames', 'readbackWorkerNanoseconds', 'readbackWaitNanoseconds')
+INLINE_READBACK = ('readbackInlineFrames', 'readbackInlineNanoseconds', 'readbackWaitNanoseconds')
+AFTER_SUBMIT = 'readbackAfterSubmitFrames'
 DEFERRED_TIMES = ('deferredCommands', 'deferredNanoseconds', 'deferredWaitNanoseconds')
 
 
 def readback_times(counts, frames, seconds, required=False, overlap=False):
     """All presentations after the synchronous first must have been joined."""
-    overlap = overlap or any(k in counts for k in DEFERRED_TIMES)
+    inline = any(k in counts for k in (*INLINE_READBACK[:2], AFTER_SUBMIT))
+    overlap = overlap or inline or any(k in counts for k in DEFERRED_TIMES)
     if not required and not overlap and not any(k in counts for k in READBACK_TIMES):
         return {}
-    values = [counts.get(k) for k in READBACK_TIMES]
+    names = INLINE_READBACK if inline else READBACK_TIMES
+    values = [counts.get(k) for k in names]
     check(all(type(v) is int and v >= 0 for v in values) and values[0] == frames - 1
           and max(values[1:]) < (seconds + 1)*1e9
           and (min(values[1:]) > 0 if values[0] else not any(values[1:])),
           'invalid parallel readback')
-    result = dict(zip(READBACK_TIMES, values))
+    result = dict(zip(names, values))
+    if inline:
+        joined = counts.get(AFTER_SUBMIT)
+        check(not any(k in counts for k in READBACK_TIMES[:2])
+              and type(joined) is int and 0 <= joined <= values[0] and values[1] <= values[2],
+              'invalid inline readback')
+        result[AFTER_SUBMIT] = joined
     if overlap:
         deferred = [counts.get(k) for k in DEFERRED_TIMES]
         check(all(type(v) is int and v >= 0 for v in deferred)

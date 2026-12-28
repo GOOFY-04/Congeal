@@ -43,6 +43,25 @@ class SceneEvidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'scheduled presentation'):
             validation_counts(dict(valid, deferredCommands=3))
 
+    def test_inline_readback_counters_require_a_single_copy_path(self):
+        from general_graphics import validation_counts
+        base = dict(firstFrameValidationNanoseconds=7, validationNanoseconds=14,
+                    readbackInlineFrames=3, readbackInlineNanoseconds=220, readbackWaitNanoseconds=240,
+                    readbackAfterSubmitFrames=2, deferredCommands=3, deferredNanoseconds=120,
+                    deferredWaitNanoseconds=9)
+        valid = dict(base, benchmarkSeconds=1.0, scenePresentations=[{}] * 4)
+        self.assertEqual(validation_counts(valid, require_overlap=True), base)
+        for wrong in (dict(readbackWorkerFrames=3), dict(readbackWorkerNanoseconds=220),
+                      dict(readbackInlineFrames=4), dict(readbackInlineNanoseconds=250),
+                      dict(readbackAfterSubmitFrames=4), dict(readbackAfterSubmitFrames=True),
+                      dict(readbackAfterSubmitFrames=-1)):
+            with self.assertRaisesRegex(ValueError, 'readback'):
+                validation_counts(dict(valid, **wrong), require_overlap=True)
+        for key in base:
+            if key.startswith('readback'):
+                with self.assertRaisesRegex(ValueError, 'readback'):
+                    validation_counts({k: v for k, v in valid.items() if k != key})
+
     def test_worker_counts(self):
         from general_graphics import validation_counts
         data = dict(firstFrameValidationNanoseconds=7, validationNanoseconds=14,

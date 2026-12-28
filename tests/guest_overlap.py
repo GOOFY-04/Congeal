@@ -75,6 +75,27 @@ class Readback(unittest.TestCase):
             submit()
         self.assertCountEqual(issued, destroyed)
 
+        # The inline path orders the GPU work now and defers both the wait
+        # and immutable copy. It never calls the closed worker.
+        start = len(log)
+        abi.lib.rm_status = lambda cmd: 4
+        self.assertIsNone(abi._download(70, 8, encode, drawable=2, row=2, pitch=4, defer_copy=True))
+        cmd = issued[-1]
+        self.assertEqual(log[start:], [(cmd, True, True)])
+        self.assertIsNone(abi.blit_status)
+        data[0] = b'Y'
+        frame, elapsed = abi.finish_download()
+        data[0] = b'Z'
+        self.assertEqual(frame, b'Ybcd')
+        self.assertGreater(elapsed, 0)
+        self.assertEqual(log[start:], [(cmd, True, True), (cmd, False, True)])
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            abi._download(70, 8, encode, drawable=2, executor=worker, defer_copy=True)
+        with self.assertRaisesRegex(ValueError, 'only a drawable'):
+            abi._download(70, 8, encode, defer_copy=True)
+        abi._release_readback()
+        self.assertCountEqual(issued, destroyed)
+
 
 COMMIT, STATUS, WAIT, CONTENTS, ENCODE = range(300, 305)
 CALLBACK, COMPLETE = 0x1000, 0x1040
@@ -99,7 +120,6 @@ def prepared(native):
     vm.objects[QUEUE] = ['MTLCommandQueue', 1, 1]
     vm.encoder.queues.queues[QUEUE] = Queue(64, handle=21, active=1)
     vm.encoder.queues.commands[COMMAND] = QUEUE
-    vm.encoder.readback_executor = object()
     vm.encoder.overlap_present = True
     vm.trace = []
     log = []
@@ -178,6 +198,29 @@ class Scheduled(unittest.TestCase):
         self.assertEqual(vm.encoder.deferred_commands, 0)
         self.assertIsNone(vm.pending_graphics)
         self.assertNotEqual(state['status'], 4)
+
+    def test_copy_after_commit_precedes_wait_and_survives_observer_error(self):
+        for failure in (False, True):
+            vm, state, log = prepared(True)
+            enc = vm.encoder
+            state.update(scheduled=[], completed=[])
+            enc._presenting = ({}, None)
+            vm.metal_abi.lib.rm_commit_unobserved = lambda cb: log.append(('commit', cb)) or True
+            def copy():
+                self.assertEqual(enc.submissions, 0)
+                log.append(('copy', 17))
+                enc._presenting = None
+                if failure:
+                    raise ValueError('observer failed')
+            enc.finish_present = copy
+            if failure:
+                with self.assertRaisesRegex(ValueError, 'observer failed'):
+                    enc._submit(COMMAND, state)
+            else:
+                enc._submit(COMMAND, state)
+            self.assertEqual(log[:4], [('commit', 17), ('copy', 17), ('completed', 17), ('drop', 17)])
+            self.assertEqual(enc.readback_after_submit, int(not failure))
+            self.assertEqual(enc.submissions, int(not failure))
 
     def test_teardown_drains_both_handles_even_when_wait_fails(self):
         vm, _, log = prepared(True)

@@ -36,7 +36,7 @@ LOCAL_SELECTORS = frozenset((
 
 def eligible(enc, cmd, state):
     vm = enc.vm
-    if (enc.readback_executor is None or not vm.timed_slices or vm.callbacks.metal_stack
+    if (not enc.overlap_present or not vm.timed_slices or vm.callbacks.metal_stack
             or not state.get('retainedReferences') or cmd in enc.borrowed
             or not state['targets'] or not state['draws']
             or not (state['present'] or state.get('scheduled'))

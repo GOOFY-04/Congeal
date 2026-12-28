@@ -12,6 +12,7 @@ import time
 from array import array
 from collections.abc import Sequence
 from contextlib import ExitStack
+from functools import partial
 
 from unicorn import UC_QUERY_PAGE_SIZE, UC_PROT_READ, UC_PROT_WRITE
 from unicorn.arm64_const import UC_ARM64_REG_SP as SP
@@ -1065,7 +1066,7 @@ class MetalABI:
         row,_,_=layout(desc['pixelFormat'],w,h)
         return self._region(texture, (0, 0, 0, w, h, 1), 0, 0, row, False, layer)
 
-    def blit_readback(self, texture, layer=0, *, reuse=False, executor=None):
+    def blit_readback(self, texture, layer=0, *, reuse=False, executor=None, defer_copy=False):
         """A host verification transfer, independent of the guest's replaceRegion."""
         vm = self.vm
         desc = vm.handle(texture, 'MTLTexture')
@@ -1082,8 +1083,8 @@ class MetalABI:
             r.args[10] = layer
 
         raw = self._download(device, n, encode, drawable=desc['device'] if reuse else None,
-                             row=row, pitch=pitch, executor=executor)
-        if executor is not None:
+                             row=row, pitch=pitch, executor=executor, defer_copy=defer_copy)
+        if executor is not None or defer_copy:
             return None
         vm.trace.append('GPU texture download completed %dx%d' % (w, h))
         return raw
@@ -1108,11 +1109,11 @@ class MetalABI:
 
     def finish_download(self):
         """Join the private transfer before recycling its storage or handles."""
-        future, cmd, cache, slot = self._transfer
+        receive, cmd, cache, slot = self._transfer
         self._transfer = None
         with slot[-1] as resources:
             try:
-                raw, elapsed = future.result()
+                raw, elapsed = receive()
             finally:
                 self.vm.metal.destroy(cmd)
             if cache:
@@ -1120,11 +1121,13 @@ class MetalABI:
             self.blit_status = 4
             return raw, elapsed
 
-    def _download(self, device, n, encode, *, drawable=None, row=0, pitch=0, executor=None):
+    def _download(self, device, n, encode, *, drawable=None, row=0, pitch=0, executor=None, defer_copy=False):
         vm, lib = self.vm, self.lib
         if getattr(self, '_transfer', None) is not None:
             vm.encoder.finish_present()
-        require(executor is None or drawable is not None, 'only a drawable may use deferred readback')
+        require(not defer_copy or executor is None, 'ambiguous readback mode')
+        deferred = executor is not None or defer_copy
+        require(not deferred or drawable is not None, 'only a drawable may use deferred readback')
         self.blit_status = None
         # Keep one same-size host transfer slot for regularly presented
         # drawables. The queue and destination own their device context.
@@ -1147,7 +1150,7 @@ class MetalABI:
                 cleanup.callback(vm.metal.destroy, dst)
             # Submit here to order the blit after rendering. The guest has no
             # references to the private buffer, queue or command. The slot
-            # remains unavailable until the worker has copied immutable bytes.
+            # remains unavailable until the immutable copy is complete.
             records = (Record * 3)()
             records[0].op, records[2].op = 1, 4
             encode(records[1], dst)
@@ -1155,17 +1158,21 @@ class MetalABI:
             try:
                 vm.metal.checked(commit_for_wait(lib, cmd))
                 args = (vm.metal, lib, cmd, dst, n, row, pitch)
-                if executor is not None:
+                if deferred:
                     try:
                         # The runtime has one physical queue. Require the blit
                         # to reach vkQueueSubmit before another commit can
                         # enqueue a write to the same drawable.
                         vm.metal.checked(lib.rm_wait(cmd, True))
-                        task = executor.submit(_copy_download, *args)
+                        # For a scheduled present, leave the host copy for
+                        # the next commit. ctypes holds the GIL during the
+                        # copy, so doing it earlier can stall guest recording.
+                        receive = (partial(_copy_download, *args) if defer_copy else
+                                   executor.submit(_copy_download, *args).result)
                     except BaseException:
                         vm.metal.checked(lib.rm_wait(cmd, False))
                         raise
-                    self._transfer = task, cmd, cache, (key, queue, dst, cleanup.pop_all())
+                    self._transfer = receive, cmd, cache, (key, queue, dst, cleanup.pop_all())
                     return None
                 raw, _ = _copy_download(*args)
                 self.blit_status = 4
