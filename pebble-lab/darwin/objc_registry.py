@@ -69,7 +69,7 @@ class ObjCRegistry:
         NSRunningApplication NSScreen NSWorkspace NSLocale NSAppearance NSView GCController NSNotificationCenter NSDistributedNotificationCenter CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions MTLComputePipelineDescriptor MTLHeapDescriptor NSBitmapImageRep NSImage
         MTLStageInputOutputDescriptor MTLFunctionConstantValues MTLFunctionConstant MTLFunctionDescriptor
-        MTLComputePipelineReflection MTLRenderPipelineReflection MTLBinding
+        MTLComputePipelineReflection MTLRenderPipelineReflection MTLBinding MTLVertexAttribute MTLAttribute
         MTLIndirectCommandBufferDescriptor MTLSharedEventListener
         MTLCommandBufferDescriptor MTLComputePassDescriptor
     """.split())

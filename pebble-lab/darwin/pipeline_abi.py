@@ -340,8 +340,8 @@ class PipelineABI:
                      stencilAttachmentPixelFormat=desc.get('stencilAttachmentPixelFormat',0),
                      fragmentFunction=desc['fragmentFunction'], graphics=g, label=desc['label'],
                      depthAttachmentPixelFormat=desc['depthAttachmentPixelFormat'])
-        require(g.pixel or mrt is not None or state['depthAttachmentPixelFormat'] or flags & 1,
-                'pipeline has no attachment')
+        require(g.pixel or mrt is not None or state['depthAttachmentPixelFormat'] or flags & 1
+                or state['fragmentFunction'], 'pipeline has neither attachments nor a fragment function')
         handle = self._compile(state)
         if not handle:
             reason = self._error()
@@ -549,6 +549,7 @@ class PipelineABI:
             if queue is not None:
                 return queue.submit(p, kind, op, args)
         if kind in ('MTLFunction', 'MTLFunctionConstantValues', 'MTLFunctionConstant',
+                    'MTLAttribute', 'MTLVertexAttribute',
                     'MTLBinding', 'MTLComputePipelineReflection', 'MTLRenderPipelineReflection', 'MTLLibrary') or (
                 kind == 'Class' and value == 'MTLFunctionConstantValues'):
             import reflection

@@ -242,6 +242,16 @@ def send(vm, receiver, kind, value, op, args):
     if kind == 'MTLLibrary' and op == 'newFunctionWithDescriptor:error:':
         return _by_descriptor(vm, receiver, *args[:2])
     if kind == 'MTLFunction':
+        if op in ('vertexAttributes', 'stageInputAttributes'):
+            vertex = op == 'vertexAttributes'
+            rows = reflect(vm, receiver, 3 if vertex else 4)
+            if not rows:
+                return 0
+            cls = 'MTLVertexAttribute' if vertex else 'MTLAttribute'
+            return vm.autorelease(vm.objc.array_taking_ownership(
+                vm.obj(cls, dict(name=r['name'], attributeIndex=r['index'], attributeType=r['type'],
+                                 isActive=r['flags'] & 1, isPatchData=(r['flags'] >> 1) & 1,
+                                 isPatchControlPointData=(r['flags'] >> 2) & 1)) for r in rows))
         if op == 'functionConstantsDictionary':
             items = {}
             for item in reflect(vm, receiver, 1):
@@ -257,7 +267,7 @@ def send(vm, receiver, kind, value, op, args):
     if kind == 'MTLLibrary' and op == 'newFunctionWithName:constantValues:error:':
         return _specialize(vm, receiver, args)
     if kind in ('MTLComputePipelineReflection', 'MTLRenderPipelineReflection',
-                'MTLBinding', 'MTLFunctionConstant') and op in value and op != 'flags':
+                'MTLBinding', 'MTLFunctionConstant', 'MTLVertexAttribute', 'MTLAttribute') and op in value and op != 'flags':
         return vm.kit.nsstring(value[op], True) if op == 'name' else value[op]
     if kind == 'Class' and value == 'MTLFunctionConstantValues' and op in ('new', 'alloc'):
         return vm.obj(value, {})

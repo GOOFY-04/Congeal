@@ -168,6 +168,7 @@ fn record(
                 }
                 pass.render_target_width = size.n(0)?;
                 pass.render_target_height = size.n(1)?;
+                pass.default_raster_sample_count = size.n(3)?;
                 // A separate opcode prevents older bridges silently rendering one layer.
                 if size.op == RenderLayeredExtent as u32 {
                     let layers = size.n(2)?;
@@ -185,8 +186,13 @@ fn record(
                 }
             }
             let extra_colors = attachments.iter().filter(|x| x.op == RenderColor as u32);
-            if r.a.is_null() && r.b.is_null() && extra_colors.clone().next().is_none() {
-                return Err("render pass requires a color or depth texture".into());
+            let no_targets = r.a.is_null() && r.b.is_null() && extra_colors.clone().next().is_none();
+            if no_targets
+                && (pass.render_target_width == 0
+                    || pass.render_target_height == 0
+                    || !matches!(pass.default_raster_sample_count, 1 | 2 | 4 | 8 | 16 | 32 | 64))
+            {
+                return Err("render pass requires attachments or a valid area and sample count".into());
             }
             let first = (!r.a.is_null()).then_some((0, r));
             for (slot, color) in first

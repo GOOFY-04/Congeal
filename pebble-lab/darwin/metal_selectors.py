@@ -22,6 +22,7 @@ METHODS = {
     'MTLTextureDescriptor': {'init', 'resourceOptions', 'setResourceOptions:', 'copy', 'copyWithZone:',
                              'setSwizzle:', *TEXTURE_DEFAULTS, *TEXTURE_SETTERS},
     PASS: {'init', 'renderTargetArrayLength', 'setRenderTargetArrayLength:',
+           'defaultRasterSampleCount', 'setDefaultRasterSampleCount:',
            'renderTargetWidth', 'renderTargetHeight', 'setRenderTargetWidth:', 'setRenderTargetHeight:'},
     COLOR + 'Array': {'objectAtIndexedSubscript:'},
     'MTLDevice': ZERO_QUERIES.union("""
@@ -144,6 +145,8 @@ METHODS[PIPELINE].update(('sampleCount', 'setSampleCount:'))
 
 
 def supports(vm, kind, value, name):
+    if kind in ('MTLVertexAttribute', 'MTLAttribute'):
+        return name in ('name', 'attributeIndex', 'attributeType', 'isActive', 'isPatchData', 'isPatchControlPointData')
     if kind == 'MTLBinding':
         return isinstance(value, dict) and name in value and name != 'flags'
     if kind == PASS and name in ('colorAttachments', 'depthAttachment', 'stencilAttachment'):
@@ -181,7 +184,8 @@ def supports(vm, kind, value, name):
         return bool(vm.extension)
     if kind == 'MTLLibrary' and name == 'functionNames':
         return hasattr(vm.metal.lib, 'rm_library_names')
-    if ((kind == 'MTLFunction' and name in ('functionType', 'functionConstantsDictionary'))
+    if ((kind == 'MTLFunction' and name in ('functionType', 'functionConstantsDictionary',
+                                               'vertexAttributes', 'stageInputAttributes'))
             or (kind == 'MTLLibrary' and name in ('newFunctionWithName:constantValues:error:',
                                                    'newFunctionWithDescriptor:error:'))
             or (kind == 'MTLDevice' and name == 'newComputePipelineStateWithFunction:options:reflection:error:')):

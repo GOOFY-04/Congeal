@@ -74,6 +74,8 @@ int32_t rm_library_names(RMRef, uint8_t *output, size_t capacity);
 RMHandle *rm_function(RMRef, const char *);
 // Query 0 returns MTLFunctionType. Queries 1 and 2 write function constants
 // and compute bindings, respectively. Return a count, or -1 on failure.
+// Queries 3 and 4 return vertex and stage input attributes. Attribute flag
+// bits 0, 1 and 2 mean active, patch data and patch control point data.
 // Constant flags bit 0 means required. Binding bits 0 and 1 mean used and argument.
 int32_t rm_reflect_function(RMRef, uint32_t query, RMReflection *, size_t capacity);
 // Query compute bindings including layout information. Null output queries size.

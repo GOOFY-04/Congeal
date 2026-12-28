@@ -1020,7 +1020,11 @@ class MetalABI:
         if kind in (0, 1):
             require(h == 1 and depth == 1 and desc['mipmapLevelCount'] == 1, 'invalid 1D texture')
         require(kind not in (5,6) or w==h,'cube faces must be square')
-        require(1 <= w <= 16384 and 1 <= h <= 16384 and w*h <= 2**26, 'invalid texture size')
+        # Linear views have already been bounded by the complete pitched span
+        # in their parent buffer. Permit a 512 MiB R32 shadow atlas while
+        # keeping both the normal image limit and the cumulative byte budget.
+        max_pixels = 1 << (27 if linear else 26)
+        require(1 <= w <= 16384 and 1 <= h <= 16384 and w*h <= max_pixels, 'invalid texture size')
         require(desc['pixelFormat'] in FORMATS, 'unsupported texture format')
         require(1<=desc['mipmapLevelCount']<=max(w,h,depth).bit_length(),'invalid mipmap count')
         managed = not linear and desc['storageMode'] == 1

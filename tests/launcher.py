@@ -3294,6 +3294,30 @@ class BufferTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'texture byte limit'):
             api._texture(1, 2)
 
+    def test_large_linear_view_retains_layout_and_byte_limits(self):
+        tex = dict(width=16384, height=8192, pixelFormat=53, textureType=2, mipmapLevelCount=1,
+                   arrayLength=1, storageMode=2, usage=3)
+        parent = dict(device=1, length=512 << 20, storageMode=2)
+        api = MetalABI.__new__(MetalABI)
+        api.lib = object()
+        api._linear_api = lambda: None
+        api.vm = SimpleNamespace(handle=lambda ptr, kind: {1: 42, 2: tex, 3: parent}[ptr])
+        api.inherit_linear_storage = False
+        api.buffers, api.textures = {3: {}}, {}
+        api.texture_bytes = api.live_texture_views = 0
+        api.texture_handle_limit = 8
+        api.texture_limit = parent['length'] - 1
+        with self.assertRaisesRegex(ValueError, 'texture size'):
+            api._texture(1, 2)
+        with self.assertRaisesRegex(ValueError, 'texture byte limit'):
+            api._texture(1, 2, linear=(3, 0, 65536))
+        with self.assertRaisesRegex(ValueError, 'linear texture layout'):
+            api._texture(1, 2, linear=(3, 4, 65536))
+        parent['length'] *= 2
+        tex['height'] += 1
+        with self.assertRaisesRegex(ValueError, 'texture size'):
+            api._texture(1, 2, linear=(3, 0, 65536))
+
     def test_managed_sync_preserves_stream_position_and_checks_ranges(self):
         tex = dict(width=13, height=9, pixelFormat=70, textureType=3,
                    mipmapLevelCount=4, arrayLength=2, device=3, storageMode=1)

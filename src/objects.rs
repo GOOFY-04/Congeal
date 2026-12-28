@@ -588,8 +588,11 @@ unsafe fn pipeline(
             } else {
                 desc.color_attachments[0] = g.color.descriptor(mask)?;
             }
-            if depth == 0 && desc.rasterization_enabled && desc.color_attachments.iter().all(Option::is_none) {
-                return Err("render pipeline requires a color or depth format".into());
+            // A fragment function may write exclusively to buffers or storage images.
+            if depth == 0 && desc.rasterization_enabled && fragment.is_null()
+                && desc.color_attachments.iter().all(Option::is_none)
+            {
+                return Err("render pipeline requires attachments or a fragment function".into());
             }
             if depth != 0 {
                 desc.depth_format = Some(depth.try_into().map_err(describe)?);

@@ -499,7 +499,7 @@ class EncoderABI:
                     'only shared depth/stencil attachments supported')
             require(all(stencil.get(k, 0) == depth.get(k, 0) for k in ('level', 'slice')),
                     'depth and stencil subresources differ')
-        require(any(targets) or z, 'missing render target')
+        memory_only = not any(targets) and not z
         layers = desc.get('renderTargetArrayLength') or 1
         dimensions, samples = set(), set()
         resolves, outputs = [], set()
@@ -550,15 +550,24 @@ class EncoderABI:
             else:
                 resolves.append(rec)
                 outputs.add(destination)
+        if memory_only:
+            size = desc.get('renderTargetWidth', 0), desc.get('renderTargetHeight', 0)
+            count = desc.get('defaultRasterSampleCount', 0)
+            require(min(size) > 0 and count in (1, 2, 4, 8, 16, 32, 64),
+                    'missing render target or explicit area and sample count')
+            dimensions.add(size)
+            samples.add(count)
         require(len(dimensions)==1, 'attachment dimensions differ')
         width, height = next(iter(dimensions))
         # The runtime clips each nonzero axis to the selected mip. Preserve
         # the render area for load/store operations as well as the viewport.
         area = (min(desc.get('renderTargetWidth') or width, width),
                 min(desc.get('renderTargetHeight') or height, height))
-        if layers > 1 or area != (width, height):
+        if memory_only or layers > 1 or area != (width, height):
             extent = Record(op=62 if layers > 1 else 61)
             extent.args[:2] = area
+            if memory_only:
+                extent.args[3] = count
             if layers > 1:
                 extent.args[2] = layers
             resolves.append(extent)
@@ -1653,7 +1662,11 @@ class EncoderABI:
             return p
         if kind == PASS and op == 'init' and not value:
             return self._pass(p)
-        if kind == PASS and value and op in ('renderTargetWidth', 'renderTargetHeight'):
+        if kind == PASS and value and op == 'setDefaultRasterSampleCount:':
+            require(0 <= args[0] < 1 << 32, 'invalid default raster sample count')
+            value['defaultRasterSampleCount'] = args[0]
+            return 0
+        if kind == PASS and value and op in ('renderTargetWidth', 'renderTargetHeight', 'defaultRasterSampleCount'):
             return value.get(op, 0)
         if kind == PASS and value and op in ('setRenderTargetWidth:', 'setRenderTargetHeight:'):
             require(0 <= args[0] <= 8192, 'invalid render target extent')

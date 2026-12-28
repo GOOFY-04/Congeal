@@ -262,6 +262,55 @@ def exercise(vm):
     require(vm.uc.mem_read(data, len(expected)) == expected, '3D depth plane pixels differ')
     print('PASS two 3D depth planes at mip 1 and two untouched neighbors')
 
+    # Names, indices, exact MTLDataType and flags come from AIR metadata.
+    source = (ROOT / 'tests/stage_inputs.metal').read_bytes()
+    lib = vm.obj('MTLLibrary', vm.metal.checked(vm.metal.library(native, source, len(source), 1)))
+
+    def function(name):
+        return send(lib, 'newFunctionWithName:', vm.kit.nsstring(name))
+
+    vs, plain, fs = map(function, ('with_attributes', 'position_only', 'buffer_fragment'))
+    for selector in ('vertexAttributes', 'stageInputAttributes'):
+        require(not send(plain, selector) and not send(fs, selector), 'attributes on a function with none')
+        attrs = send(vs, selector)
+        rows = []
+        for i in range(send(attrs, 'count')):
+            attr = send(attrs, 'objectAtIndex:', i)
+            row = [vm.handle(send(attr, 'name'), 'NSString')]
+            for key in ('attributeIndex', 'attributeType', 'isActive', 'isPatchData', 'isPatchControlPointData'):
+                require(send(attr, 'respondsToSelector:', vm.objc.sel(key)), 'missing attribute selector')
+                row.append(send(attr, key))
+            rows.append(row)
+        require(rows == [['position', 3, 4, 1, 0, 0], ['tint', 1, 6, 1, 0, 0]], f'attribute mismatch {rows}')
+    print('PASS active input attributes, declaration order, indices, types, flags and nil input lists')
+
+    # An attachmentless pass can populate a storage buffer from the fragment stage.
+    pd = send(vm.objc.cls('MTLRenderPipelineDescriptor'), 'new')
+    send(pd, 'setVertexFunction:', plain)
+    send(pd, 'setFragmentFunction:', fs)
+    state = send(device, 'newRenderPipelineStateWithDescriptor:error:', pd, vm.alloc(8))
+    require(state, 'memory-only pipeline rejected')
+    rpd = descriptor()
+    require(send(rpd, 'defaultRasterSampleCount') == 0, 'unexpected default sample count')
+    send(rpd, 'setRenderTargetWidth:', 11)
+    send(rpd, 'setRenderTargetHeight:', 7)
+    for count in (0, 3):
+        send(rpd, 'setDefaultRasterSampleCount:', count)
+        reject(rpd, 'explicit area and sample count')
+    send(rpd, 'setDefaultRasterSampleCount:', 1)
+    buf = send(device, 'newBufferWithLength:options:', 320, 0)
+    address = send(buf, 'contents')
+    vm.uc.mem_write(address, bytes(320))
+    cmd = send(queue, 'commandBuffer')
+    enc = send(cmd, 'renderCommandEncoderWithDescriptor:', rpd)
+    send(enc, 'setRenderPipelineState:', state)
+    send(enc, 'setFragmentBuffer:offset:atIndex:', buf, 0, 0)
+    send(enc, 'drawPrimitives:vertexStart:vertexCount:', 3, 0, 3)
+    submit(cmd, enc)
+    result = struct.unpack('<80I', vm.uc.mem_read(address, 320))
+    require(result == tuple(0x12340000+i for i in range(77)) + (0, 0, 0), 'buffer-only fragment output')
+    print('PASS attachmentless render, all 77 fragment writes and 3 guard words')
+
     # The private depth array has no CPU mapping. Read each chosen subresource via a GPU blit.
     def read_depth(level, layer):
         w, h = 22 >> level, 14 >> level

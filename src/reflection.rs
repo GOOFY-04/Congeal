@@ -171,6 +171,29 @@ pub unsafe extern "C" fn rm_reflect_function(
                 .iter()
                 .map(binding_entry)
                 .collect::<Result<_>>()?,
+            3 | 4 => {
+                let properties = desc.function.properties(&budget).map_err(describe)?;
+                let attributes = if query == 3 {
+                    properties.vertex_attributes()
+                } else {
+                    properties.stage_input_attributes()
+                };
+                attributes
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|a| {
+                        entry(
+                            a.name(),
+                            a.attribute_index(),
+                            a.attribute_type().as_raw(),
+                            0,
+                            u32::from(a.is_active())
+                                | (u32::from(a.is_patch_data()) << 1)
+                                | (u32::from(a.is_patch_control_point_data()) << 2),
+                        )
+                    })
+                    .collect::<Result<_>>()?
+            }
             _ => return Err("unknown reflection query".into()),
         };
         if !output.is_null() {
