@@ -138,6 +138,22 @@ class ModuleTests(unittest.TestCase):
                 self.assertEqual(runner.main(['run', *part, *extra, str(self.app)]), 125)
                 self.assertRegex(log.getvalue(), 'PNG|outputs must be separate')
 
+    def test_multiple_png_exports_require_unique_paths_and_guest_exit(self):
+        import contextlib
+        import io
+        import runner
+        def png(i):
+            return ['--export-png', f'/tmp/scene_{i}.png', str(self.app.parent/f'out_{i}.png')]
+        args = png(0) + png(1)
+        parsed = runner.parser().parse_args(['run', *args, str(self.app)])
+        self.assertEqual(parsed.export_png, [png(0)[1:], png(1)[1:]])
+        for extra in (['--stop-after-present', '2'], ['--mtk-frames', '1'],
+                      [*png(2)[:2], png(0)[-1]], [*png(1)[:2], png(2)[-1]],
+                      [item for i in range(2, 33) for item in png(i)]):
+            with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()) as log:
+                self.assertEqual(runner.main(['run', *args, *extra, str(self.app)]), 125)
+                self.assertIn('PNG', log.getvalue())
+
     def test_standard_input_limits_and_output_conflicts(self):
         import contextlib
         import io

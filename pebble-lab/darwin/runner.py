@@ -718,8 +718,11 @@ class Launcher:
             if images:
                 record['capturedPNGs'] = export_pngs(system, images)
             if not parent and not limited and code == 0 and getattr(options, 'export_png', None):
-                guest_path, output = options.export_png
-                record['exportedPNG'] = export_png(system, guest_path, output)
+                exported = export_pngs(system, options.export_png)
+                if len(exported) == 1:
+                    record['exportedPNG'] = exported[0]
+                else:
+                    record['exportedPNGs'] = exported
             if not parent and not limited and code == 0 and getattr(options, 'export_data', None):
                 record['exportedData'] = export_data(system, *options.export_data)
             if self.observer is not None:
@@ -1143,8 +1146,8 @@ def parser():
             c.add_argument('--stop-after-png', nargs=2, action='append', default=[], metavar=('GUEST', 'OUTPUT'),
                            help='stop at the first presentation with all requested guest PNGs closed, copy to '
                                 'new files (repeat up to 16 times)')
-            c.add_argument('--export-png', nargs=2, metavar=('GUEST', 'OUTPUT'),
-                           help='copy one guest /tmp/*.png after successful exit to a new Windows PNG')
+            c.add_argument('--export-png', nargs=2, action='append', default=[], metavar=('GUEST', 'OUTPUT'),
+                           help='copy a guest /tmp/*.png on exit 0 to a new Windows PNG, repeat up to 32 times')
             c.add_argument('--export-data', nargs=2, metavar=('GUEST', 'OUTPUT'),
                            help='copy one closed /tmp file on exit 0 into a new .blend, .kld or .bin of the same type')
             c.add_argument('--frame', type=Path, help='save the last presented frame to a PNG')
@@ -1260,8 +1263,9 @@ def main(argv=None, *, observer=None):
                     'PNG boundary conflicts with MTKView, presentation limit or PNG export')
             require(len(opts.stop_after_png) <= 16, 'too many guest PNGs')
         if opts.export_png:
-            require(not opts.mtk_frames, 'PNG export requires normal guest exit')
-        images = [(src, Path(dst)) for src, dst in ([opts.export_png] if opts.export_png else opts.stop_after_png)]
+            require(not (opts.mtk_frames or opts.stop_after_present), 'PNG export requires normal guest exit')
+            require(len(opts.export_png) <= 32, 'too many guest PNGs')
+        images = [(src, Path(dst)) for src, dst in (opts.export_png or opts.stop_after_png)]
         outputs = []
         for source, dest in images:
             check_png_path(source)
@@ -1272,7 +1276,7 @@ def main(argv=None, *, observer=None):
         require(len(set(p.resolve() for p in outputs)) == len(set(s for s, _ in images)) == len(images),
                 'duplicate guest PNG or output')
         if opts.export_png:
-            opts.export_png = images[0]
+            opts.export_png = images
         else:
             opts.stop_after_png = images
         exports = [(p, '.png') for p in outputs]

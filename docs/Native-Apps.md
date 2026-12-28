@@ -90,5 +90,5 @@ Blender reserves a performance CPU for the UI when scheduling [shader compilatio
 ### Presentation and export
 
 - `--stop-after-present N` counts completed app-driven presentations. The report uses `frame-limit` and omits the guest exit code. Ending before N is a failed test. This option is separate from `--mtk-frames`, which drives an MTKView.
-- `--export-png /tmp/cube.png target/apps/cube.png` exports one closed virtual PNG after successful guest exit. It refuses to overwrite files. Frame-limited runs use `--capture-frames` and `--capture-at` instead.
+- `--export-png /tmp/cube.png target/apps/cube.png` exports a closed virtual PNG after successful guest exit. This option may be repeated for up to 32 images. It refuses to overwrite files. Frame-limited runs use `--capture-frames` and `--capture-at` instead.
 - `--verify-only` checks the local artifacts and their identities without relaunching the application. Keep raw output logs local. The repository does not include application archives, Python modules, runtime-generated shaders or model weights.
