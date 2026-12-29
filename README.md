@@ -4,7 +4,7 @@ Congeal is an experimental **Metal-to-Vulkan compatibility layer for Windows x64
 
 The ARM64 path runs inside a Windows process without a macOS VM or a remote Mac. The [desktop launcher](docs/Desktop.md) opens trusted ARM64 `.app` folders and ZIP archives. The [command line](docs/Launcher.md) also accepts individual Mach-O executables. Both default to cooperative scheduling. [Parallel ARM64 workers](docs/ARM64-Parallel.md) are opt-in. Framework coverage is partial and large games can run well below real time.
 
-[Windows desktop launcher](docs/Desktop.md) · [Try the SDK](#run-the-studio-example) · [Execution path](#how-it-works) · [Progress](#compatibility-progress) · [ARM64 application tests](docs/Metal-Apps.md) · [Native Metal comparison](docs/Differential.md) · [SDK reference](docs/SDK.md)
+[Source preview and results](https://github.com/GOOFY-04/Congeal/releases/tag/v0.5.0-preview.1) · [Windows desktop launcher](docs/Desktop.md) · [Try the SDK](#run-the-studio-example) · [Execution path](#how-it-works) · [Progress](#compatibility-progress) · [ARM64 application tests](docs/Metal-Apps.md) · [Native Metal comparison](docs/Differential.md) · [SDK reference](docs/SDK.md)
 
 ## Demo · Pebble on Windows
 
@@ -49,7 +49,7 @@ macOS ARM64 .app                         Windows C++17 application
 
 The ARM64 and GPU validation runs used Windows x64 and an RTX 4060 Laptop GPU. Studio also ran on Intel integrated graphics. Comparing Studio's MinGW build on Intel with its MSVC build on NVIDIA showed a maximum difference of one level per 8-bit RGB channel. Support varies with the binary, shader and driver.
 
-[Test Unity, llama.cpp and Blender](docs/Metal-Apps.md) with one command. The nine standard processes use the same ARM64 engine, native import bridge, Vulkan DLL and device. With Afterfall save and reload enabled, the [0.4 preview regression](docs/Metal-Apps.md#preview-04) ran 11 ARM64 processes, accepted 788 of 788 Metal library requests and recorded 127,416 draws and 73,277 compute dispatches on an RTX 4060 Laptop GPU. [Resume an interrupted run](docs/Metal-Apps.md#resuming-an-interrupted-run) without losing earlier results.
+[Test Unity, llama.cpp and Blender](docs/Metal-Apps.md) with one command. The nine standard processes use the same ARM64 engine, native import bridge, Vulkan DLL and device. With Afterfall save and reload enabled, the [0.5 preview regression](docs/Metal-Apps.md#preview-05) ran 11 ARM64 processes, accepted 788 of 788 Metal library requests and recorded 160,166 draws and 73,277 compute dispatches on an RTX 4060 Laptop GPU. [Resume an interrupted run](docs/Metal-Apps.md#resuming-an-interrupted-run) without losing earlier results.
 
 | Workload | Verified | Current limit |
 | --- | --- | --- |

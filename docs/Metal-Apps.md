@@ -54,6 +54,39 @@ An actual retry with Qwen2.5 0.5B reused seven verified guest results covering 3
 
 ## Recorded runs
 
+### Preview 0.5
+
+The [0.5 source preview](https://github.com/GOOFY-04/Congeal/releases/tag/v0.5.0-preview.1)
+passed all seven scenarios using the unpacked source ZIP, warm shader caches
+and a single RTX 4060 Laptop GPU. Offline verification reproduced the summary.
+Durations are sums of guest process times. The Unity event timing and frame
+counts vary between runs.
+
+| Scenario | Processes | Seconds | Draws | Dispatches | Presents |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5 1.5B | 4 | 54.579 | 0 | 71,280 | 0 |
+| Blender orrery | 2 | 79.938 | 15,174 | 1,887 | 0 |
+| Blender viewport | 1 | 29.063 | 2,929 | 110 | 20 |
+| SwarmECS interaction | 1 | 45.250 | 1,903 | 0 | 117 |
+| SwarmECS exit | 1 | 108.625 | 1,223 | 0 | 105 |
+| Afterfall new game | 1 | 432.703 | 67,424 | 0 | 126 |
+| Afterfall continue | 1 | 383.828 | 71,513 | 0 | 132 |
+| Total | 11 | 1,133.986 | 160,166 | 73,277 | 500 |
+
+The suite recorded 2,393 submissions and accepted all 788 library requests
+without language fallback or pipeline failure. The two memory policies produced
+the same Qwen probability distribution and PPL 69.0000. The 16-token probe
+measured 30.02 tokens/s with local shared storage and 5.84 with cached storage.
+Afterfall reloaded 31 structures and 1,217 nodes and wrote another save.
+These Unity runs used silent audio.
+
+The [release report](https://github.com/GOOFY-04/Congeal/releases/download/v0.5.0-preview.1/Congeal-0.5.0-preview.1-regression.json)
+records the build digests, 637 checks and the additional game, desktop,
+[Cycles](Cycles-Metal.md#cycles-orrery) and
+[Qwen 7B](Llama-Metal.md#flash-attention-with-fp16-and-bf16-caches)
+runs. The totals above exclude those additional runs. The Blender orrery in
+the table uses a different rendering path from the separate Cycles comparison.
+
 ### Preview 0.4
 
 The [0.4 source revision](https://github.com/GOOFY-04/Congeal/commit/dc1fd81ffb4b0e9e8ec5e28275c66bf6dbd77852)
@@ -84,7 +117,7 @@ Afterfall restored 31 structures and 1,221 nodes, then wrote a second
 save. Both Unity games ran without audio, and the logs included Mono
 shutdown warnings.
 
-### Full run on the current engine
+### Earlier full run on the same machine
 
 The [private stack update](https://github.com/GOOFY-04/Congeal/commit/5f782e0)
 and the [float atomic backend](https://github.com/GOOFY-04/Congeal/commit/65feb5c)
