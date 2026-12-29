@@ -641,3 +641,34 @@ invalid frees and render ordering. With Qwen2.5 7B, five outstanding
 loans previously forced unrelated frees onto the slow path. Across two
 runs the change raised `inlineAllocatorCalls` from 2,130,325 to 2,262,261
 out of 2,262,261 ordinary allocation imports per process.
+
+### Atomic memory access on shared workers
+
+Each worker caches eight checked, writable physical spans for atomic
+operations. Every hit checks the mapping generation, full width and
+alignment. Both ends of an emulation slice clear the table. A permission
+change, an unmap or a new mapping at the same address requires a fresh
+validation. The atomic instruction and memory ordering stay unchanged.
+
+The following [microbenchmark](../tests/guest_dispatch.py) ran one
+shared CPU on a fixed host processor, with four warm-up pairs followed
+by 24 pairs of 2,097,152 increments. Each result checks the old value,
+final contents, loop count and return PC. The percentages use the median
+of the paired ratios. All 24 pairs were faster in each case.
+
+| Operation | Earlier cycles/op | Updated cycles/op | Paired change |
+| --- | ---: | ---: | ---: |
+| 32-bit LDADDAL | 30.448 | 20.805 | −32.77% |
+| 64-bit LDADDAL | 33.159 | 22.357 | −32.69% |
+| 64-bit LDAXR / STLXR | 53.296 | 43.873 | −17.07% |
+
+This measures uncontended access. The [concurrency checks](../tests/guest_shared.py)
+also ran both instruction families with two, four and eight actual engines.
+On an RTX 4060 Laptop GPU, [buffer tests](../tests/shared_buffers.py)
+verified 400,000 increments per path followed by bidirectional Vulkan
+copies for shared storage, managed staging and placed buffers, with both
+cached and local storage selected.
+
+```powershell
+python -I -B tests/guest_dispatch.py .\new --reference .\old --cases rmw-32 rmw-64 rmw-exclusive --pairs 24 --iterations 2097152
+```

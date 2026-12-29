@@ -613,13 +613,21 @@ if (handled) {{
 '''
         t = t[:start] + indent + retry.replace('\n', '\n' + indent) + t[finish:]
     # The shared engine has only parent-owned, identity-mapped RW views.
-    # Use a physical lookup for atomics. A normal Unicorn TLB entry does
-    # not authorize direct access to a protected or absent mapping.
+    # A normal TLB entry does not authorize atomic read-modify-write.
+    # Cache only a physically validated RW span, for this emulation and
+    # this worker's current mapping generation. Keep all host atomics.
     anchor = '    retaddr -= GETPC_ADJ;'
     if t.count(anchor) != 1:
         raise SystemExit('unexpected ARM64 atomic helper layout')
     t = t.replace(anchor, '''    if (uc->congeal_shared_cpu) {
         hwaddr n = (hwaddr)1 << s_bits;
+        unsigned key = ((addr >> 12) ^ (addr >> 19)) & 7;
+        struct congeal_rmw_span *hit = &uc->congeal_rmw[key];
+        bool aligned = n <= 16 && !(addr & (n - 1)) &&
+                       (a_bits <= 0 || !(addr & (((hwaddr)1 << a_bits) - 1)));
+        if (likely(aligned && hit->generation == uc->congeal_map_generation &&
+                   addr >= hit->base && n <= hit->bytes && addr - hit->base <= hit->bytes - n))
+            return hit->host + (addr - hit->base);
         MemoryRegion *mr = uc->memory_mapping(uc, addr);
         RAMBlock *rb = mr ? mr->ram_block : NULL;
         if (unlikely(!mr || !rb || !mr->ram || !mr->enabled || mr->readonly ||
@@ -629,14 +637,17 @@ if (handled) {{
                      addr < mr->addr || addr >= mr->end || n > mr->end - addr ||
                      addr - mr->addr >= rb->used_length ||
                      n > rb->used_length - (addr - mr->addr) ||
-                     n > 16 || (addr & (n - 1)) ||
-                     (a_bits > 0 && (addr & (((hwaddr)1 << a_bits) - 1))))) {
+                     !aligned)) {
             uc->invalid_addr = addr;
             uc->invalid_error = !mr ? UC_ERR_WRITE_UNMAPPED :
                 ((addr & (n - 1)) ? UC_ERR_WRITE_UNALIGNED : UC_ERR_WRITE_PROT);
             cpu_exit(env_cpu(env));
             cpu_loop_exit_restore(env_cpu(env), retaddr);
         }
+        hit->generation = uc->congeal_map_generation;
+        hit->base = mr->addr;
+        hit->bytes = MIN(mr->end - mr->addr, rb->used_length);
+        hit->host = rb->host;
         return rb->host + (addr - mr->addr);
     }
     retaddr -= GETPC_ADJ;''')
@@ -1109,6 +1120,10 @@ int congeal_import_routes_v1(uc_engine *uc, uc_hook hh,
     h = h.replace('    uint32_t congeal_rx_count;', '''    uint32_t congeal_rx_count;
     bool congeal_shared_cpu, congeal_started;
     uint32_t congeal_touch;
+    struct congeal_rmw_span {
+        uint64_t generation, base, bytes;
+        uint8_t *host;
+    } congeal_rmw[8];
     uint32_t *congeal_group_end;
     struct uc_struct *congeal_parent;
     uint64_t congeal_map_generation, congeal_stack_cell;
@@ -1121,10 +1136,14 @@ int congeal_import_routes_v1(uc_engine *uc, uc_hook hh,
     }
     uc->congeal_started = true;
     uc->congeal_touch = 0;
+    if (uc->congeal_shared_cpu)
+        memset(uc->congeal_rmw, 0, sizeof(uc->congeal_rmw));
     uc->nested_level++;''', 1)
     c = c.replace('    uc->vm_start(uc);', '''    uc->vm_start(uc);
     if (uc->congeal_group_end)
-        __atomic_store_n(uc->congeal_group_end, 1, __ATOMIC_RELEASE);''')
+        __atomic_store_n(uc->congeal_group_end, 1, __ATOMIC_RELEASE);
+    if (uc->congeal_shared_cpu)
+        memset(uc->congeal_rmw, 0, sizeof(uc->congeal_rmw));''')
     c = c.replace('    uc->mapped_block_count++;', '''    uc->mapped_block_count++;
     uc->congeal_map_generation++;
     if (block->perms & UC_PROT_EXEC)
