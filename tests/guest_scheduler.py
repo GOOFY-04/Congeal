@@ -808,6 +808,47 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual((vm.events['pthread_getspecific'], vm.events['pthread_setspecific']), (5, 3))
         self.assertEqual(gate.math_calls, 0)
 
+    def test_native_tlv_requires_a_live_plain_rw_descriptor(self):
+        import ctypes as ct
+        vm = SchedulerGuest(native=True, resources=True)
+        vm.image = SimpleNamespace(sections={('__DATA', '__thread_vars'): (LEFT, 24),
+                                             ('__DATA', '__thread_bss'): (RIGHT, 64)})
+        vm.alloc = lambda n: RIGHT+128
+        vm.heap_size = 4096
+        gate = vm.native_gate
+
+        def invoke(offset, fast):
+            vm.scheduler.slice_end = time.monotonic()+10
+            vm.uc.reg_write_batch([(X0, LEFT), (LR, RETURN)])
+            start = gate.state.inline_tlv
+            gate.begin_slice()
+            try:
+                vm.uc.emu_start(vm.stubs['__tlv_bootstrap'], RETURN)
+            finally:
+                gate.collect()
+            self.assertEqual(vm.uc.reg_read(X0), RIGHT+128+offset)
+            self.assertEqual(gate.state.inline_tlv-start, int(fast and gate.inline_data))
+
+        vm.uc.mem_write(LEFT+16, struct.pack('<Q', 8))
+        invoke(8, False)
+        invoke(8, True)
+        for prot in (1, 5, 3):
+            vm.uc.mem_protect(LEFT, 4096, prot)
+            invoke(8, prot == 3)
+        # Replace the mapping at the same address. External guest RAM must
+        # still read the current descriptor through the ordinary service.
+        buf = ct.create_string_buffer(4096)
+        struct.pack_into('<Q', buf, 16, 16)
+        vm.uc.mem_unmap(LEFT, 4096)
+        vm.uc.mem_map_ptr(LEFT, 4096, 3, ct.addressof(buf))
+        invoke(16, False)
+        invoke(16, False)
+        vm.uc.mem_unmap(LEFT, 4096)
+        vm.uc.mem_map(LEFT, 4096, 3)
+        vm.uc.mem_write(LEFT+16, struct.pack('<Q', 24))
+        invoke(24, False)
+        invoke(24, True)
+
     def test_native_tlv_rechecks_offset_and_switches_threads(self):
         vm = SchedulerGuest(native=True, resources=True)
         vm.image = SimpleNamespace(sections={('__DATA', '__thread_vars'): (LEFT, 24),

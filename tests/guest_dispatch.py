@@ -17,7 +17,8 @@ import struct
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-CASES = ('loop', 'direct', 'blr', 'rotate-96', 'stride-64k', 'stub', 'release-nil')
+DEFAULT_CASES = ('loop', 'direct', 'blr', 'rotate-96', 'stride-64k', 'stub', 'release-nil')
+CASES = (*DEFAULT_CASES, 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf')
 WARMUPS = 4
 
 
@@ -62,14 +63,45 @@ def trial(name, count, read):
     from guest_scheduler import CODE, LEFT, RETURN, X0, SchedulerGuest
     from unicorn.arm64_const import UC_CPU_ARM64_MAX, UC_ARM64_REG_PC
 
-    vm = SchedulerGuest(native=True, cpu_model=UC_CPU_ARM64_MAX)
+    vm = SchedulerGuest(native=True, resources=name == 'tlv', cpu_model=UC_CPU_ARM64_MAX)
     vm.abi.functions = set()
     uc = vm.uc
     if uc.ctl_get_cpu_model() != UC_CPU_ARM64_MAX:
         raise RuntimeError('expected ARM64 MAX CPU model')
     base, entry = 0x100000, CODE+640
     regs = [(X0, 0), (X0+24, RETURN)]
-    if name in ('rotate-96', 'stride-64k'):
+    if name == 'tlv':
+        from types import SimpleNamespace
+        from guest_scheduler import RIGHT
+        vm.image = SimpleNamespace(sections={('__DATA', '__thread_vars'): (LEFT, 24),
+                                             ('__DATA', '__thread_bss'): (RIGHT, 64)})
+        vm.alloc = lambda n: RIGHT+128
+        vm.heap_size = 4096
+        uc.mem_write(LEFT+16, struct.pack('<Q', 8))
+        # Set the descriptor for each call and accumulate every returned address.
+        regs += [(X0+19, LEFT), (X0+22, vm.stubs['__tlv_bootstrap']), (X0+23, count), (X0+25, 0)]
+        vm.code(640, 0xAA1303E0, 0xD63F02C0, 0x8B000339, 0xF10006F7, 0x54FFFF81, 0xD65F0300)
+        calls, expected = count, RIGHT+136
+    elif name == 'cosf':
+        from unicorn.arm64_const import UC_ARM64_REG_Q0
+        # Restore the same finite input before each call. cosf(0) is exact.
+        regs += [(X0+22, vm.stubs['_cosf']), (X0+23, count)]
+        vm.code(640, 0x1E2703E0, 0xD63F02C0, 0xF10006F7, 0x54FFFFA1, 0xD65F0300)
+        calls, expected = count, 0
+    elif name in ('pages-32', 'pages-512', 'pages-2048'):
+        # Touch the first 64-bit word of every 1 KiB page in a power-of-two
+        # working set. Check both the running sum and actual writes.
+        n = int(name.split('-')[1])
+        uc.mem_map(base, n*1024, 3)
+        # add x2,x19,x4,lsl #10 / ldr x5,[x2] / add x5,x5,#1 /
+        # str x5,[x2] / add x0,x0,x5 / add x4,x4,#1 / and x4,x4,x22 /
+        # subs x23,x23,#1 / b.ne loop / ret x24
+        vm.code(640, 0x8B042A62, 0xF9400045, 0x910004A5, 0xF9000045, 0x8B050000,
+                0x91000484, 0x8A160084, 0xF10006F7, 0x54FFFF01, 0xD65F0300)
+        regs += [(X0+4, 0), (X0+19, base), (X0+22, n-1), (X0+23, count)]
+        rounds, extra = divmod(count, n)
+        calls, expected = count, n*rounds*(rounds+1)//2 + extra*(rounds+1)
+    elif name in ('rotate-96', 'stride-64k'):
         n, step = (96, 8) if name == 'rotate-96' else (128, 65536)
         uc.mem_map(base, (n*step+4095) & ~4095, 5)
         targets = [base+i*step for i in range(n)]
@@ -105,6 +137,16 @@ def trial(name, count, read):
             or uc.reg_read(X0+23) or vm.scheduler.block_visits <= 0
             or vm.events['objc_release'] != (calls if name == 'release-nil' else 0)):
         raise RuntimeError(f'unexpected {name} CPU state or import count')
+    if name == 'tlv' and (vm.events['_tlv_bootstrap'] != calls or uc.reg_read(X0+25) != expected*calls
+                          or vm.native_gate.state.inline_tlv != (calls-1 if vm.native_gate.inline_data else 0)):
+        raise RuntimeError('unexpected TLV result or cache usage')
+    if name == 'cosf' and (vm.events['cosf'] != calls or uc.reg_read(UC_ARM64_REG_Q0) != 0x3F800000
+                           or vm.native_gate.state.inline_math != (calls if vm.native_gate.inline_fp else 0)):
+        raise RuntimeError('unexpected math result or call count')
+    if name.startswith('pages-'):
+        data = uc.mem_read(base, n*1024)
+        if any(struct.unpack_from('<Q', data, i*1024)[0] != rounds+(i < extra) for i in range(n)):
+            raise RuntimeError('ARM64 page writes did not match')
     return cycles/calls, vm.scheduler.clock.inline, vm.native_gate.inline
 
 
@@ -197,7 +239,7 @@ def main():
     parser.add_argument('engine', type=Path, help='trusted candidate directory containing unicorn.dll')
     parser.add_argument('--reference', type=Path, help='trusted control directory, defaults to the wheel')
     parser.add_argument('--core', type=int, help='logical processor in this thread group')
-    parser.add_argument('--cases', choices=CASES, nargs='+', default=CASES)
+    parser.add_argument('--cases', choices=CASES, nargs='+', default=DEFAULT_CASES)
     parser.add_argument('--iterations', type=int, default=2_000_000)
     parser.add_argument('--pairs', type=int, default=20)
     parser.add_argument('--json', action='store_true', help='emit individual pairs with no file paths')

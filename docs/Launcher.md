@@ -1829,6 +1829,12 @@ A range passed to `ctl_remove_cache` can span adjacent guest code mappings with 
 
 The [paired test](../tests/guest_dispatch.py) runs small ARM64 loops in two isolated processes. Both use the same native bridge, ARM64 MAX CPU model, scheduler and Windows logical processor. Only one worker runs at a time. Four warmup pairs precede each measurement. The test alternates which build runs first, checks the return PC, register values and import counts, and reads thread cycles around the guest execution including translation. VM setup and explicit garbage collection are outside that interval.
 
+The optional vector build resolves native import transfers against the current guest address map. Its fast path accepts a complete span inside one directly mapped, owned, read/write region. It rechecks permissions, region bounds and RAM backing on every call. The TLV test changes the descriptor offset, switches threads, changes page permissions and replaces the mapping at the same address. Read-only, executable and external mappings use the ordinary service.
+
+Use `--cases tlv cosf pages-32 pages-512 pages-2048` to measure the thread-local accessor, a scalar math control and three working sets of 1 KiB guest pages. The TLV loop sums every returned address. The page loops validate both the running sum and the final value on every page. These cases are opt-in to preserve the original run time of the dispatch suite.
+
+With 1.5 million operations per pair, the TLV medians were 59.48 and 57.10 host cycles per call. The updated engine used 3.91% fewer cycles by the paired median and won 19 of 20 pairs. The `cosf` control changed by −0.37% and the 32-page control by +0.08%. This measures one call path. It does not establish a game speedup. A separate experiment increasing the software TLB minimum to 4,096 entries improved the two larger page loops but slowed small loops and did not improve the active SwarmECS interval. The default sizing policy is unchanged.
+
 In the first comparison, “Previous” denotes the engine from run 14 and “Current” the one from run 37. The next table covers the later branch lookup changes. Each of the two initial sessions used 20 pairs of about two million operations per case. The columns show median host cycles per operation and the median of the paired percentage changes. A negative change means fewer cycles.
 
 | Guest loop | Previous | Current | Paired change | Faster pairs |

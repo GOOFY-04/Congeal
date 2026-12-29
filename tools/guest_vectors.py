@@ -188,6 +188,27 @@ def permission_updates(root):
     memory = root/'qemu/softmmu/memory.c'
     e = read(execution, 'cd1217667dec694f6a2f4466ee7d5415475b38744f3b389167eb9c4bd1afb215')
     m = read(memory, '7515f142c56d8cea782f6259933b5eb3e390270c74e78d4f4f655982264e24cc')
+    # Import transfers only accept ordinary, directly mapped RW RAM.
+    # Ask the *current* address-space dispatch for its live section on
+    # every call. Do not copy a whole MemoryRegionSection across the ABI.
+    e += '''
+MemoryRegion *congeal_direct_region_aarch64(struct uc_struct *uc, hwaddr addr, hwaddr bytes)
+{
+    FlatView *fv = address_space_to_flatview(&uc->address_space_memory);
+    AddressSpaceDispatch *d = flatview_to_dispatch(fv);
+    if (!d || d->uc != uc || !bytes || addr > UINT64_MAX - bytes)
+        return NULL;
+    MemoryRegionSection *s = address_space_lookup_region(d, addr, false);
+    if (!s || !s->mr || s->fv != fv || s->readonly || int128_gethi(s->size) ||
+        addr < s->offset_within_address_space || s->offset_within_region ||
+        s->offset_within_address_space != s->mr->addr)
+        return NULL;
+    hwaddr n = int128_getlo(s->size);
+    if (bytes > n || addr - s->offset_within_address_space > n - bytes)
+        return NULL;
+    return s->mr;
+}
+'''
     declare = 'MemoryRegionSection *congeal_jit_section_aarch64(FlatView *fv, MemoryRegion *mr)'
     # A page-aligned RAM range is registered as a single multipage
     # section. Never infer section numbers from flat range indices.
@@ -758,21 +779,17 @@ void *HELPER(congeal_dynamic_target)(CPUARMState *env)
 /* The synchronous import uses physical uc_mem_read/write. Resolve that
  * same address space anew for every transfer. Do not fill a guest TLB,
  * trigger an I/O callback, or expose a pointer to the mapped RAM. */
-static inline uint8_t *congeal_ram(struct uc_struct *uc, uint64_t addr,
-                                    hwaddr bytes, int write)
+MemoryRegion *congeal_direct_region_aarch64(struct uc_struct *, hwaddr, hwaddr);
+
+static inline uint8_t *congeal_ram(struct uc_struct *uc, uint64_t addr, hwaddr bytes)
 {
-    hwaddr offset = 0, len = bytes;
-    if (unlikely(!bytes || addr > UINT64_MAX - bytes)) {
+    MemoryRegion *mr = congeal_direct_region_aarch64(uc, addr, bytes);
+    if (!mr || !mr->ram || !mr->enabled || mr->subpage || mr->readonly ||
+        mr->is_iommu || mr->container != uc->system_memory ||
+        mr->perms != (UC_PROT_READ | UC_PROT_WRITE) || addr < mr->addr) {
         return NULL;
     }
-    MemoryRegion *mr = address_space_translate(&uc->address_space_memory,
-        addr, &offset, &len, write != 0, MEMTXATTRS_UNSPECIFIED);
-    if (!mr || len < bytes || !mr->ram || !mr->enabled || mr->subpage ||
-        mr->readonly || mr->is_iommu || mr->container != uc->system_memory ||
-        mr->perms != (UC_PROT_READ | UC_PROT_WRITE) ||
-        addr < mr->addr || addr - mr->addr != offset) {
-        return NULL;
-    }
+    hwaddr offset = addr - mr->addr;
     RAMBlock *ram = mr->ram_block;
     if (!ram || !ram->host || ram->mr != mr || (ram->flags & RAM_PREALLOC) ||
         offset >= ram->used_length || bytes > ram->used_length - offset) {
@@ -798,8 +815,8 @@ static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
         if (!n || n > (1u << 20)) {
             return 0;
         }
-        uint8_t *out = congeal_ram(uc, addr, n, 1);
-        uint8_t *in = src ? congeal_ram(uc, src, n, 0) : NULL;
+        uint8_t *out = congeal_ram(uc, addr, n);
+        uint8_t *in = src ? congeal_ram(uc, src, n) : NULL;
         if (!out || (src && !in)) {
             return 0;
         }
@@ -822,7 +839,7 @@ static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
                   (addr & uc->target_page_align) + bytes > uc->target_page_size))) {
         return 0;
     }
-    uint8_t *p = congeal_ram(uc, addr, bytes, write);
+    uint8_t *p = congeal_ram(uc, addr, bytes);
     if (!p) {
         return 0;
     }
