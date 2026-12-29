@@ -663,3 +663,55 @@ function identity fields differed from the corresponding FP16 submission
 records. Both identities and the full remaining schedule are pinned.
 These results cover the two prompts above. They do not measure the
 effect of cache precision on arbitrary model output.
+
+### Flash Attention with FP16 and BF16 caches
+
+Both KV formats ran fused prompt and token attention with the ARM64
+release of llama.cpp b13743. The BF16 path exercises the same mixed
+FP32 × BF16 matrix instruction with a BF16 result as the
+[standalone AIR test](Cycles-Metal.md#standalone-compute-probes).
+Use the MSL 3.1 manifest and digest for the chosen cache precision.
+For example, with the BF16 build selected in `$msl` above, run
+
+```powershell
+python -I -B tests/llama_7b.py --gpu 4060 --tokens 64 --guest-bin target/qwen7-run/bin --simd-matrix --flash-attention --bf16-kv @msl --out target/qwen7-flash-bf16
+```
+
+For FP16, omit `--bf16-kv` and use the original MSL 3.1 build without
+the BF16 macro. Omit `--flash-attention` to keep separate attention
+dispatches. The flag sets `-fa on` for both the translated guest and the native Vulkan control.
+Use `--tokens 16` with a new output directory for the shorter check.
+
+| Cache | Tokens generated | Dispatches | Total submissions | Traced compute submissions | Metal tokens/s | Native Vulkan tokens/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| FP16 | 16 | 9,472 | 80 | 64 | 18.80 | 39.58 |
+| BF16 | 16 | 9,472 | 80 | 64 | 18.61 | 40.97 |
+| FP16 | 64 | 37,888 | 320 | 256 | 19.06 | 46.28 |
+| BF16 | 64 | 37,888 | 320 | 256 | 19.23 | 47.81 |
+
+These traced runs checked 39 manifest hits, 15 compute pipelines, all
+four attention kernel specializations, cache ownership, all 29 layers on
+the GPU, exact grid and function identities and the ordered submission
+records. Both completions matched the pinned answers byte for byte for
+each cache precision. The 64-token run used 8.64% fewer dispatches and
+16.67% fewer submissions than separate attention. Peak device-local
+shared allocation was 4,450,287,616 bytes in all four runs.
+
+For timing, repeat with `--timing-only`. Eight runs used the 21-token
+prompt, 64 generated tokens and no dispatch tracing. Each run checked
+the requested flags, shader log, totals, adapter and output. The order
+was FP16 off/on, BF16 off/on, BF16 on/off, FP16 on/off.
+
+| KV format | Flash Attention | ARM64 Metal tokens/s | Native Vulkan tokens/s | Mean ARM64 GPU time (s) |
+| --- | --- | ---: | ---: | ---: |
+| FP16 | Off | 20.86, 22.02 | 45.48, 46.32 | 2.397 |
+| FP16 | On | 22.44, 22.97 | 45.97, 46.54 | 2.331 |
+| BF16 | Off | 21.67, 22.02 | 44.21, 46.51 | 2.384 |
+| BF16 | On | 22.58, 23.46 | 47.39, 46.91 | 2.327 |
+
+On this RTX 4060 Laptop GPU, mean guest decode throughput increased by
+5.9% with FP16 caches and 5.4% with BF16 caches. The decoder timed 63
+steps. GPU time is the sum of device timestamps for the whole request,
+including prompt work. These two samples per configuration cover a
+short context and warm shader caches. Startup, long-context performance
+and text quality on other prompts require separate measurements.

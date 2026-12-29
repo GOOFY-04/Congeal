@@ -79,6 +79,55 @@ class NativeControlTests(unittest.TestCase):
         self.assertEqual(app.params(64, True)[:4], ['--cache-type-k', 'bf16', '--cache-type-v', 'bf16'])
         self.assertEqual(app.params(64), app.params(64, True)[4:])
 
+    def test_flash_prompt_decode_cache_and_flags(self):
+        import llama_7b as app
+
+        for bf, fmt in ((True, 'bf16'), (False, 'f16')):
+            header = ('llama_context: flash_attn = enabled\n'
+                      'llama_kv_cache: MTL0 KV buffer size = 0.00 MiB\n'
+                      'llama_kv_cache: MTL0 KV buffer size = 14.00 MiB\n'
+                      f'llama_kv_cache: size = 14.00 MiB, K ({fmt}): 7.00 MiB, V ({fmt}): 7.00 MiB\n')
+            kernels = sorted(app.flash_kernels(bf))
+            sample = (header + 'has bfloat = true\n' + f'loaded kernel_set_rows_f32_i64_{fmt}\n'
+                      + ''.join('loaded ' + k + '\n' for k in kernels))
+            app.check_flash(sample, True, 'MTL0', bf)
+            app.check_flash(header.replace('MTL0', 'Vulkan1'), False, 'Vulkan1', bf)
+            for marker in ('enabled', 'MTL0', '0.00', f'K ({fmt})', f'V ({fmt})', 'kernel_set_rows', *kernels):
+                with self.assertRaises(ValueError, msg=marker):
+                    app.check_flash(sample.replace(marker, 'wrong'), True, 'MTL0', bf)
+            with self.assertRaises(ValueError):
+                app.check_flash(sample, True, 'MTL0', not bf)
+            with self.assertRaises(ValueError):
+                app.check_flash(sample + 'loaded ' + kernels[0], True, 'MTL0', bf)
+            with self.assertRaises(ValueError):
+                app.check_flash(header.replace('enabled', 'disabled'), False, 'MTL0', bf)
+            for flash in (True, False):
+                args = app.params(64, bf, flash)
+                self.assertEqual(args[args.index('-fa')+1], 'on' if flash else 'off')
+                self.assertEqual('--cache-type-k' in args, bf)
+
+    def test_flash_trace_and_schedule_pin_cache_precision(self):
+        import hashlib
+        from unittest.mock import patch
+        import llama_7b as app
+
+        row = dict(gridSha256='a'*64, functionSha256='b'*64, sourceFunctionSha256='c'*64)
+        pins = tuple(hashlib.sha256(s.encode('ascii')).hexdigest() for s in row.values())
+        rows = [dict(row, submission=2)]
+        schedule = app.schedule_digest(rows)
+        with patch.dict(app.FLASH_TRACE, {(True, 16): (*pins, schedule)}):
+            app.check_trace(rows, 16, '3.1', True, True)
+            self.assertEqual(app.verify_schedule(rows, 16, True, True), schedule)
+            for field in row:
+                with self.assertRaisesRegex(ValueError, field):
+                    app.check_trace([dict(rows[0], **{field: 'f'*64})], 16, '3.1', True, True)
+            with self.assertRaisesRegex(ValueError, 'language'):
+                app.check_trace(rows, 16, '3.0', True, True)
+            with self.assertRaisesRegex(ValueError, 'trace'):
+                app.check_trace(rows, 16, '3.1', False, True)
+            with self.assertRaisesRegex(ValueError, 'schedule'):
+                app.verify_schedule([dict(rows[0], submission=3)], 16, True, True)
+
     def test_exact_device(self):
         pick = native.select_adapter
         self.assertEqual(pick(self.adapters, 'Discrete'), 'Vulkan1')

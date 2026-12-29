@@ -94,7 +94,7 @@ products with row padding. The previous backend rejected the first shader.
 
 The same workflow also builds a separate `metal31-compute` artifact for
 macOS 14. Add `--msl 3.1` and use its manifest and corresponding digest.
-On an RTX 4060 Laptop GPU all nine dispatches passed, including these three
+On an RTX 4060 Laptop GPU all ten dispatches passed, including these four
 additional kernels from [bfloat.metal](../tests/bfloat.metal).
 
 - Widen all 65,536 BF16 encodings, checking NaNs by class and other values
@@ -103,6 +103,11 @@ additional kernels from [bfloat.metal](../tests/bfloat.metal).
   a nearest-even rounding boundary and the boundary itself.
 - Multiply 32 pairs of padded 8 × 8 BF16 matrices with FP32 accumulation,
   a transposed right operand and a bias. Check every output and padding byte.
+- Multiply 32 FP32 and BF16 matrix pairs with a BF16 accumulator and BF16
+  output. Round once at the end of each dot product and verify 2,048
+  results including 43 ties and all padding bytes. The original AIR
+  parser rejected this result format. The [Xcode 16.4 probes](https://github.com/GOOFY-04/Congeal/actions/runs/52559281642)
+  used manifest SHA-256 `8a74c03b2e3ef20970d26b4dc6a847893fd857e3d16bc766fc42bd5b6d2db2c2`.
 
 These are standalone Metal ABI tests with Xcode-built libraries. The
 translator can represent BF16 in wider registers. Passing doesn't imply

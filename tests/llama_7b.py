@@ -72,19 +72,58 @@ BF16_SCHEDULE = {
 }
 
 
+# Exact MSL 3.1 attention controls, keyed by (BF16 KV, generated tokens).
+# Ordered dispatch grids, specialized functions, source functions and
+# the rest of the full submission schedule are checked independently.
+FLASH_INVOCATIONS = {16: 427498880, 64: 1729720832}
+FLASH_TRACE = {
+    (False, 16): (
+        'eac0c97bfef5acf83a84944fa61006d374db9eb09198d9ae6d81fdab9f504df4',
+        'c002ebd108553ae5da14931699a640d4998de572b706dda4a83e5ef6e2fb82d8',
+        '83e78602c22974f14339dc4e63411c6dfc3cbf03945fcc0d430fcfaa07198564',
+        'b7d0f4bfe1e7671eba3adc57a2e746dadffa4c1153498baff4cd7522b79a8e53',
+    ),
+    (False, 64): (
+        'e24be0ba2efd6c90c527b0fb37f4c41f3f6d839c38f3cdaeb8d818e617544edc',
+        '770608a8a5f77a83c1042b37167cf8d38419cc1fb5ef4ab8901e29be86d14700',
+        'c6a830f00c25db92d33f2109f7902e350875bb433a5160b0dcae9bd7109a6a00',
+        '4c42d820aba898b4d62f8117809c369c0e4b35fba8b290c136e679a848fc40c9',
+    ),
+    (True, 16): (
+        'eac0c97bfef5acf83a84944fa61006d374db9eb09198d9ae6d81fdab9f504df4',
+        '1d974eb5bd434a893022fcf9cbac194b3e473edd22798111a84c64b3158ff068',
+        'af5ef676a41c131b09f3d826bd9dab3584f50546c7ad3c590a5c6c08138d2be4',
+        'f9c84f4d0df3aae0bbf2716fcf01a528eaeb1f014cf85e3e4ac911d54944c76f',
+    ),
+    (True, 64): (
+        'e24be0ba2efd6c90c527b0fb37f4c41f3f6d839c38f3cdaeb8d818e617544edc',
+        '3bc0a991992f0580a32c93e95c523ffb2cb3eab07022b7cc37b77f643ffe6044',
+        '48cf58081d816eb25ed20c7c73c1a992483edb2279a85cedc82e08de5bbee1b3',
+        'e84e5ece98ae34eca70c085846361da672dbaad7c7e5ce7354b0def154f7f45a',
+    ),
+}
+
+
 def schedule_digest(rows):
     schedule = [{k: v for k, v in row.items() if k != 'functionSha256'} for row in rows]
     payload = json.dumps(schedule, separators=(',', ':'), sort_keys=True, allow_nan=False)
     return hashlib.sha256(payload.encode('ascii')).hexdigest()
 
 
-def verify_schedule(rows, tokens, bf16=False):
+def verify_schedule(rows, tokens, bf16=False, flash=False):
     key = schedule_digest(rows)
-    check(key == (BF16_SCHEDULE if bf16 else MATRIX_SCHEDULE)[tokens], 'unexpected cross-dialect matrix schedule')
+    if flash:
+        check(key == FLASH_TRACE[bf16, tokens][3], 'unexpected Flash Attention schedule')
+    else:
+        check(key == (BF16_SCHEDULE if bf16 else MATRIX_SCHEDULE)[tokens], 'unexpected cross-dialect matrix schedule')
     return key
 
 
-def check_trace(rows, tokens, version, bf16=False):
+def check_trace(rows, tokens, version, bf16=False, flash=False):
+    if flash:
+        check(version == '3.1', 'unexpected Flash Attention language')
+        fields = ('gridSha256', 'functionSha256', 'sourceFunctionSha256')
+        return check_trace_hashes(rows, dict(zip(fields, FLASH_TRACE[bf16, tokens][:3], strict=True)))
     check(not bf16 or version == '3.1', 'unexpected BF16 shader version')
     functions = BF16_FUNCTIONS if bf16 else MATRIX_FUNCTIONS[version]
     checks = {'functionSha256': functions[tokens], 'gridSha256': MATRIX_TRACE[tokens][1]}
@@ -92,6 +131,10 @@ def check_trace(rows, tokens, version, bf16=False):
     # the full function identity but no separate source key.
     if version != '2.3' or any('sourceFunctionSha256' in row for row in rows):
         checks['sourceFunctionSha256'] = (BF16_SOURCE if bf16 else MATRIX_SOURCE)[tokens]
+    check_trace_hashes(rows, checks)
+
+
+def check_trace_hashes(rows, checks):
     for key, expected in checks.items():
         items = [row.get(key) for row in rows]
         check(all(isinstance(v, str) and re.fullmatch('[a-f0-9]{64}', v) for v in items),
@@ -100,10 +143,10 @@ def check_trace(rows, tokens, version, bf16=False):
         check(hashlib.sha256(trace).hexdigest() == expected, 'unexpected matrix trace for ' + key)
 
 
-def params(tokens, bf16=False):
+def params(tokens, bf16=False, flash=False):
     cache = ['--cache-type-k', 'bf16', '--cache-type-v', 'bf16'] if bf16 else []
     return [*cache, '-v', '-p', PROMPTS[tokens], '-n', str(tokens), '-ngl', '99', '-t', '1', '--temp', '0',
-            '--seed', '42', '--no-warmup', '-fa', 'off', '-c', '128', '--single-turn']
+            '--seed', '42', '--no-warmup', '-fa', 'on' if flash else 'off', '-c', '128', '--single-turn']
 
 
 def execute(command, folder, env, opts, name):
@@ -127,15 +170,46 @@ def windows(opts, env, device):
                                  timeout=60, check=True).stdout.decode('utf8')
         adapter = reference.select_adapter(devices, device)
         cmd = [tool, '-dev', adapter, '-m', str(opts.model.resolve()), '--load-mode', 'none',
-               '--lazy-mode', 'off', '--no-repack', *params(opts.tokens, opts.bf16_kv)]
+               '--lazy-mode', 'off', '--no-repack', *params(opts.tokens, opts.bf16_kv, opts.flash_attention)]
         execute(cmd, folder, env, opts, 'native')
 
 
-def check_bf16(text, metal, adapter):
+def check_cache(text, adapter, bf16):
+    fmt = 'bf16' if bf16 else 'f16'
     formats = re.findall(r'llama_kv_cache: size =.*?K \((\w+)\):\s*7\.00 MiB, V \((\w+)\):\s*7\.00 MiB', text)
-    owners = re.findall(r'llama_kv_cache:\s+(\S+) KV buffer size =\s+(\d+\.\d+) MiB', text)
-    check(set(formats) == {('bf16', 'bf16')} and owners and owners[-1] == (adapter, '14.00'),
-          'expected BF16 keys and values on selected GPU')
+    owners = re.findall(r'llama_kv_cache:\s+(\S+) KV buffer size =\s+(\S+) MiB', text)
+    check(set(formats) == {(fmt, fmt)} and owners and owners[-1] == (adapter, '14.00')
+          and all(item == (adapter, '0.00') for item in owners[:-1]),
+          f'expected {fmt.upper()} keys and values on selected GPU')
+
+
+def flash_kernels(bf16=False):
+    fmt = 'bf16' if bf16 else 'f16'
+    return {
+        'kernel_flash_attn_ext_blk_nqptg=8_ncpsg=64',
+        f'kernel_flash_attn_ext_{fmt}_dk128_dv128_mask=1_sinks=0_bias=0_scap=0_kvpad=0_bcm=1_ns10=512_ns20=512_nsg=4',
+        f'kernel_flash_attn_ext_vec_{fmt}_dk128_dv128_mask=1_sink=0_bias=0_scap=0_kvpad=0_sparse=0_rows=0_ns10=512_ns20=512_nsg=1_nwg=32',
+        'kernel_flash_attn_ext_vec_reduce_dv=128_nwg=32',
+    }
+
+
+def check_flash(text, metal, adapter, bf16=False):
+    check(set(re.findall(r'llama_context: flash_attn\s*=\s*(\w+)', text)) == {'enabled'},
+          'Flash Attention was disabled or unavailable')
+    if metal:
+        actual = re.findall(r'loaded (kernel_flash_attn_\S+)', text)
+        check(len(actual) == 4 and set(actual) == flash_kernels(bf16),
+              'wrong Flash Attention pipelines')
+    check_cache(text, adapter, bf16)
+    if metal:
+        cache_type = 'bf16' if bf16 else 'f16'
+        check(re.search(r'loaded kernel_set_rows_f32_i64_' + cache_type + r'\b', text)
+              and (not bf16 or re.search(r'has bfloat\s*=\s*true', text)),
+              'missing Flash Attention cache operations')
+
+
+def check_bf16(text, metal, adapter):
+    check_cache(text, adapter, True)
     if metal:
         check(re.search(r'has bfloat\s*=\s*true', text)
               and re.search(r'loaded kernel_set_rows_f32_i64_bf16\b', text)
@@ -143,7 +217,7 @@ def check_bf16(text, metal, adapter):
               'missing BF16 KV write or decode kernels')
 
 
-def answer(log, device, metal, tokens, bf16=False):
+def answer(log, device, metal, tokens, bf16=False, flash=False):
     text = log.read_text(encoding='utf8')
     generated = log.with_suffix('.txt').read_text(encoding='utf8')
     check(set(re.findall(r'offloaded (\d+/\d+) layers to GPU', text)) == {'29/29'},
@@ -153,8 +227,15 @@ def answer(log, device, metal, tokens, bf16=False):
     adapter, reported = next(iter(locations))
     check(reported == device and (adapter == 'MTL0' if metal else adapter.startswith('Vulkan')),
           'wrong accelerator')
-    if bf16:
-        check_bf16(text, metal, adapter)
+    if flash:
+        check_flash(text, metal, adapter, bf16)
+    else:
+        check(set(re.findall(r'llama_context: flash_attn\s*=\s*(\w+)', text)) == {'disabled'},
+              'unexpected or unreported Flash Attention setting')
+        if bf16:
+            check_bf16(text, metal, adapter)
+        else:
+            check_cache(text, adapter, False)
     buffers = re.findall(r'\b(MTL\d+|Vulkan\d+) model buffer size =\s+(\d+\.\d+) MiB', text)
     check(buffers and buffers[-1] == (adapter, '4168.09'), 'wrong GPU model buffer')
     check(all(s not in text for s in ('VUID-', 'Validation Error', 'Congeal stopped')), 'execution error')
@@ -171,9 +252,11 @@ def answer(log, device, metal, tokens, bf16=False):
     return output, float(speed[1])
 
 
-def verify_matrix(p, log, tokens, timing_only, version, bf16=False):
+def verify_matrix(p, log, tokens, timing_only, version, bf16=False, flash=False):
     text = log.read_text(encoding='utf8')
-    kernels = {'q4_K', 'q6_K', 'bf16' if bf16 else 'f16'}
+    kernels = {'q4_K', 'q6_K'}
+    if not flash:
+        kernels.add('bf16' if bf16 else 'f16')
     check('MTLGPUFamilyApple7' in text and re.search(r'simdgroup matrix mul\.\s*=\s*true', text)
           and set(re.findall(r'loaded kernel_mul_mm_(\w+?)_f32_bci=', text)) == kernels,
           'missing SIMD-group matrix kernels')
@@ -181,18 +264,19 @@ def verify_matrix(p, log, tokens, timing_only, version, bf16=False):
         return
     rows = p.get('dispatchDigests', [])
     order = [r['submission'] for r in rows]
-    check(len(rows) == 5*tokens and not p.get('dispatchDigestsTruncated')
+    expected_rows = (4 if flash else 5)*tokens
+    check(len(rows) == expected_rows and not p.get('dispatchDigestsTruncated')
           and order == sorted(set(order)) and 0 < order[0] <= order[-1] <= p['submissions']
           and all(r['gridRuns'] and not r['unknownFunctions'] and not r['indirectGridDispatches']
                   and sum(g[0] for g in r['gridRuns']) == r['count'] for r in rows)
           and sum(r['count'] for r in rows) == p['dispatches']
           and sum(r['directInvocations'] for r in rows) == p['directInvocations'],
           'incomplete SIMD-group matrix trace')
-    check_trace(rows, tokens, version, bf16)
+    check_trace(rows, tokens, version, bf16, flash)
     if version != '2.3' or any('sourceFunctionSha256' in row for row in rows):
         check(p.get('transferDigests') == [] and p.get('transferDigestsTruncated') is False,
               'unexpected transfers in matrix run')
-        return verify_schedule(rows, tokens, bf16)
+        return verify_schedule(rows, tokens, bf16, flash)
 
 
 def metal_options(opts):
@@ -215,8 +299,15 @@ def metal_options(opts):
 def verify(opts, hashes, report):
     family = 'Apple7' if opts.simd_matrix else 'Metal3Compute'
     tokens = opts.tokens
-    pipelines = 16 if opts.simd_matrix else 13
-    invocations = INVOCATIONS[tokens][int(opts.simd_matrix)]
+    flash = opts.flash_attention
+    if flash:
+        pipelines = 15
+        invocations = FLASH_INVOCATIONS[tokens]
+        dispatches, submissions = 592*tokens, 5*tokens
+    else:
+        pipelines = 16 if opts.simd_matrix else 13
+        invocations = INVOCATIONS[tokens][int(opts.simd_matrix)]
+        dispatches, submissions = 648*tokens, 6*tokens
     check(report['backend'] == 'Vulkan' and report['guestNetwork'] is False and
           report['experimentalFamily'] == family and report['guestMacOS'] == '14.0' and
           report['engineSha256'] == digest(opts.engine/'unicorn.dll') and
@@ -242,23 +333,25 @@ def verify(opts, hashes, report):
     schedule = None
     if opts.simd_matrix:
         schedule = verify_matrix(p, opts.out/'simd.log', tokens, opts.timing_only,
-                                 opts.msl_default or '2.3', opts.bf16_kv)
+                                 opts.msl_default or '2.3', opts.bf16_kv, flash)
     else:
         check(p['simd32Accepted'] == p['simd32Queries'] > 0, 'missing SIMD32 support')
-    arm, speed = answer(opts.out/'simd.log', p['device'], True, tokens, opts.bf16_kv)
-    native, control = answer(opts.out/'native.log', p['device'], False, tokens, opts.bf16_kv)
+    arm, speed = answer(opts.out/'simd.log', p['device'], True, tokens, opts.bf16_kv, flash)
+    native, control = answer(opts.out/'native.log', p['device'], False, tokens, opts.bf16_kv, flash)
     check(digest(opts.windows) == reference.WIN_ARCHIVE, 'wrong native control')
     check(arm == native and hashlib.sha256(arm.encode()).hexdigest() == ANSWERS[tokens],
           'greedy generation differs from native Vulkan or the reference')
-    check(p['dispatches'] == 648*tokens and p['submissions'] == 6*tokens and p['directInvocations'] == invocations
+    check(p['dispatches'] == dispatches and p['submissions'] == submissions and p['directInvocations'] == invocations
           and p['mslRequests'] == 39 and p['computePipelines'] == pipelines and
           p['gpuTimedBatches'] == p['backendBatches'] == p['submissions'] and
           p['mslVersions'] == {opts.msl_default or '2.3': 39} and p['peakDeviceLocalSharedBytes'] > 3 << 30,
           'incomplete Qwen 7B dispatches, shaders or GPU storage')
     extra = (dict(msl=opts.msl_default, manifestSha256=opts.manifest_sha256.lower(),
                   manifestHits=p['manifestHits'], emptyTensorLibraries=2) if opts.msl_default else {})
-    if opts.bf16_kv:
-        extra.update(kvCache='bf16', weights='Q4_K_M')
+    if opts.bf16_kv or flash:
+        extra.update(kvCache='bf16' if opts.bf16_kv else 'f16', weights='Q4_K_M')
+    if flash:
+        extra.update(flashAttention=True)
     if schedule is not None:
         extra.update(scheduleSha256=schedule, tracedSubmissions=len(p['dispatchDigests']))
     return dict(schema=1, device=p['device'], simdMatrix=opts.simd_matrix, tokens=tokens, **extra,
@@ -290,12 +383,16 @@ def main():
                         help='disable matrix tracing for timing while still checking kernels, totals and both answers')
     parser.add_argument('--simd-matrix', action='store_true',
                         help='select the experimental Apple 7 profile and verify the matrix kernel trace')
+    parser.add_argument('--flash-attention', action='store_true',
+                        help='verify fused prompt and decode attention on Metal 3.1 and native Vulkan')
     parser.add_argument('--bf16-kv', action='store_true', help='use a BF16 KV cache on both devices (MSL 3.1 matrix)')
     parser.add_argument('--msl-default', choices=('3.0', '3.1'), help='requires a pinned Xcode manifest')
     parser.add_argument('--metal-manifest', type=Path)
     parser.add_argument('--manifest-sha256')
     parser.add_argument('--verify-only', action='store_true')
     opts = parser.parse_args()
+    check(not opts.flash_attention or (opts.simd_matrix and opts.msl_default == '3.1'),
+          'Flash Attention requires an MSL 3.1 manifest and --simd-matrix')
     check(not opts.bf16_kv or (opts.simd_matrix and opts.msl_default == '3.1'),
           'BF16 KV requires an MSL 3.1 BF16 manifest and --simd-matrix')
     for key in ('model', 'engine', 'backend', 'out'):
@@ -311,7 +408,7 @@ def main():
     if not opts.verify_only:
         cmd = [sys.executable, '-I', '-B', '-u', str(ROOT/'congeal.py'),
                *options(opts, 'simd', timeout=opts.timeout, trace=False, bf16=opts.bf16_kv),
-               *params(opts.tokens, opts.bf16_kv)]
+               *params(opts.tokens, opts.bf16_kv, opts.flash_attention)]
         cmd[cmd.index('run')+1:cmd.index('run')+1] = [
             *compiler, '--progress', '60', '--report', str(opts.out/'simd.json')]
         if opts.simd_matrix:
