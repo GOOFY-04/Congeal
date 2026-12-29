@@ -376,11 +376,13 @@ class Darwin:
                 slot.refs = count
                 return p
         count = ob[2]+d
+        if not count and ob[0] == 'NSLock' and ob[1]:
+            require(not ob[1]['guard'].waiters, 'released NSLock with blocked waiters')
+            if gate := getattr(self, 'native_gate', None):
+                gate.forget_lock(p)
         ob[2] = count
         if not count:
             kind=ob[0]
-            if kind == 'NSLock' and ob[1]:
-                require(not ob[1]['guard'].waiters, 'released NSLock with blocked waiters')
             if kind=='NSAutoreleasePool' and ob[1]:
                 self.service('objc_autoreleasePoolPop',ob[1],0,0,0)
             if kind=='NSTimer' and ob[1]:

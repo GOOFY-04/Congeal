@@ -96,6 +96,22 @@ typedef struct {
     uint8_t codes[MAX_ATTACHMENT];
 } TextureRun;
 
+// Only the parent runs these checked objc_msgSend operations. A
+// Foundation lock shares the scheduler's out-of-line ownership cell.
+// Positions keep the event history interleaved with compute records.
+typedef struct { uint64_t owner, waiters; } FoundationLock;
+enum { NS_LOCK, NS_UNLOCK, NS_TRY, PIPELINE_MAX, PIPELINE_WIDTH, HOST_OPS };
+typedef struct {
+    uint64_t receiver, selectors[HOST_OPS];
+    FoundationLock *guard;
+    uint64_t locks, queries;
+    uint32_t used;
+    uint8_t codes[MAX_BINDINGS];
+    uint16_t positions[MAX_BINDINGS];
+    uint64_t receivers[MAX_BINDINGS];
+} HostSends;
+_Static_assert(sizeof(HostSends) == 2896, "host sends ABI mismatch");
+
 typedef struct {
     int (*read)(void *, int, void *);
     int (*write)(void *, int, const void *);
@@ -134,6 +150,7 @@ typedef struct {
     uint32_t file_size, file_used;
     uint64_t *rw_slots;
     uint64_t pthread, rw_calls, identity_calls, nil_messages, vector_calls;
+    HostSends *host;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -142,7 +159,7 @@ _Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
-_Static_assert(sizeof(Gate) == 456 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 464 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
@@ -749,6 +766,63 @@ static int simple_lock(Gate *gate, Entry *entry, uint64_t *x, void *uc, Transfer
     return 1;
 }
 
+static int host_send(Gate *gate, uint64_t *x)
+{
+    HostSends *s = gate->host;
+    const BindingRun *run = gate->bindings;
+    if (!s || !run || !x[0] || !x[1] || s->used >= MAX_BINDINGS ||
+        gate->pending || gate->draws->limit || descriptor_active(gate) ||
+        (run->limit && run->render))
+        return 0;
+    unsigned op;
+    uint64_t value = 0;
+    if (x[0] == s->receiver) {
+        FoundationLock *lock = s->guard;
+        if (!lock || !gate->thread || lock->waiters)
+            return 0;
+        if (x[1] == s->selectors[NS_UNLOCK]) {
+            if (lock->owner != gate->thread)
+                return 0;
+            op = NS_UNLOCK;
+            lock->owner = 0;
+        } else if (x[1] == s->selectors[NS_LOCK]) {
+            if (lock->owner)
+                return 0;
+            op = NS_LOCK;
+            lock->owner = gate->thread;
+        } else if (x[1] == s->selectors[NS_TRY]) {
+            op = NS_TRY;
+            if (!lock->owner) {
+                lock->owner = gate->thread;
+                value = 1;
+            }
+        } else {
+            return 0;
+        }
+        ++s->locks;
+    } else {
+        if (x[1] == s->selectors[PIPELINE_MAX])
+            op = PIPELINE_MAX;
+        else if (x[1] == s->selectors[PIPELINE_WIDTH])
+            op = PIPELINE_WIDTH;
+        else
+            return 0;
+        Owner *slot = owner(gate->ownership, x[0]);
+        if (!slot || slot->binding_kind != PIPELINE)
+            return 0;
+        // For a compute pipeline the two halves hold immutable limits.
+        value = (uint32_t)(slot->length >> (op == PIPELINE_MAX ? 0 : 32));
+        if (!value)
+            return 0;
+        ++s->queries;
+    }
+    s->positions[s->used] = (uint16_t)run->message_count;
+    s->receivers[s->used] = x[0];
+    s->codes[s->used++] = (uint8_t)op;
+    x[0] = value;
+    return 1;
+}
+
 // Invoked only by a cooperating AArch64 translator at a registered SVC.
 // On a miss leave all registers and bridge state untouched. Never invoke
 // Python, stop the VM, or touch guest memory inside a translated block.
@@ -849,7 +923,8 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     if (entry->kind == SERVICE && (append_draw(gate->draws, index, x) || append_binding(NULL, gate, index, x, NULL))) {
         x[0] = 0;
     } else if (entry->kind == SERVICE) {
-        if (!append_attachment(gate->attachment, index, x, x) &&
+        if (!(entry->reg == 1 && host_send(gate, x)) &&
+            !append_attachment(gate->attachment, index, x, x) &&
             !append_texture(gate->texture, index, x, x))
             return 0;
     } else if (entry->kind != NIL_ARC || !count_arc(gate, entry, x)) {

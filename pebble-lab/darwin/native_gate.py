@@ -241,6 +241,16 @@ class TextureRun(ct.Structure):
                 ('codes', ct.c_ubyte * ATTACH_SLOTS)]
 
 
+HOST_OPS = ('lock', 'unlock', 'tryLock', 'maxTotalThreadsPerThreadgroup', 'threadExecutionWidth')
+HOST_EVENTS = tuple('msg.' + op for op in HOST_OPS)
+
+
+class HostSends(ct.Structure):
+    _fields_ = [('receiver', Q), ('selectors', Q * len(HOST_OPS)), ('guard', P),
+                ('locks', Q), ('queries', Q), ('used', U), ('codes', ct.c_ubyte * MAX_BINDINGS),
+                ('positions', ct.c_uint16 * MAX_BINDINGS), ('receivers', Q * MAX_BINDINGS)]
+
+
 class Gate(ct.Structure):
     _fields_ = [('read', P), ('write', P), ('fallback', P), ('unary', P),
                 ('entries', ct.POINTER(Entry)), ('gate', Q), ('result', Q),
@@ -257,14 +267,15 @@ class Gate(ct.Structure):
                 ('file_data', ct.c_char_p), ('file_token', Q), ('file_calls', Q), ('file_bytes', Q),
                 ('file_size', U), ('file_used', U), ('rw_slots', ct.POINTER(Q)),
                 ('pthread', Q), ('rw_calls', Q), ('identity_calls', Q), ('nil_messages', Q),
-                ('vector_calls', Q)]
+                ('vector_calls', Q), ('host', ct.POINTER(HostSends))]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(Gate) == 456 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
+                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 464
+                and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208
                 and ct.sizeof(BindingRun) == 85120,
                 'native import ABI mismatch')
@@ -389,7 +400,8 @@ class NativeGate:
         self.state = Gate(ct.cast(uclib.uc_reg_read, P), ct.cast(uclib.uc_reg_write, P),
                           ct.cast(self.fallback, P), ct.cast(self.unary, P), table, base, 0,
                           count, PC, X0, 0, ct.cast(uclib.uc_reg_read_batch, P), ct.cast(self.service, P))
-        self._lock_tables = None
+        self._lock_tables = self.lock_cell = None
+        self.host = HostSends()
         self.state.cosine = ct.cast(self.crt.cos, P)
         self.state.draws = ct.pointer(self.draws)
         if self.arena:
@@ -403,6 +415,7 @@ class NativeGate:
             self.state.bindings = ct.pointer(self.bindings)
             self.state.attachment = ct.pointer(self.attachment)
             self.state.texture = ct.pointer(self.texture)
+            self.state.host = ct.pointer(self.host)
         hook = ct.c_size_t()
         err = uclib.uc_hook_add(vm.uc._uch, ct.byref(hook), u.UC_HOOK_INTR,
                                ct.cast(self.dll.import_trap, P), ct.byref(self.state), 1, 0)
@@ -454,7 +467,20 @@ class NativeGate:
             return 1
         return 0
 
+    def invalidate_host_sends(self):
+        # Dynamic class registration may introduce a guest implementation
+        # for an out-of-line resource. A new checked send must resolve it.
+        self.host.selectors[:] = (0,) * len(HOST_OPS)
+        self.host.receiver = self.host.guard = 0
+        self.lock_cell = None
+
+    def forget_lock(self, ptr):
+        if ptr == self.host.receiver:
+            self.host.receiver = self.host.guard = 0
+            self.lock_cell = None
+
     def forget(self, ptr):
+        self.forget_lock(ptr)
         obj = self.vm.objects.get(ptr)
         if type(obj) is NativeResource:
             obj.detach()
@@ -475,6 +501,68 @@ class NativeGate:
         s = self.ownership
         return ((s.retains, s.releases, s.stores, s.autoreleased, s.offered, s.claimed)
                 if s is not None else (0, 0, 0, 0, 0, 0))
+
+    def capture_host(self, ptr, op, kind, data):
+        """Learn a single immutable selector only after its checked host service."""
+        vm, host = self.vm, self.host
+        if (self.message_index is None or not self.ownership or vm.pending_graphics
+                or vm.callbacks.deallocators or ptr != self.state.args[0]
+                or not vm.objc.registered or ptr in vm.objc.records
+                or ptr in vm.swift or ptr in vm.abi.immortal or type(data) is not dict
+                or vm.objc._selector_names.get(self.state.args[1]) != op):
+            return
+        obj = vm.objects.get(ptr)
+        if not obj or obj[0] != kind or obj[1] is not data:
+            return
+        if kind == 'NSLock':
+            from lock_owners import FoundationLock
+            cls = vm.objc.records.get(vm.objc.cls(kind))
+            cell = data.get('guard')
+            if (not cls or not cls.is_host or cls.name != kind or
+                    type(cell) is not FoundationLock or not self._lock_tables):
+                return
+            # The registry is complete before any first send. A category
+            # that overrides one operation must never inherit a learned tag.
+            if vm.objc.lookup(cls.address, op):
+                return
+            self.lock_cell = cell
+            host.receiver, host.guard = ptr, ct.addressof(cell)
+        else:
+            if (kind != 'MTLComputePipelineState' or kind in vm.objc.classes or
+                    type(obj) is not NativeResource or obj.slot is None):
+                return
+            value = data.get(op)
+            if type(value) is not int or not 0 < value < (1 << 32):
+                return
+            shift = 0 if op == 'maxTotalThreadsPerThreadgroup' else 32
+            slot = obj.slot
+            slot.length = (slot.length & ~(0xffffffff << shift)) | (value << shift)
+        host.selectors[HOST_OPS.index(op)] = self.state.args[1]
+
+    def _flush_host(self, codes=b'', receiver=0):
+        """Merge chronological tails without constructing a history per message."""
+        h, vm = self.host, self.vm
+        count, h.used = h.used, 0
+        ops = bytes(h.codes)[:count]
+        self.objc_calls += count
+        vm.events['objc_msgSend'] += count
+        for code in set(ops):
+            vm.events[HOST_EVENTS[code]] += ops.count(code)
+        # Walk backwards from the last encoder message. Each service stores
+        # the number of encoder messages that had completed at that point.
+        tail, recent, i, j = [], [], len(codes), count
+        while (i or j) and len(tail) < max(vm.last_selectors.maxlen, vm.recent.maxlen):
+            if j and h.positions[j-1] == i:
+                j -= 1
+                name, token = HOST_OPS[ops[j]], h.receivers[j]
+            else:
+                i -= 1
+                name, token = ENCODER_OPS[codes[i]], receiver
+            tail.append(name)
+            if len(recent) < vm.recent.maxlen:
+                recent.append('msg ' + name + ' ' + hex(token))
+        vm.last_selectors.extend(reversed(tail))
+        vm.recent.extend(reversed(recent))
 
     def capture_draw(self, cmd, state, op, length, indexed):
         """Arm only from a successful checked indirect send, after guest IMP lookup."""
@@ -645,7 +733,12 @@ class NativeGate:
             self.dispatch_calls += dispatches
             self.barrier_calls += barriers
             self.binding_calls += count - dispatches - barriers
-        if len(events) == 1:
+        if self.host.used:
+            self.objc_calls += sends
+            vm.events['objc_msgSend'] += sends
+            vm.events.update(events)
+            self._flush_host(codes, state['encoder'])
+        elif len(events) == 1:
             self._messages(state, selectors[0], sends)
         else:
             # A mixed batch can be longer than either bounded history. Keep
@@ -909,6 +1002,8 @@ class NativeGate:
             self._flush_attachments()
         elif self.texture.receiver:
             self._flush_texture()
+        if self.host.used:
+            self._flush_host()
 
     def _fallback(self, uc, number):
         self._drain_messages()

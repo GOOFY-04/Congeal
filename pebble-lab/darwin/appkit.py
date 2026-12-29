@@ -229,6 +229,8 @@ class AppKit:
         elif kind in ('NSArray', 'NSMutableArray', 'NSSet', 'NSMutableSet'):
             value = []
         elif kind == 'NSLock':
+            if gate := getattr(self.vm, 'native_gate', None):
+                gate.forget_lock(p)
             from lock_owners import FoundationLock
             value = dict(guard=FoundationLock())
         elif kind == 'NSDateFormatter':
@@ -1557,7 +1559,10 @@ class AppKit:
             guard = v['guard']
             scheduler = getattr(self.vm.extension, 'threads', None)
             if scheduler:
-                return scheduler.foundation_lock(p, guard, op)
+                result = scheduler.foundation_lock(p, guard, op)
+                if gate := getattr(self.vm, 'native_gate', None):
+                    gate.capture_host(p, op, kind, v)
+                return result
             if op == 'unlock':
                 require(guard.owner, 'unbalanced unlock')
                 guard.owner = 0

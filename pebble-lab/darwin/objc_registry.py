@@ -191,6 +191,8 @@ class ObjCRegistry:
             self._publish(rec)
             self.dynamic_classes.add(rec.address)
         self._implementations.clear()
+        if gate := getattr(self.vm, 'native_gate', None):
+            gate.invalidate_host_sends()
         return 0
 
     def add_method(self, cls, selector, imp, types):

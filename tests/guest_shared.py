@@ -102,6 +102,45 @@ class SharedTests(unittest.TestCase):
                     self.assertEqual(report['sharedFallbacks'], 0)
                     self.assertEqual(report['replayedSlices'], 0)
 
+    def test_foundation_lock_serializes_shared_arm64_updates(self):
+        from guest_render import NSLOCK, LOCK, UNLOCK, host_fixture
+        # Hold a real Foundation lock through a guest usleep. Other threads
+        # must park and resume after the send. The load and store are ordinary
+        # instructions, deliberately separated by that forced context switch.
+        for native in (False, True):
+            vm, _ = host_fixture()
+            vm.uc.mem_map(DATA, 4096, 3)
+            vm.code(512, 0xaa1e03f8, 0xaa0003f5, 0xd2800000 | NSLOCK << 5,
+                    0xd2800001 | LOCK << 5, 0xd63f0260,       # blr x19
+                    0xf94002b6, 0xd2800000 | 1000 << 5, 0xd63f0280,  # ldr x22, [x21] / sleep
+                    0x910006d6, 0xf90002b6, 0xd2800000 | NSLOCK << 5,
+                    0xd2800001 | UNLOCK << 5, 0xd63f0260,
+                    0xaa1603e0, 0xd65f0300)
+            for _ in range(4):
+                vm.worker(512, DATA)
+            vm.uc.reg_write_batch([(X0+19, vm.stubs['_objc_msgSend']), (X0+20, vm.stubs['_usleep'])])
+            vm.scheduler.parallel = Parallel(4, shared=True, native=native)
+            cell = vm.objects[NSLOCK][1]['guard']
+            waits = []
+            pause = vm.scheduler.pause
+
+            def observe(*reason):
+                if reason[0] == 'nslock':
+                    waits.append(vm.scheduler.current.ident)
+                pause(*reason)
+            vm.scheduler.pause = observe
+            values, _, report = join(vm)
+            self.assertEqual(sorted(values), [1, 2, 3, 4])
+            self.assertEqual(int.from_bytes(vm.uc.mem_read(DATA, 8), 'little'), 4)
+            self.assertEqual(len(set(waits)), 3)
+            self.assertEqual((cell.owner, cell.waiters), (0, 0))
+            self.assertEqual(vm.events['msg.lock'], 4)
+            self.assertEqual(vm.events['msg.unlock'], 4)
+            self.assertEqual(vm.events['usleep'], 4)
+            self.assertGreaterEqual(report['sharedSlices'], 4)
+            self.assertEqual(report['sharedFallbacks'], 0)
+            self.assertEqual(report['replayedSlices'], 0)
+
     def test_worker_nil_messages_and_arc(self):
         # Preserve LR and supply an invalid selector. Sending to nil
         # must not inspect it or touch the parent's object table.

@@ -51,6 +51,28 @@ same limits as pthread mutexes. Foundation locks have separate ownership
 from pthread mutexes and recursive Objective-C monitors at the same address.
 Worker engines still stop at non-null Objective-C sends.
 
+On the parent a checked host send can publish a lock cell and a fixed
+selector address. Repeated uncontended operations then update the same
+cell without leaving translated code. A waiter, a wrong owner, a
+recursive acquisition or a changed object returns to the scheduler.
+Only immutable, validated limits on live compute pipelines can use
+the corresponding read path. Dynamic class registration invalidates
+learned sends. Both paths preserve message counts and the order of the
+last selectors across interleaved compute encoder batches.
+
+`tests/guest_shared.py` forces four ARM64 threads to sleep between an
+ordinary load and store inside a locked section. It verifies three
+distinct blocked waiters, all four results, and the final owner and
+waiter count in both worker pools. `tests/guest_render.py` checks
+interleaving, rollover, per-pipeline values and receiver reuse.
+
+On the same 64-token Qwen 7B workload, alternating the checked dispatch
+and inline paths gave 11.90, 14.98, 14.82 and 11.86 tokens/s in order.
+With the inline path the two runs each recorded 82,968
+`inlineFoundationLockCalls` and 32,876 `inlineComputeLimitQueries`.
+Mean process time fell from 26.59 to 25.27 s. GPU time also fell from
+2.48 to 2.32 s. All four outputs, dispatch counts and submissions agreed.
+
 ### Sparse guest memory
 
 With `congeal_touch_v1`, workers stop at the exact instruction when they

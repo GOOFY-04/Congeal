@@ -154,7 +154,157 @@ def mixed_fixture(native=True, retained=True, *, cpu_model=None):
     return vm, state
 
 
+LOCK, UNLOCK, TRY_LOCK, MAX_THREADS, WIDTH = range(510, 515)
+NSLOCK = 0x1a00
+
+
+def host_fixture(native=True, retained=True):
+    from appkit import AppKit
+    from native_gate import HOST_OPS
+    from objc_registry import ClassInfo
+    from pipeline_abi import PipelineABI
+    vm, state = mixed_fixture(native, retained)
+    vm.kit = AppKit.__new__(AppKit)
+    vm.kit.vm, vm.kit.objc = vm, vm.objc
+    vm.objc._selector_names.update(dict(enumerate(HOST_OPS, LOCK)))
+    vm.objc.classes['NSLock'] = 0x1b00
+    vm.objc.records[0x1b00] = ClassInfo(0x1b00, 'NSLock', 0, 0, 16, False, True)
+    vm.objects[NSLOCK] = ['NSLock', None, 1]
+    vm.kit._initialize(NSLOCK)
+    vm.metal_abi.send = lambda *_: NotImplemented
+    pipeline = PipelineABI.__new__(PipelineABI)
+    pipeline.vm, pipeline.compute = vm, vm.pipeline.compute
+    vm.pipeline = pipeline
+    for token, maximum, width in ((PIPE_A, 512, 32), (PIPE_B, 1024, 64)):
+        vm.objects[token][1].update(maxTotalThreadsPerThreadgroup=maximum, threadExecutionWidth=width)
+    return vm, state
+
+
 class ComputeImports(unittest.TestCase):
+    def test_inline_host_sends_preserve_interleaved_compute_order(self):
+        calls = ((SET_PIPE, PIPE_A), (LOCK,), (TRY_LOCK,), (UNLOCK,), (MAX_THREADS,), (WIDTH,),
+                 (SET_PIPE, PIPE_B), (TRY_LOCK,), (UNLOCK,), (WIDTH,), (MAX_THREADS,), FIRST,
+                 (GROUPS, GRID, LANES), (SCOPE, 2))
+        targets = (RECEIVER, NSLOCK, NSLOCK, NSLOCK, PIPE_A, PIPE_A,
+                   RECEIVER, NSLOCK, NSLOCK, PIPE_B, PIPE_B, RECEIVER, RECEIVER, RECEIVER)
+        for retained in (True, False):
+            vm, state = host_fixture(retained=retained)
+            control, checked = host_fixture(False, retained)
+            for count in (1, 2, 128):
+                for guest in (vm, control):
+                    self.assertEqual(invoke(guest, calls, count, receivers=targets), 1633*count)
+                self.assertEqual(snapshot(vm, state), snapshot(control, checked))
+                # The checked trap also logs raw import tuples. Compare the
+                # complete message tail against the actual receiver sequence.
+                expected = ['msg ' + vm.objc.selector_name(call[0]) + ' ' + hex(receiver)
+                            for call, receiver in zip(calls, targets)]
+                self.assertEqual(list(vm.recent), (expected*count)[-vm.recent.maxlen:])
+                self.assertEqual(vm.objects[NSLOCK][1]['guard'].owner, 0)
+            g = vm.native_gate
+            self.assertEqual(g.host.used, 0)
+            self.assertEqual(g.objc_calls, len(calls)*131)
+            if g.inline:
+                self.assertGreater(g.host.queries, 500)
+                self.assertGreater(g.host.locks, 635)
+            self.assertEqual(vm.events['msg.tryLock'], 262)
+            self.assertEqual(vm.events['msg.unlock'], 262)
+            self.assertEqual(vm.events['msg.maxTotalThreadsPerThreadgroup'], 262)
+
+    def test_inline_lock_contends_yields_and_hands_off(self):
+        from guest_scheduler import Thread, LR
+        import time
+        vm, state = host_fixture()
+        g, s = vm.native_gate, vm.scheduler
+        s.slice_end = time.monotonic()+30
+        one, two = s.main, Thread(2, 0, 0, 0)
+        s.threads[two.ident] = two
+        cell = vm.objects[NSLOCK][1]['guard']
+
+        def send(t, op):
+            s.current = t
+            vm.uc.reg_write_batch([(X0, NSLOCK), (X0+1, op), (LR, RETURN)])
+            g.begin_slice()
+            try:
+                vm.uc.emu_start(vm.stubs['_objc_msgSend'], RETURN)
+                return vm.uc.reg_read(X0)
+            finally:
+                g.collect()
+
+        for op in (LOCK, TRY_LOCK, UNLOCK, LOCK):
+            self.assertEqual(send(one, op), 0)
+        self.assertEqual(g.host.locks, int(g.inline))
+        self.assertEqual(send(two, TRY_LOCK), 0)
+        before = g.host.locks
+        self.assertEqual(send(two, LOCK), 0)
+        self.assertEqual(two.wait[:2], ('nslock', NSLOCK))
+        self.assertEqual((cell.owner, cell.waiters), (one.ident, 1))
+        self.assertEqual(send(one, UNLOCK), 0)
+        self.assertIs(s.ready.popleft(), two)
+        self.assertFalse(two.wait)
+        self.assertEqual((cell.owner, cell.waiters), (two.ident, 0))
+        self.assertEqual(g.host.locks, before)
+        self.assertEqual(send(two, UNLOCK), 0)
+        self.assertEqual(g.host.locks, before+int(g.inline))
+        self.assertEqual((cell.owner, cell.waiters), (0, 0))
+        self.assertEqual(vm.events['objc_msgSend'], 8)
+        self.assertEqual(vm.events['msg.unlock'], 3)
+        self.assertEqual(g.objc_calls, 8)
+
+    def test_mutable_lock_selector_and_guest_pipeline_class_do_not_inline(self):
+        from objc_registry import ClassInfo
+        vm, state = host_fixture()
+        vm.objc.classes['MTLComputePipelineState'] = 0x1c00
+        vm.objc.records[0x1c00] = ClassInfo(0x1c00, 'MTLComputePipelineState', 0, 0, 16, False, False)
+        for key in ('lock', 'tryLock'):
+            vm.uc.mem_write(LEFT, key.encode()+b'\0')
+            self.assertEqual(invoke(vm, ((LEFT,), (UNLOCK,), (WIDTH,)), 16,
+                                    receivers=(NSLOCK, NSLOCK, PIPE_A)), (32+int(key == 'tryLock'))*16)
+        self.assertEqual(vm.native_gate.host.queries, 0)
+        self.assertFalse(vm.native_gate.host.selectors[0])
+        self.assertFalse(vm.native_gate.host.selectors[2])
+        self.assertEqual(vm.events['msg.lock'], 16)
+        self.assertEqual(vm.events['msg.tryLock'], 16)
+
+    def test_registering_a_guest_class_forgets_learned_operations(self):
+        from objc_registry import ClassInfo
+        vm, state = host_fixture()
+        calls = ((LOCK,), (UNLOCK,), (WIDTH,))
+        targets = (NSLOCK, NSLOCK, PIPE_A)
+        self.assertEqual(invoke(vm, calls, 3, receivers=targets), 96)
+        host = vm.native_gate.host
+        queries = host.queries
+        if vm.native_gate.inline:
+            self.assertEqual(queries, 2)
+        cls = 0x1e00
+        vm.objc.pending_pairs = {cls: (ClassInfo(cls, 'MTLComputePipelineState', 0, 0, 16, False, False),)}
+        vm.objc.dynamic_classes = set()
+        vm.objc.register_pair(cls)
+        self.assertFalse(any(host.selectors))
+        self.assertFalse(host.guard)
+        self.assertEqual(invoke(vm, calls, 4, receivers=targets), 128)
+        self.assertEqual(host.queries, queries)
+
+    def test_host_sends_drop_lock_identity_and_pipeline_values_on_reuse(self):
+        vm, state = host_fixture()
+        g = vm.native_gate
+        calls, targets = ((LOCK,), (UNLOCK,), (MAX_THREADS,)), (NSLOCK, NSLOCK, PIPE_A)
+        self.assertEqual(invoke(vm, calls, 4, receivers=targets), 2048)
+        old = vm.objects[NSLOCK][1]['guard']
+        vm.kit._initialize(NSLOCK)
+        self.assertIsNone(g.lock_cell)
+        self.assertEqual(g.host.receiver, 0)
+        g.forget(PIPE_A)
+        vm.alloc = lambda n: PIPE_A
+        vm.obj('MTLComputePipelineState', dict(device=1, maxTotalThreadsPerThreadgroup=256))
+        self.assertEqual(invoke(vm, calls, 4, receivers=targets), 1024)
+        self.assertEqual(old.owner, 0)
+        if g.inline:
+            self.assertIs(g.lock_cell, vm.objects[NSLOCK][1]['guard'])
+        self.assertEqual(invoke(vm, ((TRY_LOCK,),)*3, receivers=(NSLOCK,)*3), 1)
+        self.assertEqual(vm.objects[NSLOCK][1]['guard'].owner, 1)
+        with self.assertRaisesRegex(ValueError, 'recursive'):
+            invoke(vm, ((LOCK,),), receivers=(NSLOCK,))
+
     def test_mixed_compute_runs_match_ordinary_messages(self):
         for retained in (True, False):
             vm, state = mixed_fixture(retained=retained)

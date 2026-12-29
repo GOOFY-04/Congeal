@@ -635,7 +635,11 @@ class PipelineABI:
             require(op in value, 'rebuild the Metal backend for required threadgroup sizes')
             vm.abi.put(vm.uc.reg_read(UC_ARM64_REG_X8), '3Q', *value[op])
             return 0
-        if kind=='MTLComputePipelineState' and op in value:return value[op]
+        if kind == 'MTLComputePipelineState' and op in value:
+            if op in ('maxTotalThreadsPerThreadgroup', 'threadExecutionWidth'):
+                if gate := getattr(vm, 'native_gate', None):
+                    gate.capture_host(p, op, kind, value)
+            return value[op]
         if kind in ('MTLRenderPipelineState', 'MTLSamplerState', 'MTLDepthStencilState'):
             return value[op] if op in ('label', 'device') else NotImplemented
         if kind in (ATTR + 'Array', LAYOUT + 'Array', COLOR + 'Array', BUFFER_SLOT + 'Array'):
