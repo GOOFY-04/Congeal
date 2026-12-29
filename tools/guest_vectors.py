@@ -182,12 +182,89 @@ void HELPER(congeal_exit_request)(void *p, void *pc)
         (base/name).write_text(text, encoding='utf-8', newline='\n')
 
 
+def ram_index(root, execution, memory):
+    """Maintain live RAM offsets separately from QEMU's size-ordered list."""
+    header = root/'include/qemu.h'
+    h = read(header, '797e3c64f9bf75b3eaa07adcb3a2d6e23fce1a2060f232426df66d50d01cebb7')
+    h = h.replace('    QLIST_ENTRY(RAMBlock) next;', '''    QLIST_ENTRY(RAMBlock) next;
+    QLIST_ENTRY(RAMBlock) congeal_offset;''')
+    h = h.replace('    QLIST_HEAD(, RAMBlock) blocks;', '''    QLIST_HEAD(, RAMBlock) blocks;
+    QLIST_HEAD(, RAMBlock) congeal_offsets;''')
+    header.write_text(h, encoding='utf-8', newline='\n')
+
+    # The size-sorted list is not an offset index. After the first free,
+    # the original allocator visits every pair of RAM blocks for each new
+    # mapping. Walk the live offsets once and keep bitmap alignment when
+    # recycling a gap. Offsets are private to the emulator's RAM tracking.
+    start = execution.index('static ram_addr_t find_ram_offset_last(')
+    end = execution.index('void *qemu_ram_get_host_addr(', start)
+    execution = execution[:start] + '''
+static ram_addr_t congeal_ram_offset(struct uc_struct *uc, ram_addr_t size,
+                                    RAMBlock **previous)
+{
+    RAMBlock *block;
+    ram_addr_t cursor = 0;
+    ram_addr_t mask = uc->ram_list.freed ?
+        (((ram_addr_t)BITS_PER_LONG << TARGET_PAGE_BITS) - 1) : 0;
+
+    *previous = NULL;
+    QLIST_FOREACH(block, &uc->ram_list.congeal_offsets, congeal_offset) {
+        if (cursor <= block->offset && size <= block->offset - cursor)
+            return cursor;
+        if (block->offset > RAM_ADDR_MAX - block->max_length)
+            return RAM_ADDR_MAX;
+        ram_addr_t end = block->offset + block->max_length;
+        if (end > RAM_ADDR_MAX - mask)
+            return RAM_ADDR_MAX;
+        cursor = (end + mask) & ~mask;
+        *previous = block;
+    }
+    return size <= RAM_ADDR_MAX - cursor ? cursor : RAM_ADDR_MAX;
+}
+
+''' + execution[end:]
+    execution = execution.replace(
+        '    new_block->offset = find_ram_offset(uc, new_block->max_length);',
+        '''    RAMBlock *previous;
+    new_block->offset = congeal_ram_offset(uc, new_block->max_length, &previous);
+    if (new_block->offset == RAM_ADDR_MAX) {
+        uc->invalid_error = UC_ERR_NOMEM;
+        return;
+    }''')
+    execution = execution.replace('    /* Keep the list sorted from biggest', '''    if (previous) {
+        QLIST_INSERT_AFTER(previous, new_block, congeal_offset);
+    } else {
+        QLIST_INSERT_HEAD(&uc->ram_list.congeal_offsets, new_block, congeal_offset);
+    }
+
+    /* Keep the list sorted from biggest''')
+    execution = execution.replace('    QLIST_REMOVE_RCU(block, next);',
+                                  '''    QLIST_REMOVE(block, congeal_offset);
+    QLIST_REMOVE_RCU(block, next);''')
+    # render_memory_region maintains sorted, disjoint half-open ranges.
+    # Start at the first range that can intersect this region. Retain the
+    # upstream clipping and overlay logic for all priorities and subregions.
+    memory = memory.replace(
+        '    for (i = 0; i < view->nr && int128_nz(remain); ++i) {',
+        '''    unsigned lo = 0, hi = view->nr;
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+        if (int128_ge(base, addrrange_end(view->ranges[mid].addr)))
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    for (i = lo; i < view->nr && int128_nz(remain); ++i) {''')
+    return execution, memory
+
+
 def permission_updates(root):
     """Change guest JIT permissions with a single memory listener transaction."""
     execution = root/'qemu/exec.c'
     memory = root/'qemu/softmmu/memory.c'
     e = read(execution, 'cd1217667dec694f6a2f4466ee7d5415475b38744f3b389167eb9c4bd1afb215')
     m = read(memory, '7515f142c56d8cea782f6259933b5eb3e390270c74e78d4f4f655982264e24cc')
+    e, m = ram_index(root, e, m)
     # Import transfers only accept ordinary, directly mapped RW RAM.
     # Ask the *current* address-space dispatch for its live section on
     # every call. Do not copy a whole MemoryRegionSection across the ABI.

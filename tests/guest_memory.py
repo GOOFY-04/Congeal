@@ -823,6 +823,54 @@ def registered_text(record):
             raise RuntimeError('accepted external memory for linking')
 
 
+def mapping_churn(record):
+    """Exercise disjoint RAM, external buffers, partial splits and reused holes."""
+    for page in (1024, 4096):
+        uc = machine(page)
+        # ldr x1,[x0] / str x2,[x0,#8]
+        uc.mem_write(CODE, struct.pack('<II', 0xf9400001, 0xf9000402))
+        active = {}
+        for step in range(4):
+            for i in range(96):
+                k = (37*i + step) % 96
+                base = DATA + k*16*page
+                if base in active:
+                    continue
+                size = page*(3+(k*5+step)%11)
+                raw = ct.create_string_buffer(size) if (k+step)%3 == 1 else None
+                if raw is None:
+                    uc.mem_map(base, size, 3)
+                else:
+                    uc.mem_map_ptr(base, size, 3, ct.addressof(raw))
+                # Splits must preserve the two live neighbours.
+                words = (step << 20) + k
+                for p in (base, base+size-16):
+                    uc.mem_write(p, struct.pack('<Q', words))
+                uc.mem_protect(base+page, page, 1)
+                active[base] = size, words, raw
+            for base, (size, words, raw) in sorted(active.items()):
+                uc.reg_write(reg(2), words+step+1)
+                for p in (base, base+size-16):
+                    uc.reg_write(reg(0), p)
+                    if run(uc, CODE, 2) or uc.reg_read(reg(1)) != words:
+                        raise RuntimeError('ordinary RAM crossed a neighbouring mapping')
+                    got = struct.unpack('<QQ', uc.mem_read(p, 16))
+                    if got != (words, words+step+1):
+                        raise RuntimeError('store to wrong RAM block')
+                    if raw is not None and bytes(raw[p-base:p-base+16]) != struct.pack('<QQ', *got):
+                        raise RuntimeError('lost external mapping')
+                uc.reg_write(reg(0), base+page)
+                if run(uc, CODE+4) != u.UC_ERR_WRITE_PROT:
+                    raise RuntimeError('read-only split lost protection')
+                record('mapping-churn', [page, step, base, size, got])
+            for i, base in enumerate(sorted(active)):
+                if (i+step) % 3 == 0 or step == 3:
+                    uc.mem_unmap(base, active[base][0])
+                    del active[base]
+        if list(uc.mem_regions()) != [(CODE, CODE+0x3fff, 5)]:
+            raise RuntimeError('mapping retained after churn')
+
+
 def exercise(local):
     global u, a
     sys.path.insert(0, str(ROOT/'pebble-lab/build/deps'))
@@ -850,6 +898,7 @@ def exercise(local):
     for config in ((1024,), (4096,), (1024, True), (1024, False, True)):
         ordinary(record, *config)
     scalar(record)
+    mapping_churn(record)
     jump_targets(record)
     changing_stub_targets(record)
     fixed_targets(record)

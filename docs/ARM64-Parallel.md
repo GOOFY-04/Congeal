@@ -270,3 +270,25 @@ The five-frame elapsed times were 48.312, 45.500, 45.360 and 49.640 s.
 All three captured PNGs matched across all four runs. That is 7.2% less
 elapsed time in a short local comparison. Startup and host load affect it.
 The same configuration ran 536 draws and 29 dispatches each time.
+
+## Repeated guest memory mappings
+
+Metal buffer access, sparse heap faults and thread scheduling keep changing
+the address space. The vector engine maintains an ordered list of currently
+allocated RAM offsets alongside the size-ordered block list. It searches for
+a sufficiently large non-overlapping gap in one pass. The memory topology
+builder uses binary search to skip earlier ranges before applying the usual
+overlay and clipping rules. These changes preserve the permission checks,
+memory listeners, translation invalidation and independent worker views.
+
+The [memory differential](../tests/guest_memory.py) includes shuffled
+allocations with mixed sizes, externally backed RAM, protected middle pages,
+partial remaps and reused gaps. It checks stores, loads and protection faults
+against the reference engine at 1 KiB and 4 KiB page sizes. On the test machine
+10,452 comparisons and 864 independent checks passed.
+
+A local pair of [Director's Cut](Game-Engines.md#unreal-engine-5) runs with
+the same Python sampling enabled reached the menu at 182.98 and 137.98 s.
+The complete 49-frame replay took 306.50 and 220.59 s. Both passed the
+visual and input checks using the cooperative scheduler. This is one
+instrumented comparison. The scene and frame timing vary across starts.
