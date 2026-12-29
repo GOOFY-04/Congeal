@@ -1,0 +1,52 @@
+name: Compile llama.cpp Metal 3
+on:
+  workflow_dispatch:
+    inputs:
+      msl:
+        description: llama.cpp device language version
+        type: choice
+        required: true
+        default: '3.1'
+        options:
+          - '3.0'
+          - '3.1'
+
+permissions:
+  contents: read
+
+jobs:
+  llama:
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      MSL_VERSION: ${{ inputs.msl }}
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/build_llama_metal.py
+            /tools/llama_release.py
+            /tools/compile_requests.py
+            /pebble-lab/darwin/capture_directory.py
+            /pebble-lab/darwin/image.py
+            /pebble-lab/darwin/metal_manifest.py
+            /pebble-lab/darwin/metal_requests.py
+            /pebble-lab/darwin/msl.py
+      - name: Verify the public llama.cpp release and build its embedded Metal libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun metal --version
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+            --max-time 240 --output llama.tar.gz \
+            https://github.com/ggml-org/llama.cpp/releases/download/b13743/llama-b13743-bin-macos-arm64.tar.gz
+          python3 -I -B tools/build_llama_metal.py --archive llama.tar.gz --msl "$MSL_VERSION" --out target/llama-metal3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: llama-metal3
+          path: target/llama-metal3/
+          if-no-files-found: error
+          retention-days: 1
