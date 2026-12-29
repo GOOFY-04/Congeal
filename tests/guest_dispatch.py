@@ -19,7 +19,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CASES = ('loop', 'direct', 'blr', 'rotate-96', 'stride-64k', 'stub', 'release-nil')
-CASES = (*DEFAULT_CASES, 'snprintf', 'pair-32', 'pair-64', 'pair-stack', 'text-call', 'text-branch', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf',
+CASES = (*DEFAULT_CASES, 'rmw-32', 'rmw-64', 'rmw-exclusive', 'snprintf', 'pair-32', 'pair-64', 'pair-stack', 'text-call', 'text-branch', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf',
          'maps-32', 'maps-160', 'maps-384', 'maps-768',
          'maps-1k-1022', 'maps-1k-1024', 'maps-1k-1280', 'maps-1k-1600')
 WARMUPS = 4
@@ -98,10 +98,44 @@ def mapping_trial(name, count, read):
     return cycles/calls
 
 
+def atomic_trial(name, count, read):
+    """One actual shared CPU with private translation and a live RW parent view.
+
+    Pin only this CPU. Contention is measured separately by guest_shared.py.
+    """
+    from guest_shared import CODE, DATA, RETURN, X0, workers
+    from unicorn.arm64_const import UC_ARM64_REG_PC
+    # Increment one shared word with LDADDAL or LDAXR / STLXR.
+    body = {'rmw-32': (0xb8e10002,), 'rmw-64': (0xf8e10002,),
+            'rmw-exclusive': (0xc85ffc02, 0x91000444, 0xc805fc04, 0x35ffffa5)}[name]
+    code = (0xd2800021, *body, 0xf1000463,
+            0x54000001 | ((-(len(body)+1) & 0x7ffff) << 5), 0xaa0203e0, 0xd65f03c0)
+    vm = workers(2, code, native=False)
+    parallel = vm.scheduler.parallel
+    try:
+        if not parallel.shared.prepare(vm, parallel._imports(vm), 2):
+            raise RuntimeError('shared CPU unavailable')
+        lane = parallel.shared.views[0]
+        uc = lane.uc
+        from guest_scheduler import LR
+        uc.reg_write_batch([(X0, DATA), (X0+3, count), (LR, RETURN)])
+        start = read()
+        lane.clock.run(uc, CODE+512, RETURN, 30_000_000)
+        cycles = read()-start
+        if (cycles <= 0 or uc.reg_read(UC_ARM64_REG_PC) != RETURN or uc.reg_read(X0) != count-1
+                or uc.reg_read(X0+3) or int.from_bytes(vm.uc.mem_read(DATA, 8), 'little') != count):
+            raise RuntimeError('unexpected atomic result')
+        return cycles/count, lane.clock.inline, vm.native_gate.inline
+    finally:
+        parallel.close()
+
+
 def trial(name, count, read):
     from guest_scheduler import CODE, LEFT, RETURN, X0, SchedulerGuest
     from unicorn.arm64_const import UC_CPU_ARM64_MAX, UC_ARM64_REG_PC
 
+    if name.startswith('rmw-'):
+        return atomic_trial(name, count, read)
     if name.startswith('maps-'):
         return mapping_trial(name, count, read), None, None
     vm = SchedulerGuest(native=True, resources=name in ('tlv', 'snprintf'), cpu_model=UC_CPU_ARM64_MAX)

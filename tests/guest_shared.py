@@ -563,6 +563,46 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(int.from_bytes(vm.uc.mem_read(DATA, 8), 'little'), 2)
         self.assertEqual(sparse.live, CHUNK)
 
+    def test_atomic_cache_rechecks_alignment_bounds_and_new_mappings(self):
+        from guest_scheduler import LR
+        # Use one non-native lane directly to control every resume. The
+        # first LDADDAL primes the lookup. The second uses a different base.
+        code = (0xd2800021, 0xf8e10002, 0xf8e10262, 0xd65f03c0)
+        vm = workers(2, code, native=False)
+        parallel = vm.scheduler.parallel
+        self.addCleanup(parallel.close)
+        shared, spec = parallel.shared, parallel._imports(vm)
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        view = shared.views[0]
+        uc = view.uc
+
+        def run(second):
+            uc.reg_write_batch([(X0, DATA), (X0+19, second), (LR, RETURN)])
+            view.clock.run(uc, CODE+512, RETURN, 1_000_000)
+
+        run(DATA+8184)
+        self.assertEqual(int.from_bytes(vm.uc.mem_read(DATA+8184, 8), 'little'), 1)
+        for second, error in ((DATA+1, u.UC_ERR_WRITE_UNALIGNED),
+                              (DATA+8192, u.UC_ERR_WRITE_UNMAPPED)):
+            with self.assertRaises(u.UcError) as stop:
+                run(second)
+            self.assertEqual(stop.exception.errno, error)
+        self.assertEqual(int.from_bytes(vm.uc.mem_read(DATA, 8), 'little'), 3)
+        vm.uc.mem_protect(DATA, 8192, 1)
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        self.assertIs(view, shared.views[0])
+        with self.assertRaises(u.UcError) as stop:
+            run(DATA)
+        self.assertEqual(stop.exception.errno, u.UC_ERR_WRITE_PROT)
+        self.assertEqual(int.from_bytes(vm.uc.mem_read(DATA, 8), 'little'), 3)
+        vm.uc.mem_unmap(DATA, 8192)
+        vm.uc.mem_map(DATA, 8192, 3)
+        vm.uc.mem_write(DATA, struct.pack('<Q', 40))
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        self.assertIs(view, shared.views[0])
+        run(DATA)
+        self.assertEqual(int.from_bytes(vm.uc.mem_read(DATA, 8), 'little'), 42)
+
     def test_fault_does_not_replay_shared_write(self):
         for word in (0x90000, 0x90005, CODE):
             with self.subTest(address=word):
