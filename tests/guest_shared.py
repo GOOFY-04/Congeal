@@ -20,6 +20,34 @@ def workers(n, words, value=0, *, same=True, native=True):
 
 @unittest.skipUnless(hasattr(uclib, 'congeal_group_v1'), 'requires shared ARM64 vector engine')
 class SharedTests(unittest.TestCase):
+    def test_fallback_reasons_are_preflight_only(self):
+        vm = workers(2, INC)
+        parallel = vm.scheduler.parallel
+        self.addCleanup(parallel.close)
+        shared = parallel.shared
+        self.assertFalse(shared.prepare(vm, None, 2))
+        self.assertTrue(shared.prepare(vm, parallel._imports(vm), 2))
+        before = shared.report()
+        self.assertEqual(before['sharedFallbacks'], 0)
+        threads = [(SimpleNamespace(pending_return=0), 0) for _ in range(2)]
+
+        def attempt(spec):
+            self.assertIsNone(shared.run(vm.scheduler, spec, threads, (), RETURN, 1_000_000))
+
+        attempt(None)
+        threads[1][0].pending_return = 17
+        attempt(None)
+        threads[1][0].pending_return = 0
+        vm.pending_graphics = object()
+        attempt(parallel._imports(vm))
+        vm.pending_graphics = None
+        attempt(None)
+        report = shared.report()
+        self.assertEqual(report['sharedFallbackReasons'], {'imports': 2, 'pendingReturn': 1, 'graphics': 1})
+        self.assertEqual(report['sharedFallbacks'], 4)
+        self.assertEqual(before['sharedFallbackReasons'], {})
+        self.assertEqual(report['sharedSlices'], 0)
+
     @unittest.skipUnless(hasattr(uclib, 'congeal_import_vector_v1'), 'vector transfer hook')
     def test_checked_vectors(self):
         import numpy as np

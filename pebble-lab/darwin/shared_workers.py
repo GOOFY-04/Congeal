@@ -259,6 +259,8 @@ class SharedWorkers:
         self.buffer_rounds = self.buffer_slices = self.buffer_peak = 0
         self.rebuilds = self.refreshes = self.rounds = self.slices = self.yields = self.fallbacks = 0
         self.blocks = self.build_ns = 0
+        self.rejections = {}
+        self.last_rejection = None
         self.executor = ThreadPoolExecutor(count, thread_name_prefix='congeal-ram')
 
     def close(self):
@@ -283,22 +285,33 @@ class SharedWorkers:
                     peakSharedMappings=self.buffer_peak, nativeRounds=self.pool.rounds if self.pool else 0,
                     nativeTraps=self.pool.traps if self.pool else 0,
                     sharedRebuilds=self.rebuilds, sharedRefreshes=self.refreshes, sharedHints=self.yields,
-                    sharedFallbacks=self.fallbacks, sharedBlocks=self.blocks,
+                    sharedFallbacks=self.fallbacks, sharedFallbackReasons=dict(self.rejections),
+                    sharedBlocks=self.blocks,
                     sharedBuildSeconds=round(self.build_ns/1e9, 6))
 
+    def _reject(self, reason):
+        # Only run() counts an actual scheduling attempt. A direct probe of
+        # prepare() must not change the published fallback totals.
+        self.last_rejection = reason
+        return False
+
     def prepare(self, vm, spec, count):
+        self.last_rejection = None
         if not spec or self.disabled:
-            return False
+            return self._reject('disabled' if self.disabled else 'imports')
         parent = vm.uc
         # External mappings require an exact proof of origin on every
         # refresh. Do not enter shared memory during asynchronous work.
-        if (getattr(vm, 'pending_graphics', None) is not None or
-                getattr(vm.extension, 'guest_jit', False) or
-                getattr(vm.extension, 'borrowed', None) or
-                (getattr(vm.extension, 'sparse', None) is not None and
-                 not hasattr(uclib, 'congeal_touch_v1')) or
-                getattr(vm, 'stack_bounds_address', GATE+0xb000) not in (None, GATE+0xb000)):
-            return False
+        if getattr(vm, 'pending_graphics', None) is not None:
+            return self._reject('graphics')
+        if getattr(vm.extension, 'guest_jit', False):
+            return self._reject('guestJit')
+        if getattr(vm.extension, 'borrowed', None):
+            return self._reject('borrowed')
+        if getattr(vm.extension, 'sparse', None) is not None and not hasattr(uclib, 'congeal_touch_v1'):
+            return self._reject('sparse')
+        if getattr(vm, 'stack_bounds_address', GATE+0xb000) not in (None, GATE+0xb000):
+            return self._reject('stackBounds')
         if getattr(vm, 'stack_bounds_address', None) and self.generation is None:
             cell = getattr(uclib, 'congeal_stack_cell_v1', None)
             if cell is not None:
@@ -307,7 +320,7 @@ class SharedWorkers:
                 require(cell(parent._uch, GATE+0xb000), 'cannot isolate stack bounds')
         generation = uclib.congeal_generation_v1(parent._uch)
         if not generation:
-            return False
+            return self._reject('generation')
         # Only MetalABI maintains a revision covering every exposed view,
         # including placement changes without an address-space edit. Always
         # recheck asynchronous operations. Native sync independently checks
@@ -318,20 +331,20 @@ class SharedWorkers:
                  self.table_key[0] is metal and self.table_key[1] == epoch)
         if reuse:
             if self.mappings and not buffers_idle(vm, metal):
-                return False
+                return self._reject('busyBuffers')
             mappings, buffers = self.mappings, self.table
             self.table_hits += 1
         else:
             mappings = buffer_views(vm)
             if mappings is None:
-                return False
+                return self._reject('bufferViews' if buffers_idle(vm, metal) else 'busyBuffers')
             if self.generation == generation and self.mappings != mappings:
-                return False
+                return self._reject('changedMappings')
             buffers = ((ct.c_uint64*(len(mappings)*3))(*(n for row in mappings for n in row))
                        if mappings else None)
         if self.generation == generation:
             if self.mappings != mappings or (self.views and self.views[0].parent is not parent):
-                return False
+                return self._reject('identity')
             if reuse and len(self.views) >= count:
                 return True
         begin = time.perf_counter_ns()
@@ -339,7 +352,7 @@ class SharedWorkers:
             if self.generation != generation:
                 if not any(start == GATE and end == GATE+65535 and mode == 5
                            for start, end, mode in intersecting(parent, GATE, GATE+65536)):
-                    return False
+                    return self._reject('gate')
                 if self.views and all(view.sync(generation, buffers) for view in self.views):
                     self.refreshes += 1
                 else:
@@ -359,7 +372,7 @@ class SharedWorkers:
         except UnsupportedView:
             self.clear()
             self.disabled = True
-            return False
+            return self._reject('unsupportedView')
         finally:
             self.build_ns += time.perf_counter_ns()-begin
         if not reuse or self.table_key is None:
@@ -374,7 +387,10 @@ class SharedWorkers:
     def run(self, scheduler, spec, group, jobs, stop, micros):
         # Prepare the complete group first. No fallback or replay is safe
         # after even one CPU has entered shared guest memory.
-        if not all(not t.pending_return for t, _ in group) or not self.prepare(scheduler.vm, spec, len(group)):
+        pending = any(t.pending_return for t, _ in group)
+        if pending or not self.prepare(scheduler.vm, spec, len(group)):
+            reason = 'pendingReturn' if pending else self.last_rejection or 'unknown'
+            self.rejections[reason] = self.rejections.get(reason, 0) + 1
             self.fallbacks += 1
             return
         bounds = getattr(scheduler.vm, 'stack_bounds_address', None)
