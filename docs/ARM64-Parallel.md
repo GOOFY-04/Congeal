@@ -723,3 +723,69 @@ future candidates.
 ```powershell
 python -I -B tests/guest_dispatch.py .\new --reference .\old --cases text-blr text-call text-branch text-rotate blr tlv --pairs 12 --iterations 1048576
 ```
+
+### Address translation table experiment
+
+A fixed 1,024-entry data TLB in each common ARM64 EL1 mode reduced
+median paired cycles per operation by 1.60% for a leaf function with
+stack spills, 3.86% for three register pairs and 5.33% for a 32-page
+read/modify/write loop. A 512-page working set fit the new table and
+took 92.80% fewer cycles. A 2,048-page set overflowed both tables and
+showed little difference. Each case used 16 pairs of 1,048,576 iterations.
+
+Two shared-worker runs per engine in baseline/candidate/candidate/baseline
+order told a different story. BAYSHIFT's race segment averaged 17.81 and
+18.21 FPS, but the UE5 trial took 85.70 and 91.35 seconds respectively.
+All eight trials passed the same rendering and input checks, with zero
+replays and zero shared-worker fallbacks. The runtime retains the adaptive
+TLB. The `frame-call` case checks the return value, restored register,
+stack pointer and spilled word alongside the existing page tests.
+
+```powershell
+python -I -B tests/guest_dispatch.py .\new --reference .\old --cases frame-call pair-stack pages-32 pages-512 pages-2048 --pairs 16 --iterations 1048576
+```
+
+### Quantized integer dot products
+
+On AVX2 hosts, the ARM64 vector and indexed forms of `SDOT` and `UDOT`
+widen the input bytes to signed or unsigned words before multiplying.
+Pair sums and horizontal additions use 32-bit lanes. This avoids early
+16-bit saturation. The final accumulation wraps modulo 2³². A 64-bit
+result clears the upper lanes. The original helpers remain available
+when the host lacks 256-bit vector support.
+
+The [engine test](../tests/guest_engine.py) checks 2,600 signed and
+unsigned cases against an independent integer reference and the stock
+engine. They include all indexed lanes, all operand alias patterns,
+extreme products, accumulator overflow, preserved source registers and
+unchanged FPSR. The full comparison covered 12,127,926 cases.
+
+| Instruction | Before, cycles/op | AVX2, cycles/op | Median paired change |
+| --- | ---: | ---: | ---: |
+| SDOT vector | 14.264 | 2.480 | −82.75% |
+| SDOT indexed | 20.193 | 2.349 | −88.47% |
+| UDOT vector | 14.429 | 2.511 | −82.64% |
+| UDOT indexed | 19.749 | 2.350 | −88.35% |
+
+Each row uses four independent accumulators and 20 alternating pairs
+of 1,048,576 iterations. All 80 pairs favored the new translation.
+
+```powershell
+python -I -B tests/guest_dispatch.py .\new --reference .\old --cases sdot sdot-index udot udot-index frame-call pair-stack --pairs 20 --iterations 1048576
+```
+
+The unmodified ARM64 llama-completion b13743 CPU test used the same
+Qwen2.5 0.5B Q4_K_M 16-token prompt and no GPU dispatches. Two runs
+per build and thread count used old/new/new/old for one thread and the
+reverse order for four. All eight transcripts matched the pinned output.
+
+| CPU configuration | Before, tokens/s | AVX2, tokens/s | Mean total time before → after |
+| --- | ---: | ---: | ---: |
+| One guest thread | 1.19, 1.24 | 1.56, 1.57 | 32.68 → 26.95 s |
+| Four shared native workers | 2.07, 2.28 | 2.84, 2.73 | 21.37 → 18.41 s |
+
+Mean decode throughput improved by 28.8% on one thread and 28.0% on
+four. With the new translation the four-worker rate was 1.78× the
+one-thread rate. Native groups reached four concurrent engines, with
+7.04 and 7.49 seconds of overlap and 24.91 and 26.31 seconds of summed
+worker CPU time. Neither build had any shared-worker fallback or replay.

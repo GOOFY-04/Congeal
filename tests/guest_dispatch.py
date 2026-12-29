@@ -19,7 +19,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CASES = ('loop', 'direct', 'blr', 'rotate-96', 'stride-64k', 'stub', 'release-nil')
-CASES = (*DEFAULT_CASES, 'rmw-32', 'rmw-64', 'rmw-exclusive', 'snprintf', 'pair-32', 'pair-64', 'pair-stack', 'text-call', 'text-branch',
+CASES = (*DEFAULT_CASES, 'rmw-32', 'rmw-64', 'rmw-exclusive', 'snprintf', 'pair-32', 'pair-64', 'pair-stack', 'frame-call',
+         'sdot', 'sdot-index', 'udot', 'udot-index', 'text-call', 'text-branch',
          'text-blr', 'text-rotate', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf',
          'maps-32', 'maps-160', 'maps-384', 'maps-768',
          'maps-1k-1022', 'maps-1k-1024', 'maps-1k-1280', 'maps-1k-1600')
@@ -146,7 +147,19 @@ def trial(name, count, read):
         raise RuntimeError('expected ARM64 MAX CPU model')
     base, entry = 0x100000, CODE+640
     regs = [(X0, 0), (X0+24, RETURN)]
-    if name == 'snprintf':
+    if name in ('sdot', 'sdot-index', 'udot', 'udot-index'):
+        from guest_engine import dot_word
+        from unicorn.arm64_const import UC_ARM64_REG_Q0 as Q0
+        # Four independent accumulators, high and low indexed operands.
+        indexed = name.endswith('-index')
+        unsigned = name.startswith('u')
+        regs += [(X0+23, count), (Q0+4, int.from_bytes(bytes(range(240, 256)), 'little')),
+                 (Q0+5, int.from_bytes(bytes(range(16)), 'little'))]
+        regs += [(Q0+i, 0) for i in range(4)]
+        body = [dot_word(i, 4, 5, 16, unsigned, i if indexed else None) for i in range(4)]
+        vm.code(640, *body, 0xF10006F7, 0x54FFFF61, 0xD65F0300)
+        calls, expected = 4*count, 0
+    elif name == 'snprintf':
         from guest_scheduler import SP, RIGHT
         vm.heap_size = 4096
         uc.mem_write(CODE+768, b'%s_%d\x00')
@@ -158,6 +171,24 @@ def trial(name, count, read):
         vm.code(640, 0xaa1303e0, 0xd2800801, 0xaa1403e2, 0xd63f02c0,
                 0xf10006f7, 0x54ffff61, 0xd65f0300)
         calls, expected = count, 8
+    elif name == 'frame-call':
+        # Repeated leaf calls with a saved frame pointer, mixed 32/64-bit
+        # spills, two basic blocks and a return through the saved LR.
+        from guest_scheduler import SP
+        from guest_memory import integer_pair
+        uc.mem_map(base, 8192, 5)
+        entry = base
+        body = [0x94000004, 0xF10006F7, 0x54FFFFC1, 0xD65F0300,
+                integer_pair(False, 8, 29, 30, 31, 3, -6),  # stp x29,x30,[sp,#-48]!
+                0x910003FD, 0xF9000BB3, 0x91000413,      # fp = sp, save x19, x19 = x0+1
+                0xB9001BB3, 0xF100027F, 0x54000061,      # spill w19, cmp x19,#0, b.ne
+                0xD2800000, 0x14000002, 0xB9801BA0,      # zero or ldrsw x0,[fp,#24]
+                0xF9400BB3, 0x910003BF,                  # restore x19, sp
+                integer_pair(True, 8, 29, 30, 31, 1, 6),  # ldp x29,x30,[sp],#48
+                0xD65F03C0]
+        uc.mem_write(base, struct.pack(f'<{len(body)}I', *body))
+        regs += [(SP, LEFT+512), (X0+19, 99), (X0+23, count)]
+        calls, expected = count, count
     elif name.startswith('pair-'):
         # Six stores and loads around a tiny function, or one pair in
         # each direction. Check the loaded data after every timed run.
@@ -266,6 +297,16 @@ def trial(name, count, read):
         if (uc.mem_read(RIGHT, 9) != b'layer_11\0' or vm.events['snprintf'] != calls
                 or vm.native_gate.format_calls != (calls if active else 0)):
             raise RuntimeError('incorrect formatting result or call count')
+    if name in ('sdot', 'sdot-index', 'udot', 'udot-index'):
+        for i in range(4):
+            sums = [sum(((240 if unsigned else -16)+4*j+k)*(4*(i if indexed else j)+k)
+                        for k in range(4)) for j in range(4)]
+            expected_v = struct.pack('<4I', *(s*count & 0xffffffff for s in sums))
+            if uc.reg_read(Q0+i) != int.from_bytes(expected_v, 'little'):
+                raise RuntimeError('incorrect vector dot product')
+    if name == 'frame-call' and (uc.reg_read(SP) != LEFT+512 or uc.reg_read(X0+19) != 99
+                                 or struct.unpack('<I', uc.mem_read(LEFT+488, 4))[0] != count):
+        raise RuntimeError('incorrect frame state or spill')
     if name.startswith('pair-') and any(uc.reg_read(X0+10+i) != i+104 for i in range(index*2)):
         raise RuntimeError('incorrect pair result')
     if name == 'tlv' and (vm.events['_tlv_bootstrap'] != calls or uc.reg_read(X0+25) != expected*calls

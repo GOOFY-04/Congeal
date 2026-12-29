@@ -134,6 +134,101 @@ static inline void tcg_out_op(''')
     return opc, tcg, template, x86
 
 
+def byte_dot_ops(opc, tcg, x86):
+    """Widen before multiplying so extreme signed and unsigned pairs cannot saturate."""
+    opc = opc.replace('DEF(ld_vec, 1, 1, 1, IMPLVEC)', '''DEF(congeal_b2w_vec, 1, 1, 1, IMPLVEC)
+DEF(congeal_dot_vec, 1, 2, 0, IMPLVEC)
+DEF(ld_vec, 1, 1, 1, IMPLVEC)''')
+    tcg = tcg.replace('    case INDEX_op_mov_vec:', '''    case INDEX_op_congeal_b2w_vec:
+    case INDEX_op_congeal_dot_vec:
+        return TCG_TARGET_HAS_v256;
+    case INDEX_op_mov_vec:''', 1)
+    x86 = x86.replace('    case INDEX_op_ld_vec:', '''    case INDEX_op_congeal_b2w_vec:
+        /* VPMOVSXBW or VPMOVZXBW from XMM to YMM. */
+        tcg_out_vex_modrm(s, (a2 ? 0x30 : 0x20) | P_EXT38 | P_DATA16 | P_VEXL, a0, 0, a1);
+        break;
+    case INDEX_op_congeal_dot_vec:
+        /* VPMADDWD sums pairs, VPHADDD adds adjacent sums within each
+         * 128-bit half. VPERMQ 0xd8 puts qwords 0 and 2 in the low XMM.
+         * Only the low half is live after this operation. */
+        tcg_out_vex_modrm(s, 0xf5 | P_EXT | P_DATA16 | P_VEXL, a0, a1, a2);
+        tcg_out_vex_modrm(s, 0x02 | P_EXT38 | P_DATA16 | P_VEXL, a0, a0, a0);
+        tcg_out_vex_modrm(s, 0x00 | P_EXT3A | P_DATA16 | P_VEXL | P_REXW, a0, 0, a0);
+        tcg_out8(s, 0xd8);
+        break;
+    case INDEX_op_ld_vec:''', 1)
+    # Keep the tick and goto_ptr cases together. They both take one GPR.
+    x86 = x86.replace('    case INDEX_op_congeal_tick:\n    case INDEX_op_goto_ptr:\n        return &r;',
+                      '''    case INDEX_op_congeal_b2w_vec:
+        return &x_x;
+    case INDEX_op_congeal_dot_vec:
+        return &x_x_x;
+    case INDEX_op_congeal_tick:
+    case INDEX_op_goto_ptr:
+        return &r;''')
+    for name in ('congeal_b2w_vec', 'congeal_dot_vec'):
+        if [s.count(name) for s in (opc, tcg, x86)] != [1, 1, 2]:
+            raise SystemExit('unexpected byte dot product operation layout')
+    return opc, tcg, x86
+
+
+def byte_dot_translation(text):
+    anchor = 'static void gen_gvec_op3_ool('
+    code = '''static bool congeal_byte_dot(DisasContext *s, bool is_q, bool uns,
+                             int rd, int rn, int rm, int index)
+{
+    if (!tcg_op_supported(INDEX_op_congeal_dot_vec)) {
+        return false;
+    }
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_vec a = tcg_temp_new_vec(tcg_ctx, TCG_TYPE_V128);
+    TCGv_vec b = tcg_temp_new_vec(tcg_ctx, TCG_TYPE_V128);
+    TCGv_vec acc = tcg_temp_new_vec(tcg_ctx, TCG_TYPE_V128);
+    TCGv_vec x = tcg_temp_new_vec(tcg_ctx, TCG_TYPE_V256);
+    TCGv_vec y = tcg_temp_new_vec(tcg_ctx, TCG_TYPE_V256);
+    TCGv_vec dot = tcg_temp_new_vec(tcg_ctx, TCG_TYPE_V128);
+    tcg_gen_ld_vec(tcg_ctx, a, tcg_ctx->cpu_env, vec_full_reg_offset(s, rn));
+    if (index < 0) {
+        tcg_gen_ld_vec(tcg_ctx, b, tcg_ctx->cpu_env, vec_full_reg_offset(s, rm));
+    } else {
+        tcg_gen_dup_mem_vec(tcg_ctx, MO_32, b, tcg_ctx->cpu_env,
+                            vec_reg_offset(s, rm, index, MO_32));
+    }
+    tcg_gen_ld_vec(tcg_ctx, acc, tcg_ctx->cpu_env, vec_full_reg_offset(s, rd));
+    vec_gen_3(tcg_ctx, INDEX_op_congeal_b2w_vec, TCG_TYPE_V256, MO_16,
+              tcgv_vec_arg(tcg_ctx, x), tcgv_vec_arg(tcg_ctx, a), uns);
+    vec_gen_3(tcg_ctx, INDEX_op_congeal_b2w_vec, TCG_TYPE_V256, MO_16,
+              tcgv_vec_arg(tcg_ctx, y), tcgv_vec_arg(tcg_ctx, b), uns);
+    vec_gen_3(tcg_ctx, INDEX_op_congeal_dot_vec, TCG_TYPE_V128, MO_32,
+              tcgv_vec_arg(tcg_ctx, dot), tcgv_vec_arg(tcg_ctx, x), tcgv_vec_arg(tcg_ctx, y));
+    tcg_gen_add_vec(tcg_ctx, MO_32, acc, acc, dot);
+    tcg_gen_stl_vec(tcg_ctx, acc, tcg_ctx->cpu_env, vec_full_reg_offset(s, rd),
+                    is_q ? TCG_TYPE_V128 : TCG_TYPE_V64);
+    clear_vec_high(s, is_q, rd);
+    tcg_temp_free_vec(tcg_ctx, a);
+    tcg_temp_free_vec(tcg_ctx, b);
+    tcg_temp_free_vec(tcg_ctx, acc);
+    tcg_temp_free_vec(tcg_ctx, x);
+    tcg_temp_free_vec(tcg_ctx, y);
+    tcg_temp_free_vec(tcg_ctx, dot);
+    return true;
+}
+
+'''
+    start = text.rindex('/*', 0, text.index(anchor))
+    text = text[:start] + code + text[start:]
+    for first, index in [('    case 0x2: /* SDOT / UDOT */', '-1'), ('    case 0x1e: /* UDOT */', 'index')]:
+        guard = first + '\n        gen_gvec_op3_ool(s, is_q, rd, rn, rm, '
+        if text.count(guard) != 1:
+            raise SystemExit('unexpected ARM64 dot product layout')
+        text = text.replace(guard, first + '''
+        if (congeal_byte_dot(s, is_q, u, rd, rn, rm, ''' + index + ''')) {
+            return;
+        }
+        gen_gvec_op3_ool(s, is_q, rd, rn, rm, ''')
+    return text
+
+
 def memory_exits(root):
     """Check the asynchronous exit bit without an unconditional C call on every load/store."""
     base = root/'qemu'
@@ -271,6 +366,7 @@ DEF(congeal_tick, 0, 1, 1, TCG_OPF_SIDE_EFFECTS | TCG_OPF_BB_END)''')
             or x86.count('TCG_TYPE_PTR, r1, r0, offsetof(CPUTLBEntry, addend)') != 1):
         raise SystemExit('unexpected host TLB addressing layout')
     opc, tcg, template, x86 = paired_gpr(base, opc, tcg, template, x86)
+    opc, tcg, x86 = byte_dot_ops(opc, tcg, x86)
     ldst.write_text(template, encoding='utf-8', newline='\n')
 
     # Share the pinned implementation of nested execution, PC restore
@@ -2288,6 +2384,7 @@ void HELPER(congeal_pair_gpr)(CPUARMState *env, uint64_t addr, void *p, uint32_t
     context.write_text(ctx, encoding='utf-8', newline='\n')
     a64.write_text(a, encoding='utf-8', newline='\n')
     scalar.write_text(f, encoding='utf-8', newline='\n')
+    t = byte_dot_translation(t)
     translator.write_text(t, encoding='utf-8', newline='\n')
     helpers.write_text(v, encoding='utf-8', newline='\n')
     header.write_text(h, encoding='utf-8', newline='\n')

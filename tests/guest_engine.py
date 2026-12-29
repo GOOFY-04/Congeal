@@ -546,6 +546,52 @@ MADD_PROGRAM = struct.pack('<2I', *madd_pair(4, 5, 10, 9, 11, 9))*8 + bytes.from
     '000400f1 e1fdff54 c0035fd6')
 
 
+def dot_word(rd, rn, rm, width, unsigned, index=None):
+    opcode = 0x0e809400
+    if index is not None:
+        opcode = 0x0f80e000 | (index & 1) << 21 | (index >> 1) << 11
+    return opcode | (width == 16) << 30 | unsigned << 29 | rm << 16 | rn << 5 | rd
+
+
+def dot_checks(u, a, digest):
+    """Integer oracle, including wraparound, high indexed lanes and aliases."""
+    uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+    uc.ctl_set_cpu_model(a.UC_CPU_ARM64_MAX)
+    uc.mem_map(0x10000, 4096, 5)
+    rng = random.Random(67)
+    regs = [a.UC_ARM64_REG_Q0 + i for i in (31, 11, 3)]
+    cases = [tuple(bytes([v])*16 for v in values) for values in (
+        (255, 255, 255), (127, 128, 128), (0, 128, 127), (0, 255, 128), (128, 255, 255))]
+    cases += [(bytes(range(16)), bytes(reversed(range(16))), bytes(range(240, 256)))]
+    cases += [tuple(rng.randbytes(16) for _ in range(3)) for _ in range(20)]
+    code, exercised = 0x10000, 0
+    for width in (8, 16):
+        for unsigned in (0, 1):
+            unpack = '<16B' if unsigned else '<16b'
+            for lane in (None, 0, 1, 2, 3):
+                for n, m in ((1, 2), (1, 0), (0, 2), (1, 1), (0, 0)):
+                    insn = dot_word(31, (31, 11)[n], (31, 11, 3)[m], width, unsigned, lane)
+                    uc.mem_write(code, struct.pack('<I', insn))
+                    for data in cases:
+                        before = list(struct.unpack('<4I', data[0]))
+                        left, right = struct.unpack(unpack, data[n]), struct.unpack(unpack, data[m])
+                        for i in range(width//4):
+                            j = i if lane is None else lane
+                            total = sum(left[4*i+k]*right[4*j+k] for k in range(4))
+                            before[i] = (before[i] + total) & 0xffffffff
+                        result = struct.pack('<4I', *before)[:width].ljust(16, b'\0')
+                        uc.reg_write_batch([(reg, int.from_bytes(value, 'little')) for reg, value in zip(regs, data)])
+                        uc.reg_write(a.UC_ARM64_REG_FPSR, 0x8000011)
+                        uc.emu_start(code, code+4)
+                        actual = [uc.reg_read(reg).to_bytes(16, 'little') for reg in regs]
+                        if actual != [result, *data[1:]] or uc.reg_read(a.UC_ARM64_REG_FPSR) != 0x8000011:
+                            raise RuntimeError(f'bad ARM64 dot product {insn:#x}, case {exercised}')
+                        digest.update(actual[0])
+                        exercised += 1
+                    code += 4
+    return exercised
+
+
 def widen_checks(u, a, digest):
     # Each 16-bit value and both byte lanes are converted with and without
     # destination aliasing. Verify all 128 bits against an integer oracle.
@@ -798,6 +844,7 @@ def exercise():
     norm_boundaries(u, a, digest)
     madd_boundaries(u, a, digest)
     madd_limits(u, a, digest)
+    dot_rows = dot_checks(u, a, digest)
     widen_rows = widen_checks(u, a, digest)
     row_boundaries(u, a, digest)
     half_edges(uc, a, digest)
@@ -1004,7 +1051,7 @@ def exercise():
     if inline != hasattr(uclib, 'congeal_slice_v1'):
         raise RuntimeError('clock registration failed')
     fallback = timed_branch(u, a, False)[1] if inline else branch
-    print(json.dumps(dict(samples=910+256+rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+    print(json.dumps(dict(samples=910+256+rows+dot_rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
                           halfPairSeconds=round(half_pair_seconds, 4),
                           normSeconds=round(norm_seconds, 4),
                           maddSeconds=round(madd_seconds, 4),
