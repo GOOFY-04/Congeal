@@ -34,6 +34,7 @@ fn main() {
     }
     replace(&mut raw, anchor, &format!("{anchor}{extra}"));
     fs::write(floor, raw).unwrap();
+    local_shared(&src);
     println!("cargo:rerun-if-changed=src/present.rs");
     let texture = src.join("texture.rs");
     let mut raw = fs::read_to_string(&texture).unwrap().replace("\r\n", "\n");
@@ -119,6 +120,41 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_GPU_PROFILE").is_some() {
         profile(&src);
     }
+}
+
+// Retain the pinned allocator's block accounting, mapping and cleanup on
+// both attempts. Only the preferred Vulkan memory type can differ.
+fn local_shared(src: &std::path::Path) {
+    println!("cargo:rerun-if-changed=src/local_shared.rs");
+    let file = src.join("memory.rs");
+    let mut code = fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
+    replace(
+        &mut code,
+        "fn make_allocation(\n",
+        "fn make_typed_allocation(\n",
+    );
+    let init = "    site: Option<Site>,\n) -> Result<Allocation, Error> {\n    let device = &core.device;";
+    let with_type = init.replace(") ->", "    preferred: Option<u32>,\n) ->");
+    replace(&mut code, init, &with_type);
+    code.push('\n');
+    code.push_str(include_str!("src/local_shared.rs"));
+    let anchor = "    let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };";
+    replace(
+        &mut code,
+        anchor,
+        &format!("{anchor}\n    let index = preferred.filter(|i| requirements.memory_type_bits & (1 << i) != 0)\n        .unwrap_or_else(|| core.memory_type(class));"),
+    );
+    replace(
+        &mut code,
+        ".memory_type_index(core.memory_type(class))",
+        ".memory_type_index(index)",
+    );
+    replace(
+        &mut code,
+        "device_local: !spilled && core.device_local & (1 << core.memory_type(class)) != 0,",
+        "device_local: !spilled && core.device_local & (1 << index) != 0,",
+    );
+    fs::write(file, code).unwrap();
 }
 
 // MultiRegion 0 computes positions from the specialized local size. The

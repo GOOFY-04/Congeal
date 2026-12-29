@@ -37,12 +37,12 @@ WORKLOADS = {
 }
 
 
-def launch(opts, mode):
+def launch(opts, mode, *, env=None):
     command = [sys.executable, '-I', '-B', '-u', str(ROOT/'congeal.py'), *options(opts, mode, CLI),
                '-ngl', '0' if mode == 'cpu' else '99', '-p', str(PROMPT), '-n', str(GENERATION),
                '-r', str(REPETITIONS), '-o', 'jsonl', '-t', '1', '-fa', 'off']
     with (opts.out/(mode+'.log')).open('xb') as stream:
-        result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, timeout=700)
+        result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, timeout=700, env=env)
     check(result.returncode == 0, f'{mode} run failed, see local log')
 
 

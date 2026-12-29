@@ -45,6 +45,11 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('--no-repack', guest)
         self.assertNotIn(str(self.root), ' '.join(guest))
 
+    def test_shared_allocation_option_is_host_only(self):
+        self.assertFalse(self.parse('--interactive').local_shared)
+        self.assertTrue(self.parse('--interactive', '--local-shared').local_shared)
+        self.assertEqual(self.command('--interactive', '--local-shared'), self.command('--interactive'))
+
     def test_single_turn_mode_and_budget(self):
         prompt = 'Explain the word "planet".'
         for mode in ('cpu', 'shared', 'simd'):

@@ -60,6 +60,7 @@ bool rm_device_bc_textures(RMRef);
 bool rm_device_cube_and_quad(RMRef);
 bool rm_device_mac_graphics(RMRef);
 bool rm_device_simd32_compute(RMRef);
+bool rm_device_unified_memory(RMRef);
 void rm_destroy(RMHandle *);
 RMHandle *rm_object(RMRef, uint32_t, uint32_t);
 bool rm_shared_event_value(RMRef, uint64_t *out);
@@ -67,6 +68,7 @@ bool rm_shared_event_signal(RMRef, uint64_t);
 // 1 reached, 0 timeout or loss, -1 error.
 int32_t rm_shared_event_wait(RMRef, uint64_t, uint64_t timeoutMS);
 RMHandle *rm_buffer(RMRef, uint64_t, uint32_t, const void *);
+bool rm_buffer_device_local(RMRef);
 void *rm_contents(RMRef);
 RMHandle *rm_library(RMRef, const void *, size_t, uint32_t);
 // Concatenated UTF-8 function names, each NUL-terminated. Returns the byte

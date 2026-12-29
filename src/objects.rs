@@ -334,6 +334,17 @@ pub unsafe extern "C" fn rm_buffer(
     })
 }
 #[no_mangle]
+pub unsafe extern "C" fn rm_buffer_device_local(h: H) -> bool {
+    ffi(false, || match &get(h)?.obj {
+        Object::Buffer(_, block) => Ok(block.device_local),
+        _ => Err("buffer required".into()),
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_device_unified_memory(h: H) -> bool {
+    ffi(false, || Ok(get(h)?.ctx.dev.has_unified_memory()))
+}
+#[no_mangle]
 pub unsafe extern "C" fn rm_contents(h: H) -> *mut u8 {
     ffi(ptr::null_mut(), || match &get(h)?.obj {
         Object::Buffer(b, block) => {

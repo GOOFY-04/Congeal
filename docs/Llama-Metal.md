@@ -15,6 +15,7 @@ python -I -B tools/run_llama.py --prompt "The capital of France is" --cache
 - Use `--model target/llama/qwen2.5-1.5b-instruct-q4_k_m.gguf` for the [1.5B model](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/blob/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf). The 1,117,320,736-byte file uses a bounded read-only guest snapshot. The runner disables optional CPU weight repacking in all 1.5B controls. That copy would require a 979,517,952-byte anonymous mapping, above the 512 MiB single-map limit.
 - Use `--model target/llama/SmolLM2-135M-Instruct-Q4_K_M.gguf` for the [smaller model](https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/blob/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q4_K_M.gguf). The [runner](../tools/run_llama.py) verifies the archive, model, executable and eleven bundled libraries on every launch. It stages the release once under `target/llama/console/bin`. It never downloads inputs.
 - The defaults are `--mode simd --context 256 --tokens 32 --timeout 900`. The limit includes waiting for input. Use `--mode shared` to disable the experimental SIMD32 profile or `--mode cpu` for the translated CPU control. The guest is single-threaded for inference. Flash Attention and BF16 are disabled.
+- Add `--local-shared` to try [mapped GPU memory](#mapped-gpu-memory) on discrete GPUs. This is opt-in. Look for `peakDeviceLocalSharedBytes` in a JSON report to check actual placement.
 - The optional `--cache` stores compiled libraries and Vulkan pipeline state under the trusted local output directory. Existing cache environment variables take priority. On this laptop the same single-turn Qwen prompt took 82.36 seconds inside the guest with empty caches and 22.45 seconds on the next launch. Both produced the same Paris answer with 5,004 dispatches and 45 submissions. Other applications ran concurrently. These timings include startup.
 - The host does not expose a network port. The guest CLI uses process-local loopback. No transcript or report is saved by default. Use `--report new-report.json` for counters. Command-line prompts can appear in command history and process listings. Use trusted inputs and keep session data private.
 
@@ -380,6 +381,45 @@ foreach ($size in '0.5b', '1.5b') {
     if ($LASTEXITCODE) { throw 'Native comparison failed' }
     python -I -B tests/llama_windows.py @opts --verify-only
     if ($LASTEXITCODE) { throw 'Native evidence changed' }
+  }
+}
+```
+
+## Mapped GPU memory
+
+On discrete GPUs, the default shared allocation favors CPU-cached memory. `--local-shared` in [the chat launcher](../tools/run_llama.py) sets `RM_LOCAL_SHARED=1` only for its child process. The same environment setting works with the standalone backend. It prefers a device-local, host-visible, coherent Vulkan memory type for new Shared buffer blocks over 16 MiB on discrete devices whose default Shared type is coherent and nonlocal. Ordinary pool blocks, unified memory and Private buffers keep the existing allocation policy. The allocator checks the allowed memory types and retries the default type on allocation or mapping pressure. This can increase VRAM consumption and slow CPU reads.
+
+An aligned no-copy mapping retains its guest address and permissions. On release, the bridge restores the whole mapped range, including trailing bytes and GPU modifications. Reading a large write-combined mapping directly was expensive on this machine. The bridge uses synchronous blits into at most 16 MiB of cached staging at a time when no deferred transfer is active. Reports give the peak bytes in live GPU-local Shared buffers (`peakDeviceLocalSharedBytes`, null for older backends) and cumulative bytes restored by these internal blits (`deviceLocalRestoreBytes`). Internal restores contribute to wall time and are outside the guest command totals.
+
+[The placement test](../tests/llama_placement.py) runs the original ARM64 SIMD32 utilities with the same DLL and both memory policies. It verifies submission, dispatch and transfer counts and the ordered kernel digests. It requires equal KLD bytes, equal PPL and observed placement in both modes. On the RTX 4060 Laptop the GPU-local peak and restored size were 411,451,392 bytes for 0.5B and 999,768,064 for 1.5B. Both matched the earlier CPU-cached SIMD32 results byte for byte. This leaves the 1.5B CPU comparison failure unchanged.
+
+| Qwen2.5 | Memory | pp32 tokens/s | tg16 tokens/s | Guest GPU time, s | Benchmark process, s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 0.5B | CPU-cached | 71.96 | 4.18 | 4.05 | 21.50 |
+| 0.5B | GPU-local | 100.02 | 5.00 | 2.10 | 19.66 |
+| 1.5B | CPU-cached | 49.41 | 2.89 | 9.59 | 30.14 |
+| 1.5B | GPU-local | 83.89 | 3.44 | 3.31 | 28.64 |
+
+One pair per model with Vulkan synchronization validation enabled. The 0.5B pair ran cached first, the 1.5B pair local first. The Unity tour was running concurrently and performance varied with host load. Guest GPU time sums timestamp intervals across the benchmark, including warmup. Each rate is a mean of three guest samples. Both paths also passed the independent host/GPU write and readback test across the 16 MiB boundary.
+
+```powershell
+$backend = 'target/multi-draw/release/reverse_molten.dll'
+python -I -B tests/shared_buffers.py --backend $backend --gpu 4060
+python -I -B tests/shared_buffers.py --backend $backend --gpu 4060 --local
+$inputs = 'target/llama'
+foreach ($size in '0.5b', '1.5b') {
+  $model = "qwen2.5-$size-instruct-q4_k_m.gguf"
+  foreach ($first in 'cached', 'local') {
+    $opts = @(
+      '--archive', "$inputs/llama-b13743-bin-macos-arm64.tar.gz",
+      '--model', "$inputs/$model", '--gpu', '4060', '--first', $first,
+      '--engine', 'target/guest-engine/vectors', '--backend', $backend,
+      '--out', "$inputs/placement-$first-$model"
+    )
+    python -I -B tests/llama_placement.py @opts
+    if ($LASTEXITCODE) { throw 'Placement comparison failed' }
+    python -I -B tests/llama_placement.py @opts --verify-only
+    if ($LASTEXITCODE) { throw 'Placement evidence changed' }
   }
 }
 ```

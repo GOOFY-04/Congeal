@@ -34,6 +34,8 @@ def parser():
     p.add_argument('--out', type=Path, default=INPUTS/'console', help='directory for verified guest binaries')
     p.add_argument('--report', type=Path, help='optional new local JSON launcher report')
     p.add_argument('--cache', action='store_true', help='reuse trusted local Metal and Vulkan caches under --out')
+    p.add_argument('--local-shared', action='store_true',
+                   help='prefer CPU-mapped GPU memory for large shared buffers on discrete GPUs')
     return p
 
 
@@ -93,6 +95,8 @@ def main(argv=None):
             check(path.is_file(), 'missing '+what+' (see docs/Llama-Metal.md)')
         stage(opts)
         env = os.environ.copy()
+        if opts.local_shared:
+            env['RM_LOCAL_SHARED'] = '1'
         if opts.cache:
             env.setdefault('RM_METALLIB_CACHE', str((opts.out/'metal-cache').resolve()))
             env.setdefault('RM_PIPELINE_CACHE', str((opts.out/'pipeline-cache').resolve()))

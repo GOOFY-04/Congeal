@@ -239,6 +239,9 @@ def counters(vm):
         managedSha256=enc.readback_hash.hexdigest() if enc.hashed_buffers else None,
         peakStagingBytes=metal.managed_peak, diskCacheHits=sum(bool(r.get('diskCacheHit')) for r in vm.compilations),
         noCopyBuffers=metal.no_copy_buffers, peakBufferBytes=metal.buffer_peak,
+        peakDeviceLocalSharedBytes=(metal.local_shared_peak
+                                    if hasattr(metal.lib, 'rm_buffer_device_local') else None),
+        deviceLocalRestoreBytes=metal.local_restore_bytes,
         mirroredBuffers=metal.shadow_count, mirroredUploadBytes=metal.shadow_upload,
         mirroredDownloadBytes=metal.shadow_download,
         peakBufferHandles=metal.peak_buffer_handles,

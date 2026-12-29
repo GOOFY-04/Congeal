@@ -3274,6 +3274,45 @@ class BufferTests(unittest.TestCase):
         self.assertFalse(api.buffer_bytes or api.managed_bytes or api.texture_bytes or api.live_texture_views
                          or api.heap_bytes or api.managed_texture_bytes)
 
+    def test_local_borrow_restores_the_entire_protected_mapping_before_deallocation(self):
+        # The GPU can write any byte of the final page even if the guest CPU
+        # has read-only protection. Keep the public length for the callback.
+        block, tail, base = 16 << 20, 16384, 0x12340000
+        size, requested = block + tail, block + 41
+        calls = []
+        uc = SimpleNamespace(mem_map=lambda *args: calls.append(('map', *args)),
+                             mem_unmap=lambda *args: calls.append(('unmap', *args)),
+                             mem_write=lambda at, data: calls.append(('write', at, len(data), data[-1])))
+        callbacks = SimpleNamespace(deallocators=[])
+        api = MetalABI.__new__(MetalABI)
+        api.vm = SimpleNamespace(uc=uc, extension=SimpleNamespace(borrowed={base: size}), callbacks=callbacks,
+                                 metal=SimpleNamespace(destroy=lambda h: calls.append(('destroy', h))),
+                                 ref=lambda h, n: calls.append(('ref', h, n)))
+        api.lib = SimpleNamespace(rm_device_unified_memory=lambda _: False)
+        api.placements, api.devices = {}, {3: 7}
+        api._transfer, api.blit_status, api.local_restore_bytes = None, 2, 0
+        api.local_shared_bytes = api.buffer_bytes = size
+        api.buffers = {3: dict(handle=6, size=size, address=base, localSharedDevice=15, borrowed=True,
+                               borrowedLength=requested, deallocator=99, guestProtection=1)}
+
+        def download(dev, n, encode):
+            self.assertFalse(callbacks.deallocators)
+            record = Record()
+            encode(record, 17)
+            calls.append(('copy', dev, n, record.op, record.a, record.b, *record.args[:3]))
+            api.blit_status = 4
+            return b'z'*n
+
+        api._download = download
+        api.release_buffer(3)
+        self.assertEqual(calls, [('unmap', base, size), ('map', base, size, 1),
+                                 ('copy', 15, block, 5, 6, 17, 0, 0, block), ('write', base, block, 122),
+                                 ('copy', 15, tail, 5, 6, 17, block, 0, tail), ('write', base+block, tail, 122),
+                                 ('destroy', 6), ('ref', 7, -1)])
+        self.assertEqual((api.local_restore_bytes, api.blit_status), (size, 2))
+        self.assertEqual(callbacks.deallocators, [(99, base, requested)])
+        self.assertFalse(api.vm.extension.borrowed or api.buffer_bytes or api.local_shared_bytes)
+
     def test_normal_release_still_checks_device_ownership(self):
         def reject(ptr, delta):
             raise ValueError('unrecognized object')

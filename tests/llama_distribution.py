@@ -65,7 +65,7 @@ HEADER = 20 + 4*CONTEXT*CHUNKS
 ROWS = (CONTEXT//2 - 1)*CHUNKS
 
 
-def launch(opts, mode):
+def launch(opts, mode, *, env=None):
     args = options(opts, mode, CLI)
     args[1:1] = ['--export-data', FILE, str(opts.out/(mode+'.kld'))]
     cmd = [sys.executable, '-I', '-B', '-u', str(ROOT/'congeal.py'), *args,
@@ -73,7 +73,7 @@ def launch(opts, mode):
            '-c', str(CONTEXT), '-b', str(CONTEXT), '-ub', str(CONTEXT), '-t', '1', '-fa', 'off',
            '--no-warmup', '--chunks', str(CHUNKS), '--kl-divergence-base', FILE]
     with (opts.out/(mode+'.log')).open('xb') as log:
-        result = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, timeout=700)
+        result = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, timeout=700, env=env)
     check(result.returncode == 0, f'{mode} run failed, see local log')
 
 

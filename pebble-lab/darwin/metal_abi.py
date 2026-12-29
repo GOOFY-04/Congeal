@@ -474,6 +474,8 @@ class MetalABI:
         self.buffers = {}
         self.buffer_bytes = 0
         self.buffer_peak = 0
+        self.local_shared_bytes = self.local_shared_peak = 0
+        self.local_restore_bytes = 0
         self.buffer_handle_limit = 2048
         self.peak_buffer_handles = 0
         self.managed_buffers = 0
@@ -541,6 +543,8 @@ class MetalABI:
         if self.command_times is not None:
             self.command_times.restype, self.command_times.argtypes = B, [P, ct.POINTER(Q)]
         for name, result, args in (
+            ('buffer_device_local', B, [P]),
+            ('device_unified_memory', B, [P]),
             ('texture_with_samples', P, [P]+[U]*9),
             ('texture_with_depth', P, [P]+[U]*10),
             ('region_volume', B, [P, B, U, U, U, U, U, Q, P, Q, U, U, U, Q]),
@@ -744,6 +748,12 @@ class MetalABI:
                 entry.update(staging=staging, dirty=[(0, length)] if source else [])
                 self.managed_bytes += size
                 self.managed_peak = max(self.managed_peak, self.managed_bytes)
+            # Track the bound memory type, including reuse and OOM fallback.
+            local = getattr(self.lib, 'rm_buffer_device_local', None)
+            if storage == 0 and local is not None and local(handle):
+                entry['localSharedDevice'] = native
+                self.local_shared_bytes += size
+                self.local_shared_peak = max(self.local_shared_peak, self.local_shared_bytes)
             self.buffers[ptr] = entry
             self.buffer_bytes += size
             self.buffer_peak = max(self.buffer_peak, self.buffer_bytes)
@@ -850,6 +860,27 @@ class MetalABI:
         addr, size = entry['address'], entry['size']
         # Metal releases the backing, but the app still owns its VM range.
         vm.uc.mem_map(addr, size, entry.get('guestProtection', UC_PROT_READ | UC_PROT_WRITE))
+        # CPU reads from a write-combined BAR mapping can take seconds per
+        # hundred MiB. Copy back through bounded cached blocks. Preserve even
+        # a read-only mapping's final bytes because GPU writes are possible.
+        device = entry.get('localSharedDevice')
+        unified = getattr(self.lib, 'rm_device_unified_memory', None)
+        if device and size > 16 << 20 and self._transfer is None and unified and not unified(device):
+            saved_status = self.blit_status
+            try:
+                for offset in range(0, size, 16 << 20):
+                    n = min(size - offset, 16 << 20)
+
+                    def encode(r, dst):
+                        r.op, r.a, r.b = 5, entry['handle'], dst
+                        r.args[:3] = (offset, 0, n)
+
+                    raw = self._download(device, n, encode)
+                    vm.uc.mem_write(addr + offset, raw)
+                    self.local_restore_bytes += n
+            finally:
+                self.blit_status = saved_status
+            return
         native = vm.metal.checked(self.lib.rm_contents(entry.get('staging') or entry['handle']))
         for offset in range(0, size, 1 << 20):
             n = min(size - offset, 1 << 20)
@@ -1001,6 +1032,8 @@ class MetalABI:
             self.vm.metal.destroy(entry['staging'])
             self.managed_bytes -= entry['size']
         self.vm.metal.destroy(entry['handle'])
+        if entry.get('localSharedDevice'):
+            self.local_shared_bytes -= entry['size']
         self.buffer_bytes -= entry['size']
         del self.buffers[ptr]
 
