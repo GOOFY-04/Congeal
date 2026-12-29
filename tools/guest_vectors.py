@@ -531,6 +531,59 @@ if (handled) {{
     source.write_text(t, encoding='utf-8', newline='\n')
 
 
+def sparse_jump_reset(root, header):
+    """Track populated groups without changing the TB lookup or its key."""
+    # Each Unicorn engine owns one CPU and one private jump table. Mark on
+    # all four publication paths in the pinned sources. Invalidating a single
+    # entry or page may leave harmless extra bits set until the next reset.
+    run = root/'qemu/accel/tcg/cpu-exec.c'
+    loop = read(run, '03650a375bcc0dbe3d525dc2e276e4051b2f66fcf818af34cae0b45f3b1c1867')
+    assignment = 'cpu->tb_jmp_cache[tb_jmp_cache_hash_func(cpu->uc, pc)] = tb;'
+    if loop.count(assignment) != 1:
+        raise SystemExit('unexpected CPU jump cache insertion')
+    loop = loop.replace(assignment, 'congeal_jump_publish(cpu, tb_jmp_cache_hash_func(cpu->uc, pc), tb);')
+    run.write_text(loop, encoding='utf-8', newline='\n')
+    array = '    struct TranslationBlock *tb_jmp_cache[TB_JMP_CACHE_SIZE];'
+    header = header.replace(array, array + '\n    uint64_t congeal_jump_used[TB_JMP_CACHE_SIZE / 1024];')
+    first = header.index('static inline void cpu_tb_jmp_cache_clear(CPUState *cpu)')
+    after = header.index('\n}', first) + 2
+    return header[:first] + '''static inline void congeal_jump_publish(CPUState *cpu, unsigned hash,
+                                         struct TranslationBlock *tb)
+{
+    unsigned group = hash >> 4;
+    cpu->congeal_jump_used[group >> 6] |= UINT64_C(1) << (group & 63);
+    cpu->tb_jmp_cache[hash] = tb;
+}
+
+static inline void cpu_tb_jmp_cache_clear(CPUState *cpu)
+{
+    for (unsigned i = 0; i < TB_JMP_CACHE_SIZE / 1024; i++) {
+        uint64_t used = cpu->congeal_jump_used[i];
+        if (!used)
+            continue;
+        cpu->congeal_jump_used[i] = 0;
+        if (used == UINT64_MAX) {
+            memset(cpu->tb_jmp_cache + i * 1024, 0,
+                   sizeof(cpu->tb_jmp_cache[0]) * 1024);
+            continue;
+        }
+        while (used) {
+            unsigned group = i * 64 + ctz64(used);
+            used &= used - 1;
+            memset(cpu->tb_jmp_cache + group * 16, 0,
+                   sizeof(cpu->tb_jmp_cache[0]) * 16);
+        }
+    }
+}''' + header[after:]
+
+
+def mark_jump_publication(source, count):
+    anchor = 'cpu->tb_jmp_cache[hash] = tb;'
+    if source.count(anchor) != count:
+        raise SystemExit('unexpected number of jump cache publications')
+    return source.replace(anchor, 'congeal_jump_publish(cpu, hash, tb);')
+
+
 def jump_cache(root):
     """Give aligned ARM64 branch targets distinct slots on a 1 KiB page."""
     cpu = root/'qemu/include/hw/core/cpu.h'
@@ -570,6 +623,7 @@ static inline unsigned int tb_jmp_cache_hash_func(struct uc_struct *uc, target_u
 ''' + t[stop:]
     if c.count('#define TB_JMP_CACHE_BITS 16') != 1 or t.count('word = pc >> 2') != 1:
         raise SystemExit('unexpected jump cache layout')
+    c = sparse_jump_reset(root, c)
     cpu.write_text(c, encoding='utf-8', newline='\n')
     index.write_text(t, encoding='utf-8', newline='\n')
     # Recreate the ordinary AArch64 key including BTI's dynamic BTYPE.
@@ -596,6 +650,7 @@ static inline unsigned int tb_jmp_cache_hash_func(struct uc_struct *uc, target_u
     {
         cpu_get_tb_cpu_state(env, pc, cs_base, flags);
     }''')
+    tb = mark_jump_publication(tb, 1)
     lookup.write_text(tb, encoding='utf-8', newline='\n')
 
 
@@ -1114,6 +1169,7 @@ int congeal_sync_v1(uc_engine *dst, uc_engine *src,
         tcg_ctx->tb_cflags |= CF_PARALLEL;
     }
     gen_intermediate_code(cpu, tb, max_insns);''')
+    src = mark_jump_publication(src, 2)
     code.write_text(src, encoding='utf-8', newline='\n')
     for path, content in ((header, h), (api, c), (loop, t)):
         path.write_text(content, encoding='utf-8', newline='\n')

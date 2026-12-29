@@ -346,3 +346,19 @@ instrumented Director's Cut run, menu time changed from 111.55 to 107.84 s,
 and all 49 presentations took 166.95 s instead of 176.22 s. Input and
 visual checks passed. This single comparison saw a 5.3% reduction in
 total time. Event timing and draw counts vary between runs.
+
+### Clearing populated jump cache entries
+
+Each worker CPU has a private cache of 65,536 translation pointers. Mark
+a group of 16 pointers at every cache publication and clear only populated
+groups on a full flush. Per-page and individual invalidations still clear
+their original entries. The table key, instruction permissions and memory
+listener commit are unchanged. A stale mark can only cause extra clearing.
+
+Using the same mapping benchmark with the incremental engine as reference,
+eight paired runs per size reduced median cycles by 93.3%, 92.6%, 90.7%
+and 89.7%. Plain branch, TLV and math cases showed mixed changes within
+about 3.2%. The instrumented UE5 test passed all checks again at 98.02 s
+to the menu and 152.14 s for 49 frames. Presentations 24–49 averaged
+0.47 FPS. Tests comparing the ARM64 CPU and memory state against the
+reference also passed.
