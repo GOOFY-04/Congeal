@@ -94,6 +94,21 @@ are specific to the prompt and model.
 | 4 | 1 | 0.90 | 37.953 |
 | 4 | 4 | 1.47 | 24.859 |
 
+### Checked Accelerate calls
+
+The next vector build accepts contiguous `vDSP_vadd`, `vDSP_maxv` and
+`vDSP_vsmul` on the original engine and resident workers. Each operation
+reads at most 4,096 floats per operand into private scratch space before
+writing the complete destination. The normal handler covers other strides,
+ineligible mappings, nonfinite inputs and signed-zero ties in the maximum.
+The worker reports include the committed vector calls in `inlineVectorCalls`.
+The isolated snapshot path keeps these operations on the original CPU.
+
+In the same completion test each mode used 13,402 native vector calls.
+Rates in table order were 1.21, 0.92 and 1.76 tokens/s. The four-engine
+run made 13,859 guest context switches, down from 19,973 in the preceding
+run. All three answer digests matched the original reference.
+
 ## Isolated workers without shared RAM
 
 - The host pauses the canonical machine and saves the next FIFO contexts.

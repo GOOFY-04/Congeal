@@ -107,6 +107,7 @@ def host_counters(vm):
                 reusedAllocationBytes=system.reused_bytes,
                 nativeMathCalls=gate.math_calls+math if gate else 0,
                 inlineThreadLocalCalls=gate.state.inline_tlv if gate else 0,
+                inlineVectorCalls=gate.state.vector_calls if gate else 0,
                 inlineReallocCalls=gate.state.inline_realloc if gate else 0,
                 inlineCallocCalls=gate.state.inline_calloc if gate else 0,
                 nativeAllocatorCalls=gate.unary_calls+allocations if gate else 0,

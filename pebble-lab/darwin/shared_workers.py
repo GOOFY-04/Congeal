@@ -196,7 +196,7 @@ class SharedWorkers:
         requests = []
         for (thread, _), (ctx, pc, resume), view in zip(group, jobs, self.views):
             limits = struct.pack('<QQ', thread.stack, thread.stack+thread.size) if bounds else None
-            requests.append((view, ctx, pc, resume, spec.worker(thread, scheduler), limits))
+            requests.append((view, ctx, pc, resume, spec.worker(thread, scheduler, shared=True), limits))
         self.group_end.value = int(len(group) < len(scheduler.ready)+1)
         futures = []
         try:

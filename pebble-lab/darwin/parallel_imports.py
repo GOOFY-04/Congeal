@@ -1,6 +1,6 @@
-"""Private import tables for isolated ARM64 workers.
+"""Private import tables for ARM64 workers.
 
-All state here belongs to a single snapshot. No host service, allocator,
+All dispatch state here belongs to a single lane. No host service, allocator,
 graphics API, clock or lock can be called. Only the scheduler may publish
 a successful slice's counters. Gate registers are checked by the same
 native predicates as the serial machine.
@@ -12,7 +12,7 @@ from unicorn.unicorn_py3.unicorn import uclib, uccallback
 from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_X0 as X0
 
 from native_gate import (Entry, Gate, DrawRun, MATH, LDEXP, SINCOS, THREAD_IDENTITY,
-                         Ownership, TLV, TSD, P, Q, U)
+                         Ownership, TLV, TSD, VECTOR, P, Q, U)
 
 
 class ScalarImports:
@@ -27,9 +27,12 @@ class ScalarImports:
         self.entries = {}
         self.routes = (ct.c_uint8 * self.count)()
         self.allow_data = parent.inline_data
+        self.vectors = set()
         for index, entry in enumerate(parent.state.entries[:self.count]):
+            if entry.kind == VECTOR and self.allow_data:
+                self.vectors.add(index)
             if (entry.kind == THREAD_IDENTITY or
-                    (entry.kind in (TSD, TLV) and parent.inline_data) or
+                    (entry.kind in (TSD, TLV, VECTOR) and parent.inline_data) or
                     (entry.kind & (MATH | LDEXP | SINCOS) and parent.inline_fp)):
                 self.routes[index] = parent._route(entry.kind)
                 table[index] = Entry(entry.function, 0, entry.kind, entry.reg)
@@ -37,11 +40,17 @@ class ScalarImports:
         self.prototype = bytes(table)
         self.cosine = parent.state.cosine
 
-    def worker(self, thread, scheduler):
+    def worker(self, thread, scheduler, *, shared=False):
         if thread.pending_return:
             return None
         pthread = thread.pthread if scheduler.publish_tsd else thread.ident
         dispatch = Dispatch(self, thread.ident, pthread)
+        dispatch.vector = bool(self.vectors and shared)
+        if not shared:
+            # The isolated path only materializes one checked word at a
+            # time. A whole vector must stay on the canonical machine.
+            for index in self.vectors:
+                dispatch.entries[index].kind = 0
         if self.allow_data:
             if scheduler.publish_tsd and thread.tsd:
                 dispatch.state.tsd = thread.tsd
@@ -89,11 +98,11 @@ class Dispatch:
         self.state = Gate(entries=self.entries, count=spec.count, gate=spec.base, enabled=1,
                           cosine=spec.cosine, thread=ident, pthread=pthread,
                           draws=ct.pointer(DrawRun()))
-        self.failed = self.trapped = False
+        self.failed = self.trapped = self.vector = False
 
     def attach(self, hook, local, worker):
         self.worker = worker
-        if self.state.tsd or self.state.tlv:
+        if self.state.tsd or self.state.tlv or self.vector:
             # The data predicate requires an owner table. Never expose real
             # resource slots. No ownership operation exists in this table.
             if not hasattr(local, 'empty_ownership'):
@@ -114,7 +123,7 @@ class Dispatch:
         # miss, load only the page for a live key or an already initialized
         # TLV descriptor. Retry once on the worker. Changed offsets, invalid
         # keys, read-only mappings and missing pages keep the serial path.
-        if self.spec.routes[index] != 2:
+        if self.spec.routes[index] != 2 or index in self.spec.vectors:
             return False
         arg = uc.reg_read(X0)
         state = self.state
@@ -145,7 +154,7 @@ class Dispatch:
 
     def calls(self):
         state = self.state
-        return state.inline_math + state.identity_calls + state.tsd_calls + state.inline_tlv
+        return state.inline_math + state.identity_calls + state.tsd_calls + state.inline_tlv + state.vector_calls
 
     def publish(self, vm):
         state = self.state
@@ -162,4 +171,5 @@ class Dispatch:
         host.state.identity_calls += state.identity_calls
         host.state.tsd_calls += state.tsd_calls
         host.state.inline_tlv += state.inline_tlv
+        host.state.vector_calls += state.vector_calls
         return total

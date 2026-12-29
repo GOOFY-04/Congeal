@@ -277,7 +277,8 @@ class Parallel:
         # predicate miss at this PC must fall through to the serial engine.
         if pc in vm.imports and not thread.pending_return and thread.parallel_service != pc:
             spec = self._imports(vm)
-            if spec and ((pc - self.gate) // 8) in spec.entries:
+            index = (pc - self.gate) // 8
+            if spec and index in spec.entries and (self.shared or index not in spec.vectors):
                 return pc
         if pc - 4 in vm.imports and vm.timed_slices:
             # A timed import is an SVC followed by RET. The SVC has already

@@ -20,8 +20,9 @@ SINGLE, BINARY, MATH, UNARY, SERVICE, HASH, NIL_ARC, STORE = 1, 2, 4, 8, 16, 32,
 ARC_OFFER, TLV, LDEXP, SINCOS = 256, 512, 1024, 2048
 MUTEX, UNFAIR, RESIZE, ZEROED = 4096, 8192, 16384, 32768
 TSD, FREAD, UPTIME = 65536, 131072, 262144
-RW_LOCK, THREAD_IDENTITY = 524288, 1048576
-NON_MATH = (TLV, MUTEX, UNFAIR, RESIZE, ZEROED, TSD, FREAD, UPTIME, RW_LOCK, THREAD_IDENTITY)
+RW_LOCK, THREAD_IDENTITY, VECTOR = 524288, 1048576, 2097152
+VECTOR_OPS = {'vDSP_vadd': 1, 'vDSP_maxv': 2, 'vDSP_vsmul': 3}
+NON_MATH = (TLV, MUTEX, UNFAIR, RESIZE, ZEROED, TSD, FREAD, UPTIME, RW_LOCK, THREAD_IDENTITY, VECTOR)
 LOCK_OPS = {'pthread_mutex_lock': (MUTEX, 1), 'pthread_mutex_unlock': (MUTEX, -1),
             'pthread_mutex_trylock': (MUTEX, 2),
             'os_unfair_lock_lock': (UNFAIR, 1), 'os_unfair_lock_unlock': (UNFAIR, -1),
@@ -253,14 +254,15 @@ class Gate(ct.Structure):
                 ('tsd', Q), ('tsd_keys', ct.POINTER(ct.c_ubyte)), ('tsd_calls', Q),
                 ('file_data', ct.c_char_p), ('file_token', Q), ('file_calls', Q), ('file_bytes', Q),
                 ('file_size', U), ('file_used', U), ('rw_slots', ct.POINTER(Q)),
-                ('pthread', Q), ('rw_calls', Q), ('identity_calls', Q), ('nil_messages', Q)]
+                ('pthread', Q), ('rw_calls', Q), ('identity_calls', Q), ('nil_messages', Q),
+                ('vector_calls', Q)]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(Gate) == 448 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
+                and ct.sizeof(Gate) == 456 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208
                 and ct.sizeof(BindingRun) == 85120,
                 'native import ABI mismatch')
@@ -311,6 +313,10 @@ class NativeGate:
                 if not scale:
                     continue
                 table[index].kind, table[index].reg = UPTIME, scale
+            elif (name in VECTOR_OPS and self.ownership is not None and name in vm.extension.functions
+                  and hasattr(uclib, 'congeal_import_vector_v1')):
+                table[index].kind = VECTOR
+                table[index].reg = VECTOR_OPS[name]
             elif name == 'fread' and self.ownership is not None:
                 table[index].kind = FREAD
             elif name == '_tlv_bootstrap' and self.ownership is not None:
@@ -435,7 +441,7 @@ class NativeGate:
         """Select predicates, never implementations. Misses keep the ordinary trap."""
         if kind == SERVICE:
             return 3 if self.inline_data else 1
-        if kind in (STORE, TLV, UNFAIR, RESIZE, ZEROED, TSD, FREAD):
+        if kind in (STORE, TLV, UNFAIR, RESIZE, ZEROED, TSD, FREAD, VECTOR):
             return 2 if self.inline_data else 0
         if kind & (MATH | LDEXP | SINCOS):
             return 4 if self.inline_fp else 0

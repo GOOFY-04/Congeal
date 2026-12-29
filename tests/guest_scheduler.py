@@ -29,6 +29,7 @@ class SchedulerGuest(Guest):
         super().__init__(fast, timed=timed, native=native, resources=resources, cpu_model=cpu_model, symbols=(
             '_dyld_register_func_for_add_image', 'lab_image_added',
             'fgetc', 'flockfile', 'funlockfile',
+            'vDSP_vadd', 'vDSP_maxv', 'vDSP_vsmul',
             'probe', 'usleep', 'poll', 'recv', 'accept', 'fread', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
             'sin', 'sinf', 'pow', 'powf', 'ldexp', 'ldexpf', '__sincos_stret', '__sincosf_stret',
             'pthread_mutex_lock', 'pthread_mutex_unlock', 'pthread_mutex_trylock',
@@ -1043,6 +1044,7 @@ class SchedulerTests(unittest.TestCase):
         snapshot = read()
         self.assertEqual(snapshot, dict(allocatorImports=5, nativeAllocatorCalls=3,
                                        nativeMathCalls=5, nativeObjCCalls=7, nativeNilArcCalls=7, inlineThreadLocalCalls=0,
+                                       inlineVectorCalls=0,
                                        inlineReallocCalls=0, inlineCallocCalls=0,
                                        nativeSwiftCalls=0, reusedAllocationBytes=0))
         self.assertEqual(read(), snapshot)

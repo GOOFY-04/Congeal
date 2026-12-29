@@ -133,7 +133,7 @@ typedef struct {
     uint64_t file_token, file_calls, file_bytes;
     uint32_t file_size, file_used;
     uint64_t *rw_slots;
-    uint64_t pthread, rw_calls, identity_calls, nil_messages;
+    uint64_t pthread, rw_calls, identity_calls, nil_messages, vector_calls;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -142,12 +142,12 @@ _Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
-_Static_assert(sizeof(Gate) == 448 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 456 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
        MUTEX = 4096, UNFAIR = 8192, RESIZE = 16384, ZEROED = 32768, TSD = 65536, FREAD = 131072,
-       UPTIME = 262144, RW_LOCK = 524288, THREAD_IDENTITY = 1048576 };
+       UPTIME = 262144, RW_LOCK = 524288, THREAD_IDENTITY = 1048576, VECTOR = 2097152 };
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -847,6 +847,77 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     return 1;
 }
 
+// A checked, contiguous vDSP subset. Work on two private snapshots so
+// inputs may overlap the destination. The only write checks the complete
+// span and commits it in one transfer. All misses leave guest RAM intact.
+typedef union {
+    uint64_t words[2048];
+    float v[4096];
+    uint32_t bits[4096];
+} VectorCopy;
+
+static int vector_copy(void *uc, Transfer access, uint64_t address,
+                       VectorCopy *data, uint32_t n, int write)
+{
+    if (!address || (address & 3u) || address > UINT64_MAX - (4ull * n - 1))
+        return 0;
+    return access(uc, address, data->words, (write ? 0x40000u : 0x30000u) + 4*n, write);
+}
+
+static int vector_import(void *uc, Gate *gate, Entry *entry, uint64_t *x, Transfer access)
+{
+    enum { ADD = 1, MAXIMUM = 2, SCALE = 3 };
+    int op = entry->reg;
+    if (op < ADD || op > SCALE || x[1] != 1 ||
+        (op == ADD && (x[3] != 1 || x[5] != 1)) || (op == SCALE && x[4] != 1) ||
+        gate->pending || !gate->draws || gate->draws->limit ||
+        (gate->bindings && gate->bindings->limit) || descriptor_active(gate))
+        return 0;
+    uint64_t count = x[op == ADD ? 6 : op == MAXIMUM ? 3 : 5];
+    if (!count || count > 4096)
+        return 0;
+    uint32_t n = (uint32_t)count;
+    VectorCopy a, b;
+    if (!vector_copy(uc, access, x[0], &a, n, 0) ||
+        (op != MAXIMUM && !vector_copy(uc, access, x[2], &b, op == ADD ? n : 1, 0)))
+        return 0;
+    // Preserve NaN payloads and the original reduction's signed-zero
+    // behavior by routing those cases to the ordinary service.
+    for (uint32_t i = 0; i < n; ++i) {
+        if ((a.bits[i] & 0x7fffffffu) >= 0x7f800000u ||
+            (op == ADD && (b.bits[i] & 0x7fffffffu) >= 0x7f800000u))
+            return 0;
+    }
+    if (op == SCALE && (b.bits[0] & 0x7fffffffu) >= 0x7f800000u)
+        return 0;
+    unsigned saved = _mm_getcsr();
+    _mm_setcsr(0x1f80);
+    if (op == ADD) {
+        for (uint32_t i = 0; i < n; ++i)
+            a.v[i] = b.v[i] + a.v[i];
+    } else if (op == SCALE) {
+        float factor = b.v[0];
+        for (uint32_t i = 0; i < n; ++i)
+            a.v[i] *= factor;
+    } else {
+        float best = a.v[0];
+        for (uint32_t i = 1; i < n; ++i)
+            if (a.v[i] > best)
+                best = a.v[i];
+        a.v[0] = best;
+        n = 1;
+    }
+    _mm_setcsr(saved);
+    if (op == MAXIMUM && !(a.bits[0] & 0x7fffffffu))
+        return 0;
+    if (!vector_copy(uc, access, x[op == ADD ? 4 : op == MAXIMUM ? 2 : 3], &a, n, 1))
+        return 0;
+    x[0] = 0;
+    ++gate->vector_calls;
+    ++entry->calls;
+    return 1;
+}
+
 // A second, optional predicate may use checked copies only. The engine
 // retains control of the address space and all ordinary memory hooks.
 __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, void *uc, Transfer access)
@@ -856,6 +927,8 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
         (gate->arc_return && *gate->arc_return))
         return 0;
     Entry *entry = gate->entries + index;
+    if (entry->kind == VECTOR)
+        return vector_import(uc, gate, entry, x, access);
     if (entry->kind == RESIZE || entry->kind == ZEROED)
         return arena_move(gate, entry, x, uc, access);
     if (entry->kind == UNFAIR)

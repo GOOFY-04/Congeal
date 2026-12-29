@@ -677,6 +677,13 @@ unsigned congeal_import_short_write_v1(void)
     return 128;
 }
 
+/* Checked vector copies into and out of a host-owned scratch buffer. */
+UNICORN_EXPORT
+unsigned congeal_import_vector_v1(void)
+{
+    return 16384;
+}
+
 UNICORN_EXPORT
 int congeal_import_data_v1(uc_engine *uc, uc_hook hh,
     int (*attempt)(void *, uint32_t, uint64_t *, void *,
@@ -1146,6 +1153,15 @@ static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
      * The destination must be a single ordinary, non-executable RW span. */
     unsigned tag = write ? 0x20000u : 0x10000u;
     bool raw = count > tag && count <= tag + 128;
+    /* The ordinary byte API stays limited to 128 bytes. This separate
+     * tag is emitted only by a vector handler with 16 KiB of scratch
+     * storage per operand. No write is split into smaller transfers. */
+    unsigned vector_tag = write ? 0x40000u : 0x30000u;
+    if (count > vector_tag && count <= vector_tag + 16384 &&
+        !(count & 3u) && !(addr & 3u)) {
+        tag = vector_tag;
+        raw = true;
+    }
     bool narrow = count == UINT32_MAX;
     hwaddr bytes = raw ? count - tag : narrow ? 4u : 8u * count;
     if ((!narrow && !raw && (!count || count > 32 || (write && count != 1))) ||

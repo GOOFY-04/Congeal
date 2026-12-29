@@ -20,6 +20,68 @@ def workers(n, words, value=0, *, same=True):
 
 @unittest.skipUnless(hasattr(uclib, 'congeal_group_v1'), 'requires shared ARM64 vector engine')
 class SharedTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(uclib, 'congeal_import_vector_v1'), 'vector transfer hook')
+    def test_checked_vectors(self):
+        import numpy as np
+        from guest_scheduler import SchedulerGuest
+        from unicorn.arm64_const import UC_ARM64_REG_LR as LR
+
+        vm = SchedulerGuest(native=True, resources=True)
+        vm.heap_size = 4096
+        a, b, c = DATA, DATA+32768, DATA+65536
+        vm.uc.mem_map(a, 3*32768, 3)
+        rng = np.random.default_rng(47)
+        x = rng.uniform(-4, 3, 8192).astype('<f4')
+        y = rng.uniform(-7, 6, 8192).astype('<f4')
+        x[1:4] = [0., -0., np.finfo('f4').smallest_subnormal]
+
+        def invoke(name, args, result, expect=True, address=c):
+            before = vm.native_gate.state.vector_calls
+            vm.uc.reg_write_batch([(LR, RETURN), *((X0+i, v) for i, v in enumerate(args))])
+            vm.scheduler.run(vm.stubs['_'+name], RETURN, 2_000_000)
+            self.assertEqual(vm.uc.reg_read(X0), 0)
+            self.assertEqual(vm.native_gate.state.vector_calls-before, int(expect))
+            raw = np.asarray(result, dtype='<f4').tobytes()
+            self.assertEqual(bytes(vm.uc.mem_read(address, len(raw))), raw)
+
+        vm.uc.mem_write(b, y.tobytes())
+        for n in (1, 3, 15, 32, 127, 256, 896, 4096, 4097):
+            vm.uc.mem_write(a, x.tobytes())
+            invoke('vDSP_maxv', (a, 1, c, n), x[:n].max(), n <= 4096)
+            invoke('vDSP_vsmul', (a, 1, b, c, 1, n), x[:n]*y[0], n <= 4096)
+            invoke('vDSP_vadd', (a, 1, b, 1, c, 1, n), x[:n]+y[:n], n <= 4096)
+            # Even an overlapping destination must see the original input.
+            invoke('vDSP_vadd', (a, 1, b, 1, a+4, 1, n), x[:n]+y[:n], n <= 4096, a+4)
+        vm.uc.mem_write(a, x.tobytes())
+        invoke('vDSP_vsmul', (a, 2, b, c, 1, 32), x[:64:2]*y[0], False)
+        invoke('vDSP_maxv', (a+4, 1, c, 2), x[1:3].max(), False)
+        nan = np.array([1., np.nan, -2.], dtype='<f4')
+        vm.uc.mem_write(a, nan.tobytes())
+        invoke('vDSP_maxv', (a, 1, c, 3), nan.max(), False)
+        # Legal destination spanning two mappings uses the original service.
+        vm.uc.mem_map(c+32768, 4096, 3)
+        invoke('vDSP_vadd', (b, 1, b, 1, c+32764, 1, 8), y[:8]+y[:8], False, c+32764)
+
+    @unittest.skipUnless(hasattr(uclib, 'congeal_import_vector_v1'), 'vector transfer hook')
+    def test_vector_workers(self):
+        # Two ARM64 lanes add in place with no shared destinations.
+        vm = workers(2, (0xaa1e03f8, 0xaa0003e4, 0xd63f0260, 0xd65f0300), same=False)
+        b = 0x90000
+        vm.uc.mem_map(b, 4096, 3)
+        vm.uc.mem_write(b, struct.pack('<256f', *range(256)))
+        vm.uc.reg_write(X0+19, vm.stubs['_vDSP_vadd'])
+        for i in range(2):
+            vm.uc.mem_write(DATA+i*4096, struct.pack('<256f', *([i+.5]*256)))
+            vm.scheduler.threads[2+i].initial_args = (1, b, 1, 0, 1, 256)
+        values, _, stats = join(vm)
+        self.assertEqual(values, [0, 0])
+        self.assertEqual(stats['sharedSlices'], 2)
+        self.assertEqual(vm.native_gate.state.vector_calls, 2)
+        self.assertEqual(vm.events['vDSP_vadd'], 2)
+        for i in range(2):
+            actual = struct.unpack('<256f', vm.uc.mem_read(DATA+i*4096, 1024))
+            self.assertEqual(actual, tuple(i+.5+j for j in range(256)))
+
     def test_contended_rmw(self):
         # Every lane increments the same guest word. Return the value before
         # its last increment using either LSE or an exclusive retry loop.
