@@ -36,6 +36,8 @@ Two `swarm-exit-bc` runs on the same host with the same vector engine and Vulkan
 
 Splash timing, simulation work and host load varied. These are end-to-end observations. Use the counters to confirm the fast paths on a new run.
 
+For a fixed work count, set `LIBUNICORN_PATH` to the absolute path of the vector build directory and run `python -B tests/guest_gate.py --count 30000 --repeat 3`. The test alternates the service order, checks the final register state, validates timestamps against the host interval and checks for leaked lock ownership. In this synthetic loop the median of 30,000 `mach_absolute_time` queries fell from 346.5 to 1.9 ms. The same number of uncontended pthread trylock/unlock pairs took 1,250.1 and 3.0 ms. The Python control executes both lock operations in Python. Previous vector builds could already accelerate some unlocks. These timings isolate import costs and do not predict game frame rates.
+
 ### Mouse input
 
 The [window test](../tests/pointer_apps.py) waits for the player's deterministic probe to pass before scheduling input. Its hidden Win32 window receives nine pointer messages, including a press and release on separate frames. The test clicks Pause, Navigation and Resume and checks the tab highlight and agent movement. It uses the same 182 × 119 image region as the keyboard test. Changed pixel counts were 3,266 before pause, zero while paused, zero after switching tabs and 3,005 after resume.

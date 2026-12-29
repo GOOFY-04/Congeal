@@ -12,7 +12,10 @@ from unicorn import arm64_const as arm
 
 
 def check_path(name, count, native):
-    vm = SchedulerGuest(native=native)
+    timer = name in ('mach_absolute_time', 'mach_continuous_time')
+    lock = name == 'pthread_mutex_trylock'
+    vm = SchedulerGuest(native=native, resources=timer or lock)
+    vm.heap_size = 8192
     vm._argument_batch()
     vm.allocation_limit = 8192
     vm.sizes = {}
@@ -52,6 +55,14 @@ def check_path(name, count, native):
             uc.reg_write(reg['X2'], 8)
         vm.code(640, 0xD63F02C0, 0xF10006F7, 0x54FFFFC1, 0xD65F0300)
         expected = {name: count}
+    elif lock:
+        # mov x0,x19 / blr x22 / add x25,x25,x0 / mov x0,x19 /
+        # blr x21 / add x25,x25,x0 / subs x23,x23,#1 / b.ne loop / ret x24
+        uc.reg_write_batch([(reg['X19'], LEFT), (reg['X21'], vm.stubs['_pthread_mutex_unlock']),
+                            (reg['X25'], 0)])
+        vm.code(640, 0xAA1303E0, 0xD63F02C0, 0x8B000339, 0xAA1303E0, 0xD63F02A0,
+                0x8B000339, 0xF10006F7, 0x54FFFF21, 0xD65F0300)
+        expected = {name: count, 'pthread_mutex_unlock': count}
     elif name == 'malloc':
         # mov x0,#17 / blr x22 / blr x21 / subs x23,x23,#1 / b.ne loop / ret x24
         vm.code(640, 0xD2800220, 0xD63F02C0, 0xD63F02A0, 0xF10006F7, 0x54FFFF81, 0xD65F0300)
@@ -60,9 +71,14 @@ def check_path(name, count, native):
         # blr x22 / subs x23,x23,#1 / b.ne loop / ret x24
         vm.code(640, 0xD63F02C0, 0xF10006F7, 0x54FFFFC1, 0xD65F0300)
         expected = {name: count}
-    start = time.perf_counter()
+    start = time.perf_counter_ns()
     vm.scheduler.run(CODE + 640, RETURN, 60_000_000)
-    elapsed = time.perf_counter() - start
+    end = time.perf_counter_ns()
+    elapsed = (end-start) / 1e9
+    if timer and not start <= uc.reg_read(reg['X0']) <= end:
+        raise AssertionError('guest uptime outside the timed interval')
+    if lock and (vm.scheduler.mutex or uc.reg_read(reg['X25'])):
+        raise AssertionError('failed lock operation or leaked owner')
     if name == 'swift_bridgeObjectRetain' and (vm.swift != {LEFT: count+1} or uc.reg_read(reg['X0']) != LEFT):
         raise AssertionError('invalid Swift reference count or return')
     if name == 'objc_msgSend':
@@ -81,9 +97,18 @@ def check_path(name, count, native):
             totals[name] = (0, 0, count, 0)
             if vm.native_gate.nil_arc_calls != count or uc.reg_read(reg['X0']):
                 raise AssertionError('unexpected nil ARC import route')
+        if timer or lock:
+            import clocks
+            totals[name] = (0, 0, 0, 0)
+            if vm.native_gate.inline:
+                if timer and clocks.counter_scale() and vm.native_gate.clock_calls != count:
+                    raise AssertionError('uptime loop bypassed the native clock')
+                if lock and vm.native_gate.state.lock_calls != 2*(count-1):
+                    raise AssertionError('unexpected lock fallback after warmup')
         if calls != totals.get(name, (count, 0, 0, 0)):
             raise AssertionError('unexpected fallback')
-    return {key: uc.reg_read(r) for key, r in reg.items()}, elapsed
+    # X0 contains the separately validated timestamp, unique per run.
+    return {key: uc.reg_read(r) for key, r in reg.items() if not (timer and key == 'X0')}, elapsed
 
 
 def main():
@@ -94,7 +119,8 @@ def main():
     if not 1 <= args.count <= 1_000_000 or not 1 <= args.repeat <= 100:
         parser.error('expected 1..1000000 iterations and 1..100 repetitions')
     hashes = HASH_ARITY if SWIFT_RUNTIME.is_file() else ()
-    for name in ('cos', 'cosf', 'malloc', 'objc_msgSend', 'objc_retain', 'objc_release', 'swift_bridgeObjectRetain', *hashes):
+    for name in ('mach_absolute_time', 'mach_continuous_time', 'pthread_mutex_trylock',
+                 'cos', 'cosf', 'malloc', 'objc_msgSend', 'objc_retain', 'objc_release', 'swift_bridgeObjectRetain', *hashes):
         elapsed = {False: [], True: []}
         for i in range(args.repeat):
             state = {}
