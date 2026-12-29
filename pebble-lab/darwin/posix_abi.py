@@ -623,13 +623,16 @@ def call(system, name, a, b, c, d, e, f, g, h):
             write(a, os.urandom(b))
         return 0
     if name == 'dladdr':
-        for image in getattr(vm.image, 'images', [vm.image]):
+        import dyld_images
+        for index, image in enumerate(getattr(vm.image, 'images', [vm.image])):
             if not any(s.address <= a < s.address + s.size for s in image.segments):
                 continue
-            path = image.install_name or vm.argv[0]
+            # A dylib install name can contain @rpath. Clients need the
+            # resolved guest path to find adjacent resources or plug-ins.
+            path = dyld_images.call(system, '_dyld_get_image_name', index)
             symbol = max(((v, k) for k, v in image.symbols.items() if image.base <= v <= a),
                          default=(0, ''))
-            system.put(b, '4Q', vm.bytes(path.encode() + b'\0'), image.base,
+            system.put(b, '4Q', path, image.base,
                        vm.bytes(symbol[1].encode() + b'\0') if symbol[1] else 0, symbol[0])
             return 1
         return 0

@@ -41,6 +41,7 @@ FACE_KEYS = ('frontFaceStencil', 'backFaceStencil')
 STENCIL_OPS = ('stencilCompareFunction', 'stencilFailureOperation',
                'depthFailureOperation', 'depthStencilPassOperation')
 SAMPLER = 'MTLSamplerDescriptor'
+BUFFER_SLOT = 'MTLPipelineBufferDescriptor'
 COLOR = 'MTLRenderPipelineColorAttachmentDescriptor'
 ATTR = 'MTLVertexAttributeDescriptor'
 LAYOUT = 'MTLVertexBufferLayoutDescriptor'
@@ -48,16 +49,21 @@ LAYOUT = 'MTLVertexBufferLayoutDescriptor'
 FACTORIES = {
     'vertexDescriptor': VERTEX,
     'functionDescriptor': 'MTLFunctionDescriptor',
+    'argumentDescriptor': 'MTLArgumentDescriptor',
     'computePassDescriptor': 'MTLComputePassDescriptor',
 }
 DEFAULTS = {
     'MTLComputePassDescriptor': dict(dispatchType=0),
+    'MTLArgumentDescriptor': dict(index=0, dataType=0, access=0, arrayLength=1, textureType=2,
+                                  constantBlockAlignment=0),
     'MTLCommandBufferDescriptor': dict(retainedReferences=1, errorOptions=0),
     'MTLFunctionDescriptor': dict(name=0, specializedName=0, constantValues=0, options=0),
+    'MTLIntersectionFunctionDescriptor': dict(name=0, specializedName=0, constantValues=0, options=0),
     'MTLIndirectCommandBufferDescriptor': dict(commandTypes=0, inheritBuffers=0,
                                              inheritPipelineState=0, maxKernelBufferBindCount=0),
     'MTLStageInputOutputDescriptor':dict(indexType=0,indexBufferIndex=0),
-    COMPUTE: dict(computeFunction=0,label=0,threadGroupSizeIsMultipleOfThreadExecutionWidth=0,
+    BUFFER_SLOT: dict(mutability=0),
+    COMPUTE: dict(computeFunction=0,label=0,maxCallStackDepth=1,threadGroupSizeIsMultipleOfThreadExecutionWidth=0,
                   maxTotalThreadsPerThreadgroup=0,supportIndirectCommandBuffers=0,
                   requiredThreadsPerThreadgroup=(0,0,0),stageInputDescriptor=0),
     VERTEX: {},
@@ -82,6 +88,9 @@ DEFAULTS = {
                 destinationAlphaBlendFactor=0, alphaBlendOperation=0),
 }
 ARRAYS = {
+    (COMPUTE, 'buffers'): (BUFFER_SLOT, 31),
+    (PIPELINE, 'vertexBuffers'): (BUFFER_SLOT, 31),
+    (PIPELINE, 'fragmentBuffers'): (BUFFER_SLOT, 31),
     ('MTLStageInputOutputDescriptor', 'attributes'): (ATTR, 31),
     ('MTLStageInputOutputDescriptor', 'layouts'): (LAYOUT, 31),
     (VERTEX, 'attributes'): (ATTR, 31),
@@ -548,6 +557,15 @@ class PipelineABI:
         if not obj:
             return NotImplemented
         kind, value, _ = obj
+        if kind == 'MTLDevice' and op == 'newArgumentEncoderWithArguments:':
+            import argument_encoder
+            return argument_encoder.descriptors(self, p, args[0])
+        if kind == 'MTLBuffer' and op == 'gpuAddress':
+            import argument_encoder
+            return argument_encoder.gpu_word(vm, p, argument_encoder.POINTER)
+        if kind == 'MTLTexture' and op == 'gpuResourceID':
+            import argument_encoder
+            return argument_encoder.gpu_word(vm, p, argument_encoder.TEXTURE)
         if kind == 'MTLFunction' and op == 'newArgumentEncoderWithBufferIndex:':
             import argument_encoder
             return argument_encoder.create(self, value, args[0])
@@ -580,7 +598,8 @@ class PipelineABI:
             vm.ref(old, -1)
             return 0
         if (kind == 'Class' and value in DEFAULTS and
-                (op in ('new', 'alloc') or FACTORIES.get(op) == value)):
+                (op in ('new', 'alloc') or FACTORIES.get(op) == value or
+                 (op == 'functionDescriptor' and value == 'MTLIntersectionFunctionDescriptor'))):
             ptr = vm.objc.alloc_instance(p)
             if op != 'alloc':
                 vm.objects[ptr][1] = DEFAULTS[value].copy()
@@ -606,7 +625,7 @@ class PipelineABI:
         if kind=='MTLComputePipelineState' and op in value:return value[op]
         if kind in ('MTLRenderPipelineState', 'MTLSamplerState', 'MTLDepthStencilState'):
             return value[op] if op in ('label', 'device') else NotImplemented
-        if kind in (ATTR + 'Array', LAYOUT + 'Array', COLOR + 'Array'):
+        if kind in (ATTR + 'Array', LAYOUT + 'Array', COLOR + 'Array', BUFFER_SLOT + 'Array'):
             if op in ('objectAtIndexedSubscript:', 'objectAtIndex:'):
                 return self._entry(value, args[0])
             if op == 'setObject:atIndexedSubscript:':
@@ -625,7 +644,7 @@ class PipelineABI:
             vm.objects[p][1] = DEFAULTS[kind].copy()
             return p
         require(value is not None, 'uninitialized ' + kind)
-        if kind in (ATTR, LAYOUT, COLOR) and op in ('copy', 'copyWithZone:'):
+        if kind in (ATTR, LAYOUT, COLOR, BUFFER_SLOT, 'MTLArgumentDescriptor') and op in ('copy', 'copyWithZone:'):
             return vm.obj(kind, value.copy())
         if kind in (PIPELINE, VERTEX, COMPUTE) and op == 'reset':
             for child in self._owned.pop(p, {}).values():
@@ -668,7 +687,12 @@ class PipelineABI:
             if key not in DEFAULTS[kind]:
                 return NotImplemented
             new = args[0]
-            if kind == LAYOUT and key == 'stride':
+            if kind == BUFFER_SLOT and key == 'mutability':
+                # Retain the hint but keep conservative Vulkan synchronization.
+                require(new in (0, 1, 2), 'invalid pipeline buffer mutability')
+            elif kind == COMPUTE and key == 'maxCallStackDepth':
+                require(new == 1, 'nested linked calls unsupported')
+            elif kind == LAYOUT and key == 'stride':
                 require(0 <= new < 0xffffffff or new == (1 << 64)-1, 'invalid vertex stride')
             elif kind == 'MTLComputePassDescriptor' and key == 'dispatchType':
                 require(new in (0, 1), 'invalid compute dispatch type')

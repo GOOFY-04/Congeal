@@ -69,14 +69,16 @@ class ObjCRegistry:
         NSRunningApplication NSScreen NSWorkspace NSLocale NSAppearance NSView GCController NSNotificationCenter NSDistributedNotificationCenter CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions MTLComputePipelineDescriptor MTLHeapDescriptor NSBitmapImageRep NSImage
         MTLStageInputOutputDescriptor MTLFunctionConstantValues MTLFunctionConstant MTLFunctionDescriptor
+        MTLIntersectionFunctionDescriptor
         MTLComputePipelineReflection MTLRenderPipelineReflection MTLBinding MTLVertexAttribute MTLAttribute
-        MTLIndirectCommandBufferDescriptor MTLSharedEventListener
+        MTLIndirectCommandBufferDescriptor MTLSharedEventListener MTLArgumentDescriptor
         MTLCommandBufferDescriptor MTLComputePassDescriptor
     """.split())
     # Host objects use out-of-line state. A single ISA word in the instance
     # matches the first subclass ivar emitted for Pebble.GameView.
     parents = {
         'NSObject': None,
+        'MTLIntersectionFunctionDescriptor': 'MTLFunctionDescriptor',
         'NSMutableSet': 'NSSet',
         'NSMutableDictionary': 'NSDictionary',
         'NSMutableArray': 'NSArray',
@@ -438,7 +440,9 @@ class ObjCRegistry:
                        or name in ('hide', 'unhide', 'arrowCursor'))
         if kind == 'Class' and value == 'MTLHeapDescriptor':
             return int(name in ('alloc', 'allocWithZone:', 'new'))
-        if kind == 'Class' and value == 'MTLFunctionDescriptor':
+        if kind == 'Class' and value == 'MTLArgumentDescriptor':
+            return int(name in ('argumentDescriptor', 'new', 'alloc'))
+        if kind == 'Class' and value in ('MTLFunctionDescriptor', 'MTLIntersectionFunctionDescriptor'):
             return int(name in ('functionDescriptor', 'new', 'alloc'))
         if kind == 'Class' and value == 'MTLVertexDescriptor':
             return int(name in ('vertexDescriptor', 'new', 'alloc'))

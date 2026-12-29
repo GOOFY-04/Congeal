@@ -1835,6 +1835,10 @@ class EncoderABI:
             if op == 'waitUntilCompleted':
                 require(value['status'] == 4, 'GPU command incomplete')
                 return 0
+            if op == 'error':
+                # Backend errors currently stop the guest synchronously.
+                # A command that reached completion has no NSError attached.
+                return value.get('error', 0)
             if op == 'status':
                 return value['status'] or int(value.get('enqueued', False))
         return NotImplemented

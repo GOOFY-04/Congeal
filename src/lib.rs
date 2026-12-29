@@ -4,6 +4,7 @@ mod encode;
 mod managed;
 mod objects;
 mod reflection;
+mod stages;
 #[cfg(windows)]
 mod swapchain;
 

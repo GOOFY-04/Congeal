@@ -90,6 +90,8 @@ struct RMSamplerMember {
 int32_t rm_sampler_layout(RMRef function, uint32_t index, uint64_t sizeAlign[2],
                           RMSamplerMember *output, size_t capacity);
 uint64_t rm_sampler_gpu_id(RMRef sampler);
+uint64_t rm_buffer_gpu_address(RMRef buffer);
+uint64_t rm_texture_gpu_id(RMRef texture);
 // Query compute bindings including layout information. Null output queries size.
 int32_t rm_reflect_compute(RMRef function, RMBinding *output, size_t capacity);
 // Return the vertex binding count and write the fragment count, or -1 with

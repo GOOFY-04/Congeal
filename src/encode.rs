@@ -396,13 +396,23 @@ fn record(
             ComputeTexture => c.set_texture(maybe!(Texture), i),
             ComputeSampler => c.set_sampler_state(maybe!(Sampler), i),
             ThreadgroupBytes => c.set_threadgroup_memory_length(r.n(0)?, i),
-            Threads => c.dispatch_threads(r.triple(0)?, r.triple(3)?),
-            Groups => c.dispatch_threadgroups(r.triple(0)?, r.triple(3)?),
-            Indirect => c.dispatch_threadgroups_with_indirect_buffer(
-                resource!(Buffer, r.a),
-                a[0],
-                r.triple(1)?,
-            ),
+            // The runtime raises StageUnfilled before recording any dispatch.
+            // Retry only that make with identical bindings and dimensions.
+            Threads | Groups => {
+                let grid = r.triple(0)?;
+                let local = r.triple(3)?;
+                return crate::stages::retry(&q.ctx.dev, || match op {
+                    Threads => c.dispatch_threads(grid, local),
+                    _ => c.dispatch_threadgroups(grid, local),
+                });
+            }
+            Indirect => {
+                let resource = resource!(Buffer, r.a);
+                let size = r.triple(1)?;
+                return crate::stages::retry(&q.ctx.dev, || {
+                    c.dispatch_threadgroups_with_indirect_buffer(resource, a[0], size)
+                });
+            }
             MemoryBarrier => {
                 c.memory_barrier();
                 Ok(())

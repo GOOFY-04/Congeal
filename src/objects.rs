@@ -79,6 +79,7 @@ impl Context {
                 continue;
             }
             let mut options = rt::DeviceOptions::default();
+            options.stage_memory_ceiling = crate::stages::STAGE_BYTES;
             options.pipeline_cache_dir = std::env::var_os("RM_PIPELINE_CACHE")
                 .filter(|s| !s.is_empty())
                 .map(Into::into);
@@ -582,7 +583,9 @@ unsafe fn pipeline(
         }
         let h = get(h)?;
         let mut lease = None;
-        let give = |samplers: &[rt::NumberedSampler]| -> std::result::Result<Vec<u32>, rt::Error> {
+        let mut give = |samplers: &[rt::NumberedSampler]| -> std::result::Result<Vec<u32>, rt::Error> {
+            // A stage cache miss can require another make with the same sampler slots.
+            drop(lease.take());
             let Some(slots) = h.ctx.samplers.take(samplers.len()) else {
                 // An empty result for a nonempty request is a typed SamplerIds refusal.
                 return Ok(Vec::new());
@@ -639,11 +642,9 @@ unsafe fn pipeline(
             }
             // The bridge expands CPU-encoded indirect commands into direct
             // dispatches. The native pipeline never consumes an ICB.
-            let state = h
-                .ctx
-                .dev
-                .new_compute_pipeline_state(&desc, give)
-                .map_err(describe)?;
+            let state = crate::stages::retry(&h.ctx.dev, || {
+                h.ctx.dev.new_compute_pipeline_state(&desc, &mut give)
+            })?;
             state.finish_pipeline().map_err(describe)?;
             Object::Compute(state)
         };
@@ -987,6 +988,23 @@ pub unsafe extern "C" fn rm_region_volume(
         Ok(true)
     })
 }
+/// Address in the selected Vulkan device's GPU address space.
+#[no_mangle]
+pub unsafe extern "C" fn rm_buffer_gpu_address(h: H) -> u64 {
+    ffi(0, || match &get(h)?.obj {
+        Object::Buffer(buffer, _) => Ok(buffer.gpu_address()),
+        _ => Err("buffer required".into()),
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rm_texture_gpu_id(h: H) -> u64 {
+    ffi(0, || match &get(h)?.obj {
+        Object::Texture(texture, _) => Ok(texture.gpu_resource_id().to_bits()),
+        _ => Err("texture required".into()),
+    })
+}
+
 /// The Vulkan sampler index and sampler word, never a host pointer.
 #[no_mangle]
 pub unsafe extern "C" fn rm_sampler_gpu_id(h: H) -> u64 {

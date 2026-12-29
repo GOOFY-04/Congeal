@@ -23,7 +23,7 @@ The image above came from a completed CAMetalLayer drawable at 640 × 480. The t
 
 These are individual development runs on Windows x64 with an NVIDIA GeForce RTX 4060 Laptop GPU. The GPU column sums timed batches. Wall time includes startup, CPU translation, shader preparation and output. Caches were warm and other work ran concurrently. Do not compare these timings as a benchmark.
 
-The three factory-scene background tests open the default camera, cube and light, write a PNG in guest memory and exit with code zero. The harness verifies the PNG hash, dimensions, opacity, background and face lighting. Cycles uses one CPU thread, two bounces and no denoiser. Cycles GPU rendering remains unavailable. The [Cycles device filter](https://github.com/blender/blender/blob/v4.5.18/intern/cycles/device/metal/util.mm) checks for an Apple GPU name and unified memory. The bridge reports the real NVIDIA device name and dedicated memory.
+The three factory-scene background tests open the default camera, cube and light, write a PNG in guest memory and exit with code zero. The harness verifies the PNG hash, dimensions, opacity, background and face lighting. Cycles uses one CPU thread, two bounces and no denoiser. A separate [Cycles Metal comparison](Cycles-Metal.md) now verifies the same scene against a two-thread control. The [Cycles device filter](https://github.com/blender/blender/blob/v4.5.18/intern/cycles/device/metal/util.mm) checks for an Apple GPU name and unified memory. By default the bridge reports the real NVIDIA device name and dedicated memory. Only the opt-in test exposes a virtual shared-memory device.
 
 ### EEVEE deferred lighting
 

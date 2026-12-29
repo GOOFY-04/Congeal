@@ -558,6 +558,15 @@ class MetalABI:
                 fn.restype, fn.argtypes = result, args
         self.lib = lib
 
+    def unified_profile(self, device):
+        if getattr(self.vm.extension, 'experimental_family', 0) != 5001:
+            return False
+        if not hasattr(self, '_unified_caps'):
+            self._unified_caps = {}
+        if device not in self._unified_caps:
+            self._unified_caps[device] = self.supports_family(device, 5001)
+        return self._unified_caps[device]
+
     def supports_family(self, device, family):
         # Opt-in, partial shader-selection profile, not a conformance claim.
         profile = getattr(self.vm.extension, 'experimental_family', 0)

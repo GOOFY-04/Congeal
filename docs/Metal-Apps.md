@@ -112,6 +112,6 @@ After the [checked import change](Launcher.md#arm64-dispatch-measurements), a se
 
 ### Limitations
 
-Unity runs slowly without audio, Blender Cycles GPU is unavailable, and the [Qwen CPU probability comparison](Llama-Metal.md#qwen-float32-reference) still exceeds the 1.5B KL threshold. This suite compares two SIMD32 memory policies. It does not validate the CPU comparison or report a composite score.
+Unity runs slowly without audio, the separate [Cycles Metal probe](Cycles-Metal.md) requires an experimental device profile, and the [Qwen CPU probability comparison](Llama-Metal.md#qwen-float32-reference) still exceeds the 1.5B KL threshold. This suite compares two SIMD32 memory policies. It does not validate the CPU comparison or report a composite score.
 
 For offline tests of the summary checks, run `python -I -B tests/metal_apps_checks.py`.

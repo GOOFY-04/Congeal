@@ -424,7 +424,8 @@ class Darwin:
     def handle(self,p,typ):
         obj=self.objects.get(p)
         if obj is None or (obj[0]!=typ and (obj[0],typ) not in (
-                ('NSMutableArray','NSArray'), ('NSMutableDictionary','NSDictionary'))):
+                ('NSMutableArray','NSArray'), ('NSMutableDictionary','NSDictionary'),
+                ('MTLIntersectionFunctionDescriptor','MTLFunctionDescriptor'))):
             raise ValueError('wrong receiver, expected '+typ)
         return obj[1]
     def message(self,p,selector,a,b,c=0):
@@ -466,6 +467,8 @@ class Darwin:
                 # MTLArgumentBuffersTier2 has raw value 1. Gate the entire
                 # opt-in profile on the selected adapter and enabled features.
                 return int(self.metal_abi.supports_family(value, 2002))
+            if op=='hasUnifiedMemory' and getattr(self.extension,'emulated_unified',False):
+                return int(self.metal_abi.unified_profile(value))
             if op in ZERO_QUERIES:return 0
             # Expose only the subset implemented by this Metal front end.
             if op=='supportsTextureSampleCount:':return int(self.metal_abi.supports_samples(value,a))
@@ -504,6 +507,8 @@ class Darwin:
                 return self.obj('MTLRenderPipelineState',(p,desc['vs'],desc['fs']))
             if op=='name':
                 s=self.metal.name(value).decode()
+                if getattr(self.extension,'emulated_unified',False) and self.metal_abi.unified_profile(value):
+                    s='Congeal virtual Apple Metal device ('+s+')'
                 self.trace.append('device='+s)
                 return self.obj('NSString',s,True)
             if op=='newLibraryWithFile:error:':

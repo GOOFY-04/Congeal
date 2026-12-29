@@ -504,6 +504,8 @@ class Launcher:
                            tickNanoseconds=clocks.resolution_ns)
         self.report['guestMacOS'] = options.guest_macos
         self.report['guestCPUs'] = getattr(options, 'guest_cpus', 1)
+        if getattr(options, 'experimental_unified_metal', False):
+            self.report['guestMemoryProfile'] = 'emulated-shared'
         if getattr(options, 'experimental_family', 0):
             self.report['experimentalFamily'] = ('Metal3Compute' if options.experimental_family == 5001
                                                  else 'Mac2Graphics' if options.experimental_family == 2002
@@ -578,6 +580,7 @@ class Launcher:
                 system.loopback = Loopback(system)
             system.guest_cpus = self.report['guestCPUs']
             system.experimental_family = getattr(options, 'experimental_family', 0)
+            system.emulated_unified = getattr(options, 'experimental_unified_metal', False)
             system.executable = path
             if libraries:
                 virtual = {file: guest for guest, file in program.files.items()}
@@ -1154,6 +1157,8 @@ def parser():
             c.add_argument('--experimental-family', type=int, choices=(1, 4, 2002, 5001), default=0,
                            help='opt in to a partial family after Vulkan checks (Apple 1/4, Mac 2 graphics or Metal 3 '
                                 'SIMD32 compute selection only, no BF16 or matrix support)')
+            c.add_argument('--experimental-unified-metal', action='store_true',
+                           help='expose an emulated Apple Metal device using guest mapped shared buffers')
             c.add_argument('--msl23', action='store_true', help='opt in to an MSL 2.3 language ceiling')
             c.add_argument('--relaxed-debug-groups', action='store_true',
                            help='count unmatched Metal debug markers instead of stopping at a nesting error')
@@ -1301,6 +1306,8 @@ def main(argv=None, *, observer=None):
         require(0 <= opts.progress <= 3600, 'progress must be 0 to 3600 seconds')
         require(1 <= opts.buffer_mib <= 6144, 'buffer budget must be 1 to 6144 MiB')
         require(0 <= opts.compute_cache_size <= 256, 'compute cache size must be 0 to 256')
+        require(not opts.experimental_unified_metal or opts.experimental_family == 5001,
+                'the experimental shared memory device requires --experimental-family 5001')
         require(1 <= opts.map_mib <= 8192, 'mapping budget must be 1 to 8192 MiB')
         require(1 <= opts.vm_region_mib <= 2048, 'VM region limit must be 1 to 2048 MiB')
         require(0 <= opts.large_mib <= 6144, 'large allocation budget must be 0 to 6144 MiB')

@@ -1,0 +1,120 @@
+"""Run the same pinned ARM64 Blender Cycles scene on Metal and the guest CPU."""
+import argparse
+import json
+import math
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+from PIL import Image, ImageChops, ImageStat
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import arm64_apps as arm
+from arm64_apps import check
+
+GPU = """prefs=bpy.context.preferences.addons['cycles'].preferences
+prefs.compute_device_type='METAL'
+prefs.refresh_devices()
+for d in prefs.devices:
+    d.use=(d.type=='METAL')
+active=[d.type for d in prefs.devices if d.use]
+if active != ['METAL']:
+    raise RuntimeError('expected exactly one Metal device')
+s.cycles.device='GPU'
+print('ACTIVE',active,s.cycles.device,flush=True)"""
+
+
+def metal(opts):
+    cmd = arm.blender(opts)
+    check(cmd[-1].count("s.cycles.device='CPU'") == 1, 'missing Cycles control')
+    cmd[-1] = cmd[-1].replace("s.cycles.device='CPU'", GPU)
+    at = cmd.index(str(opts.app))
+    cmd[at:at] = ['--experimental-family', '5001', '--experimental-unified-metal', '--msl23',
+                  '--guest-env', 'CYCLES_METAL_ADAPTIVE_COMPILE=1',
+                  '--guest-env', 'CYCLES_METAL_SPECIALIZATION_LEVEL=0']
+    return cmd
+
+
+def verify_metal(opts, report, log):
+    p = arm.process(opts, report, arm.BLENDER, arm.BLENDER_LIBS)
+    check(report['status'] == 'guest-exited' and report['exitCode'] == p['exitCode'] == 0
+          and not p.get('stop') and p['errorBytes'] == 0 and p['preloadedModules'] == len(arm.MODULES)
+          and report['experimentalFamily'] == 'Metal3Compute'
+          and report['guestMemoryProfile'] == 'emulated-shared'
+          and p['simd32Queries'] == p['simd32Accepted'] > 0, 'unexpected Metal device or exit')
+    check(p['presents'] == p['draws'] == p['pipelineFailures'] == p['pendingCompilationCallbacks']
+          == p['activeCommandBuffers'] == 0 and p['mslRequests'] == p['acceptedLibraries'] > 0
+          and p['mslVersions'] == {'2.3': p['mslRequests']}
+          and p['versionFallbacks'] == p['mslRequests']
+          and p['computePipelines'] == p['compilationCallbacks'] >= 50
+          and p['dispatches'] >= 14 and p['submissions'] > 0 and p['directInvocations'] >= 256**2
+          and p['gpuTimedBatches'] > 0 and p['gpuNanoseconds'] > 0, 'incomplete Metal workload')
+    offset = 0
+    for marker in ("SCENE (4, 5, 18) ['Camera', 'Cube', 'Light']", "ACTIVE ['METAL'] GPU",
+                   'START CYCLES', 'Sample 4/4', "Saved: '/tmp/cube.png'", "{'FINISHED'}",
+                   'DONE CYCLES', 'Blender quit'):
+        offset = log.index(marker, offset) + len(marker)
+    path = opts.out/'cube.png'
+    check(p['exportedPNG'] == dict(width=256, height=256, bytes=path.stat().st_size,
+                                   sha256=arm.digest(path)), 'guest PNG missing or changed')
+    return p, {'samplesRGBMean': arm.cube_pixels(path, 256, 'cycles')}
+
+
+def compare(a, b):
+    with Image.open(a) as left, Image.open(b) as right:
+        check(left.mode == right.mode == 'RGBA' and left.size == right.size == (256, 256),
+              'mismatched image formats')
+        diff = ImageChops.difference(left.convert('RGB'), right.convert('RGB'))
+        stats = ImageStat.Stat(diff)
+        histogram = diff.histogram()
+        n = sum(histogram)
+        mae = sum(stats.mean)/3
+        rmse = math.sqrt(sum(stats.sum2)/n)
+        result = dict(meanAbsolute=round(mae, 6), rms=round(rmse, 6),
+                      worst=max(v for _, v in stats.extrema),
+                      withinTwoPercent=round(100*sum(h for i, h in enumerate(histogram) if i % 256 <= 2)/n, 4))
+        check(mae < 2.0 and rmse < 8.0 and result['withinTwoPercent'] > 91,
+              'Cycles RGB mismatch ' + str(result))
+        return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('app', 'engine', 'backend', 'out'):
+        parser.add_argument('--'+name, type=Path, required=True)
+    parser.add_argument('--gpu', required=True)
+    parser.add_argument('--timeout', type=int, default=2400)
+    parser.add_argument('--verify-only', action='store_true')
+    opts = parser.parse_args()
+    summary = {}
+    helper = opts.backend.with_name('congeal-stage.exe')
+    check(helper.is_file(), 'build congeal-stage.exe beside the DLL')
+    if not opts.verify_only:
+        opts.out.mkdir(parents=True, exist_ok=False)
+        (opts.out/'helper.sha256').write_text(arm.digest(helper), encoding='ascii')
+    check((opts.out/'helper.sha256').read_text(encoding='ascii') == arm.digest(helper),
+          'different stage helper')
+    for key, launch, verify in [('metal', metal, verify_metal), ('cpu', arm.blender, arm.verify_blender)]:
+        sub = SimpleNamespace(**vars(opts), cycles_comparison=True, test='cycles', cycles_threads=2)
+        sub.out = opts.out/key
+        if not opts.verify_only:
+            sub.out.mkdir()
+        report, log = arm.run_or_load(sub, launch)
+        p, measurements = verify(sub, report, log)
+        check(report['guestCPUs'] == 2, 'wrong CPU count')
+        summary[key] = dict(measurements, seconds=report['elapsedSeconds'],
+                            **{name:p[name] for name in ('dispatches', 'computePipelines',
+                               'directInvocations', 'peakBufferBytes', 'versionFallbacks', 'gpuNanoseconds')})
+        print(key, summary[key], flush=True)
+    summary['rgb'] = compare(opts.out/'cpu/cube.png', opts.out/'metal/cube.png')
+    output = json.dumps(summary, indent=2, sort_keys=True) + '\n'
+    path = opts.out/'summary.json'
+    if opts.verify_only:
+        check(path.read_text(encoding='utf-8') == output, 'summary does not match')
+    else:
+        path.write_text(output, encoding='utf-8', newline='\n')
+    print('PASS Metal against guest CPU', summary['rgb'])
+
+
+if __name__ == '__main__':
+    main()

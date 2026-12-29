@@ -1,6 +1,16 @@
 #include <metal_stdlib>
 using namespace metal;
 
+struct BufferTable {
+    device uint *words [[id(0)]];
+    device uint *result [[id(1)]];
+};
+
+kernel void pointer_table(constant BufferTable &table [[buffer(0)]],
+                          uint lane [[thread_position_in_grid]]) {
+    table.result[lane] = table.words[lane] * 17u + lane;
+}
+
 struct FilterTable {
     array<sampler, 2> filters [[id(3)]];
 };

@@ -58,7 +58,7 @@ METHODS = {
         computeCommandEncoderWithDispatchType: computeCommandEncoderWithDescriptor:
         blitCommandEncoder renderCommandEncoderWithDescriptor:
         addScheduledHandler: addCompletedHandler: presentDrawable: presentDrawable:afterMinimumDuration: enqueue commit
-        waitUntilScheduled waitUntilCompleted status
+        waitUntilScheduled waitUntilCompleted status error
     """.split()),
     COMPUTE: set("""
         device dispatchType endEncoding setComputePipelineState: useResource:usage: useResources:count:usage:
@@ -145,6 +145,7 @@ for descriptor, fields in DEFAULTS.items():
         properties.add('setRGBBlendOperation:')
 for descriptor, field in ARRAYS:
     METHODS[descriptor].add(field)
+    METHODS.setdefault(ARRAYS[descriptor, field][0] + 'Array', set()).add('objectAtIndexedSubscript:')
 METHODS[PIPELINE].update(('sampleCount', 'setSampleCount:'))
 
 
@@ -155,6 +156,16 @@ def supports(vm, kind, value, name):
         return isinstance(value, dict) and name in value and name != 'flags'
     if kind == PASS and name in ('colorAttachments', 'depthAttachment', 'stencilAttachment'):
         return bool(value and name in value)
+    if kind == 'MTLDevice' and name == 'newArgumentEncoderWithArguments:':
+        return all(hasattr(vm.metal.lib, f) for f in ('rm_buffer_gpu_address', 'rm_texture_gpu_id'))
+    if kind == 'MTLArgumentEncoder' and name in (
+            'setBuffer:offset:atIndex:', 'setTexture:atIndex:', 'setBuffers:offsets:withRange:',
+            'setTextures:withRange:'):
+        return bool(value and 'types' in value)
+    if kind == 'MTLBuffer' and name == 'gpuAddress':
+        return hasattr(vm.metal.lib, 'rm_buffer_gpu_address')
+    if kind == 'MTLTexture' and name == 'gpuResourceID':
+        return hasattr(vm.metal.lib, 'rm_texture_gpu_id')
     if kind == 'MTLDevice' and name == 'newSharedEvent':
         return shared_event.available(vm)
     if kind == shared_event.SHARED:

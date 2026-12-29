@@ -16,6 +16,7 @@ translator = { package = "metal2vulkan", git = "https://github.com/steelbrain/me
 
 [target.'cfg(windows)'.dependencies]
 ash = { version = "0.38", default-features = false, features = ["std", "loaded"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
 
 [patch."https://github.com/steelbrain/metal2vulkan.git"]
 metal2vulkan-air = { path = "air" }
