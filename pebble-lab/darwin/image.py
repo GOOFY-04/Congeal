@@ -1,7 +1,15 @@
 """Apple Silicon executables and explicitly supplied guest libraries."""
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import ntpath
 import plistlib,struct
 from dataclasses import dataclass
+
+def reserved_name(name):
+    """Check a Windows leaf name even when building on another OS."""
+    if hasattr(ntpath, 'isreserved'):
+        return ntpath.isreserved(name)
+    return PureWindowsPath(name).is_reserved()
+
 
 def require(cond,why):
     if not cond:raise ValueError(why)

@@ -10,7 +10,7 @@ import sys
 import time
 
 from bundle import Program, guest_fonts, guest_inputs
-from image import require
+from image import require, reserved_name
 from guest_errors import EventLoopReady, PreviewClosed, PresentLimit
 from metal_device import Metal
 from readback import GRID_RUN_LIMIT
@@ -963,7 +963,7 @@ def check_data_path(guest, output):
             and not any(ch in guest for ch in ('\\', ':', '\0')), 'expected a guest data path under /tmp')
     suffix = posixpath.splitext(guest)[1].lower()
     require(suffix in ('.blend', '.kld', '.bin') and suffix == output.suffix.lower()
-            and ':' not in output.name and not output.is_reserved(), 'unsupported data export extension or name')
+            and ':' not in output.name and not reserved_name(output.name), 'unsupported data export extension or name')
 
 
 def export_data(system, guest, output):
@@ -1422,7 +1422,7 @@ def main(argv=None, *, observer=None, on_progress=None):
             from bundle import _regular
             src = opts.import_save
             require(src.is_file() and _regular(src) and src.stat().st_nlink == 1 and src.suffix.lower() == '.cgsave'
-                    and ':' not in src.name and not src.is_reserved()
+                    and ':' not in src.name and not reserved_name(src.name)
                     and not any(p.suffix.lower() == '.app' for p in src.resolve().parents),
                     'expected a save snapshot outside app bundles')
         if opts.export_save:
@@ -1432,7 +1432,7 @@ def main(argv=None, *, observer=None, on_progress=None):
             dest = Path(target)
             require(not (opts.mtk_frames or opts.stop_after_present or opts.stop_after_png),
                     'save export requires application exit or window close')
-            require(not dest.exists() and not dest.is_symlink() and ':' not in dest.name and not dest.is_reserved(),
+            require(not dest.exists() and not dest.is_symlink() and ':' not in dest.name and not reserved_name(dest.name),
                     'choose a new save snapshot')
             opts.export_save = (name, dest)
             outputs.append(dest)

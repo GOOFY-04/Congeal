@@ -1,5 +1,6 @@
 """Import one macOS app from a ZIP without invoking a shell or making links."""
 from pathlib import Path, PureWindowsPath
+import ntpath
 import os
 import shutil
 import stat
@@ -20,7 +21,7 @@ def components(name):
         check(part and part not in ('.', '..') and not part.endswith((' ', '.'))
               and len(part.encode('utf-16le')) <= 510
               and not any(c in '<>:"\\|?*' or ord(c) < 32 for c in part)
-              and not (os.path.isreserved(part) if sys.version_info >= (3, 13) and os.name == 'nt'
+              and not (ntpath.isreserved(part) if hasattr(ntpath, 'isreserved')
                        else PureWindowsPath(part).is_reserved()), 'unsafe archive path')
     return tuple(parts)
 

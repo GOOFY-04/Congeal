@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import struct
 
-from image import get, require, span
+from image import get, require, reserved_name, span
 from msl import TARGET, _MAX_METALLIB, _valid_library
 
 
@@ -81,7 +81,7 @@ def _load(path, expected, *, allow_archive, archive_only=False):
         require(isinstance(name, str) and re.fullmatch(r'[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,200}\.metallib', name),
                 'expected a Metal library filename')
         file = path.parent/name
-        require(not file.is_reserved() and file.resolve(strict=True) == file and file.is_file(),
+        require(not reserved_name(name) and file.resolve(strict=True) == file and file.is_file(),
                 'invalid Metal library path')
         size = file.stat().st_size
         total += size
