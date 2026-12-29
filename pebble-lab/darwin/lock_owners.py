@@ -10,6 +10,11 @@ import ctypes as ct
 SLOTS = 4096
 
 
+class FoundationLock(ct.Structure):
+    """Canonical NSLock state. Only the serial guest service path can update it."""
+    _fields_ = [('owner', ct.c_uint64), ('waiters', ct.c_uint64)]
+
+
 class LockOwners(MutableMapping):
     def __init__(self, owners):
         self.slow = dict(owners)

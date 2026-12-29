@@ -379,6 +379,8 @@ class Darwin:
         ob[2] = count
         if not count:
             kind=ob[0]
+            if kind == 'NSLock' and ob[1]:
+                require(not ob[1]['guard'].waiters, 'released NSLock with blocked waiters')
             if kind=='NSAutoreleasePool' and ob[1]:
                 self.service('objc_autoreleasePoolPop',ob[1],0,0,0)
             if kind=='NSTimer' and ob[1]:

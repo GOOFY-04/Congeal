@@ -177,7 +177,7 @@ class Threads:
             if not self.main.wait:
                 self.short_slices += 1
                 return max(.000125, .001 / max(1, len(self.ready)))
-            if self.main.wait[0] == 'lock':
+            if self.main.wait[0] in ('lock', 'nslock'):
                 self.short_slices += 1
                 return .001
         return .025
@@ -190,6 +190,8 @@ class Threads:
             preferred = None
             if self.current is self.main and self.main.wait[:1] == ('lock',):
                 preferred = self.threads.get(self.mutex.get(self.main.wait[1]))
+            elif self.current is self.main and self.main.wait[:1] == ('nslock',):
+                preferred = self.threads.get(self.main.wait[2].owner)
             elif self.main_handoff and not self.main.wait:
                 preferred = self.main
             if preferred and not (preferred.suspensions or preferred.exited or preferred.wait):
@@ -274,6 +276,37 @@ class Threads:
                 return True
             self._semaphore_done(waiters[0], 49)
         return False
+
+    def foundation_lock(self, ptr, state, op):
+        """Use a disjoint namespace from both pthreads and recursive objc_sync."""
+        current = self.current.ident
+        if op == 'unlock':
+            require(state.owner == current, 'NSLock not owned by caller')
+            state.owner = 0
+            if state.waiters:
+                for t in self.threads.values():
+                    if t.wait[:2] == ('nslock', ptr) and t.wait[2] is state:
+                        # A paused import resumes after the call. Transfer
+                        # ownership before making the thread runnable.
+                        state.owner = t.ident
+                        state.waiters -= 1
+                        t.wait = ()
+                        self.ready.append(t)
+                        if t is self.main and self._interactive():
+                            self.main_handoff = True
+                            self.reschedule()
+                        break
+                require(state.owner, 'missing NSLock waiter')
+            return 0
+        if not state.owner:
+            state.owner = current
+            return int(op == 'tryLock')
+        if op == 'tryLock':
+            return 0
+        require(state.owner != current, 'recursive NSLock acquisition')
+        state.waiters += 1
+        self.pause('nslock', ptr, state)
+        return 0
 
     def unlock(self, p):
         require(self.mutex.get(p) == self.current.ident, 'mutex not owned by caller')

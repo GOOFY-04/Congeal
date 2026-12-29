@@ -532,6 +532,60 @@ class RunLoopTests(unittest.TestCase):
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_foundation_lock_waiters_and_ui_handoff(self):
+        from appkit import AppKit
+        vm = SchedulerGuest()
+        kit = AppKit.__new__(AppKit)
+        kit.vm = vm
+        vm.objects[LEFT] = ['NSLock', None, 1]
+        kit._initialize(LEFT)
+        state = vm.objects[LEFT][1]['guard']
+        s = vm.scheduler
+        first = s.main
+        second = s.threads[2] = Thread(2, 0, 0, 0)
+        third = s.threads[3] = Thread(3, 0, 0, 0)
+        vm.window = SimpleNamespace(input_enabled=True, hwnd=1)
+        s.prefer_main = True
+        s.mutex[LEFT] = s.mutex[-LEFT] = first.ident
+
+        def send(t, op):
+            s.current = t
+            return kit.message(LEFT, op)
+
+        self.assertEqual(send(second, 'tryLock'), 1)
+        self.assertEqual(send(second, 'tryLock'), 0)
+        self.assertEqual(send(first, 'tryLock'), 0)
+        self.assertFalse(first.wait)
+        with self.assertRaisesRegex(ValueError, 'recursive'):
+            send(second, 'lock')
+        with self.assertRaisesRegex(ValueError, 'not owned'):
+            send(first, 'unlock')
+        self.assertEqual(send(first, 'lock'), 0)
+        self.assertEqual(first.wait[:2], ('nslock', LEFT))
+        self.assertIs(first.wait[2], state)
+        s.ready.extend((third, second))
+        self.assertIs(s._next_thread(), second)
+        self.assertIs(s.ready.popleft(), third)
+        self.assertEqual(send(third, 'lock'), 0)
+        self.assertEqual((state.owner, state.waiters), (2, 2))
+        self.assertEqual(send(second, 'unlock'), 0)
+        self.assertTrue(s.main_handoff)
+        self.assertIs(s._next_thread(), first)
+        self.assertFalse(first.wait)
+        self.assertEqual((state.owner, state.waiters), (1, 1))
+        self.assertEqual(send(second, 'tryLock'), 0)
+        self.assertEqual(send(first, 'unlock'), 0)
+        self.assertEqual((state.owner, state.waiters), (3, 0))
+        self.assertIs(s.ready.popleft(), third)
+        self.assertEqual(send(third, 'unlock'), 0)
+        self.assertEqual((state.owner, state.waiters), (0, 0))
+        self.assertEqual(s.mutex, {LEFT: 1, -LEFT: 1})
+        self.assertFalse(s.ready)
+        vm.extension = None
+        self.assertEqual(send(second, 'tryLock'), 1)
+        self.assertEqual(send(second, 'tryLock'), 0)
+        self.assertEqual(send(second, 'unlock'), 0)
+
     def test_unfair_lock_handoff_and_ownership(self):
         from audio_abi import AudioABI
         from swift_abi import SwiftABI

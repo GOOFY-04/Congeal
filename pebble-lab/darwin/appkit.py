@@ -229,7 +229,8 @@ class AppKit:
         elif kind in ('NSArray', 'NSMutableArray', 'NSSet', 'NSMutableSet'):
             value = []
         elif kind == 'NSLock':
-            value = dict(locked=False)
+            from lock_owners import FoundationLock
+            value = dict(guard=FoundationLock())
         elif kind == 'NSDateFormatter':
             value = dict(dateStyle=0, timeStyle=0)
         elif kind == 'NSRunLoop':
@@ -1552,17 +1553,20 @@ class AppKit:
         if kind == 'NSArray' and op in ('objectAtIndex:', 'objectAtIndexedSubscript:'):
             require(0 <= a < len(v), 'invalid NSArray index')
             return v[a]
-        if kind == 'NSLock':
-            if op in ('lock', 'tryLock'):
-                if op == 'tryLock' and v['locked']:
-                    return 0
-                require(not v['locked'], 'unavailable lock in single-threaded guest')
-                v['locked'] = True
-                return int(op == 'tryLock')
+        if kind == 'NSLock' and op in ('lock', 'tryLock', 'unlock'):
+            guard = v['guard']
+            scheduler = getattr(self.vm.extension, 'threads', None)
+            if scheduler:
+                return scheduler.foundation_lock(p, guard, op)
             if op == 'unlock':
-                require(v['locked'], 'unbalanced unlock')
-                v['locked'] = False
+                require(guard.owner, 'unbalanced unlock')
+                guard.owner = 0
                 return 0
+            if op == 'tryLock' and guard.owner:
+                return 0
+            require(not guard.owner, 'recursive NSLock acquisition')
+            guard.owner = 1
+            return int(op == 'tryLock')
         if kind == 'NSNumber':
             if op == 'objCType':
                 if not hasattr(self, 'number_types'):

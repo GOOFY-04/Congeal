@@ -40,6 +40,17 @@ newer than the 0.2.0-preview.1 source archive.
   `sharedHints` and `sharedFallbacks` in the process report. A successful
   launch with zero shared slices does not demonstrate concurrent execution.
 
+### Foundation locks
+
+A contended `NSLock.lock` suspends the calling guest thread. The unlock
+service transfers ownership to one waiter before making it runnable.
+`tryLock` returns immediately. Recursive locking, unlocking from another
+thread and releasing a lock with blocked waiters stop with diagnostics.
+The host can prioritize a waiting window owner's lock holder within the
+same limits as pthread mutexes. Foundation locks have separate ownership
+from pthread mutexes and recursive Objective-C monitors at the same address.
+Worker engines still stop at non-null Objective-C sends.
+
 ### Sparse guest memory
 
 With `congeal_touch_v1`, workers stop at the exact instruction when they
