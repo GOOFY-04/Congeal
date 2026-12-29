@@ -70,6 +70,30 @@ RGBA buffers had SHA-256
 This small local comparison covers the CPU renderer only. See the
 [separate Cycles Metal check](Cycles-Metal.md) for GPU execution.
 
+### Qwen CPU completion
+
+```powershell
+python -I -B tests/llama_parallel.py --archive $Archive --model $Model `
+  --engine $Engine --backend $Backend --gpu 4060 --threads 4 --out $NewDirectory
+```
+
+Use the [b13743 macOS ARM64 archive and Qwen2.5 0.5B Instruct Q4_K_M
+model](Llama-Metal.md). Pass an unused output directory, or add `--verify`
+to check a completed run without launching the app. The optional
+`--guest-bin` reuses an extraction after validating it against the release.
+
+On the same machine the CPU-only completion generated the same 16 tokens
+in all three runs. The prompt, answer digest, release files, model, thread
+counts, zero dispatches and GPU time are checked. Generation rates come
+from llama.cpp and exclude prompt processing. These single-run results
+are specific to the prompt and model.
+
+| Guest threads | Host engines | Generation (tokens/s) | Process (s) |
+| ---: | ---: | ---: | ---: |
+| 1 | 1 | 1.20 | 33.125 |
+| 4 | 1 | 0.90 | 37.953 |
+| 4 | 4 | 1.47 | 24.859 |
+
 ## Isolated workers without shared RAM
 
 - The host pauses the canonical machine and saves the next FIFO contexts.
