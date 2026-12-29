@@ -130,6 +130,7 @@ def counters(vm):
         versions[version] = versions.get(version, 0) + 1
     return dict(
         enteredMain=vm.entered_main, initialized=vm.initialized,
+        **(dict(registeredTextRegions=vm.text_regions) if getattr(vm, 'text_regions', 0) else {}),
         unboundImports=len(vm.missing), device=vm.adapter_name,
         deviceEnumerations=vm.events['MTLCopyAllDevices'],
         deviceRequests=vm.events['MTLCreateSystemDefaultDevice'],
@@ -165,6 +166,7 @@ def counters(vm):
         sleepSeconds=round(system.threads.sleep_seconds, 6),
         guestThreads=len(system.threads.threads), contextSwitches=system.threads.switches,
         guestBlockVisits=system.threads.block_visits,
+        **(dict(parallel=system.threads.parallel.report()) if getattr(system.threads, 'parallel', None) else {}),
         **(dict(mainThreadScheduling=dict(shortSlices=system.threads.short_slices,
                                           handoffs=system.threads.handoffs))
            if getattr(system.threads, 'prefer_main', False) else {}),
@@ -635,9 +637,18 @@ class Launcher:
             if not parent and getattr(options, 'stdin_lines', False):
                 system.set_stdin(LineInput.console(self.deadline))
             vm.encoder.relaxed_debug_groups = getattr(options, 'relaxed_debug_groups', False)
+            if self.observer is None:
+                from slice_clock import link_text
+                vm.text_regions = link_text(vm.uc, ((s.address, (s.size+4095) & ~4095)
+                                                    for s in vm.image.segments if s.prot == 5))
             vm.manifest_cache = self.manifest_cache
             vm.msl_capture = self.msl_capture
             vm.pipeline.cache_capacity = options.compute_cache_size
+            if getattr(options, 'parallel_workers', 1) > 1:
+                from parallel import Parallel
+                require(not options.profile_blocks and self.observer is None,
+                        'parallel execution is incompatible with block or instruction tracing')
+                system.threads.parallel = Parallel(options.parallel_workers)
             if options.profile_blocks:
                 from slice_clock import BlockProfile
                 jit = (system.jit_ranges, system.mapped) if system.guest_jit else None
@@ -794,6 +805,8 @@ class Launcher:
             raise
         finally:
             if vm is not None:
+                if getattr(system.threads, 'parallel', None):
+                    system.threads.parallel.close()
                 record.update(counters(vm))
                 if isinstance(getattr(vm, 'stdin_stream', None), LineInput):
                     record['consoleLines'] = vm.stdin_stream.lines
@@ -1123,7 +1136,9 @@ def parser():
             c.add_argument('--texture-handles', type=int, default=1024,
                            help='maximum live textures plus views (default 1024)')
             c.add_argument('--guest-cpus', type=int, choices=range(1, 9), default=1,
-                           help='logical CPUs reported to guest worker pools (cooperative execution, default 1)')
+                           help='logical CPUs reported to guest worker pools (default 1)')
+            c.add_argument('--parallel-workers', type=int, choices=range(1, 9), default=1,
+                           help='experimental host workers for independent ARM64 slices (default 1, cooperative)')
             c.add_argument('--guest-macos', choices=('13.0', '14.0'), default='13.0',
                            help='version for guest availability checks and NSProcessInfo (default 13.0)')
             c.add_argument('--experimental-family', type=int, choices=(1, 4, 2002, 5001), default=0,

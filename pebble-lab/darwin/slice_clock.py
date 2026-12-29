@@ -101,6 +101,17 @@ def build(source=None):
     return build_helper(source)
 
 
+def link_text(uc, segments):
+    """Register immutable ranges on engines supporting tracked direct ARM64 edges."""
+    from unicorn.unicorn_py3.unicorn import uclib
+    register = getattr(uclib, 'congeal_link_text_v1', None)
+    if not register:
+        return 0
+    register.argtypes = [ct.c_void_p, ct.c_uint64, ct.c_uint64]
+    register.restype = ct.c_int
+    return sum(register(uc._uch, address, size) for address, size in segments)
+
+
 class SliceClock:
     def __init__(self, uc, *, inline=True, profile=None):
         require(u.__version__ == '2.1.4' and ct.sizeof(ct.c_void_p) == 8,

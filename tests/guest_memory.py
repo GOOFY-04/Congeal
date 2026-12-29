@@ -768,6 +768,61 @@ def jump_targets(record):
             hit(p, n+42)
 
 
+def registered_text(record):
+    """Exercise linked branches with mutations, revoked access and replacement."""
+    from unicorn.unicorn_py3.unicorn import uclib
+    register = uclib.congeal_link_text_v1
+    register.argtypes = [ct.c_void_p, ct.c_uint64, ct.c_uint64]
+    register.restype = ct.c_int
+    for page in (1024, 4096):
+        for variant in ('rewrite', 'unmap', 'protect', 'partial', 'evict'):
+            uc = machine(page)
+            dest = CODE + 8192
+            # B target / ADD x0, #1 / B end
+            uc.mem_write(CODE, struct.pack('<3I', 0x14000800, 0x91000400, 0x14000001))
+
+            def publish(amount):
+                uc.mem_write(dest, struct.pack('<2I', 0x91000000 | amount << 10, 0x17fff800))
+
+            def execute(amount):
+                uc.reg_write(reg(0), 30)
+                if run(uc, CODE, 3) or uc.reg_read(reg(0)) != amount + 31:
+                    raise RuntimeError('wrong registered text result ' + variant)
+                record('linked-text', [page, variant, amount])
+
+            publish(7)
+            if (register(uc._uch, CODE, 8192) or register(uc._uch, CODE, 0)
+                    or not register(uc._uch, CODE, 16384) or register(uc._uch, CODE, 16384)):
+                raise RuntimeError('wrong registered text layout')
+            for _ in range(8):
+                execute(7)
+            if variant in ('unmap', 'partial'):
+                uc.mem_unmap(dest, page)
+                if variant == 'unmap' and run(uc, CODE, 3) != u.UC_ERR_FETCH_UNMAPPED:
+                    raise RuntimeError('linked target survived unmap')
+                uc.mem_map(dest, page, 5)
+            elif variant == 'protect':
+                uc.mem_protect(CODE, 16384, 1)
+                if run(uc, CODE, 3) != u.UC_ERR_FETCH_PROT:
+                    raise RuntimeError('linked target survived execute permission revocation')
+                uc.mem_protect(CODE, 16384, 5)
+            elif variant == 'evict':
+                uc.ctl_remove_cache(dest, dest+8)
+                execute(7)
+            publish(13)
+            execute(13)
+            execute(13)
+        uc = machine(page)
+        uc.mem_map(DATA, 16384, 3)
+        if register(uc._uch, DATA, 16384):
+            raise RuntimeError('accepted writable memory for linking')
+        uc.mem_unmap(DATA, 16384)
+        storage = ct.create_string_buffer(16384)
+        uc.mem_map_ptr(DATA, 16384, 5, ct.addressof(storage))
+        if register(uc._uch, DATA, 16384):
+            raise RuntimeError('accepted external memory for linking')
+
+
 def exercise(local):
     global u, a
     sys.path.insert(0, str(ROOT/'pebble-lab/build/deps'))
@@ -813,6 +868,7 @@ def exercise(local):
                 if not oracle or local:
                     boundary(record if not oracle else check_only, load, kind, dist)
     if local:
+        registered_text(check_only)
         batched_permissions(check_only)
         repeated_permissions(check_only)
         rewritten_mappings(check_only)

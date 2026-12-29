@@ -322,6 +322,7 @@ def main():
     parser.add_argument('--timeout', type=int, default=1200)
     parser.add_argument('--prefer-main-thread', action='store_true', help='prioritize the guest window thread')
     parser.add_argument('--profile-blocks', action='store_true', help='count ARM64 JIT samples for Unity')
+    parser.add_argument('--parallel-workers', type=int, choices=range(1, 9), default=1)
     parser.add_argument('--import-defaults', type=Path, help='reopen Afterfall with saved settings')
     parser.add_argument('--restore', type=Path, help='import an Afterfall world in interactive mode')
     parser.add_argument('--save-world', action='store_true',

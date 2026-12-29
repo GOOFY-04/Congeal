@@ -1,4 +1,4 @@
-"""Bounded, single-core guest scheduler. Only one Unicorn context runs at once.
+"""Bounded guest scheduler with optional isolated ARM64 worker slices.
 
 Waiters resume after their import returns. The execution watchdog only stops
 the entire guest. All stacks are disjoint with unmapped guard intervals.
@@ -63,6 +63,7 @@ class Thread:
     qos: tuple = (0, 0)
     schedule: tuple = (1, 31)
     jit_write: bool = False
+    parallel_done: bool = False
     suspensions: int = 0
     policy_hints: dict = field(default_factory=dict)
     signal_mask: int = 0
@@ -139,6 +140,7 @@ class Threads:
         self.switches = 0
         self.slice_end = float('inf')
         self.clock = None
+        self.parallel = None
         self.block_profile = None
         self.yielded = False
         self.progress = None
@@ -151,7 +153,7 @@ class Threads:
 
     @property
     def block_visits(self):
-        return self.clock.blocks if self.clock else 0
+        return (self.clock.blocks if self.clock else 0) + (self.parallel.blocks if self.parallel else 0)
 
     def _interactive(self):
         window = getattr(self.vm, 'window', None)
@@ -808,6 +810,15 @@ class Threads:
                 return min(end, self.next_poll)
         return end
 
+    def ensure_tsd(self, t):
+        if not t.tsd:
+            t.tsd = self.vm.alloc(8192)
+            self.vm.uc.mem_write(t.tsd, bytes(8192))
+            self.vm.abi.put(t.tsd, 'QQ', self._handle(t), t.errno)
+            for key, value in t.specific.items():
+                self.vm.abi.put(t.tsd+8*key, 'Q', value)
+            t.specific.clear()
+
     def run(self, pc, stop, timeout):
         uc = self.vm.uc
         if self.vm.timed_slices and self.clock is None:
@@ -819,13 +830,7 @@ class Threads:
         while True:
             t = self.current
             if self.publish_tsd:
-                if not t.tsd:
-                    t.tsd = self.vm.alloc(8192)
-                    uc.mem_write(t.tsd, bytes(8192))
-                    self.vm.abi.put(t.tsd, 'QQ', self._handle(t), t.errno)
-                    for key, value in t.specific.items():
-                        self.vm.abi.put(t.tsd+8*key, 'Q', value)
-                    t.specific.clear()
+                self.ensure_tsd(t)
                 uc.reg_write(TPIDRRO, t.tsd)
             if bounds is not None and t is not published:
                 uc.mem_write(bounds, struct.pack('<QQ', t.stack, t.stack + t.size))
@@ -851,13 +856,19 @@ class Threads:
                 # A timer thread can leave PC at a load whose destination has
                 # already changed. Stop synchronously before a translated block.
                 gate = getattr(self.vm, 'native_gate', None)
-                if gate:
-                    gate.begin_slice()
-                try:
-                    self.clock.run(uc, pc, stop, min(remaining, duration))
-                finally:
+                budget = min(remaining, duration)
+                if t.parallel_done:
+                    # Its slice has already committed in FIFO order. Process
+                    # the normal exit, cleanup or preemption below exactly once.
+                    t.parallel_done = False
+                elif not self.parallel or not self.parallel.step(self, pc, stop, budget):
                     if gate:
-                        gate.collect()
+                        gate.begin_slice()
+                    try:
+                        self.clock.run(uc, pc, stop, budget)
+                    finally:
+                        if gate:
+                            gate.collect()
             else:
                 uc.emu_start(pc, stop, timeout=remaining, count=2_000_000 if quantum else 0)
             if getattr(self, 'present_limit_reached', False):

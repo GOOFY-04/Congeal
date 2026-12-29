@@ -481,6 +481,72 @@ def slice_clock(root):
     }
     uc->emu_count = count;''')
     h = h.replace('struct hook {\n', 'struct hook {\n    uint32_t *congeal_blocks;\n')
+    # A launcher can register immutable, identity-mapped user text. Restrict
+    # direct edges to one contiguous RX region. No pointers to host code or
+    # to MemoryRegions escape the translation and mapping operations.
+    h = h.replace('    bool congeal_refresh_memory_hooks;', '''    bool congeal_refresh_memory_hooks;
+    uint32_t congeal_rx_count;
+    struct {
+        uint64_t begin, end;
+    } congeal_rx[256];''')
+    insertion = c.index('uc_err uc_mem_write(')
+    insertion = c.rindex('UNICORN_EXPORT', 0, insertion)
+    c = c[:insertion] + '''
+UNICORN_EXPORT
+int congeal_link_text_v1(uc_engine *uc, uint64_t base, uint64_t size)
+{
+    if (!uc || uc->arch != UC_ARCH_ARM64 || !uc->init_done || !uc->cpu ||
+        uc->nested_level || uc->snapshot_level || uc->congeal_rx_count >= 256 ||
+        !size || ((base | size) & uc->target_page_align) || base > UINT64_MAX - size)
+        return 0;
+    MemoryRegion *mr = uc->memory_mapping(uc, base);
+    if (!mr || !mr->ram || !mr->ram_block || (mr->ram_block->flags & 1) ||
+        mr->container != uc->system_memory || mr->addr != base || mr->end != base + size ||
+        !mr->readonly || mr->perms != (UC_PROT_READ | UC_PROT_EXEC))
+        return 0;
+    for (unsigned i = 0; i < uc->congeal_rx_count; ++i) {
+        if (uc->congeal_rx[i].begin == base)
+            return 0;
+    }
+    unsigned i = uc->congeal_rx_count++;
+    uc->congeal_rx[i].begin = base;
+    uc->congeal_rx[i].end = base + size;
+    return 1;
+}
+
+/* Revoke before altering the old backing or permissions. Invalidate
+ * the whole range while it still resolves. The ordinary TB unlinker
+ * resets incoming direct jumps as well as outgoing ones. */
+static void congeal_revoke_text(uc_engine *uc, uint64_t base, uint64_t size)
+{
+    if (!size || !uc->congeal_rx_count)
+        return;
+    for (unsigned i = uc->congeal_rx_count; i-- > 0;) {
+        uint64_t start = uc->congeal_rx[i].begin, end = uc->congeal_rx[i].end;
+        if (base < end && (base >= start || size > start - base)) {
+            uc->congeal_rx[i] = uc->congeal_rx[--uc->congeal_rx_count];
+            uc->uc_invalidate_tb(uc, start, end - start);
+        }
+    }
+}
+
+''' + c[insertion:]
+    # Loader fixups precede registration. A write to a read-only region
+    # is rare. Avoid scanning the registration table on hot RW writes.
+    anchor = '            if (!(operms & UC_PROT_WRITE)) { // write protected'
+    if c.count(anchor) != 2:
+        raise SystemExit('unexpected ARM64 host write check')
+    c = c.replace(anchor, anchor + '''
+                if (operms & UC_PROT_EXEC)
+                    congeal_revoke_text(uc, address, size - count);''', 1)
+    for name, anchor in [('uc_mem_protect', '    uc->tcg_flush_tlb(uc);'),
+                         ('uc_mem_unmap', '    addr = address;')]:
+        idx = c.index('uc_err ' + name + '(')
+        end = c.index('\n}', idx)
+        if c.count(anchor, idx, end) != 1:
+            raise SystemExit('unexpected text revocation ' + name)
+        at = c.index(anchor, idx, end)
+        c = c[:at] + '    congeal_revoke_text(uc, address, size);\n' + c[at:]
     # This registration is private to the host. Hook allocation uses calloc.
     # A cached ordinary hook will continue to run the full callback correctly.
     c += '''
@@ -697,6 +763,24 @@ def patch(root):
     # original exception machinery observes the same next PC and syndrome.
     op_helper = root/'op_helper.c'
     op = read(op_helper, '7034de6c7f50181b33604e91dbbb42b07a5de3169c70bc585c3250a34dc3219c')
+    # Use QEMU's tracked, patchable direct edges only for a registered
+    # flat Mach-O segment in the launcher's ordinary ARM64 user mode.
+    anchor = '    /* Only link tbs from inside the same guest page */'
+    if t.count(anchor) != 1:
+        raise SystemExit('unexpected ARM64 direct-link decision')
+    t = t.replace(anchor, '''    if (uc->congeal_rx_count && !uc->snapshot_level && !uc->emu_count &&
+        !uc->use_exits && uc->nested_level == 1 && !HOOK_EXISTS(uc, UC_HOOK_CODE) &&
+        !HOOK_EXISTS(uc, UC_HOOK_EDGE_GENERATED) && !HOOK_EXISTS(uc, UC_HOOK_TLB_FILL) &&
+        (s->base.tb->pc & TARGET_PAGE_MASK) != (dest & TARGET_PAGE_MASK)) {
+        uint64_t source = s->base.tb->pc;
+        for (unsigned i = 0; i < uc->congeal_rx_count; ++i) {
+            uint64_t start = uc->congeal_rx[i].begin, end = uc->congeal_rx[i].end;
+            if (source >= start && source < end)
+                return dest >= start && dest < end;
+        }
+    }
+
+''' + anchor)
     # A direct cross-page branch has a constant destination. Cache only its
     # bucket number. The table entry itself must be reloaded after every
     # branch since a write, remap or eviction may have invalidated the TB.

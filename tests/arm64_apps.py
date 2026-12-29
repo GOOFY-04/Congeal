@@ -44,7 +44,8 @@ def options(opts):
             '--engine', str(opts.engine), '--backend', str(opts.backend),
             '--guest-macos', guest_macos(opts), '--gpu', opts.gpu, '--native-imports',
             '--high-qos', '--prefer-performance-cores', '--timeout', str(opts.timeout),
-            '--report', str(opts.out/'report.json'), '--progress', '15']
+            '--report', str(opts.out/'report.json'), '--progress', '15',
+            '--parallel-workers', str(getattr(opts, 'parallel_workers', 1))]
 
 
 def blender_options(opts):
@@ -53,6 +54,8 @@ def blender_options(opts):
         cmd.extend(['--experimental-family', '2002'])
     if opts.test in EEVEE:
         cmd.extend(['--guest-cpus', '2'])
+    if opts.test == 'cycles':
+        cmd.extend(['--guest-cpus', str(getattr(opts, 'cycles_threads', 1))])
     for mod in MODULES:
         cmd.extend(['--preload-module', f'Resources/4.5/python/lib/python3.11/lib-dynload/{mod}.cpython-311-darwin.so'])
     return cmd
@@ -117,7 +120,7 @@ s.render.resolution_percentage=100
 s.render.resolution_x={dim}
 s.render.resolution_y={dim}
 s.render.threads_mode='FIXED'
-s.render.threads=1
+s.render.threads={getattr(opts, 'cycles_threads', 1)}
 s.render.image_settings.file_format='PNG'
 s.render.filepath='/tmp/cube.png'
 s.render.use_stamp_date=False
@@ -727,6 +730,8 @@ def main():
     parser.add_argument('--gpu', required=True)
     parser.add_argument('--verify-only', action='store_true')
     parser.add_argument('--profile-blocks', action='store_true', help='count ARM64 JIT samples for Unity')
+    parser.add_argument('--parallel-workers', type=int, choices=range(1, 9), default=1)
+    parser.add_argument('--cycles-threads', type=int, choices=range(1, 9), default=1)
     opts = parser.parse_args()
     unity = {'swarm': (SWARM_FILES, swarm, verify_swarm),
              'swarm-exit': (SWARM_FILES, swarm_exit, verify_swarm_exit),
@@ -736,6 +741,7 @@ def main():
              'afterfall-play-bc': (AFTERFALL_FILES, afterfall, verify_afterfall),
              'afterfall-tour-bc': (AFTERFALL_FILES, afterfall, verify_afterfall)}
     check(not opts.profile_blocks or opts.test in unity, 'profiling requires a Unity test')
+    check(opts.cycles_threads == 1 or opts.test == 'cycles', 'thread override requires Cycles')
     if opts.test in unity:
         manifest, launch, verify = unity[opts.test]
         check(bundle_digest(opts.app) == manifest, 'unexpected Unity release files')
