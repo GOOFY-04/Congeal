@@ -10,6 +10,10 @@ on:
         options:
           - '3.0'
           - '3.1'
+      bf16:
+        description: Enable BF16 kernels (MSL 3.1 only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,6 +23,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
     env:
+      BF16: ${{ inputs.bf16 }}
       MSL_VERSION: ${{ inputs.msl }}
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
     steps:
@@ -43,7 +48,11 @@ jobs:
           curl --fail --silent --show-error --location --proto '=https' --retry 3 \
             --max-time 240 --output llama.tar.gz \
             https://github.com/ggml-org/llama.cpp/releases/download/b13743/llama-b13743-bin-macos-arm64.tar.gz
-          python3 -I -B tools/build_llama_metal.py --archive llama.tar.gz --msl "$MSL_VERSION" --out target/llama-metal3
+          args=(--archive llama.tar.gz --msl "$MSL_VERSION" --out target/llama-metal3)
+          if [[ "$BF16" == true ]]; then
+            args+=(--bf16)
+          fi
+          python3 -I -B tools/build_llama_metal.py "${args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: llama-metal3

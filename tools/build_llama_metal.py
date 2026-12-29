@@ -21,9 +21,10 @@ EMPTY = frozenset((
 ))
 
 
-def requests(archive, version):
+def requests(archive, version, *, bf16=False):
     """Read the same byte ranges as ggml_metal_library_compile_all. Never load the dylib."""
     require(version in ('3.0', '3.1'), 'unexpected Metal language profile')
+    require(not bf16 or version == '3.1', 'BF16 requires MSL 3.1')
     with archive.open('rb') as binary:
         checksum = sha256()
         for block in iter(lambda: binary.read(1 << 20), b''):
@@ -31,10 +32,11 @@ def requests(archive, version):
         require(checksum.hexdigest() == ARCHIVE, 'expected the official b13743 macOS ARM64 archive')
         binary.seek(0)
         with tarfile.open(fileobj=binary, mode='r:gz') as package:
-            return embedded(package, version)
+            return embedded(package, version, bf16=bf16)
 
 
-def embedded(package, version):
+def embedded(package, version, *, bf16=False):
+    definitions = DEFINITIONS + (['-DGGML_METAL_HAS_BF16=1'] if bf16 else [])
     with package.extractfile('llama-b13743/libggml-metal.1.dylib') as stream:
         raw = stream.read()
     with package.extractfile('llama-b13743/LICENSE') as stream:
@@ -53,8 +55,8 @@ def embedded(package, version):
         source = span(raw, data.offset+start-data.address, end-start)
         source.decode('utf8')
         h = sha256(source).hexdigest()
-        key = request_key(h, version, True, DEFINITIONS)
-        spec = dict(sha256=h, version=version, fastMath=True, definitions=DEFINITIONS)
+        key = request_key(h, version, True, definitions)
+        spec = dict(sha256=h, version=version, fastMath=True, definitions=definitions)
         if h in EMPTY:
             spec['empty'] = True
         entries[key] = (spec, source)
@@ -69,8 +71,9 @@ def main():
     parser.add_argument('--archive', required=True, type=Path)
     parser.add_argument('--msl', choices=('3.0', '3.1'), default='3.1')
     parser.add_argument('--out', type=Path, help='new output directory for Xcode')
+    parser.add_argument('--bf16', action='store_true', help='enable ggml BF16 kernels on MSL 3.1')
     opts = parser.parse_args()
-    entries, notice = requests(opts.archive, opts.msl)
+    entries, notice = requests(opts.archive, opts.msl, bf16=opts.bf16)
     print('Verified', len(entries), 'embedded sources from llama.cpp b13743')
     if not opts.out:
         return
