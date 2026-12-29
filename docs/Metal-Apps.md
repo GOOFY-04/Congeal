@@ -34,7 +34,7 @@ python -I -B tests/metal_apps.py @checks --verify-only
 if ($LASTEXITCODE) { throw 'Saved results changed' }
 ```
 
-To include the Survival world, add `--afterfall target/apps/AFTERFALL.app` to both commands and use a new output folder. Allow about 16 extra minutes on the test laptop. For interactive sessions see [Unity](Unity-Metal.md#reopening-a-saved-world), [Blender](Native-Apps.md#selecting-and-zooming-in-the-viewport) and [chat](Llama-Metal.md#run-a-local-chat).
+To include the Survival world, add `--afterfall target/apps/AFTERFALL.app` to both commands and use a new output folder. Allow roughly 16–19 extra minutes on the test laptop. For interactive sessions see [Unity](Unity-Metal.md#reopening-a-saved-world), [Blender](Native-Apps.md#selecting-and-zooming-in-the-viewport) and [chat](Llama-Metal.md#run-a-local-chat).
 
 The suite writes `summary.json` after all checks succeed. With `--verify-only` it rechecks the individual outputs and rebuilds the summary in memory for an exact comparison, without launching the guest applications. Keep the original inputs and all result directories. Logs, screenshots, probabilities and saves may contain private or third-party data. Keep them local. Reports check consistency and cannot authenticate evidence.
 
@@ -52,7 +52,9 @@ The suite rechecks every earlier stage offline before launching any guests. If a
 
 An actual retry with Qwen2.5 0.5B reused seven verified guest results covering 371.42 seconds of guest process time. The first pointer attempt captured the Navigation transition too early. The retry checked two settled paused frames, then the game's screenshot matched presentation 69 of 70. All nine selected processes accepted 624 library requests. An independent offline check rebuilt the summary exactly.
 
-## Recorded run
+## Recorded runs
+
+### Nine processes with warm shader caches
 
 One complete execution with warm shader caches and Qwen2.5 1.5B on the RTX 4060 Laptop GPU produced the following results. The guest process times add up to 429.80 seconds, excluding time spent between processes such as checking the GGUF. All 624 Metal library requests were accepted with no shader version fallback. A separate verification pass reproduced the entire summary.
 
@@ -64,6 +66,30 @@ One complete execution with warm shader caches and Qwen2.5 1.5B on the RTX 4060 
 | SwarmECS input | 53.33 | 1,697 | 0 | 272 | Changed pixel counts in the simulation region were 3,266, 0, 0 and 3,005. |
 | SwarmECS screenshot | 155.13 | 1,221 | 0 | 281 | Presentation 108 of 109 matched all 518,400 RGB pixels. |
 
-The [two Afterfall sessions](Unity-Metal.md#reopening-a-saved-world) were run separately with the same engine, import bridge and backend. See the individual notes for remaining limits. In particular, Unity runs slowly without audio, Blender Cycles GPU is unavailable, and the [Qwen CPU probability comparison](Llama-Metal.md#qwen-float32-reference) still exceeds the 1.5B KL threshold. This suite compares two SIMD32 memory policies. It does not validate the CPU comparison or report a composite score.
+### Complete run with empty Congeal shader caches
+
+The 11-process run started with new Metal library and pipeline cache directories and used Qwen2.5 0.5B. Stages shared the new caches as they filled. This did not reset the driver's own cache. Other development jobs ran concurrently. The times show how long the checks took, not a controlled speed comparison.
+
+| Stage | Processes | Seconds | Draws | Compute dispatches | Library requests |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen | 4 | 119.06 | 0 | 61,160 | 156 |
+| Blender project and render | 2 | 145.97 | 15,174 | 1,887 | 83 |
+| Blender viewport | 1 | 135.47 | 3,826 | 110 | 349 |
+| SwarmECS input and screenshot | 2 | 254.05 | 2,756 | 0 | 36 |
+| Afterfall new world | 1 | 555.49 | 64,431 | 0 | 82 |
+| Afterfall continue | 1 | 545.47 | 64,562 | 0 | 82 |
+| **Total** | **11** | **1,755.50** | **150,749** | **63,157** | **788** |
+
+All 788 library requests succeeded. The run issued 2,073 submissions and had no shader version fallbacks or pipeline failures. The two Qwen policies produced identical distributions and a perplexity of 76.995. Blender produced the [same PNG](media/blender-orrery.png) as the warm run. The SwarmECS screenshot matched presentation 97 of 98.
+
+The [two Afterfall sessions](Unity-Metal.md#reopening-a-saved-world) used separate processes. The second process restored the same seed, player spawn, inventory and placements of 31 structures and 1,225 nodes. The world clock advanced from 1.75 to 3.50 seconds and the save counter rose from one to two. The number of resource nodes varies between newly generated worlds. Both players exited with code zero. Offline verification reproduced the complete summary.
+
+### Updated ARM64 engine
+
+After the [checked import change](Launcher.md#arm64-dispatch-measurements), a separate nine-process run with Qwen2.5 1.5B and warm caches accepted all 624 requests. The Qwen distribution and Blender PNG were byte-identical to the previous 1.5B run. The viewport widths and SwarmECS movement counts matched, and the game's screenshot matched presentation 84 of 85. The run issued 21,444 draws and 73,277 dispatches. Its 479.02 process seconds included concurrent work on the same host.
+
+### Limitations
+
+Unity runs slowly without audio, Blender Cycles GPU is unavailable, and the [Qwen CPU probability comparison](Llama-Metal.md#qwen-float32-reference) still exceeds the 1.5B KL threshold. This suite compares two SIMD32 memory policies. It does not validate the CPU comparison or report a composite score.
 
 For offline tests of the summary checks, run `python -I -B tests/metal_apps_checks.py`.
