@@ -336,6 +336,60 @@ def change_mapping(record):
                             uc.mem_read(DATA, 32).hex()])
 
 
+def frame_addresses(record):
+    """Retain an FP/SP stream through conflicting pages and TLB invalidation."""
+    for page in (1024, 4096):
+        for rn, base in ((29, a.UC_ARM64_REG_FP), (31, a.UC_ARM64_REG_SP)):
+            uc = machine(page)
+            # The second pair collides with the first at the default table size.
+            other = DATA + page*256
+            for d in (DATA, other):
+                uc.mem_map(d, page*2, 3)
+            for n in range(4):
+                width = 1 << n
+                words = [0x39000004 | n << 30 | rn << 5, 0x39400003 | n << 30 | rn << 5]
+                pc = CODE + n*16
+                uc.mem_write(pc, struct.pack('<II', *words))
+                for i in range(3):
+                    for offset in range(-16, 17):
+                        for d in (other, DATA):
+                            address = d+page+offset
+                            value = 0x83e4c596a7786192 ^ (offset & 255) ^ i ^ (d == DATA)
+                            uc.reg_write(reg(4), value)
+                            uc.reg_write(base, address)
+                            uc.mem_write(address-8, b'\x55'*24)
+                            status = run(uc, pc, 2)
+                            loaded = uc.reg_read(reg(3))
+                            raw = uc.mem_read(address-8, 24)
+                            expected = value.to_bytes(8, 'little')[:width]
+                            if (status or loaded != int.from_bytes(expected, 'little') or
+                                    raw != b'\x55'*8 + expected + b'\x55'*(16-width)):
+                                raise RuntimeError('frame alias')
+                            record('frame-words', [status, loaded, raw.hex()])
+            # Same code and same address with changed protection and backing.
+            uc.reg_write(base, DATA)
+            uc.reg_write(reg(4), 123456)
+            for i in range(3):
+                if run(uc, pc, 2) or uc.reg_read(reg(3)) != 123456:
+                    raise RuntimeError('bad FP/SP write')
+                uc.mem_protect(DATA, 2*page, 1)
+                uc.reg_write(reg(4), 123457)
+                status = run(uc, pc, 2)
+                if status != u.UC_ERR_WRITE_PROT or uc.mem_read(DATA, 8) != struct.pack('<Q', 123456):
+                    raise RuntimeError('protected frame')
+                record('frame-protection', [status, uc.reg_read(a.UC_ARM64_REG_PC)])
+                uc.mem_unmap(DATA, 2*page)
+                status = run(uc, pc+4)
+                if status != u.UC_ERR_READ_UNMAPPED:
+                    raise RuntimeError('unmapped frame')
+                uc.mem_map(DATA, 2*page, 3)
+                uc.mem_write(DATA, struct.pack('<Q', 99+i))
+                if run(uc, pc+4) or uc.reg_read(reg(3)) != 99+i:
+                    raise RuntimeError('replaced frame')
+                record('frame-replace', [status, uc.reg_read(reg(3))])
+                uc.reg_write(reg(4), 123456)
+
+
 def scalar(record):
     uc = machine()
     page = uc.ctl_get_page_size()
@@ -1344,6 +1398,7 @@ def exercise(local):
                     elif local:
                         integer_boundary(check_only, load, width, kind, dist)
     scalar(record)
+    frame_addresses(record)
     mapping_churn(record)
     range_reuse(record)
     jump_targets(record)

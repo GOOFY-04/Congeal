@@ -934,3 +934,17 @@ versus 9.53 and 9.73 s with the shared preference (ABBA order).
 Total process time averaged 35.32 versus 33.46 s. Summed worker CPU
 time fell from 12.39 to 9.91 s. All four images had the same RGBA
 digest with no GPU dispatches, shared fallbacks or guest replay.
+
+### Dispatch controls after 0.5
+
+The memory differential includes 3,192 more FP and SP cases across
+colliding pages, permission changes and remaps. The dispatch harness
+also measures an Objective-C message to nil independently of release.
+These are controls for two experiments that did not qualify for use.
+
+In 16 paired runs a cached stack TLB slot improved frame calls by 2.53%
+but slowed thread-local access by 2.22%. Addressing the instruction
+budget relative to the CPU environment improved frame calls by 1.40%
+but regressed nil messages by 2.28%, text calls by 2.16% and 32-bit
+atomic updates by 5.43%. Both experiments passed the correctness
+checks. The default engine retains the earlier translations.

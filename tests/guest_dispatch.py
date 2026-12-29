@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CASES = ('loop', 'direct', 'blr', 'rotate-96', 'stride-64k', 'stub', 'release-nil')
 CASES = (*DEFAULT_CASES, 'rmw-32', 'rmw-64', 'rmw-exclusive', 'snprintf', 'pair-32', 'pair-64', 'pair-stack', 'frame-call',
          'sdot', 'sdot-index', 'udot', 'udot-index', 'text-call', 'text-branch',
-         'text-blr', 'text-rotate', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf',
+         'text-blr', 'text-rotate', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf', 'message-nil',
          'maps-32', 'maps-160', 'maps-384', 'maps-768',
          'maps-1k-1022', 'maps-1k-1024', 'maps-1k-1280', 'maps-1k-1600')
 WARMUPS = 4
@@ -271,9 +271,10 @@ def trial(name, count, read):
     else:
         uc.mem_map(base, 8192, 5)
         uc.mem_write(base, struct.pack('<2I', 0x91000400, 0xD65F03C0))  # add x0,#1 / ret
-        target = vm.stubs['_objc_release'] if name == 'release-nil' else base
+        nil = {'message-nil': '_objc_msgSend', 'release-nil': '_objc_release'}
+        target = vm.stubs[nil[name]] if name in nil else base
         callee = base
-        if name in ('stub', 'release-nil'):
+        if name == 'stub' or name in nil:
             # Model a cross-page BL into an immutable LDR / BR trampoline.
             callee = base+4096
             uc.mem_write(callee, struct.pack('<2I', 0xF94000B0, 0xD61F0200))
@@ -282,7 +283,7 @@ def trial(name, count, read):
         op = {'loop': 0x91000400, 'blr': 0xD63F0060}.get(name, branch)
         vm.code(640, op, 0xF10006F7, 0x54FFFFC1, 0xD65F0300)
         regs += [(X0+3, base), (X0+5, LEFT), (X0+23, count)]
-        calls, expected = count, 0 if name == 'release-nil' else count
+        calls, expected = count, 0 if name in nil else count
     uc.reg_write_batch(regs)
     start = read()
     vm.scheduler.run(entry, RETURN, 30_000_000)
@@ -291,6 +292,9 @@ def trial(name, count, read):
             or uc.reg_read(X0+23) or vm.scheduler.block_visits <= 0
             or vm.events['objc_release'] != (calls if name == 'release-nil' else 0)):
         raise RuntimeError(f'unexpected {name} CPU state or import count')
+    if name == 'message-nil' and (vm.events['objc_msgSend'] != calls or vm.native_gate.nil_messages != calls
+                                  or vm.native_gate.objc_calls != calls):
+        raise RuntimeError('incorrect nil message accounting')
     if name == 'snprintf':
         from unicorn.unicorn_py3.unicorn import uclib
         active = vm.native_gate.inline_data and hasattr(uclib, 'congeal_import_cstring_v1')
