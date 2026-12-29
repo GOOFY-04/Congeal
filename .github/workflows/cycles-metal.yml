@@ -1,5 +1,15 @@
-name: Compile Cycles Metal 3.0
-on: workflow_dispatch
+name: Compile Cycles Metal 3
+on:
+  workflow_dispatch:
+    inputs:
+      msl:
+        description: Cycles device language version
+        type: choice
+        required: true
+        default: '3.0'
+        options:
+          - '3.0'
+          - '3.1'
 
 permissions:
   contents: read
@@ -9,6 +19,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
     env:
+      MSL_VERSION: ${{ inputs.msl }}
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,7 +47,7 @@ jobs:
           mkdir "$mount"
           hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mount" blender.dmg
           trap 'hdiutil detach -quiet "$mount"' EXIT
-          python3 -I -B tools/build_cycles.py --app "$mount/Blender.app" --out target/cycles-metal3
+          python3 -I -B tools/build_cycles.py --app "$mount/Blender.app" --msl "$MSL_VERSION" --out target/cycles-metal3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cycles-metal3
