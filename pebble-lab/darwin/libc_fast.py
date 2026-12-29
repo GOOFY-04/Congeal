@@ -94,11 +94,11 @@ def _install_memory(vm, stubs):
 
 def _install_scanners(vm, stubs):
     """Keep short byte-set scans and ordinary decimal conversions inside ARM64."""
-    def emit(index, key, code):
+    def emit(index, key, code, *, slots=1):
         if key not in stubs:
             return
         pc, original = GATE + 0x9600 + index*0x100, stubs[key]
-        require(GATE <= original < GATE+0x8000 and pc < GATE+0xb000 and len(code) < 64,
+        require(GATE <= original < GATE+0x8000 and pc + slots*256 <= GATE+0xb000 and len(code) < slots*64,
                 'scanner stub collision')
         # The loops branch here without changing any input registers or LR.
         delta = (original-pc)//4-len(code)
@@ -114,11 +114,14 @@ def _install_scanners(vm, stubs):
         0x91000529, 0xF104013F, 0x54FFFF83,  # increment / cmp x9,256 / b.lo loop
         0x14000003, 0xAA0903E0, 0xD65F03C0,  # fallback / return x9
     ])
+    # Search the first 256 bytes in place even when the remaining range
+    # is large. A miss tail-calls the checked service with the original args.
     emit(12, '_memchr', [
-        0xF104005F, 0x540001C8, 0xB4000122,  # cmp x2,256 / b.hi fallback / cbz x2,none
-        0x53001C2A, 0xD2800009,              # uxtb w10,w1 / x9=0
-        0x3869680B, 0x6B0B015F, 0x540000C0,  # ldrb w11,[x0,x9] / cmp / b.eq found
-        0x91000529, 0xEB02013F, 0x54FFFF63,  # increment / cmp x9,x2 / b.lo loop
+        0xD2A08009, 0xEB09005F, 0x54000228,  # enforce 64 MiB before touching memory
+        0xB4000182, 0x53001C2A, 0xD2800009,  # zero size / uxtb w10,w1 / offset
+        0x3869680B, 0x6B0B015F, 0x54000120,  # load one byte / compare / found
+        0x91000529, 0xEB02013F, 0x54000080,  # advance / end of requested range
+        0xF104013F, 0x54FFFF23, 0x14000005,  # loop up to 256 bytes / fallback
         0xD2800000, 0xD65F03C0,              # none: return NULL
         0x8B090000, 0xD65F03C0,              # found: return x0+x9
     ])
@@ -129,6 +132,67 @@ def _install_scanners(vm, stubs):
         0x14000005,                          # fallback
         0xDA9F23E0, 0x9A9F97E9, 0xAA090000, 0xD65F03C0,  # return -1, 0 or 1
     ])
+
+    # The scheduler publishes one errno address per guest thread at TSD[1].
+    emit(14, '___error', [
+        0xD53BD069, 0xB4000069, 0xF9400520, 0xD65F03C0,  # TPIDRRO_EL0 / fallback before startup / errno
+    ])
+    emit(15, '_strchr', [
+        0xB40001E0, 0x53001C2A, 0xD2800009,  # fallback for null / unsigned char / offset
+        0x3869680B, 0x6B0A017F, 0x54000100,  # compare before testing NUL
+        0x340000AB, 0x91000529, 0xF104013F, 0x54FFFF43,  # absent / advance up to 256 bytes
+        0x14000005, 0xD2800000, 0xD65F03C0,  # fallback / return NULL
+        0x8B090000, 0xD65F03C0,              # return x0+x9
+    ])
+
+    # Exactly representable numerator and power of ten, rounded once by FDIV.
+    # Accept a complete signed decimal with 1..15 digits and a leading digit.
+    # Exponents, suffixes, special values and non-default rounding use _floating.
+    for index, name in enumerate(('_strtod', '_strtod_l', '_strtold', '_strtold_l'), 16):
+        emit(index, name, [
+            0xB4000680, 0xAA0003E9, 0xD280000A, 0xD280002B, 0xD280014C,  # cursor, n=0, d=1, base=10
+            0x3940012D, 0x7100B5BF, 0x1A9F17EE,  # first byte / compare '-' / negative flag
+            0x54000060, 0x7100ADBF, 0x54000041, 0x38401D2D,  # consume optional sign
+            0x5100C1AD, 0x710025BF, 0x540004C8, 0x528001EF,  # require digit / 15 digits left
+            0x9B0C354A, 0x38401D2D, 0x3400026D,  # integer digit / next / NUL
+            0x7100B9BF, 0x540000E0, 0x5100C1AD, 0x710025BF, 0x540003A8,  # '.' or digit
+            0x710005EF, 0x54FFFEE1, 0x1400001A,  # loop or tail-call fallback
+            0x38401D2D, 0x3400012D, 0x5100C1AD, 0x710025BF, 0x540002A8,  # fraction digit
+            0x710005EF, 0x54000260, 0x9B0C354A, 0x9B0C7D6B, 0x17FFFFF7,  # n=n*10+c / d*=10
+            0xD53B4410, 0xF26A061F, 0x540001A1, 0xF278121F, 0x54000161,  # default rounding, no traps
+            0xD53B4430, 0x9E630140, 0x9E630161, 0x1E611800, 0xD51B4430,  # save FPSR / d0=n/d / restore
+            0x3400004E, 0x1E614000, 0xB4000041, 0xF9000029, 0xD65F03C0,  # sign / optional endptr / ret
+        ])
+
+    # ARM64 sscanf for space-separated %s fields and an optional final %c.
+    # Validate the complete format and bound the input before writing. Keep
+    # the original arguments intact for unsupported formats and overlapping
+    # buffers. Darwin passes all variadic destinations on the stack.
+    emit(20, '_sscanf', [
+        0xB4000B40, 0xB4000B21, 0xAA0103E9, 0xD280000A,  # check pointers / format cursor / count
+        0xD280000B, 0x3840152C, 0x7100959F, 0x54000A61,  # no final char / require '%'
+        0x3840152C, 0x7101CD9F, 0x54000121, 0x9100054A,  # consume 's' or try 'c'
+        0x3840152C, 0x3400018C, 0xF100215F, 0x54000962,  # end or at most eight fields
+        0x7100819F, 0x54FFFE80, 0x14000048, 0xB40008EA,  # require one separating space
+        0x71018D9F, 0x540008A1, 0x3940012C, 0x3500086C,  # optional 'c' only at the end
+        0xD280002B, 0xD2800009, 0x3869680C, 0x340000AC,  # flag 'c' / find input NUL
+        0x91000529, 0xF104013F, 0x54FFFF83, 0x1400003B,  # at most 255 data bytes
+        0x8B090011, 0x8B0B014E, 0xD280000D, 0xF86D7BEF,  # input end / field count / first dest
+        0x910003F0, 0xCB1001F0, 0x91040210, 0xF105021F,  # avoid overlap with varargs slots
+        0x54000643, 0xF14005FF, 0x54000603, 0xB10401F0,  # check low pointers and wrap
+        0x540005C2, 0xCB0001F0, 0x91040210, 0xF108021F,  # avoid overlap with input
+        0x54000543, 0x910005AD, 0xEB0E01BF, 0x54FFFE03,  # next stack argument
+        0xAA0003E9, 0xD280000C, 0xEB0A019F, 0x54000043,  # input cursor / fields written
+        0xB40003EB, 0xEB11013F, 0x540003A2, 0x3940012D,  # done or skip whitespace
+        0x3400036D, 0x710081BF, 0x54000080, 0x510025AE,  # end / space / ASCII controls
+        0x710011DF, 0x54000068, 0x91000529, 0x17FFFFF6,  # skip TAB..CR or start word
+        0xF86C7BEF, 0xEB0A019F, 0x540001E0, 0x380015ED,  # load destination / optional char / copy
+        0x91000529, 0xEB11013F, 0x54000102, 0x3940012D,  # check end before next byte
+        0x340000CD, 0x710081BF, 0x54000080, 0x510025AE,  # NUL / space / ASCII controls
+        0x710011DF, 0x54FFFEC8, 0x390001FF, 0x9100058C,  # loop / terminate / count
+        0x17FFFFE2, 0x390001ED, 0x9100058C, 0xF100019F,  # next field or final char
+        0xDA9F1180, 0xD65F03C0,  # return count or EOF
+    ], slots=2)
 
     for index, name in enumerate(('_strcspn', '_strspn')):
         emit(index, name, [

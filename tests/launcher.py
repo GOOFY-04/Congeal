@@ -1724,7 +1724,8 @@ class AvailabilityTests(unittest.TestCase):
 class ScanTests(unittest.TestCase):
     def setUp(self):
         names = ('strcspn', 'strspn', 'strtol', 'strtoll', 'strtoul', 'strtoull', 'strtoll_l',
-                 'strtoull_l', 'atoi', 'atol', 'atoll', 'strlen', 'strcmp', 'memchr')
+                 'strtoull_l', 'atoi', 'atol', 'atoll', 'strlen', 'strcmp', 'memchr', 'strchr',
+                 'strtod', 'strtod_l', 'strtold', 'strtold_l', '__error', 'sscanf')
         self.fast, self.ref = [Guest(False, timed=True, symbols=names) for _ in range(2)]
         for vm in (self.fast, self.ref):
             vm.extension.threads = SimpleNamespace(current=SimpleNamespace(errno=RIGHT+32), slice_end=float('inf'))
@@ -1752,6 +1753,90 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(result, call(self.ref), (name, raw[:32], charset, base, end))
         return result[0]
 
+    def test_decimal_fast_path_preserves_result_bits_endptr_and_errno(self):
+        from unicorn.arm64_const import UC_ARM64_REG_D0 as D0, UC_ARM64_REG_FPSR as FPSR
+        from unicorn.arm64_const import UC_ARM64_REG_FPCR as FPCR
+        import random
+        rng = random.Random(2393)
+        fast = [b'0', b'1', b'+94.', b'-0', b'-0.0000', b'0.00000000000001', b'999999999999999']
+        for _ in range(128):
+            digits = str(rng.randrange(10**15))
+            dot = rng.randrange(1, len(digits)+1)
+            fast.append((rng.choice(['-', '', '+'])+digits[:dot]+'.'+digits[dot:]).encode())
+        slow = [b'', b'+', b'.', b'1e-3', b'.5', b'-12.8abc', b' 42', b'0x1.5p3', b'1.2.3', b'inf',
+                b'-NaN', b'1234567890123456', b'0.123456789012345', b'1e999', b'1e-999']
+
+        def call(vm, name, data, end):
+            p = LEFT + 4095-len(data)
+            vm.uc.mem_write(p, data+b'\0')
+            vm.uc.mem_write(RIGHT, b'\x55'*36)
+            vm.uc.reg_write(FPSR, 2)
+            vm.compare('_'+name, p, end, 0)
+            return vm.uc.reg_read(D0), bytes(vm.uc.mem_read(RIGHT, 36)), vm.uc.reg_read(FPSR)
+
+        for name in ('strtod', 'strtod_l', 'strtold', 'strtold_l'):
+            for data in fast + slow:
+                for end in (0, RIGHT):
+                    self.assertEqual(call(self.fast, name, data, end), call(self.ref, name, data, end), data)
+            self.assertEqual(self.fast.events[name], 2*len(slow))
+            self.fast.uc.reg_write(FPCR, 1 << 22)
+            self.assertEqual(call(self.fast, name, b'0.1', RIGHT), call(self.ref, name, b'0.1', RIGHT))
+            self.fast.uc.reg_write(FPCR, 0)
+            self.assertEqual(self.fast.events[name], 2*len(slow)+1)
+
+    def test_errno_tracks_current_published_thread(self):
+        from unicorn.arm64_const import UC_ARM64_REG_TPIDRRO_EL0 as TPIDRRO
+        vm = self.fast
+        self.assertEqual(vm.compare('___error', 0, 0, 0), RIGHT+32)
+        for slot, ptr in ((LEFT, RIGHT+64), (LEFT+64, RIGHT+128), (LEFT, RIGHT+64)):
+            vm.uc.mem_write(slot+8, struct.pack('<Q', ptr))
+            vm.uc.reg_write(TPIDRRO, slot)
+            self.assertEqual(vm.compare('___error', 0, 0, 0), ptr)
+        self.assertEqual(vm.events['__error'], 1)
+
+    def test_word_scan_matches_checked_guest_service(self):
+        from unicorn.arm64_const import UC_ARM64_REG_SP as SP
+        import random
+        def scan(vm, fmt, data):
+            # Each input ends on a page boundary. Initialize each destination
+            # with nonzero bytes to detect any extra writes or missing NUL.
+            vm.uc.reg_write(SP, RIGHT)
+            vm.uc.mem_write(RIGHT, struct.pack('<9Q', *(RIGHT+128+i*256 for i in range(9))))
+            vm.uc.mem_write(RIGHT+128, b'\x87'*(9*256))
+            vm.uc.mem_write(RIGHT+4095-len(fmt), fmt+b'\0')
+            vm.uc.mem_write(LEFT+4095-len(data), data+b'\0')
+            result = vm.compare('_sscanf', LEFT+4095-len(data), RIGHT+4095-len(fmt), 0)
+            return result, bytes(vm.uc.mem_read(RIGHT+128, 9*256))
+
+        def compare(fmt, data):
+            self.assertEqual(scan(self.fast, fmt, data), scan(self.ref, fmt, data), (fmt, data))
+
+        rng = random.Random(1823)
+        for n in range(1, 8):
+            for tail in (False, True):
+                fmt = b' '.join([b'%s']*n + [b'%c']*tail)
+                for data in [b'', b'abc', b' \r\n\t\v\f', b'-0.8 2 0.5', b'x'*255,
+                             b' a \t  b\r1\n5\v6\n abc def 7.5 extra']:
+                    compare(fmt, data)
+                for _ in range(12):
+                    data = bytes(rng.choice(b' \v\f\t\n\r12a.A-z\xff') for _ in range(rng.randrange(256)))
+                    compare(fmt, data)
+        self.assertEqual(self.fast.events['sscanf'], 0)
+        for fmt, data in ((b'%s %s', b'x'*256), (b'%s%s', b'one two'), (b'%s %3s', b'a bcde'),
+                          (b'%c', b' abc'), (b'%s%c', b'ab c'), (b'%s %d', b'abc 123')):
+            compare(fmt, data)
+        self.assertEqual(self.fast.events['sscanf'], 6)
+
+    def test_memchr_early_result_and_full_size_limit(self):
+        vm = self.fast
+        vm.uc.mem_write(LEFT, b'a'*255+b'b'+b'c'*3840)
+        self.assertEqual(vm.compare('_memchr', LEFT, ord('b'), 4096), LEFT+255)
+        self.assertEqual(vm.events['memchr'], 0)
+        self.assertEqual(vm.compare('_memchr', LEFT, ord('c'), 4096), LEFT+256)
+        self.assertEqual(vm.events['memchr'], 1)
+        with self.assertRaisesRegex(ValueError, 'oversized memchr'):
+            vm.compare('_memchr', LEFT, ord('a'), (64 << 20)+1)
+
     def test_search_length_and_unsigned_comparison(self):
         import random
         rng = random.Random(901)
@@ -1771,10 +1856,12 @@ class ScanTests(unittest.TestCase):
                     for vm in (self.fast, self.ref):
                         vm.uc.mem_write(at, raw + b'\0')
                         self.assertEqual(vm.compare('_memchr', at, needle, n), expected)
+                        if n == size+1:
+                            self.assertEqual(vm.compare('_strchr', at, needle, 0), expected)
         self.assertEqual(self.fast.compare('_memchr', 0, 11, 0), 0)
         self.assertEqual(self.check('strcmp', b'\xff', b'\x7f'), 1)
         self.assertEqual(self.check('strcmp', b'a'*260+b'\xfe', b'a'*260+b'\xff'), (1 << 64)-1)
-        for name in ('strlen', 'memchr', 'strcmp'):
+        for name in ('strlen', 'memchr', 'strcmp', 'strchr'):
             self.assertGreater(self.fast.events[name], 0)
             self.assertLess(self.fast.events[name], self.ref.events[name])
 

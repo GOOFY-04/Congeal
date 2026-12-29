@@ -84,6 +84,19 @@ Two separate builds of the scene took 76.97 and 81.63 seconds. Their project has
 
 Two changes in the Darwin layer were needed here. The embedded Python interpreter uses recursive stream locking and Darwin's inline character reads. Blender's zeroing allocator tail-calls `bzero` and uses the destination address left in ARM64 register X0. Congeal now preserves that register in the large-buffer path as well as the short fill.
 
+#### Measuring color conversion and output
+
+A profile of the render process showed over 185,000 calls to `sscanf` and 556,000 calls to `strtod_l`. The output stage reads a 57³ color lookup table. The [Darwin helpers](../pebble-lab/darwin/libc_fast.py) now scan short word lists and convert simple decimals inside the translated guest. They also obtain the current thread's errno address from thread-local storage and search the beginning of long buffers in place. Other formats, long inputs and non-default rounding still use the original services.
+
+| Version | Project creation and save | Fresh render process | PNG saving within that process |
+| --- | ---: | ---: | ---: |
+| Before, run 1 | 76.97 s | 101.81 s | 33.85 s |
+| Before, run 2 | 81.63 s | 101.25 s | 37.16 s |
+| With helpers, run 1 | 101.42 s | 58.02 s | 9.60 s |
+| With helpers, run 2 | 72.63 s | 51.50 s | 10.06 s |
+
+The four PNGs matched byte for byte. Every render had 78 shader cache hits, 267 submissions, 15,174 draws and 1,887 compute dispatches. The mean render process time fell from 101.53 to 54.76 seconds. The mean time Blender reported for saving the PNG fell from 35.51 to 9.83 seconds. Project creation showed no consistent gain. Other work ran concurrently and GPU time varied.
+
 ### Reproduce
 
 1. Complete [launcher setup](Launcher.md#setup), including the guest libc++ build. Install Apple Metal Developer Tools for Windows. The recorded tests used version 1.2.
