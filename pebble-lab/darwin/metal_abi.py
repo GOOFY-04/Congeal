@@ -16,6 +16,7 @@ from functools import partial
 
 from unicorn import UC_QUERY_PAGE_SIZE, UC_PROT_READ, UC_PROT_WRITE
 from unicorn.arm64_const import UC_ARM64_REG_SP as SP
+from guest_regions import intersecting
 from image import require
 
 P, U, Q, B = ct.c_void_p, ct.c_uint32, ct.c_uint64, ct.c_bool
@@ -966,7 +967,7 @@ class MetalABI:
         if any(p < end and addr < p+n for p, n in system.borrowed.items()):
             return 0
         protection, cursor = None, addr
-        for low, high, prot in sorted(vm.uc.mem_regions()):
+        for low, high, prot in intersecting(vm.uc, addr, end):
             if low <= cursor <= high:
                 if prot not in (UC_PROT_READ, UC_PROT_READ | UC_PROT_WRITE):
                     return 0

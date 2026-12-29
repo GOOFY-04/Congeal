@@ -401,3 +401,27 @@ reference also passed.
 sizes, then checks full flushes, sparse refills, remapping, replacement
 instructions and return PCs. This brings memory coverage to 27,173 wheel
 comparisons plus 888 independent cases.
+
+### Bounded guest region queries
+
+The vector engine can now snapshot only the mappings that intersect a
+half-open interval. Two binary searches bound the result. Returned rows
+keep the original inclusive endpoints and permissions. The scheduler
+takes a copy before a caller can unmap or split one of those ranges.
+The prior enumeration remains available for older engines, snapshots,
+out-of-range queries and large results. Sparse first touches, stream
+reads, buffer borrowing, worker import validation and stack retirement
+use this query. Nothing is cached across changes to the guest map.
+
+On an instrumented 49-frame Director’s Cut run the full enumerations
+dropped from 51,193 to 14. These last 14 were the profiler counting
+mappings at specific frames. Wall time went from 161.97 to 95.53 s
+and the menu from 100.61 to 64.48 s. Both runs passed the same eight
+image checks and six input events. Throughput from presentation 24 to
+49 was approximately 0.82 FPS in the second run. The first run spent
+52 s in full enumerations. Profiling overhead, scene timing and variable
+allocation counts contribute to the elapsed difference.
+
+The independent memory checks now include 1,614 interval queries against
+full region snapshots at 1, 4 and 16 KiB page sizes, bringing the total
+to 2,502 independent cases plus 27,173 wheel comparisons.

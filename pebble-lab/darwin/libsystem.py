@@ -14,6 +14,7 @@ import re
 import struct
 import time
 from bisect import bisect_left, insort
+from guest_regions import intersecting
 from image import require
 from threads import Threads
 import clocks
@@ -599,7 +600,7 @@ class LibSystem:
                  any(base <= dest and limit <= base + length for base, length in self.live.items())),
                 'large read needs a single allocation or anonymous mapping')
         cursor = dest
-        for low, high, prot in sorted(self.vm.uc.mem_regions()):
+        for low, high, prot in intersecting(self.vm.uc, dest, limit):
             if low <= cursor <= high and prot & 2:
                 cursor = high + 1
                 if cursor >= limit:
@@ -623,11 +624,7 @@ class LibSystem:
         # Only callers that validated the entire logical guest mapping may
         # use these ranges. Return half-open spans, including any holes.
         cursor = start
-        for lo, last, _ in sorted(self.vm.uc.mem_regions()):
-            if last < start:
-                continue
-            if lo >= end:
-                break
+        for lo, last, _ in intersecting(self.vm.uc, start, end):
             if lo > cursor:
                 yield cursor, lo, False
             cursor = min(end, last+1)

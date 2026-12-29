@@ -1007,6 +1007,37 @@ int congeal_import_routes_v1(uc_engine *uc, uc_hook hh,
                     congeal_revoke_text(uc, address, size - count);
                 }''')
     c += '''
+/* Same inclusive endpoints and permissions as uc_mem_regions. Read the
+ * ordered mapping table only during a synchronous host call. This can
+ * run from an interrupt callback, unlike the parked worker-generation
+ * query. No guest pointer, host pointer or iterator escapes the call.
+ * Return the required row count without writing an undersized result. */
+UNICORN_EXPORT
+int congeal_regions_v1(uc_engine *uc, uint64_t start, uint64_t limit,
+                       uint64_t *rows, unsigned capacity)
+{
+    if (!uc || !uc->init_done || uc->arch != UC_ARCH_ARM64 || !rows ||
+        limit <= start || uc->snapshot_level || uc->memory_region_update_pending ||
+        uc->mapped_block_count > INT_MAX || capacity > 4096)
+        return -1;
+    unsigned first = bsearch_mapped_blocks(uc, start);
+    unsigned stop = bsearch_mapped_blocks(uc, limit - 1);
+    if (stop < uc->mapped_block_count && uc->mapped_blocks[stop]->addr < limit)
+        stop++;
+    if (first > stop || stop > uc->mapped_block_count)
+        return -1;
+    unsigned count = stop - first;
+    if (count > capacity)
+        return count;
+    for (unsigned i = 0; i < count; i++) {
+        MemoryRegion *mr = uc->mapped_blocks[first + i];
+        rows[3*i] = mr->addr;
+        rows[3*i + 1] = mr->end - 1;
+        rows[3*i + 2] = mr->perms;
+    }
+    return count;
+}
+
 // Shared views are only used by a trusted scheduler with the parent parked.
 // Reject external mappings, mixed permissions and partial regions. Never
 // return a RAM address or a borrowed section to Python or the guest.

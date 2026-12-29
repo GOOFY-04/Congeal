@@ -416,6 +416,43 @@ def observer_changes(record):
         record('write-exec', [value])
 
 
+def bounded_regions(record):
+    """Compare a snapshot of intersections with a full sorted enumeration."""
+    import random
+    sys.path.insert(0, str(ROOT/'pebble-lab/darwin'))
+    import guest_regions as regions
+    if not regions._query:
+        return  # Older engine candidates have no range API.
+    for page in (1024, 4096, 16384):
+        uc = machine(page)
+        rng = random.Random(page)
+        low = 128*page
+        high = low+300*page
+        for i in range(97):
+            uc.mem_map(low+3*i*page, page*(1+i % 2), i % 8)
+
+        def check(lo, hi):
+            expected = sorted(x for x in uc.mem_regions() if x[0] < hi and x[1] >= lo and lo < hi)
+            actual = regions.intersecting(uc, lo, hi)
+            if actual != expected:
+                raise RuntimeError('invalid mapping range snapshot')
+            record('mapping-range', [page, lo, hi, len(actual)])
+
+        for addr in (0, CODE, low, low+page, low+3*page, high, (1 << 64)-1):
+            for delta in (0, 1, page, 3*page, 24*page, 25*page, 26*page, 300*page):
+                check(addr, addr+delta)
+        rows = regions.intersecting(uc, low, high)
+        for i in range(384):
+            a, b = sorted(rng.sample(range(low-page, high+page), 2))
+            if i % 7 == 0:
+                uc.mem_protect(rows[i % len(rows)][0], page, i % 8)
+            check(a, b)
+        for a, b, _ in rows:
+            uc.mem_unmap(a, b-a+1)
+            check(a, b+1)
+        check(0, 1 << 64)
+
+
 def jump_cache_clear(record):
     """Populate every 16-slot group, then flush very sparse refills too."""
     for page in (1024, 4096):
@@ -1088,6 +1125,7 @@ def exercise(local):
                 if not oracle or local:
                     boundary(record if not oracle else check_only, load, kind, dist)
     if local:
+        bounded_regions(check_only)
         private_stack_updates(check_only)
         registered_text(check_only)
         batched_permissions(check_only)

@@ -13,6 +13,7 @@ import unicorn as u
 from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_X0 as X0
 from unicorn.unicorn_py3.unicorn import uclib
 
+from guest_regions import intersecting
 from image import require
 from parallel_imports import WorkerHook
 from runtime import GATE
@@ -178,7 +179,7 @@ class SharedWorkers:
         try:
             if self.generation != generation:
                 if not any(start == GATE and end == GATE+65535 and mode == 5
-                           for start, end, mode in parent.mem_regions()):
+                           for start, end, mode in intersecting(parent, GATE, GATE+65536)):
                     return False
                 if self.views and all(view.sync(generation) for view in self.views):
                     self.refreshes += 1

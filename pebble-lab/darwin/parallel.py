@@ -18,6 +18,7 @@ from unicorn.arm64_const import (
     UC_ARM64_REG_SP as SP, UC_ARM64_REG_TPIDRRO_EL0 as TPIDRRO,
 )
 
+from guest_regions import intersecting
 from image import require
 from slice_clock import SliceClock
 
@@ -305,7 +306,7 @@ class Parallel:
         # Only use an unmodified, contiguous RX stub table. The guest must
         # not be able to change any service instruction within this round.
         if not any(start <= spec.base and end >= spec.base+len(spec.code)-1 and prot == 5
-                   for start, end, prot in vm.uc.mem_regions()):
+                   for start, end, prot in intersecting(vm.uc, spec.base, spec.base+len(spec.code))):
             return None
         return spec if vm.uc.mem_read(spec.base, len(spec.code)) == spec.code else None
 

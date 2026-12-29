@@ -10,6 +10,7 @@ import ctypes
 import struct
 import time
 import clocks
+from guest_regions import intersecting
 from image import require
 from unicorn.arm64_const import (
     UC_ARM64_REG_X0 as X0,
@@ -364,7 +365,7 @@ class Threads:
                              for b in metal.buffers.values() if b.get('address')):
                 continue
             # Only retire a whole stack with its original RW permissions.
-            if (lo, hi-1, 3) not in self.vm.uc.mem_regions():
+            if (lo, hi-1, 3) not in intersecting(self.vm.uc, lo, hi):
                 continue
             self.vm.uc.mem_unmap(lo, thread.size)
             self.pthread_ids.pop(thread.pthread, None)
