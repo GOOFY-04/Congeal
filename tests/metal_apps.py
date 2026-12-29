@@ -34,15 +34,20 @@ def stages(opts):
     if opts.afterfall:
         after = ['--app', opts.afterfall, *fonts]
         yield 'new', 'afterfall_save', after, WINDOW_REPORTS
-        yield 'continue', 'afterfall_save', [*after, '--restore', opts.out/'new'/'world.cgsave'], WINDOW_REPORTS
+        yield 'continue', 'afterfall_save', after, WINDOW_REPORTS
 
 
 def preflight(opts):
     dest = opts.out.resolve()
     check(not any(p.suffix.lower() == '.app' for p in (dest, *dest.parents)),
           'output must be outside application bundles')
-    check(not opts.out.is_symlink() and (opts.out.is_dir() if opts.verify_only else not opts.out.exists()),
-          'choose existing results to verify or a new output directory to run')
+    existing = opts.verify_only or opts.resume_from
+    check(not opts.out.is_symlink() and not opts.out.is_junction()
+          and (opts.out.is_dir() if existing else not opts.out.exists()),
+          'choose existing results to verify or resume, or a new directory to run')
+    if opts.resume_from:
+        summary = opts.out/'summary.json'
+        check(not summary.exists() and not summary.is_symlink(), 'cannot resume a completed suite')
     check(opts.gpu.strip() and all(p.is_file() for p in (*opts.font, opts.engine/'unicorn.dll', opts.backend,
                                                          ROOT/'pebble-lab/build/libc++.1.dylib')),
           'missing guest font, engine, backend, GPU selector or guest libc++')
@@ -66,14 +71,18 @@ def runtime(doc):
     return (p['device'], *keys)
 
 
-def run_case(opts, name, script, arguments):
+def run_case(opts, name, script, arguments, dest, verify):
     cmd = [sys.executable, '-I', '-B', str(HERE/(script+'.py')), *arguments, '--engine', opts.engine,
-           '--backend', opts.backend, '--gpu', opts.gpu, '--out', opts.out/name]
-    if opts.verify_only:
+           '--backend', opts.backend, '--gpu', opts.gpu, '--out', dest]
+    if verify:
         cmd.append('--verify-only')
-    print('Checking', name, file=sys.stderr, flush=True)
+    print('Rechecking' if verify else 'Checking', dest.name, file=sys.stderr, flush=True)
     # Each script enforces a timeout per guest launch and validates its own artifacts.
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, check=True)
+    result = subprocess.run(cmd, stdout=subprocess.PIPE)
+    if result.returncode:
+        if opts.verify_only:
+            raise SystemExit(f'Verification failed for {name}.')
+        raise SystemExit(f'{name} failed. Retry with --resume-from {name}.')
     return json.loads(result.stdout)
 
 
@@ -95,15 +104,57 @@ def metrics(name, value):
     return {k: value[k] for k in ('restored', 'saves', 'structures', 'nodes', 'menu', 'world')}
 
 
+def plan(opts):
+    """Recheck a complete prefix, then use fresh folders for the remaining stages."""
+    steps = list(stages(opts))
+    names = [name for name, *_ in steps]
+    retry, verify = opts.resume_from, opts.verify_only
+    check(not retry or (not verify and retry in names), 'invalid resume stage for these inputs')
+    prefix = names.index(retry) if retry else (len(names) if verify else 0)
+    scheduled, attempts = [], {}
+    world = None
+    for i, (name, script, args, reports) in enumerate(steps):
+        path = opts.out/name
+        stem = name+'-retry'
+        previous = None
+        number = 0
+        # Never select an older success after a failed attempt. A partial
+        # directory must fail its own verifier or be explicitly retried.
+        while path.exists() or path.is_symlink() or path.is_junction():
+            check((retry or verify) and path.is_dir() and not path.is_symlink() and not path.is_junction(),
+                  'unexpected stage output for '+name)
+            previous = path
+            number += 1
+            path = opts.out/f'{stem}{number}'
+        # A gap could otherwise make a failed or removed retry look like
+        # an older success. Do not guess which report the user meant.
+        found = {entry.name for entry in opts.out.glob(stem+'*')}
+        check(found == {f'{stem}{n}' for n in range(1, number)}, 'missing or unexpected retry for '+name)
+        if i < prefix:
+            check(previous is not None, 'missing earlier result for '+name)
+            path = previous
+            number -= 1
+        if number:
+            attempts[name] = number
+        if name == 'new':
+            world = path/'world.cgsave'
+        if name == 'continue':
+            check(world is not None, 'missing world source')
+            args = [*args, '--restore', world]
+        scheduled.append((name, script, args, reports, path, i < prefix))
+    return scheduled, attempts
+
+
 def collect(opts):
     identity = None
     results = {}
-    for name, script, arguments, reports in stages(opts):
-        value = run_case(opts, name, script, arguments)
+    steps, attempts = plan(opts)
+    for name, script, arguments, reports, dest, verify in steps:
+        value = run_case(opts, name, script, arguments, dest, verify)
         totals = dict(draws=0, dispatches=0, submissions=0, presents=0, acceptedLibraries=0)
         elapsed = 0
         for rel in reports:
-            doc = json.loads((opts.out/name/rel).read_bytes())
+            doc = json.loads((dest/rel).read_bytes())
             current = runtime(doc)
             if identity is None:
                 identity = current
@@ -122,7 +173,7 @@ def collect(opts):
                              **totals, **metrics(name, value))
     device, engine, backend, imports = identity
     return dict(schema=1, device=device, qwen=opts.model, engineSha256=engine, backendSha256=backend,
-                nativeImportsSha256=imports, workloads=results)
+                nativeImportsSha256=imports, workloads=results, **({'retries': attempts} if attempts else {}))
 
 
 def main():
@@ -137,10 +188,13 @@ def main():
     parser.add_argument('--swarm', type=Path, required=True)
     parser.add_argument('--afterfall', type=Path, help='also play, quit and reopen a saved world')
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--verify-only', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--verify-only', action='store_true')
+    mode.add_argument('--resume-from', choices=('qwen', 'orrery', 'viewport', 'swarm', 'exit', 'new', 'continue'),
+                      help='verify earlier stages of an unfinished run, then rerun from this stage')
     opts = parser.parse_args()
     preflight(opts)
-    if not opts.verify_only:
+    if not opts.verify_only and not opts.resume_from:
         opts.out.mkdir(parents=True, exist_ok=False)
     result = collect(opts)
     text = json.dumps(result, allow_nan=False, indent=2)

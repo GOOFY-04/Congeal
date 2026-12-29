@@ -38,6 +38,20 @@ To include the Survival world, add `--afterfall target/apps/AFTERFALL.app` to bo
 
 The suite writes `summary.json` after all checks succeed. With `--verify-only` it rechecks the individual outputs and rebuilds the summary in memory for an exact comparison, without launching the guest applications. Keep the original inputs and all result directories. Logs, screenshots, probabilities and saves may contain private or third-party data. Keep them local. Reports check consistency and cannot authenticate evidence.
 
+### Resuming an interrupted run
+
+Keep the unfinished output directory, the original inputs and the same runtime build. Once the earlier run has stopped, repeat its command with `--resume-from` and the name of the first stage to rerun. The order is `qwen`, `orrery`, `viewport`, `swarm`, `exit`, then `new` and `continue` when using Afterfall. For example, after an interruption at the SwarmECS pointer test, run the following with the original `$checks`.
+
+```powershell
+python -I -B tests/metal_apps.py @checks --resume-from swarm
+if ($LASTEXITCODE) { throw 'Application validation failed' }
+python -I -B tests/metal_apps.py @checks --verify-only
+```
+
+The suite rechecks every earlier stage offline before launching any guests. If an earlier check fails, resume from that stage. The selected stage and everything after it run again in fresh directories. Existing directories stay intact, with retries named `swarm-retry1`, `swarm-retry2` and so on. Keep all attempts together. The Continue test always uses the selected New Game save. A completed run has a `summary.json` and cannot be resumed. Its `retries` field, when present, identifies the selected attempt for each retried stage. Rechecking includes the selected results only. The combined timings exclude failed attempts and need not describe a single uninterrupted session.
+
+An actual retry with Qwen2.5 0.5B reused seven verified guest results covering 371.42 seconds of guest process time. The first pointer attempt captured the Navigation transition too early. The retry checked two settled paused frames, then the game's screenshot matched presentation 69 of 70. All nine selected processes accepted 624 library requests. An independent offline check rebuilt the summary exactly.
+
 ## Recorded run
 
 One complete execution with warm shader caches and Qwen2.5 1.5B on the RTX 4060 Laptop GPU produced the following results. The guest process times add up to 429.80 seconds, excluding time spent between processes such as checking the GGUF. All 624 Metal library requests were accepted with no shader version fallback. A separate verification pass reproduced the entire summary.

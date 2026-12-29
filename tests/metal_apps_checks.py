@@ -52,13 +52,83 @@ class AppTests(unittest.TestCase):
         opts.afterfall = 'a'
         more = list(suite.stages(opts))
         self.assertEqual(more[:-2], items)
-        self.assertEqual(more[-1][2][-2:], ['--restore', opts.out/'new'/'world.cgsave'])
-        self.assertNotIn('--restore', more[-2][2])
+        opts.resume_from, opts.verify_only = None, False
+        pending, _ = suite.plan(opts)
+        self.assertEqual(pending[-1][2][-2:], ['--restore', opts.out/'new'/'world.cgsave'])
+        self.assertNotIn('--restore', pending[-2][2])
+
+    def test_retries_keep_outputs_and_use_the_latest_world(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            opts = SimpleNamespace(out=out, font=['a'], llama=Path('models'), model=suite.QWEN15,
+                                   blender='b', swarm='s', afterfall='a', resume_from='swarm', verify_only=False)
+            for name in ('qwen', 'orrery', 'viewport', 'swarm', 'swarm-retry1', 'exit', 'new'):
+                (out/name).mkdir()
+            steps, counts = suite.plan(opts)
+            self.assertEqual(counts, {'swarm': 2, 'exit': 1, 'new': 1})
+            self.assertEqual([verify for *_, verify in steps], [True]*3+[False]*4)
+            self.assertEqual(steps[-1][2][-1], out/'new-retry1/world.cgsave')
+            self.assertEqual(steps[3][-2], out/'swarm-retry2')
+            for *_, dest, verify in steps:
+                if not verify:
+                    self.assertFalse(dest.exists())
+                    dest.mkdir()
+            opts.resume_from = 'continue'
+            more, counts = suite.plan(opts)
+            self.assertEqual(more[-1][2][-1], out/'new-retry1/world.cgsave')
+            self.assertEqual(more[-1][-2], out/'continue-retry1')
+            more[-1][-2].mkdir()
+            opts.resume_from, opts.verify_only = None, True
+            checked, again = suite.plan(opts)
+            self.assertEqual(again, counts)
+            self.assertEqual([s[-2] for s in more], [s[-2] for s in checked])
+            self.assertTrue(all(step[-1] for step in checked))
+
+    def test_resume_requires_a_prefix_and_unfinished_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            args = SimpleNamespace(out=out, font=['a'], llama=Path('models'), model=suite.QWEN15,
+                                   blender='b', swarm='s', afterfall=None, resume_from='new', verify_only=False)
+            with self.assertRaisesRegex(ValueError, 'invalid resume'):
+                suite.plan(args)
+            args.resume_from = 'exit'
+            with self.assertRaisesRegex(ValueError, 'missing earlier'):
+                suite.plan(args)
+            (out/'qwen').touch()
+            with self.assertRaisesRegex(ValueError, 'unexpected stage'):
+                suite.plan(args)
+            (out/'summary.json').touch()
+            with self.assertRaisesRegex(ValueError, 'completed'):
+                suite.preflight(args)
+
+    def test_missing_attempt_cannot_reuse_an_older_result(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            args = SimpleNamespace(out=out, font=['a'], llama=Path('models'), model=suite.QWEN15,
+                                   blender='b', swarm='s', afterfall=None, resume_from='orrery', verify_only=False)
+            (out/'qwen').mkdir()
+            (out/'qwen-retry2').mkdir()
+            with self.assertRaisesRegex(ValueError, 'unexpected retry'):
+                suite.plan(args)
+
+    def test_failed_prefix_never_starts_a_guest(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            opts = SimpleNamespace(out=out, font=['a'], llama=Path('models'), model=suite.QWEN15, engine='cpu',
+                                   backend='gpu', gpu='device', blender='b', swarm='s', afterfall=None,
+                                   resume_from='orrery', verify_only=False)
+            (out/'qwen').mkdir()
+            with patch.object(suite.subprocess, 'run', return_value=SimpleNamespace(returncode=1)) as run:
+                with self.assertRaisesRegex(SystemExit, '--resume-from qwen'):
+                    suite.collect(opts)
+            run.assert_called_once()
+            self.assertIn('--verify-only', run.call_args.args[0])
+            self.assertFalse((out/'orrery').exists())
 
     def test_rejects_mixed_reports_and_zero_gpu_work(self):
         with tempfile.TemporaryDirectory() as d:
             out = Path(d)
-            args = SimpleNamespace(out=out, model=suite.QWEN15)
+            args = SimpleNamespace(out=out, model=suite.QWEN15, verify_only=True, resume_from=None)
             steps = [('exit', 'test', [], ('a.json', 'b.json'))]
             (out/'exit').mkdir()
             (out/'exit/a.json').write_text(json.dumps(record()))
