@@ -281,6 +281,45 @@ class RunLoopTests(unittest.TestCase):
             (guest, 'NSWindowDidBecomeKeyNotification', RIGHT, 'windowDidBecomeKey:')])
         self.assertFalse(preview.window.events)
 
+    def test_virtual_key_window_activates_before_first_drawable(self):
+        from cf_loop import pump
+        vm, system = self.vm, self.vm.extension
+        vm.abi.functions = set()
+        app = vm.kit.application
+        state = vm.handle(app, 'NSApplication')
+        state.update(running=True, active=False)
+        info = dict(visible=True, keyWindow=True)
+        guest = vm.obj('NSWindow', info)
+        vm.kit.window_order = [0, RIGHT, guest]
+        from guest_errors import EventLoopReady
+        system.drawable_preview = SimpleNamespace(window=None, keyboard=True)
+        calls = []
+
+        def notify(observers, name, sender, *, delegate, action):
+            self.assertTrue(state['active'])
+            calls.append((sender, action))
+            return 0
+
+        vm.kit.post_notification = notify
+        for obj, key, value in ((state, 'running', False), (state, 'hidden', True),
+                                (state, 'activationPolicy', 2), (info, 'visible', False),
+                                (info, 'keyWindow', False), (info, 'miniaturized', True)):
+            old = obj.get(key)
+            obj[key] = value
+            with self.assertRaises(EventLoopReady):
+                pump(vm)
+            self.assertFalse(calls or state['active'])
+            obj[key] = old
+        with self.assertRaises(EventLoopReady):
+            pump(vm)
+        self.assertTrue(state['active'])
+        system.drawable_preview.window = SimpleNamespace(hwnd=1, guest=guest, events=[])
+        state['active'] = False
+        self.assertEqual(pump(vm), 0)
+        self.assertFalse(state['active'] or vm.pools)
+        self.assertEqual(calls, [(app, 'applicationDidBecomeActive:'),
+                                 (guest, 'windowDidBecomeMain:'), (guest, 'windowDidBecomeKey:')])
+
     def test_live_swapchain_keeps_appkit_polling_without_spinning(self):
         from cf_loop import pump
         from guest_errors import EventLoopReady

@@ -201,14 +201,18 @@ def run(vm, ptr):
 
 def activate_window(vm, loop, app, state, preview):
     """Deliver initial focus for a guest key window on its main event loop."""
-    win = preview.window
-    if not win or not getattr(win, 'hwnd', None) or not state.get('running'):
+    if not state.get('running') or state.get('hidden') or state.get('activationPolicy') == 2:
         return False
-    window = getattr(win, 'guest', 0)
-    if not window or window not in vm.objects:
-        return False
-    info = vm.objects[window][1]
-    if not info.get('visible') or not info.get('keyWindow'):
+    # AppKit owns focus. A client can wait for activation before asking for
+    # its first drawable, and the host HWND only exists after that request.
+    win = getattr(preview, 'window', None)
+    attached = getattr(win, 'guest', 0) if getattr(win, 'hwnd', None) else 0
+    for window in (attached, *getattr(vm.kit, 'window_order', ())):
+        if window and window in vm.objects:
+            info = vm.objects[window][1]
+            if info.get('visible') and info.get('keyWindow') and not info.get('miniaturized'):
+                break
+    else:
         return False
     # The presentation thread may differ from the owner. Enter guest code
     # only here. Resume at the event gate after each delegate and observer.
@@ -275,7 +279,7 @@ def pump(vm):
                 return vm.branch(addr, delegate, vm.objc.sel(op), note)
             return vm.branch(vm.event_gate)
     preview = getattr(system, 'drawable_preview', None)
-    if preview and loop.get('activation') != [] and activate_window(vm, loop, app, state, preview):
+    if loop.get('activation') != [] and activate_window(vm, loop, app, state, preview):
         return None
     if ((getattr(system, 'key_events', None) and system.key_events[0][0] <= vm.encoder.presented)
             or (preview and preview.keyboard and preview.window and preview.window.events)):

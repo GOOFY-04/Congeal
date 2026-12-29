@@ -1,6 +1,6 @@
 # ARM64 game engine probes
 
-Both probes run the developers' release binaries through the [Windows launcher](Launcher.md). No game source is rebuilt. The tests use a local RTX 4060 Laptop GPU, the vector engine, an explicit graphics profile, two guest CPUs and the normal serial guest scheduler. A guest thread count is not a count of simultaneous host workers.
+These probes run the developers' release binaries through the [Windows launcher](Launcher.md). No game source is rebuilt. The tests use a local RTX 4060 Laptop GPU, the vector engine, an explicit graphics profile, two guest CPUs and the normal serial guest scheduler. A guest thread count is not a count of simultaneous host workers.
 
 ## Unity IL2CPP
 
@@ -18,6 +18,26 @@ Both probes run the developers' release binaries through the [Windows launcher](
 | Presented frames | 72 |
 
 The test stops at a frame boundary. It does not imply a clean exit or real-time performance. It verifies each frame digest against the captured surface, checks both notices, then checks for the directory chooser rather than relying on the frame count. Frame timing and draw totals vary. The fonts in the example are explicitly selected read-only inputs and remain local.
+
+### BAYSHIFT gameplay
+
+[BAYSHIFT v1.1.0](https://github.com/nearbycoder/bayshift/releases/tag/v1.1.0)
+includes its race assets. The unmodified Unity 6000.7.1f1 player loads the
+ARM64 GameAssembly and completes 959 initializers with zero guest JIT
+mappings. AppKit activates a visible guest key window on the main loop
+even when the game has yet to request a drawable. Waiting for a host
+window here can stall the player's first render timer.
+
+The [race test](../tests/bayshift.py) posts eight Windows key messages
+to a hidden Vulkan window. Enter starts Quick Race, W accelerates and D
+steers. Six readbacks verify the selected menu item, car, lap indicator
+and changes in the race clock, speed digits and track. The player renders
+800 × 600 drawables into a 960 × 540 swapchain. One run recorded 160
+presentations, 12,413 draws, 339 submissions, 11 accepted libraries and
+zero pipeline failures or shader version fallbacks. Presentations 33 to
+160 averaged 16.62 FPS. The entire process took 26.66 s including launch.
+The test ends mid-race. The player reports an FMOD initialization failure
+and runs without audio.
 
 ## Unreal Engine 5
 
@@ -115,6 +135,7 @@ Use only trusted application bundles. Congeal does not sandbox guest programs. C
 | Download | SHA-256 |
 | --- | --- |
 | `PAL3_v0.97_macOS_universal.zip` | `950ec9c8e174ade6492d94d84d9fbbac962857aef69100682e870884ea172405` |
+| `BAYSHIFT-macOS.zip` | `ad51006af8000b1756d635801be87fd760a64f04c0a976eb243511bf9f72d233` |
 | `DirectorsCut-Mac.zip` | `67ad3e77d574b9da3b514a119d76e1ab930e5015d0ae46616be0b327ef6e1f57` |
 
 Extract each application, including its complete Contents directory. The [harness](../tests/engine_games.py) checks the expanded bundle digest before launch. Use a new result directory for every execution. Keep reports, images and logs private. Append `--verify-only` to verify an existing run without executing the guest.
@@ -123,6 +144,7 @@ Extract each application, including its complete Contents directory. The [harnes
 $common = @('--engine', 'target/guest-engine/vectors', '--backend', 'target/release/reverse_molten.dll', '--gpu', '4060')
 $fonts = @('--font', "$env:WINDIR\Fonts\msyh.ttc", '--font', "$env:WINDIR\Fonts\arial.ttf", '--font', "$env:WINDIR\Fonts\arialbd.ttf")
 python -I -B tests/engine_games.py il2cpp --app .\PAL3.app @common @fonts --out target/il2cpp-check
+python -I -B tests/bayshift.py --app .\BAYSHIFT.app @common @fonts --out target/bayshift-race
 python -I -B tests/engine_games.py ue5 --app .\DirectorsCut-Mac-Shipping.app @common --out target/ue5-check
 python -I -B tests/ue_scene.py --app .\DirectorsCut-Mac-Shipping.app @common --out target/ue5-window
 ```
