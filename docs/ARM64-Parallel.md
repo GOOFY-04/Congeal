@@ -425,3 +425,29 @@ allocation counts contribute to the elapsed difference.
 The independent memory checks now include 1,614 interval queries against
 full region snapshots at 1, 4 and 16 KiB page sizes, bringing the total
 to 2,502 independent cases plus 27,173 wheel comparisons.
+
+### Large direct RAM tables
+
+With a 1 KiB guest page, the generic I/O slot check stopped incremental
+insertions at 1,024 sections. The all-RAM dispatch can use a 16-bit
+multipage slot because its TLB entries store the RAM offset, not an
+encoded I/O section. Only direct whole-page RAM sections use the wider
+limit. The generic I/O path, permission checks and TLB invalidation stay
+unchanged. The new test creates 1,610 mappings and checks CPU loads,
+stores, external backing, slot reuse, read-only faults and removal across
+the boundary. The engine passed 2,529 independent cases and 27,173
+comparisons with the wheel.
+
+```powershell
+python -I -B tests/guest_dispatch.py target/guest-engine/vectors --reference $previous --cases maps-1k-1022 maps-1k-1024 maps-1k-1280 maps-1k-1600 --pairs 8 --iterations 524288
+```
+
+With 1,022 to 1,600 live mappings, the measured lifecycle cost dropped
+from 2.96–7.01 million to 29–37 thousand thread cycles per operation.
+All 32 pairs favored the new implementation. The reference here is the
+preceding build with bounded queries. The separate UE5 replay spent
+0.277 s mapping 8,075 external buffers, down from 8.006 s for 8,079.
+Total time was 84.05 s and the menu appeared at 58.53 s. Presentations
+24–49 took 25.047 s, approximately 1 FPS. The replay passed all eight
+image checks and six input events with no pipeline failures. These are
+individual instrumented runs with a cooperative guest scheduler.

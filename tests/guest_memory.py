@@ -416,6 +416,56 @@ def observer_changes(record):
         record('write-exec', [value])
 
 
+def dense_ram(record):
+    """Drive direct RAM across the 1 KiB I/O slot boundary repeatedly."""
+    uc = machine()
+    page = 1024
+    start = 0x200000
+    stride = 2*page
+    addresses = [start+i*stride for i in range(1610)]
+    uc.mem_write(CODE, struct.pack('<II', 0xf9400001, 0xf9000002))
+    storage = (ct.c_uint64*128)()
+    ptr = ct.addressof(storage)
+
+    def probe(slot, expected):
+        vmaddr = addresses[slot]
+        value = expected+3
+        uc.reg_write(reg(0), vmaddr)
+        uc.reg_write(reg(2), value)
+        if run(uc, CODE, 2) or uc.reg_read(reg(1)) != expected:
+            raise RuntimeError('wrong load from large direct RAM table')
+        if struct.unpack('<Q', uc.mem_read(vmaddr, 8))[0] != value:
+            raise RuntimeError('wrong store in large direct RAM table')
+        record('dense-slots', [slot, expected, value])
+
+    for i, addr in enumerate(addresses):
+        uc.mem_map(addr, page, 3)
+        uc.mem_write(addr, struct.pack('<Q', i))
+    for i in (0, 1, 1020, 1021, 1022, 1023, 1024, 1025, 1535, 1609):
+        probe(i, i)
+    for i in (0, 1022, 1023, 1289, 1024, 1609):
+        addr = addresses[i]
+        uc.mem_unmap(addr, page)
+        uc.reg_write(reg(0), addr)
+        if run(uc, CODE) != u.UC_ERR_READ_UNMAPPED:
+            raise RuntimeError('stale read from removed direct RAM slot')
+        storage[0] = i+88
+        uc.mem_map_ptr(addr, page, 3, ptr)
+        probe(i, i+88)
+        if storage[0] != i+91:
+            raise RuntimeError('wrong external mapping under slot pressure')
+        uc.mem_protect(addr, page, 1)
+        if run(uc, CODE+4) != u.UC_ERR_WRITE_PROT:
+            raise RuntimeError('missing read-only fault on high direct slot')
+        uc.mem_unmap(addr, page)
+        uc.mem_map(addr, page, 3)
+        probe(i, 0)
+    for addr in reversed(addresses[990:]):
+        uc.mem_unmap(addr, page)
+    for i in (0, 1, 3, 512, 989):
+        probe(i, (3 if i == 0 else 4 if i == 1 else i))
+
+
 def bounded_regions(record):
     """Compare a snapshot of intersections with a full sorted enumeration."""
     import random
@@ -1125,6 +1175,7 @@ def exercise(local):
                 if not oracle or local:
                     boundary(record if not oracle else check_only, load, kind, dist)
     if local:
+        dense_ram(check_only)
         bounded_regions(check_only)
         private_stack_updates(check_only)
         registered_text(check_only)

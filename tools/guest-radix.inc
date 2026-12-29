@@ -37,6 +37,28 @@ static bool congeal_editable(AddressSpaceDispatch *d)
     return true;
 }
 
+/* The generic phys_section_add packs an I/O section ID into low page
+ * bits. Direct RAM takes the RAM offset branch of tlb_set_page_with_attrs
+ * and never puts this ID into an IOTLB entry. For an all-RAM dispatch we
+ * can use the normal 16-bit multipage slot above that threshold. A mixed
+ * view must use the original topology builder. */
+static uint16_t congeal_add_ram_section(struct uc_struct *uc, PhysPageMap *map,
+                                        MemoryRegionSection *section)
+{
+    if (map->sections_nb < TARGET_PAGE_SIZE)
+        return phys_section_add(uc, map, section);
+
+    assert(section->mr->ram && !section->mr->subpage &&
+           map->sections_nb < UINT16_MAX);
+    if (map->sections_nb == map->sections_nb_alloc) {
+        map->sections_nb_alloc *= 2;
+        map->sections = g_renew(MemoryRegionSection, map->sections,
+                                map->sections_nb_alloc);
+    }
+    map->sections[map->sections_nb] = *section;
+    return map->sections_nb++;
+}
+
 /* Keep PhysPageMap dense. Only move the final multipage section into a
  * vacated slot. Section numbers are private to a dispatch generation.
  * The caller pairs every edit with a full TCG commit, flushing the TLB. */
@@ -46,8 +68,8 @@ bool congeal_ram_section_aarch64(FlatView *fv, MemoryRegionSection *s, int edit)
     struct uc_struct *uc = s->mr->uc;
     if (!d || !d->congeal_editable || d->uc != uc ||
         d->map.sections_nb != fv->nr + 1 ||
-        (edit > 0 && (d->map.sections_nb >= TARGET_PAGE_SIZE ||
-                      d->map.sections_nb >= UINT16_MAX)) ||
+        (edit > 0 && d->map.sections_nb >= UINT16_MAX) ||
+        !s->mr->ram || s->mr->subpage ||
         ((s->offset_within_address_space | int128_getlo(s->size)) & ~TARGET_PAGE_MASK))
         return false;
 
@@ -64,7 +86,7 @@ bool congeal_ram_section_aarch64(FlatView *fv, MemoryRegionSection *s, int edit)
 
     d->mru_section = NULL;
     if (edit > 0) {
-        uint16_t slot = phys_section_add(uc, &d->map, s);
+        uint16_t slot = congeal_add_ram_section(uc, &d->map, s);
         phys_page_set(d, first >> TARGET_PAGE_BITS, pages, slot);
     } else if (!edit) {
         old->readonly = s->readonly;

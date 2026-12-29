@@ -76,7 +76,9 @@ A [separate check](../tests/ue_scene.py) presents to a private Win32 window with
 | Time to frame limit including startup | 271.297 s |
 | Sum of GPU timestamps | 2.890 s |
 
-This run used the serial guest scheduler and no CPU profiler. GPU timing excludes guest translation, host preparation and most window overhead. Frames 24 to 49 took 114.359 seconds, about 0.22 FPS. The guest responds to input but does not yet run at interactive speed. A count of two unhandled view events refers to mouse moves without a content-view method. The local event monitor still receives the moves. The test uses no audio and ends at a frame limit.
+A [later instrumented run with incremental RAM mapping](ARM64-Parallel.md#large-direct-ram-tables) reached the menu at 58.53 s and finished in 84.05 s. The same window checks passed at approximately 1 FPS over presentations 24–49.
+
+The original baseline used the serial guest scheduler and no CPU profiler. GPU timing excludes guest translation, host preparation and most window overhead. Frames 24 to 49 took 114.359 seconds, about 0.22 FPS. The guest responds to input but does not yet run at interactive speed. A count of two unhandled view events refers to mouse moves without a content-view method. The local event monitor still receives the moves. The test uses no audio and ends at a frame limit.
 
 The guest requests a 77 GiB anonymous reservation. The opt-in `--reserve-gib 128` address budget handles non-executable MAP_NORESERVE regions on first touch. Backing pages are charged to the separate mapping budget. Large NSThread stacks have their own address range and retain the total 512 MiB guest thread stack cap. File handles, pipes, local locks and notifications remain guest-local. The bridge cannot validate Apple code signing or run an external macOS utility.
 

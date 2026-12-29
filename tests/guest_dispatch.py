@@ -20,7 +20,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CASES = ('loop', 'direct', 'blr', 'rotate-96', 'stride-64k', 'stub', 'release-nil')
 CASES = (*DEFAULT_CASES, 'text-call', 'text-branch', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf',
-         'maps-32', 'maps-160', 'maps-384', 'maps-768')
+         'maps-32', 'maps-160', 'maps-384', 'maps-768',
+         'maps-1k-1022', 'maps-1k-1024', 'maps-1k-1280', 'maps-1k-1600')
 WARMUPS = 4
 
 
@@ -67,10 +68,11 @@ def mapping_trial(name, count, read):
     from unicorn.arm64_const import UC_CPU_ARM64_MAX
 
     uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
-    uc.ctl_set_page_size(4096)
+    if not name.startswith('maps-1k-'):
+        uc.ctl_set_page_size(4096)
     uc.ctl_set_cpu_model(UC_CPU_ARM64_MAX)
     uc.mem_map(0x10000, 0x4000, 5)
-    live = int(name.split('-')[1])
+    live = int(name.split('-')[-1])
     for j in range(live):
         uc.mem_map(0x1000000 + j*0x600000, 4096, 3)
     buf = ct.create_string_buffer(65536)
