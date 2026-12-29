@@ -459,6 +459,7 @@ class MetalABI:
         self.heaps={}
         self.placements={}
         self.heap_bytes=0
+        self.heap_peak = self.heap_creates = self.shared_heap_creates = 0
         self.texture_bytes = 0
         self.managed_textures = 0
         self.managed_texture_bytes = 0
@@ -591,6 +592,18 @@ class MetalABI:
         if profile == 2002:
             if family not in (2001, 2002):
                 return False
+        elif profile == 7:
+            # Experimental Apple 7 shader selection for ARM-only graphics apps.
+            # Require the Mac graphics checks, BC textures and a compute subgroup
+            # of 32 in addition to the Apple 4 sample and workgroup limits.
+            if not 1001 <= family <= 1007 or not self.supports_bc(device):
+                return False
+            capable = getattr(self.vm.metal.lib, 'rm_device_simd32_compute', None)
+            if not capable:
+                return False
+            capable.argtypes, capable.restype = [P], B
+            if not capable(device):
+                return False
         elif profile not in (1, 4) or not 1001 <= family <= 1000 + profile:
             return False
         api = self.vm.metal.lib
@@ -599,8 +612,8 @@ class MetalABI:
             return False
         query.argtypes, query.restype = [P, U], U
         limits = (512, 512, 1, 16384, 512)
-        if profile in (4, 2002):
-            name = 'rm_device_mac_graphics' if profile == 2002 else 'rm_device_cube_and_quad'
+        if profile in (4, 7, 2002):
+            name = 'rm_device_mac_graphics' if profile in (7, 2002) else 'rm_device_cube_and_quad'
             capability = getattr(api, name, None)
             if not capability:
                 return False
@@ -692,13 +705,22 @@ class MetalABI:
         placement=op.endswith('offset:')
         require(desc['type']==int(placement),'wrong heap allocation mode')
         out=(Q*2)()
+        shared = desc['storageMode'] == 0
         if texture:
+            require(not shared, 'shared heap textures are unsupported')
             self._texture(dev,args[0],out)
         else:
-            require(args[1]==32,'private heap buffer options')
+            require(args[1] & ~0x331 == 0 and args[1] >> 8 <= 2 and
+                    (args[1] >> 4) & 15 == desc['storageMode'] and
+                    args[1] & 15 == desc['cpuCacheMode'], 'heap buffer options')
             vm.metal.checked(self.lib.rm_buffer_requirements(vm.handle(dev,'MTLDevice'),*args[:2],out))
         size,align=out
         require(size>0 and align and not align&(align-1),'invalid heap requirements')
+        if shared:
+            # Guest CPU mappings are page-granular. Round the reservation,
+            # leaving the buffer's reported length and GPU bounds unchanged.
+            align = max(align, self.page_size)
+            size = (size + self.page_size - 1) & -self.page_size
         if placement:
             off=args[1 if texture else 2]
         else:
@@ -1724,16 +1746,24 @@ class MetalABI:
         if kind=='MTLDevice' and op=='newHeapWithDescriptor:':
             self._bind()
             desc=vm.handle(args[0],'MTLHeapDescriptor')
-            require(desc['storageMode']==2 and desc['type'] in (0,1) and not desc['cpuCacheMode']
+            require(desc['storageMode'] in (0, 2) and desc['type'] in (0,1)
+                    and desc['cpuCacheMode'] in ((0, 1) if desc['storageMode'] == 0 else (0,))
                     and desc['hazardTrackingMode'] in (0,1,2),'unsupported Metal heap mode')
             size=desc['size']
-            require(0<size and self.heap_bytes+size<=self.heap_limit,'lab private heap limit')
-            handle=vm.metal.checked(self.lib.rm_private_heap(value,size))
+            require(0<size and self.heap_bytes+size<=self.heap_limit,'Metal heap byte limit')
+            shared = desc['storageMode'] == 0
+            create = getattr(self.lib, 'rm_shared_heap', None) if shared else self.lib.rm_private_heap
+            require(create is not None, 'shared heaps require an updated Vulkan backend')
+            create.argtypes, create.restype = [P, Q], P
+            handle=vm.metal.checked(create(value,size))
             p=vm.obj('MTLHeap',dict(desc,device=receiver,ranges={}))
             self.devices[p]=vm.ref(receiver,1)
             self.heaps[p]=handle
             self.heap_bytes+=size
-            vm.trace.append('Metal private heap %d bytes type %d'%(size,desc['type']))
+            self.heap_creates += 1
+            self.shared_heap_creates += int(shared)
+            self.heap_peak = max(self.heap_peak, self.heap_bytes)
+            vm.trace.append('Metal %s heap %d bytes type %d'%('shared' if shared else 'private',size,desc['type']))
             return p
         if kind=='MTLHeap':
             if op in ('newTextureWithDescriptor:','newTextureWithDescriptor:offset:',
@@ -1758,7 +1788,11 @@ class MetalABI:
             out=(Q*2)()
             self._bind()
             if op.startswith('heapTexture'):self._texture(receiver,args[0],out)
-            else:vm.metal.checked(self.lib.rm_buffer_requirements(value,args[0],args[1],out))
+            else:
+                vm.metal.checked(self.lib.rm_buffer_requirements(value,args[0],args[1],out))
+                if (args[1] >> 4) & 15 == 0:
+                    out[0] = (out[0] + self.page_size - 1) & -self.page_size
+                    out[1] = max(out[1], self.page_size)
             vm.uc.reg_write(UC_ARM64_REG_X1,out[1])
             return out[0]
         if kind == 'MTLDevice' and op in (

@@ -137,6 +137,8 @@ def counters(vm):
         **(dict(simd32Queries=getattr(metal, 'simd32_queries', 0),
                 simd32Accepted=getattr(metal, 'simd32_accepted', 0))
            if getattr(system, 'experimental_family', 0) == 5001 else {}),
+        **(dict(peakMetalHeapBytes=metal.heap_peak, metalHeapCreates=metal.heap_creates,
+                sharedMetalHeapCreates=metal.shared_heap_creates) if getattr(metal, 'heap_creates', 0) else {}),
         mslRequests=len(vm.compilations), mslVersions=versions, fileLibraries=metal.file_libraries,
         dataLibraries=metal.data_libraries,
         dispatchDataBytes=system.dispatch_data.live, peakDispatchDataBytes=system.dispatch_data.peak,
@@ -488,7 +490,7 @@ class Output(bytearray):
 
 
 class Launcher:
-    def __init__(self, program, options, *, observer=None):
+    def __init__(self, program, options, *, observer=None, on_progress=None):
         u, engine = load_engine(options.engine)
         import clocks
         self.program = program
@@ -496,6 +498,8 @@ class Launcher:
         # In-process validation harnesses can observe the normal launch
         # without supplying an alternate loader, resource map or execution loop.
         self.observer = observer
+        self.on_progress = on_progress
+        self.cancelled = False
         self.libcxx = None if options.no_libcxx or not CXX.is_file() else CXX
         self.started = time.monotonic()
         self.deadline = self.started + options.timeout
@@ -701,6 +705,12 @@ class Launcher:
                 def progress():
                     enc = vm.encoder
                     live = sum(not t.exited for t in system.threads.threads.values())
+                    if self.on_progress:
+                        if not self.on_progress(dict(threads=live, frames=enc.presented,
+                                                     draws=enc.completed_draws, dispatches=enc.completed_dispatches,
+                                                     mappedMiB=system.map_live >> 20)):
+                            self.cancelled = True
+                            raise PreviewClosed()
                     pc = vm.uc.reg_read(PC)
                     # Only offsets within an executable guest segment can
                     # be printed. Native addresses never enter diagnostics.
@@ -726,7 +736,7 @@ class Launcher:
             vm.metal_abi.texture_limit = 1 << 30
             vm.metal_abi.texture_handle_limit = options.texture_handles
             vm.metal_abi.buffer_handle_limit = options.buffer_handles
-            vm.metal_abi.heap_limit = 1 << 30
+            vm.metal_abi.heap_limit = getattr(options, 'metal_heap_mib', 1024) << 20
             vm.metal_abi.inherit_linear_storage = options.inherit_linear_storage
             finish_capture = None
             if not parent and getattr(options, 'capture_frames', None):
@@ -811,7 +821,7 @@ class Launcher:
             if preferences and options.export_defaults:
                 record['exportedDefaults'] = guest_defaults.write(
                     options.export_defaults, domain, system.user_defaults)
-            record['closedBy'] = 'host'
+            record['closedBy'] = 'launcher' if self.cancelled else 'host'
             raise
         except Exception as exc:
             if self.stop is None:
@@ -869,8 +879,9 @@ class Launcher:
                 self.report['status'] = 'guest-exited'
             return code
         except PreviewClosed:
-            self.report['status'] = 'window-closed'
-            print('Congeal | Vulkan preview closed by host', file=sys.stderr)
+            self.report['status'] = 'cancelled' if self.cancelled else 'window-closed'
+            print('Congeal |', 'stopped by launcher' if self.cancelled else 'Vulkan preview closed by host',
+                  file=sys.stderr)
             return 0
         except Exception as exc:
             self.report['status'] = 'blocked'
@@ -1145,6 +1156,7 @@ def parser():
             c.add_argument('--timeout', type=int, default=900, help='shared guest execution budget in seconds')
             c.add_argument('--progress', type=int, default=0, metavar='SECONDS',
                            help='print cumulative counters to stderr periodically (0 disables)')
+            c.add_argument('--metal-heap-mib', type=int, default=1024, help='Metal resource heap budget in MiB')
             c.add_argument('--buffer-mib', type=int, default=2048, help='Metal buffer budget in MiB')
             c.add_argument('--map-mib', type=int, default=3072,
                            help='total guest mmap and vm_allocate budget in MiB (default 3072)')
@@ -1164,8 +1176,8 @@ def parser():
                            help='experimental host workers for independent ARM64 slices (default 1, cooperative)')
             c.add_argument('--guest-macos', choices=('13.0', '14.0'), default='13.0',
                            help='version for guest availability checks and NSProcessInfo (default 13.0)')
-            c.add_argument('--experimental-family', type=int, choices=(1, 4, 2002, 5001), default=0,
-                           help='opt in to a partial family after Vulkan checks (Apple 1/4, Mac 2 graphics or Metal 3 '
+            c.add_argument('--experimental-family', type=int, choices=(1, 4, 7, 2002, 5001), default=0,
+                           help='opt in to a partial family after Vulkan checks (Apple 1/4/7, Mac 2 graphics or Metal 3 '
                                 'SIMD32 compute selection only, no BF16 or matrix support)')
             c.add_argument('--experimental-unified-metal', action='store_true',
                            help='expose an emulated Apple Metal device using guest mapped shared buffers')
@@ -1240,7 +1252,7 @@ def parser():
     return p
 
 
-def main(argv=None, *, observer=None):
+def main(argv=None, *, observer=None, on_progress=None):
     args = list(sys.argv[1:] if argv is None else argv)
     split = args.index('--') if '--' in args else len(args)
     p = parser()
@@ -1314,6 +1326,7 @@ def main(argv=None, *, observer=None):
             require(opts.mtk_frames, '--mtk-work-items requires a positive --mtk-frames count')
             require(0 <= opts.mtk_work_items <= 64, 'Metal view work item count must be 0 to 64')
         require(0 <= opts.progress <= 3600, 'progress must be 0 to 3600 seconds')
+        require(1 <= opts.metal_heap_mib <= 6144, 'Metal heap budget must be 1 to 6144 MiB')
         require(1 <= opts.buffer_mib <= 6144, 'buffer budget must be 1 to 6144 MiB')
         require(0 <= opts.compute_cache_size <= 256, 'compute cache size must be 0 to 256')
         require(not opts.experimental_unified_metal or opts.experimental_family == 5001,
@@ -1445,7 +1458,7 @@ def main(argv=None, *, observer=None):
             require(not output.is_symlink() and (not dest.exists() or (
                 dest.is_file() and dest.stat().st_nlink == 1)), 'output file alias')
             dest.parent.mkdir(parents=True, exist_ok=True)
-        return Launcher(program, opts, observer=observer).execute(guest)
+        return Launcher(program, opts, observer=observer, on_progress=on_progress).execute(guest)
     except Exception as exc:
         print('Congeal | ' + diagnostic(exc), file=sys.stderr)
         return 125

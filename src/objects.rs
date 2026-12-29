@@ -48,6 +48,8 @@ pub(crate) struct Context {
     pub instance: rt::Instance,
     name: CString,
     device_type: u32,
+    vendor_id: u32,
+    device_id: u32,
     compute_limits: [u32; 5],
     cube_and_quad: bool,
     bc_textures: bool,
@@ -134,6 +136,8 @@ impl Context {
                 bc_textures: features.texture_compression_bc != 0,
                 simd32_compute,
                 device_type: props.device_type.as_raw() as u32,
+                vendor_id: props.vendor_id,
+                device_id: props.device_id,
                 compute_limits: [
                     props.limits.max_compute_work_group_size[0],
                     props.limits.max_compute_work_group_size[1],
@@ -161,7 +165,7 @@ pub(crate) enum Object {
     Library(rt::Library),
     Function(Box<rt::FunctionDescriptor>),
     Buffer(rt::Buffer, rt::Block),
-    Heap(rt::Block, u64),
+    Heap(rt::Block, u64, bool),
     Texture(rt::Texture, Option<Box<crate::managed::Managed>>),
     Sampler(rt::SamplerState),
     Compute(rt::ComputePipelineState),
@@ -221,6 +225,14 @@ pub unsafe extern "C" fn rm_name(h: H) -> *const c_char {
 #[no_mangle]
 pub unsafe extern "C" fn rm_device_type(h: H) -> u32 {
     ffi(0, || Ok(get(h)?.ctx.device_type))
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_device_vendor_id(h: H) -> u32 {
+    ffi(0, || Ok(get(h)?.ctx.vendor_id))
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_device_product_id(h: H) -> u32 {
+    ffi(0, || Ok(get(h)?.ctx.device_id))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rm_supports_texture_sample_count(h: H, count: u32) -> bool {
@@ -741,24 +753,35 @@ pub unsafe extern "C" fn rm_buffer_requirements(h: H, n: u64, options: u64, out:
 }
 #[no_mangle]
 pub unsafe extern "C" fn rm_private_heap(h: H, len: u64) -> *mut Handle {
+    make_heap(h, len, MemoryClass::Private)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_shared_heap(h: H, len: u64) -> *mut Handle {
+    make_heap(h, len, MemoryClass::Shared)
+}
+unsafe fn make_heap(h: H, len: u64, class: MemoryClass) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
         if len == 0 || len > rt::MAX_BUFFER_LENGTH {
-            return Err("invalid private heap length".into());
+            return Err("invalid heap length".into());
         }
-        let block = h.ctx.dev.take_block(MemoryClass::Private, len).map_err(describe)?;
-        Ok(pack(&h.ctx, Object::Heap(block, len)))
+        let shared = matches!(class, MemoryClass::Shared);
+        let block = h.ctx.dev.take_block(class, len).map_err(describe)?;
+        Ok(pack(&h.ctx, Object::Heap(block, len, shared)))
     })
 }
-fn private_range(h: &Handle) -> Result<(&rt::Block, rt::HeapRange)> {
-    let Object::Heap(block, len) = &h.obj else { return Err("expected private heap".into()) };
+fn heap_range(h: &Handle, texture: bool) -> Result<(&rt::Block, rt::HeapRange)> {
+    let Object::Heap(block, len, shared) = &h.obj else { return Err("expected heap".into()) };
+    if texture && *shared {
+        return Err("texture requires private heap".into());
+    }
     Ok((block, rt::HeapRange { block: block.id, offset: 0, len: *len }))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rm_heap_buffer(h: H, offset: u64, len: u64) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
-        let (block, range) = private_range(h)?;
+        let (block, range) = heap_range(h, false)?;
         let b = h.ctx.dev.new_heap_buffer(range, offset, len).map_err(describe)?;
         Ok(pack(&h.ctx, Object::Buffer(b, block.clone())))
     })
@@ -791,7 +814,7 @@ pub unsafe extern "C" fn rm_heap_texture_with_samples(
 ) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
-        let (block, range) = private_range(h)?;
+        let (block, range) = heap_range(h, true)?;
         let desc = texture_desc(pixel, width, height, usage, 2, levels, layers, kind, samples)?;
         let lease = texture_lease(&h.ctx, desc.pixel_format, desc.usage)?;
         let index = lease.as_ref().map(|l| l.ids[0]);

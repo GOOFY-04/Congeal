@@ -124,7 +124,7 @@ class Darwin:
               'objc_release','objc_autorelease','objc_retainAutoreleasedReturnValue','objc_autoreleaseReturnValue',
               'swift_allocObject','swift_retain','swift_release','swift_retainCount','swift_deallocObject',
               'swift_bridgeObjectRetain','swift_bridgeObjectRelease','swift_unknownObjectRetain',
-              'swift_unknownObjectRelease','getpid','write','read','close','exit','_exit','malloc','free','calloc',
+              'swift_unknownObjectRelease','getpid','write','read','close','exit','_exit','_Exit','malloc','free','calloc',
               'memset','memcpy','memmove','strlen','strcmp','gettimeofday','MTLCreateSystemDefaultDevice',
               '__chkstk_darwin','__stack_chk_fail']
         if self.frameworks:
@@ -898,7 +898,7 @@ class Darwin:
             elif c:
                 self.copy_memory(a,b,c,name=='memset')
             return a
-        no={'getpid':20,'write':4,'read':3,'close':6,'exit':1,'_exit':1,'gettimeofday':116}.get(name)
+        no={'getpid':20,'write':4,'read':3,'close':6,'exit':1,'_exit':1,'_Exit':1,'gettimeofday':116}.get(name)
         if no is not None:
             v,err=self.syscall(no,a,b,c,d,*rest)
             return -1 if err else v

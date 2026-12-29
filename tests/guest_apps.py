@@ -518,6 +518,49 @@ class AppLaunchTests(unittest.TestCase):
         fs.message(defaults, 'floatForKey:', key)
         self.assertEqual(kit._float(), 0.)
 
+    def test_window_number_point_and_below_window(self):
+        from appkit import AppKit
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace, vm.metal_labels = {}, [], [], {}
+        vm.abi = vm.pipeline = None
+        vm.native_resource_type = type(None)
+        kit = vm.kit = AppKit(vm)
+        app = kit.alloc(vm.objc.cls('NSApplication'))
+        cls = vm.objc.cls('NSWindow')
+        a, b = kit.alloc(cls), kit.alloc(cls)
+        for p in (a, b):
+            vm.objects[p][1]['frame'] = (10., 20., 60., 30.)
+            kit.message(p, 'orderFront:')
+
+        def hit(x, y, below=0):
+            kit._doubles = lambda n: (x, y)
+            return kit._class(cls, 'NSWindow', 'windowNumberAtPoint:belowWindowWithWindowNumber:', below)
+        n1, n2 = (kit.message(p, 'windowNumber') for p in (a, b))
+        self.assertNotEqual(n1, n2)
+        self.assertEqual(hit(10, 20), n2)
+        self.assertEqual(hit(15, 33, n2), n1)
+        self.assertFalse(hit(15, 33, n1))
+        self.assertFalse(hit(70, 31))
+        self.assertEqual(kit.message(app, 'windowWithWindowNumber:', n1), a)
+        kit.message(b, 'orderOut:')
+        self.assertEqual(hit(11, 22), n1)
+        kit.message(a, 'close')
+        self.assertFalse(hit(11, 22))
+
+    def test_synthetic_graphics_registry_resources(self):
+        from gpu_registry import iterator, advance, properties, call, BAD_ARGUMENT
+        system = SimpleNamespace(vm=self.vm, iterators=set(), gpu_iterators={}, gpu_ports={})
+        token = iterator(system, 'platform')
+        node = advance(system, token)
+        self.assertTrue(node)
+        self.assertFalse(advance(system, token))
+        self.assertEqual(properties(self.vm, 'platform')['device_type'], b'sgx\0')
+        self.assertEqual(call(system, 'IORegistryEntryGetRegistryEntryID', 0, 0, 0, 0, 0), BAD_ARGUMENT)
+        self.assertEqual(call(system, 'IORegistryEntryCreateCFProperty', 42, 0, 0, 0, 0), 0)
+        self.assertFalse(advance(system, iterator(system, None)))
+        with self.assertRaises(ValueError):
+            advance(system, 0)
+
     def test_ordered_windows_snapshot_survives_closing_and_changing_keys(self):
         from appkit import AppKit
         vm = self.vm

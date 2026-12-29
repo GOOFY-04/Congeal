@@ -626,7 +626,7 @@ class EncoderABI:
 
     def _render_sampler_limit(self):
         extension = getattr(self.vm, 'extension', None)
-        return 32 if getattr(extension, 'experimental_family', 0) == 4 else 16
+        return 32 if getattr(extension, 'experimental_family', 0) in (4, 7) else 16
 
     def _range(self, cmd, state, op, args, compute):
         # On Darwin ARM64 an NSRange occupies two successive integer registers.

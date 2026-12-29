@@ -21,7 +21,8 @@ DIRECTORS = ('3b4f606646c710ea5d33b0f5f1813f2cd478985d76bdf680dbc589036d59f4f2',
 
 
 def command(opts):
-    cmd = arm.options(opts) + ['--guest-cpus', '2', '--experimental-family', '2002',
+    family = '2002' if opts.test == 'il2cpp' else '7'
+    cmd = arm.options(opts) + ['--guest-cpus', '2', '--experimental-family', family,
                                '--capture-frames', str(opts.out/'frames')]
     if opts.test == 'il2cpp':
         for path in opts.font:
@@ -31,7 +32,8 @@ def command(opts):
                 '--capture-at', '3', '--capture-at', '20', '--capture-at', '46', '--capture-at', '72',
                 str(opts.app), '--', '-force-metal', '-screen-width', '960', '-screen-height', '540',
                 '-screen-fullscreen', '0', '-logFile', '-']
-    return [*cmd, '--reserve-gib', '128', '--stop-after-present', '3', '--capture-at', '3',
+    return [*cmd, '--reserve-gib', '128', '--metal-heap-mib', '3072',
+            '--stop-after-present', '3', '--capture-at', '3',
             str(opts.app), '--', '-windowed', '-ResX=960', '-ResY=540', '-NoSplash', '-NoSound',
             '-unattended', '-stdout']
 

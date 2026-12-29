@@ -8,7 +8,7 @@ FUNCTIONS = frozenset('''
     dispatch_data_create_concat dispatch_data_create_subrange
     dispatch_get_global_queue dispatch_retain dispatch_release
     dispatch_source_create dispatch_source_set_event_handler dispatch_activate dispatch_source_get_data
-    dispatch_source_cancel dispatch_source_testcancel
+    dispatch_source_cancel dispatch_source_testcancel notify_register_dispatch notify_cancel notify_is_valid_token
 '''.split())
 LIMIT = 32 << 20
 KIND = 'OS_dispatch_data'
@@ -31,6 +31,8 @@ class DispatchData:
         self.pressure_type = 0
         self.sources = set()
         self.pressure_level = 1
+        self.notifications = {}
+        self.next_notify = 1
 
     def _singleton(self, kind, data):
         ptr = self.vm.obj(kind, data)
@@ -128,6 +130,30 @@ class DispatchData:
                     callbacks.copy_then(state['handler'], callbacks.enqueue_main)
 
     def call(self, name, a, b, c, d, *rest):
+        if name == 'notify_register_dispatch':
+            # Keep registrations process-local. No system events, names
+            # or endpoints from the host are visible inside the guest.
+            if not a or not b or not c or not d or c != self.vm.foundation.main_queue:
+                return 1
+            if len(self.notifications) >= 128:
+                return 1000000
+            topic = self.vm.cstring(a, 4096)
+            if not topic:
+                return 1
+            def register(block):
+                token = self.next_notify
+                self.next_notify += 1
+                self.system.put(b, 'I', token)
+                self.notifications[token] = (topic, block)
+                return 0
+            return self.vm.callbacks.copy_then(d, register)
+        if name == 'notify_is_valid_token':
+            return int(a in self.notifications)
+        if name == 'notify_cancel':
+            if a not in self.notifications:
+                return 2
+            self.vm.callbacks.discard_handlers([self.notifications.pop(a)[1]])
+            return 0
         if name == 'dispatch_source_create':
             require(self.pressure_type and a == self.pressure_type and not b and c and not c & ~7
                     and d and d == self.vm.foundation.main_queue, 'unsupported Dispatch source')

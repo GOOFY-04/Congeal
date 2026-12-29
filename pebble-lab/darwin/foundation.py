@@ -534,6 +534,13 @@ class Foundation:
             from unicorn.arm64_const import UC_ARM64_REG_SP as SP
             data = vm.extension.format(vm.handle(a, 'NSString'), vm.uc.reg_read(SP), objective_c=True)
             return self._new('NSString', data.decode('utf-8'), True)
+        if obj[0] in ('NSData', 'NSMutableData') and op == 'initWithBytes:length:':
+            require(obj[1] is None and b <= 64 << 20 and (a or not b), 'invalid data initializer')
+            data = bytes(vm.uc.mem_read(a, b)) if b else b''
+            obj[1] = data
+            if obj[0] == 'NSMutableData':
+                self.mutable_data[p] = (vm.bytes(data) if b else 0, b)
+            return p
         if obj[0] == 'Class' and obj[1] in ('NSData', 'NSMutableData') and op in (
                 'dataWithBytes:length:', 'dataWithLength:'):
             size = b if op == 'dataWithBytes:length:' else a
@@ -640,7 +647,7 @@ class Foundation:
             if not self.manager:
                 self.manager = self._new('NSFileManager', {})
             return self.manager
-        if obj[:2] == ['Class', 'NSURL'] and op == 'fileURLWithPath:' and vm.extension:
+        if obj[:2] == ['Class', 'NSURL'] and op in ('fileURLWithPath:', 'fileURLWithPath:isDirectory:') and vm.extension:
             return self._new('NSURL', vm.handle(a, 'NSString'), True)
         if (obj[:2] == ['Class', 'NSBundle'] and op in ('bundleWithPath:', 'bundleWithURL:')
                 and getattr(vm.extension, 'process_files', False)):

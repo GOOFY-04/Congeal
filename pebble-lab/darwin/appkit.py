@@ -98,7 +98,7 @@ class AppKit:
         NSProcessInfo NSLock NSBundle NSDictionary NSMutableDictionary NSArray NSMutableArray NSEnumerator NSNumber AVAudioEngine
         NSSet NSMutableSet NSTrackingArea NSAttributedString NSMutableAttributedString
         NSDate NSDateFormatter NSRunLoop NSTimer NSThread NSFileHandle NSAppleEventManager NSRegularExpression NSTextCheckingResult NSEvent NSCursor NSInputManager
-        NSRunningApplication NSScreen NSNotificationCenter NSDistributedNotificationCenter NSWorkspace NSLocale NSAppearance NSView GCController CAMetalLayer NSColor NSColorSpace
+        NSRunningApplication NSScreen NSNotificationCenter NSDistributedNotificationCenter NSWorkspace NSLocale NSAppearance NSView NSValue GCController GCMouse GCKeyboard CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions NSBitmapImageRep NSImage
     """.split())
 
@@ -115,6 +115,7 @@ class AppKit:
         self.owned_dictionaries = set()
         self.focus_stack=[]
         self.window_order=[]
+        self.next_window_number = 1
         self.window_titles=[]
         self.layer_returns = {}
         string_globals = {
@@ -133,6 +134,7 @@ class AppKit:
             '_NSLoadedClasses': 'NSLoadedClasses',
             '_NSLocalizedDescriptionKey': 'NSLocalizedDescription',
             '_NSDeviceSize': 'NSDeviceSize',
+            '_NSDeviceResolution': 'NSDeviceResolution',
             '_NSFontAttributeName': 'NSFont',
             '_NSPasteboardTypeFileURL': 'public.file-url',
             '_NSFilenamesPboardType': 'NSFilenamesPboardType',
@@ -165,11 +167,20 @@ class AppKit:
             name = 'AVCaptureSessionPreset' + preset
             string_globals['_' + name] = name
         for key in ('GCControllerDidConnectNotification', 'GCControllerDidDisconnectNotification',
-                    'NSBundleResourceRequestLowDiskSpaceNotification',
+                    'NSApplicationWillResignActiveNotification', 'NSApplicationWillBecomeActiveNotification',
+                    'NSApplicationDidResignActiveNotification', 'NSApplicationDidBecomeActiveNotification',
+                    'NSWindowDidEnterFullScreenNotification', 'NSWindowDidExitFullScreenNotification',
+                    'NSWindowWillStartLiveResizeNotification', 'NSWindowDidEndLiveResizeNotification',
+                    'NSWindowDidResizeNotification', 'NSWindowDidMoveNotification', 'NSWindowWillMoveNotification',
+                    'NSViewBoundsDidChangeNotification', 'NSViewFrameDidChangeNotification',
+                    'NSWorkspaceActiveSpaceDidChangeNotification', 'NSWorkspaceDidWakeNotification',
+                    'NSWorkspaceScreensDidWakeNotification', 'NSWorkspaceSessionDidBecomeActiveNotification',
+                    'NSWorkspaceSessionDidResignActiveNotification', 'GCMouseDidConnectNotification',
+                    'GCMouseDidDisconnectNotification', 'NSBundleResourceRequestLowDiskSpaceNotification',
                     'NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification',
                     'NSURLIsAliasFileKey', 'NSURLIsReadableKey', 'NSURLIsWritableKey',
                     'NSURLIsHiddenKey', 'NSURLIsSystemImmutableKey', 'NSURLVolumeSupportsCaseSensitiveNamesKey',
-                    'NSURLVolumeURLKey'):
+                    'NSURLVolumeURLKey', 'NSURLContentModificationDateKey'):
             string_globals['_' + key] = key
         imports = set(getattr(getattr(vm, 'image', None), 'binds', {}).values())
         for symbol in ('_NSZeroRect', '_CGRectZero', '_CGSizeZero', '_CGPointZero',
@@ -222,7 +233,9 @@ class AppKit:
             value = dict(running=False, attached=set())
         elif kind == 'NSWindow':
             value = dict(title='', delegate=0, contentView=0, collectionBehavior=0,
+                         windowNumber=self.next_window_number,
                          acceptsMouseMovedEvents=0, firstResponder=0)
+            self.next_window_number += 1
         else:
             value = {}
         self.vm.objects[p][1] = value
@@ -333,12 +346,35 @@ class AppKit:
         return p
 
     def _class(self, p, name, op, a=0):
+        if name == 'NSWindow' and op == 'windowNumberAtPoint:belowWindowWithWindowNumber:':
+            x, y = self._doubles(2)
+            below = not a
+            for window in self.window_order:
+                if window not in self.vm.objects:
+                    continue
+                state = self.vm.objects[window][1]
+                if not below:
+                    below = state['windowNumber'] == a
+                    continue
+                if not state.get('visible') or state.get('miniaturized') or 'frame' not in state:
+                    continue
+                left, bottom, width, height = state['frame']
+                if left <= x < left + width and bottom <= y < bottom + height:
+                    return state['windowNumber']
+            return 0
         if name == 'NSWindow' and op in ('frameRectForContentRect:styleMask:', 'contentRectForFrameRect:styleMask:'):
             return self._return_doubles(*self._doubles(4))
         if name == 'NSWindow' and op in ('allowsAutomaticWindowTabbing', 'setAllowsAutomaticWindowTabbing:'):
             return 0  # This window bridge has no automatic tabs.
         if name == 'NSInputManager' and op == 'currentInputManager':
             return 0  # No active legacy input method or marked text.
+        if name == 'NSEvent' and op in ('addGlobalMonitorForEventsMatchingMask:handler:',
+                                         'addLocalMonitorForEventsMatchingMask:handler:'):
+            # No monitor service. In particular a global monitor must never
+            # observe input to another Windows application.
+            return 0
+        if name == 'NSEvent' and op == 'removeMonitor:' and not a:
+            return 0
         if name == 'NSEvent' and op == 'setMouseCoalescingEnabled:':
             self.mouse_coalescing = bool(a)
             return 0
@@ -380,6 +416,10 @@ class AppKit:
         if name=='NSColor' and op in ('blackColor','clearColor','whiteColor'):
             c=float(op=='whiteColor')
             return self._new(name,(c,c,c,float(op!='clearColor')),True)
+        if name == 'GCMouse' and op == 'mice':
+            return self.vm.autorelease(self.objc.array_taking_ownership([]))
+        if (name, op) in (('GCMouse', 'current'), ('GCKeyboard', 'coalescedKeyboard')):
+            return 0  # Pointer and keyboard events are delivered through AppKit.
         if name == 'GCController':
             if op == 'controllers':
                 return self.vm.autorelease(self.objc.array_taking_ownership([]))
@@ -793,6 +833,9 @@ class AppKit:
                 handles = [self.vm.ref(x, 1) for x in self.window_order
                            if x in self.vm.objects and self.vm.objects[x][1].get('visible')]
                 return self.vm.autorelease(self.objc.array_taking_ownership(handles))
+            if op == 'windowWithWindowNumber:':
+                return next((w for w in self.window_order if w in self.vm.objects
+                             and self.vm.objects[w][1]['windowNumber'] == a), 0)
             if op == 'keyWindow':
                 return next((ptr for ptr, (k, state, *_) in self.vm.objects.items()
                              if isinstance(state, dict) and state.get('keyWindow') and
@@ -850,6 +893,31 @@ class AppKit:
                 return 1
             if op in v:return v[op]
         if kind=='NSImage':
+            if op in ('initWithContentsOfFile:', 'initWithContentsOfURL:', 'initWithData:'):
+                import io
+                system = self.vm.extension
+                if op == 'initWithData:':
+                    raw = self.vm.handle(a, 'NSData') if a else None
+                else:
+                    location = self.vm.handle(a, 'NSURL' if op.endswith('URL:') else 'NSString') if a else ''
+                    path = posixpath.normpath(posixpath.join(system.cwd, location))
+                    item = system.readonly.get(path)
+                    raw = item.read_bytes() if item and item.stat().st_size <= 16 << 20 else system.files.get(path)
+                if raw and len(raw) <= 16 << 20:
+                    try:
+                        from PIL import Image
+                        with Image.open(io.BytesIO(raw), formats=('PNG', 'JPEG', 'TIFF', 'BMP')) as image:
+                            if 0 < image.width * image.height <= 4 << 20:
+                                v.update(size=image.size, reps=[], stride=image.width*4,
+                                         bitmap=image.convert('RGBA').tobytes())
+                                return p
+                    except (ImportError, OSError, ValueError, SyntaxError):
+                        pass
+                self.vm.ref(p, -1)
+                return 0
+            if op=='setSize:':
+                v['size'] = self._doubles(2)
+                return 0
             if op=='initWithSize:':
                 v.update(size=self._doubles(2),reps=[])
                 return p
@@ -866,7 +934,10 @@ class AppKit:
                 return 0
         if kind=='NSCursor' and op=='initWithImage:hotSpot:':
             point=self._doubles(2)
-            require(a and all(math.isfinite(x) for x in point),'invalid cursor image or hotspot')
+            if not a:
+                self.vm.ref(p, -1)
+                return 0
+            require(all(math.isfinite(x) for x in point),'invalid cursor hotspot')
             self._set_object(v,'image',a,'NSImage')
             v['hotSpot']=point
             return p
@@ -897,10 +968,15 @@ class AppKit:
         if kind=='NSRunningApplication' and op=='activateWithOptions:':
             self.vm.objects[self.application][1]['active']=True
             return 1
+        if kind == 'NSValue' and op == 'sizeValue':
+            require(isinstance(v, tuple) and len(v) == 2, 'expected NSSize')
+            return self._return_doubles(*v)
         if kind=='NSScreen':
             if op == 'deviceDescription':
                 return self._dictionary({'NSScreenNumber': self._new('NSNumber', 1, True),
                                          'NSDeviceIsScreen': self.nsstring('YES', True),
+                                         'NSDeviceResolution': self._new('NSValue', (72., 72.), True),
+                                         'NSDeviceSize': self._new('NSValue', tuple(v['frame'][2:]), True),
                                          'NSDeviceBitsPerSample': self._new('NSNumber', 8, True)}, True)
             if op in ('maximumPotentialExtendedDynamicRangeColorComponentValue',
                       'maximumExtendedDynamicRangeColorComponentValue',
@@ -1191,6 +1267,18 @@ class AppKit:
                 return int(bool(part) and (v.startswith(part) if op == 'hasPrefix:' else v.endswith(part)))
             if op == 'substringWithRange:':
                 return self.nsstring(_nsrange(v, a, b), True)
+            if op == 'getCString:maxLength:encoding:':
+                encoding = STRING_ENCODINGS.get(c)
+                if not a or not b or not encoding:
+                    return 0
+                try:
+                    data = v.encode(encoding)
+                except UnicodeError:
+                    return 0
+                if len(data) >= b:
+                    return 0
+                self.vm.uc.mem_write(a, data+bytes(1))
+                return 1
             if op == 'dataUsingEncoding:':
                 encoding = STRING_ENCODINGS.get(a & 0xffffffff)
                 require(encoding, 'unsupported NSString encoding')
@@ -1218,6 +1306,9 @@ class AppKit:
                 except UnicodeDecodeError:
                     self.vm.ref(p, -1)
                     return 0
+                return p
+            if op == 'initWithString:':
+                self.vm.objects[p][1] = self.string(a)
                 return p
             if op == 'initWithUTF8String:':
                 self.vm.objects[p][1] = self.vm.text(a,4<<20)
@@ -1352,6 +1443,16 @@ class AppKit:
         if kind == 'NSArray' and op == 'sortedArrayUsingComparator:' and len(v) <= 1:
             # There is no pair to compare in a single-device list.
             return self.vm.autorelease(self.objc.array_taking_ownership([self.vm.ref(x, 1) for x in v]))
+        if kind == 'NSArray' and op in ('containsObject:', 'indexOfObject:', 'indexOfObjectIdenticalTo:'):
+            def matches(item):
+                if item == a:
+                    return True
+                if op == 'indexOfObjectIdenticalTo:':
+                    return False
+                left, right = self.vm.objects.get(item), self.vm.objects.get(a)
+                return left and right and left[0] in ('NSString', 'NSNumber', 'NSURL') and left[:2] == right[:2]
+            found = next((i for i, item in enumerate(v) if matches(item)), NS_NOT_FOUND)
+            return int(found != NS_NOT_FOUND) if op == 'containsObject:' else found
         if kind == 'NSArray' and op == 'componentsJoinedByString:':
             separator = self.string(a)
             parts = [self.string(item) for item in v]
@@ -1451,6 +1552,8 @@ class AppKit:
         if kind == 'NSAppearance' and op == 'name':
             return self.nsstring(v, True)
         if kind == 'NSWindow':
+            if op == 'windowNumber':
+                return v['windowNumber']
             if op == 'setRepresentedFilename:':
                 v['representedFilename'] = self.string(a) if a else ''
                 return 0

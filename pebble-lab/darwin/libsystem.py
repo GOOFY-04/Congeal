@@ -22,6 +22,7 @@ import local_streams
 import dyld_images
 import directories
 import corefoundation
+import gpu_registry
 from memory_file import (MemoryFile, open_memory, file_data, change_name, remove_name,
                          MODES, MAX_SIZE, CLOEXEC, APPEND)
 from unicorn.arm64_const import (
@@ -183,7 +184,9 @@ class LibSystem:
         AudioOutputUnitStop AudioUnitUninitialize AudioOutputUnitStart AudioUnitInitialize
         AudioHardwareAddPropertyListener AudioHardwareRemovePropertyListener AudioHardwareGetProperty AudioHardwareGetPropertyInfo
         AudioObjectAddPropertyListener AudioObjectRemovePropertyListener AudioObjectGetPropertyData AudioObjectGetPropertyDataSize
-        IORegistryEntryFromPath IORegistryEntryCreateCFProperty IOMasterPort IOServiceGetMatchingService IORegistryEntryIDMatching
+        IORegistryEntryGetChildIterator IORegistryEntryCreateCFProperties IORegistryEntryGetRegistryEntryID
+        KextManagerCreateURLForBundleIdentifier KextManagerCopyLoadedKextInfo
+        IORegistryEntrySearchCFProperty IORegistryEntryFromPath IORegistryEntryCreateCFProperty IOMasterPort IOMainPort IOServiceGetMatchingService IORegistryEntryIDMatching
         dispatch_time dispatch_walltime dispatch_semaphore_create dispatch_semaphore_signal dispatch_semaphore_wait
     """.split()
         )
@@ -265,6 +268,8 @@ class LibSystem:
         self.large_read_bytes = 0
         self.map_live = self.map_peak = 0
         self.iterators = set()
+        self.gpu_iterators = {}
+        self.gpu_ports = {}
         self.handles = {}
         self.zones = {}
         self.zone_allocations = {}
@@ -1066,13 +1071,13 @@ class LibSystem:
             return 0
         if name == 'dlclose':
             return 0 if self.handles.pop(a, None) else -1
-        # There is no Darwin IORegistry or Apple performance counter provider
-        # on Windows. Allow the caller to enumerate the empty result.
+        if name in gpu_registry.FUNCTIONS or name == 'IORegistryEntryCreateCFProperty':
+            return gpu_registry.call(self, name, a, b, c, d, e)
         if name == 'IOServiceMatching':
             match = vm.obj('NSDictionary', dict(IOProviderClass=vm.obj('NSString', text(a))))
             self.owned_dicts.add(match)
             return match
-        if name == 'IOMasterPort':
+        if name in ('IOMasterPort', 'IOMainPort'):
             self.put(b, 'I', 0)
             return 0
         if name == 'IORegistryEntryIDMatching':
@@ -1085,23 +1090,28 @@ class LibSystem:
         if name.startswith(('AudioHardware', 'AudioObject')):
             # kAudioHardwareNotRunningError ('stop') when the HAL is unavailable.
             return 0x73746f70
-        if name in ('IORegistryEntryFromPath', 'IORegistryEntryCreateCFProperty', 'IODisplayCreateInfoDictionary'):
+        if name == 'KextManagerCopyLoadedKextInfo':
+            return vm.obj('NSDictionary', {})  # No macOS kernel extensions are loaded.
+        if name in ('IORegistryEntryFromPath', 'IODisplayCreateInfoDictionary', 'KextManagerCreateURLForBundleIdentifier'):
             return 0  # No host registry is exposed.
         if name == 'IOServiceGetMatchingService':
             vm.handle(b, 'NSDictionary')
             vm.ref(b, -1)
             return 0
         if name == 'IOServiceGetMatchingServices':
-            vm.handle(b, 'NSDictionary')
+            match = vm.handle(b, 'NSDictionary')
+            provider = match.get('IOProviderClass')
+            gpu = (getattr(self, 'experimental_family', 0) == 7 and provider
+                   and vm.handle(provider, 'NSString') == 'AppleARMIODevice')
             vm.ref(b, -1)
-            token = next(i for i in range(1, 4096) if i not in self.iterators)
-            self.iterators.add(token)
-            self.put(c, 'I', token)
+            self.put(c, 'I', gpu_registry.iterator(self, 'platform' if gpu else None))
             return 0
         if name == 'IOIteratorNext':
-            require(a in self.iterators, 'invalid iterator')
-            return 0
+            return gpu_registry.advance(self, a)
         if name == 'IOObjectRelease':
+            if self.gpu_ports.pop(a, None):
+                return 0
+            self.gpu_iterators.pop(a, None)
             if a not in self.iterators:
                 return 0xe00002c2  # kIOReturnBadArgument
             self.iterators.remove(a)
@@ -1162,6 +1172,8 @@ class LibSystem:
                 'hw.optional.arm64': 1,
                 'hw.optional.neon': 1,
             }
+            if key == 'hw.targettype' and getattr(self, 'experimental_family', 0) == 7:
+                props[key] = vm.adapter_name or 'Congeal'
             value = props.get(key)
             if value is None:
                 return self.fail(2)

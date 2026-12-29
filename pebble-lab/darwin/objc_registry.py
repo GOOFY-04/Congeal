@@ -66,7 +66,7 @@ class ObjCRegistry:
         NSRunLoop NSTimer NSThread NSFileHandle NSAppleEventManager NSDateFormatter NSRegularExpression NSTextCheckingResult
         AVAudioOutputNode AVAudioMixerNode AVAudioFormat AVAudioSourceNode
         NSJSONSerialization NSEvent NSCursor NSInputManager NSNull
-        NSRunningApplication NSScreen NSWorkspace NSLocale NSAppearance NSView GCController NSNotificationCenter NSDistributedNotificationCenter CAMetalLayer NSColor NSColorSpace
+        NSRunningApplication NSScreen NSWorkspace NSLocale NSAppearance NSView GCController GCMouse GCKeyboard NSNotificationCenter NSDistributedNotificationCenter CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions MTLComputePipelineDescriptor MTLHeapDescriptor NSBitmapImageRep NSImage
         MTLStageInputOutputDescriptor MTLFunctionConstantValues MTLFunctionConstant MTLFunctionDescriptor
         MTLIntersectionFunctionDescriptor
@@ -457,6 +457,10 @@ class ObjCRegistry:
             return int(name in ('alloc', 'allocWithZone:', 'new', TEX_2D, TEX_CUBE))
         if kind and self.inherits(kind, 'NSWindow') and name == 'setTabbingMode:':
             return 1
+        if kind == 'Class' and value == 'GCMouse':
+            return int(name in ('class', 'mice', 'current'))
+        if kind == 'Class' and value == 'GCKeyboard':
+            return int(name in ('class', 'coalescedKeyboard'))
         if kind == 'Class' and value == 'GCController':
             return int(name in ('class', 'controllers', 'current', 'setShouldMonitorBackgroundEvents:',
                                 'shouldMonitorBackgroundEvents'))

@@ -7,7 +7,7 @@ import run_sources
 from image import require
 
 FUNCTIONS = cf_loop.FUNCTIONS | run_sources.FUNCTIONS | set("""
-IOPSCopyPowerSourcesInfo IOPSCopyPowerSourcesList IOPSGetPowerSourceDescription
+nw_path_monitor_create IOPSCopyPowerSourcesInfo IOPSCopyPowerSourcesList IOPSGetPowerSourceDescription
 SecStaticCodeCreateWithPath UpdateSystemActivity IORegisterForSystemPower IONotificationPortGetRunLoopSource CFRunLoopAddSource CFRunLoopRemoveSource
 CFURLEnumeratorCreateForMountedVolumes CFURLEnumeratorGetNextURL CFURLCopyResourcePropertyForKey
 CFURLCopyFileSystemPath CFURLGetFileSystemRepresentation CFURLCreateWithFileSystemPath
@@ -17,7 +17,7 @@ LSSharedFileListCreate LSSharedFileListCopySnapshot CFBooleanGetValue CFLocaleCo
 TISCopyCurrentASCIICapableKeyboardLayoutInputSource TISCopyCurrentKeyboardLayoutInputSource TISGetInputSourceProperty LMGetKbdType UCKeyTranslate
 CTFontManagerCopyAvailableFontFamilyNames CTFontDescriptorCreateWithAttributes
 CTFontCreateWithFontDescriptor CTFontDescriptorCopyAttribute CTFontCreateWithName CTFontCopyAttribute
-CFRunLoopGetCurrent CFRunLoopGetMain CFRunLoopRun CFRunLoopRunInMode CFRunLoopStop CFRunLoopWakeUp
+CFRunLoopCopyCurrentMode CFRunLoopGetCurrent CFRunLoopGetMain CFRunLoopRun CFRunLoopRunInMode CFRunLoopStop CFRunLoopWakeUp
 CFNotificationCenterGetDistributedCenter CFNotificationCenterAddObserver CFNotificationCenterRemoveObserver
 IONotificationPortCreate IOPMAssertionCreateWithDescription IOPMAssertionRelease
 IOHIDManagerCreate IOHIDManagerOpen IOHIDManagerClose IOHIDManagerSetDeviceMatching
@@ -25,7 +25,7 @@ IOHIDManagerSetDeviceMatchingMultiple IOHIDManagerCopyDevices IOHIDManagerSchedu
 IOHIDManagerUnscheduleFromRunLoop IOHIDManagerRegisterDeviceMatchingCallback IOHIDManagerRegisterDeviceRemovalCallback
 CFSetGetCount CFSetGetValues CFNumberCreate CFNumberGetValue
 CFGetTypeID CFArrayGetTypeID CFDictionaryGetTypeID CFNumberGetTypeID CFStringGetTypeID CFDataGetTypeID CFEqual
-CFDictionaryAddValue CFDictionaryContainsKey CFStringGetSystemEncoding CFDictionaryCreate CFDictionaryCreateMutableCopy
+CFDictionaryApplyFunction CFDictionaryGetCount CFDictionaryAddValue CFDictionaryContainsKey CFStringGetSystemEncoding CFDictionaryCreate CFDictionaryCreateMutableCopy
 CFArrayCreate CFArrayCreateMutable CFArrayAppendValue CFArrayRemoveValueAtIndex
 CFStringCompare CFStringHasPrefix CFStringHasSuffix CFStringCreateWithCharacters CFStringCreateWithBytes
 CFStringCreateWithCString CFStringCreateWithCStringNoCopy CFStringGetCString
@@ -69,7 +69,10 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return 40  # ANSI
     if name == 'UCKeyTranslate':
         from unicorn.arm64_const import UC_ARM64_REG_SP as SP
-        if not getattr(system, 'us_layout', 0) or a != vm.foundation._data_ptr(system.us_layout):
+        # Some clients cache an immutable copy of the layout bytes.
+        if not getattr(system, 'us_layout', 0) or not a or (
+                a != vm.foundation._data_ptr(system.us_layout)
+                and bytes(vm.uc.mem_read(a, 8)) != vm.handle(system.us_layout, 'NSData')):
             return -50
         length, output = struct.unpack('<QQ', vm.uc.mem_read(vm.uc.reg_read(SP), 16))
         if not length or not output or not h or c > 3:
@@ -116,6 +119,12 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return 0xe00002c2  # kIOReturnBadArgument
     if name == 'IONotificationPortCreate':
         return 0  # No Darwin Mach notification service in the guest.
+    if name == 'CFRunLoopCopyCurrentMode':
+        state = vm.handle(a, 'NSRunLoop')
+        mode = state.get('mode')
+        if not mode and ('callback' in state or 'returnAddress' in state):
+            mode = run_sources.DEFAULT
+        return vm.kit.nsstring(mode) if mode else 0
     if name in ('CFRunLoopGetCurrent', 'CFRunLoopGetMain'):
         return cf_loop.current(system, name == 'CFRunLoopGetMain')
     if name in run_sources.FUNCTIONS or name in ('CFRunLoopAddSource', 'CFRunLoopRemoveSource'):
@@ -135,8 +144,11 @@ def call(system, name, a, b, c, d, e, f, g, h):
             ready = run_sources.pending(vm, state, mode)
             if ready:
                 source, pc, context = ready
+                previous = state.get('mode')
+                state['mode'] = mode
 
                 def handled():
+                    state['mode'] = previous
                     vm.ref(source, -1)
                     return 4  # kCFRunLoopRunHandledSource
                 return run_sources.invoke(vm, pc, (context,), handled)
@@ -165,6 +177,10 @@ def call(system, name, a, b, c, d, e, f, g, h):
         # Refresh only the guest idle clock. Do not alter Windows power policy.
         import time
         system.last_system_activity = time.monotonic()
+        return 0
+    if name == 'nw_path_monitor_create':
+        # Only guest-local sockets exist. No network interface monitor is
+        # available, and no Windows connectivity information is exported.
         return 0
     if name == 'IOPSCopyPowerSourcesInfo':
         return vm.obj('PowerSourcesInfo', ())
@@ -433,6 +449,31 @@ def call(system, name, a, b, c, d, e, f, g, h):
         if not c:
             system.pointer_dicts.add(result)
         return result
+    if name == 'CFDictionaryGetCount':
+        return len(vm.handle(a, 'NSDictionary'))
+    if name == 'CFDictionaryApplyFunction':
+        obj = vm.handle(a, 'NSDictionary')
+        require(b and len(obj) <= 65536, 'invalid dictionary callback')
+        items = iter(tuple(obj.items()))
+        guarded = []
+        vm.ref(a, 1)
+
+        def apply_next():
+            while guarded:
+                vm.ref(guarded.pop(), -1)
+            item = next(items, None)
+            if item is None:
+                vm.ref(a, -1)
+                return 0
+            key, value = item
+            if a not in system.pointer_dicts:
+                key = vm.kit.nsstring(key)
+                guarded.append(key)
+                if isinstance(value, str):
+                    value = vm.kit.nsstring(value)
+                    guarded.append(value)
+            return run_sources.invoke(vm, b, (key, value, c), apply_next)
+        return apply_next()
     if name.startswith('CFDictionary'):
         obj = vm.handle(a, 'NSDictionary')
         key = b if a in system.pointer_dicts else vm.handle(b, 'NSString')

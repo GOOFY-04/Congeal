@@ -19,6 +19,7 @@ class CoreGraphics:
                            'CVDisplayLinkSetCurrentCGDisplay', 'CVDisplayLinkSetOutputCallback',
                            'CVDisplayLinkStart', 'CVDisplayLinkStop', 'CVDisplayLinkIsRunning',
                            'CVDisplayLinkRetain', 'CVDisplayLinkRelease', 'lab_display_tick',
+                           'NSUnionRect', 'NSIntersectionRect', 'NSIntersectsRect', 'NSIsEmptyRect',
                            'CGAssociateMouseAndMouseCursorPosition', 'NSEqualRects', 'NSPointInRect', 'NSMouseInRect',
                            'CGDisplayRegisterReconfigurationCallback', 'CGDisplayRemoveReconfigurationCallback',
                            'CGEventSourceCreate', 'CGEventSourceSetLocalEventsSuppressionInterval',
@@ -47,6 +48,25 @@ class CoreGraphics:
         if name.startswith('CVDisplayLink') or name == 'lab_display_tick':
             from display_link import call
             return call(vm, name, a, b, c)
+        if name == 'NSIsEmptyRect':
+            _, _, w, h = vm.kit._doubles(4)
+            return int(w <= 0 or h <= 0)
+        if name in ('NSUnionRect', 'NSIntersectionRect', 'NSIntersectsRect'):
+            x, y, w, h, u, v, s, t = vm.kit._doubles(8)
+            dest = vm.kit._return_doubles
+            if name == 'NSUnionRect':
+                if w <= 0 or h <= 0:
+                    return dest(u, v, s, t) if s > 0 and t > 0 else dest(0., 0., 0., 0.)
+                if s <= 0 or t <= 0:
+                    return dest(x, y, w, h)
+                l, btm = min(x, u), min(y, v)
+                return dest(l, btm, max(x+w, u+s)-l, max(y+h, v+t)-btm)
+            l, btm = max(x, u), max(y, v)
+            width, height = min(x+w, u+s)-l, min(y+h, v+t)-btm
+            hit = width > 0 and height > 0
+            if name == 'NSIntersectsRect':
+                return int(hit)
+            return dest(l, btm, width, height) if hit else dest(0., 0., 0., 0.)
         if name == 'NSEqualRects':
             values = vm.kit._doubles(8)
             return int(values[:4] == values[4:])

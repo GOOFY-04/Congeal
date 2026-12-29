@@ -1,6 +1,6 @@
 # ARM64 game engine probes
 
-Both probes run the developers' release binaries through the [Windows launcher](Launcher.md). No game source is rebuilt. The tests use a local RTX 4060 Laptop GPU, the vector engine, an explicit Mac graphics profile, two guest CPUs and the normal serial guest scheduler. A guest thread count is not a count of simultaneous host workers.
+Both probes run the developers' release binaries through the [Windows launcher](Launcher.md). No game source is rebuilt. The tests use a local RTX 4060 Laptop GPU, the vector engine, an explicit graphics profile, two guest CPUs and the normal serial guest scheduler. A guest thread count is not a count of simultaneous host workers.
 
 ## Unity IL2CPP
 
@@ -21,9 +21,17 @@ The test stops at a frame boundary. It does not imply a clean exit or real-time 
 
 ## Unreal Engine 5
 
-[Director's Cut v1.0.0](https://github.com/jamieweavis/directors-cut/releases/tag/v1.0.0) ships a thin ARM64 application with a 5.9.0 bundle version. The launcher loads six libraries, runs all 12,706 initializers, enters the real game thread and reaches engine pre-initialization, package discovery and localization. The UE5 probe is incomplete. The harness returns status 2 for a game-thread-only result and does not count this as playable or rendered.
+[Director's Cut v1.0.0](https://github.com/jamieweavis/directors-cut/releases/tag/v1.0.0) ships a thin ARM64 application with a 5.9.0 bundle version. The launcher loads six libraries, runs all 12,706 initializers, enters the real game thread and reaches engine pre-initialization, package discovery and localization. The Apple 7 experiment also reaches Metal device initialization and resource creation. A local run allocated two shared heaps and one private heap with a 1,536 MiB combined peak and reached initialization of the default 3D textures. There were no validated frame presentations. The UE5 probe is incomplete. The harness returns status 2 for a game-thread-only result and does not count this as playable or rendered.
 
 The guest requests a 77 GiB anonymous reservation. The opt-in `--reserve-gib 128` address budget handles non-executable MAP_NORESERVE regions on first touch. Backing pages are charged to the separate mapping budget. Large NSThread stacks have their own address range and retain the total 512 MiB guest thread stack cap. File handles, pipes, local locks and notifications remain guest-local. The bridge cannot validate Apple code signing or run an external macOS utility.
+
+### Metal resource initialization
+
+The UE5 probe selects `--experimental-family 7`. The launcher checks BC formats, Mac graphics features, a SIMD width of 32, sample counts and workgroup limits before this shader-selection profile can return true. Full Apple GPU feature parity and conformance have not been established. A small guest-local IOKit registry provides the selected Vulkan device's vendor and product numbers and the same synthetic ID as the Metal bridge. No macOS kernel extensions or host system registry are visible.
+
+Shared buffer heaps use one mapped Vulkan allocation with distinct guest views. Automatic placement finds gaps. Explicit placement allows aliases. Reservations cover whole guest pages so the last page never exposes adjacent buffers. Textures on shared heaps are unsupported. The `--metal-heap-mib` limit defaults to 1,024 MiB and the UE5 probe uses 3,072 MiB. This is separate from the guest address reservation and the Metal buffer budget. The report records heap creations, shared heap count and peak live bytes.
+
+Run the direct selector check with `python -I -B tests/shared_heap.py --guest Example.app --backend target/release/reverse_molten.dll` using a trusted, compatible ARM64 probe. It checks overlapping mappings, out-of-range and unaligned placements, lifetime, automatic placement and reuse.
 
 ## Run the checks
 
