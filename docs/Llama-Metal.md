@@ -438,3 +438,18 @@ Add `--require-batching` to the placement commands above with the vector engine.
 | 1.5B | 34,127 / 34,344 | 161,271 | 34,343 | 17,913 | 23,743 |
 
 These counts describe Objective-C messages. The guest still issues the same Metal commands and the backend executes the same kernel launches.
+
+### Throughput after compute batching
+
+We repeated the placement test with `--require-batching` on an RTX 4060 Laptop GPU after the Unity tour ended, with warm shader caches and Vulkan validation disabled. The first pair ran CPU-cached memory first. The second pair reversed the order. Each column reports tokens per second. Each run averages three timed samples. The last column compares mean generation rates across the two pairs.
+
+| Qwen2.5 Q4_K_M | Memory | pp32 run 1 | pp32 run 2 | tg16 run 1 | tg16 run 2 | Mean tg16 | Change |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.5B | CPU-cached | 79.33 | 83.55 | 6.21 | 6.07 | 6.14 | baseline |
+| 0.5B | GPU-local | 174.10 | 126.57 | 7.85 | 6.54 | 7.20 | +17.2% |
+| 1.5B | CPU-cached | 51.22 | 48.92 | 3.56 | 3.52 | 3.54 | baseline |
+| 1.5B | GPU-local | 115.94 | 106.62 | 6.27 | 6.25 | 6.26 | +76.8% |
+
+The bridge batched compute messages under both policies, so these differences measure the effect of memory placement in this configuration. The earlier validation runs had different host load. These short runs show considerable variation, particularly for the smaller model.
+
+All four pairs reproduced the original SIMD32 probability files byte for byte, with the same kernel order and dispatch counts. This connects the faster runs to the [Windows Vulkan comparison](#windows-cpu-and-vulkan-controls). The separate 1.5B CPU distance check still exceeds its limit.
