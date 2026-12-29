@@ -19,7 +19,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CASES = ('loop', 'direct', 'blr', 'rotate-96', 'stride-64k', 'stub', 'release-nil')
-CASES = (*DEFAULT_CASES, 'rmw-32', 'rmw-64', 'rmw-exclusive', 'snprintf', 'pair-32', 'pair-64', 'pair-stack', 'text-call', 'text-branch', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf',
+CASES = (*DEFAULT_CASES, 'rmw-32', 'rmw-64', 'rmw-exclusive', 'snprintf', 'pair-32', 'pair-64', 'pair-stack', 'text-call', 'text-branch',
+         'text-blr', 'text-rotate', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf',
          'maps-32', 'maps-160', 'maps-384', 'maps-768',
          'maps-1k-1022', 'maps-1k-1024', 'maps-1k-1280', 'maps-1k-1600')
 WARMUPS = 4
@@ -188,19 +189,28 @@ def trial(name, count, read):
         regs += [(X0+22, vm.stubs['_cosf']), (X0+23, count)]
         vm.code(640, 0x1E2703E0, 0xD63F02C0, 0xF10006F7, 0x54FFFFA1, 0xD65F0300)
         calls, expected = count, 0
-    elif name in ('text-call', 'text-branch'):
+    elif name in ('text-call', 'text-branch', 'text-blr', 'text-rotate'):
         # Call or jump to a different page of the same immutable RX region.
         from slice_clock import link_text
         uc.mem_map(base, 65536, 5)
         entry = base
-        call = name == 'text-call'
-        forward = 0x94001000 if call else 0x14001000
+        call = name != 'text-branch'
+        forward = {'text-blr': 0xD63F0060, 'text-rotate': 0xD63F0060,
+                   'text-call': 0x94001000, 'text-branch': 0x14001000}[name]
         back = 0xD65F03C0 if call else 0x17FFF000
         uc.mem_write(base, struct.pack('<4I', forward, 0xF10006F7, 0x54FFFFC1, 0xD65F0300))
         uc.mem_write(base+16384, struct.pack('<2I', 0x91000400, back))
-        link_text(uc, [(base, 65536)])
-        regs += [(X0+23, count)]
+        regs += [(X0+3, base+16384), (X0+23, count)]
         calls, expected = count, count
+        if name == 'text-rotate':
+            # BLR alternates two functions. Each returns to the same caller.
+            # Toggle the difference bit with EOR x3, x3, x4 before the call.
+            uc.mem_write(base, struct.pack('<5I', 0xCA040063, forward, 0xF10006F7,
+                                            0x54FFFFA1, 0xD65F0300))
+            uc.mem_write(base+24576, struct.pack('<2I', 0x91000C00, back))
+            regs += [(X0+4, 8192)]
+            expected = 2*count + count % 2
+        link_text(uc, [(base, 65536)])
     elif name in ('pages-32', 'pages-512', 'pages-2048'):
         # Touch the first 64-bit word of every 1 KiB page in a power-of-two
         # working set. Check both the running sum and actual writes.

@@ -1052,6 +1052,84 @@ def registered_text(record):
             raise RuntimeError('accepted external memory for linking')
 
 
+def indirect_text(record):
+    """Use the same BLR and RET for distinct callees before and after a change."""
+    from unicorn.unicorn_py3.unicorn import uclib
+    register = uclib.congeal_link_text_v1
+    register.argtypes = [ct.c_void_p, ct.c_uint64, ct.c_uint64]
+    register.restype = ct.c_int
+    first, second, other = CODE + 8192, CODE + 12288, DATA
+    for page in (1024, 4096):
+        for action in ('rewrite', 'unmap', 'protect', 'evict', 'flush', 'foreign', 'observer'):
+            uc = machine(page)
+            uc.mem_map(other, 4096, 5)
+            # BLR x1 / ADD x0, x0, #1 / B end
+            uc.mem_write(CODE, struct.pack('<3I', 0xd63f0020, 0x91000400, 0x14000001))
+
+            def publish(pc, amount):
+                uc.mem_write(pc, struct.pack('<2I', 0x91000000 | amount << 10, 0xd65f03c0))
+
+            def check(pc, amount):
+                uc.reg_write(reg(1), pc)
+                uc.reg_write(reg(0), 50)
+                if (run(uc, CODE, 3) or uc.reg_read(reg(0)) != 51 + amount or
+                        uc.reg_read(a.UC_ARM64_REG_LR) != CODE+4):
+                    raise RuntimeError('wrong indirect text result ' + action)
+                record('indirect-text', [page, action, pc, amount])
+
+            publish(first, 3)
+            publish(second, 5)
+            publish(other, 7)
+            if not register(uc._uch, CODE, 16384):
+                raise RuntimeError('could not register indirect branch fixture')
+            if action == 'foreign':
+                check(other, 7)
+            for _ in range(4):
+                check(first, 3)
+                check(second, 5)
+                check(other, 7)
+                check(first, 3)
+            if action == 'unmap':
+                uc.mem_unmap(first, page)
+                if run(uc, CODE, 3) != u.UC_ERR_FETCH_UNMAPPED:
+                    raise RuntimeError('indirect target survived unmap')
+                uc.mem_map(first, page, 5)
+            elif action == 'protect':
+                uc.mem_protect(first, page, 1)
+                if run(uc, CODE, 3) != u.UC_ERR_FETCH_PROT:
+                    raise RuntimeError('indirect target survived revocation')
+                uc.mem_protect(first, page, 5)
+            elif action == 'evict':
+                uc.ctl_remove_cache(first, first+8)
+                check(first, 3)
+                uc.ctl_remove_cache(CODE, CODE+4)
+                check(second, 5)
+                check(first, 3)
+            elif action == 'flush':
+                uc.ctl_flush_tb()
+                check(second, 5)
+                check(first, 3)
+            elif action == 'observer':
+                seen = []
+
+                def observe(cpu, address, size, data):
+                    seen.append(address)
+                    if address == first:
+                        cpu.emu_stop()
+
+                hook = uc.hook_add(u.UC_HOOK_CODE, observe)
+                uc.ctl_flush_tb()
+                if run(uc, CODE, 3) or seen != [CODE, first] or uc.reg_read(reg(0)) != 54:
+                    raise RuntimeError('indirect call skipped observation or stop')
+                uc.hook_del(hook)
+                uc.ctl_flush_tb()
+                check(first, 3)
+            publish(first, 11)
+            check(first, 11)
+            check(second, 5)
+            check(first, 11)
+
+
 def private_stack_updates(record):
     from unicorn.unicorn_py3.unicorn import uclib
     fn = uclib.congeal_publish_bounds_v1
@@ -1291,6 +1369,7 @@ def exercise(local):
         bounded_regions(check_only)
         private_stack_updates(check_only)
         registered_text(check_only)
+        indirect_text(check_only)
         batched_permissions(check_only)
         repeated_permissions(check_only)
         rewritten_mappings(check_only)

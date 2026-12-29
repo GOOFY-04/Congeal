@@ -691,3 +691,32 @@ reduced the median TLV loop cost from 59.215 to 47.673 cycles per call
 ```powershell
 python -I -B tests/guest_dispatch.py .\new --reference .\old --cases tlv cosf release-nil stub blr --pairs 20 --iterations 1048576
 ```
+
+The same Afterfall world was restored in alternating order. All four
+runs reloaded 31 structures and 1,221 nodes, accepted 82 libraries and
+performed two saves. The prior engine took 371.703 and 374.641 seconds,
+the private-word cache took 371.719 and 375.610. Roughly 794 million
+thread-local calls per run did not translate into a measurable overall
+speedup. Presentation counts ranged from 124 to 131.
+
+### Indirect branch experiment
+
+The [dispatch tests](../tests/guest_dispatch.py) include a repeated BLR
+and a BLR alternating between two functions, each with a different result.
+Both use the same registered executable region. The [memory tests](../tests/guest_memory.py)
+also switch to a different region and validate indirect calls after
+eviction, rewriting, revoking access, remapping and stopping at a code hook.
+
+An experimental single-target link using an existing QEMU patch slot
+reduced cycles in the repeated BLR loop by 31.61% and the alternating
+loop by 24.93% in 12 pairs. Two interleaved runs per engine on the same
+laptop did not show a corresponding application improvement. The UE5
+scene took 77.219 s on the baseline and 77.821 s with the candidate.
+BAYSHIFT averaged 20.17 and 19.71 race FPS respectively. All eight
+interaction and image checks passed at the workload level. The runtime
+keeps the existing indirect lookup. The tests remain available for
+future candidates.
+
+```powershell
+python -I -B tests/guest_dispatch.py .\new --reference .\old --cases text-blr text-call text-branch text-rotate blr tlv --pairs 12 --iterations 1048576
+```
