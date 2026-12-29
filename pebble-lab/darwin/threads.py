@@ -64,6 +64,7 @@ class Thread:
     schedule: tuple = (1, 31)
     jit_write: bool = False
     parallel_done: bool = False
+    parallel_service: int = 0
     suspensions: int = 0
     policy_hints: dict = field(default_factory=dict)
     signal_mask: int = 0
@@ -912,6 +913,7 @@ class Threads:
                     # the normal exit, cleanup or preemption below exactly once.
                     t.parallel_done = False
                 elif not self.parallel or not self.parallel.step(self, pc, stop, budget):
+                    t.parallel_service = 0
                     if gate:
                         gate.begin_slice()
                     try:

@@ -6,7 +6,71 @@ pthreads private ARM64 engines on Windows worker threads. `--guest-cpus N`
 independently controls how many logical CPUs the app sees. Neither option
 forces an app to create runnable work.
 
-## What runs concurrently
+## Resident workers sharing guest RAM
+
+On the Windows x64 vector build, add `--shared-workers --native-imports`
+to `--parallel-workers 4 --guest-cpus 4` to try guest programs that
+communicate during execution. The default remains one execution engine.
+Rebuild the vector engine before using this mode. The CPU extension is
+newer than the 0.2.0-preview.1 source archive.
+
+- Each worker has its own ARM64 registers, translated code cache, clock,
+  import table and stack bounds. Threads see the same ordinary RAM, stack
+  contents and immutable program text. The scheduler stays parked until
+  **all** workers stop. ARM64 loads, stores and barriers use QEMU's parallel
+  translation mode. Atomic updates require a checked, naturally aligned,
+  writable span. This is an experimental user-mode model. It does not
+  establish full ARM weak-memory or exclusive-monitor equivalence.
+- A change to a mapping invalidates the old view before the next execution.
+  Only a stopped scheduler may refresh it. New stacks and changed protections
+  can reuse the code cache. A write to executable bytes requires rebuilding
+  the views. Uncommitted address reservations remain inaccessible. External
+  RAM, sparse reservations, GPU buffer mappings and guest JITs are excluded.
+- If the group is ineligible before execution, the scheduler can still
+  use isolated slices or the original engine. Once a shared group starts,
+  writes are visible immediately. A fault ends the run. Replaying a slice
+  after a fault could duplicate a store. Import misses resume at the exact
+  service instruction on the original engine. Peers of a returning main
+  thread may already have made progress.
+- During a full group, YIELD hints can wait for a running peer. When any
+  worker stops, the remaining spinners switch to the bounded hint quota.
+  The normal slice deadline still applies. Window priority and Objective-C,
+  lock, allocation, I/O and graphics services remain on the scheduler.
+- Inspect `sharedRounds`, `sharedSlices`, `sharedRebuilds`, `sharedRefreshes`,
+  `sharedHints` and `sharedFallbacks` in the process report. A successful
+  launch with zero shared slices does not demonstrate concurrent execution.
+
+Run `python -B tests/guest_shared.py` with `LIBUNICORN_PATH` set to the
+new engine directory. The contention tests use two, four and eight ARM64
+threads updating one counter through LDADDAL and LDAXR/STLXR. Other checks
+cover stale views, protection changes, thread identities, denied guest
+mappings and failure after a visible write. For an application control add
+`--shared-workers --parallel-workers 4 --cycles-threads 4 --cycles-samples 32`
+to the Blender CPU test below. Compare against the same guest with only
+`--cycles-threads 4 --cycles-samples 32`. Both tests require the same
+unmodified Blender release, backend and CPU engine.
+
+An A–B–B–A run on Windows x64 used four guest CPUs in every process.
+A ran cooperatively and B used four resident workers. Blender 4.5.18
+rendered its factory scene at 256 × 256 with 32 samples and two bounces.
+Both engines ran the same ARM64 slices and used zero GPU dispatches.
+
+| Run | Blender time at sample 32 (s) | Process (s) | Shared slices |
+| --- | ---: | ---: | ---: |
+| A | 14.42 | 43.282 | 0 |
+| B | 9.57 | 35.922 | 725 |
+| B | 9.79 | 36.437 | 715 |
+| A | 13.70 | 40.297 | 0 |
+
+Mean time to the last sample dropped from 14.06 s to 9.68 s (1.45×).
+Mean total time including startup and saving fell 13.4%. Both B runs
+reached four overlapping engines and neither fell back. All four decoded
+RGBA buffers had SHA-256
+`ac79406360da04db8e9c129f51ea056dbd3c5c41a518372ebf92767478a659d2`.
+This small local comparison covers the CPU renderer only. See the
+[separate Cycles Metal check](Cycles-Metal.md) for GPU execution.
+
+## Isolated workers without shared RAM
 
 - The host pauses the canonical machine and saves the next FIFO contexts.
   A native engine runs each bounded slice with its own registers, stack
@@ -55,7 +119,7 @@ thread reading a page changed by a preceding thread in the same group.
 
 ## Spin waits and thread lifetime
 
-A vector engine with the optional YIELD hook counts hints within a slice
+On the original engine the optional YIELD hook counts hints within a slice
 only when another guest context is ready. After 32 hints it returns to
 the scheduler at the next instruction. WFE, WFI, exclusive accesses and
 barriers retain their previous behavior. Engines without this extension

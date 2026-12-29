@@ -283,6 +283,8 @@ int congeal_jit_ranges_v1(struct uc_struct *uc, const uint64_t *pairs,
     /* No topology change. Keep listener notifications and the TCG
      * commit that clears cached translations of access permissions.
      * The caller handles instruction cache invalidation separately. */
+    uc->congeal_map_generation++;
+    uc->congeal_text_generation++;
     MEMORY_LISTENER_CALL_GLOBAL(uc, begin, Forward);
     for (uint32_t i = 0; i < count; i++) {
         MemoryRegion *mr = ranges[i]->mr;
@@ -360,6 +362,36 @@ if (handled) {{
     uc->invalid_error = UC_ERR_OK;
 '''
         t = t[:start] + indent + retry.replace('\n', '\n' + indent) + t[finish:]
+    # The shared engine has only parent-owned, identity-mapped RW views.
+    # Use a physical lookup for atomics. A normal Unicorn TLB entry does
+    # not authorize direct access to a protected or absent mapping.
+    anchor = '    retaddr -= GETPC_ADJ;'
+    if t.count(anchor) != 1:
+        raise SystemExit('unexpected ARM64 atomic helper layout')
+    t = t.replace(anchor, '''    if (uc->congeal_shared_cpu) {
+        hwaddr n = (hwaddr)1 << s_bits;
+        MemoryRegion *mr = uc->memory_mapping(uc, addr);
+        RAMBlock *rb = mr ? mr->ram_block : NULL;
+        if (unlikely(!mr || !rb || !mr->ram || !mr->enabled || mr->readonly ||
+                     mr->perms != (UC_PROT_READ | UC_PROT_WRITE) ||
+                     mr->container != uc->system_memory || mr->is_iommu || mr->subpage ||
+                     !rb->host || rb->mr != mr || !(rb->flags & RAM_PREALLOC) ||
+                     addr < mr->addr || addr >= mr->end || n > mr->end - addr ||
+                     addr - mr->addr >= rb->used_length ||
+                     n > rb->used_length - (addr - mr->addr) ||
+                     n > 16 || (addr & (n - 1)) ||
+                     (a_bits > 0 && (addr & (((hwaddr)1 << a_bits) - 1))))) {
+            uc->invalid_addr = addr;
+            uc->invalid_error = !mr ? UC_ERR_WRITE_UNMAPPED :
+                ((addr & (n - 1)) ? UC_ERR_WRITE_UNALIGNED : UC_ERR_WRITE_PROT);
+            cpu_exit(env_cpu(env));
+            cpu_loop_exit_restore(env_cpu(env), retaddr);
+        }
+        return rb->host + (addr - mr->addr);
+    }
+    retaddr -= GETPC_ADJ;''')
+    t = t.replace('!(section->mr->ram_block->flags & RAM_PREALLOC) &&',
+                  '(uc->congeal_shared_cpu || !(section->mr->ram_block->flags & RAM_PREALLOC)) &&')
     if t.count('handled = mr && (mr->perms & UC_PROT_') != 2:
         raise SystemExit('missing memory permission retry')
     source.write_text(t, encoding='utf-8', newline='\n')
@@ -735,6 +767,184 @@ int congeal_import_routes_v1(uc_engine *uc, uc_hook hh,
         gen_uc_tracecode(tcg_ctx, db->pc_next - db->pc_first, UC_HOOK_BLOCK_IDX, uc, db->pc_first);
         tcg_gen_br(tcg_ctx, congeal_resume);
     }''')
+    # A shared CPU is private to one host thread and can never switch back
+    # to the serial code generator. A guest never receives a host address.
+    h = h.replace('    uint32_t congeal_rx_count;', '''    uint32_t congeal_rx_count;
+    bool congeal_shared_cpu, congeal_started;
+    uint32_t *congeal_group_end;
+    struct uc_struct *congeal_parent;
+    uint64_t congeal_map_generation, congeal_stack_cell;
+    uint64_t congeal_text_generation, congeal_parent_text_generation, congeal_expected;''')
+    c = c.replace('    uc->nested_level++;', '''    if (uc->congeal_shared_cpu &&
+        (!uc->congeal_parent || uc->congeal_parent->nested_level ||
+         uc->congeal_expected != uc->congeal_parent->congeal_map_generation + 1)) {
+        restore_jit_state(uc);
+        return UC_ERR_ARG;
+    }
+    uc->congeal_started = true;
+    uc->nested_level++;''', 1)
+    c = c.replace('    uc->vm_start(uc);', '''    uc->vm_start(uc);
+    if (uc->congeal_group_end)
+        __atomic_store_n(uc->congeal_group_end, 1, __ATOMIC_RELEASE);''')
+    c = c.replace('    uc->mapped_block_count++;', '''    uc->mapped_block_count++;
+    uc->congeal_map_generation++;
+    if (block->perms & UC_PROT_EXEC)
+        uc->congeal_text_generation++;''')
+    c = c.replace('    congeal_revoke_text(uc, address, size);',
+                  '    uc->congeal_map_generation++;\n    congeal_revoke_text(uc, address, size);')
+    c = c.replace('    congeal_revoke_text(uc, address, size);', '''    {
+        MemoryRegion *changed = uc->memory_mapping(uc, address);
+        if (changed && ((changed->perms & UC_PROT_EXEC) || changed->end - address < size))
+            uc->congeal_text_generation++;
+    }
+    congeal_revoke_text(uc, address, size);''')
+    c = c.replace('                    congeal_revoke_text(uc, address, size - count);',
+                  '''                {
+                    /* The scheduler owns one private copy of the 16-byte
+                     * stack bounds cell in every worker. Only this exact
+                     * update can skip whole-view invalidation. */
+                    if (!uc->congeal_stack_cell || address != uc->congeal_stack_cell ||
+                        size != 16 || count) {
+                        uc->congeal_map_generation++;
+                        uc->congeal_text_generation++;
+                    }
+                    congeal_revoke_text(uc, address, size - count);
+                }''')
+    c += '''
+// Shared views are only used by a trusted scheduler with the parent parked.
+// Reject external mappings, mixed permissions and partial regions. Never
+// return a RAM address or a borrowed section to Python or the guest.
+UNICORN_EXPORT
+uint64_t congeal_generation_v1(uc_engine *uc)
+{
+    if (!uc || !uc->init_done || uc->arch != UC_ARCH_ARM64 ||
+        uc->nested_level || uc->snapshot_level || uc->memory_region_update_pending)
+        return 0;
+    return uc->congeal_map_generation + 1;
+}
+
+UNICORN_EXPORT
+int congeal_stack_cell_v1(uc_engine *uc, uint64_t address)
+{
+    if (!congeal_generation_v1(uc) || uc->congeal_shared_cpu ||
+        address != UINT64_C(0x40000b000))
+        return 0;
+    MemoryRegion *mr = uc->memory_mapping(uc, address);
+    if (!mr || mr->addr != UINT64_C(0x400000000) ||
+        mr->end != UINT64_C(0x400010000) ||
+        mr->perms != (UC_PROT_READ | UC_PROT_EXEC))
+        return 0;
+    uc->congeal_stack_cell = address;
+    return 1;
+}
+
+UNICORN_EXPORT
+int congeal_worker_v1(uc_engine *uc)
+{
+    if (!congeal_generation_v1(uc) || uc->mapped_block_count ||
+        uc->congeal_started || uc->congeal_shared_cpu || !uc->cpu)
+        return 0;
+    uc->congeal_shared_cpu = true;
+    return 1;
+}
+
+
+// All CPUs share a scheduler-owned word. Only the scheduler clears it
+// between rounds, after joining every lane. While peers are running a
+// spin hint is cheap. A stop or service trap wakes the other spinners.
+UNICORN_EXPORT
+int congeal_group_v1(uc_engine *uc, uint32_t *stop)
+{
+    if (!uc || !uc->congeal_shared_cpu || uc->nested_level || !stop)
+        return 0;
+    uc->congeal_group_end = stop;
+    return 1;
+}
+
+// Return 1 on success. Return 0 for an ineligible parent or a change
+// to any executable region. A failed refresh is never used for execution.
+// Both CPUs are stopped throughout this operation.
+static int congeal_owned_region(uc_engine *uc, MemoryRegion *mr)
+{
+    if (!mr || !mr->ram || !mr->enabled || mr->subpage || mr->is_iommu ||
+        mr->uc != uc || mr->container != uc->system_memory || mr->end <= mr->addr ||
+        (mr->perms != UC_PROT_READ && mr->perms != (UC_PROT_READ | UC_PROT_EXEC) &&
+         mr->perms != (UC_PROT_READ | UC_PROT_WRITE)) ||
+        mr->readonly != !(mr->perms & UC_PROT_WRITE))
+        return 0;
+    RAMBlock *rb = mr->ram_block;
+    return rb && rb->mr == mr && rb->host && !(rb->flags & 1) &&
+           rb->used_length >= mr->end - mr->addr && !((uintptr_t)rb->host & 15);
+}
+
+UNICORN_EXPORT
+int congeal_sync_v1(uc_engine *dst, uc_engine *src,
+                    uint64_t generation, uint64_t gate)
+{
+    if (!generation || !congeal_generation_v1(dst) ||
+        generation != congeal_generation_v1(src) ||
+        !dst->congeal_shared_cpu || src->congeal_shared_cpu ||
+        src->mapped_block_count > 1024 || !gate ||
+        (dst->congeal_parent && (dst->congeal_parent != src ||
+         dst->congeal_parent_text_generation != src->congeal_text_generation)))
+        return 0;
+    MemoryRegion *stubs = src->memory_mapping(src, gate);
+    MemoryRegion *private_stubs = dst->memory_mapping(dst, gate);
+    if (!stubs || !private_stubs || stubs->addr != gate || stubs->end - gate != 65536 ||
+        stubs->perms != (UC_PROT_READ | UC_PROT_EXEC) || private_stubs->addr != gate ||
+        private_stubs->end != stubs->end || private_stubs->perms != stubs->perms)
+        return 0;
+    unsigned mapped = 0;
+    for (unsigned i = 0; i < src->mapped_block_count; ++i) {
+        MemoryRegion *mr = src->mapped_blocks[i];
+        // Reserved tails and guard pages must stay inaccessible. Do
+        // not put their backing addresses in any worker's RAM view.
+        if (mr && !mr->perms)
+            continue;
+        if (!congeal_owned_region(src, mr))
+            return 0;
+        ++mapped;
+    }
+    for (unsigned i = dst->mapped_block_count; i-- > 0;) {
+        MemoryRegion *old = dst->mapped_blocks[i];
+        if (old == private_stubs)
+            continue;
+        MemoryRegion *mr = src->memory_mapping(src, old->addr);
+        if (mr && old->addr == mr->addr && old->end == mr->end &&
+            old->perms == mr->perms && old->ram_block &&
+            (old->ram_block->flags & 1) && old->ram_block->host == mr->ram_block->host)
+            continue;
+        if ((old->perms & UC_PROT_EXEC) ||
+            uc_mem_unmap(dst, old->addr, old->end - old->addr) != UC_ERR_OK)
+            return 0;
+    }
+    for (unsigned i = 0; i < src->mapped_block_count; ++i) {
+        MemoryRegion *mr = src->mapped_blocks[i];
+        if (!mr->perms || dst->memory_mapping(dst, mr->addr))
+            continue;
+        if (uc_mem_map_ptr(dst, mr->addr, mr->end - mr->addr,
+                           mr->perms, mr->ram_block->host) != UC_ERR_OK)
+            return 0;
+    }
+    dst->congeal_parent = src;
+    dst->congeal_parent_text_generation = src->congeal_text_generation;
+    dst->congeal_expected = generation;
+    return dst->mapped_block_count == mapped;
+}
+'''
+    # Every block on this fresh engine uses MTTCG atomics and barriers.
+    # The translation cache key remains private to that engine. Preserve
+    # standard flags on entry to lookup and publication.
+    code = root/'qemu/accel/tcg/translate-all.c'
+    src = read(code, 'd9e5abf75d9305ff96f50f8626f956893aba6c1c1b6b9a1bc365481a0015c19a')
+    anchor = '    gen_intermediate_code(cpu, tb, max_insns);'
+    if src.count(anchor) != 1:
+        raise SystemExit('unexpected shared CPU translation entry')
+    src = src.replace(anchor, '''    if (cpu->uc->congeal_shared_cpu) {
+        tcg_ctx->tb_cflags |= CF_PARALLEL;
+    }
+    gen_intermediate_code(cpu, tb, max_insns);''')
+    code.write_text(src, encoding='utf-8', newline='\n')
     for path, content in ((header, h), (api, c), (loop, t)):
         path.write_text(content, encoding='utf-8', newline='\n')
 
@@ -894,7 +1104,8 @@ static inline uint8_t *congeal_ram(struct uc_struct *uc, uint64_t addr, hwaddr b
     }
     hwaddr offset = addr - mr->addr;
     RAMBlock *ram = mr->ram_block;
-    if (!ram || !ram->host || ram->mr != mr || (ram->flags & RAM_PREALLOC) ||
+    if (!ram || !ram->host || ram->mr != mr ||
+        ((ram->flags & RAM_PREALLOC) && !uc->congeal_shared_cpu) ||
         offset >= ram->used_length || bytes > ram->used_length - offset) {
         return NULL;
     }
@@ -1011,6 +1222,9 @@ void HELPER(congeal_yield)(CPUARMState *env, uint32_t parallel)
         !uc->emu_count && !uc->stop_request && !HOOK_EXISTS(uc, UC_HOOK_CODE) &&
         !HOOK_EXISTS(uc, UC_HOOK_EDGE_GENERATED) && !HOOK_EXISTS(uc, UC_HOOK_TCG_OPCODE) &&
         hk->congeal_yield[0]) {
+        if (uc->congeal_group_end &&
+            !__atomic_load_n(uc->congeal_group_end, __ATOMIC_ACQUIRE))
+            return;
         if (!--hk->congeal_yield[0]) {
             hk->congeal_yield[1]++;
             uc_emu_stop(uc);
@@ -1059,6 +1273,8 @@ void HELPER(congeal_yield)(CPUARMState *env, uint32_t parallel)
                 }
             }
 ''' + anchor)
+    t = t.replace('} else if (tb_cflags(s->base.tb) & CF_PARALLEL) {',
+                  '} else if ((tb_cflags(s->base.tb) & CF_PARALLEL) || s->uc->congeal_shared_cpu) {')
     op_helper.write_text(op, encoding='utf-8', newline='\n')
 
     # LDR B/H writes a zero-extended value. Keep the memory operation,

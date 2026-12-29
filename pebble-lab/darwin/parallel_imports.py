@@ -89,7 +89,7 @@ class Dispatch:
         self.state = Gate(entries=self.entries, count=spec.count, gate=spec.base, enabled=1,
                           cosine=spec.cosine, thread=ident, pthread=pthread,
                           draws=ct.pointer(DrawRun()))
-        self.failed = False
+        self.failed = self.trapped = False
 
     def attach(self, hook, local, worker):
         self.worker = worker
@@ -130,14 +130,15 @@ class Dispatch:
 
     def interrupt(self, uc, number, opaque):
         # Failed predicate. Resume on the canonical machine at the original
-        # SVC, never at the RET following the instruction. A raw trap aborts
-        # every change made by this worker.
+        # SVC, never at the RET following the instruction. A raw trap
+        # abandons an isolated snapshot or fails the shared execution.
         pc = uc.reg_read(PC) - 4
         offset = pc - self.spec.base
         if number == 2 and 0 <= offset < len(self.spec.code) and offset % 8 == 0:
             uc.reg_write(PC, pc)
             if self.materialize(uc, offset//8):
                 return
+            self.trapped = True
         else:
             self.failed = True
         uc.emu_stop()

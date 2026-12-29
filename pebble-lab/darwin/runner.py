@@ -676,11 +676,15 @@ class Launcher:
             vm.manifest_cache = self.manifest_cache
             vm.msl_capture = self.msl_capture
             vm.pipeline.cache_capacity = options.compute_cache_size
+            shared = getattr(options, 'shared_workers', False)
+            if shared:
+                require(options.parallel_workers > 1 and vm.native_gate and vm.native_gate.inline,
+                        'shared workers require --parallel-workers 2 or more and --native-imports')
             if getattr(options, 'parallel_workers', 1) > 1:
                 from parallel import Parallel
                 require(not options.profile_blocks and self.observer is None,
                         'parallel execution is incompatible with block or instruction tracing')
-                system.threads.parallel = Parallel(options.parallel_workers)
+                system.threads.parallel = Parallel(options.parallel_workers, shared=shared)
             if options.profile_blocks:
                 from slice_clock import BlockProfile
                 jit = (system.jit_ranges, system.mapped) if system.guest_jit else None
@@ -1190,6 +1194,8 @@ def parser():
                            help='logical CPUs reported to guest worker pools (default 1)')
             c.add_argument('--parallel-workers', type=int, choices=range(1, 9), default=1,
                            help='experimental host workers for independent ARM64 slices (default 1, cooperative)')
+            c.add_argument('--shared-workers', action='store_true',
+                           help='experimental common RAM for timed CPU groups with native imports')
             c.add_argument('--guest-macos', choices=('13.0', '14.0'), default='13.0',
                            help='version for guest availability checks and NSProcessInfo (default 13.0)')
             c.add_argument('--experimental-family', type=int, choices=(1, 4, 7, 2002, 5001), default=0,

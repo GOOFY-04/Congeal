@@ -1,0 +1,182 @@
+"""Concurrent ARM64 worker checks for the x64 vector engine."""
+import ctypes as ct
+import struct
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from guest_parallel import CODE, DATA, INC, RETURN, X0, Parallel, join, machine
+from unicorn.unicorn_py3.unicorn import uclib
+import unicorn as u
+
+
+def workers(n, words, value=0, *, same=True):
+    vm = machine(1, n, words, value, shared=same, native=True)
+    vm.scheduler.parallel = Parallel(n, shared=True)
+    return vm
+
+
+@unittest.skipUnless(hasattr(uclib, 'congeal_group_v1'), 'requires shared ARM64 vector engine')
+class SharedTests(unittest.TestCase):
+    def test_contended_rmw(self):
+        # Every lane increments the same guest word. Return the value before
+        # its last increment using either LSE or an exclusive retry loop.
+        for body in ((0xf8e10002,), (0xc85ffc02, 0x91000444, 0xc805fc04, 0x35ffffa5)):
+            for n in (2, 4, 8):
+                with self.subTest(instruction=hex(body[0]), count=n):
+                    code = (0xd2800021, 0xaa1303e3, *body, 0xf1000463,
+                            0x54000001 | ((-(len(body)+1) & 0x7ffff) << 5), 0xaa0203e0, 0xd65f03c0)
+                    iterations = 150_000
+                    vm = workers(n, code)
+                    vm.uc.reg_write(X0+19, iterations)
+                    values, _, report = join(vm)
+                    self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA, 8))[0], n*iterations)
+                    self.assertEqual(max(values), n*iterations-1)
+                    self.assertEqual(len(set(values)), n)
+                    self.assertGreaterEqual(report['sharedSlices'], n)
+                    self.assertGreaterEqual(report['maxConcurrentEngines'], 2)
+                    self.assertEqual(report['sharedFallbacks'], 0)
+                    self.assertEqual(report['replayedSlices'], 0)
+
+    def test_import_trap_once_after_write(self):
+        # Use two workers. Three would trigger the probe fixture’s own
+        # simulated join wakeup before pthread cleanup.
+        vm = workers(2, (0xaa1e03f8, 0xd2800021, 0xf8e10002, 0xd2800020,
+                         0xd63f02c0, 0xd65f0300), 9)
+        vm.n = 1
+        values, _, result = join(vm)
+        self.assertEqual(values, [101]*2)
+        self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA, 8))[0], 11)
+        self.assertEqual([vm.results[i] for i in range(2, 4)], [[1]]*2)
+        self.assertEqual(result['sharedSlices'], 2)
+        self.assertEqual(result['replayedSlices'], 0)
+
+    def test_independent_tls_imports(self):
+        vm = workers(4, (0xaa1e03f8, 0xd63f0260, 0xd65f0300))
+        vm.uc.reg_write(X0+19, vm.stubs['_pthread_self'])
+        values, _, result = join(vm)
+        self.assertEqual(values, [2, 3, 4, 5])
+        self.assertEqual(vm.events['pthread_self'], 4)
+        self.assertEqual(result['committedScalarImports'], 4)
+        self.assertEqual(result['sharedSlices'], 4)
+
+    def test_remap_generation_and_code(self):
+        vm = workers(2, INC, 11)
+        p = vm.scheduler.parallel
+        self.addCleanup(p.close)
+        imports = p._imports(vm)
+        shared = p.shared
+        self.assertTrue(shared.prepare(vm, imports, 2))
+        first = shared.views[0].uc
+        vm.uc.mem_unmap(DATA, 8192)
+        vm.uc.mem_map(DATA, 8192, 3)
+        vm.uc.mem_write(DATA, b'changed!')
+        with self.assertRaises(u.UcError):
+            first.emu_start(CODE+512, RETURN)
+        self.assertTrue(shared.prepare(vm, imports, 2))
+        self.assertIs(shared.views[0].uc, first)
+        self.assertEqual(first.mem_read(DATA, 8), b'changed!')
+        first.mem_write(DATA, b'visible!')
+        self.assertEqual(vm.uc.mem_read(DATA, 8), b'visible!')
+        vm.uc.mem_protect(DATA, 8192, 1)
+        self.assertTrue(shared.prepare(vm, imports, 2))
+        self.assertIn((DATA, DATA+8191, 1), list(first.mem_regions()))
+        vm.code(512, 0xd65f03c0)
+        self.assertTrue(shared.prepare(vm, imports, 2))
+        self.assertIsNot(shared.views[0].uc, first)
+        self.assertEqual(shared.views[0].uc.mem_read(CODE+512, 4), bytes.fromhex('c0035fd6'))
+        self.assertEqual(shared.rebuilds, 2)
+        self.assertEqual(shared.refreshes, 2)
+
+    def test_refresh_after_private_stack_bound_updates(self):
+        from runtime import GATE
+        vm = workers(2, INC, 11)
+        vm.stack_bounds_address = GATE+0xb000
+        parallel = vm.scheduler.parallel
+        self.addCleanup(parallel.close)
+        spec = parallel._imports(vm)
+        shared = parallel.shared
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        lanes = list(shared.views)
+        for i in range(8):
+            addr = 0x100000 + i*4096
+            vm.uc.mem_map(addr, 4096, 3)
+            vm.uc.mem_write(addr, bytes([i+1]))
+            vm.uc.mem_write(GATE+0xb000, struct.pack('<QQ', i, i+4096))
+            for lane in lanes:
+                lane.uc.mem_write(GATE+0xb000, struct.pack('<QQ', 0, i))
+            self.assertTrue(shared.prepare(vm, spec, 2))
+            self.assertEqual(lanes, shared.views)
+            for lane in lanes:
+                self.assertEqual(lane.uc.mem_read(addr, 1), bytes([i+1]))
+        self.assertEqual(shared.rebuilds, 1)
+        self.assertEqual(shared.refreshes, 8)
+        # Every other executable write, even a partial cell write, revokes it.
+        vm.uc.mem_write(GATE+0xb000, bytes(8))
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        self.assertEqual(shared.rebuilds, 2)
+
+    def test_inaccessible_tail_is_not_borrowed(self):
+        vm = workers(2, INC, 30, same=False)
+        shared = vm.scheduler.parallel.shared
+        self.addCleanup(vm.scheduler.parallel.close)
+        spec = vm.scheduler.parallel._imports(vm)
+        addr = 0x90000
+        vm.uc.mem_map(addr, 65536, 0)
+        for mode in (0, 3, 0):
+            vm.uc.mem_protect(addr, 4096, mode)
+            self.assertTrue(shared.prepare(vm, spec, 2))
+            for lane in shared.views:
+                self.assertEqual(any(a <= addr <= b for a, b, _ in lane.uc.mem_regions()), bool(mode))
+                self.assertFalse(any(a <= addr+4096 <= b for a, b, _ in lane.uc.mem_regions()))
+                if not mode:
+                    with self.assertRaises(u.UcError):
+                        lane.uc.mem_read(addr, 1)
+
+    def test_missed_key_must_run_on_parent(self):
+        vm = workers(2, (0xaa1e03f8, 0xd2802000, 0xd63f0260, 0xd65f0300))
+        pc = vm.stubs['_pthread_getspecific']
+        vm.uc.reg_write(X0+19, pc)
+        scheduler = vm.scheduler
+        self.addCleanup(scheduler.parallel.close)
+        t = scheduler.threads[2]
+        self.assertEqual(scheduler.parallel._start(scheduler, t, pc, RETURN), pc)
+        t.parallel_service = pc
+        self.assertIsNone(scheduler.parallel._start(scheduler, t, pc, RETURN))
+        t.parallel_service = 0
+        values, _, report = join(vm)
+        self.assertEqual(values, [0, 0])
+        self.assertEqual(vm.events['pthread_getspecific'], 2)
+        self.assertEqual(report['committedScalarImports'], 0)
+
+    def test_external_buffers_are_not_exposed(self):
+        for mode in ('external', 'guestJIT', 'metal'):
+            vm = workers(2, INC, 30, same=False)
+            if mode == 'external':
+                memory = (ct.c_ubyte*4096)()
+                vm.uc.mem_map_ptr(0x90000, 4096, 3, ct.addressof(memory))
+            elif mode == 'metal':
+                vm.metal_abi = SimpleNamespace(buffers={5: dict(address=DATA+4096, size=128)})
+            else:
+                vm.extension.guest_jit = True
+            values, _, report = join(vm)
+            self.assertEqual(values, [31, 32])
+            self.assertEqual(report['sharedSlices'], 0)
+            self.assertGreater(report['sharedFallbacks'], 0)
+
+    def test_fault_does_not_replay_shared_write(self):
+        for word in (0x90000, 0x90005, CODE):
+            with self.subTest(address=word):
+                vm = workers(2, (0xd2800021, 0xf8e10002, 0xf8e10262, 0xd65f03c0))
+                if word == 0x90005:
+                    vm.uc.mem_map(0x90000, 4096, 3)
+                vm.uc.reg_write(X0+19, word)
+                with self.assertRaises(u.UcError):
+                    join(vm)
+                self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA, 8))[0], 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

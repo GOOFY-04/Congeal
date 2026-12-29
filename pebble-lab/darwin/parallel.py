@@ -206,10 +206,14 @@ class Slice:
 
 
 class Parallel:
-    def __init__(self, workers, *, page_limit=256):
+    def __init__(self, workers, *, page_limit=256, shared=False):
         from runtime import GATE
         require(2 <= workers <= 8, 'parallel worker limit')
         self.gate = GATE
+        self.shared = None
+        if shared:
+            from shared_workers import SharedWorkers
+            self.shared = SharedWorkers(workers)
         self.workers = workers
         self.page_limit = page_limit
         self.local = threading.local()
@@ -226,10 +230,13 @@ class Parallel:
             'peerResume', 'peerBusy')}
 
     def close(self):
+        if self.shared:
+            self.shared.close()
         self.pool.shutdown(wait=True)
 
     def report(self):
-        return dict(skipped=dict(self.skips), gateReturns=self.gate_returns, gateCalls=self.gate_calls,
+        return dict(**(self.shared.report() if self.shared else {}),
+                    skipped=dict(self.skips), gateReturns=self.gate_returns, gateCalls=self.gate_calls,
                     gateStops=self.gate_stops, workers=self.workers, rounds=self.rounds, committedSlices=self.committed,
                     runnablePairs=self.runnable, mainRounds=self.main_rounds,
                     skippedPeer=self.busy_peers, mainReturns=self.main_returns,
@@ -268,7 +275,7 @@ class Parallel:
         # A timed stop may also land just before an allowlisted SVC. Only
         # resume one whose original code and private gate can be used. A
         # predicate miss at this PC must fall through to the serial engine.
-        if pc in vm.imports and not thread.pending_return:
+        if pc in vm.imports and not thread.pending_return and thread.parallel_service != pc:
             spec = self._imports(vm)
             if spec and ((pc - self.gate) // 8) in spec.entries:
                 return pc
@@ -326,7 +333,7 @@ class Parallel:
             return False
         group = [(t, pc)]
         for nxt in islice(scheduler.ready, self.workers - 1):
-            if nxt is scheduler.main:
+            if nxt is scheduler.main and not self.shared:
                 reason = 'peerMain'
                 break
             if nxt.wait or nxt.exited or nxt.jit_write or nxt.finishing or nxt.suspensions or nxt.parallel_done:
@@ -361,8 +368,37 @@ class Parallel:
             if scheduler.publish_tsd:
                 ctx.reg_write(TPIDRRO, thread.tsd)
             jobs.append((ctx, start, thread.resume_value if thread is not t else None))
-        snap = Snapshot(scheduler.vm)
         imports = self._imports(scheduler.vm)
+        if self.shared:
+            rows = self.shared.run(scheduler, imports, group, jobs, stop, micros)
+            if rows is not None:
+                self.rounds += 1
+                self.committed += len(rows)
+                self._record(rows)
+                for (thread, _), result in zip(group, rows, strict=True):
+                    if thread is t:
+                        uc.context_restore(result.context)
+                    else:
+                        thread.pc = result.pc
+                        thread.context = result.context
+                        thread.resume_value = None
+                        thread.parallel_done = True
+                    # A predicate miss may return to the same allowlisted
+                    # import while another lane keeps the group busy. Run it
+                    # once on the parent before selecting this thread again.
+                    if result.imports.trapped:
+                        thread.parallel_service = result.pc
+                    self.import_calls += result.imports.publish(scheduler.vm)
+                    self.blocks += result.blocks
+                    if thread is scheduler.main and result.pc == stop:
+                        self.main_returns += 1
+                self.wall_ns += time.perf_counter_ns()-begin
+                if sum(row.blocks for row in rows) < 4096 and not any(row.yields for row in rows):
+                    self.cooldown = min(4, len(rows))
+                return True
+            if any(thread is scheduler.main for thread, _ in group[1:]):
+                return False
+        snap = Snapshot(scheduler.vm)
         futures = []
         try:
             for (thread, _), (ctx, start, resume) in zip(group, jobs, strict=True):
