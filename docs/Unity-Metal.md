@@ -128,6 +128,8 @@ The runs used the same engine, Vulkan DLL and application, one at a time, with t
 
 The faster session closed while more background work was outstanding. It executed 31.6 million inline math calls compared with 453.3 million in the control. The test measures how soon the menu responds. World generation can still wait for textures, and one translated context runs at a time. This option can delay background work. It is off by default.
 
+The [SwarmECS input test](#mouse-input) and [Blender viewport](Native-Apps.md#selecting-and-zooming-in-the-viewport) also passed with `--prefer-main-thread`. SwarmECS repeated the four pixel counts exactly over 112 presentations with eight readbacks. Blender repeated the selection widths of 57, 20, 57 and 69 pixels over 20 presentations with four readbacks. Both closed on a host message with no unhandled input.
+
 ```powershell
 # Reuse $menu above. Run one command at a time with new output directories.
 python -I -B tests/pointer_apps.py afterfall @menu --out target/apps/preferred-1 --prefer-main-thread
@@ -166,6 +168,41 @@ The player built a settlement, recruited two colonists, grew and harvested a cro
 | Start camp / strategic map / night | 998 / 482 / 1,450 ms per frame |
 
 The guest sampled only six, seven and three frames respectively. Other work ran on the laptop during this tour. The game reported zero tour errors. Audio initialization failed, Mono warned about six worker aborts during shutdown, and relaxed Metal debug markers counted 5,422 unmatched pops and 1,396 unclosed groups. With the two font files mounted, the debug overlay no longer logged a missing font. No command buffer remained active at exit.
+
+### Reopening a saved world
+
+The [world test](../tests/afterfall_save.py) starts the ordinary ARM64 player twice. The first launch clicks **New Game**, keeps the default Survival settings and enters a random world. The second uses the same unmodified application with one [private snapshot](Launcher.md) in its guest filesystem. Both launches send Escape to pause and click **Quit to desktop (saves first)**. Input goes to a hidden Win32 swapchain window. Both launches require a normal guest exit with code zero. Neither enables the tour.
+
+The second launch checks the additional [Continue button](https://github.com/Ale-Newport/AfterFall/blob/v0.1.1/Assets/_Afterfall/Scripts/Presentation/UI/MenuScreens.cs) before clicking it. The game reads its own [save format](https://github.com/Ale-Newport/AfterFall/blob/v0.1.1/Assets/_Afterfall/Scripts/Persistence/SaveSerializer.cs). The test verifies the import against the original file, checks the HUD, landscape and pause menu, and compares the exported worlds. Object IDs, types and positions must match, along with the seed, inventory and player spawn. Elapsed game time must advance and the save count must increase by one.
+
+| Launch | First menu sample | First HUD sample | Total | Draws | Presentations / readbacks | Saved bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| New Game | 33.94 s | 482.14 s | 504.48 s | 60,828 | 138 / 11 | 487,709 |
+| Continue | 36.55 s | 458.03 s | 481.19 s | 60,931 | 124 / 10 | 479,250 |
+
+Both launches preserved all 176 application files. All 31 structures and 1,357 resource nodes matched across saves. Player position was unchanged. World simulation time advanced from 1.75 to 3.50 seconds and the save counter went from one to two. Replacement produced one guest hard link on the second run. The test delivered 15 pointer and four key events with zero unhandled events. Both runs accepted all 82 MSL requests.
+
+These are individual observations with other work on the host. Timed GPU intervals summed to 0.96 and 0.52 seconds. The launcher thread used 493.23 and 475.14 seconds of CPU time. The menu responds well before play begins. Loading a save still incurs the cost of background generation. Audio failed to initialize. Both runs used relaxed debug markers with 54 unmatched pops and 17 unclosed groups each. Mono logged worker abort warnings at shutdown. No command buffers remained active.
+
+Use the `$menu` arguments from [Menu input and preferences](#menu-input-and-preferences) and two fresh directories. The harness enables `--prefer-main-thread` and uses the first slot, `save1.afsave`. Increase the timeout on slower hosts.
+
+```powershell
+$world1 = 'target/apps/world-1'
+$world2 = 'target/apps/world-2'
+$previous = Join-Path $world1 'world.cgsave'
+python -I -B tests/afterfall_save.py @menu --out $world1
+if ($LASTEXITCODE) { throw 'New game failed' }
+python -I -B tests/afterfall_save.py @menu --out $world2 --restore $previous
+if ($LASTEXITCODE) { throw 'Continue failed' }
+python -I -B tests/afterfall_save.py @menu --out $world1 --verify-only
+python -I -B tests/afterfall_save.py @menu --out $world2 --restore $previous --verify-only
+```
+
+For manual play, open a visible window with the second snapshot. The interactive mode leaves input to you. Choose **Continue** and use the game's pause menu to save and quit. A new `world.cgsave` will be written in the output directory. Omit `--restore` and its argument to start fresh. If no save exists on exit, `--save-world` reports an error. Keep snapshots and preferences private.
+
+```powershell
+python -I -B tests/pointer_apps.py afterfall @menu --interactive --prefer-main-thread --restore (Join-Path $world2 'world.cgsave') --save-world --out target/apps/world-live-1
+```
 
 ### Reproduce the tour
 

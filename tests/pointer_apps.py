@@ -26,6 +26,7 @@ SWARM = (1, 4, 8, 9, 14, 15, 23, 24)
 MENU_CLICKS = ((480, 298), (170, 179), (480, 468), (480, 298), (480, 468), (480, 328), (480, 180))
 AFTERFALL = tuple(2 + 8*i for i in range(len(MENU_CLICKS)+1))
 SAMPLES = {'blender': BLENDER, 'swarm': SWARM, 'afterfall': AFTERFALL}
+AFTERFALL_SLOT = 'save1.afsave'
 READY = b'[SwarmECS] deterministic twin-world probe: PASS'
 REDRAW = """
 def observe():
@@ -79,6 +80,15 @@ def afterfall_input(window, n):
         pointer(window, *MENU_CLICKS[i], (WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP)[step//2])
 
 
+def afterfall_options(out, restore, *, save):
+    cmd = ['--relaxed-debug-groups', '--texture-handles', '4096', '--buffer-handles', '8192']
+    if restore:
+        cmd.extend(['--import-save', str(restore)])
+    if save:
+        cmd.extend(['--export-save', AFTERFALL_SLOT, str(out/'world.cgsave')])
+    return cmd
+
+
 def command(opts):
     flags = ['--prefer-main-thread'] if opts.prefer_main_thread else []
     if opts.test == 'viewport':
@@ -89,8 +99,8 @@ def command(opts):
         return cmd
     cmd = cases.unity_options(opts)
     if opts.app_name == 'afterfall':
-        cmd.extend(['--relaxed-debug-groups', '--texture-handles', '4096', '--buffer-handles', '8192',
-                    '--export-defaults', str(opts.out/'defaults.json')])
+        cmd.extend(afterfall_options(opts.out, opts.restore, save=opts.save_world))
+        cmd.extend(['--export-defaults', str(opts.out/'defaults.json')])
         if opts.import_defaults:
             cmd.extend(['--import-defaults', str(opts.import_defaults)])
     return [*cmd, '--swapchain', *flags, *cases.player(opts)]
@@ -292,6 +302,9 @@ def main():
     parser.add_argument('--timeout', type=int, default=1200)
     parser.add_argument('--prefer-main-thread', action='store_true', help='prioritize the guest window thread')
     parser.add_argument('--import-defaults', type=Path, help='reopen Afterfall with saved settings')
+    parser.add_argument('--restore', type=Path, help='import an Afterfall world in interactive mode')
+    parser.add_argument('--save-world', action='store_true',
+                        help='export the Afterfall save1 slot to world.cgsave on exit in interactive mode')
     parser.add_argument('--gpu', required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--interactive', action='store_true', help='open a visible window without scripted input')
@@ -299,6 +312,8 @@ def main():
     mode.add_argument('--child', action='store_true', help=argparse.SUPPRESS)
     opts = parser.parse_args()
     check(not opts.import_defaults or opts.app_name == 'afterfall', 'unexpected settings input')
+    check(not (opts.restore or opts.save_world) or (opts.interactive and opts.app_name == 'afterfall'),
+          'world snapshots require an interactive Afterfall session')
     blender = opts.app_name == 'blender'
     opts.test = {'blender': 'viewport', 'swarm': 'swarm-exit-bc', 'afterfall': 'afterfall-menu-bc'}[opts.app_name]
     bundle = cases.AFTERFALL_FILES if opts.app_name == 'afterfall' else cases.SWARM_FILES

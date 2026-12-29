@@ -2,6 +2,7 @@
 import ctypes as ct
 import hashlib
 import struct
+import sys
 import unittest
 from types import SimpleNamespace
 
@@ -126,6 +127,46 @@ class ModuleTests(unittest.TestCase):
             launch.assert_not_called()
         self.assertFalse(dest.exists())
         self.assertEqual(src.read_bytes(), b'private')
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Win32 input harness')
+    def test_afterfall_interactive_world_arguments_are_opt_in(self):
+        import pointer_apps as player
+        opts = SimpleNamespace(app=self.app, engine='engine', backend='backend', test='afterfall-menu-bc',
+                               app_name='afterfall', gpu='0', timeout=600, font=[], out=self.app.parent,
+                               restore=None, save_world=False, import_defaults=None, prefer_main_thread=True)
+        cmd = player.command(opts)
+        self.assertNotIn('--import-save', cmd)
+        self.assertNotIn('--export-save', cmd)
+        opts.restore = self.app.parent/'earlier.cgsave'
+        cmd = player.command(opts)
+        self.assertEqual(cmd[cmd.index('--import-save')+1], str(opts.restore))
+        self.assertNotIn('--export-save', cmd)
+        opts.save_world = True
+        cmd = player.command(opts)
+        start = cmd.index('--export-save')
+        self.assertEqual(cmd[start+1:start+3], ['save1.afsave', str(opts.out/'world.cgsave')])
+        self.assertLess(start, cmd.index('--'))
+        self.assertIn('--export-defaults', cmd)
+        self.assertIn('--swapchain', cmd)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Win32 input harness')
+    def test_world_continuation_requires_intact_objects_and_new_save(self):
+        from afterfall_save import verify_continuation
+        from copy import deepcopy
+        original = dict(Seed=42, ElapsedSeconds=5, Metrics=dict(Saves=1),
+                        Player=dict(WorldSpawn=[2, 3], Inventory={}),
+                        Structures=[dict(Id=6, DefId='house', Position=[3, 4])],
+                        Nodes=[dict(Id=7, DefId='tree', Position=[1, 2])])
+        current = dict(original, ElapsedSeconds=6, Metrics=dict(Saves=2))
+        verify_continuation(original, current)
+        for change in (lambda w: w.update(Seed=43), lambda w: w.update(ElapsedSeconds=4),
+                       lambda w: w['Metrics'].update(Saves=1), lambda w: w['Player'].update(Inventory=None),
+                       lambda w: w['Nodes'][0].update(Position=[3, 4]), lambda w: w['Structures'].pop(),
+                       lambda w: w['Nodes'].append(w['Nodes'][0])):
+            other = deepcopy(current)
+            change(other)
+            with self.assertRaises(ValueError):
+                verify_continuation(original, other)
 
     def test_preference_snapshot_round_trip_is_scoped_and_private(self):
         import guest_defaults as prefs
