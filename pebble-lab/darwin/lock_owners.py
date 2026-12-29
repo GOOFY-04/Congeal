@@ -50,3 +50,30 @@ class LockOwners(MutableMapping):
     def __iter__(self):
         # Iteration may be followed by __getitem__, which promotes a slot.
         return iter([*self.slow, *self._active()])
+
+
+class RWSlots:
+    """Single-owner fast path. A lock with waiters stays in Threads.rwlocks."""
+    COUNT = 16384
+
+    def __init__(self):
+        self.words = (ct.c_uint64 * (self.COUNT * 2))()
+
+    @classmethod
+    def index(cls, address):
+        return 2 * (((address >> 3) ^ (address >> 17)) & (cls.COUNT - 1))
+
+    def promote(self, address, owners):
+        i = self.index(address)
+        if address and self.words[i] == address:
+            encoded = self.words[i+1]
+            if encoded:
+                assert not owners
+                owners[encoded >> 1] = -1 if encoded & 1 else 1
+            self.words[i] = self.words[i+1] = 0
+
+    def publish_free(self, address):
+        i = self.index(address)
+        # A collision may evict an idle tag, never a live reader or writer.
+        if 0 < address < (1 << 64) and not address & 3 and not self.words[i+1]:
+            self.words[i] = address

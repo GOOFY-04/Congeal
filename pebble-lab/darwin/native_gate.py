@@ -20,11 +20,16 @@ SINGLE, BINARY, MATH, UNARY, SERVICE, HASH, NIL_ARC, STORE = 1, 2, 4, 8, 16, 32,
 ARC_OFFER, TLV, LDEXP, SINCOS = 256, 512, 1024, 2048
 MUTEX, UNFAIR, RESIZE, ZEROED = 4096, 8192, 16384, 32768
 TSD, FREAD, UPTIME = 65536, 131072, 262144
-NON_MATH = (TLV, MUTEX, UNFAIR, RESIZE, ZEROED, TSD, FREAD, UPTIME)
+RW_LOCK, THREAD_IDENTITY = 524288, 1048576
+NON_MATH = (TLV, MUTEX, UNFAIR, RESIZE, ZEROED, TSD, FREAD, UPTIME, RW_LOCK, THREAD_IDENTITY)
 LOCK_OPS = {'pthread_mutex_lock': (MUTEX, 1), 'pthread_mutex_unlock': (MUTEX, -1),
             'pthread_mutex_trylock': (MUTEX, 2),
             'os_unfair_lock_lock': (UNFAIR, 1), 'os_unfair_lock_unlock': (UNFAIR, -1),
-            'os_unfair_lock_trylock': (UNFAIR, 2)}
+            'os_unfair_lock_trylock': (UNFAIR, 2),
+            'pthread_rwlock_rdlock': (RW_LOCK, 0), 'pthread_rwlock_tryrdlock': (RW_LOCK, 0),
+            'pthread_rwlock_wrlock': (RW_LOCK, 1), 'pthread_rwlock_trywrlock': (RW_LOCK, 1),
+            'pthread_rwlock_unlock': (RW_LOCK, -1),
+            'pthread_self': (THREAD_IDENTITY, 0), 'pthread_mach_thread_np': (THREAD_IDENTITY, 1)}
 # Restrict direct Swift exports to scalar arguments. The raw-buffer
 # overload and all calls with guest object references stay in the VM.
 HASH_ARITY = {
@@ -243,14 +248,15 @@ class Gate(ct.Structure):
                 ('inline_realloc', Q), ('inline_calloc', Q), ('texture', ct.POINTER(TextureRun)),
                 ('tsd', Q), ('tsd_keys', ct.POINTER(ct.c_ubyte)), ('tsd_calls', Q),
                 ('file_data', ct.c_char_p), ('file_token', Q), ('file_calls', Q), ('file_bytes', Q),
-                ('file_size', U), ('file_used', U)]
+                ('file_size', U), ('file_used', U), ('rw_slots', ct.POINTER(Q)),
+                ('pthread', Q), ('rw_calls', Q), ('identity_calls', Q)]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(Gate) == 408 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
+                and ct.sizeof(Gate) == 440 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208
                 and ct.sizeof(BindingRun) == 85120,
                 'native import ABI mismatch')
@@ -425,7 +431,7 @@ class NativeGate:
             return 2 if self.inline_data else 0
         if kind & (MATH | LDEXP | SINCOS):
             return 4 if self.inline_fp else 0
-        if kind in (NIL_ARC, ARC_OFFER, UNARY, MUTEX, UPTIME):
+        if kind in (NIL_ARC, ARC_OFFER, UNARY, MUTEX, UPTIME, RW_LOCK, THREAD_IDENTITY):
             return 1
         return 0
 
@@ -779,12 +785,15 @@ class NativeGate:
 
     def _bind_locks(self, threads):
         # The original mapping remains in charge of every cold or contested
-        # address. Never cache a lock before observing a checked release.
-        from lock_owners import LockOwners
+        # address. Publish only after a checked init or final release.
+        from lock_owners import LockOwners, RWSlots
         from threads import Threads
         from audio_abi import AudioABI
         if type(threads) is not Threads:
             return
+        if threads.rw_slots is None:
+            threads.rw_slots = RWSlots()
+        self.state.rw_slots = threads.rw_slots.words
         if type(threads.mutex) is dict:
             threads.mutex = LockOwners(threads.mutex)
         if isinstance(threads.mutex, LockOwners):
@@ -810,6 +819,7 @@ class NativeGate:
             # Only the published guest base changes on a context switch.
             scheduler = self.vm.extension.threads
             self.state.tsd = 0
+            self.state.pthread = (thread.pthread if scheduler.publish_tsd else thread.ident) if self._lock_tables else 0
             if getattr(scheduler, 'publish_tsd', False) and thread.tsd and hasattr(scheduler, 'active_keys'):
                 self.state.tsd_keys = scheduler.active_keys
                 self.state.tsd = thread.tsd

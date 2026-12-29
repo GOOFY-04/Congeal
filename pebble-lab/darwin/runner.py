@@ -185,6 +185,8 @@ def counters(vm):
         inlineFreadCalls=vm.native_gate.state.file_calls if vm.native_gate else 0,
         inlineFreadBytes=vm.native_gate.state.file_bytes if vm.native_gate else 0,
         inlineLockCalls=vm.native_gate.state.lock_calls if vm.native_gate else 0,
+        inlineRWLockCalls=vm.native_gate.state.rw_calls if vm.native_gate else 0,
+        inlineThreadIdentityCalls=vm.native_gate.state.identity_calls if vm.native_gate else 0,
         inlineUnfairLockCalls=vm.native_gate.state.unfair_calls if vm.native_gate else 0,
         directAllocatorCalls=system.arena.state.direct if system.arena else 0,
         inlineAllocatorCalls=system.arena.state.inlined if system.arena else 0,

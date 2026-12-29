@@ -2193,13 +2193,14 @@ class BenchmarkTests(unittest.TestCase):
                         nativeResourceCalls=19, nativeStrongStores=8, inlineImportCalls=27)
         check_imports(dict(record, processes=[combined]))
         counted = dict(combined, inlineLockCalls=9, inlineUnfairLockCalls=3, inlineMathCalls=5,
-                       clockCalls=10, inlineClockCalls=7)
+                       clockCalls=10, inlineClockCalls=7, inlineRWLockCalls=24, inlineThreadIdentityCalls=2)
         check_imports(dict(record, processes=[counted, counted]))
         with self.assertRaises(ValueError):
             check_imports(dict(record, processes=[counted, {k: v for k, v in counted.items()
                                                           if k != 'inlineClockCalls'}]))
         for change in (dict(inlineMathCalls=7), dict(inlineMathCalls=True), dict(inlineLockCalls=2),
                        dict(inlineUnfairLockCalls=-1), dict(inlineLockCalls=True),
+                       dict(inlineRWLockCalls=-1), dict(inlineThreadIdentityCalls=True),
                        dict(inlineClockCalls=11), dict(inlineClockCalls=-1),
                        dict(inlineClockCalls=True), dict(clockCalls=None)):
             with self.assertRaises(ValueError):
@@ -2208,6 +2209,10 @@ class BenchmarkTests(unittest.TestCase):
             check_imports(dict(record, processes=[dict(combined, inlineLockCalls=0)]))
         with self.assertRaises(ValueError):
             check_imports(dict(processes=[dict(slow, inlineLockCalls=1, inlineUnfairLockCalls=0)]))
+        with self.assertRaises(ValueError):
+            check_imports(dict(processes=[dict(slow, inlineRWLockCalls=0, inlineThreadIdentityCalls=1)]))
+        with self.assertRaises(ValueError):
+            check_imports(dict(record, processes=[dict(fast, inlineRWLockCalls=12)]))
         check_imports(dict(record, processes=[dict(combined, directAllocatorCalls=8, inlineAllocatorCalls=3)]))
         for change in (dict(directAllocatorCalls=4), dict(directAllocatorCalls=5, inlineAllocatorCalls=6),
                        dict(directAllocatorCalls=9, inlineAllocatorCalls=0),

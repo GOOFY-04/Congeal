@@ -121,6 +121,7 @@ class Threads:
         # Darwin reserves the low TSD slots for the pthread and system libraries.
         self.next_key = 256
         self.rwlocks = {}
+        self.rw_slots = None
         self.once = {}
         self.conditions = set()
         self.semaphore_waiters = {}
@@ -770,6 +771,8 @@ class Threads:
 
     def _rwlock(self, op, key, attr):
         owners = self.rwlocks.setdefault(key, {})
+        if self.rw_slots:
+            self.rw_slots.promote(key, owners)
         ident = self.current.ident
         # Positive counts are readers. A sole negative count is a writer.
         if op in ('init', 'destroy'):
@@ -779,6 +782,8 @@ class Threads:
                 return 22
             if op == 'destroy':
                 self.rwlocks.pop(key)
+            elif self.rw_slots:
+                self.rw_slots.publish_free(key)
             return 0
         if op == 'unlock':
             if ident not in owners:
@@ -798,6 +803,8 @@ class Threads:
                         self.ready.append(thread)
                         if mode == -1:
                             break
+                if not owners and self.rw_slots:
+                    self.rw_slots.publish_free(key)
             return 0
         mode = 1 if op.endswith('rdlock') else -1
         if owners and (mode == -1 or -1 in owners.values()):

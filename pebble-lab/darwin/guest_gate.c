@@ -132,6 +132,8 @@ typedef struct {
     const uint8_t *file_data;
     uint64_t file_token, file_calls, file_bytes;
     uint32_t file_size, file_used;
+    uint64_t *rw_slots;
+    uint64_t pthread, rw_calls, identity_calls;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -140,12 +142,12 @@ _Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
-_Static_assert(sizeof(Gate) == 408 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 440 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
        MUTEX = 4096, UNFAIR = 8192, RESIZE = 16384, ZEROED = 32768, TSD = 65536, FREAD = 131072,
-       UPTIME = 262144 };
+       UPTIME = 262144, RW_LOCK = 524288, THREAD_IDENTITY = 1048576 };
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -763,6 +765,43 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     }
     if (entry->kind == MUTEX)
         return simple_lock(gate, entry, x, NULL, NULL);
+    if (entry->kind == RW_LOCK || entry->kind == THREAD_IDENTITY) {
+        if (!gate->thread || gate->pending || gate->draws->limit ||
+            (gate->bindings && gate->bindings->limit) || descriptor_active(gate))
+            return 0;
+        if (entry->kind == THREAD_IDENTITY) {
+            // The current thread is the only identity we cache. Other handles
+            // still need scheduler lookup, including null or stale handles.
+            if (!gate->pthread || (entry->reg && x[0] != gate->pthread))
+                return 0;
+            x[0] = entry->reg ? gate->thread : gate->pthread;
+            ++gate->identity_calls;
+        } else {
+            // The host publishes a slot only after init or the final checked
+            // release with no waiters. The low bit distinguishes a writer.
+            // A second reader, recursion or a waiter promotes the slot back
+            // to the scheduler before making any change.
+            const uint64_t key = x[0];
+            if (!gate->rw_slots || !key || (key & 3) || gate->thread > (UINT64_MAX >> 1))
+                return 0;
+            uint64_t *slot = gate->rw_slots + 2 * (((key >> 3) ^ (key >> 17)) & 16383);
+            if (slot[0] != key)
+                return 0;
+            if (entry->reg < 0) {
+                if ((slot[1] >> 1) != gate->thread)
+                    return 0;
+                slot[1] = 0;
+            } else {
+                if (slot[1])
+                    return 0;
+                slot[1] = (gate->thread << 1) | (entry->reg == 1);
+            }
+            x[0] = 0;
+            ++gate->rw_calls;
+        }
+        ++entry->calls;
+        return 1;
+    }
     if (entry->kind == UPTIME) {
         // The host verified an exact integral nanosecond scale and epoch.
         // A time query must not overtake deferred guest messages.

@@ -32,6 +32,9 @@ class SchedulerGuest(Guest):
             'probe', 'usleep', 'poll', 'recv', 'accept', 'fread', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
             'sin', 'sinf', 'pow', 'powf', 'ldexp', 'ldexpf', '__sincos_stret', '__sincosf_stret',
             'pthread_mutex_lock', 'pthread_mutex_unlock', 'pthread_mutex_trylock',
+            'pthread_rwlock_init', 'pthread_rwlock_destroy', 'pthread_rwlock_rdlock', 'pthread_rwlock_tryrdlock',
+            'pthread_rwlock_wrlock', 'pthread_rwlock_trywrlock', 'pthread_rwlock_unlock',
+            'pthread_self', 'pthread_mach_thread_np',
             'os_unfair_lock_lock', 'os_unfair_lock_unlock', 'os_unfair_lock_trylock',
             '_Znwm', '_Znam', '_ZdlPv', '_ZdaPv',
             'objc_msgSend', 'objc_msgSendSuper2', 'objc_retain', 'objc_release', 'objc_storeStrong',
@@ -577,6 +580,90 @@ class SchedulerTests(unittest.TestCase):
             vm, gate = setup()
             self.assertEqual([invoke(n) for n in names], [13579, 13579])
             self.assertEqual(gate.clock_calls, 0)
+
+    def test_native_reader_writer_fallback_and_pthread_identity(self):
+        from lock_owners import RWSlots
+        vm = SchedulerGuest(native=True, resources=True)
+        vm.heap_size = 4096
+        gate, scheduler = vm.native_gate, vm.scheduler
+        scheduler.slice_end = time.monotonic() + 15
+        one, two, three = scheduler.main, Thread(2, 0, 0, 0), Thread(3, 0, 0, 0)
+        scheduler.threads.update({2: two, 3: three})
+
+        def invoke(t, op, key=LEFT, attr=0):
+            scheduler.current = t
+            vm.uc.reg_write_batch([(X0, key), (X0+1, attr), (LR, RETURN)])
+            gate.begin_slice()
+            try:
+                name = op if op.startswith('pthread_') else 'pthread_rwlock_'+op
+                vm.uc.emu_start(vm.stubs['_'+name], RETURN)
+                return vm.uc.reg_read(X0)
+            finally:
+                gate.collect()
+
+        active = int(gate.inline)
+        self.assertEqual(invoke(one, 'init'), 0)
+        for mode in ('rdlock', 'wrlock', 'tryrdlock', 'trywrlock'):
+            self.assertEqual(invoke(one, mode), 0)
+            self.assertEqual(invoke(one, 'unlock'), 0)
+        self.assertEqual(gate.state.rw_calls, 8*active)
+        # Recursive and simultaneous readers must be materialized in Python.
+        self.assertEqual(invoke(one, 'rdlock'), 0)
+        self.assertEqual(invoke(one, 'rdlock'), 0)
+        self.assertEqual(invoke(two, 'tryrdlock'), 0)
+        self.assertEqual(scheduler.rwlocks[LEFT], {1: 2, 2: 1})
+        self.assertEqual(invoke(three, 'trywrlock'), 16)
+        self.assertEqual(invoke(three, 'unlock'), 1)
+        self.assertEqual(invoke(one, 'destroy'), 16)
+        invoke(three, 'wrlock')
+        self.assertTrue(three.wait)
+        self.assertEqual(invoke(one, 'unlock'), 0)
+        self.assertEqual(invoke(one, 'unlock'), 0)
+        self.assertTrue(three.wait)
+        self.assertEqual(invoke(two, 'unlock'), 0)
+        self.assertIs(scheduler.ready.pop(), three)
+        self.assertEqual(invoke(one, 'tryrdlock'), 16)
+        self.assertEqual(invoke(three, 'unlock'), 0)
+        # A colliding free tag cannot evict an active writer.
+        collision = LEFT ^ (1 << 17) ^ 8
+        self.assertEqual(RWSlots.index(LEFT), RWSlots.index(collision))
+        self.assertEqual(invoke(one, 'wrlock'), 0)
+        self.assertEqual(invoke(two, 'init', collision), 0)
+        self.assertEqual(invoke(two, 'trywrlock'), 16)
+        self.assertEqual(invoke(one, 'unlock'), 0)
+        self.assertEqual(invoke(one, 'destroy'), 0)
+        self.assertEqual(invoke(one, 'init', LEFT, 1), 22)
+        self.assertEqual(vm.events['pthread_rwlock_unlock'], 10)
+        # A contended first owner must survive promotion. After the handoff
+        # the slot stays cold until the new owner releases the lock.
+        self.assertEqual(invoke(one, 'init'), 0)
+        self.assertEqual(invoke(one, 'wrlock'), 0)
+        before = gate.state.rw_calls
+        invoke(two, 'rdlock')
+        self.assertEqual(scheduler.rwlocks[LEFT], {1: -1})
+        self.assertEqual(invoke(one, 'unlock'), 0)
+        self.assertIs(scheduler.ready.pop(), two)
+        self.assertEqual(scheduler.rwlocks[LEFT], {2: 1})
+        self.assertEqual(invoke(two, 'unlock'), 0)
+        self.assertEqual(gate.state.rw_calls, before)
+        self.assertEqual(invoke(three, 'rdlock'), 0)
+        self.assertEqual(invoke(three, 'unlock'), 0)
+        self.assertEqual(gate.state.rw_calls, before+2*active)
+        for published in (False, True):
+            scheduler.publish_tsd = published
+            for t in (one, two):
+                t.pthread = LEFT + t.ident*512
+                scheduler.pthread_ids[t.pthread] = t.ident
+            for t, other in ((one, two), (two, one)):
+                handle = lambda x: x.pthread if published else x.ident
+                self.assertEqual(invoke(t, 'pthread_self'), handle(t))
+                self.assertEqual(invoke(t, 'pthread_mach_thread_np', handle(t)), t.ident)
+                self.assertEqual(invoke(t, 'pthread_mach_thread_np', handle(other)), other.ident)
+                self.assertEqual(invoke(t, 'pthread_mach_thread_np', 0), 0)
+        self.assertEqual(gate.state.identity_calls, 8*active)
+        self.assertEqual(vm.events['pthread_self'], 4)
+        self.assertEqual(vm.events['pthread_mach_thread_np'], 12)
+        self.assertEqual(gate.math_calls, 0)
 
     def test_cached_locks_match_handoffs_trylock_and_recursive_ownership(self):
         from audio_abi import AudioABI

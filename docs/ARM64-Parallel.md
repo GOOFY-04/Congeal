@@ -74,6 +74,24 @@ startup. This small render checks correctness. No application speedup
 was established. Use `tests/arm64_apps.py cycles` with `--cycles-threads 4`
 and `--parallel-workers 4` plus the standard Blender arguments to repeat it.
 
+## Avoiding host callbacks during startup
+
+On the canonical engine the import gate can resolve the current pthread
+and acquire or release an uncontended read/write lock. Contention and
+additional readers still enter the scheduler. This optimization does not
+run guest services concurrently. See the [counter definitions](Launcher.md)
+and `tests/guest_scheduler.py` for promotion, handoff and collision checks.
+
+A local UE5 startup probe timed the first application menu refresh after
+loading the same binary with warm caches, two guest CPUs and a single
+emulator. With the new routes disabled it took 148.515 seconds. Enabled,
+it took 89.438 seconds (39.8% less elapsed time in this pair), with
+3,197,448 inline read/write lock calls and 1,178,521 inline identity calls.
+Both stops had nine menu items, 28 guest threads, 731 render pipelines,
+three compute pipelines, 21 submissions, 28 dispatches and no draws.
+The stop was deliberately placed before menu refresh. Counts and timing
+can vary with scheduling. This is a startup comparison, not a frame rate.
+
 ## Fixed branches
 
 The optional engine registers contiguous, internally owned read/execute
