@@ -171,7 +171,8 @@ def verify(out):
     info = json.loads(output)
     require(info['ready'] and info['cpu']['engineSha256'] == digest(out/'target/guest-engine/vectors/unicorn.dll')
             and info['timedSlices'] == info['optional']['nativeImports'] == 'cached'
-            and info['optional']['guestLibcxx'] and info['optional']['pillow'] and info['adapters'],
+            and info['optional']['guestLibcxx'] and info['optional']['pillow']
+            and info['optional'].get('sharedWorkers') and info['adapters'],
             'portable runtime did not pass the offline probe')
 
 

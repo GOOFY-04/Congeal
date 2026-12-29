@@ -1,4 +1,5 @@
 """Tests for local bundle discovery and import. No GUI, driver or third-party apps required."""
+import base64
 import io
 import json
 from pathlib import Path
@@ -97,6 +98,27 @@ class Desktop(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing or invalid'):
             portable.pinned(self.root, portable.PYTHON, True)
 
+    def test_icon_only_from_declared_bounded_icns_member(self):
+        from PIL import Image
+        icon = io.BytesIO()
+        Image.new('RGBA', (128, 128), (11, 22, 33, 255)).save(icon, 'PNG')
+        png = icon.getvalue()
+        icns = struct.pack('>4sI4sI', b'icns', len(png)+16, b'ic07', len(png)+8)+png
+        self.entries[self.base+'Resources/Example.icns'] = icns
+        self.entries[self.plist] = plistlib.dumps(dict(CFBundleExecutable='Example', CFBundleIconFile='Example'))
+        app = extract_app(self.write(), self.root)
+        icon_path = app/'Contents/Resources/Example.icns'
+        self.assertFalse(desk.identify(app)['icon'])
+        thumb = base64.b64decode(desk.identify(app, icon=True)['icon'], validate=True)
+        self.assertEqual(thumb, bytes([33, 22, 11, 255])*4096)
+        for bad in ('../../Example', 'Example/../Example', 'C:Example', 42, [], 'Other.icns'):
+            with self.subTest(bad=bad):
+                self.assertFalse(desk.app_icon(dict(CFBundleIconFile=bad), {'Resources/Example.icns': icon_path}))
+        for malformed in (icns[:24], icns+b'0', icns[:12]+bytes(4)+png,
+                          icns[:32]+bytes.fromhex('ffffffff')+icns[36:], bytes(len(icns))):
+            icon_path.write_bytes(malformed)
+            self.assertFalse(desk.identify(app, icon=True)['icon'])
+
     def test_import_validated_once_and_cached(self):
         path = self.root/'An app & two spaces.zip'
         path.write_bytes(self.write().getvalue())
@@ -184,6 +206,41 @@ class Desktop(unittest.TestCase):
             self.assertEqual(opts.mtk_window, profile == 'metalkit')
             self.assertNotIn('--input', flags)
             self.assertNotIn('--export-data', flags)
+
+    def test_desktop_workers_keep_profile_cpu_counts(self):
+        import runner
+        app = extract_app(self.write(), self.root)
+        for name in desk.PROFILES:
+            flags = desk.launch_args(app, 'MacOS/Example', name, windows=self.root, store=self.root)
+            fixed = '--guest-cpus' in flags
+            for workers in (1, 2, 4):
+                args = desk.scheduler_args(flags, workers, False, native=True)
+                parsed = runner.parser().parse_args(['run', *args, *flags[:flags.index('--')]])
+                self.assertEqual(parsed.parallel_workers, workers)
+                self.assertEqual(parsed.guest_cpus, 2 if fixed else workers)
+                self.assertFalse(parsed.shared_workers)
+            if name in ('unreal', 'unity-mono'):
+                with self.assertRaisesRegex(ValueError, 'shared-profile'):
+                    desk.scheduler_args(flags, 4, True, native=True)
+            else:
+                args = desk.scheduler_args(flags, 4, True, native=True)
+                parsed = runner.parser().parse_args(['run', *args, *flags[:flags.index('--')]])
+                self.assertTrue(parsed.shared_workers and parsed.native_imports)
+                self.assertEqual(parsed.parallel_workers, 4)
+                self.assertEqual(parsed.guest_cpus, 2 if fixed else 4)
+
+    def test_shared_workers_require_native_helpers_and_multiple_workers(self):
+        self.assertEqual(desk.scheduler_args([], 1, False, False), [])
+        for count, native in ((1, True), (4, False)):
+            with self.assertRaisesRegex(ValueError, 'shared-unavailable'):
+                desk.scheduler_args([], count, True, native)
+        with self.assertRaisesRegex(ValueError, 'invalid-workers'):
+            desk.scheduler_args([], 9, False, True)
+
+    def test_worker_results_do_not_claim_parallelism_from_thread_count(self):
+        self.assertFalse(any(desk.scheduler_stats({'guestThreads': 21}).values()))
+        data = dict(maxConcurrentEngines=3, sharedSlices=11, sharedFallbacks=2, committedSlices=13)
+        self.assertEqual(desk.scheduler_stats(dict(parallel=dict(data, workers=4, skipped={}))), data)
 
     def test_zip_is_never_an_execution_argument(self):
         app = self.root/'game.zip'

@@ -8,7 +8,7 @@
     <PlatformTarget>x64</PlatformTarget>
     <AssemblyName>Congeal</AssemblyName>
     <RootNamespace>Congeal</RootNamespace>
-    <Version>0.2.0-preview.1</Version>
+    <Version>0.3.0-preview.1</Version>
     <DebugType>none</DebugType>
     <PublishReadyToRun>false</PublishReadyToRun>
   </PropertyGroup>

@@ -147,7 +147,9 @@
             </DockPanel>
             <Border Grid.Row="1" x:Name="DropArea" Background="White" CornerRadius="12" BorderBrush="#D9DDEC" BorderThickness="1" Padding="16,8">
                 <StackPanel VerticalAlignment="Center">
-                    <Border Width="44" Height="44" Background="#EDEBFF" CornerRadius="12" Margin="0,0,0,8">
+                    <Image x:Name="BundleIcon" Width="64" Height="64" Margin="0,0,0,6"
+                           RenderOptions.BitmapScalingMode="HighQuality" Visibility="Collapsed"/>
+                    <Border x:Name="Placeholder" Width="44" Height="44" Background="#EDEBFF" CornerRadius="12" Margin="0,0,0,8">
                         <Viewbox Width="25" Height="25">
                             <Path x:Name="Glyph" Stroke="{StaticResource Accent}" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeThickness="1.8"
                                   Data="M3,18 L3,21 L21,21 L21,18 M12,16 L12,3 M6,9 L12,3 18,9"/>
@@ -186,7 +188,7 @@
                 </StackPanel>
                 <StackPanel Grid.Row="2" Grid.Column="2">
                     <TextBlock x:Name="WorkersTitle" Style="{StaticResource Label}"/>
-                    <ComboBox x:Name="Workers"/>
+                    <ComboBox x:Name="Workers" SelectionChanged="ProfileChanged"/>
                 </StackPanel>
             </Grid>
             <Border Grid.Row="3" Background="#E9ECF5" CornerRadius="9" Padding="15,10">
@@ -206,6 +208,8 @@
                     <Button x:Name="Launch" DockPanel.Dock="Right" Click="StartGame" Width="147" Height="41" Background="{StaticResource Accent}" Foreground="White" BorderThickness="0" FontSize="15"/>
                     <Button x:Name="Stop" DockPanel.Dock="Right" Click="StopGame" Margin="0,0,10,0" Width="86" IsEnabled="False"/>
                     <Button x:Name="Report" DockPanel.Dock="Left" Click="OpenReport" IsEnabled="False"/>
+                    <CheckBox x:Name="Remember" DockPanel.Dock="Left" Margin="17,0,0,0" VerticalAlignment="Center"
+                              VerticalContentAlignment="Center" FontSize="13" Click="RememberChanged"/>
                 </DockPanel>
             </StackPanel>
         </Grid>

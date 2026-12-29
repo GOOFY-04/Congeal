@@ -27,6 +27,14 @@ public partial class MainWindow : Window
     private string bundle = "", name = "", version = "", report = "", detected = "", lastError = "";
     private int files;
     private long frames, draws, dispatches, threads, swapFrames;
+    private long peakEngines, sharedSlices, sharedFallbacks, committedSlices;
+    private bool sharedAvailable;
+    private int defaultAdapter = -1;
+    private ComboBoxItem? restoredAdapter;
+    private bool SharedSelected => Workers.SelectedIndex >= 3;
+    private bool SharedProfile => Selected is not ("unity-mono" or "unreal");
+    private bool SchedulerReady => Workers.SelectedIndex >= 0 &&
+        (!SharedSelected || sharedAvailable && SharedProfile);
     private Action<string>? captureLoading;
     private string result = "";
     private static readonly string[] Ids = { "metal", "metalkit", "unity-mono", "unity-il2cpp",
@@ -66,6 +74,7 @@ public partial class MainWindow : Window
             }
             catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { }
         }
+        LoadPreferences();
         timer.Tick += (_, _) => {
             ClockText.Text = elapsed.Elapsed.ToString(@"hh\:mm\:ss");
             if (stopping && elapsed.Elapsed.TotalSeconds - stopTime >= 8)
@@ -96,18 +105,43 @@ public partial class MainWindow : Window
         Launch.Content = T("Launch", "启动应用");
         Stop.Content = T("Stop", "停止");
         Report.Content = T("View report", "查看报告");
+        Remember.Content = T("Remember settings", "记住此应用的配置");
+        Remember.ToolTip = T("When you launch, save the entry, profile, GPU and scheduling mode on this PC. Clear this checkbox to forget them.",
+            "启动时在本机保存入口、配置、显卡和调度方式。取消勾选可清除该应用的设置。");
         int previous = Profile.SelectedIndex, selectedWorker = Workers.SelectedIndex;
         Profile.ItemsSource = new[] { T("Metal window", "通用 Metal 窗口"), "MetalKit · MTKView",
             "Unity · Mono", "Unity · IL2CPP", "Godot · Metal", "Blender 4.5", "GravityMark · 1080p",
             T("Unreal Engine 5 · Experimental", "Unreal Engine 5 · 实验性"), T("No window", "无窗口运行") };
         Profile.SelectedIndex = Math.Max(0, previous);
         Workers.ItemsSource = new[] { T("Cooperative · Default", "协作调度 · 默认"),
-            T("2 workers · Experimental", "2 路并行 · 实验性"), T("4 workers · Experimental", "4 路并行 · 实验性") };
+            T("2 isolated workers", "2 路并行 · 隔离内存"), T("4 isolated workers", "4 路并行 · 隔离内存"),
+            T("2 shared workers", "2 路并行 · 共享内存"), T("4 shared workers", "4 路并行 · 共享内存") };
+        Workers.ToolTip = T("Experimental parallel modes. Shared workers suit CPU tasks. When guest memory cannot be shared, work falls back to isolated or cooperative execution.",
+            "并行调度仍在实验中。共享内存适合 CPU 任务，内存无法共享时回退到隔离或协作调度。");
         Workers.SelectedIndex = Math.Max(0, selectedWorker);
         if (hostChecked) HostDetails();
         BundleDetails();
         History();
         UpdateControls();
+    }
+
+    private void SetIcon(string pixels)
+    {
+        BundleIcon.Source = null;
+        // The worker sends only a fixed-size BGRA thumbnail. No bundle paths
+        // or arbitrary embedded file formats reach the Windows icon handlers.
+        if (pixels.Length == 21848)
+        {
+            var data = new byte[64 * 64 * 4];
+            if (Convert.TryFromBase64String(pixels, data, out int length) && length == data.Length)
+            {
+                var bitmap = BitmapSource.Create(64, 64, 96, 96, PixelFormats.Bgra32, null, data, 64 * 4);
+                bitmap.Freeze();
+                BundleIcon.Source = bitmap;
+            }
+        }
+        BundleIcon.Visibility = BundleIcon.Source == null ? Visibility.Collapsed : Visibility.Visible;
+        Placeholder.Visibility = BundleIcon.Source == null ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void BundleDetails()
@@ -145,6 +179,8 @@ public partial class MainWindow : Window
         else if (Entry.SelectedIndex < 0)
             Notice(T("Choose an executable", "请选择一个可执行文件"), T("The bundle contains multiple ARM64 programs.",
                 "应用中包含多个 ARM64 程序。"), "#CE752B");
+        else if (!SchedulerReady)
+            Error(sharedAvailable ? "shared-profile" : "shared-unavailable");
         else
             Notice(T("Ready to launch", "可以启动"), T("Detected profile", "识别到的配置") + "   ·   " +
                    Profile.Items[Array.IndexOf(Ids, detected)], "#129875");
@@ -153,9 +189,10 @@ public partial class MainWindow : Window
     private void UpdateControls()
     {
         bool loaded = bundle != "";
-        Launch.IsEnabled = !busy && ready && loaded && Entry.SelectedIndex >= 0 &&
+        Launch.IsEnabled = !busy && ready && loaded && SchedulerReady && Entry.SelectedIndex >= 0 &&
                            Adapter.SelectedIndex >= 0 && Profile.SelectedIndex >= 0;
         Settings.IsEnabled = !busy;
+        Remember.IsEnabled = !busy && loaded;
         Entry.IsEnabled = Profile.IsEnabled = loaded;
         OpenFolder.IsEnabled = OpenZip.IsEnabled = Clear.IsEnabled = Refresh.IsEnabled =
             Recent.IsEnabled = LanguageButton.IsEnabled = !busy;
@@ -172,6 +209,81 @@ public partial class MainWindow : Window
         };
         Warning.Text = hint + T("Only run apps you trust. Congeal is experimental and does not provide a security sandbox.",
                                 "仅运行可信来源的应用。Congeal 为实验性兼容层，不提供安全沙箱。");
+    }
+
+    private sealed record Preference(string Version, string Detected, string Entry,
+                                      string Profile, int Scheduler, string GPU);
+    private readonly Dictionary<string, Preference> preferences = new(StringComparer.OrdinalIgnoreCase);
+    private string? testPreferences;
+    private string? PreferenceFile => testing ? testPreferences :
+        Path.Combine(Path.GetDirectoryName(HistoryFile)!, "profiles.json");
+
+    private void LoadPreferences()
+    {
+        preferences.Clear();
+        if (PreferenceFile is not string path || !File.Exists(path)) return;
+        try
+        {
+            if (new FileInfo(path).Length > 128000) return;
+            var data = JsonSerializer.Deserialize<Dictionary<string, Preference>>(File.ReadAllText(path));
+            if (data == null) return;
+            foreach (var pair in data.Take(6))
+            {
+                var v = pair.Value;
+                if (v == null || string.IsNullOrWhiteSpace(v.Entry) || !recent.Contains(pair.Key,
+                    StringComparer.OrdinalIgnoreCase) || !Ids.Contains(v.Profile) || !Ids.Contains(v.Detected)
+                    || v.Scheduler is < 0 or > 4) continue;
+                preferences[pair.Key] = v;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { }
+    }
+
+    private void WritePreferences()
+    {
+        if (PreferenceFile is not string path) return;
+        try
+        {
+            if (preferences.Count == 0)
+            {
+                if (File.Exists(path)) File.Delete(path);
+                return;
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, JsonSerializer.Serialize(preferences));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Notice(T("Could not save settings", "无法保存配置"),
+                   T("The app can still run.", "仍可正常启动应用。"), "#CE752B");
+        }
+    }
+
+    private void RestorePreference()
+    {
+        if (!preferences.TryGetValue(bundle, out var pref) || pref.Version != version ||
+            pref.Detected != detected || !Entry.Items.Contains(pref.Entry)) return;
+        var gpu = Adapter.Items.OfType<ComboBoxItem>().Where(x => (string)x.Content == pref.GPU).ToArray();
+        if (gpu.Length != 1) return;
+        Profile.SelectedIndex = Array.IndexOf(Ids, pref.Profile);
+        Entry.SelectedItem = pref.Entry;
+        Workers.SelectedIndex = pref.Scheduler;
+        Adapter.SelectedItem = restoredAdapter = gpu[0];
+        Remember.IsChecked = true;
+    }
+
+    private void SavePreference()
+    {
+        if (Remember.IsChecked != true || Entry.SelectedItem is not string entry ||
+            Adapter.SelectedItem is not ComboBoxItem gpu || !SchedulerReady || !recent.Contains(bundle)) return;
+        preferences[bundle] = new Preference(version, detected, entry, Selected, Workers.SelectedIndex,
+                                              (string)gpu.Content);
+        WritePreferences();
+    }
+
+    private void RememberChanged(object sender, RoutedEventArgs e)
+    {
+        if (Remember.IsChecked != true && preferences.Remove(bundle)) WritePreferences();
     }
 
     private void History()
@@ -230,6 +342,8 @@ public partial class MainWindow : Window
     {
         bool input = key is "invalid-app" or "choose-app" or "no-arm64" or "invalid-archive" or "missing-file";
         string message = key switch {
+            "shared-profile" => T("This profile needs cooperative or isolated workers.", "此配置使用客体 JIT 或稀疏内存，请选择协作或隔离调度。"),
+            "shared-unavailable" => T("Shared workers need an updated runtime. Choose cooperative scheduling.", "此运行环境不支持共享内存并行，请选择协作调度。"),
             "missing-runtime" => T("Keep the complete Congeal folder together.", "请保留完整的 Congeal 文件夹，不要单独移动 EXE。"),
             "missing-python" when File.Exists(Path.Combine(Worker.Root, "local-files.json")) =>
                 T("Restore the bundled Python runtime.", "请还原启动器目录内的 Python 运行环境。"),
@@ -274,6 +388,7 @@ public partial class MainWindow : Window
                 gpuReady = Flag(gpu, "ready");
                 var optional = e.GetProperty("optional");
                 compiler = Flag(optional, "mslCompiler");
+                sharedAvailable = Flag(optional, "sharedWorkers");
                 cxx = Flag(optional, "guestLibcxx");
                 Adapter.Items.Clear();
                 foreach (var row in e.GetProperty("adapters").EnumerateArray())
@@ -283,6 +398,8 @@ public partial class MainWindow : Window
                     Adapter.Items.Add(option);
                     if (Number(row, "index") == Number(gpu, "index")) Adapter.SelectedItem = option;
                 }
+                defaultAdapter = Adapter.SelectedIndex;
+                restoredAdapter = null;
                 hostChecked = true;
                 HostDetails();
                 ReadyMessage();
@@ -293,13 +410,19 @@ public partial class MainWindow : Window
                 version = Text(e, "version");
                 files = (int)Number(e, "files");
                 detected = Text(e, "profile");
+                SetIcon(Text(e, "icon"));
                 Profile.SelectedIndex = Array.IndexOf(Ids, detected);
                 Entry.ItemsSource = e.GetProperty("candidates").EnumerateArray().Select(item => item.GetString()).ToList();
                 Entry.SelectedItem = Text(e, "entry");
+                RestorePreference();
                 BundleDetails();
                 recent.RemoveAll(p => string.Equals(bundle, p, StringComparison.OrdinalIgnoreCase));
                 recent.Insert(0, bundle);
-                if (recent.Count > 6) recent.RemoveAt(6);
+                if (recent.Count > 6)
+                {
+                    if (preferences.Remove(recent[6])) WritePreferences();
+                    recent.RemoveAt(6);
+                }
                 ReadyMessage();
                 SaveHistory();
                 break;
@@ -335,6 +458,10 @@ public partial class MainWindow : Window
                 break;
             case "finished":
                 ReadCounters(e);
+                peakEngines = Number(e, "maxConcurrentEngines");
+                sharedSlices = Number(e, "sharedSlices");
+                sharedFallbacks = Number(e, "sharedFallbacks");
+                committedSlices = Number(e, "committedSlices");
                 result = Text(e, "status");
                 report = Text(e, "report");
                 ended = true;
@@ -348,7 +475,7 @@ public partial class MainWindow : Window
                     "window-closed" => T("Window closed", "窗口已关闭"),
                     "frame-limit" => T("Frame limit reached", "已达到帧数上限"),
                     _ => T("App exited", "应用已退出")
-                }, Counters(), "#129875");
+                }, Counters() + SchedulingResult(), "#129875");
                 break;
             case "error":
                 failed = true;
@@ -369,6 +496,20 @@ public partial class MainWindow : Window
 
     private string Counters() => T($"{frames:N0} frames    ·    {draws:N0} draws    ·    {dispatches:N0} dispatches",
                                    $"{frames:N0} 帧    ·    {draws:N0} 次绘制    ·    {dispatches:N0} 次计算");
+
+    private string SchedulingResult()
+    {
+        if (Workers.SelectedIndex < 1) return "";
+        string summary = peakEngines > 1
+            ? T($"    ·    Peak {peakEngines} concurrent", $"    ·    峰值并行 {peakEngines} 路")
+            : T("    ·    No overlap", "    ·    未观察到并行");
+        if (SharedSelected)
+            summary += sharedSlices > 0
+                ? T($"    ·    {sharedSlices:N0} shared slices", $"    ·    共享执行 {sharedSlices:N0} 次")
+                : sharedFallbacks > 0 ? T("    ·    Fell back", "    ·    已回退")
+                : T("    ·    No shared work", "    ·    未进入共享执行");
+        return summary;
+    }
 
     private async Task Invoke(string[] parameters)
     {
@@ -416,7 +557,12 @@ public partial class MainWindow : Window
         ended = false;
         bundle = name = version = report = detected = "";
         Entry.ItemsSource = null;
-        Profile.SelectedIndex = 0;
+        if (restoredAdapter != null && Adapter.SelectedItem == restoredAdapter)
+            Adapter.SelectedIndex = defaultAdapter;
+        restoredAdapter = null;
+        Remember.IsChecked = false;
+        SetIcon("");
+        Profile.SelectedIndex = Workers.SelectedIndex = 0;
         BundleDetails();
         History();
         Notice(T("Inspecting app", "正在检查应用"), T("Looking for an ARM64 executable…", "正在识别 ARM64 可执行文件…"));
@@ -426,6 +572,7 @@ public partial class MainWindow : Window
     private async Task RunApp(int limit = 0)
     {
         if (!Launch.IsEnabled || Entry.SelectedItem is not string entry || Adapter.SelectedItem is not ComboBoxItem gpu) return;
+        SavePreference();
         result = report = "";
         ended = stopping = false;
         running = true;
@@ -435,9 +582,12 @@ public partial class MainWindow : Window
         timer.Start();
         try
         {
-            await Invoke(new[] { "run", bundle, "--entry", entry, "--gpu", (string)gpu.Tag,
-                "--profile", Selected, "--control", "--workers", new[] { "1", "2", "4" }[Workers.SelectedIndex],
-                "--frames", limit.ToString(CultureInfo.InvariantCulture) });
+            peakEngines = sharedSlices = sharedFallbacks = committedSlices = 0;
+            var args = new List<string> { "run", bundle, "--entry", entry, "--gpu", (string)gpu.Tag,
+                "--profile", Selected, "--control", "--workers", new[] { "1", "2", "4", "2", "4" }[Workers.SelectedIndex],
+                "--frames", limit.ToString(CultureInfo.InvariantCulture) };
+            if (SharedSelected) args.Add("--shared-workers");
+            await Invoke(args.ToArray());
         }
         finally
         {
@@ -506,13 +656,23 @@ public partial class MainWindow : Window
 
     private void ProfileChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (IsLoaded && !busy) UpdateControls();
+        if (!IsLoaded || busy) return;
+        UpdateControls();
+        if (bundle != "" && Profile.SelectedIndex >= 0 && Workers.SelectedIndex >= 0)
+            ReadyMessage();
     }
 
     private async void CheckHost(object sender, RoutedEventArgs e) => await Doctor();
     private async void StartGame(object sender, RoutedEventArgs e) => await RunApp();
     private async void StopGame(object sender, RoutedEventArgs e) => await RequestStop();
-    private void ClearHistory(object sender, RoutedEventArgs e) { recent.Clear(); SaveHistory(); }
+    private void ClearHistory(object sender, RoutedEventArgs e)
+    {
+        recent.Clear();
+        preferences.Clear();
+        Remember.IsChecked = false;
+        WritePreferences();
+        SaveHistory();
+    }
     private void SwitchLanguage(object sender, RoutedEventArgs e)
     {
         zh = !zh;
@@ -572,6 +732,27 @@ public partial class MainWindow : Window
             }
             Capture("empty");
             await Inspect(Path.GetFullPath(arguments[1]));
+            if (arguments.Contains("--settings") && Launch.IsEnabled)
+            {
+                testPreferences = Path.Combine(dir, "test-profiles.json");
+                Remember.IsChecked = true;
+                Workers.SelectedIndex = 1;
+                SavePreference();
+                LoadPreferences();
+                var saved = preferences[bundle];
+                preferences[bundle] = saved with { GPU = "" };
+                await Inspect(Path.GetFullPath(arguments[1]));
+                if (Remember.IsChecked == true || Workers.SelectedIndex != 0) return;
+                preferences[bundle] = saved;
+                await Inspect(Path.GetFullPath(arguments[1]));
+                if (Remember.IsChecked != true || Workers.SelectedIndex != 1) return;
+                Remember.IsChecked = false;
+                RememberChanged(Remember, new RoutedEventArgs());
+                if (File.Exists(testPreferences) || preferences.Count != 0) return;
+                Workers.SelectedIndex = 0;
+            }
+            if (arguments.Contains("--shared")) Workers.SelectedIndex = 4;
+            else if (arguments.Contains("--isolated")) Workers.SelectedIndex = 1;
             Capture("loaded");
             bool canRun = Launch.IsEnabled;
             bool run = arguments.Contains("--run"), cancel = arguments.Contains("--cancel");
@@ -591,7 +772,9 @@ public partial class MainWindow : Window
                 !run || ended && !failed && frames == 3 && draws > 0 &&
                 (Selected == "metalkit" || swapFrames == 3));
             File.WriteAllText(Path.Combine(dir, "summary.json"), JsonSerializer.Serialize(
-                new { ok, ready, canRun, result, frames, swapFrames, draws, dispatches, profile = Selected }));
+                new { ok, ready, canRun, result, frames, swapFrames, draws, dispatches, profile = Selected,
+                      icon = BundleIcon.Source != null, scheduler = Workers.SelectedIndex, sharedAvailable, peakEngines,
+                      sharedSlices, sharedFallbacks, committedSlices }));
             code = ok ? 0 : 1;
         }
         finally { Application.Current.Shutdown(code); }

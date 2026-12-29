@@ -45,6 +45,13 @@ def helper_status(name):
     return 'build-on-demand' if shutil.which('gcc.exe') else 'gcc-missing'
 
 
+def shared_engine_available():
+    """Check the selected engine for the shared ARM64 worker ABI."""
+    from unicorn.unicorn_py3.unicorn import uclib
+    return all(hasattr(uclib, f'congeal_{name}_v1') for name in (
+        'worker', 'group', 'sync', 'generation', 'imports', 'slice', 'yield', 'import_data'))
+
+
 def probe(cpu, backend, cxx, gpu):
     """CPU and GPU probes are independent. Never include raw loader errors."""
     host = dict(windowsX64=sys.platform == 'win32' and sys.maxsize > 2**32
@@ -78,6 +85,9 @@ def probe(cpu, backend, cxx, gpu):
                               pillow=importlib.util.find_spec('PIL') is not None,
                               mslCompiler=directory.is_absolute() and all(
                                   (directory / name).is_file() for name in ('metal.exe', 'metallib.exe')))
+    result['optional']['sharedWorkers'] = bool(
+        result['cpu']['ready'] and result['optional']['nativeImports'] in ('cached', 'build-on-demand')
+        and shared_engine_available())
     result['ready'] = (host['windowsX64'] and host['pythonSupported'] and result['cpu']['ready']
                        and result['vulkan']['ready'] and result['timedSlices'] in ('cached', 'build-on-demand'))
     return result

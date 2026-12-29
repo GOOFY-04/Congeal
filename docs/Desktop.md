@@ -8,7 +8,7 @@ The desktop preview launches trusted macOS ARM64 applications on Windows x64. A 
 
 1. Start `Congeal.exe` in the local Windows folder or `dist/Congeal/Congeal.exe` in a prepared checkout. Use **English** or **简体中文** to switch languages.
 2. Drag in an expanded `.app` folder or a ZIP with one top-level application. The folder and ZIP buttons do the same thing. A file argument opens the inspection page. Nothing launches during inspection.
-3. Review the ARM64 executable, profile and Vulkan GPU. If the app starts through a script, select a binary entry. Congeal never runs the script. Intel-only executables are unsupported.
+3. Review the ARM64 executable, profile and Vulkan GPU. Select **Remember settings** to reuse these choices and the scheduling mode for this app on the next launch. If the app starts through a script, select a binary entry. Congeal never runs the script. Intel-only executables are unsupported.
 4. Select **Launch**. Initial translation and shader compilation can take minutes. Before the first draw or dispatch, the status line shows guest threads, mapped memory, shader libraries and pipeline creations. It switches to frames, draws and compute dispatches as GPU work completes. Guest threads can run cooperatively even on a machine with many cores.
 5. Close the guest window or select **Stop** to interrupt at a runtime checkpoint. A force stop becomes available after eight seconds. An interrupted application can lose unsaved work. A forced stop may leave no report.
 
@@ -28,7 +28,21 @@ The desktop preview launches trusted macOS ARM64 applications on Windows x64. A 
 | Unreal Engine 5 | Experimental Apple 7 selection and sparse address reservations. See [current limitations](Game-Engines.md). |
 | No window | Runs a guest without presenting a surface. Console text is suppressed. |
 
-The Unity presets make available only the selected Windows fonts (Arial, Arial Bold and Microsoft YaHei, when present) as read-only inputs. The default scheduler is cooperative. The optional two- and four-worker modes can be slower when guest threads mostly enter host services or touch the same memory. They do not increase guest CPU count automatically.
+The Unity presets make available only the selected Windows fonts (Arial, Arial Bold and Microsoft YaHei, when present) as read-only inputs.
+
+### Choosing a scheduler
+
+Leave **Cooperative** selected for a first launch. The two- and four-worker options are experimental.
+Isolated workers use private snapshots. Shared workers are intended for CPU tasks such as Blender
+Cycles or llama.cpp and require the updated vector engine and native imports. The launcher checks
+availability before launch. Unity Mono uses guest JIT and Unreal uses sparse reservations, so those
+profiles support cooperative or isolated workers only.
+
+For profiles with a fixed guest CPU count, this selection changes the host workers only.
+For other profiles, explicitly choosing more workers also exposes that many CPUs to the guest.
+The result shows the observed peak concurrent engines and whether shared work actually occurred.
+Applications with few runnable threads or frequent graphics services may run slower. A lack of
+observed overlap is normal in a single-threaded app. See [ARM64 scheduling](ARM64-Parallel.md).
 
 ## Build and install locally
 
@@ -51,7 +65,7 @@ helper. With Python 3.11+ and the .NET 8 SDK on the build machine, run
 ```powershell
 python -I -B tools/portable_desktop.py --out dist/Congeal-local --backend-dir target/release --download
 python -I -B tools/portable_desktop.py --out dist/Congeal-local --verify-only
-.\\dist\\Congeal-local\\Congeal.exe
+.\dist\Congeal-local\Congeal.exe
 ```
 
 The assembler requires a new output folder. It verifies pinned Python
@@ -76,13 +90,14 @@ explanations for common failures and keeps detailed diagnostics local.
 
 ## Local data
 
-* Recent paths stay in the user's local application data under `Congeal/recent.json`. **Clear** removes this list only.
+* Recent paths stay in local application data under `Congeal/recent.json`. Optional per-app settings are saved on launch in `Congeal/profiles.json` for up to six recent apps. Settings are used only when the app version and detected profile match, the entry still exists and the GPU is unambiguous. Clearing **Remember settings** forgets the current app's saved choices. **Clear** removes both lists and leaves applications and reports intact.
+* When available, the launcher reads a bounded PNG thumbnail from the declared local ICNS file. It does not send icons to external services or save a separate icon cache.
 * Imported bundles stay in `target/desktop/imports` under a SHA-256 directory. Reimporting an unchanged ZIP reuses the copy. Imports require a single outer app with a regular Info.plist and a compatible executable. The importer rejects ambiguous paths, unsupported links, encrypted files and expanded contents over 12 GiB.
 * Reports stay in `target/desktop/reports`. Imports and reports can be removed while no guest is running. Check reports before sharing them. Neither reports nor application files are uploaded by the launcher.
 
 ## Verification
 
-`python -I -B tests/desktop.py` runs the offline importer and profile tests. The optional WPF self-test takes a trusted bundle or ZIP, records only the launcher's own UI under `target/desktop/smoke` and leaves normal history untouched. Without an explicit test option it only checks the selected app. Add `--run` for three frames or `--cancel` for a stop during loading.
+`python -I -B tests/desktop.py` runs the offline importer and profile tests. The optional WPF self-test takes a trusted bundle or ZIP, records only the launcher's own UI under `target/desktop/smoke` and leaves normal history untouched. Without an explicit test option it only checks the selected app. Add `--run` for three frames or `--cancel` for a stop during loading. Add `--settings` to check saving, reopening and forgetting a profile in an isolated directory, `--shared` to select four shared workers, or `--isolated` for two isolated workers.
 
 ```powershell
 .\dist\Congeal\Congeal.exe --selftest .\Pebble.app --run

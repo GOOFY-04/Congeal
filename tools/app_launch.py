@@ -1,5 +1,6 @@
 """Local JSON-lines worker for the Congeal desktop launcher. No shell commands."""
 import argparse
+import base64
 import contextlib
 import hashlib
 import io
@@ -42,7 +43,56 @@ def label(value):
     return ''.join(c for c in value if c.isprintable())[:120].strip()
 
 
-def identify(app):
+def app_icon(info, paths):
+    """Return 64x64 BGRA pixels from a small declared ICNS PNG, or no icon."""
+    name = info.get('CFBundleIconFile')
+    if not isinstance(name, str) or not 0 < len(name) <= 255 or any(c in name for c in '/\\:'):
+        return ''
+    # Only select from the validated bundle file table. No path construction
+    # from untrusted metadata, shell icon handlers or external decoders.
+    path = paths.get('Resources/'+name+('' if name.lower().endswith('.icns') else '.icns'))
+    if path is None:
+        return ''
+    try:
+        from PIL import Image
+        with path.open('rb') as f:
+            header = f.read(8)
+            if (len(header) != 8 or header[:4] != b'icns'
+                    or not 8 < int.from_bytes(header[4:], 'big') == os.fstat(f.fileno()).st_size <= 8 << 20):
+                return ''
+            remaining = int.from_bytes(header[4:], 'big')-8
+            images = {}
+            for _ in range(128):
+                if not remaining:
+                    break
+                chunk = f.read(8)
+                length = int.from_bytes(chunk[4:], 'big')
+                if len(chunk) != 8 or not 8 <= length <= remaining:
+                    return ''
+                remaining -= length
+                if chunk[:4] in (b'ic11', b'ic12', b'ic07', b'ic08', b'ic13') and 32 < length <= 384 << 10:
+                    data = f.read(length-8)
+                    if data[:8] == b'\x89PNG\r\n\x1a\n' and data[12:16] == b'IHDR':
+                        size = int.from_bytes(data[16:20], 'big')
+                        if size in (32, 64, 128, 256) and data[16:20] == data[20:24]:
+                            images[size] = data
+                else:
+                    f.seek(length-8, os.SEEK_CUR)
+            if remaining:
+                return ''
+        for size in (128, 64, 256, 32):
+            if size in images:
+                with Image.open(io.BytesIO(images[size]), formats=('PNG',)) as image:
+                    if image.size != (size, size) or image.is_animated:
+                        return ''
+                    rgba = image.convert('RGBA').resize((64, 64), Image.Resampling.LANCZOS)
+                    return base64.b64encode(rgba.tobytes('raw', 'BGRA')).decode('ascii')
+    except (ImportError, OSError, ValueError, SyntaxError, OverflowError):
+        pass
+    return ''
+
+
+def identify(app, *, icon=False):
     check(app.suffix.lower() == '.app' and app.is_dir(), 'choose-app')
     prog = Program.open(app, discover=True)
     stem = prog.bundle + '/Contents/'
@@ -73,7 +123,8 @@ def identify(app):
         entry = candidates[0] if len(candidates) == 1 else ''
     return dict(name=label(info.get('CFBundleDisplayName')) or label(info.get('CFBundleName'))
                 or label(app.stem), version=label(info.get('CFBundleShortVersionString')),
-                entry=entry, candidates=candidates, profile=profile, path=str(app), files=len(paths))
+                entry=entry, candidates=candidates, profile=profile, path=str(app), files=len(paths),
+                icon=app_icon(info, paths) if icon else '')
 
 
 def import_zip(path, store=STORE):
@@ -192,6 +243,27 @@ def stop_reason(data):
     return 'unknown'
 
 
+def scheduler_args(flags, workers, shared, native):
+    """Keep profile-specific guest CPU counts separate from host workers."""
+    check(workers in (1, 2, 4), 'invalid-workers')
+    args = ['--native-imports'] if native else []
+    if shared:
+        check(workers > 1 and native, 'shared-unavailable')
+        check('--guest-jit' not in flags and '--reserve-gib' not in flags, 'shared-profile')
+        args.append('--shared-workers')
+    if workers > 1:
+        args += ['--parallel-workers', str(workers)]
+        if '--guest-cpus' not in flags:
+            args += ['--guest-cpus', str(workers)]
+    return args
+
+
+def scheduler_stats(data):
+    stats = data.get('parallel', {})
+    return {key: stats.get(key, 0) for key in ('maxConcurrentEngines', 'sharedSlices',
+                                              'sharedFallbacks', 'committedSlices')}
+
+
 def execute(opts, metadata):
     profile = opts.profile or metadata['profile']
     entry = opts.entry or metadata['entry']
@@ -210,11 +282,12 @@ def execute(opts, metadata):
     args = ['run', '--backend', str(opts.backend), '--engine', str(opts.engine), '--gpu', opts.gpu,
             '--high-qos', '--prefer-performance-cores', '--progress', '1', '--timeout', '7200',
             '--quiet', '--report', str(report)]
-    if opts.workers > 1:
-        args += ['--parallel-workers', str(opts.workers)]
-    from host_tools import helper_status
-    if helper_status('guest_gate') in ('cached', 'build-on-demand'):
-        args.append('--native-imports')
+    from host_tools import helper_status, shared_engine_available
+    native = helper_status('guest_gate') in ('cached', 'build-on-demand')
+    args += scheduler_args(flags, opts.workers, opts.shared_workers, native)
+    if opts.shared_workers:
+        runner.load_engine(opts.engine)
+        check(shared_engine_available(), 'shared-unavailable')
     # Peek at the private parent pipe without starting a blocking CRT read.
     # The launcher owns this input and the guest receives no stdin.
     if opts.control:
@@ -245,7 +318,7 @@ def execute(opts, metadata):
     summary = {k: first.get(k, 0) for k in ('draws', 'dispatches', 'presents', 'submissions')}
     summary['frames'] = max(summary['presents'], first.get('viewCapture', {}).get('frames', 0))
     summary['swapchain'] = first.get('swapchain', {}).get('frames', 0)
-    emit('finished', **summary, status=data.get('status', 'unknown'), exitCode=code,
+    emit('finished', **summary, **scheduler_stats(first), status=data.get('status', 'unknown'), exitCode=code,
          reason=stop_reason(data), report=str(report))
     return code
 
@@ -260,6 +333,7 @@ def main(argv=None):
     p.add_argument('--entry')
     p.add_argument('--profile', choices=PROFILES)
     p.add_argument('--workers', type=int, default=1, choices=(1, 2, 4))
+    p.add_argument('--shared-workers', action='store_true')
     p.add_argument('--frames', type=int, default=0)
     p.add_argument('--control', action='store_true')
     opts = p.parse_args(argv)
@@ -270,7 +344,7 @@ def main(argv=None):
         path = opts.app.resolve(strict=True)
         if opts.action == 'inspect' and path.suffix.lower() == '.zip':
             path = import_zip(path)
-        result = identify(path)
+        result = identify(path, icon=opts.action == 'inspect')
         if opts.action == 'inspect':
             emit('bundle', **result)
             return 0
@@ -278,6 +352,7 @@ def main(argv=None):
     except Exception as error:
         known = {'choose-app', 'no-arm64', 'too-many-entries', 'choose-entry', 'invalid-adapter',
                  'invalid-frame-count', 'invalid-cache', 'archive-size', 'insufficient space for app',
+                 'shared-unavailable', 'shared-profile', 'invalid-workers',
                  'choose an archive containing one application', 'expanded bundle exceeds import budget'}
         message = str(error)
         emit('error', code=message if message in known else
