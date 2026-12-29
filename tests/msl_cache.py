@@ -81,6 +81,20 @@ class CacheTest(unittest.TestCase):
         self.assertTrue(record['accepted'])
         return result, record.get('diskCacheHit')
 
+    def test_default_dialect_does_not_replace_an_explicit_version(self):
+        source = msl.hashlib.sha256(self.source).hexdigest()
+        vm = guest()
+        vm.msl_default = 0x30001
+        vm.manifest_cache = {(source, version, True, None): fixture(index)
+                             for index, version in enumerate((0x20003, 0x30000, 0x30001))}
+        self.assertEqual(self.build(vm)[0], fixture(2))
+        self.assertEqual(self.build(vm, languageVersion=0x20003)[0], fixture(0))
+        self.assertEqual(self.build(vm, languageVersion=0x30000)[0], fixture(1))
+        with self.assertRaisesRegex(ValueError, 'no exact precompiled'):
+            self.build(vm, languageVersion=0x40000)
+        self.assertFalse(self.calls)
+        self.assertEqual([row['requestedVersion'] for row in vm.compilations], ['3.1', '2.3', '3.0', '4.0'])
+
     def test_manifest_exact_source_and_options_only(self):
         source = msl.hashlib.sha256(self.source).hexdigest()
         key = (source, 0x30000, True, None)

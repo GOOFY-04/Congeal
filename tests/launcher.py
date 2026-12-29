@@ -3855,6 +3855,21 @@ class BufferTests(unittest.TestCase):
         self.assertNotEqual(first['constantSha256'], second['constantSha256'])
         self.assertEqual(first['limitsSha256'], second['limitsSha256'])
         self.assertNotEqual(second['limitsSha256'], third['limitsSha256'])
+
+        def launch(**changes):
+            vm.function_records[2].update(changes)
+            vm.pipeline.launch_keys[987654321] = launch_key(
+                vm, 2, key, dict(threadExecutionWidth=32, maxTotalThreadsPerThreadgroup=1024))
+            enc._digest_launches(records)
+            return enc.dispatch_log[-1]
+
+        alternate = launch(version='3.1')
+        self.assertNotEqual(first['functionSha256'], alternate['functionSha256'])
+        self.assertEqual(first['sourceFunctionSha256'], alternate['sourceFunctionSha256'])
+        for changes in (dict(fastMath=True), dict(fastMath=False, macroSha256='b'*64),
+                        dict(optimization='-O2'), dict(sha256='d'*64)):
+            self.assertNotEqual(launch(**changes)['sourceFunctionSha256'], first['sourceFunctionSha256'])
+        self.assertNotIn('sourceFunctionSha256', launch(binary=True))
         self.assertNotIn('private', str(enc.dispatch_log))
         self.assertNotIn('987654321', str(enc.dispatch_log))
 

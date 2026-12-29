@@ -1303,6 +1303,7 @@ class EncoderABI:
         def ordinal(handle):
             return aliases.setdefault(handle, len(aliases)+1) if handle else 0
         functions, constants, limits = hashlib.sha256(), hashlib.sha256(), hashlib.sha256()
+        source_inputs = hashlib.sha256()
         pipelines = self.vm.pipeline.launch_keys if self.vm else {}
         pipeline = None
         count = inline = invocations = unknown = indirect = 0
@@ -1346,6 +1347,10 @@ class EncoderABI:
                     functions.update(pipeline[0])
                     constants.update(pipeline[1])
                     limits.update(pipeline[2])
+                    if len(pipeline) < 4 or not pipeline[3]:
+                        source_inputs = None
+                    elif source_inputs is not None:
+                        source_inputs.update(pipeline[3])
                 else:
                     unknown += 1
                 if op != 20:
@@ -1373,6 +1378,8 @@ class EncoderABI:
                                           constantSha256=None if unknown else constants.hexdigest(),
                                           limitsSha256=None if unknown else limits.hexdigest(),
                                           inlineBindings=inline, inlineSha256=parameters.hexdigest() if inline else None))
+            if not unknown and source_inputs is not None:
+                self.dispatch_log[-1]['sourceFunctionSha256'] = source_inputs.hexdigest()
             if self.grid_runs:
                 self.dispatch_log[-1]['gridRuns'] = runs
                 self.grid_rows += len(runs or ())

@@ -218,7 +218,7 @@ def write_source(directory, source):
 
 
 def compile_library(vm, device, source, options, error, optimization=None):
-    requested = options.get('languageVersion', 0) or 0x20003
+    requested = options.get('languageVersion', 0) or getattr(vm, 'msl_default', 0x20003)
     # Opt-in compatibility experiment. No edits to the original source.
     v = min(requested, vm.msl_ceiling) if vm.msl_ceiling else requested
     major, minor = v >> 16, v & 65535

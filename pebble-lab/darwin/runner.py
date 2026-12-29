@@ -537,6 +537,9 @@ class Launcher:
                            timer=time.get_clock_info('perf_counter').implementation,
                            tickNanoseconds=clocks.resolution_ns)
         self.report['guestMacOS'] = options.guest_macos
+        self.msl_default = getattr(options, 'msl_default', None)
+        if self.msl_default:
+            self.report['defaultMSL'] = self.msl_default
         self.report['guestCPUs'] = getattr(options, 'guest_cpus', 1)
         if getattr(options, 'experimental_unified_metal', False):
             self.report['guestMemoryProfile'] = 'emulated-shared'
@@ -654,6 +657,8 @@ class Launcher:
                 identity = [record['arm64Sha256'], record.get('linkedSha256', []),
                             self.report.get('backendSha256'), options.gpu, options.guest_macos,
                             system.experimental_family, options.msl23]
+                if self.msl_default:
+                    identity.append(['defaultMSL', self.msl_default, self.report['metalManifestSha256']])
                 if getattr(options, 'guest_variables', None):
                     identity.append(sorted(options.guest_variables.items()))
                 shader_cache = ShaderCache(options.godot_shader_cache, json.dumps(identity).encode())
@@ -690,6 +695,9 @@ class Launcher:
                 from slice_clock import link_text
                 vm.text_regions = link_text(vm.uc, ((s.address, (s.size+4095) & ~4095)
                                                     for s in vm.image.segments if s.prot == 5))
+            if self.msl_default:
+                major, minor = map(int, self.msl_default.split('.'))
+                vm.msl_default = (major << 16) | minor
             vm.manifest_cache = self.manifest_cache
             vm.msl_capture = self.msl_capture
             vm.pipeline.cache_capacity = options.compute_cache_size
@@ -1229,6 +1237,8 @@ def parser():
             c.add_argument('--experimental-unified-metal', action='store_true',
                            help='expose an emulated Apple Metal device using guest mapped shared buffers')
             c.add_argument('--msl23', action='store_true', help='opt in to an MSL 2.3 language ceiling')
+            c.add_argument('--msl-default', choices=('3.0', '3.1'),
+                           help='language for unspecified MSL requests with an exact offline manifest')
             c.add_argument('--relaxed-debug-groups', action='store_true',
                            help='count unmatched Metal debug markers instead of stopping at a nesting error')
             c.add_argument('--swapchain', action='store_true',
@@ -1388,6 +1398,10 @@ def main(argv=None, *, observer=None, on_progress=None):
                 'supply --metal-manifest and --manifest-sha256 together')
         require(opts.metal_manifest is None or not (opts.msl23 or opts.retry_optimization),
                 'a Metal manifest requires the exact language and optimization settings')
+        if opts.msl_default:
+            require(opts.metal_manifest is not None, '--msl-default requires an exact Metal manifest')
+            require(opts.msl_default != '3.1' or opts.guest_macos == '14.0',
+                    'MSL 3.1 requires the macOS 14 profile')
         from compute_replay import DEFAULT_MIB, budget, selectors
         opts.replay_compute = selectors(opts.replay_compute, opts.replay_matches)
         require(opts.replay_compute or opts.capture_replay is None, 'replay capture needs --replay-compute')

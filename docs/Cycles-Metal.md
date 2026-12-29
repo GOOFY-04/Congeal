@@ -128,6 +128,16 @@ channel, including 41 by more than 64. The mean absolute RGB error was
 An earlier paired trial also had 688 pixels over two levels. The time
 to the last sample was 10.44 s and 258.34 s in that trial.
 
+A [separate MSL 3.1 run](#exact-msl-31) on the preview 0.4 engine
+accepted the exact macOS 14 library. It reached the last sample in
+10.05 s on Metal (35.937 s process time, 4.053 s timed Vulkan work)
+and 272.09 s on four ARM64 CPU workers (299.469 s process time).
+Other tests ran during the CPU reference. This is an image check and
+the timings are descriptive. Of the 614,400 pixels, 611,298 matched
+exactly, 688 differed by more than two levels and 41 by more than 64.
+The CPU run overlapped for 253.38 s across 10,213 native groups, with
+no fallback or replay. The project save took 39.75 s.
+
 Use the exact MSL 3.0 manifest above. Rebuild the vector engine first.
 
 ```powershell

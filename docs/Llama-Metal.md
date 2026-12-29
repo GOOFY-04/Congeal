@@ -507,7 +507,7 @@ into higher decode throughput in this sample. Use the same instrumentation for t
 greedy completion within the same 128-token context. The speed reported
 by llama.cpp covers 63 decode calls. The first token comes from prompt
 evaluation. Both profiles require the full 29/29 layer offload, an exact
-answer digest and a fresh matching Windows control. They request MSL 2.3
+answer digest and a fresh matching Windows control. These commands use the MSL 2.3 default
 even on the experimental device profiles.
 
 ```powershell
@@ -556,3 +556,71 @@ answer byte for byte with 41,472 dispatches and 384 submissions. The two
 optimized runs reached about half of the native decode rate. Process time
 also includes import, graph preparation and teardown. This small prompt
 does not measure sustained chat speed or large-context memory use.
+
+### Xcode MSL 3.0 and 3.1 comparison
+
+The [original b13743 Metal backend](https://github.com/ggml-org/llama.cpp/blob/b13743/ggml/src/ggml-metal/ggml-metal-device.m)
+leaves the language version unspecified when Metal 4 tensors are disabled.
+Congeal normally resolves that default to MSL 2.3. An opt-in
+`--msl-default` selects 3.0 or 3.1 with an exact offline manifest.
+Explicit guest language choices keep their own keys. The MSL 3.1 path
+requires the macOS 14 profile. The 7B test uses that guest profile for
+all three language versions.
+
+The [builder](../tools/build_llama_metal.py) verifies the upstream archive
+and the ARM64 Metal dylib. It reads each pair of embedded source symbols
+and requires the 39 ranges to cover the whole source section without
+overlap. Only the original embed macro is enabled. Both
+[MSL 3.0](https://github.com/GOOFY-04/Congeal/actions/runs/52534576543)
+and [MSL 3.1](https://github.com/GOOFY-04/Congeal/actions/runs/52531847743)
+used Xcode 16.4. Each version produced 37 libraries with 1,312 functions
+in total. The two Metal 4 tensor modules compiled to empty containers.
+The builder requires both original source digests and exact, target-specific
+96-byte containers for them. No tensor kernel ran. BF16 was disabled.
+
+| Language | SIMD32 decode | Matched native Vulkan | Matrix decode with tracing | Matched native Vulkan |
+| --- | ---: | ---: | ---: | ---: |
+| 2.3 | 23.61 | 46.35 | 21.28 | 46.93 |
+| 3.0 | 23.15 | 44.70 | 21.02 | 47.06 |
+| 3.1 | 23.96 | 47.37 | 21.29 | 46.70 |
+
+All rates are tokens/s for the 64-token prompt test on the RTX 4060
+Laptop GPU. Each cell is one measurement. Treat this as a compatibility
+check. The traced matrix path has extra CPU work. Each 3.x run hit 39
+exact manifest entries with no fallback or pipeline failure. All runs
+matched the native answer byte for byte, issued 41,472 dispatches and
+submitted 384 batches. The full ARM64 process took 24.813 s in the
+3.1 SIMD32 run, including startup and teardown. Timed GPU work was 2.256 s.
+
+The matrix control also ran at 16 tokens on each version. All 80 short
+and 320 long submission records agreed across dialects on source, macros,
+math mode, entry point, constants, limits, argument data, bindings and
+launch dimensions. The original `functionSha256` includes the language
+version and remains authoritative for replay. The verifier pins it
+separately per version. The additional `sourceFunctionSha256` omits
+only that version from the source request identity. It is unavailable
+for opaque binary libraries. The 2.3 baseline supplies the common
+source and grid sequences.
+
+To reproduce, use the pinned b13743 archive specified above. Run the
+[manual workflow](../.github/workflows/llama-metal.yml) or build on a Mac
+from this checkout. The builder needs no model, guest log or private capture.
+
+```bash
+python3 -I -B tools/build_llama_metal.py --archive llama-b13743-bin-macos-arm64.tar.gz --msl 3.1 --out target/llama-metal3
+```
+
+Transfer the complete output folder. Compare the manifest SHA-256 with the
+trusted build log before use. On Windows, supply that digest in
+`$env:CONGEAL_LLAMA_SHA256`. For 3.0, change both the selected version
+and the library folder and use its own digest.
+
+```powershell
+$msl = @('--msl-default', '3.1', '--metal-manifest', 'target/llama-metal3/manifest.json',
+         '--manifest-sha256', $env:CONGEAL_LLAMA_SHA256)
+python -I -B tests/llama_7b.py --gpu 4060 --tokens 64 --guest-bin target/qwen7-run/bin @msl --out target/qwen7-msl31
+python -I -B tests/llama_7b.py --gpu 4060 --tokens 64 --guest-bin target/qwen7-run/bin --simd-matrix @msl --out target/qwen7-msl31-mm
+```
+
+As in the earlier runs, repeat a command with `--verify-only` for an
+offline check. Use a new output directory for each live run.

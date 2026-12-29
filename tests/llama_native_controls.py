@@ -16,6 +16,29 @@ class NativeControlTests(unittest.TestCase):
            '    Vulkan1 model buffer size = 934.69 MiB\n')
     cpu = 'offloaded 0/29 layers to GPU\nCPU_Mapped model buffer size = 1059.89 MiB\n'
 
+    def test_matrix_dialect_and_source_checks_are_independent(self):
+        import hashlib
+        from unittest.mock import patch
+        import llama_7b as app
+
+        def digest(value):
+            return hashlib.sha256(value.encode('ascii')).hexdigest()
+
+        base = dict(sourceFunctionSha256='a'*64, functionSha256='b'*64, gridSha256='c'*64)
+        rows = [base, dict(base, sourceFunctionSha256='d'*64)]
+        with (patch.dict(app.MATRIX_FUNCTIONS['3.1'], {16: digest('b'*128)}),
+              patch.dict(app.MATRIX_SOURCE, {16: digest('a'*64+'d'*64)}),
+              patch.dict(app.MATRIX_TRACE, {16: ('unused', digest('c'*128))})):
+            app.check_trace(rows, 16, '3.1')
+            for key in base:
+                for value in ('e'*64, None, 'x'):
+                    with self.assertRaisesRegex(ValueError, key):
+                        app.check_trace([dict(base, **{key: value}), rows[1]], 16, '3.1')
+            with self.assertRaisesRegex(ValueError, 'sourceFunctionSha256'):
+                app.check_trace(list(reversed(rows)), 16, '3.1')
+            with self.assertRaisesRegex(ValueError, 'functionSha256'):
+                app.check_trace(rows, 16, '3.0')
+
     def test_exact_device(self):
         pick = native.select_adapter
         self.assertEqual(pick(self.adapters, 'Discrete'), 'Vulkan1')

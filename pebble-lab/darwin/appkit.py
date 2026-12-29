@@ -1012,7 +1012,7 @@ class AppKit:
             if op == 'preserveInvariance':
                 return v.get(op, 0)
             if op in ('fastMathEnabled','languageVersion','preprocessorMacros'):
-                return v.get(op,{'fastMathEnabled':1,'languageVersion':0x20003,'preprocessorMacros':0}[op])
+                return v.get(op,{'fastMathEnabled':1,'languageVersion':getattr(self.vm, 'msl_default', 0x20003),'preprocessorMacros':0}[op])
         if kind=='NSRunningApplication' and op=='activateWithOptions:':
             self.vm.objects[self.application][1]['active']=True
             return 1

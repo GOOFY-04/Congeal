@@ -112,7 +112,7 @@ BOOL_FIELDS = {'threadGroupSizeIsMultipleOfThreadExecutionWidth', 'supportArgume
 def launch_key(vm, fn, constant, limits):
     """Compare requested MSL inputs without retaining source, function names or pointers."""
     record = vm.function_records.get(fn)
-    function = None
+    function = source_input = None
     if record:
         if record.get('binary'):
             request = ['metallib', record['sha256'], vm.metal_functions[fn]]
@@ -121,9 +121,15 @@ def launch_key(vm, fn, constant, limits):
                        record.get('optimization'), vm.metal_functions[fn]]
             if 'macroSha256' in record:
                 request.append(record['macroSha256'])
+            # The normal identity includes language version and remains
+            # authoritative for replay. Also compare the same source,
+            # macros, math mode, optimization and function across dialects.
+            common = [request[0], *request[2:]]
+            source_input = hashlib.sha256(json.dumps(common, separators=(',', ':')).encode()).digest()
         function = hashlib.sha256(json.dumps(request, separators=(',', ':')).encode()).digest()
     return (function, constant or hashlib.sha256(b'').digest(),
-            struct.pack('<II', limits['threadExecutionWidth'], limits['maxTotalThreadsPerThreadgroup']))
+            struct.pack('<II', limits['threadExecutionWidth'], limits['maxTotalThreadsPerThreadgroup']),
+            source_input)
 
 
 class PipelineABI:

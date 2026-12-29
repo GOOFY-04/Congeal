@@ -29,6 +29,40 @@ MATRIX_TRACE = {
 }
 
 
+# Each full function identity includes the requested language version.
+# The source key excludes only that field. Both the source key and the
+# launch geometry must agree with the original MSL 2.3 control.
+MATRIX_SOURCE = {
+    16: 'bba863cba7e71d41225741dffea5b1feb71305cd23c589a0e66e33e7755f1a8e',
+    64: '915e2e0ef00c7248bd371f2887739f7e6fa5e020f2d325c07b9fa3faee4b13a7',
+}
+MATRIX_FUNCTIONS = {
+    '2.3': {n: v[0] for n, v in MATRIX_TRACE.items()},
+    '3.0': {
+        16: '35a305eb36c48fe6415d68b3f6bd561000c510bb6b8af50caa37dc8b9d44119c',
+        64: '5b4db40777ab89f2af0543662dbc1ffb45b5429477b4b2a04802521a8d5d8e05',
+    },
+    '3.1': {
+        16: '2257078d369d96aabdb519c92954347ee9f0b9319bf018d9af86d43a00f9c653',
+        64: '6f406159cf1b22872caf31734daa7d203e3cf3966a890ed18a6e694d19e6c4e4',
+    },
+}
+
+
+def check_trace(rows, tokens, version):
+    checks = {'functionSha256': MATRIX_FUNCTIONS[version][tokens], 'gridSha256': MATRIX_TRACE[tokens][1]}
+    # Retain offline verification of earlier 2.3 reports which recorded
+    # the full function identity but no separate source key.
+    if version != '2.3' or any('sourceFunctionSha256' in row for row in rows):
+        checks['sourceFunctionSha256'] = MATRIX_SOURCE[tokens]
+    for key, expected in checks.items():
+        items = [row.get(key) for row in rows]
+        check(all(isinstance(v, str) and re.fullmatch('[a-f0-9]{64}', v) for v in items),
+              'missing or invalid matrix trace field ' + key)
+        trace = ''.join(items).encode('ascii')
+        check(hashlib.sha256(trace).hexdigest() == expected, 'unexpected matrix trace for ' + key)
+
+
 def params(tokens):
     return ['-v', '-p', PROMPTS[tokens], '-n', str(tokens), '-ngl', '99', '-t', '1', '--temp', '0',
             '--seed', '42', '--no-warmup', '-fa', 'off', '-c', '128', '--single-turn']
@@ -85,7 +119,7 @@ def answer(log, device, metal, tokens):
     return output, float(speed[1])
 
 
-def verify_matrix(p, log, tokens, timing_only):
+def verify_matrix(p, log, tokens, timing_only, version):
     text = log.read_text(encoding='utf8')
     check('MTLGPUFamilyApple7' in text and re.search(r'simdgroup matrix mul\.\s*=\s*true', text)
           and set(re.findall(r'loaded kernel_mul_mm_(\w+?)_f32_bci=', text)) == {'q4_K', 'q6_K', 'f16'},
@@ -101,9 +135,24 @@ def verify_matrix(p, log, tokens, timing_only):
           and sum(r['count'] for r in rows) == p['dispatches']
           and sum(r['directInvocations'] for r in rows) == p['directInvocations'],
           'incomplete SIMD-group matrix trace')
-    for key, expected in zip(('functionSha256', 'gridSha256'), MATRIX_TRACE[tokens], strict=True):
-        trace = ''.join(r[key] for r in rows).encode('ascii')
-        check(hashlib.sha256(trace).hexdigest() == expected, 'unexpected matrix kernel or grid sequence')
+    check_trace(rows, tokens, version)
+
+
+def metal_options(opts):
+    check(bool(opts.metal_manifest) == bool(opts.manifest_sha256) == bool(opts.msl_default),
+          'supply --metal-manifest, --manifest-sha256 and --msl-default together')
+    if not opts.msl_default:
+        return []
+    from build_llama_metal import requests
+    from metal_manifest import load
+    manifest = opts.metal_manifest.resolve(strict=True)
+    entries, _ = requests(opts.archive, opts.msl_default)
+    cache = load(manifest, opts.manifest_sha256, allow_archive=False, guest_macos='14.0')
+    check(cache.keys() == entries.keys(), 'unexpected llama.cpp Metal library requests')
+    for key, (spec, _) in entries.items():
+        check((len(cache[key]) == 96) == spec.get('empty', False), 'unexpected empty Metal library')
+    return ['--metal-manifest', str(manifest), '--manifest-sha256', opts.manifest_sha256,
+            '--msl-default', opts.msl_default]
 
 
 def verify(opts, hashes, report):
@@ -116,6 +165,13 @@ def verify(opts, hashes, report):
           report['engineSha256'] == digest(opts.engine/'unicorn.dll') and
           report['backendSha256'] == digest(opts.backend), 'wrong launcher configuration')
     p, = report['processes']
+    check(report.get('defaultMSL') == opts.msl_default and not p['manifestMisses'],
+          'wrong default MSL version or incomplete manifest')
+    if opts.msl_default:
+        check(report.get('metalManifestSha256') == opts.manifest_sha256.lower() and
+              p['manifestHits'] == 39, 'expected all requests from the exact offline manifest')
+    else:
+        check('metalManifestSha256' not in report and not p['manifestHits'], 'unexpected Metal manifest')
     check(p['architecture'] == 'arm64' and p['arm64Sha256'] == hashes[0] and p['linkedSha256'] == hashes[1:]
           and p['nativeImports'] and p['initialized'] == p['initializers'] + p['libraryInitializers']
           and p['enteredMain'] and report['status'] == 'guest-exited' and p['exitCode'] == report['exitCode'] == 0
@@ -127,7 +183,7 @@ def verify(opts, hashes, report):
     if opts.timing_only or not opts.simd_matrix:
         check('dispatchDigests' not in p and 'transferDigests' not in p, 'unexpected trace in timing run')
     if opts.simd_matrix:
-        verify_matrix(p, opts.out/'simd.log', tokens, opts.timing_only)
+        verify_matrix(p, opts.out/'simd.log', tokens, opts.timing_only, opts.msl_default or '2.3')
     else:
         check(p['simd32Accepted'] == p['simd32Queries'] > 0, 'missing SIMD32 support')
     arm, speed = answer(opts.out/'simd.log', p['device'], True, tokens)
@@ -138,9 +194,11 @@ def verify(opts, hashes, report):
     check(p['dispatches'] == 648*tokens and p['submissions'] == 6*tokens and p['directInvocations'] == invocations
           and p['mslRequests'] == 39 and p['computePipelines'] == pipelines and
           p['gpuTimedBatches'] == p['backendBatches'] == p['submissions'] and
-          p['mslVersions'] == {'2.3': 39} and p['peakDeviceLocalSharedBytes'] > 3 << 30,
+          p['mslVersions'] == {opts.msl_default or '2.3': 39} and p['peakDeviceLocalSharedBytes'] > 3 << 30,
           'incomplete Qwen 7B dispatches, shaders or GPU storage')
-    return dict(schema=1, device=p['device'], simdMatrix=opts.simd_matrix, tokens=tokens,
+    extra = (dict(msl=opts.msl_default, manifestSha256=opts.manifest_sha256.lower(),
+                  manifestHits=p['manifestHits'], emptyTensorLibraries=2) if opts.msl_default else {})
+    return dict(schema=1, device=p['device'], simdMatrix=opts.simd_matrix, tokens=tokens, **extra,
                 promptTokens=PROMPT_LENGTH[tokens], traced='dispatchDigests' in p,
                 answerSha256=hashlib.sha256(arm.encode()).hexdigest(),
                 arm64TokensPerSecond=speed, nativeTokensPerSecond=control,
@@ -169,11 +227,15 @@ def main():
                         help='disable matrix tracing for timing while still checking kernels, totals and both answers')
     parser.add_argument('--simd-matrix', action='store_true',
                         help='select the experimental Apple 7 profile and verify the matrix kernel trace')
+    parser.add_argument('--msl-default', choices=('3.0', '3.1'), help='requires a pinned Xcode manifest')
+    parser.add_argument('--metal-manifest', type=Path)
+    parser.add_argument('--manifest-sha256')
     parser.add_argument('--verify-only', action='store_true')
     opts = parser.parse_args()
     for key in ('model', 'engine', 'backend', 'out'):
         setattr(opts, key, getattr(opts, key).resolve())
     check(opts.model.name == QWEN7, 'expected Qwen 7B shard one')
+    compiler = metal_options(opts)
     if not opts.verify_only:
         opts.out.mkdir(parents=True, exist_ok=False)
     reuse = opts.verify_only or opts.guest_bin is not None
@@ -184,7 +246,7 @@ def main():
         cmd = [sys.executable, '-I', '-B', '-u', str(ROOT/'congeal.py'),
                *options(opts, 'simd', timeout=opts.timeout, trace=False), *params(opts.tokens)]
         cmd[cmd.index('run')+1:cmd.index('run')+1] = [
-            '--progress', '60', '--report', str(opts.out/'simd.json')]
+            *compiler, '--progress', '60', '--report', str(opts.out/'simd.json')]
         if opts.simd_matrix:
             cmd[cmd.index('--experimental-family')+1] = '7'
             if not opts.timing_only:
