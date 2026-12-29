@@ -555,7 +555,9 @@ helper reads up to 16 Darwin variadic arguments from the guest stack.
 It stages up to 127 output bytes, commits one checked write and returns
 the full length even when the destination is truncated. It never passes
 a guest format string to a host formatter. Unsupported formats, observers,
-deferred messages and cross-page strings take the existing service path.
+pending render or descriptor operations and cross-page strings take the
+existing service path. A compute encoder can stay armed because every
+grid, argument and byte payload needed at flush time is already copied.
 See `inlineFormatCalls` in the process report.
 
 ```powershell
@@ -571,3 +573,21 @@ updated one at 7.15 and 7.70 tokens/s. The mean process time fell from
 helper. All four answers matched the pinned bytes. These were untraced
 SIMD32 runs, with GPU time also changing from 3.46 to 3.22 s on average.
 The two paired means do not isolate the time spent in the formatter.
+
+A follow-up profile counted 41,138 calls falling back solely because a
+compute batch was active. A focused test writes formatted text into the
+second half of a 216-byte argument between two sends and compares both
+snapshots. It checks retained and borrowed commands, memory observers
+and unsupported formats. With the same engine, input and SIMD32 settings
+the four interleaved 64-token runs gave these results.
+
+| Short format during compute | Guest tokens/s | Native tokens/s | Guest process | GPU time | Inline calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Flush first | 7.59 | 47.27 | 29.937 s | 3.226 s | 41,820 |
+| Keep batch | 11.80 | 47.51 | 25.640 s | 2.577 s | 82,951 |
+| Keep batch | 11.76 | 47.71 | 26.312 s | 2.507 s | 82,951 |
+| Flush first | 7.69 | 47.98 | 29.078 s | 3.332 s | 41,818 |
+
+All answers matched, with 41,472 dispatches and 384 submissions per run.
+Mean decode throughput rose 54.2% and process time fell 12.0% in this
+comparison. Both include changes in CPU/GPU timing.

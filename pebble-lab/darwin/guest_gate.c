@@ -953,8 +953,14 @@ static int short_text(void *uc, Transfer access, uint64_t address, ShortText *te
 
 static int short_format(void *uc, Gate *gate, Entry *entry, uint64_t *x, Transfer access)
 {
+    // Compute records contain checked tokens, scalar values and snapshots
+    // of all guest bytes (including grids). No queued record reads back
+    // through a guest pointer on flush. A checked write to ordinary RAM
+    // therefore commutes with encoding these records. Keep render runs,
+    // deferred descriptors and pending user callbacks as ordering fences.
     if (gate->pending || !gate->draws || gate->draws->limit ||
-        (gate->bindings && gate->bindings->limit) || descriptor_active(gate))
+        (gate->bindings && gate->bindings->limit && gate->bindings->render) ||
+        descriptor_active(gate))
         return 0;
     ShortText fmt, output, text;
     if (!short_text(uc, access, x[2], &fmt))

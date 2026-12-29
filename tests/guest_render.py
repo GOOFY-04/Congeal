@@ -262,6 +262,54 @@ class ComputeImports(unittest.TestCase):
                 row = state['computeBindings'][slot]
                 self.assertEqual((row.slot, row.length), (slot, n))
 
+    def test_compute_snapshots_allow_interleaved_guest_format(self):
+        import ctypes as ct
+        import struct
+        from native_gate import COMPUTE_OPS
+        from unicorn.arm64_const import UC_ARM64_REG_SP as SP
+        from unicorn.unicorn_py3.unicorn import uclib
+        from unicorn import UC_HOOK_MEM_WRITE
+        data = BIND_COMPUTE + COMPUTE_OPS.index('setBytes:length:atIndex:')
+        for retained in (False, True):
+            for observed, fmt, text in ((False, b'%s_%d', b'grid_17'),
+                                        (True, b'%s_%d', b'grid_17'),
+                                        (False, b'%03d', b'017')):
+                vm, state = mixed_fixture(retained=retained)
+                state['data'] = []
+                address, sp = 0x1400, 0x1600
+                uc = vm.uc
+                uc.mem_write(address, b'a'*216)
+                uc.mem_write(0x1700, fmt+b'\0')
+                uc.mem_write(0x1800, b'grid\0')
+                uc.mem_write(sp, struct.pack('<QQ', 0x1800 if b's' in fmt else 17, 17))
+                invoke(vm, ((data, address, 216, 1),))
+                code = []
+
+                def call(branch, *values):
+                    code.extend(0xD2800000 | (v << 5) | i for i, v in enumerate(values))
+                    code.append(branch)
+                call(0xD63F02C0, RECEIVER, BIND_COMPUTE, BUF_A, 0, 3)
+                call(0xD63F02C0, RECEIVER, data, address, 216, 1)
+                call(0xD63F02E0, address+128, 16, 0x1700)
+                code.append(0xAA0003F9)  # mov x25,x0
+                call(0xD63F02C0, RECEIVER, data, address, 216, 2)
+                vm.code(2048, *code, 0xD65F0300)
+                uc.reg_write_batch([(X0+22, vm.stubs['_objc_msgSend']), (X0+23, vm.stubs['_snprintf']),
+                                    (SP, sp), (X0+24, RETURN)])
+                if observed:
+                    uc.hook_add(UC_HOOK_MEM_WRITE, lambda *_: None)
+                vm.scheduler.run(CODE+2048, RETURN, 60_000_000)
+                self.assertEqual(uc.reg_read(X0+25), len(text))
+                a, b = state['records'][-2:]
+                self.assertEqual(ct.string_at(a.data, 216), b'a'*216)
+                self.assertEqual(ct.string_at(b.data, 216), b'a'*128+text+b'\0'+b'a'*(87-len(text)))
+                self.assertEqual(vm.events['snprintf'], 1)
+                active = vm.native_gate.inline_data and hasattr(uclib, 'congeal_import_cstring_v1')
+                expected = active and not observed and b's' in fmt
+                self.assertEqual(vm.native_gate.format_calls, int(expected))
+                if expected:
+                    self.assertEqual(vm.native_gate.compute_bytes, 2)
+
     def test_borrowed_inline_data_is_read_before_guest_rewrites_the_second_half(self):
         import ctypes as ct
         from native_gate import COMPUTE_OPS
