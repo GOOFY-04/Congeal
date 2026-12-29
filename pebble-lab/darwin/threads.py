@@ -145,10 +145,51 @@ class Threads:
         self.next_progress = 0
         self.sleep_seconds = 0.0
         self.next_poll = 0.0
+        self.prefer_main = False
+        self.priority_turns = self.short_slices = self.handoffs = 0
+        self.main_handoff = False
 
     @property
     def block_visits(self):
         return self.clock.blocks if self.clock else 0
+
+    def _interactive(self):
+        window = getattr(self.vm, 'window', None)
+        return (self.prefer_main and self.vm.timed_slices and window is not None
+                and window.input_enabled and window.hwnd and not self.main.suspensions
+                and not self.main.exited)
+
+    def _quantum(self):
+        # While the window owner can run, give other runnable contexts a
+        # share of a 1 ms budget. Keep a floor for large worker pools.
+        if self.current is not self.main and self._interactive():
+            if not self.main.wait:
+                self.short_slices += 1
+                return max(.000125, .001 / max(1, len(self.ready)))
+            if self.main.wait[0] == 'lock':
+                self.short_slices += 1
+                return .001
+        return .025
+
+    def _next_thread(self):
+        # Help the thread that can release the UI mutex, then its new
+        # owner. Never change lock ownership here. After eight targeted
+        # turns let the head of the runnable FIFO make progress.
+        if self.priority_turns < 8 and self._interactive():
+            preferred = None
+            if self.current is self.main and self.main.wait[:1] == ('lock',):
+                preferred = self.threads.get(self.mutex.get(self.main.wait[1]))
+            elif self.main_handoff and not self.main.wait:
+                preferred = self.main
+            if preferred and not (preferred.suspensions or preferred.exited or preferred.wait):
+                for index, thread in enumerate(self.ready):
+                    if thread is preferred:
+                        del self.ready[index]
+                        self.priority_turns += 1
+                        self.handoffs += 1
+                        return thread
+        self.priority_turns = 0
+        return self.ready.popleft()
 
     def pause(self, *wait):
         self.current.wait = wait
@@ -234,6 +275,9 @@ class Threads:
                 self.mutex[p] = t.ident
                 t.wait = ()
                 self.ready.append(t)
+                if t is self.main and self._interactive():
+                    self.main_handoff = True
+                    self.reschedule()
                 break
 
     def _wake_condition(self, waiter, result):
@@ -787,7 +831,7 @@ class Threads:
                 uc.mem_write(bounds, struct.pack('<QQ', t.stack, t.stack + t.size))
                 published = t
             self.yielded = False
-            self.reslice = False
+            self.reslice = self.main_handoff = False
             remaining = int((deadline - time.monotonic()) * 1e6)
             require(remaining > 0, 'guest execution timeout')
             # Yield on instruction boundaries even if a guest spin loop
@@ -802,7 +846,7 @@ class Threads:
                     self.next_progress = time.monotonic() + self.progress()
                 end = min(deadline, self.next_progress) if self.progress else deadline
                 end = self._window_tick(end)
-                self.slice_end = min(time.monotonic() + .025, end) if quantum else end
+                self.slice_end = min(time.monotonic() + self._quantum(), end) if quantum else end
                 duration = max(1, int((self.slice_end - time.monotonic()) * 1e6))
                 # A timer thread can leave PC at a load whose destination has
                 # already changed. Stop synchronously before a translated block.
@@ -916,7 +960,7 @@ class Threads:
                 before_sleep = time.monotonic()
                 time.sleep(max(0, wake - before_sleep))
                 self.sleep_seconds += time.monotonic() - before_sleep
-            nxt = self.ready.popleft()
+            nxt = self._next_thread()
             self.current = nxt
             if nxt is not t:
                 if t.jit_write != nxt.jit_write:

@@ -164,6 +164,9 @@ def counters(vm):
         sleepSeconds=round(system.threads.sleep_seconds, 6),
         guestThreads=len(system.threads.threads), contextSwitches=system.threads.switches,
         guestBlockVisits=system.threads.block_visits,
+        **(dict(mainThreadScheduling=dict(shortSlices=system.threads.short_slices,
+                                          handoffs=system.threads.handoffs))
+           if getattr(system.threads, 'prefer_main', False) else {}),
         inlineSliceClock=bool(system.threads.clock and system.threads.clock.inline),
         **(dict(blockProfile=system.threads.block_profile.snapshot(final=True))
            if system.threads.block_profile else {}),
@@ -706,6 +709,7 @@ class Launcher:
                 preview = DrawablePreview(vm, record, options.capture_at, read_all=bool(options.frame),
                                           keyboard=not options.key_tap)
                 system.drawable_preview = preview
+                system.threads.prefer_main = getattr(options, 'prefer_main_thread', False)
                 vm.encoder.present_gpu = preview.present_gpu
             if self.observer is not None:
                 self.observer.started(vm)
@@ -1123,6 +1127,8 @@ def parser():
                            help='count unmatched Metal debug markers instead of stopping at a nesting error')
             c.add_argument('--swapchain', action='store_true',
                            help='present one app-driven CAMetalLayer via Win32 Vulkan, read only requested frames')
+            c.add_argument('--prefer-main-thread', action='store_true',
+                           help='favor the guest window thread during CPU-heavy background work with --swapchain')
             c.add_argument('--stop-after-present', type=int, default=0, metavar='COUNT',
                            help='stop after COUNT completed app-driven drawables, without claiming guest exit')
             c.add_argument('--mtk-frames', type=int, default=0, metavar='COUNT',
@@ -1253,6 +1259,7 @@ def main(argv=None, *, observer=None):
             require(not (opts.mtk_frames or opts.export_png), 'presentation limit conflicts with MTKView or PNG export')
             require(all(n <= opts.stop_after_present for n in opts.capture_at), 'capture after presentation limit')
         require(0 <= opts.mtk_frames <= 10000, 'Metal view frame count must be 0 to 10000')
+        require(not opts.prefer_main_thread or opts.swapchain, '--prefer-main-thread requires --swapchain')
         require(not opts.swapchain or not (opts.mtk_frames or opts.mtk_window or observer),
                 '--swapchain requires the application-driven loop without another presenter')
         require(not opts.mtk_window or opts.mtk_frames, '--mtk-window requires a positive --mtk-frames count')

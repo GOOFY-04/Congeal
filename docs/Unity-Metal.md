@@ -112,6 +112,29 @@ python -I -B tests/pointer_apps.py afterfall @menu --out $second --import-defaul
 
 For a visible window with manual input, add `--interactive` to a fresh run. The [launcher](Launcher.md) saves explicit scalar `NSUserDefaults` values to a new file. It identifies an application by the ARM64 executable digest and bundle identifier. These files can include private Unity identifiers. Keep them out of source control. The snapshots exclude world saves.
 
+### Scheduling a busy window
+
+The original [Unity player code](https://github.com/Ale-Newport/AfterFall/blob/v0.1.1/Assets/_Afterfall/Scripts/Presentation/Rendering/ProceduralTextures.cs) starts generating the surface catalogue on background threads just after scene load. In one instrumented 10-second interval, the guest main thread consumed just over 60 ms of host thread CPU time and blocked or yielded on 192 of 196 slices. The same run spent most of the interval on workers. A separate instrumented menu run counted 603.5 million thread-local lookups and 418 million sine and cosine calls combined.
+
+With `--prefer-main-thread`, the launcher shares a nominal 1 ms budget among ready workers while the main thread is runnable, with a minimum of 125 µs per worker. When the main thread blocks on a mutex, the scheduler can run its owner next and return to the main thread on release. It takes the next regular runnable thread after at most eight targeted selections. Suspension, wait conditions, guest deadlines and lock ownership checks still apply. A blocked main thread waiting on a semaphore, condition variable or timer allows ordinary 25 ms worker slices.
+
+| Afterfall menu test | First menu sample | Total | Thread switches | Early worker deadlines | Targeted selections |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Default | 234.45 s | 269.64 s | 25,959 | — | — |
+| Prefer main thread | 35.19 s | 57.58 s | 10,314 | 7,474 | 765 |
+| Prefer main thread, restored setting | 34.69 s | 72.25 s | 22,154 | 18,298 | 1,665 |
+
+The runs used the same engine, Vulkan DLL and application, one at a time, with the preferred run first. All three passed the seven-click menu test. The third launch started with the saved option checked and switched it off again. Between the two fresh starts, seven of eight checkpoints matched exactly in RGB. The remaining difference was confined to a strip of the reopened settings panel. The first sample uses a monotonic clock just before PNG encoding, after reading back the second presentation following the scene marker. It includes startup and does not measure input-to-display latency.
+
+The faster session closed while more background work was outstanding. It executed 31.6 million inline math calls compared with 453.3 million in the control. The test measures how soon the menu responds. World generation can still wait for textures, and one translated context runs at a time. This option can delay background work. It is off by default.
+
+```powershell
+# Reuse $menu above. Run one command at a time with new output directories.
+python -I -B tests/pointer_apps.py afterfall @menu --out target/apps/preferred-1 --prefer-main-thread
+python -I -B tests/pointer_apps.py afterfall @menu --out target/apps/control-1
+python -I -B tests/pointer_apps.py afterfall @menu --prefer-main-thread --out target/apps/preferred-2 --import-defaults target/apps/preferred-1/defaults.json
+```
+
 ### Starting a new game
 
 The `afterfall-camp` test continues through world generation and navigation mesh creation. The game captured the starting camp, character and HUD at 960 × 540. Its sixth screenshot matched presentation 221 exactly. The test also checks the health bars, selected quick slot, clock and color variation in the central landscape. It stops at the screenshot boundary and leaves later gameplay and shutdown unverified.

@@ -5,6 +5,7 @@ from ctypes import wintypes as w
 import json
 from pathlib import Path
 import sys
+import time
 from unittest.mock import patch
 
 from PIL import ImageChops
@@ -79,9 +80,10 @@ def afterfall_input(window, n):
 
 
 def command(opts):
+    flags = ['--prefer-main-thread'] if opts.prefer_main_thread else []
     if opts.test == 'viewport':
         cmd = cases.viewport(opts)
-        cmd[cmd.index('--stop-after-present'):cmd.index(str(opts.app))] = ['--swapchain']
+        cmd[cmd.index('--stop-after-present'):cmd.index(str(opts.app))] = ['--swapchain', *flags]
         if not opts.interactive:
             cmd[-1] += REDRAW
         return cmd
@@ -91,7 +93,7 @@ def command(opts):
                     '--export-defaults', str(opts.out/'defaults.json')])
         if opts.import_defaults:
             cmd.extend(['--import-defaults', str(opts.import_defaults)])
-    return [*cmd, '--swapchain', *cases.player(opts)]
+    return [*cmd, '--swapchain', *flags, *cases.player(opts)]
 
 
 def exercise(opts):
@@ -121,7 +123,7 @@ def exercise(opts):
                 selected = [self.base+n for n in samples]
                 check(vm.encoder.on_present is None, 'unexpected capture callback')
                 vm.extension.drawable_preview.selected.update(selected)
-                vm.encoder.on_present = runner.frame_capture(opts.out/'frames', selected, metadata)
+                vm.encoder.on_present = runner.frame_capture(opts.out/'frames', selected, metadata, started=start)
             n = frame-self.base
             inject(self, n)
             if n == samples[-1]:
@@ -129,6 +131,7 @@ def exercise(opts):
             return info
 
     cmd = command(opts)
+    start = time.monotonic()
     with patch('window.Window', HiddenWindow):
         result = runner.main(cmd[cmd.index('run'):])
     if result == 0:
@@ -253,6 +256,17 @@ def verify(opts, report, log):
           'unexpected frame, readback or input counts')
     rows = metadata['capturedFrames']
     check([row['present']-base for row in rows] == list(samples), 'missing window samples')
+    scheduler = p.get('mainThreadScheduling')
+    check((scheduler is not None) == opts.prefer_main_thread, 'unexpected scheduling mode')
+    if opts.prefer_main_thread:
+        check(type(scheduler) is dict and set(scheduler) == {'shortSlices', 'handoffs'}
+              and all(type(v) is int and v >= 0 for v in scheduler.values()), 'invalid scheduling counts')
+        if opts.app_name == 'afterfall':
+            check(scheduler['shortSlices'] > 0 and scheduler['handoffs'] > 0, 'no window scheduling observed')
+    timings = [row.get('elapsedSeconds') for row in rows]
+    if opts.prefer_main_thread or any(t is not None for t in timings):
+        check(all(type(t) in (float, int) and 0 < t < opts.timeout+120 for t in timings)
+              and all(x < y for x, y in zip(timings, timings[1:])), 'invalid sample times')
     frames = {n: cases.frame(opts, row) for n, row in zip(samples, rows)}
     check(all(im.size == size for im in frames.values()), 'unexpected drawable size')
     if blender:
@@ -263,6 +277,7 @@ def verify(opts, report, log):
         result = verify_swarm(frames)
     print(json.dumps(dict(test=opts.app_name, device=p['device'], elapsed=report['elapsedSeconds'],
                           draws=p['draws'], dispatches=p['dispatches'], submissions=p['submissions'],
+                          firstSampleSeconds=timings[0], mainThreadScheduling=scheduler,
                           acceptedLibraries=p['acceptedLibraries'], swapchain=capture, **result), indent=2))
 
 
@@ -275,6 +290,7 @@ def main():
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--font', type=Path, action='append', default=[])
     parser.add_argument('--timeout', type=int, default=1200)
+    parser.add_argument('--prefer-main-thread', action='store_true', help='prioritize the guest window thread')
     parser.add_argument('--import-defaults', type=Path, help='reopen Afterfall with saved settings')
     parser.add_argument('--gpu', required=True)
     mode = parser.add_mutually_exclusive_group()

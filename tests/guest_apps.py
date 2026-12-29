@@ -79,6 +79,16 @@ class ModuleTests(unittest.TestCase):
         self.assertEqual(src.read_bytes(), b'{}')
         self.assertFalse(dest.exists())
 
+    def test_main_thread_preference_requires_a_swapchain(self):
+        import contextlib
+        import io
+        import runner
+        from unittest.mock import patch
+        with patch('runner.Launcher') as launch, contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(runner.main(['run', '--prefer-main-thread', str(self.app)]), 125)
+            launch.assert_not_called()
+            self.assertIn('--prefer-main-thread requires --swapchain', err.getvalue())
+
     def test_afterfall_verifier_requires_all_typed_settings(self):
         from pointer_apps import game_settings
         flags = dict(captions=1, fps=0, invertY=1, shake=1)

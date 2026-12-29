@@ -1794,6 +1794,94 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(vm.events['cos'], vm.native_gate.math_calls)
         self.assertFalse(vm.native_gate.state.enabled)
 
+    def test_foreground_quantum_requires_a_live_window_and_ready_main(self):
+        vm = SchedulerGuest()
+        scheduler = vm.scheduler
+        one, two = scheduler.main, Thread(2, 0, 0, 0)
+        scheduler.current = two
+        scheduler.ready.append(one)
+        vm.window = SimpleNamespace(input_enabled=True, hwnd=1)
+        self.assertEqual(scheduler._quantum(), .025)
+        scheduler.prefer_main = True
+        self.assertEqual(scheduler._quantum(), .001)
+        scheduler.ready.extend(Thread(i, 0, 0, 0) for i in range(3, 26))
+        self.assertEqual(scheduler._quantum(), .000125)
+        scheduler.ready.popleft()
+        one.wait = ('lock', LEFT)
+        self.assertEqual(scheduler._quantum(), .001)
+        for kind in ('sleep', 'join', 'semaphore', 'cond', 'rw'):
+            one.wait = (kind, LEFT)
+            self.assertEqual(scheduler._quantum(), .025)
+        one.wait = ()
+        for obj, field, val in ((vm.window, 'hwnd', 0), (vm.window, 'input_enabled', False),
+                                (one, 'suspensions', 1), (one, 'exited', True), (vm, 'timed_slices', False)):
+            with patch.object(obj, field, val):
+                self.assertEqual(scheduler._quantum(), .025)
+        scheduler.current = one
+        self.assertEqual(scheduler._quantum(), .025)
+        self.assertEqual(scheduler.short_slices, 3)
+
+    def test_preferred_mutex_handoff_cannot_starve_a_ready_worker(self):
+        vm = SchedulerGuest()
+        vm.window = SimpleNamespace(input_enabled=True, hwnd=1)
+        scheduler = vm.scheduler
+        scheduler.prefer_main = True
+        one = scheduler.main
+        owner = scheduler.threads[2] = Thread(2, 0, 0, 0)
+        worker = scheduler.threads[3] = Thread(3, 0, 0, 0)
+        scheduler.ready.append(worker)
+        for _ in range(4):
+            scheduler.current = one
+            scheduler.ready.append(owner)
+            one.wait = ('lock', LEFT)
+            scheduler.mutex[LEFT] = owner.ident
+            self.assertIs(scheduler._next_thread(), owner)
+            scheduler.current = owner
+            scheduler.unlock(LEFT)
+            self.assertFalse(one.wait)
+            self.assertEqual(scheduler.mutex[LEFT], one.ident)
+            self.assertTrue(scheduler.reslice)
+            self.assertIs(scheduler._next_thread(), one)
+            scheduler.main_handoff = False
+            self.assertEqual(list(scheduler.ready), [worker])
+        scheduler.current = one
+        scheduler.ready.append(owner)
+        one.wait = ('lock', LEFT)
+        scheduler.mutex[LEFT] = owner.ident
+        self.assertIs(scheduler._next_thread(), worker)
+        self.assertEqual(scheduler.handoffs, 8)
+        self.assertEqual(scheduler.priority_turns, 0)
+        self.assertEqual(scheduler.mutex[LEFT], owner.ident)
+
+    def test_foreground_scheduling_respects_suspension_and_unrelated_waits(self):
+        vm = SchedulerGuest()
+        vm.window = SimpleNamespace(input_enabled=True, hwnd=1)
+        scheduler = vm.scheduler
+        scheduler.prefer_main = True
+        owner = scheduler.threads[2] = Thread(2, 0, 0, 0)
+        worker = scheduler.threads[3] = Thread(3, 0, 0, 0)
+        scheduler.mutex[LEFT] = 2
+        for wait, suspend in ((('lock', LEFT), 1), (('lock', RIGHT), 0), (('join', 2), 0)):
+            scheduler.ready.clear()
+            scheduler.ready.extend((worker, owner))
+            owner.suspensions = suspend
+            scheduler.main.wait = wait
+            self.assertIs(scheduler._next_thread(), worker)
+        self.assertEqual(scheduler.handoffs, 0)
+
+    def test_window_worker_makes_progress_with_busy_main(self):
+        for native in (False, True):
+            vm = SchedulerGuest(native=native, resources=True)
+            vm.heap_size = 4096
+            vm.window = SimpleNamespace(input_enabled=True, hwnd=1, poll=lambda: None)
+            vm.scheduler.prefer_main = True
+            vm.worker(208, 0)
+            vm.scheduler.run(CODE+192, RETURN, 2_000_000)
+            self.assertEqual(vm.uc.reg_read(X0), 1)
+            self.assertTrue(vm.scheduler.threads[2].exited)
+            self.assertGreater(vm.scheduler.short_slices, 0)
+            self.assertEqual(vm.scheduler.switches, 2)
+
     def test_preview_poll_during_sleep_and_compute(self):
         for native in (False, True):
             vm = SchedulerGuest(native=native)
