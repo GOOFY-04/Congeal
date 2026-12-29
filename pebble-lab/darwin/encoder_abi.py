@@ -30,6 +30,8 @@ INDEXED = 'drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOff
 INDIRECT = 'drawPrimitives:indirectBuffer:indirectBufferOffset:'
 INDEXED_INDIRECT = 'drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:'
 ENC = 'MTLRenderCommandEncoder'
+PARALLEL = 'MTLParallelRenderCommandEncoder'
+STORE_ACTIONS = ('setColorStoreAction:atIndex:', 'setDepthStoreAction:', 'setStencilStoreAction:')
 COMPUTE = 'MTLComputeCommandEncoder'
 CMD = 'MTLCommandBuffer'
 COMMAND_TIMES = ('kernelStartTime', 'kernelEndTime', 'GPUStartTime', 'GPUEndTime')
@@ -146,6 +148,7 @@ class EncoderABI:
         self.last_view = 0
         self.presented = 0
         self.unwritten_drawables = 0
+        self.parallel_passes = self.parallel_children = self.max_parallel_children = 0
         self.last_present_times = {}
         self.submissions=0
         self.vulkan_submissions=0
@@ -483,7 +486,7 @@ class EncoderABI:
         vm.objc.owned_arrays[colors] = tuple(copies)
         return p
 
-    def _begin(self, cmd, state, rpd):
+    def _begin(self, cmd, state, rpd, *, parallel=False):
         vm = self.vm
         require(not state['status'] and not state['encoder'], 'render encoder already active')
         desc = vm.handle(rpd, PASS)
@@ -618,8 +621,52 @@ class EncoderABI:
         state['uniforms'].clear()
         state['buffers'].clear()
         state['extraStages'] = {}
-        state['encoder'] = self.make_encoder(ENC, cmd)
+        if parallel:
+            state['parallelChildren'] = []
+            state['openChildren'] = {}
+            self.parallel_passes += 1
+        state['encoder'] = self.make_encoder(PARALLEL if parallel else ENC, cmd)
         return state['encoder']
+
+    def _parallel(self, cmd, state, op, args):
+        """Build one pass. Child command order is independent of finish order."""
+        children, active = state['parallelChildren'], state['openChildren']
+        if op == 'renderCommandEncoder':
+            require(len(children) < 256, 'too many parallel render encoders')
+            p = self.make_encoder(ENC, cmd)
+            child = dict(encoder=p, status=0, device=state['device'], pipeline=0,
+                         retainedReferences=state['retainedReferences'], data=state['data'],
+                         records=[], draws=[], textures={}, samplers={}, uniforms={}, buffers={}, extraStages={})
+            children.append(child)
+            active[p] = child
+            self.parallel_children += 1
+            self.max_parallel_children = max(self.max_parallel_children, len(active))
+            return p
+        if op in STORE_ACTIONS:
+            return self._encode(cmd, state, op, args)
+        if op in ENCODER_MARKERS:
+            return self.debug_marker(state, op, args)
+        if op != 'endEncoding':
+            return NotImplemented
+        require(not active, 'parallel render children still active')
+        self.finish_debug_groups(state, 'encoder')
+        # Validate even the last deferred store before mutating the stream.
+        # Collapsing child runs is bounded by the command record limit.
+        stores = state.get('deferredStores', {})
+        actions = [record.args[i] for record, i in stores.values()]
+        require(4 not in actions, 'unresolved attachment store action')
+        nonempty = [c for c in children if c['records']]
+        size = len(state['records']) + sum(len(c['records']) for c in nonempty)
+        size += max(0, len(nonempty) - 1) + sum(x in (2, 3) for x in actions)
+        require(size < 65536, 'too many parallel render records')
+        for i, child in enumerate(nonempty):
+            if i:
+                state['records'].append(Record(op=65))
+            state['records'].extend(child['records'])
+            for draw in child['draws']:
+                state['draws'].append(draw)
+        del state['openChildren'], state['parallelChildren']
+        return self._encode(cmd, state, op, args)
 
     def _array(self, address, count):
         require(address and address <= (1 << 64) - 8*count, 'invalid binding array')
@@ -1083,7 +1130,7 @@ class EncoderABI:
             pipeline = vm.handle(state['pipeline'], 'MTLRenderPipelineState')
             records.append(record)
             self._record_draw(state, pipeline, op.startswith(INDEXED), primitive, first, count, instances)
-        elif op in ('setColorStoreAction:atIndex:', 'setDepthStoreAction:', 'setStencilStoreAction:'):
+        elif op in STORE_ACTIONS:
             if op == 'setColorStoreAction:atIndex:':
                 slot = args[1]
                 require(0 <= slot < 8, 'invalid color store index')
@@ -1109,6 +1156,8 @@ class EncoderABI:
             if prefix:
                 require(len(records)+len(prefix) < 65536, 'too many resolve records')
                 i = state['storePrefix']
+                if type(records) is DrawCommands:
+                    state['records'] = records = list(records)
                 records[i:i] = prefix
             state.pop('deferredStores', None)
             state.pop('deferredResolves', None)
@@ -1619,14 +1668,26 @@ class EncoderABI:
         if not obj:
             return NotImplemented
         kind, value = obj[0], obj[1]
-        if kind in (ENC,COMPUTE) and isinstance(value, int) and op not in (
+        if kind in (ENC, COMPUTE, PARALLEL) and isinstance(value, int) and op not in (
                 'retain', 'release', 'autorelease', 'class', 'retainCount'):
             state = self.vm.handle(value, CMD)
             if op == 'device':
                 return state['device']
             if kind == COMPUTE and op == 'dispatchType':
                 return int(p in self.concurrent_encoders)
+            if kind == ENC and 'openChildren' in state:
+                active = state['openChildren']
+                require(p in active, 'parallel child no longer active')
+                state = active[p]
+                if op == 'endEncoding':
+                    self.finish_debug_groups(state, 'encoder')
+                    state['encoder'] = 0
+                    del active[p]
+                    return 0
+                require(op not in STORE_ACTIONS, 'set store actions on the parallel encoder')
             require(state['encoder'] == p, 'render encoder no longer active')
+            if kind == PARALLEL:
+                return self._parallel(value, state, op, args)
             if op in (PASS_FENCES if kind == COMPUTE else RENDER_FENCES):
                 return self.encode_fence(value, state, op, args)
             if op in ENCODER_MARKERS:
@@ -1850,6 +1911,8 @@ class EncoderABI:
             if op=='waitUntilScheduled':
                 require(value['status'] in (3,4),'GPU command not scheduled')
                 return 0
+            if op == 'parallelRenderCommandEncoderWithDescriptor:':
+                return self._begin(p, value, args[0], parallel=True)
             if op == 'renderCommandEncoderWithDescriptor:':
                 return self._begin(p, value, args[0])
             if op in ('presentDrawable:', 'presentDrawable:afterMinimumDuration:'):

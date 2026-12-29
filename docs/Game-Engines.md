@@ -35,6 +35,24 @@ Shared buffer heaps use one mapped Vulkan allocation with distinct guest views. 
 
 Run the direct selector check with `python -I -B tests/shared_heap.py --guest Example.app --backend target/release/reverse_molten.dll` using a trusted, compatible ARM64 probe. It checks overlapping mappings, out-of-range and unaligned placements, lifetime, automatic placement, 3D texture dimensions, typed buffer textures, purgeable state changes and unaligned depth uploads and downloads. The runtime retains in-flight storage even when the guest permits its contents to be discarded.
 
+## Parallel Metal render passes
+
+The bridge collects each child encoder into its own stream of records and
+bindings, preserving creation order when children end out of order. At the
+parent's end it submits a single render pass with one set of attachment
+load and store actions. A new child resets pipeline and raster state while
+preserving attachment contents, hazard tracking and resource lifetimes.
+A parent with pending children or unresolved store actions is rejected.
+The optional counters `parallelRenderPasses`, `parallelRenderChildren` and
+`maxOpenRenderChildren` describe encoding, not CPU worker concurrency.
+
+The [GPU test](../tests/parallel_render.py) uses the project's
+`tests/indirect.metal` compiled to `target/indirect/indirect.metallib`.
+Run it with the same engine and backend setup as the heap test. On an
+RTX 4060 Laptop GPU, two encoders completed in reverse order, three draws
+modified overlapping pixels, and all 2,073,600 BGRA pixels matched. This
+tests clear, scissor reset and ordering without relying on game content.
+
 ## Run the checks
 
 Use only trusted application bundles. Congeal does not sandbox guest programs. Complete [setup](Launcher.md#setup), including the guest C++ library and vector engine, and build the multi-draw backend. The repository contains no third-party games, content or system fonts.

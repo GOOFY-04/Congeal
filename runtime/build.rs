@@ -15,6 +15,7 @@ fn replace(source: &mut String, from: &str, to: &str) {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/range.rs");
+    println!("cargo:rerun-if-changed=src/parallel_render.rs");
     let src = pinned::extract("metal2vulkan-runtime", TREE);
     let lib = src.join("lib.rs");
     let raw = fs::read_to_string(&lib).unwrap();
@@ -113,6 +114,8 @@ fn main() {
     );
     raw.push('\n');
     raw.push_str(&fs::read_to_string("src/range.rs").unwrap());
+    raw.push('\n');
+    raw.push_str(&fs::read_to_string("src/parallel_render.rs").unwrap());
     fs::write(encoder, raw).unwrap();
     if std::env::var_os("CARGO_FEATURE_GRID_2D").is_some() {
         fixed_grid(&src);

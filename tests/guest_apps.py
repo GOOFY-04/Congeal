@@ -616,6 +616,23 @@ class AppLaunchTests(unittest.TestCase):
         kit.message(item, 'setSubmenu:', sub)
         self.assertEqual(kit.message(menu, 'itemAtIndex:', 0), item)
         self.assertEqual(kit.message(item, 'submenu'), sub)
+        self.assertTrue(kit.message(item, 'hasSubmenu'))
+        other = kit.alloc(obj.cls('NSMenuItem'))
+        kit.message(other, 'setTag:', 42)
+        kit.message(other, 'setAction:', obj.sel('close'))
+        label = kit.nsstring('Close')
+        kit.message(other, 'setTitle:', label)
+        kit.message(menu, 'insertItem:atIndex:', other, 0)
+        self.assertEqual(kit.message(other, 'action'), obj.sel('close'))
+        self.assertEqual(kit.message(menu, 'itemWithTitle:', label), other)
+        self.assertEqual(kit.message(menu, 'itemWithTag:', 42), other)
+        self.assertEqual(kit.message(menu, 'update'), 0)
+        snapshot = kit.message(menu, 'itemArray')
+        kit.message(menu, 'removeItem:', other)
+        self.assertEqual(vm.handle(snapshot, 'NSArray'), [other, item])
+        self.assertEqual(kit.message(menu, 'itemWithTag:', 42), 0)
+        vm.ref(snapshot, -1)
+        vm.ref(other, -1)
         vm.ref(item, -1)
         vm.ref(sub, -1)
         self.assertIn(item, vm.objects)
@@ -623,6 +640,27 @@ class AppLaunchTests(unittest.TestCase):
         self.assertNotIn(item, vm.objects)
         self.assertNotIn(sub, vm.objects)
         self.assertNotIn(item, kit._owners)
+
+    def test_nsstring_characters_take_utf16_code_units(self):
+        from appkit import AppKit
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace = {}, [], []
+        kit = vm.kit = AppKit(vm)
+        cls = vm.objc.cls('NSString')
+        text = 'A\x00\U0001f30f'
+        buf = vm.bytes((text + 'Z').encode('utf-16le'))
+        first = kit.message(kit.alloc(cls), 'initWithCharacters:length:', buf, 4)
+        self.assertEqual(kit.string(first), text)
+        other = kit.message(cls, 'stringWithCharacters:length:', buf, 4)
+        self.assertEqual(kit.string(other), text)
+        self.assertEqual(kit.string(kit.message(first, 'substringFromIndex:', 2)), text[2:])
+        self.assertEqual(kit.string(kit.message(first, 'substringToIndex:', 2)), text[:2])
+        with self.assertRaises(ValueError):
+            kit.message(first, 'substringFromIndex:', 5)
+        with self.assertRaises(UnicodeError):
+            kit.message(first, 'substringToIndex:', 3)
+        empty = kit.message(cls, 'stringWithCharacters:length:', 0, 0)
+        self.assertEqual(kit.string(empty), '')
 
     def test_string_initializer_reads_darwin_stack_arguments(self):
         from appkit import AppKit
@@ -2082,6 +2120,54 @@ class GraphicsTests(unittest.TestCase):
         self.assertEqual(vm.objects[tex][2], 1)
         with self.assertRaises(ValueError):
             m(colors, 'setObject:atIndexedSubscript:', (child, 8))
+
+    def test_parallel_render_pass_in_creation_order(self):
+        from encoder_abi import PASS, CMD
+        m, vm = self.enc.send, self.vm
+        vm.obj = lambda kind, value=None, auto=False: self.make(kind, value)
+        vm.objc.cls = lambda kind: kind
+        vm.objc.alloc_instance = lambda kind: self.make(kind, None)
+        dev = self.make('MTLDevice', 1)
+        texture = self.make('MTLTexture', dict(usage=4, pixelFormat=80, device=dev, width=16,
+                                               height=16, sampleCount=1))
+        vm.metal_abi = SimpleNamespace(textures={texture: 101})
+        desc = self.enc._pass(self.make(PASS, None))
+        color = m(m(desc, 'colorAttachments', ()), 'objectAtIndexedSubscript:', (0,))
+        m(color, 'setTexture:', (texture,))
+        m(color, 'setStoreAction:', (4,))
+        cmd = self.enc._command(dev)
+        state = vm.handle(cmd, CMD)
+        parent = m(cmd, 'parallelRenderCommandEncoderWithDescriptor:', (desc,))
+        a, b = (m(parent, 'renderCommandEncoder', ()) for _ in range(2))
+        self.assertEqual(m(a, 'device', ()), dev)
+        self.assertEqual(m(parent, 'device', ()), dev)
+        with self.assertRaisesRegex(ValueError, 'active'):
+            m(cmd, 'computeCommandEncoder', ())
+        with self.assertRaisesRegex(ValueError, 'parallel encoder'):
+            m(b, 'setColorStoreAction:atIndex:', (0, 0))
+        m(b, 'setCullMode:', (1,))
+        m(b, 'endEncoding', ())
+        with self.assertRaisesRegex(ValueError, 'no longer active'):
+            m(b, 'endEncoding', ())
+        with self.assertRaisesRegex(ValueError, 'children still active'):
+            m(parent, 'endEncoding', ())
+        m(a, 'setCullMode:', (2,))
+        m(a, 'endEncoding', ())
+        with self.assertRaisesRegex(ValueError, 'unresolved'):
+            m(parent, 'endEncoding', ())
+        self.assertEqual([r.op for r in state['records']], [3, 33])
+        m(parent, 'setColorStoreAction:atIndex:', (1, 0))
+        m(parent, 'endEncoding', ())
+        self.assertEqual([r.op for r in state['records']], [3, 33, 35, 65, 35, 4])
+        self.assertEqual([r.slot for r in state['records'] if r.op == 35], [2, 1])
+        self.assertEqual(self.enc.max_parallel_children, 2)
+        self.assertEqual(state['encoder'], 0)
+        with self.assertRaisesRegex(ValueError, 'no longer active'):
+            m(parent, 'renderCommandEncoder', ())
+        m(color, 'setStoreAction:', (1,))
+        parent = m(cmd, 'parallelRenderCommandEncoderWithDescriptor:', (desc,))
+        m(parent, 'endEncoding', ())
+        self.assertEqual([r.op for r in state['records']][-3:], [3, 33, 4])
 
     def test_deferred_store_and_pass_snapshot(self):
         from encoder_abi import PASS, COLOR

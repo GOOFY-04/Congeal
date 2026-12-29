@@ -23,7 +23,7 @@ RETURN=GATE+0xfffc
 # These out-of-line receivers belong to the encoder. Other frameworks are
 # consulted only if it declines a send. Guest method lookup still comes first.
 ENCODER_RECEIVERS = frozenset((
-    'MTLRenderCommandEncoder', 'MTLComputeCommandEncoder',
+    'MTLRenderCommandEncoder', 'MTLComputeCommandEncoder', 'MTLParallelRenderCommandEncoder',
     'MTLRenderPassDescriptor', 'MTLRenderPassColorAttachmentDescriptor',
     'MTLRenderPassColorAttachmentDescriptorArray', 'MTLRenderPassDepthAttachmentDescriptor',
     'MTLRenderPassStencilAttachmentDescriptor', 'MTLCommandBuffer', 'MTLCommandQueue', 'CAMetalDrawable',
@@ -646,7 +646,7 @@ class Darwin:
                 if name == kind:
                     return 1
                 if name == 'MTLCommandEncoder' and kind in ('MTLBlitCommandEncoder', 'MTLRenderCommandEncoder',
-                                                           'MTLComputeCommandEncoder'):
+                                                           'MTLComputeCommandEncoder', 'MTLParallelRenderCommandEncoder'):
                     return 1
                 if name == 'MTLResource' and kind in ('MTLBuffer', 'MTLTexture', 'MTLIndirectCommandBuffer'):
                     return 1

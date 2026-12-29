@@ -337,12 +337,15 @@ class AppKit:
                 number -= 1 << size
         return self._new('NSNumber', number, True)
 
-    def _attach(self, menu, item):
+    def _attach(self, menu, item, index=None):
         m = self.vm.handle(menu, 'NSMenu')
         self.vm.handle(item, 'NSMenuItem')
         require(item not in self._owners, 'item already belongs to a menu')
+        items = m['items']
+        index = len(items) if index is None else index
+        require(0 <= index <= len(items), 'invalid menu insertion index')
         self._owners[item] = menu
-        m['items'].append(self.vm.ref(item, 1))
+        items.insert(index, self.vm.ref(item, 1))
 
     def detach_items(self, menu, items):
         for item in items:
@@ -772,6 +775,9 @@ class AppKit:
                 return self._dictionary(entries, True)
             if name == 'NSString' and op == 'string':
                 return self.nsstring('', True)
+            if name == 'NSString' and op == 'stringWithCharacters:length:':
+                ptr = self._new('NSString')
+                return self.vm.autorelease(self.message(ptr, 'initWithCharacters:length:', a, b))
             if name == 'NSString' and op == 'stringWithUTF8String:':
                 return self.nsstring(self.vm.text(a,4<<20), True)
             if name == 'NSString' and op in ('stringWithCString:', 'stringWithCString:encoding:'):
@@ -1134,12 +1140,31 @@ class AppKit:
                 return v.get(op, 1)
             if op == 'delegate':
                 return v.get(op, 0) if v.get(op) in self.vm.objects else 0
+            if op == 'update':
+                # Headless menus still request fresh entries from their live delegate.
+                delegate = v.get('delegate', 0)
+                if delegate in self.vm.objects:
+                    selector = 'menuNeedsUpdate:'
+                    method = self.objc.resolve(delegate, selector)
+                    if method:
+                        return self.vm.branch(method, delegate, self.objc.sel(selector), p)
+                return 0
             if op == 'setSubmenu:forItem:':
                 require(self._owners.get(b) == p, 'item does not belong to this menu')
                 self._set_object(self.vm.handle(b, 'NSMenuItem'), 'submenu', a, 'NSMenu')
                 return 0
-            if op == 'addItem:':
-                self._attach(p, a)
+            if op == 'itemArray':
+                return self.vm.autorelease(self.objc.array_taking_ownership(
+                    [self.vm.ref(item, 1) for item in v['items']]))
+            if op in ('itemWithTitle:', 'itemWithTag:'):
+                title = self.string(a) if op == 'itemWithTitle:' else None
+                for item in v['items']:
+                    state = self.vm.handle(item, 'NSMenuItem')
+                    if (state['title'] == title if title is not None else state.get('tag', 0) == a):
+                        return item
+                return 0
+            if op in ('addItem:', 'insertItem:atIndex:'):
+                self._attach(p, a, b if op.startswith('insert') else None)
                 return 0
             if op == 'addItemWithTitle:action:keyEquivalent:':
                 item = self._menu_item(self._new('NSMenuItem'), a, b, c)
@@ -1173,6 +1198,16 @@ class AppKit:
                 return v.get(op, 1 << 20 if op == 'keyEquivalentModifierMask' else 0)
             if op in ('isHidden', 'isEnabled'):
                 return v.get(op[2].lower()+op[3:], int(op == 'isEnabled'))
+            if op == 'hasSubmenu':
+                return int(bool(v.get('submenu')))
+            if op == 'setAction:':
+                v['action'] = a
+                return 0
+            if op == 'setImage:':
+                self._set_object(v, 'image', a, 'NSImage')
+                return 0
+            if op in ('image', 'target'):
+                return v.get(op, 0)
             if op=='setTarget:':
                 v['target']=a
                 return 0
@@ -1290,6 +1325,10 @@ class AppKit:
             if op in ('hasPrefix:', 'hasSuffix:'):
                 part = self.string(a)
                 return int(bool(part) and (v.startswith(part) if op == 'hasPrefix:' else v.endswith(part)))
+            if op == 'substringFromIndex:':
+                return self.nsstring(_nsrange(v, a, len(v.encode('utf-16le'))//2 - a), True)
+            if op == 'substringToIndex:':
+                return self.nsstring(_nsrange(v, 0, a), True)
             if op == 'substringWithRange:':
                 return self.nsstring(_nsrange(v, a, b), True)
             if op == 'getCString:maxLength:encoding:':
@@ -1312,6 +1351,8 @@ class AppKit:
                 except UnicodeEncodeError:
                     return 0
                 return self.vm.obj('NSData', raw, True)
+            if op == 'initWithCharacters:length:':
+                return self.message(p, 'initWithBytes:length:encoding:', a, b*2, 0x94000100)
             if op == 'initWithBytes:length:encoding:' or (
                     op == 'initWithBytesNoCopy:length:encoding:freeWhenDone:' and not (rest[0] & 255)):
                 encoding = STRING_ENCODINGS.get(c & 0xffffffff)

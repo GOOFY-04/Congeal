@@ -19,7 +19,7 @@ CTFontManagerCopyAvailableFontFamilyNames CTFontDescriptorCreateWithAttributes
 CTFontCreateWithFontDescriptor CTFontDescriptorCopyAttribute CTFontCreateWithName CTFontCopyAttribute
 CFRunLoopCopyCurrentMode CFRunLoopGetCurrent CFRunLoopGetMain CFRunLoopRun CFRunLoopRunInMode CFRunLoopStop CFRunLoopWakeUp
 CFNotificationCenterGetDistributedCenter CFNotificationCenterAddObserver CFNotificationCenterRemoveObserver
-IONotificationPortCreate IOPMAssertionCreateWithDescription IOPMAssertionRelease
+IONotificationPortCreate IOPMAssertionCreateWithDescription IOPMAssertionCreateWithName IOPMAssertionRelease
 IOHIDManagerCreate IOHIDManagerOpen IOHIDManagerClose IOHIDManagerSetDeviceMatching
 IOHIDManagerSetDeviceMatchingMultiple IOHIDManagerCopyDevices IOHIDManagerScheduleWithRunLoop
 IOHIDManagerUnscheduleFromRunLoop IOHIDManagerRegisterDeviceMatchingCallback IOHIDManagerRegisterDeviceRemovalCallback
@@ -112,7 +112,7 @@ def call(system, name, a, b, c, d, e, f, g, h):
             key = vm.handle(c, 'NSString') if c else None
             observers[:] = [o for o in observers if o[0] != b or (key and key != o[2]) or (d and d != o[3])]
         return 0
-    if name == 'IOPMAssertionCreateWithDescription':
+    if name in ('IOPMAssertionCreateWithDescription', 'IOPMAssertionCreateWithName'):
         # This process cannot inhibit sleep or change the host's power policy.
         return 0xe00002c7  # kIOReturnUnsupported
     if name == 'IOPMAssertionRelease':

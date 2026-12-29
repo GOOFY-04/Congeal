@@ -599,7 +599,7 @@ class ObjCRegistry:
         if 'NSMenu' in hierarchy:
             self.vm.kit.detach_items(receiver, values.pop('items', []))
         if 'NSMenuItem' in hierarchy:
-            keys = ('submenu',)
+            keys = ('submenu', 'image')
         if 'NSView' in hierarchy:
             for area in values.pop('trackingAreas', ()):
                 self.vm.ref(area, -1)

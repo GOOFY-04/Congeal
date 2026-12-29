@@ -422,6 +422,7 @@ fn record(
             _ => return Err("wrong command in compute encoder".into()),
         },
         Active::R(g) => match op {
+            NextRenderChild => g.next_parallel_child(),
             WaitFence | SignalFence => {
                 // The runtime orders the entire pass. Accept the vertex and
                 // fragment stages supported by this front end.
