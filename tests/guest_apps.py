@@ -16,6 +16,117 @@ from foundation import Foundation
 class ModuleTests(unittest.TestCase):
     setUp = launcher.BundleTests.setUp
 
+    def save_domain(self):
+        from itertools import count
+        return SimpleNamespace(env={'HOME': '/Sandbox'}, dirs={'/', '/Sandbox', '/Sandbox/Library'},
+                               files={}, readonly={}, fds={}, streams={}, inodes={}, inode_ids=count(2))
+
+    def test_guest_save_round_trip_is_private_and_writable(self):
+        import guest_save as saves
+        from memory_file import file_data
+        old, new = self.save_domain(), self.save_domain()
+        name, domain = 'slot-π.game', '12'*32
+        slot = saves.root(old) + 'studio/game/' + name
+        old.files[slot] = bytearray(b'\0main progress')
+        old.files[slot+'.bak'] = b'private backup'
+        old.files['/tmp/'+name] = b'other instance'
+        dest = self.app.parent/'world.cgsave'
+        meta = saves.export(old, domain, name, dest)
+        self.assertEqual(set(meta), {'bytes', 'sha256', 'snapshotSha256'})
+        self.assertEqual(meta['sha256'], hashlib.sha256(old.files[slot]).hexdigest())
+        self.assertEqual(meta['snapshotSha256'], hashlib.sha256(dest.read_bytes()).hexdigest())
+        self.assertNotIn(b'private backup', dest.read_bytes())
+        self.assertNotIn(b'other instance', dest.read_bytes())
+        self.assertEqual(saves.restore(new, domain, dest), meta)
+        self.assertIn(saves.root(old)+'studio/game', new.dirs)
+        self.assertEqual(new.files, {slot: old.files[slot]})
+        file_data(new, slot)[0] = 7
+        self.assertNotEqual(new.files[slot], old.files[slot])
+        self.assertEqual(bytes(saves.read(dest, domain)[1]), old.files[slot])
+        with self.assertRaises(FileExistsError):
+            saves.export(old, domain, name, dest)
+        with self.assertRaisesRegex(ValueError, 'already exists'):
+            saves.restore(new, domain, dest)
+        with self.assertRaisesRegex(ValueError, 'incompatible'):
+            saves.restore(self.save_domain(), '34'*32, dest)
+
+    def test_guest_save_rejects_ambiguous_open_or_oversized_files(self):
+        import guest_save as saves
+        from memory_file import MemoryFile, WRONLY
+        domain, name = '01'*32, 'progress.dat'
+        system = self.save_domain()
+        path = saves.root(system) + 'A/' + name
+        output = self.app.parent/'export.cgsave'
+        for files in ({}, {path: b''}, {path: bytes(saves.MAX_SIZE+1)},
+                      {path: b'a', saves.root(system)+'B/'+name: b'b'},
+                      {path: b'a', saves.root(system)+'B/../'+name: b'b'}):
+            system.files = files
+            with self.assertRaises(ValueError):
+                saves.export(system, domain, name, output)
+        system.files = {path: bytearray(b'mutable')}
+        system.fds[7] = MemoryFile(system.files[path], WRONLY)
+        with self.assertRaisesRegex(ValueError, 'writable'):
+            saves.export(system, domain, name, output)
+        system.fds.clear()
+        system.streams[2] = (MemoryFile(system.files[path], WRONLY), True, '/tmp/renamed', 0)
+        with self.assertRaisesRegex(ValueError, 'writable'):
+            saves.export(system, domain, name, output)
+        self.assertFalse(output.exists())
+
+    def test_guest_save_rejects_corrupt_data_and_invalid_parents_atomically(self):
+        import guest_save as saves
+        path = self.app.parent/'load.cgsave'
+        domain = 'bc'*32
+
+        def encode(name, payload=b'A'):
+            raw = saves.HEADER.pack(saves.MAGIC, bytes.fromhex(domain), len(name), len(payload)) + name + payload
+            return raw + hashlib.sha256(raw).digest()
+
+        good = encode(b'studio/progress')
+        for raw in (b'', b'bad', good+b'x', good[:-1], good[:10]+b'0'+good[11:],
+                    encode(b'x/file', b''), encode(b'file'), encode(b'/file'), encode(b'../file'),
+                    encode(b'foo/./x'), encode(b'foo//x'), encode(b'foo/x\0'), encode(b'foo/x:y'),
+                    encode(b'foo/..\\x'), encode(b'a/\xff'), encode(b'a/'*24+b'file'),
+                    encode(b'a/'+b'x'*256), encode(b'foo/../file')):
+            dst = self.save_domain()
+            path.write_bytes(raw)
+            before = set(dst.dirs)
+            with self.assertRaises(ValueError):
+                saves.restore(dst, domain, path)
+            self.assertEqual(dst.files, {})
+            self.assertEqual(dst.dirs, before)
+        path.write_bytes(good)
+        dst = self.save_domain()
+        dst.readonly[saves.root(dst)+'studio'] = object()
+        before = set(dst.dirs)
+        with self.assertRaisesRegex(ValueError, 'parent'):
+            saves.restore(dst, domain, path)
+        self.assertEqual(dst.files, {})
+        self.assertEqual(dst.dirs, before)
+
+    def test_guest_save_cli_rejects_aliases_or_unsafe_paths_before_launch(self):
+        import contextlib
+        import io
+        import runner
+        from unittest.mock import patch
+        base = self.app.parent
+        src = base/'input.cgsave'
+        dest = base/'fresh.cgsave'
+        src.write_bytes(b'private')
+        with patch('runner.Launcher') as launch:
+            for args in (['--import-save', dest],
+                         ['--import-save', src, '--export-save', 'x', src],
+                         ['--export-save', '../bad', dest],
+                         ['--export-save', 'slot', self.root/'bad.cgsave'],
+                         ['--export-save', 'slot', base/'bad.json'],
+                         ['--export-save', 'slot', dest, '--stop-after-present', '1'],
+                         ['--export-save', 'slot', dest, '--mtk-frames', '1']):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(runner.main(['run', *map(str, args), str(self.app)]), 125)
+            launch.assert_not_called()
+        self.assertFalse(dest.exists())
+        self.assertEqual(src.read_bytes(), b'private')
+
     def test_preference_snapshot_round_trip_is_scoped_and_private(self):
         import guest_defaults as prefs
         path = self.app.parent/'settings.json'

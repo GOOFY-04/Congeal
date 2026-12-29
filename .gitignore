@@ -15,6 +15,9 @@
 *.png
 *.bmp
 *.jpg
+*.cgsave
+*.afsave
+defaults.json
 *.p12
 *.pem
 *.key

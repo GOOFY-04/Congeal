@@ -10,6 +10,14 @@ MODES = {'r': 0, 'w': WRONLY | CREAT | TRUNC, 'a': WRONLY | CREAT | APPEND,
          'r+': RDWR, 'w+': RDWR | CREAT | TRUNC, 'a+': RDWR | CREAT | APPEND}
 
 
+def guest_writer_open(system, guest):
+    data = system.files.get(guest)
+    return (any(writable and (path == guest or isinstance(stream, MemoryFile) and stream.data is data)
+                for stream, writable, path, _ in system.streams.values())
+            or any(isinstance(stream, MemoryFile) and stream.writable() and stream.data is data
+                   for stream in getattr(system, 'fds', {}).values()))
+
+
 class FileData(bytearray):
     """Virtual inode attributes follow rename and existing open handles."""
     mode = 0o644

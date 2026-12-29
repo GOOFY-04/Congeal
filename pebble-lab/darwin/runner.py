@@ -14,6 +14,7 @@ from image import require
 from guest_errors import EventLoopReady, PreviewClosed, PresentLimit
 from metal_device import Metal
 from readback import GRID_RUN_LIMIT
+from memory_file import guest_writer_open
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE.parent
@@ -592,11 +593,17 @@ class Launcher:
                 record['preloadedModules'] = modules
             if len(system.preloads) > embedded+modules:
                 record['preloadedFrameworks'] = len(system.preloads) - embedded - modules
+            saves = not parent and (getattr(options, 'import_save', None) or getattr(options, 'export_save', None))
             preferences = not parent and (getattr(options, 'import_defaults', None)
                                           or getattr(options, 'export_defaults', None))
-            if preferences:
+            if preferences or saves:
                 import guest_defaults
                 domain = guest_defaults.application(record['arm64Sha256'], program.info)
+            if saves:
+                import guest_save
+                if options.import_save:
+                    record['importedSave'] = guest_save.restore(system, domain, options.import_save)
+            if preferences:
                 system.user_defaults = {}
                 if options.import_defaults:
                     system.user_defaults, record['importedDefaults'] = guest_defaults.read(
@@ -762,12 +769,16 @@ class Launcher:
                     dims = (vm.encoder.last['width'], vm.encoder.last['height'])
                     Image.frombytes('RGBA', dims, data, 'raw', 'BGRA').save(options.frame, format='PNG')
             if not limited:
+                if saves and options.export_save and code == 0:
+                    record['exportedSave'] = guest_save.export(system, domain, *options.export_save)
                 if preferences and options.export_defaults and code == 0:
                     record['exportedDefaults'] = guest_defaults.write(
                         options.export_defaults, domain, system.user_defaults)
                 record['exitCode'] = code
             return code
         except PreviewClosed:
+            if saves and options.export_save:
+                record['exportedSave'] = guest_save.export(system, domain, *options.export_save)
             if preferences and options.export_defaults:
                 record['exportedDefaults'] = guest_defaults.write(
                     options.export_defaults, domain, system.user_defaults)
@@ -882,15 +893,6 @@ def check_png_path(guest):
     require(guest.startswith('/tmp/') and posixpath.normpath(guest) == guest and
             not any(ch in guest for ch in ('\\', ':', '\0')) and guest.lower().endswith('.png'),
             'expected an absolute PNG path in the guest temporary directory')
-
-
-def guest_writer_open(system, guest):
-    from memory_file import MemoryFile
-    data = system.files.get(guest)
-    return (any(writable and (path == guest or isinstance(stream, MemoryFile) and stream.data is data)
-                for stream, writable, path, _ in system.streams.values())
-            or any(isinstance(stream, MemoryFile) and stream.writable() and stream.data is data
-                   for stream in getattr(system, 'fds', {}).values()))
 
 
 def check_data_path(guest, output):
@@ -1088,6 +1090,10 @@ def parser():
                                help='read UTF-8 lines on demand from standard input, up to 1 MiB in total')
             c.add_argument('--guest-loopback', action='store_true',
                            help='enable in-memory IPv4 loopback within each process, without host networking')
+            c.add_argument('--import-save', type=Path, metavar='CGSAVE',
+                           help='restore one private guest Application Support file from a trusted snapshot')
+            c.add_argument('--export-save', nargs=2, metavar=('BASENAME', 'CGSAVE'),
+                           help='save one closed guest Application Support file by unique name on exit 0 or window close')
             c.add_argument('--import-defaults', type=Path, metavar='JSON',
                            help='restore an explicit NSUserDefaults snapshot for this application')
             c.add_argument('--export-defaults', type=Path, metavar='JSON',
@@ -1330,6 +1336,25 @@ def main(argv=None, *, observer=None):
             opts.export_data = (src, dest)
             outputs.append(dest)
             exports.append((dest, dest.suffix.lower()))
+        if opts.import_save:
+            from bundle import _regular
+            src = opts.import_save
+            require(src.is_file() and _regular(src) and src.stat().st_nlink == 1 and src.suffix.lower() == '.cgsave'
+                    and ':' not in src.name and not src.is_reserved()
+                    and not any(p.suffix.lower() == '.app' for p in src.resolve().parents),
+                    'expected a save snapshot outside app bundles')
+        if opts.export_save:
+            import guest_save
+            name, target = opts.export_save
+            guest_save.filename(name)
+            dest = Path(target)
+            require(not (opts.mtk_frames or opts.stop_after_present or opts.stop_after_png),
+                    'save export requires application exit or window close')
+            require(not dest.exists() and not dest.is_symlink() and ':' not in dest.name and not dest.is_reserved(),
+                    'choose a new save snapshot')
+            opts.export_save = (name, dest)
+            outputs.append(dest)
+            exports.append((dest, '.cgsave'))
         if opts.import_defaults:
             src = opts.import_defaults
             require(src.is_file() and not src.is_symlink() and src.suffix.lower() == '.json'
@@ -1364,6 +1389,7 @@ def main(argv=None, *, observer=None):
                 continue
             dest = output.resolve()
             require(dest.suffix.lower() == suffix, 'expected output suffix ' + suffix)
+            require(not opts.import_save or dest != opts.import_save.resolve(), 'outputs must be separate from the save')
             require(not opts.import_defaults or dest != opts.import_defaults.resolve(),
                     'outputs must be separate from imported preferences')
             require(dest != opts.stdin_file and dest not in opts.inputs.values() and dest not in program.files.values() and

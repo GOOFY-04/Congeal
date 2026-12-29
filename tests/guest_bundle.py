@@ -8,10 +8,12 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'tests'), str(ROOT/'pebble-lab/darwin')]
 from verify_replay import verify_replays  # noqa: E402
+import guest_save  # noqa: E402
 
 APP = ROOT/'target/guest-compute/Compute Demo.app'
 
@@ -141,12 +143,15 @@ def run(gpu, native=False, backend=None):
             # The CLI wrapper and the worker have different ARM64 executables.
             restore = Path(td)/('cli.json' if entry == ['--cli'] else 'worker.json')
             importing = snapshot and restore.exists()
+            progress = Path(td)/f'progress-{index}.cgsave'
+            seed = restore.with_suffix('.cgsave')
             replay = {'TReduce': (1, 2), 'TWConcurrent': (1,), 'TGroups': (1,),
                       'TICB': (1, 2), 'TAlias': (1,)}.get(arg, ()) if entry else ()
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--profile-blocks'] if arg == 'TBundle' else []),
                        *(['--export-defaults', str(prefs)] if snapshot else []),
-                       *(['--import-defaults', str(restore)] if importing else []),
+                       *(['--import-defaults', str(restore), '--import-save', str(seed),
+                          '--export-save', 'private.progress', str(progress)] if importing else []),
                        *(['--prefer-performance-cores'] if arg == 'TBundle' and entry else []),
                        *(['--compute-cache-size', '2'] if arg in ('TMacro', 'TGroups', 'TCache') and entry else []),
                        *(['--native-imports'] if native else []),
@@ -189,11 +194,26 @@ def run(gpu, native=False, backend=None):
                 if not importing:
                     check(code == 0, 'missing preferences fixture')
                     restore.write_bytes(prefs.read_bytes())
+                    # Create a private fixture in memory only. The wrapper and worker have distinct identities.
+                    fake = SimpleNamespace(env={'HOME': '/test'}, files={}, readonly={}, streams={})
+                    fake.files[guest_save.root(fake)+'demo/private.progress'] = b'unpublished data'
+                    identity = json.loads(restore.read_bytes())['application']
+                    guest_save.export(fake, identity, 'private.progress', seed)
                 buf = restore.read_bytes()
                 meta = dict(keys=0, bytes=len(buf), sha256=hashlib.sha256(buf).hexdigest())
                 if code == 0:
                     check(prefs.read_bytes() == buf, 'empty preferences changed on a later launch')
+                check('private.progress' not in content and 'unpublished data' not in content,
+                      'guest save leaked into report')
+                check(progress.exists() == (importing and code == 0), 'unexpected save export after exit')
+                if progress.exists():
+                    check(progress.read_bytes() == seed.read_bytes(), 'save changed without a guest write')
+                identity = json.loads(buf)['application']
+                save_meta = guest_save.read(seed, identity)[2]
                 for i, proc in enumerate(processes):
+                    check(proc.get('importedSave') == (save_meta if importing and not i else None)
+                          and proc.get('exportedSave') == (save_meta if importing and code == 0 and not i else None),
+                          'unexpected save process or digest')
                     check(proc.get('importedDefaults') == (meta if importing and not i else None)
                           and proc.get('exportedDefaults') == (meta if code == 0 and not i else None),
                           'unexpected defaults process or digest')
