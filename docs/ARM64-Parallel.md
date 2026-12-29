@@ -70,6 +70,15 @@ RGBA buffers had SHA-256
 This small local comparison covers the CPU renderer only. See the
 [separate Cycles Metal check](Cycles-Metal.md) for GPU execution.
 
+A separate A–B–B–A check with the private stack update and no concurrent
+game or compiler job produced the same RGBA digest. Times to sample 32
+were 12.26, 10.35, 10.55 and 12.32 s. Total process times were 37.859,
+35.656, 35.438 and 36.703 s. The mean time to sample 32 improved from
+12.29 to 10.45 s (1.18×). End-to-end time fell 4.65%. The shared runs
+committed 849 and 867 slices with four concurrent engines and no replay or
+fallback. In their overlapping work, 12.50 and 13.33 worker CPU seconds
+fit into 4.93 and 5.09 wall seconds. Serial startup and output still dominate.
+
 ### Qwen CPU completion
 
 ```powershell

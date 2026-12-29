@@ -56,6 +56,33 @@ An actual retry with Qwen2.5 0.5B reused seven verified guest results covering 3
 
 ### Full run on the current engine
 
+The [private stack update](https://github.com/GOOFY-04/Congeal/commit/5f782e0)
+and the [float atomic backend](https://github.com/GOOFY-04/Congeal/commit/65feb5c)
+passed the 11-process run on an RTX 4060 Laptop GPU. All 788 Metal library
+requests succeeded with zero shader version fallbacks. The verifier reproduced
+the complete summary from the local files. These timings include concurrent
+development on the same host. Use the results as functional checks.
+
+| Stage | Processes | Seconds | Draws | Compute dispatches | Submissions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5 1.5B | 4 | 73.359 | 0 | 71,280 | 660 |
+| Blender project and render | 2 | 83.359 | 15,174 | 1,887 | 267 |
+| Blender viewport | 1 | 32.157 | 2,929 | 110 | 237 |
+| SwarmECS input | 1 | 59.188 | 1,659 | 0 | 266 |
+| SwarmECS screenshot | 1 | 155.500 | 1,221 | 0 | 273 |
+| Afterfall new world | 1 | 399.500 | 52,880 | 0 | 345 |
+| Afterfall continue | 1 | 440.328 | 52,969 | 0 | 325 |
+| **Total** | **11** | **1,243.391** | **126,832** | **73,277** | **2,373** |
+
+The two Qwen memory policies agreed on the distribution and PPL 69.0000.
+Blender saved and rendered the scene in separate processes. The viewport
+outline widths changed from 57 to 20, 57 and 69 pixels. SwarmECS paused
+and resumed, and its screenshot matched presentation 100. Afterfall
+restored all 31 structures and 1,173 resource nodes. The guest save counter
+advanced from one to two. There were 490 presentations across all tests.
+
+### Earlier full run
+
 All 11 ARM64 processes passed on Windows x64 using the RTX 4060 Laptop GPU, the [updated ARM64 engine](https://github.com/GOOFY-04/Congeal/commit/b357ea5) and warm shader caches. This run used Qwen2.5 1.5B and included both Afterfall launches. No other Congeal benchmark or build ran alongside it. Nine guest programs exited with code zero and the two pointer tests closed their own windows. All 788 Metal library requests succeeded with zero shader version fallbacks, pipeline failures or outstanding command buffers. A separate offline verification reproduced the entire summary.
 
 | Stage | Processes | Seconds | Draws | Compute dispatches | Submissions |
