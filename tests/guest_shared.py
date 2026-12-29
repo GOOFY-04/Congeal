@@ -228,6 +228,147 @@ class SharedTests(unittest.TestCase):
             self.assertEqual(report['sharedFallbacks'], 0)
             self.assertEqual(report['replayedSlices'], 0)
 
+    def test_shared_pthread_owner_transitions(self):
+        # Each guest locks an independent cell, increments it and unlocks.
+        # The scheduler has already checked one init or release per address.
+        for native in (False, True):
+            for lock, unlock in (('mutex_lock', 'mutex_unlock'), ('rwlock_rdlock', 'rwlock_unlock'),
+                                 ('rwlock_wrlock', 'rwlock_unlock')):
+                with self.subTest(native=native, lock=lock):
+                    code = (0xaa1e03f8, 0xaa0003f5, 0xd63f0260,  # x24 = LR, x21 = p, blr x19
+                            0xf94006b6, 0x910006d6, 0xf90006b6,  # [p+8]++
+                            0xaa1503e0, 0xd63f0280, 0xaa1603e0, 0xd65f0300)
+                    vm = workers(4, code, same=False, native=native)
+                    gate, scheduler = vm.native_gate, vm.scheduler
+                    gate.begin_slice()
+                    for i in range(4):
+                        p = DATA+i*4096
+                        if lock == 'mutex_lock':
+                            scheduler.mutex[p] = 1
+                            scheduler.unlock(p)
+                        else:
+                            self.assertEqual(scheduler.call('pthread_rwlock_init', p, 0, 0, 0), 0)
+                    vm.uc.reg_write_batch([(X0+19, vm.stubs['_pthread_'+lock]),
+                                           (X0+20, vm.stubs['_pthread_'+unlock])])
+                    values, _, stats = join(vm)
+                    self.assertEqual(values, [1]*4)
+                    self.assertEqual(stats['nativeTraps'], 0)
+                    key = 'committedMutexCalls' if lock == 'mutex_lock' else 'committedRWLockCalls'
+                    self.assertEqual(stats[key], 8)
+                    self.assertEqual(stats['committedScalarImports'], 8)
+                    self.assertEqual(stats['replayedSlices'], 0)
+                    self.assertEqual(stats['sharedFallbacks'], 0)
+                    for i in range(4):
+                        p = DATA+i*4096
+                        self.assertNotIn(p, scheduler.mutex)
+                        if lock != 'mutex_lock':
+                            self.assertEqual(scheduler.call('pthread_rwlock_destroy', p, 0, 0, 0), 0)
+                    self.assertEqual(vm.events['pthread_'+lock], 4)
+                    self.assertEqual(vm.events['pthread_'+unlock], 4)
+
+    def test_parked_owner_and_contenders(self):
+        # Use a slow service while holding the cached lock. A peer can
+        # neither enter the critical section nor block its Windows thread.
+        for native in (False, True):
+            for lock, unlock in (('mutex_lock', 'mutex_unlock'), ('rwlock_wrlock', 'rwlock_unlock')):
+                with self.subTest(native=native, lock=lock):
+                    code = (0xaa1e03f8, 0xaa0003f5, 0xd63f0260,
+                            0xf94006b6, 0xd2800000 | 1000 << 5, 0xd63f02e0,  # blr x23, usleep
+                            0x910006d6, 0xf90006b6, 0xaa1503e0, 0xd63f0280, 0xaa1603e0, 0xd65f0300)
+                    vm = workers(4, code, native=native)
+                    vm.native_gate.begin_slice()
+                    q = vm.scheduler
+                    if lock == 'mutex_lock':
+                        q.mutex[DATA] = 1
+                        q.unlock(DATA)
+                    else:
+                        self.assertEqual(q.call('pthread_rwlock_init', DATA, 0, 0, 0), 0)
+                    vm.uc.reg_write_batch([(X0+19, vm.stubs['_pthread_'+lock]),
+                                           (X0+20, vm.stubs['_pthread_'+unlock]),
+                                           (X0+23, vm.stubs['_usleep'])])
+                    values, _, stats = join(vm)
+                    self.assertEqual(sorted(values), [1, 2, 3, 4])
+                    self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA+8, 8))[0], 4)
+                    self.assertGreaterEqual(stats['committedMutexCalls'] + stats['committedRWLockCalls'], 1)
+                    self.assertEqual(stats['replayedSlices'], 0)
+                    self.assertEqual(stats['sharedFallbacks'], 0)
+                    for name in ('pthread_'+lock, 'pthread_'+unlock, 'usleep'):
+                        self.assertEqual(vm.events[name], 4)
+                    self.assertNotIn(DATA, q.mutex)
+                    if lock != 'mutex_lock':
+                        self.assertEqual(q.call('pthread_rwlock_destroy', DATA, 0, 0, 0), 0)
+
+    def test_shared_lock_contention_and_hash_collisions(self):
+        from lock_owners import LockOwners, RWSlots
+
+        # Exercise both table sizes with different keys in the same slot.
+        # Hold the first key in the parent, release a colliding address and
+        # attempt trylock from two guests, then release the first key.
+        for rw, table in ((False, LockOwners), (True, RWSlots)):
+            a = DATA
+            b = next(p for p in range(a+4, a+(1 << 18), 4) if table.index(a) == table.index(p))
+            attempt = 'rwlock_trywrlock' if rw else 'mutex_trylock'
+            release = 'rwlock_unlock' if rw else 'mutex_unlock'
+            for native in (False, True):
+                with self.subTest(rw=rw, native=native):
+                    code = (0xaa1e03f8, 0xd63f0260, 0xd65f0300)  # preserve LR, blr x19, ret
+                    vm = workers(2, code, native=native)
+                    q = vm.scheduler
+                    gate = vm.native_gate
+                    gate.begin_slice()
+                    if rw:
+                        q.rw_slots.publish_free(a)
+                        slots = q.rw_slots.words
+                    else:
+                        q.mutex[a] = 1
+                        q.unlock(a)
+                        slots = q.mutex.slots
+                    index = table.index(a)
+                    slots[index+1] = 3 if rw else 1
+                    if rw:
+                        q.rw_slots.publish_free(b)
+                    else:
+                        q.mutex[b] = 1
+                        q.unlock(b)
+                    self.assertEqual(slots[index], a)
+                    vm.scheduler.threads[3].arg = b
+                    vm.uc.reg_write(X0+19, vm.stubs['_pthread_'+attempt])
+                    values, _, stats = join(vm)
+                    self.assertEqual(values, [16, 0])  # EBUSY and uncontended success
+                    self.assertEqual(stats['committedMutexCalls'] + stats['committedRWLockCalls'], 0)
+                    self.assertEqual(stats['replayedSlices'], 0)
+                    self.assertEqual(q.call('pthread_'+release, a, 0, 0, 0), 0)
+                    if rw:
+                        self.assertEqual(q.rwlocks[b], {3: -1})
+                    else:
+                        self.assertEqual(q.mutex[b], 3)
+
+    def test_lock_loop_shared_and_speculative(self):
+        # Repeated guest loads and stores inside mutex-protected sections.
+        # A speculative execution must keep all lock transitions on the parent.
+        for shared, native, n in ((False, False, 4), (True, True, 1000), (True, False, 1000)):
+            code = (0xaa1e03f8, 0xaa0003f5, 0xd2800017 | n << 5,
+                    0xaa1503e0, 0xd63f0260, 0xf94006b6, 0x910006d6, 0xf90006b6,
+                    0xaa1503e0, 0xd63f0280, 0xf10006f7, 0x54ffff01, 0xd65f0300)
+            vm = machine(1, 4, code, 0, shared=True, native=True)
+            vm.scheduler.parallel = Parallel(4, shared=shared, native=native)
+            vm.native_gate.begin_slice()
+            vm.scheduler.mutex[DATA] = 1
+            vm.scheduler.unlock(DATA)
+            vm.uc.reg_write_batch([(X0+19, vm.stubs['_pthread_mutex_lock']),
+                                   (X0+20, vm.stubs['_pthread_mutex_unlock'])])
+            values, _, stats = join(vm)
+            self.assertEqual(values, [0]*4)
+            self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA+8, 8))[0], 4*n)
+            self.assertEqual(vm.events['pthread_mutex_lock'], 4*n)
+            self.assertEqual(vm.events['pthread_mutex_unlock'], 4*n)
+            self.assertNotIn(DATA, vm.scheduler.mutex)
+            if shared:
+                self.assertGreater(stats['committedMutexCalls'], 0)
+                self.assertEqual(stats['replayedSlices'], 0)
+            else:
+                self.assertEqual(stats['committedMutexCalls'], 0)
+
     def test_worker_nil_messages_and_arc(self):
         # Preserve LR and supply an invalid selector. Sending to nil
         # must not inspect it or touch the parent's object table.
@@ -818,5 +959,38 @@ class SharedTests(unittest.TestCase):
                 self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA, 8))[0], 2)
 
 
+def lock_trial(kind, count):
+    """Four independent protected counters. Exclude VM creation and lock setup."""
+    code = (0xaa1e03f8, 0xaa0003f5, 0xaa1903f7,                  # preserve LR, p and count
+            0xaa1503e0, 0xd63f0260, 0xf94006b6, 0x910006d6, 0xf90006b6,
+            0xaa1503e0, 0xd63f0280, 0xf10006f7, 0x54ffff01, 0xd65f0300)
+    if kind not in ('mutex', 'rw') or not 1 <= count <= 5_000_000:
+        raise ValueError('expected mutex or rw and 1 to 5000000 iterations')
+    vm = workers(4, code, same=False)
+    vm.native_gate.begin_slice()
+    for i in range(4):
+        key = DATA+i*4096
+        if kind == 'rw':
+            if vm.scheduler.call('pthread_rwlock_init', key, 0, 0, 0):
+                raise RuntimeError('rwlock init failed')
+        else:
+            vm.scheduler.mutex[key] = 1
+            vm.scheduler.unlock(key)
+    prefix = 'pthread_'+('rwlock_' if kind == 'rw' else 'mutex_')
+    lock = prefix+('wrlock' if kind == 'rw' else 'lock')
+    unlock = prefix+'unlock'
+    vm.uc.reg_write_batch([(X0+25, count), (X0+19, vm.stubs['_'+lock]), (X0+20, vm.stubs['_'+unlock])])
+    values, elapsed, stats = join(vm)
+    if (values != [0]*4 or vm.events[lock] != 4*count or vm.events[unlock] != 4*count
+            or stats['sharedFallbacks'] or stats['replayedSlices']
+            or any(struct.unpack('<Q', vm.uc.mem_read(DATA+i*4096+8, 8))[0] != count for i in range(4))):
+        raise RuntimeError('incomplete shared pthread test')
+    return dict(kind=kind, iterations=count, seconds=elapsed, parallel=stats)
+
+
 if __name__ == '__main__':
-    unittest.main()
+    if len(sys.argv) == 4 and sys.argv[1] == '--bench-lock':
+        import json
+        print(json.dumps(lock_trial(sys.argv[2], int(sys.argv[3]))))
+    else:
+        unittest.main()

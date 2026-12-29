@@ -165,7 +165,8 @@ enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
        MUTEX = 4096, UNFAIR = 8192, RESIZE = 16384, ZEROED = 32768, TSD = 65536, FREAD = 131072,
        UPTIME = 262144, RW_LOCK = 524288, THREAD_IDENTITY = 1048576, VECTOR = 2097152,
-       NIL_ONLY = 4194304, SHORT_FORMAT = 8388608 };
+       NIL_ONLY = 4194304, SHORT_FORMAT = 8388608,
+       WORKER_MUTEX = 16777216, WORKER_RW = 33554432 };
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -769,6 +770,48 @@ static int simple_lock(Gate *gate, Entry *entry, uint64_t *x, void *uc, Transfer
     return 1;
 }
 
+// A shared round freezes every address tag and parks the scheduler until
+// the last CPU stops. Only the second word is mutable. Never wait on a
+// guest lock in a Windows thread. A failed CAS returns to the original
+// SVC so the scheduler can promote the owner and handle the wait queue.
+static int worker_lock(Gate *gate, Entry *entry, uint64_t *x)
+{
+    const uint64_t key = x[0];
+    const int rw = entry->kind == WORKER_RW;
+    const int unlock = entry->reg == -1;
+    uint64_t *table = rw ? gate->rw_slots : gate->mutex_slots;
+    if (!table || !key || (key & 3) || !gate->thread || gate->thread > INT32_MAX ||
+        gate->pending || gate->draws->limit || gate->bindings || gate->arc_return ||
+        entry->reg < -1 || entry->reg > (rw ? 1 : 2) || (!rw && !entry->reg))
+        return 0;
+    const unsigned i = rw ? (((key >> 3) ^ (key >> 17)) & 16383)
+                          : (((key >> 2) ^ (key >> 14)) & (LOCK_SLOTS - 1));
+    uint64_t *slot = table + 2 * i;
+    if (slot[0] != key)
+        return 0;
+    volatile LONG64 *owner = (volatile LONG64 *)(slot + 1);
+    LONG64 self = (LONG64)gate->thread;
+    if (rw)
+        self = (self << 1) | (entry->reg == 1);
+    if (unlock && rw) {
+        // Reading the owner is also atomic. A different owner, even
+        // another reader, cannot be released by the calling pthread.
+        self = InterlockedCompareExchange64(owner, 0, 0);
+        if (((uint64_t)self >> 1) != gate->thread)
+            return 0;
+    }
+    const LONG64 expected = unlock ? self : 0;
+    if (InterlockedCompareExchange64(owner, unlock ? 0 : self, expected) != expected)
+        return 0;
+    x[0] = 0;
+    ++entry->calls;
+    if (rw)
+        ++gate->rw_calls;
+    else
+        ++gate->lock_calls;
+    return 1;
+}
+
 static int host_send(Gate *gate, uint64_t *x)
 {
     HostSends *s = gate->host;
@@ -863,6 +906,8 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
         ++gate->inline_calls;
         return 1;
     }
+    if (entry->kind == WORKER_MUTEX || entry->kind == WORKER_RW)
+        return worker_lock(gate, entry, x);
     if (entry->kind == MUTEX)
         return simple_lock(gate, entry, x, NULL, NULL);
     if (entry->kind == RW_LOCK || entry->kind == THREAD_IDENTITY) {

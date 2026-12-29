@@ -38,10 +38,52 @@ newer than the 0.2.0-preview.1 source archive.
 - During a full group, YIELD hints can wait for a running peer. When any
   worker stops, the remaining spinners switch to the bounded hint quota.
   The normal slice deadline still applies. Window priority, object dispatch,
-  locks, allocation, I/O and graphics services remain on the scheduler.
+  contended locks, allocation, I/O and graphics services remain on the scheduler.
 - Inspect `sharedRounds`, `sharedSlices`, `sharedRebuilds`, `sharedRefreshes`,
   `sharedHints` and `sharedFallbacks` in the process report. A successful
   launch with zero shared slices does not demonstrate concurrent execution.
+
+### Published pthread owner words
+
+A shared worker can acquire or release an uncontested pthread mutex
+or single-owner read/write lock already published by the scheduler.
+The lock address tag stays fixed until all CPUs stop. A Windows
+interlocked compare-exchange changes only its 64-bit owner word.
+Missing tags, hash collisions, recursive acquisitions, multiple readers,
+other owners and waiters go through the original service instruction.
+The guest can block there without blocking a Windows pool thread.
+Speculative snapshots cannot update lock words. Foundation locks and
+`os_unfair_lock` keep their own separate serial state.
+
+The report counts these transitions in `committedMutexCalls` and
+`committedRWLockCalls`, also included in `committedScalarImports`.
+The [worker tests](../tests/guest_shared.py) cover contention through
+a forced guest sleep, owner promotion, collisions and a shared counter
+incremented 4,000 times with an ordinary load and store inside the mutex.
+
+To measure the independent case with the vector DLL selected, run
+
+```powershell
+python -B tests/guest_shared.py --bench-lock mutex 1000000
+python -B tests/guest_shared.py --bench-lock rw 1000000
+```
+
+Each of four guest pthreads increments its own counter one million times.
+The elapsed interval includes worker startup and guest joins. All eight
+million acquisitions and releases ran on the shared CPUs in each new run.
+All 16 measurements used the same engine DLL, with four trials per
+implementation in ABBA then BAAB order for each lock. Counters, call
+totals, joins, no shared fallbacks and zero replay were checked every time.
+
+| Median elapsed | Parent handles lock calls | Shared workers | Ratio |
+| --- | ---: | ---: | ---: |
+| Uncontested mutex | 156.813 ms | 51.437 ms | 3.05× |
+| Uncontested write lock | 142.419 ms | 54.535 ms | 2.61× |
+
+The baseline also enabled shared execution. Its workers immediately
+trapped on the first lock in each loop. These are independent critical
+sections on a single host, measured alongside another CPU workload.
+They do not predict the speed of a contended game or application.
 
 ### Foundation locks
 

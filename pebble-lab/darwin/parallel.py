@@ -1,9 +1,10 @@
 """Opt-in parallel slices for CPU-bound Darwin pthreads.
 
-Only the scheduler owns the canonical machine. While it is parked, workers
-read a common snapshot through a serialized page reader. Each worker runs a
-private ARM64 engine, never a service with external effects. Commit in FIFO
-order. Discard a slice when its read set intersects a preceding write.
+Only the scheduler owns the canonical machine. While it is parked, private
+ARM64 engines run a group of runnable contexts. Isolated slices use a
+serialized page reader and commit in FIFO order, discarding conflicting
+reads. Shared slices see live RAM and published lock owner words. Once a
+shared round starts it must never be replayed.
 """
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -244,6 +245,8 @@ class Parallel:
                     conflictingSlices=self.conflicts, replayedSlices=self.retries,
                     committedScalarImports=self.import_calls,
                     committedNilImports=self.imports.nil_calls if self.imports else 0,
+                    committedMutexCalls=self.imports.lock_calls if self.imports else 0,
+                    committedRWLockCalls=self.imports.rw_calls if self.imports else 0,
                     committedBlockVisits=self.blocks, committedPages=self.pages,
                     maxConcurrentEngines=self.max_overlap,
                     overlapSeconds=round(self.overlap_ns / 1e9, 6),
@@ -281,7 +284,7 @@ class Parallel:
         if pc in vm.imports and not thread.pending_return and thread.parallel_service != pc:
             spec = self._imports(vm)
             index = (pc - self.gate) // 8
-            if spec and index in spec.entries and (self.shared or index not in spec.vectors):
+            if spec and index in spec.entries and (self.shared or index not in spec.shared_only):
                 return pc
         if pc - 4 in vm.imports and vm.timed_slices:
             # A timed import is an SVC followed by RET. The SVC has already

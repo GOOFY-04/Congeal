@@ -1,7 +1,8 @@
 """Private import tables for ARM64 workers.
 
-All dispatch state here belongs to a single lane. No host service, allocator,
-graphics API, clock or lock can be called. Only the scheduler may publish
+Entry tables and counters belong to one lane. Only committed shared rounds
+can change the owner of a published uncontested pthread lock. A lane never
+waits, queues a waiter or changes a tag. Only the scheduler may publish
 a successful slice's counters. Gate registers are checked by the same
 native predicates as the serial machine.
 """
@@ -12,7 +13,11 @@ from unicorn.unicorn_py3.unicorn import uclib, uccallback
 from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_X0 as X0
 
 from native_gate import (Entry, Gate, DrawRun, MATH, LDEXP, SINCOS, THREAD_IDENTITY,
-                         Ownership, TLV, TSD, VECTOR, P, Q, U, SERVICE, NIL_ARC, NIL_ONLY)
+                         Ownership, TLV, TSD, VECTOR, P, Q, U, SERVICE, NIL_ARC, NIL_ONLY, MUTEX, RW_LOCK)
+
+# Distinct from the serial predicates. These operate on owner words with
+# Windows interlocked instructions while the scheduler is parked.
+WORKER_MUTEX, WORKER_RW = 16777216, 33554432
 
 
 class ScalarImports:
@@ -28,6 +33,8 @@ class ScalarImports:
         self.routes = (ct.c_uint8 * self.count)()
         self.allow_data = parent.inline_data
         self.vectors = set()
+        self.locks = set()
+        self.lock_calls = self.rw_calls = 0
         self.nil_calls = 0
         for index, entry in enumerate(parent.state.entries[:self.count]):
             if entry.kind == NIL_ARC or (entry.kind == SERVICE and entry.reg == 1):
@@ -37,6 +44,13 @@ class ScalarImports:
                 table[index] = Entry(None, 0, NIL_ONLY, entry.kind)
                 self.entries[index] = parent.vm.imports[self.base+8*index][1:]
                 continue
+            if entry.kind in (MUTEX, RW_LOCK):
+                self.routes[index] = 1
+                worker = WORKER_MUTEX if entry.kind == MUTEX else WORKER_RW
+                table[index] = Entry(None, 0, worker, entry.reg)
+                self.entries[index] = parent.vm.imports[self.base+8*index][1:]
+                self.locks.add(index)
+                continue
             if entry.kind == VECTOR and self.allow_data:
                 self.vectors.add(index)
             if (entry.kind == THREAD_IDENTITY or
@@ -45,6 +59,7 @@ class ScalarImports:
                 self.routes[index] = parent._route(entry.kind)
                 table[index] = Entry(entry.function, 0, entry.kind, entry.reg)
                 self.entries[index] = parent.vm.imports[self.base+8*index][1:]
+        self.shared_only = self.vectors | self.locks
         self.prototype = bytes(table)
         self.cosine = parent.state.cosine
 
@@ -54,10 +69,16 @@ class ScalarImports:
         pthread = thread.pthread if scheduler.publish_tsd else thread.ident
         dispatch = Dispatch(self, thread.ident, pthread)
         dispatch.vector = bool(self.vectors and shared)
+        if shared and self.locks:
+            from lock_owners import LockOwners, RWSlots
+            if isinstance(scheduler.mutex, LockOwners):
+                dispatch.state.mutex_slots = scheduler.mutex.slots
+            if isinstance(scheduler.rw_slots, RWSlots):
+                dispatch.state.rw_slots = scheduler.rw_slots.words
         if not shared:
-            # The isolated path only materializes one checked word at a
-            # time. A whole vector must stay on the canonical machine.
-            for index in self.vectors:
+            # Speculative slices may need replay. Never publish a lock
+            # update or a full vector from an isolated snapshot.
+            for index in self.shared_only:
                 dispatch.entries[index].kind = 0
         if self.allow_data:
             if scheduler.publish_tsd and thread.tsd:
@@ -167,7 +188,7 @@ class Dispatch:
     def calls(self):
         state = self.state
         return (state.inline_math + state.identity_calls + state.tsd_calls + state.inline_tlv +
-                state.vector_calls + state.inline_calls)
+                state.vector_calls + state.inline_calls + state.lock_calls + state.rw_calls)
 
     def publish(self, vm):
         state = self.state
@@ -194,4 +215,8 @@ class Dispatch:
         host.state.tsd_calls += state.tsd_calls
         host.state.inline_tlv += state.inline_tlv
         host.state.vector_calls += state.vector_calls
+        host.state.lock_calls += state.lock_calls
+        host.state.rw_calls += state.rw_calls
+        self.spec.lock_calls += state.lock_calls
+        self.spec.rw_calls += state.rw_calls
         return total

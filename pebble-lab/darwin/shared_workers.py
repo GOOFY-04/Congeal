@@ -2,7 +2,8 @@
 
 Only the scheduler can construct or refresh a view. The parent is parked
 while register contexts execute. Services, mapping changes, Objective-C,
-Metal and lock ownership stay on the parent. A worker never owns RAM.
+Metal and wait queues stay on the parent. Shared CPUs may transition
+published pthread owner words atomically. A worker never owns RAM.
 """
 from concurrent.futures import ThreadPoolExecutor, wait
 import ctypes as ct

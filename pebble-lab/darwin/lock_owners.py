@@ -2,7 +2,9 @@
 from collections.abc import MutableMapping
 import ctypes as ct
 
-# Keep in sync with LOCK_SLOTS. The emulator runs one guest thread at a time.
+# Keep in sync with LOCK_SLOTS. The scheduler parks all workers before
+# changing tags or checking the Python maps. Only the matching owner
+# word can change atomically within a shared-memory round.
 # A cache slot is only installed after a checked release. Every slow access
 # takes the address out of the cache *before* managing contention, handoffs,
 # recursion, destruction or a condition variable. A collision can cost a hit
