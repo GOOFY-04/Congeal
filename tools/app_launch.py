@@ -14,8 +14,8 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'pebble-lab/darwin'), str(ROOT/'tools')]
 from app_archive import check, extract_app  # noqa: E402
-from bundle import Program  # noqa: E402
-from image import arm_executable  # noqa: E402
+from bundle import Program, _regular  # noqa: E402
+from image import arm_executable, arm_slice  # noqa: E402
 import runner  # noqa: E402
 
 STORE = ROOT/'target/desktop'
@@ -94,7 +94,7 @@ def app_icon(info, paths):
     return ''
 
 
-def identify(app, *, icon=False):
+def identify(app, *, icon=False, preferences=False, selected=None):
     check(app.suffix.lower() == '.app' and app.is_dir(), 'choose-app')
     prog = Program.open(app, discover=True)
     stem = prog.bundle + '/Contents/'
@@ -123,7 +123,12 @@ def identify(app, *, icon=False):
         profile = 'metalkit'
     if entry not in candidates:
         entry = candidates[0] if len(candidates) == 1 else ''
-    return dict(name=label(info.get('CFBundleDisplayName')) or label(info.get('CFBundleName'))
+    chosen = selected or entry
+    extra = {}
+    if preferences:
+        check(chosen in candidates, 'choose-entry')
+        extra['domain'] = preference_domain(paths[chosen], info)
+    return dict(**extra, name=label(info.get('CFBundleDisplayName')) or label(info.get('CFBundleName'))
                 or label(app.stem), version=label(info.get('CFBundleShortVersionString')),
                 entry=entry, candidates=candidates, profile=profile, path=str(app), files=len(paths),
                 icon=app_icon(info, paths) if icon else '')
@@ -290,6 +295,89 @@ class LiveRate:
         return None
 
 
+def preference_domain(path, info):
+    """Match the ARM64 slice used by the runner, including universal apps."""
+    import guest_defaults
+    length = path.stat().st_size
+    check(32 <= length <= 512 << 20, 'preferences-invalid')
+    digest = hashlib.sha256()
+    with path.open('rb') as f:
+        off, size = arm_slice(f.read(8 + 64 * 32), length)
+        f.seek(off)
+        while size:
+            block = f.read(min(size, 1 << 20))
+            check(block, 'preferences-invalid')
+            digest.update(block)
+            size -= len(block)
+    return guest_defaults.application(digest.hexdigest(), info)
+
+
+def preference_key(metadata, entry, profile):
+    """Do not use a guest name as a host path. Check the file's own domain on load."""
+    check(profile in ('unity-mono', 'unity-il2cpp') and profile == metadata['profile']
+          and entry in metadata['candidates'], 'preferences-profile')
+    identity = [os.path.normcase(metadata['path']), metadata['version'], entry, profile, metadata['domain']]
+    return hashlib.sha256(json.dumps(identity, separators=(',', ':')).encode()).hexdigest()
+
+
+@contextlib.contextmanager
+def preference_files(store, key):
+    """One writer per app. The OS releases the lock even if the worker is killed."""
+    directory = store/'preferences'
+    directory.mkdir(parents=True, exist_ok=True)
+    check(_regular(store) and _regular(directory), 'preferences-invalid')
+    dest, lock = (directory/(key+suffix) for suffix in ('.json', '.lock'))
+    for path in (lock, dest):
+        if os.path.lexists(path):
+            check(_regular(path) and path.is_file() and path.stat().st_nlink == 1, 'preferences-invalid')
+    with lock.open('a+b') as guard:
+        guard.seek(0)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ValueError('preferences-busy') from None
+        temp = directory/(key+'.'+uuid.uuid4().hex+'.json')
+        try:
+            yield dest, temp
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def with_preferences(store, metadata, entry, profile, run):
+    """Only publish a complete, validated snapshot after a successful close."""
+    import guest_defaults
+    key = preference_key(metadata, entry, profile)
+    with preference_files(store, key) as (dest, temp):
+        extra = ['--export-defaults', str(temp)]
+        old = None
+        if dest.exists():
+            try:
+                _, old = guest_defaults.read(dest, metadata['domain'])
+            except (OSError, ValueError):
+                raise ValueError('preferences-invalid') from None
+            extra += ['--import-defaults', str(dest)]
+        code, data = run(extra)
+        if code or data.get('status') not in ('window-closed', 'cancelled', 'guest-exited'):
+            return code, data
+        first = data['processes'][0]
+        if data.get('status') == 'guest-exited':
+            check(data.get('exitCode') == 0, 'preferences-invalid')
+        check(first.get('importedDefaults') == old, 'preferences-invalid')
+        check(temp.is_file() and _regular(temp) and temp.stat().st_nlink == 1, 'preferences-invalid')
+        try:
+            _, saved = guest_defaults.read(temp, metadata['domain'])
+        except (OSError, ValueError):
+            raise ValueError('preferences-invalid') from None
+        check(first.get('exportedDefaults') == saved, 'preferences-invalid')
+        temp.replace(dest)
+        return code, data
+
+
 def execute(opts, metadata):
     profile = opts.profile or metadata['profile']
     entry = opts.entry or metadata['entry']
@@ -337,16 +425,24 @@ def execute(opts, metadata):
         emit('progress', **data, **stats, fps=rate.sample(data['frames'], time.monotonic()))
         return True
 
-    emit('starting', profile=profile, report=str(report))
-    with open(os.devnull, 'w') as sink, contextlib.redirect_stdout(sink):
-        code = runner.main([*args, *flags], on_progress=progress)
-    if not report.exists():
-        emit('error', code='launch-failed')
-        return code or 1
-    data = json.loads(report.read_text(encoding='utf-8'))
+    def run(extra):
+        emit('starting', profile=profile, report=str(report))
+        with open(os.devnull, 'w') as sink, contextlib.redirect_stdout(sink):
+            code = runner.main([*args, *extra, *flags], on_progress=progress)
+        check(report.exists(), 'launch-failed')
+        return code, json.loads(report.read_text(encoding='utf-8'))
+
+    if opts.keep_preferences:
+        check(not opts.frames, 'preferences-profile')
+        code, data = with_preferences(STORE, metadata, entry, profile, run)
+    else:
+        code, data = run([])
     first = next(iter(data.get('processes', [])), {})
     summary = {k: first.get(k, 0) for k in ('draws', 'dispatches', 'presents', 'submissions')}
     summary['frames'] = max(summary['presents'], first.get('viewCapture', {}).get('frames', 0))
+    if opts.keep_preferences and not code and 'exportedDefaults' in first:
+        summary['savedPreferences'] = first['exportedDefaults']['keys']
+        summary['loadedPreferences'] = first.get('importedDefaults', {}).get('keys', 0)
     swap = first.get('swapchain', {})
     summary['swapchain'] = swap.get('frames', 0)
     if summary['swapchain']:
@@ -376,6 +472,7 @@ def main(argv=None):
     p.add_argument('--workers', type=int, default=1, choices=(1, 2, 4))
     p.add_argument('--shared-workers', action='store_true')
     p.add_argument('--frames', type=int, default=0)
+    p.add_argument('--keep-preferences', action='store_true')
     p.add_argument('--control', action='store_true')
     opts = p.parse_args(argv)
     try:
@@ -385,7 +482,8 @@ def main(argv=None):
         path = opts.app.resolve(strict=True)
         if opts.action == 'inspect' and path.suffix.lower() == '.zip':
             path = import_zip(path)
-        result = identify(path, icon=opts.action == 'inspect')
+        result = identify(path, icon=opts.action == 'inspect', selected=opts.entry,
+                          preferences=opts.action == 'run' and opts.keep_preferences)
         if opts.action == 'inspect':
             emit('bundle', **result)
             return 0
@@ -394,6 +492,7 @@ def main(argv=None):
         known = {'choose-app', 'no-arm64', 'too-many-entries', 'choose-entry', 'invalid-adapter',
                  'invalid-frame-count', 'invalid-cache', 'unsupported-resolution', 'archive-size', 'insufficient space for app',
                  'shared-unavailable', 'shared-profile', 'invalid-workers',
+                 'preferences-busy', 'preferences-profile', 'preferences-invalid',
                  'choose an archive containing one application', 'expanded bundle exceeds import budget'}
         message = str(error)
         emit('error', code=message if message in known else

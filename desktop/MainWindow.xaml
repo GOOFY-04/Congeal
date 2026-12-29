@@ -219,8 +219,10 @@
                     <Button x:Name="Launch" DockPanel.Dock="Right" Click="StartGame" Width="147" Height="41" Background="{StaticResource Accent}" Foreground="White" BorderThickness="0" FontSize="15"/>
                     <Button x:Name="Stop" DockPanel.Dock="Right" Click="StopGame" Margin="0,0,10,0" Width="86" IsEnabled="False"/>
                     <Button x:Name="Report" DockPanel.Dock="Left" Click="OpenReport" IsEnabled="False"/>
-                    <CheckBox x:Name="Remember" DockPanel.Dock="Left" Margin="17,0,0,0" VerticalAlignment="Center"
+                    <CheckBox x:Name="Remember" DockPanel.Dock="Left" Margin="13,0,0,0" VerticalAlignment="Center"
                               VerticalContentAlignment="Center" FontSize="13" Click="RememberChanged"/>
+                    <CheckBox x:Name="KeepPreferences" DockPanel.Dock="Left" Margin="13,0,0,0" VerticalAlignment="Center"
+                              VerticalContentAlignment="Center" FontSize="13" Visibility="Collapsed"/>
                 </DockPanel>
             </StackPanel>
         </Grid>

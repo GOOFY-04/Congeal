@@ -288,6 +288,88 @@ class Desktop(unittest.TestCase):
                                      (0, 136, None), (1, 137, None), (4, 138.5, 2)]:
             self.assertEqual(rate.sample(count, now), expected)
 
+    def preferences(self):
+        entries = {**self.entries, self.base+'Frameworks/UnityPlayer.dylib': b'test'}
+        app = extract_app(self.write(entries), self.root)
+        meta = desk.identify(app, preferences=True)
+        self.assertNotIn('domain', desk.identify(app))
+        return meta, meta['entry'], meta['profile']
+
+    def test_preferences_schema_lock_and_commit(self):
+        import guest_defaults as prefs
+        meta, entry, profile = self.preferences()
+        key = desk.preference_key(meta, entry, profile)
+        self.assertEqual(len(key), 64)
+        for field in ('path', 'version', 'domain'):
+            changed = {**meta, field: meta[field]+'2'}
+            self.assertNotEqual(key, desk.preference_key(changed, entry, profile))
+        for bad in ('unreal', 'unity-il2cpp', 'metal'):
+            with self.assertRaisesRegex(ValueError, 'preferences-profile'):
+                desk.preference_key(meta, entry, bad)
+        for close, n in [('guest-exited', 0), ('cancelled', 1), ('window-closed', 2)]:
+            def run(args):
+                with self.assertRaisesRegex(ValueError, 'preferences-busy'):
+                    with desk.preference_files(self.root, key):
+                        self.fail('concurrent writer')
+                first = {}
+                self.assertEqual(args[0], '--export-defaults')
+                if n:
+                    self.assertEqual(args[2], '--import-defaults')
+                    data, first['importedDefaults'] = prefs.read(Path(args[3]), meta['domain'])
+                    self.assertEqual(data, {'counter': n})
+                else:
+                    self.assertEqual(len(args), 2)
+                first['exportedDefaults'] = prefs.write(Path(args[1]), meta['domain'], {'counter': n+1})
+                return 0, dict(status=close, processes=[first], exitCode=0)
+
+            self.assertEqual(desk.with_preferences(self.root, meta, entry, profile, run)[0], 0)
+        with desk.preference_files(self.root, key) as (dest, _):
+            self.assertEqual(prefs.read(dest, meta['domain'])[0], {'counter': 3})
+            self.assertEqual(list(dest.parent.glob('*.json')), [dest])
+
+    def test_preferences_on_failure_keep_last_good(self):
+        import guest_defaults as prefs
+        meta, entry, profile = self.preferences()
+        key = desk.preference_key(meta, entry, profile)
+        with desk.preference_files(self.root, key) as (dest, _):
+            old = prefs.write(dest, meta['domain'], {'world': '地球'})
+        for status, code in [('blocked', 125), ('guest-exited', 1), ('frame-limit', 0),
+                             ('cancelled', 0), ('window-closed', 0), ('killed', 1)]:
+            def run(args):
+                out = Path(args[1])
+                out.write_bytes(b'partial')
+                if status == 'killed':
+                    raise RuntimeError('killed')
+                return code, dict(status=status, processes=[dict(importedDefaults=old)], exitCode=code)
+
+            if status in ('cancelled', 'window-closed', 'killed'):
+                with self.assertRaisesRegex((ValueError, RuntimeError), 'preferences-invalid|killed'):
+                    desk.with_preferences(self.root, meta, entry, profile, run)
+            else:
+                self.assertEqual(desk.with_preferences(self.root, meta, entry, profile, run)[0], code)
+            self.assertEqual(prefs.read(dest, meta['domain'])[1], old)
+            self.assertEqual(list(dest.parent.glob('*.json')), [dest])
+        alias = self.root/'linked.json'
+        alias.hardlink_to(dest)
+        with self.assertRaisesRegex(ValueError, 'preferences-invalid'):
+            desk.with_preferences(self.root, meta, entry, profile, self.fail)
+        alias.unlink()
+        dest.write_bytes(b'{}')
+        with self.assertRaisesRegex(ValueError, 'preferences-invalid'):
+            desk.with_preferences(self.root, meta, entry, profile, self.fail)
+        self.assertEqual(dest.read_bytes(), b'{}')
+
+    def test_universal_preferences_identify_only_selected_slice(self):
+        import guest_defaults as prefs
+        import hashlib
+        universal = struct.pack('>7I', 0xcafebabe, 1, 0x100000c, 0, 32, len(ARM), 2)
+        f = self.root/'Example'
+        f.write_bytes(universal + bytes(4) + ARM + bytes(16))
+        info = {'CFBundleIdentifier': 'org.example.game'}
+        self.assertEqual(desk.preference_domain(f, info),
+                         prefs.application(hashlib.sha256(ARM).hexdigest(), info))
+        self.assertNotEqual(desk.preference_domain(f, info), desk.preference_domain(f, {}))
+
     def test_zip_is_never_an_execution_argument(self):
         app = self.root/'game.zip'
         app.write_bytes(self.write().getvalue())

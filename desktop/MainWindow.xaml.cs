@@ -34,6 +34,7 @@ public partial class MainWindow : Window
     private string safeSummary = "";
     private int defaultAdapter = -1;
     private ComboBoxItem? restoredAdapter;
+    private bool CanKeepPreferences => Selected == detected && Selected is "unity-mono" or "unity-il2cpp";
     private bool CanRequestSize => Selected is "unity-mono" or "unity-il2cpp" or "unreal";
     private int SizeChoice => CanRequestSize && WindowSize.SelectedIndex is 1 or 2 ? WindowSize.SelectedIndex : 0;
     private bool SharedSelected => Workers.SelectedIndex >= 3;
@@ -122,7 +123,10 @@ public partial class MainWindow : Window
         Launch.Content = T("Launch", "启动应用");
         Stop.Content = T("Stop", "停止");
         Report.Content = T("View report", "查看报告");
-        Remember.Content = T("Remember settings", "记住此应用的配置");
+        Remember.Content = T("Remember setup", "记住启动配置");
+        KeepPreferences.Content = T("Keep app prefs", "保留应用偏好");
+        KeepPreferences.ToolTip = T("Load and save Unity preferences on this PC. This covers NSUserDefaults only. Turning it off leaves saved data in place.",
+            "在本机读取和保存 Unity 的 NSUserDefaults 偏好，不含独立存档文件。取消勾选后保留已存数据。");
         Remember.ToolTip = T("When you launch, save the entry, profile, window size, GPU and scheduling mode on this PC. Clear this checkbox to forget them.",
             "启动时在本机保存入口、配置、窗口尺寸、显卡和调度方式。取消勾选可清除该应用的设置。");
         int previous = Profile.SelectedIndex, selectedWorker = Workers.SelectedIndex;
@@ -210,6 +214,8 @@ public partial class MainWindow : Window
                            Adapter.SelectedIndex >= 0 && Profile.SelectedIndex >= 0;
         Settings.IsEnabled = !busy;
         Remember.IsEnabled = !busy && loaded;
+        KeepPreferences.Visibility = loaded && CanKeepPreferences ? Visibility.Visible : Visibility.Collapsed;
+        KeepPreferences.IsEnabled = !busy && loaded && CanKeepPreferences;
         Entry.IsEnabled = Profile.IsEnabled = loaded;
         WindowSizePanel.Visibility = loaded && CanRequestSize ? Visibility.Visible : Visibility.Collapsed;
         OpenFolder.IsEnabled = OpenZip.IsEnabled = Clear.IsEnabled = Refresh.IsEnabled =
@@ -233,7 +239,7 @@ public partial class MainWindow : Window
     }
 
     private sealed record Preference(string Version, string Detected, string Entry,
-                                      string Profile, int Scheduler, string GPU, int Size = 0);
+                                      string Profile, int Scheduler, string GPU, int Size = 0, bool KeepPrefs = false);
     private readonly Dictionary<string, Preference> preferences = new(StringComparer.OrdinalIgnoreCase);
     private string? testPreferences;
     private string? PreferenceFile => testing ? testPreferences :
@@ -291,6 +297,7 @@ public partial class MainWindow : Window
         Workers.SelectedIndex = pref.Scheduler;
         WindowSize.SelectedIndex = CanRequestSize ? pref.Size : 0;
         Adapter.SelectedItem = restoredAdapter = gpu[0];
+        KeepPreferences.IsChecked = CanKeepPreferences && pref.KeepPrefs;
         Remember.IsChecked = true;
     }
 
@@ -299,7 +306,7 @@ public partial class MainWindow : Window
         if (Remember.IsChecked != true || Entry.SelectedItem is not string entry ||
             Adapter.SelectedItem is not ComboBoxItem gpu || !SchedulerReady || !recent.Contains(bundle)) return;
         preferences[bundle] = new Preference(version, detected, entry, Selected, Workers.SelectedIndex,
-                                              (string)gpu.Content, SizeChoice);
+                                              (string)gpu.Content, SizeChoice, CanKeepPreferences && KeepPreferences.IsChecked == true);
         WritePreferences();
     }
 
@@ -364,6 +371,9 @@ public partial class MainWindow : Window
     {
         bool input = key is "invalid-app" or "choose-app" or "no-arm64" or "invalid-archive" or "missing-file";
         string message = key switch {
+            "preferences-busy" => T("Close the other session or turn off Keep app prefs.", "请先关闭该应用的另一个实例，或取消保留应用偏好。"),
+            "preferences-invalid" => T("Could not verify app preferences. Turn off Keep app prefs to start fresh.", "无法验证应用偏好。可取消保留应用偏好后重新启动。"),
+            "preferences-profile" => T("Use the detected Unity profile to keep app preferences.", "保留应用偏好时请使用检测到的 Unity 配置。"),
             "shared-profile" => T("Use cooperative or isolated scheduling with this runtime and profile.", "当前运行环境与配置组合需要协作或隔离调度。"),
             "shared-unavailable" => T("Shared workers need an updated runtime. Choose cooperative scheduling.", "此运行环境不支持共享内存并行，请选择协作调度。"),
             "missing-runtime" => T("Keep the complete Congeal folder together.", "请保留完整的 Congeal 文件夹，不要单独移动 EXE。"),
@@ -497,7 +507,9 @@ public partial class MainWindow : Window
                     "window-closed" => T("Window closed", "窗口已关闭"),
                     "frame-limit" => T("Frame limit reached", "已达到帧数上限"),
                     _ => T("App exited", "应用已退出")
-                }, Counters() + SchedulingResult() + DisplaySizes(e), "#129875");
+                } + (e.TryGetProperty("savedPreferences", out _) ?
+                    T($"  ·  {Number(e, "savedPreferences")} prefs saved", $"  ·  已保存 {Number(e, "savedPreferences")} 项偏好") : ""),
+                    Counters() + SchedulingResult() + DisplaySizes(e), "#129875");
                 break;
             case "error":
                 failed = true;
@@ -609,7 +621,7 @@ public partial class MainWindow : Window
         if (restoredAdapter != null && Adapter.SelectedItem == restoredAdapter)
             Adapter.SelectedIndex = defaultAdapter;
         restoredAdapter = null;
-        Remember.IsChecked = false;
+        Remember.IsChecked = KeepPreferences.IsChecked = false;
         SetIcon("");
         Profile.SelectedIndex = Workers.SelectedIndex = WindowSize.SelectedIndex = 0;
         BundleDetails();
@@ -637,6 +649,7 @@ public partial class MainWindow : Window
                 "--profile", Selected, "--control", "--workers", new[] { "1", "2", "4", "2", "4" }[Workers.SelectedIndex],
                 "--frames", limit.ToString(CultureInfo.InvariantCulture) };
             if (SharedSelected) args.Add("--shared-workers");
+            if (limit == 0 && CanKeepPreferences && KeepPreferences.IsChecked == true) args.Add("--keep-preferences");
             if (CanRequestSize)
             {
                 args.Add("--resolution");
@@ -704,6 +717,7 @@ public partial class MainWindow : Window
     private void EntryChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!IsLoaded || busy) return;
+        KeepPreferences.IsChecked = false;
         Entry.ToolTip = Entry.SelectedItem;
         UpdateControls();
         ReadyMessage();
@@ -724,7 +738,7 @@ public partial class MainWindow : Window
     {
         recent.Clear();
         preferences.Clear();
-        Remember.IsChecked = false;
+        Remember.IsChecked = KeepPreferences.IsChecked = false;
         WritePreferences();
         SaveHistory();
     }
@@ -892,6 +906,8 @@ public partial class MainWindow : Window
                 testPreferences = Path.Combine(dir, "test-profiles.json");
                 Remember.IsChecked = true;
                 Workers.SelectedIndex = 1;
+                if (KeepPreferences.IsVisible != CanKeepPreferences || KeepPreferences.IsChecked != false) return;
+                KeepPreferences.IsChecked = CanKeepPreferences;
                 int chosen = CanRequestSize ? 2 : 0;
                 if (WindowSizePanel.IsVisible != CanRequestSize || SizeChoice != 0) return;
                 WindowSize.SelectedIndex = chosen;
@@ -900,10 +916,12 @@ public partial class MainWindow : Window
                 var saved = preferences[bundle];
                 preferences[bundle] = saved with { GPU = "" };
                 await Inspect(Path.GetFullPath(arguments[1]));
-                if (Remember.IsChecked == true || Workers.SelectedIndex != 0 || SizeChoice != 0) return;
+                if (Remember.IsChecked == true || KeepPreferences.IsChecked == true || Workers.SelectedIndex != 0 || SizeChoice != 0) return;
                 preferences[bundle] = saved;
                 await Inspect(Path.GetFullPath(arguments[1]));
-                if (Remember.IsChecked != true || Workers.SelectedIndex != 1 || SizeChoice != chosen) return;
+                if (Remember.IsChecked != true || KeepPreferences.IsChecked != CanKeepPreferences ||
+                    Workers.SelectedIndex != 1 || SizeChoice != chosen) return;
+                KeepPreferences.IsChecked = false;
                 Remember.IsChecked = false;
                 RememberChanged(Remember, new RoutedEventArgs());
                 if (File.Exists(testPreferences) || preferences.Count != 0) return;
@@ -917,6 +935,9 @@ public partial class MainWindow : Window
             if (arguments.Contains("--shared-two")) Workers.SelectedIndex = 3;
             else if (arguments.Contains("--shared")) Workers.SelectedIndex = 4;
             else if (arguments.Contains("--isolated")) Workers.SelectedIndex = 1;
+            bool keep = arguments.Contains("--keep-preferences");
+            if (keep && (!CanKeepPreferences || !arguments.Contains("--cancel"))) return;
+            KeepPreferences.IsChecked = keep;
             Capture("loaded");
             bool canRun = Launch.IsEnabled;
             bool run = arguments.Contains("--run"), cancel = arguments.Contains("--cancel");
@@ -926,7 +947,13 @@ public partial class MainWindow : Window
                 Task execution = RunApp(cancel ? 0 : 3);
                 if (cancel)
                 {
-                    await Task.Delay(3500);
+                    if (keep)
+                    {
+                        var until = Stopwatch.StartNew();
+                        while (!execution.IsCompleted && frames < 3 && until.Elapsed.TotalSeconds < 90)
+                            await Task.Delay(150);
+                    }
+                    else await Task.Delay(3500);
                     await RequestStop();
                 }
                 await execution;
@@ -934,6 +961,14 @@ public partial class MainWindow : Window
                 if (ended)
                 {
                     if (safeSummary == "" || !Report.IsEnabled) return;
+                    if (keep)
+                    {
+                        using var full = JsonDocument.Parse(File.ReadAllText(report));
+                        var first = full.RootElement.GetProperty("processes")[0];
+                        if (frames < 3 || !first.TryGetProperty("exportedDefaults", out _) ||
+                            arguments.Contains("--restored") && !first.TryGetProperty("importedDefaults", out _) ||
+                            safeSummary.Contains("Preferences") || safeSummary.Contains("Defaults")) return;
+                    }
                     using var summary = JsonDocument.Parse(safeSummary);
                     if (CanRequestSize != summary.RootElement.TryGetProperty("requestedHeight", out var requested) ||
                         CanRequestSize && requested.GetInt32() != new[] { 540, 720, 1080 }[SizeChoice]) return;

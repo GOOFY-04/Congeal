@@ -8,7 +8,7 @@ The desktop preview launches trusted macOS ARM64 applications on Windows x64. A 
 
 1. Start `Congeal.exe` in the local Windows folder or `dist/Congeal/Congeal.exe` in a prepared checkout. Use **English** or **简体中文** to switch languages.
 2. Drag in an expanded `.app` folder or a ZIP with one top-level application. The folder and ZIP buttons do the same thing. A file argument opens the inspection page. Nothing launches during inspection.
-3. Review the ARM64 executable, profile and Vulkan GPU. Select **Remember settings** to reuse these choices, the window size and the scheduling mode for this app on the next launch. If the app starts through a script, select a binary entry. Congeal never runs the script. Intel-only executables are unsupported.
+3. Review the ARM64 executable, profile and Vulkan GPU. Select **Remember setup** to reuse these choices, the window size and the scheduling mode for this app on the next launch. If the app starts through a script, select a binary entry. Congeal never runs the script. Intel-only executables are unsupported.
 4. Select **Launch**. Initial translation and shader compilation can take minutes. Before the first draw or dispatch, the status line shows guest threads, mapped memory, shader libraries and pipeline creations. It switches to frames, draws and compute dispatches as GPU work completes. Guest threads can run cooperatively even on a machine with many cores.
 5. Close the guest window or select **Stop** to interrupt at a runtime checkpoint. A force stop becomes available after eight seconds. An interrupted application can lose unsaved work. A forced stop may leave no report.
 
@@ -115,9 +115,37 @@ from someone else. Reports, imported apps and normal shader caches can
 change without affecting this check. The launcher gives short bilingual
 explanations for common failures and keeps detailed diagnostics local.
 
+## Keep Unity preferences
+
+Select **Keep app prefs** on the detected Unity Mono or IL2CPP profile to restore
+a previous session's `NSUserDefaults` and save changes on normal exit, window
+close or a graceful **Stop**. This is off by default. It is independent of
+**Remember setup**, which can remember the checkbox for future launches.
+Changing the executable or reopening an app without a saved setup clears the
+checkbox. Keep separate backups of any important data. Games can store progress
+in other files, such as the [Afterfall world](Unity-Metal.md). This option
+only preserves the defaults dictionary.
+
+Each local snapshot under `target/desktop/preferences` is a private JSON file
+limited to 1 MiB. Congeal selects it by resolved bundle path, version, entry,
+profile, ARM64 executable digest and bundle identifier. Only one session can
+update it at a time. The runner validates the application identity and the
+launcher verifies the completed file before replacing the previous one. A
+blocked guest, failed export, forced stop or frame-limited test leaves the
+previous snapshot intact. Turn off **Keep app prefs** to ignore an incompatible
+snapshot. Clearing history does not erase preference data. Avoid sharing the
+preferences directory or full logs.
+
+Two launcher runs of BAYSHIFT restored all 13 entries after a graceful stop.
+The same check on SwarmECS with two shared workers restored all eight entries.
+In both cases the imported digest matched the first export. To repeat the
+check with a trusted Unity app that writes preferences, use the self-test with
+`--cancel --keep-preferences`, then repeat with `--restored` as well. This
+writes local preferences for the selected app.
+
 ## Local data
 
-* Recent paths stay in local application data under `Congeal/recent.json`. Optional per-app settings are saved on launch in `Congeal/profiles.json` for up to six recent apps. Settings are used only when the app version and detected profile match, the entry still exists and the GPU is unambiguous. Clearing **Remember settings** forgets the current app's saved choices. **Clear** removes both lists and leaves applications and reports intact.
+* Recent paths stay in local application data under `Congeal/recent.json`. Optional per-app settings are saved on launch in `Congeal/profiles.json` for up to six recent apps. Settings are used only when the app version and detected profile match, the entry still exists and the GPU is unambiguous. Clearing **Remember setup** forgets the current app's saved choices. **Clear** removes both lists and leaves applications and reports intact.
 * When available, the launcher reads a bounded PNG thumbnail from the declared local ICNS file. It does not send icons to external services or save a separate icon cache.
 * Imported bundles stay in `target/desktop/imports` under a SHA-256 directory. Reimporting an unchanged ZIP reuses the copy. Imports require a single outer app with a regular Info.plist and a compatible executable. The importer rejects ambiguous paths, unsupported links, encrypted files and expanded contents over 12 GiB.
 * Reports stay in `target/desktop/reports`. Imports and reports can be removed while no guest is running. Check reports before sharing them. Neither reports nor application files are uploaded by the launcher.
