@@ -6,7 +6,7 @@ The desktop preview launches trusted macOS ARM64 applications on Windows x64. A 
 
 ## Open an app
 
-1. Start `dist/Congeal/Congeal.exe` in a prepared checkout. Use **English** or **简体中文** to switch languages.
+1. Start `Congeal.exe` in the local Windows folder or `dist/Congeal/Congeal.exe` in a prepared checkout. Use **English** or **简体中文** to switch languages.
 2. Drag in an expanded `.app` folder or a ZIP with one top-level application. The folder and ZIP buttons do the same thing. A file argument opens the inspection page. Nothing launches during inspection.
 3. Review the ARM64 executable, profile and Vulkan GPU. If the app starts through a script, select a binary entry. Congeal never runs the script. Intel-only executables are unsupported.
 4. Select **Launch**. Initial translation and shader compilation can take minutes. Before the first draw or dispatch, the status line shows guest threads, mapped memory, shader libraries and pipeline creations. It switches to frames, draws and compute dispatches as GPU work completes. Guest threads can run cooperatively even on a machine with many cores.
@@ -42,6 +42,38 @@ Complete the [CLI setup](Launcher.md#setup) including guest C++ support, the vec
 
 If the backend is already built with the multi-draw and grid-2d features, pass `-BackendDir target/release` instead of `-BuildBackend`. Both the DLL and its stage helper are copied and checked. Set `CONGEAL_PYTHON` to the absolute path of the desired Python executable to override interpreter discovery. The worker runs in isolated mode and looks for Unicorn in `pebble-lab/build/deps` or the interpreter's installed packages.
 
+## Standalone local folder
+
+For a private copy on a compatible Windows x64 PC, complete the CLI setup
+above first. Build the vector engine and backend, including the stage
+helper. With Python 3.11+ and the .NET 8 SDK on the build machine, run
+
+```powershell
+python -I -B tools/portable_desktop.py --out dist/Congeal-local --backend-dir target/release --download
+python -I -B tools/portable_desktop.py --out dist/Congeal-local --verify-only
+.\\dist\\Congeal-local\\Congeal.exe
+```
+
+The assembler requires a new output folder. It verifies pinned Python
+archives, uses a self-contained .NET 8 publish and includes local copies of
+the guest runtime, ARM64 engine, Vulkan bridge and shader stage helper.
+Omit `--download` if the archives are already in the cache. The SDK also
+needs its runtime packs at publish time. No interpreter or .NET SDK
+installation is required to launch the resulting folder.
+
+Keep the whole folder together in a writable location. The Windows Vulkan
+driver, system runtime dependencies, x86-64-v3 CPU and any needed Apple
+shader compiler remain external. The local assembly is for personal
+testing. No guest app, compiler, driver or model is included. Review the
+upstream terms and source obligations before redistributing binaries.
+
+`--verify-only` checks files against the local inventory before probing the
+interpreter, native helpers, ARM64 engine and Vulkan adapters. The inventory
+detects accidental changes, not the authenticity of a folder received
+from someone else. Reports, imported apps and normal shader caches can
+change without affecting this check. The launcher gives short bilingual
+explanations for common failures and keeps detailed diagnostics local.
+
 ## Local data
 
 * Recent paths stay in the user's local application data under `Congeal/recent.json`. **Clear** removes this list only.
@@ -58,3 +90,11 @@ If the backend is already built with the multi-draw and grid-2d features, pass `
 ```
 
 On the validation machine, the WPF path rendered three frames and nine draws with Pebble 1.0.6. The PAL3 v0.97 ZIP path delivered three swapchain presentations and nine draws. A separate PAL3 stop test produced a cancelled report. SwarmECS presented three frames with six draws. Blender 4.5.18 presented three frames with 391 draws and 19 dispatches. A three-frame GoKart run issued 1,998 draws and 74 dispatches. GravityMark presented three startup frames with 20 draws at the 1080p, one-million-asteroid setting. These short end-to-end checks do not measure scene performance or a benchmark score. See the [independent IL2CPP test](Game-Engines.md) for input and frame-content validation.
+
+The local standalone assembly also passed the three-frame checks with
+a system-only search path and a working directory outside the project.
+Pebble recorded nine draws. PAL3 IL2CPP recorded nine draws and three
+swapchain presentations. Director's Cut UE5 recorded 2,010 draws, 250
+dispatches and three swapchain presentations. The inventory and offline
+probe passed again after all three. These tests used the same Windows
+machine with a Vulkan driver and the Apple compiler installed.

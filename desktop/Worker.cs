@@ -16,9 +16,12 @@ internal sealed class Worker
     private static string FindRoot()
     {
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
+        {
             if (File.Exists(Path.Combine(dir.FullName, "tools", "app_launch.py")) &&
                 File.Exists(Path.Combine(dir.FullName, "congeal.py")))
                 return dir.FullName;
+            if (File.Exists(Path.Combine(dir.FullName, "local-files.json"))) break;
+        }
         return "";
     }
 
@@ -29,6 +32,14 @@ internal sealed class Worker
         if (!string.IsNullOrEmpty(preference))
         {
             yield return preference;
+            yield break;
+        }
+        // A local portable build has its own interpreter. Do not silently
+        // mix a damaged or incomplete copy with packages from the host.
+        string local = Path.Combine(Root, "runtime", "python");
+        if (Directory.Exists(local) || File.Exists(Path.Combine(Root, "local-files.json")))
+        {
+            yield return Path.Combine(local, "python.exe");
             yield break;
         }
         yield return Path.Combine(Root, ".venv", "Scripts", "python.exe");

@@ -230,7 +230,9 @@ public partial class MainWindow : Window
     {
         bool input = key is "invalid-app" or "choose-app" or "no-arm64" or "invalid-archive" or "missing-file";
         string message = key switch {
-            "missing-runtime" => T("Keep Congeal.exe inside the project's dist folder.", "请将 Congeal.exe 保留在项目的 dist 文件夹内。"),
+            "missing-runtime" => T("Keep the complete Congeal folder together.", "请保留完整的 Congeal 文件夹，不要单独移动 EXE。"),
+            "missing-python" when File.Exists(Path.Combine(Worker.Root, "local-files.json")) =>
+                T("Restore the bundled Python runtime.", "请还原启动器目录内的 Python 运行环境。"),
             "missing-python" => T("Install 64-bit Python 3.11+ with Unicorn or set CONGEAL_PYTHON.",
                                   "需要已安装 Unicorn 的 64 位 Python 3.11+，可设置 CONGEAL_PYTHON。"),
             "missing-file" => T("This item may have moved. Choose it again.", "找不到应用，请重新选择文件夹。"),
@@ -246,6 +248,20 @@ public partial class MainWindow : Window
         };
         Notice(input ? T("Cannot open app", "无法打开应用") : T("Could not continue", "无法继续"), message, "#CA513F");
     }
+
+    private string StopReason(JsonElement e) => Text(e, "reason") switch {
+        "AppKitEventLoop" => T("Try the MetalKit profile.", "可试用 MetalKit 配置。"),
+        "UnresolvedImport" => T("A required macOS function is missing. See report.", "缺少所需的 macOS 函数，详见报告。"),
+        "missing-api" => T("This app uses an unsupported API. See report.", "应用调用了暂不支持的接口，详见报告。"),
+        "GuestTimeout" => T("Time limit reached. Check the selected profile.", "运行超时，请检查所选的应用配置。"),
+        "MemoryError" => T("Low system memory. Close other apps and retry.", "可用内存不足，请关闭其他应用后重试。"),
+        "gpu-memory" => T("Insufficient video memory. Free GPU resources and retry.", "显存不足，请关闭其他图形应用后重试。"),
+        "gpu-lost" => T("GPU connection lost. Check the Vulkan driver.", "显卡连接已中断，请检查 Vulkan 驱动。"),
+        "shader" => T("A shader failed to compile. See report.", "着色器编译失败，详见报告。"),
+        "metal" => T("Metal operation failed. See report.", "Metal 操作失败，详见报告。"),
+        "text-runtime" => T("Check the Python regex package.", "请检查 Python 的 regex 组件。"),
+        _ => T("Exit code ", "退出码 ") + Number(e, "exitCode") + "   ·   " + T("See report", "详见报告")
+    };
 
     private void Message(JsonElement e)
     {
@@ -325,12 +341,7 @@ public partial class MainWindow : Window
                 failed = Number(e, "exitCode") != 0 || result == "blocked";
                 if (failed)
                 {
-                    string operation = Text(e, "operation");
-                    string cause = Text(e, "kind");
-                    Notice(T("App stopped", "应用已中止"),
-                        (operation == "" ? T("Exit code ", "退出码 ") + Number(e, "exitCode") : operation) + "   ·   " +
-                        (cause == "AppKitEventLoop" ? T("Try the MetalKit profile.", "可试用 MetalKit 配置。") :
-                        cause == "" ? T("See report", "详见报告") : cause), "#CA513F");
+                    Notice(T("App stopped", "应用已中止"), StopReason(e), "#CA513F");
                 }
                 else Notice(result switch {
                     "cancelled" => T("Stopped", "已停止"),

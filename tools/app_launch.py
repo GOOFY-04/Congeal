@@ -19,7 +19,9 @@ import runner  # noqa: E402
 
 STORE = ROOT/'target/desktop'
 ENGINE = ROOT/'target/guest-engine/vectors'
-DLL = ROOT/'dist/Congeal/runtime/reverse_molten.dll'
+DLL = ROOT/'runtime/reverse_molten.dll'
+if not DLL.is_file():
+    DLL = ROOT/'dist/Congeal/runtime/reverse_molten.dll'
 PROFILES = ('metal', 'metalkit', 'unity-mono', 'unity-il2cpp', 'godot', 'blender',
             'gravitymark', 'unreal', 'headless')
 BLENDER_MODULES = """
@@ -165,6 +167,31 @@ def launch_args(app, entry, profile, *, windows, store, frames=0):
     return [*flags, str(app), '--', *guest]
 
 
+def stop_reason(data):
+    """Allow only fixed diagnostic categories to cross into the UI."""
+    proc = next(iter(data.get('processes', [])), {})
+    stop = data.get('stop') or proc.get('stop') or {}
+    kind = stop.get('kind')
+    if kind in ('UnresolvedImport', 'AppKitEventLoop', 'GuestTimeout', 'MemoryError'):
+        return kind
+    categories = {stop.get('backendCategory'), stop.get('pipelineCategory')}
+    if categories & {'OutOfDeviceMemory', 'OUT_OF_DEVICE_MEMORY'}:
+        return 'gpu-memory'
+    if 'OUT_OF_HOST_MEMORY' in categories:
+        return 'MemoryError'
+    if categories & {'DeviceLost', 'DEVICE_LOST'}:
+        return 'gpu-lost'
+    if 'pipelineCategory' in stop:
+        return 'shader'
+    if 'backendCategory' in stop:
+        return 'metal'
+    if stop.get('operation') == 'strings_abi._graphemes':
+        return 'text-runtime'
+    if kind == 'NotImplementedError':
+        return 'missing-api'
+    return 'unknown'
+
+
 def execute(opts, metadata):
     profile = opts.profile or metadata['profile']
     entry = opts.entry or metadata['entry']
@@ -218,9 +245,8 @@ def execute(opts, metadata):
     summary = {k: first.get(k, 0) for k in ('draws', 'dispatches', 'presents', 'submissions')}
     summary['frames'] = max(summary['presents'], first.get('viewCapture', {}).get('frames', 0))
     summary['swapchain'] = first.get('swapchain', {}).get('frames', 0)
-    stop = data.get('stop') or {}
     emit('finished', **summary, status=data.get('status', 'unknown'), exitCode=code,
-         operation=stop.get('operation', ''), kind=stop.get('kind', ''), report=str(report))
+         reason=stop_reason(data), report=str(report))
     return code
 
 

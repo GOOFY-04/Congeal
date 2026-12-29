@@ -1,5 +1,6 @@
 """Tests for local bundle discovery and import. No GUI, driver or third-party apps required."""
 import io
+import json
 from pathlib import Path
 import plistlib
 import stat
@@ -14,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tools'))
 import app_launch as desk
 from app_archive import extract_app
+import portable_desktop as portable
 
 ARM = struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, 2, 0, 0, 0, 0)
 INTEL = struct.pack('<8I', 0xfeedfacf, 0x1000007, 0, 2, 0, 0, 0, 0)
@@ -36,6 +38,64 @@ class Desktop(unittest.TestCase):
                 z.writestr(k, v)
         stream.seek(0)
         return stream
+
+    def test_portable_inventory(self):
+        for name in ('Congeal.exe', 'tools/app_launch.py', 'runtime/python/python.exe',
+                     'runtime/reverse_molten.dll', 'target/guest-engine/vectors/unicorn.dll'):
+            path = self.root/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+        files = portable.inventory(self.root)
+        record = self.root/portable.INVENTORY
+        record.write_text(json.dumps(files))
+        for sub in portable.WRITABLE:
+            folder = self.root/sub
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder/'user-data').write_bytes(b'local')
+        portable.check_files(self.root)
+        for change in ('missing', 'modified', 'extra', 'unknown path'):
+            with self.subTest(change=change):
+                target = self.root/'target/guest-engine/vectors/unicorn.dll'
+                saved = target.read_bytes()
+                extra = self.root/'other.dll'
+                if change == 'missing':
+                    target.unlink()
+                elif change == 'modified':
+                    target.write_bytes(b'drift')
+                elif change == 'extra':
+                    extra.write_bytes(b'new')
+                else:
+                    record.write_text(json.dumps({**files, '../outside': 'bad'}))
+                with patch.object(portable.subprocess, 'run') as run, self.assertRaises(ValueError):
+                    portable.verify(self.root)
+                run.assert_not_called()
+                target.write_bytes(saved)
+                extra.unlink(missing_ok=True)
+                record.write_text(json.dumps(files))
+                portable.check_files(self.root)
+
+    def test_actionable_stop_categories(self):
+        for detail, code in [
+            (dict(kind='UnresolvedImport', symbol='private'), 'UnresolvedImport'),
+            (dict(kind='GuestTimeout'), 'GuestTimeout'),
+            (dict(kind='NotImplementedError', operation='strings_abi._graphemes'), 'text-runtime'),
+            (dict(kind='NotImplementedError', operation='private'), 'missing-api'),
+            (dict(backendCategory='Unsupported'), 'metal'),
+            (dict(pipelineCategory='HandleUse'), 'shader'),
+            (dict(backendCategory='OUT_OF_DEVICE_MEMORY', pipelineCategory='other'), 'gpu-memory'),
+            (dict(backendCategory='DeviceLost'), 'gpu-lost'),
+            (dict(backendCategory='OUT_OF_HOST_MEMORY'), 'MemoryError'),
+            (dict(kind='private', message='private', operation='private'), 'unknown'),
+        ]:
+            self.assertEqual(desk.stop_reason(dict(stop=detail)), code)
+            self.assertEqual(desk.stop_reason(dict(processes=[dict(stop=detail)])), code)
+
+    def test_portable_archive_digest(self):
+        with self.assertRaisesRegex(ValueError, 'missing or invalid'):
+            portable.pinned(self.root, portable.PYTHON, False)
+        (self.root/portable.PYTHON).write_bytes(b'truncated')
+        with self.assertRaisesRegex(ValueError, 'missing or invalid'):
+            portable.pinned(self.root, portable.PYTHON, True)
 
     def test_import_validated_once_and_cached(self):
         path = self.root/'An app & two spaces.zip'
