@@ -516,6 +516,91 @@ class SharedTests(unittest.TestCase):
         m.worker_epoch += 1
         self.assertFalse(shared.prepare(vm, spec, 2))
 
+    def test_sealed_jit_refreshes_on_permissions_and_icache(self):
+        from unicorn.arm64_const import UC_ARM64_REG_LR as LR
+        for native in (True, False):
+            vm = workers(2, INC, native=native)
+            parallel = vm.scheduler.parallel
+            self.addCleanup(parallel.close)
+            shared, spec = parallel.shared, parallel._imports(vm)
+            jit = 0x94000
+            vm.uc.mem_map(jit, 16384, 3)
+            system = vm.extension
+            system.guest_jit = True
+            system.jit_ranges.add(jit)
+            system.mapped[jit] = 16384
+
+            def seal(n):
+                # MOVZ x0,#n / RET. Only the parked parent may write here.
+                vm.uc.mem_write(jit, struct.pack('<II', 0xd2800000 | (n << 5), 0xd65f03c0))
+                system.protect_jit(False)
+
+            group = [(vm.scheduler.threads[2+i], jit) for i in range(2)]
+
+            def execute(n):
+                jobs = []
+                for thread, pc in group:
+                    ctx = vm.uc.context_save()
+                    ctx.reg_write(LR, RETURN)
+                    jobs.append((ctx, pc, None))
+                rows = shared.run(vm.scheduler, spec, group, jobs, RETURN, 200_000)
+                self.assertEqual([row.context.reg_read(X0) for row in rows], [n, n])
+                self.assertTrue(all(row.pc == RETURN for row in rows))
+
+            self.assertFalse(shared.prepare(vm, spec, 2))
+            seal(19)
+            execute(19)
+            old = shared.views[0].uc
+            execute(19)
+            self.assertIs(shared.views[0].uc, old)
+            # No mapping change. An I-cache flush alone must still retire
+            # every translated worker copy before another round.
+            system.call('sys_icache_invalidate', jit, 8, 0, 0, 0, 0, 0, 0)
+            execute(19)
+            self.assertIsNot(shared.views[0].uc, old)
+            self.assertEqual(shared.report()['jitRetirements'], 1)
+            old = shared.views[0].uc
+            system.protect_jit(True)
+            self.assertFalse(shared.prepare(vm, spec, 2))
+            with self.assertRaises(u.UcError):
+                old.emu_start(jit, RETURN)
+            seal(43)
+            execute(43)
+            self.assertIsNot(shared.views[0].uc, old)
+            self.assertEqual(shared.report()['jitRounds'], 4)
+            self.assertEqual(shared.report()['sharedFallbacks'], 0)
+            group[1][0].jit_write = True
+            self.assertIsNone(shared.run(vm.scheduler, spec, group, (), RETURN, 100_000))
+            self.assertEqual(shared.report()['sharedFallbackReasons'], {'jitWriter': 1})
+            group[1][0].jit_write = False
+            system.threads.current.jit_write = True
+            self.assertFalse(shared.prepare(vm, spec, 2))
+            system.threads.current.jit_write = False
+            vm.uc.mem_protect(jit+4096, 4096, 3)
+            self.assertFalse(shared.prepare(vm, spec, 2))
+            vm.uc.mem_unmap(jit, 16384)
+            self.assertFalse(shared.prepare(vm, spec, 2))
+
+    def test_dynamic_guest_loop_uses_real_shared_threads(self):
+        from guest_parallel import SUM
+        jit = 0x94000
+        # B to a sealed guest loop, four different sum inputs.
+        vm = workers(4, (0x14000000 | ((jit-CODE-512)//4),), 2_000_000, same=False)
+        system = vm.extension
+        system.guest_jit = True
+        system.jit_ranges.add(jit)
+        system.mapped[jit] = 16384
+        vm.uc.mem_map(jit, 16384, 5)
+        vm.uc.mem_write(jit, struct.pack('<%dI' % len(SUM), *SUM))
+        result, _, stats = join(vm)
+        self.assertEqual(result, [n*(n+1)//2 for n in range(2_000_000, 2_000_004)])
+        self.assertGreater(stats['jitRounds'], 0)
+        self.assertEqual(stats['sharedRounds'], stats['jitRounds'])
+        self.assertEqual(stats['nativeRounds'], stats['sharedRounds'])
+        self.assertEqual(stats['sharedFallbacks'], 0)
+        self.assertEqual(stats['replayedSlices'], 0)
+        self.assertGreaterEqual(stats['maxConcurrentEngines'], 2)
+
     def test_external_buffers_are_not_exposed(self):
         for mode in ('external', 'guestJIT', 'metal'):
             vm = workers(2, INC, 30, same=False)

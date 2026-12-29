@@ -35,7 +35,7 @@ public partial class MainWindow : Window
     private int defaultAdapter = -1;
     private ComboBoxItem? restoredAdapter;
     private bool SharedSelected => Workers.SelectedIndex >= 3;
-    private bool SharedProfile => Selected != "unity-mono" && (Selected != "unreal" || sparseAvailable);
+    private bool SharedProfile => Selected != "unreal" || sparseAvailable;
     private bool SchedulerReady => Workers.SelectedIndex >= 0 &&
         (!SharedSelected || sharedAvailable && SharedProfile);
     private Action<string>? captureLoading;
@@ -212,6 +212,9 @@ public partial class MainWindow : Window
         Report.IsEnabled = !busy && (safeSummary != "" || File.Exists(report));
         string hint = Selected switch {
             "unreal" => T("UE5 is experimental and may stop during startup. ", "UE5 仍在适配，可能在初始化时停止。"),
+            "unity-mono" when SharedSelected =>
+                T("Guest JIT uses shared workers only for read-only code. ",
+                  "客体动态代码仅在只读执行阶段启用共享并行。"),
             "unity-mono" => T("Enables guest JIT and selected Windows fonts. ", "启用客体 JIT 和指定的 Windows 字体。"),
             "unity-il2cpp" => T("Shares selected Windows fonts read-only. ", "向客体只读提供指定的 Windows 字体。"),
             "gravitymark" => T("One million asteroids with TAA. ", "100 万颗小行星，启用 TAA。"),
@@ -529,10 +532,14 @@ public partial class MainWindow : Window
             ? T($"    ·    Peak {peakEngines} concurrent", $"    ·    峰值并行 {peakEngines} 路")
             : T("    ·    No overlap", "    ·    未观察到并行");
         if (SharedSelected)
-            summary += sharedSlices > 0
-                ? T($"    ·    {sharedSlices:N0} shared slices", $"    ·    共享执行 {sharedSlices:N0} 次")
-                : sharedFallbacks > 0 ? T("    ·    Fell back", "    ·    已回退")
-                : T("    ·    No shared work", "    ·    未进入共享执行");
+        {
+            if (sharedSlices > 0)
+                summary += T($"    ·    {sharedSlices:N0} shared slices", $"    ·    共享执行 {sharedSlices:N0} 次");
+            if (sharedFallbacks > 0)
+                summary += T($"    ·    Fallbacks {sharedFallbacks:N0}", $"    ·    回退 {sharedFallbacks:N0} 次");
+            else if (sharedSlices == 0)
+                summary += T("    ·    No shared work", "    ·    未进入共享执行");
+        }
         return summary;
     }
 
@@ -733,11 +740,13 @@ public partial class MainWindow : Window
                                        "pipelineFailures", "versionFallbacks", "guestThreads",
                                        "maxConcurrentEngines", "nativeRounds", "committedSlices",
                                        "sharedSlices", "replayedSlices", "sharedFallbacks", "mappedRounds",
-                                       "mappedHeapRounds", "peakHeapMappings", "sparseTouches" })
+                                       "mappedHeapRounds", "peakHeapMappings", "sparseTouches",
+                                       "jitRounds", "jitChecks", "jitRetirements" })
             if (e.TryGetProperty(key, out var item) && item.ValueKind == JsonValueKind.Number &&
                 item.TryGetInt64(out var n) && n >= 0)
                 summary[key] = n;
-        foreach (string key in new[] { "elapsedSeconds", "presentationSeconds", "fps", "overlapSeconds" })
+        foreach (string key in new[] { "elapsedSeconds", "presentationSeconds", "fps", "overlapSeconds",
+                                       "sharedBuildSeconds" })
             if (Metric(e, key) is double n) summary[key] = n;
         if (Metric(e, "gpuNanoseconds") is double time)
             summary["gpuMilliseconds"] = Math.Round(time / 1e6, 3);

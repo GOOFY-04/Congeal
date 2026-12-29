@@ -249,7 +249,6 @@ def scheduler_args(flags, workers, shared, native):
     args = ['--native-imports'] if native else []
     if shared:
         check(workers > 1 and native, 'shared-unavailable')
-        check('--guest-jit' not in flags, 'shared-profile')
         args.append('--shared-workers')
     if workers > 1:
         args += ['--parallel-workers', str(workers)]
@@ -263,7 +262,8 @@ def scheduler_stats(data):
     return {key: stats.get(key, 0) for key in
             ('maxConcurrentEngines', 'sharedSlices', 'sharedFallbacks', 'committedSlices',
              'replayedSlices', 'mappedRounds', 'mappedHeapRounds', 'peakHeapMappings',
-             'nativeRounds', 'sparseTouches', 'overlapSeconds')}
+             'nativeRounds', 'sparseTouches', 'overlapSeconds', 'jitRounds', 'jitChecks',
+             'jitRetirements', 'sharedBuildSeconds')}
 
 
 def average_fps(data):

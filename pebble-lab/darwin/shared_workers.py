@@ -254,6 +254,8 @@ class SharedWorkers:
         self.disabled = False
         self.mappings = ()
         self.sparse_rounds = self.sparse_touches = 0
+        self.jit_key = None
+        self.jit_rounds = self.jit_retires = self.jit_checks = 0
         self.heap_rounds = self.heap_peak = self.heap_views = self.table_hits = 0
         self.table_key = self.table = None
         self.buffer_rounds = self.buffer_slices = self.buffer_peak = 0
@@ -274,11 +276,13 @@ class SharedWorkers:
         for view in self.views:
             view.close()
         self.views.clear()
+        self.generation = self.jit_key = None
         self.table_key = self.table = None
 
     def report(self):
         return dict(sharedRounds=self.rounds, sharedSlices=self.slices,
                     sparseRounds=self.sparse_rounds, sparseTouches=self.sparse_touches,
+                    jitRounds=self.jit_rounds, jitRetirements=self.jit_retires, jitChecks=self.jit_checks,
                     mappedHeapRounds=self.heap_rounds, peakHeapMappings=self.heap_peak,
                     reusedBufferTables=self.table_hits,
                     mappedRounds=self.buffer_rounds, mappedSlices=self.buffer_slices,
@@ -295,6 +299,26 @@ class SharedWorkers:
         self.last_rejection = reason
         return False
 
+    def _jit_snapshot(self, vm, generation):
+        """Bind the view to the complete, sealed guest JIT and its flush epoch."""
+        system = vm.extension
+        if not getattr(system, 'guest_jit', False):
+            return None
+        if not system.jit_ranges or system.threads.current.jit_write:
+            return False
+        # No mapping edits or instruction invalidations can occur in a
+        # worker. A write-protect request traps before changing any page.
+        spans = tuple((p, system.mapped.get(p, 0)) for p in sorted(system.jit_ranges))
+        key = (system, system.jit_flushes, spans)
+        if generation == self.generation and self.jit_key == key:
+            return key
+        self.jit_checks += 1
+        for base, size in spans:
+            if (not size or (base | size) & 16383 or
+                    intersecting(vm.uc, base, base+size) != [(base, base+size-1, 5)]):
+                return False
+        return key
+
     def prepare(self, vm, spec, count):
         self.last_rejection = None
         if not spec or self.disabled:
@@ -304,8 +328,6 @@ class SharedWorkers:
         # refresh. Do not enter shared memory during asynchronous work.
         if getattr(vm, 'pending_graphics', None) is not None:
             return self._reject('graphics')
-        if getattr(vm.extension, 'guest_jit', False):
-            return self._reject('guestJit')
         if getattr(vm.extension, 'borrowed', None):
             return self._reject('borrowed')
         if getattr(vm.extension, 'sparse', None) is not None and not hasattr(uclib, 'congeal_touch_v1'):
@@ -321,6 +343,14 @@ class SharedWorkers:
         generation = uclib.congeal_generation_v1(parent._uch)
         if not generation:
             return self._reject('generation')
+        key = self._jit_snapshot(vm, generation)
+        if key is False:
+            return self._reject('guestJit')
+        if self.views and key != self.jit_key:
+            # An explicit sys_icache_invalidate can leave every mapping
+            # untouched. Never let translated code survive this change.
+            self.clear()
+            self.jit_retires += 1
         # Only MetalABI maintains a revision covering every exposed view,
         # including placement changes without an address-space edit. Always
         # recheck asynchronous operations. Native sync independently checks
@@ -375,6 +405,7 @@ class SharedWorkers:
             return self._reject('unsupportedView')
         finally:
             self.build_ns += time.perf_counter_ns()-begin
+        self.jit_key = key
         if not reuse or self.table_key is None:
             # Publish the cache key only after a full successful refresh.
             self.table_key = (metal, epoch) if epoch is not None else None
@@ -388,8 +419,10 @@ class SharedWorkers:
         # Prepare the complete group first. No fallback or replay is safe
         # after even one CPU has entered shared guest memory.
         pending = any(t.pending_return for t, _ in group)
-        if pending or not self.prepare(scheduler.vm, spec, len(group)):
-            reason = 'pendingReturn' if pending else self.last_rejection or 'unknown'
+        writer = any(getattr(t, 'jit_write', False) for t, _ in group)
+        if pending or writer or not self.prepare(scheduler.vm, spec, len(group)):
+            reason = ('pendingReturn' if pending else 'jitWriter' if writer
+                      else self.last_rejection or 'unknown')
             self.rejections[reason] = self.rejections.get(reason, 0) + 1
             self.fallbacks += 1
             return
@@ -413,6 +446,8 @@ class SharedWorkers:
                 resolve_access(scheduler.vm, sparse, outcome)
                 self.sparse_touches += 1
         self.rounds += 1
+        if self.jit_key is not None:
+            self.jit_rounds += 1
         self.slices += len(outcomes)
         if self.mappings:
             self.buffer_rounds += 1

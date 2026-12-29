@@ -40,11 +40,14 @@ Leave **Cooperative** selected for a first launch. The two- and four-worker opti
 Isolated workers use private snapshots. Shared workers support CPU tasks such as Blender
 Cycles or llama.cpp and some Unity IL2CPP builds with [idle Metal buffers](ARM64-Parallel.md#idle-metal-buffers).
 They require the updated vector engine and native imports. The launcher checks
-availability before launch. Unreal requires the additional [sparse memory extension](ARM64-Parallel.md#sparse-guest-memory) for shared scheduling. Unity Mono uses guest JIT, so its profile supports cooperative or isolated workers only.
+availability before launch. Unreal requires the additional [sparse memory extension](ARM64-Parallel.md#sparse-guest-memory) for shared scheduling. Unity Mono also supports shared workers during [sealed guest JIT execution](Unity-Metal.md#shared-execution-of-guest-jit-code).
 
 For profiles with a fixed guest CPU count, this selection changes the host workers only.
 For other profiles, explicitly choosing more workers also exposes that many CPUs to the guest.
-The result shows the observed peak concurrent engines and whether shared work actually occurred.
+The result shows observed peak concurrency, shared slices and fallbacks. A run can
+contain both shared work and fallback. The shareable summary includes the number
+of JIT rounds, mapping checks and retirements along with worker build and overlap
+times. A high overlap alone does not imply that an app runs faster.
 Applications with few runnable threads or frequent graphics services may run slower. A lack of
 observed overlap is normal in a single-threaded app. See [ARM64 scheduling](ARM64-Parallel.md).
 

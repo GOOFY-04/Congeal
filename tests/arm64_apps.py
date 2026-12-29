@@ -405,6 +405,8 @@ def bundle_digest(root):
 
 def unity_options(opts):
     cmd = options(opts) + ['--guest-jit']
+    if getattr(opts, 'unity_cpus', None) or getattr(opts, 'shared_workers', False):
+        cmd.extend(['--guest-cpus', str(getattr(opts, 'unity_cpus', None) or opts.parallel_workers)])
     if getattr(opts, 'profile_blocks', False):
         cmd.append('--profile-blocks')
     if opts.test.endswith('-bc'):
@@ -740,6 +742,8 @@ def main():
     parser.add_argument('--parallel-workers', type=int, choices=range(1, 9), default=1)
     parser.add_argument('--shared-workers', action='store_true')
     parser.add_argument('--python-worker-pool', action='store_true')
+    parser.add_argument('--unity-cpus', type=int, choices=range(1, 9),
+                        help='hold Unity CPU discovery constant across scheduler modes')
     parser.add_argument('--cycles-threads', type=int, choices=range(1, 9), default=1)
     parser.add_argument('--cycles-samples', type=int, choices=(4, 8, 16, 32, 64, 128), default=4)
     opts = parser.parse_args()
@@ -750,10 +754,12 @@ def main():
              'afterfall-camp': (AFTERFALL_FILES, afterfall, verify_afterfall),
              'afterfall-play-bc': (AFTERFALL_FILES, afterfall, verify_afterfall),
              'afterfall-tour-bc': (AFTERFALL_FILES, afterfall, verify_afterfall)}
+    check(not opts.unity_cpus or opts.test in unity, '--unity-cpus requires a Unity test')
     check(not opts.profile_blocks or opts.test in unity, 'profiling requires a Unity test')
     check(not opts.python_worker_pool or opts.shared_workers, 'Python pool needs shared workers')
-    check(not opts.shared_workers or (opts.test == 'cycles' and opts.parallel_workers > 1),
-          'shared CPU control requires cycles and two or more workers')
+    check(not opts.shared_workers or ((opts.test == 'cycles' or opts.test in unity)
+                                     and opts.parallel_workers > 1 and not opts.profile_blocks),
+          'shared CPU control requires Cycles or Unity and at least two untraced workers')
     check((opts.cycles_threads, opts.cycles_samples) == (1, 4) or opts.test == 'cycles',
           'thread and sample overrides require Cycles')
     if opts.test in unity:
@@ -779,6 +785,20 @@ def main():
     if opts.test in unity:
         check(bundle_digest(opts.app) == manifest, 'Unity release files changed')
         p, result = verify(opts, report, log)
+        cpus = opts.unity_cpus or (opts.parallel_workers if opts.shared_workers else 1)
+        check(report['guestCPUs'] == cpus, 'unexpected CPU count reported to Unity')
+        if not opts.shared_workers and opts.parallel_workers == 1:
+            check('parallel' not in p, 'expected cooperative Unity scheduler')
+        if opts.shared_workers:
+            stats = p.get('parallel', {})
+            check(stats.get('workers') == opts.parallel_workers and
+                  stats.get('jitRounds', 0) > 0 and stats['jitRounds'] == stats['sharedRounds'] and
+                  stats['sharedSlices'] >= 2 * stats['jitRounds'] and stats['maxConcurrentEngines'] > 1 and
+                  stats['overlapSeconds'] > 0 and stats['replayedSlices'] == 0,
+                  'no verified shared Unity JIT execution')
+            check(stats['nativeRounds'] == (0 if opts.python_worker_pool else stats['jitRounds']),
+                  'unexpected Unity worker pool')
+            result['parallel'] = stats
         if opts.profile_blocks:
             result.update(unity_profile(opts, report))
     elif opts.test in GUI_FRAMES:

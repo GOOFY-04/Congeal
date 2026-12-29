@@ -219,15 +219,12 @@ class Desktop(unittest.TestCase):
                 self.assertEqual(parsed.parallel_workers, workers)
                 self.assertEqual(parsed.guest_cpus, 2 if fixed else workers)
                 self.assertFalse(parsed.shared_workers)
-            if name == 'unity-mono':
-                with self.assertRaisesRegex(ValueError, 'shared-profile'):
-                    desk.scheduler_args(flags, 4, True, native=True)
-            else:
-                args = desk.scheduler_args(flags, 4, True, native=True)
-                parsed = runner.parser().parse_args(['run', *args, *flags[:flags.index('--')]])
-                self.assertTrue(parsed.shared_workers and parsed.native_imports)
-                self.assertEqual(parsed.parallel_workers, 4)
-                self.assertEqual(parsed.guest_cpus, 2 if fixed else 4)
+            args = desk.scheduler_args(flags, 4, True, native=True)
+            parsed = runner.parser().parse_args(['run', *args, *flags[:flags.index('--')]])
+            self.assertTrue(parsed.shared_workers and parsed.native_imports)
+            self.assertEqual(parsed.guest_jit, name == 'unity-mono')
+            self.assertEqual(parsed.parallel_workers, 4)
+            self.assertEqual(parsed.guest_cpus, 2 if fixed else 4)
 
     def test_shared_workers_require_native_helpers_and_multiple_workers(self):
         self.assertEqual(desk.scheduler_args([], 1, False, False), [])
@@ -239,7 +236,8 @@ class Desktop(unittest.TestCase):
 
     def test_worker_results_do_not_claim_parallelism_from_thread_count(self):
         self.assertFalse(any(desk.scheduler_stats({'guestThreads': 21}).values()))
-        data = dict(maxConcurrentEngines=3, sharedSlices=11, sharedFallbacks=2, committedSlices=13)
+        data = dict(maxConcurrentEngines=3, sharedSlices=11, sharedFallbacks=2, committedSlices=13,
+                    jitRounds=3, jitChecks=2, jitRetirements=1, sharedBuildSeconds=.012)
         stats = desk.scheduler_stats(dict(parallel=dict(data, workers=4, skipped={}, nativeRounds=7,
                                                        mappedHeapRounds=2, overlapSeconds=.5, sparseTouches=5)))
         self.assertEqual({k: stats[k] for k in data}, data)

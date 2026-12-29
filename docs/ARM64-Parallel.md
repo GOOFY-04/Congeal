@@ -25,7 +25,10 @@ newer than the 0.2.0-preview.1 source archive.
   Only a stopped scheduler may refresh it. New stacks and changed protections
   can reuse the code cache. A write to executable bytes requires rebuilding
   the views. Uncommitted reservations remain inaccessible until the
-  scheduler backs them. Guest JITs and arbitrary external RAM are excluded.
+  scheduler backs them. Arbitrary external RAM is excluded. A guest using
+  [JIT code](Unity-Metal.md#shared-execution-of-guest-jit-code) may share
+  only fully validated read-only executable spans. Guest code writers
+  always run on the parent.
 - If the group is ineligible before execution, the scheduler can still
   use isolated slices or the original engine. Once a shared group starts,
   writes are visible immediately. Unhandled faults end the run. Replaying

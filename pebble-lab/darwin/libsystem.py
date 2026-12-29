@@ -837,8 +837,8 @@ class LibSystem:
         self.jit_spans = None
 
     def protect_jit(self, writable):
-        # Only one ARM64 context executes at a time. Reapply its permissions
-        # at a cooperative thread switch. No Windows executable mapping.
+        # Only the parent changes permissions. Shared workers can join
+        # the same RX epoch, never a writer. No Windows executable mapping.
         if not self.jit_ranges:
             return
         if self.jit_spans is None:
