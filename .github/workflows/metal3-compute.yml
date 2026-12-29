@@ -1,0 +1,38 @@
+name: Compile Metal 3 compute probes
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  probes:
+    runs-on: macos-15
+    timeout-minutes: 5
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tests/float_atomic.metal
+            /tests/simd_matrix.metal
+            /tests/simd_reduction.metal
+            /tools/build_compute_probes.py
+            /tools/compile_requests.py
+            /pebble-lab/darwin/capture_directory.py
+            /pebble-lab/darwin/image.py
+            /pebble-lab/darwin/metal_manifest.py
+            /pebble-lab/darwin/metal_requests.py
+            /pebble-lab/darwin/msl.py
+      - name: Build exact, precise MSL 3.0 kernels
+        run: |
+          xcrun metal --version
+          python3 -I -B tools/build_compute_probes.py --out target/compute-probes
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: metal3-compute
+          path: target/compute-probes/
+          if-no-files-found: error
+          retention-days: 1
