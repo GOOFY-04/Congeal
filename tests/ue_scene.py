@@ -131,7 +131,15 @@ def verify_interaction(frames):
             for x in (585, 759):
                 amber = count(n, (x-24, y-14, x+24, y+14),
                               lambda r, g, b: r > 208 and 115 < g < 198 and b < 96)
-                check(415 < amber < 850, 'missing recruitment action')
+                # A randomized recruit can cost more than the initial cash.
+                # In that case the price is red and the button is disabled.
+                red = count(n, (x-143, y-6, x-64, y+10),
+                            lambda r, g, b: r > 150 and g < 94 and b < 129 and r > 2*g)
+                dim = count(n, (x-24, y-14, x+24, y+14),
+                            lambda r, g, b: 97 < r < 144 and 67 < g < 112 and b < 55 and r > g+22)
+                check((415 < amber < 850 and dim < 90 and red < 8)
+                      or (amber < 40 and 475 < dim < 810 and 30 < red < 155),
+                      'missing recruitment action or inconsistent price')
     check(changed(37, 49, (440, 79, 806, 314)) > 47000, 'second click had no visible effect')
 
 

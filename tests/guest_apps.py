@@ -1150,6 +1150,37 @@ class GuestServices(unittest.TestCase):
         self.assertEqual(call('munmap', addr, 1 << 30), 0)
         self.assertEqual(s.map_live, 0)
 
+    def test_medium_prot_none_arena_commits_only_accessible_ranges(self):
+        from unicorn import UcError
+        s, call, uc = self.proc, self.invoke, self.vm.uc
+        page, length = 16384, 4 << 20
+        s.map_limit = length
+        self.assertGreater(s.single_map_limit, length)
+        base = call('mmap', 0, length, 0, 0x1002)
+        self.assertNotEqual(base, -1)
+        self.assertEqual((s.map_live, s.reservations), (length, {base}))
+        self.assertEqual(call('mmap', 0, page, 3, 0x1002), -1)
+        # Untouched pages have no RAM region, even for host-side reads.
+        self.assertEqual(list(s._backing(base, base+length)), [(base, base+length, False)])
+        middle = base+32*page
+        self.assertEqual(call('mprotect', middle, page, 3), 0)
+        self.assertEqual(uc.mem_read(middle, 8), bytes(8))
+        uc.mem_write(middle, b'alive')
+        self.assertEqual(call('mprotect', base, length, 0), 0)
+        self.assertEqual(call('mprotect', middle-page, 3*page, 3), 0)
+        self.assertEqual(uc.mem_read(middle, 5), b'alive')
+        self.assertEqual(uc.mem_read(middle-page, 8), bytes(8))
+        self.assertEqual(uc.mem_read(middle+page, 8), bytes(8))
+        with self.assertRaises(UcError):
+            uc.mem_read(middle+2*page, 1)
+        self.assertEqual(call('mprotect', middle, page, 5), -1)
+        self.assertEqual(call('mmap', middle, page, 3, 0x1012), middle)
+        self.assertEqual(uc.mem_read(middle, 5), bytes(5))
+        self.assertEqual(call('munmap', base, length), 0)
+        self.assertFalse(s.reservations or s.map_live)
+        with self.assertRaises(UcError):
+            uc.mem_read(middle, 1)
+
     def test_guest_flock_lifetime_follows_last_descriptor(self):
         import io
         call = self.invoke

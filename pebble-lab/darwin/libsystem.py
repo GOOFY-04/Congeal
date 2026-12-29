@@ -1483,7 +1483,11 @@ class LibSystem:
             large = b > self.single_map_limit and not vm_request
             if not 0 < b <= self.map_limit or (c & ~3 and not jit) or d not in (1, 2, 0x1002):
                 return self.fail(22)
-            reserve = large and d == 0x1002 and c == 0 and not jit
+            # A partial protection change can make the engine copy the
+            # entire surrounding RAM region. For anonymous PROT_NONE arenas
+            # keep untouched pages absent until their first activation.
+            # Charge the full mapping up front, including the holes.
+            reserve = (large or b >= 1 << 20) and d == 0x1002 and c == 0 and not jit
             if large and not reserve and not self._large_file_range(b, c, d, e, f):
                 return self.fail(22)
             length = (b + 16383) & ~16383
