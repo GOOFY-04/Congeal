@@ -1161,6 +1161,60 @@ class SchedulerTests(unittest.TestCase):
         invoke(24, False)
         invoke(24, True)
 
+    def test_native_tlv_revalidates_live_mapping_in_same_slice(self):
+        import ctypes as ct
+        # All calls, including a host-side mutation, stay inside one
+        # emu_start. A cache cleared only at slice boundaries is insufficient.
+        for action in ('write', 'readonly', 'external', 'replace'):
+            with self.subTest(action=action):
+                vm = SchedulerGuest(native=True, resources=True)
+                vm.image = SimpleNamespace(sections={('__DATA', '__thread_vars'): (LEFT, 24),
+                                                     ('__DATA', '__thread_bss'): (RIGHT, 64)})
+                vm.alloc = lambda n: RIGHT+128
+                vm.heap_size = 4096
+                gate, uc = vm.native_gate, vm.uc
+                buf = ct.create_string_buffer(4096)
+                new = 8 if action == 'readonly' else 16
+                observed = []
+                original = vm.service
+
+                def service(name, *args):
+                    if name != 'probe':
+                        return original(name, *args)
+                    observed.append(args[0])
+                    if action == 'readonly':
+                        uc.mem_protect(LEFT, 4096, 1)
+                    elif action == 'write':
+                        uc.mem_write(LEFT+16, struct.pack('<Q', new))
+                    else:
+                        uc.mem_unmap(LEFT, 4096)
+                        if action == 'external':
+                            struct.pack_into('<Q', buf, 16, new)
+                            uc.mem_map_ptr(LEFT, 4096, 3, ct.addressof(buf))
+                        else:
+                            uc.mem_map(LEFT, 4096, 3)
+                            uc.mem_write(LEFT+16, struct.pack('<Q', new))
+                    return 0
+
+                vm.service = service
+                uc.mem_write(LEFT+16, struct.pack('<Q', 8))
+                # mov x0,x19 / blr x22 twice, blr x23 (probe), twice again.
+                call = (0xaa1303e0, 0xd63f02c0)
+                vm.code(640, *call, *call, 0xd63f02e0, *call, *call, 0xd65f0300)
+                vm.scheduler.slice_end = time.monotonic()+10
+                uc.reg_write_batch([(X19, LEFT), (X19+3, vm.stubs['__tlv_bootstrap']),
+                                    (X19+4, vm.stubs['_probe']), (X19+5, RETURN)])
+                gate.begin_slice()
+                try:
+                    uc.emu_start(CODE+640, RETURN)
+                finally:
+                    gate.collect()
+                self.assertEqual(observed, [RIGHT+136])
+                self.assertEqual(uc.reg_read(X0), RIGHT+128+new)
+                self.assertEqual(vm.events['_tlv_bootstrap'], 4)
+                fast = 2 if action in ('write', 'replace') else 1
+                self.assertEqual(gate.state.inline_tlv, fast if gate.inline_data else 0)
+
     def test_native_tlv_rechecks_offset_and_switches_threads(self):
         vm = SchedulerGuest(native=True, resources=True)
         vm.image = SimpleNamespace(sections={('__DATA', '__thread_vars'): (LEFT, 24),

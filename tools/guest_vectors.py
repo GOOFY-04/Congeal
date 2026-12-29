@@ -1124,6 +1124,12 @@ int congeal_import_routes_v1(uc_engine *uc, uc_hook hh,
         uint64_t generation, base, bytes;
         uint8_t *host;
     } congeal_rmw[8];
+    /* A validated read-only access path to a live, plain RW guest word.
+     * Store its address only. The word is loaded again on every hit. */
+    struct congeal_read_word {
+        uint64_t generation, guest;
+        uint8_t *host;
+    } congeal_words[16];
     uint32_t *congeal_group_end;
     struct uc_struct *congeal_parent;
     uint64_t congeal_map_generation, congeal_stack_cell;
@@ -1136,12 +1142,14 @@ int congeal_import_routes_v1(uc_engine *uc, uc_hook hh,
     }
     uc->congeal_started = true;
     uc->congeal_touch = 0;
+    memset(uc->congeal_words, 0, sizeof(uc->congeal_words));
     if (uc->congeal_shared_cpu)
         memset(uc->congeal_rmw, 0, sizeof(uc->congeal_rmw));
     uc->nested_level++;''', 1)
     c = c.replace('    uc->vm_start(uc);', '''    uc->vm_start(uc);
     if (uc->congeal_group_end)
         __atomic_store_n(uc->congeal_group_end, 1, __ATOMIC_RELEASE);
+    memset(uc->congeal_words, 0, sizeof(uc->congeal_words));
     if (uc->congeal_shared_cpu)
         memset(uc->congeal_rmw, 0, sizeof(uc->congeal_rmw));''')
     c = c.replace('    uc->mapped_block_count++;', '''    uc->mapped_block_count++;
@@ -1575,6 +1583,28 @@ static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
         HOOK_EXISTS(uc, UC_HOOK_TLB_FILL) || HOOK_EXISTS(uc, UC_HOOK_MEM_READ) ||
         HOOK_EXISTS(uc, UC_HOOK_MEM_WRITE) || HOOK_EXISTS(uc, UC_HOOK_MEM_READ_AFTER)) {
         return 0;
+    }
+    /* The public memory API can change mappings from an interrupt hook.
+     * Check the current generation on every hit. Cache only exact, aligned
+     * 8-byte reads of ordinary memory, never a guest-supplied host pointer.
+     * Retain all original permission and hook checks on the slow path. */
+    if (!write && count == 1 && !(addr & 7) && addr && !uc->memory_region_update_pending &&
+        !uc->congeal_shared_cpu && !(uc->context_content & UC_CTL_CONTEXT_MEMORY) &&
+        (addr & uc->target_page_align) + 8 <= uc->target_page_size) {
+        unsigned key = ((addr >> 3) ^ (addr >> 11)) & 15;
+        struct congeal_read_word *word = &uc->congeal_words[key];
+        if (likely(word->guest == addr && word->generation == uc->congeal_map_generation)) {
+            memcpy(words, word->host, 8);
+            return 1;
+        }
+        uint8_t *value = congeal_ram(uc, addr, 8);
+        if (!value)
+            return 0;
+        word->generation = uc->congeal_map_generation;
+        word->guest = addr;
+        word->host = value;
+        memcpy(words, value, 8);
+        return 1;
     }
     /* Read only from an ordinary, live guest mapping. Immutable text and
      * constants can hold format strings, but never accept borrowed RAM,

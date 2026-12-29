@@ -672,3 +672,22 @@ cached and local storage selected.
 ```powershell
 python -I -B tests/guest_dispatch.py .\new --reference .\old --cases rmw-32 rmw-64 rmw-exclusive --pairs 24 --iterations 2097152
 ```
+
+### Repeated thread-local reads
+
+A private CPU remembers up to 16 validated, aligned guest word addresses
+for the duration of an emulation slice. Each hit reloads the current eight
+bytes from ordinary RW memory. Mapping changes invalidate the address.
+Hooks, memory snapshots, borrowed pages and shared workers retain their
+existing checks. The [scheduler tests](../tests/guest_scheduler.py) change
+the offset, protect the descriptor and replace the page with both ordinary
+and external storage between calls in a single slice.
+
+On one pinned logical processor, 20 alternating pairs of 1,048,576 calls
+reduced the median TLV loop cost from 59.215 to 47.673 cycles per call
+(−19.83%, 20/20 pairs faster). Changes for the four controls ranged from
+−2.10% to +1.41%. These are dispatch microbenchmarks.
+
+```powershell
+python -I -B tests/guest_dispatch.py .\new --reference .\old --cases tlv cosf release-nil stub blr --pairs 20 --iterations 1048576
+```
