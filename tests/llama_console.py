@@ -1,13 +1,16 @@
 """Offline checks of the local ARM64 llama-cli runner. No release files required."""
 import contextlib
+import hashlib
 import io
 from pathlib import Path
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
+import llama_release as release  # noqa: E402
 import run_llama as app  # noqa: E402
 
 
@@ -110,6 +113,35 @@ class ConsoleTests(unittest.TestCase):
                 app.stage(opts)
             self.assertEqual(target.read_bytes(), b'changed')
             self.assertEqual([c.args[3] for c in mock.call_args_list], [False, True, True])
+
+    def test_shared_benchmark_bin_rechecks_the_selected_tool(self):
+        archive = self.root/'fixture.tar.gz'
+        model = self.root/'fixture.gguf'
+        model.write_bytes(b'gguf')
+        a, b = 'llama-perplexity', 'llama-bench'
+        names = {a, b, *release.libraries(a), *release.libraries(b)}
+        with tarfile.open(archive, 'w:gz') as f:
+            for name in names:
+                data = name.encode()
+                member = tarfile.TarInfo('llama-b13743/'+name)
+                member.size = len(data)
+                f.addfile(member, io.BytesIO(data))
+        guest = self.root/'pebble-lab/build/libc++.1.dylib'
+        guest.parent.mkdir(parents=True)
+        guest.write_bytes(b'dummy')
+        folder = self.root/'bin'
+        with patch.multiple(release, ROOT=self.root, ARCHIVE=release.digest(archive),
+                            MODEL_SHA={model.name: release.digest(model)}):
+            first = release.prepare(archive, model, folder, False, a, also=(b,))
+            self.assertEqual(first, release.prepare(archive, model, folder, True, a))
+            self.assertEqual({p.name for p in folder.iterdir()}, names)
+            second = release.prepare(archive, model, folder, True, b)
+            self.assertEqual(second[0], hashlib.sha256(b.encode()).hexdigest())
+            self.assertEqual(first[2:], second[2:])
+            (folder/b).write_bytes(b'unexpected')
+            with self.assertRaisesRegex(ValueError, 'differs'):
+                release.prepare(archive, model, folder, True, b)
+            self.assertEqual((folder/b).read_bytes(), b'unexpected')
 
     def test_staging_failure_can_be_retried(self):
         def fail(archive, model, folder, verify, cli):

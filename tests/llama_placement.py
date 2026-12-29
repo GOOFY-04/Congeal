@@ -17,11 +17,14 @@ def measure(args, policy, test):
     folder = args.out/policy/test.CLI
     model = args.model.name
     spec = test.WORKLOADS[model]
-    hashes = prepare(args.archive, args.model, folder/'bin', args.verify_only, test.CLI)
+    # Previous results have one bin folder per policy and tool.
+    binary = args.out/'bin' if (args.out/'bin').exists() else folder/'bin'
+    hashes = prepare(args.archive, args.model, binary, True, test.CLI)
     mode = 'simd'
     if not args.verify_only:
+        folder.mkdir(parents=True)
         env = dict(os.environ, RM_LOCAL_SHARED=str(int(policy == 'local')))
-        test.launch(argparse.Namespace(**{**vars(args), 'out': folder}), mode, env=env)
+        test.launch(argparse.Namespace(**{**vars(args), 'out': folder, 'guest_bin': binary}), mode, env=env)
     report = json.loads((folder/'simd.json').read_bytes())
     p = process(report, hashes, digest(args.backend), digest(args.engine/'unicorn.dll'), mode, model,
                 trace_spec=spec[mode], initializers=22 if test is bench else 21)
@@ -67,6 +70,7 @@ def main():
     check(args.model.name in (bench.QWEN15, 'qwen2.5-0.5b-instruct-q4_k_m.gguf'), 'expected Qwen')
     if not args.verify_only:
         args.out.mkdir(parents=True, exist_ok=False)
+        prepare(args.archive, args.model, args.out/'bin', False, dist.CLI, also=(bench.CLI,))
     order = POLICIES if args.first == 'cached' else POLICIES[::-1]
     identities = set()
     results = {policy: {} for policy in order}

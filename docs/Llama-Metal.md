@@ -393,6 +393,8 @@ An aligned no-copy mapping retains its guest address and permissions. On release
 
 [The placement test](../tests/llama_placement.py) runs the original ARM64 SIMD32 utilities with the same DLL and both memory policies. It verifies submission, dispatch and transfer counts and the ordered kernel digests. It requires equal KLD bytes, equal PPL and observed placement in both modes. On the RTX 4060 Laptop the GPU-local peak and restored size were 411,451,392 bytes for 0.5B and 999,768,064 for 1.5B. Both matched the earlier CPU-cached SIMD32 results byte for byte. This leaves the 1.5B CPU comparison failure unchanged.
 
+A fresh placement run extracts the two executables and their libraries into one `bin` folder. It checks the archive, model and all files for each tool before every launch. Sharing the pinned b13743 files reduced the extracted payload from 40 files (90,192,096 bytes) to 12 files (22,821,344 bytes) per run. Logs, KLD outputs and reports remain separate. `--verify-only` also reads the older layout with a separate `bin` per tool and policy.
+
 | Qwen2.5 | Memory | pp32 tokens/s | tg16 tokens/s | Guest GPU time, s | Benchmark process, s |
 | --- | --- | ---: | ---: | ---: | ---: |
 | 0.5B | CPU-cached | 71.96 | 4.18 | 4.05 | 21.50 |

@@ -43,15 +43,18 @@ def libraries(cli):
     return [name.replace(CLI, cli) for name in LIBS]
 
 
-def prepare(archive, model, folder, verify, cli=CLI):
+def prepare(archive, model, folder, verify, cli=CLI, *, also=()):
     check(digest(archive) == ARCHIVE, 'expected b13743 macOS arm64 archive')
     expected = MODEL_SHA.get(model.name)
     check(expected and digest(model) == expected, 'unexpected GGUF name or digest')
     if not verify:
         folder.mkdir(parents=True, exist_ok=False)
-    result = []
+    names = [cli, *libraries(cli)]
+    files = dict.fromkeys(names)
+    for extra in also:
+        files.update(dict.fromkeys([extra, *libraries(extra)]))
     with tarfile.open(archive, 'r:gz') as tar:
-        for name in [cli, *libraries(cli)]:
+        for name in files:
             # The hashed upstream release contains versioned symlinks. Read
             # their in-archive targets and materialize regular files on Windows.
             with tar.extractfile('llama-b13743/' + name) as src:
@@ -61,12 +64,12 @@ def prepare(archive, model, folder, verify, cli=CLI):
                     dst.write(data)
             sha = hashlib.sha256(data).hexdigest()
             check(sha == digest(folder/name), 'guest file differs from release')
-            result.append(sha)
-    return [*result, digest(ROOT/'pebble-lab/build/libc++.1.dylib')]
+            files[name] = sha
+    return [*(files[name] for name in names), digest(ROOT/'pebble-lab/build/libc++.1.dylib')]
 
 
 def options(opts, mode, cli=CLI, *, trace=True, timeout=600):
-    directory = opts.out/'bin'
+    directory = getattr(opts, 'guest_bin', opts.out/'bin')
     command = ['run', '--gpu', opts.gpu,
                '--engine', str(opts.engine), '--backend', str(opts.backend), '--native-imports',
                '--guest-macos', '14.0', '--timeout', str(timeout), '--high-qos', '--prefer-performance-cores',
