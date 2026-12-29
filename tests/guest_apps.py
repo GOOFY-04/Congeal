@@ -801,6 +801,55 @@ class AppLaunchTests(unittest.TestCase):
         kit.message(arrow, 'set')
         self.assertTrue(all(x not in vm.objects for x in (cursor, image, rep)))
 
+    def test_local_monitors_run_guest_blocks_in_order_and_can_replace_or_suppress(self):
+        from appkit import AppKit
+        from blocks_abi import Blocks
+        from cf_loop import dispatch_event
+        from swift_abi import SwiftABI
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace, vm.metal_labels = {}, [], [], {}
+        vm.pipeline, vm.swift, vm.native_resource_type = None, {}, type(None)
+        vm.abi = SimpleNamespace(immortal=set(), get=SwiftABI.get.__get__(vm), put=SwiftABI.put.__get__(vm))
+        kit = vm.kit = AppKit(vm)
+        cls = vm.objc.cls('NSEvent')
+        blocks = vm.callbacks = Blocks(vm)
+        blocks.resume, blocks.next_deallocator = RETURN, RETURN+8
+        vm.uc.mem_protect(LEFT, 4096, 5)
+        # First block returns its captured replacement, the other drops it.
+        vm.uc.mem_write(LEFT+32, struct.pack('<4I', 0xf9401000, 0xd65f03c0, 0xd2800000, 0xd65f03c0))
+        initial = vm.obj('NSEvent', dict(type=1))
+        other = vm.obj('NSEvent', dict(type=2))
+        vm.abi.put(RIGHT+256, 'QQ', 0, 40)
+        vm.abi.put(RIGHT+128, '5Q', blocks.stack_class, 0, LEFT+32, RIGHT+256, other)
+        vm.abi.put(RIGHT+192, '4Q', blocks.global_class, 0, LEFT+40, 0)
+        add = 'addLocalMonitorForEventsMatchingMask:handler:'
+        self.assertEqual(kit.message(cls, 'addGlobalMonitorForEventsMatchingMask:handler:', 2, RIGHT+128), 0)
+        self.assertFalse(kit.event_monitors)
+        skip = kit.message(cls, add, 32, RIGHT+192)
+        a = kit.message(cls, add, 2, RIGHT+128)
+        b = kit.message(cls, add, 4, RIGHT+192)
+        heap = kit.event_monitors[a][1]
+        self.assertNotEqual(heap, RIGHT+128)
+        vm.uc.reg_write(LR, RETURN+16)
+        self.assertIsNone(dispatch_event(vm, initial))
+        self.assertEqual(vm.uc.reg_read(X0+1), initial)
+        self.assertEqual(blocks.copies[heap], 2)
+        self.assertEqual(kit.message(cls, 'removeMonitor:', a), 0)
+        blocks.drain_deallocators()
+        self.assertEqual(blocks.copies[heap], 1)
+        for pc, ptr, result in ((LEFT+32, other, None), (LEFT+40, 0, 0)):
+            vm.uc.emu_start(pc, RETURN, count=4)
+            self.assertEqual(vm.uc.reg_read(X0), ptr)
+            self.assertIs(blocks.call('lab_copy_done', 0, 0, 0, 0), result)
+            blocks.drain_deallocators()
+        self.assertEqual(vm.uc.reg_read(LR), RETURN+16)
+        self.assertFalse(blocks.continuations or blocks.copies)
+        for token in (b, skip):
+            kit.message(cls, 'removeMonitor:', token)
+        self.assertFalse(kit.event_monitors)
+        with self.assertRaisesRegex(ValueError, 'unknown local event monitor'):
+            kit.message(cls, 'removeMonitor:', b)
+
     def test_vulkan_pointer_masks_and_coordinates_do_not_require_readback(self):
         from appkit import AppKit
         from cf_loop import poll_event
@@ -818,8 +867,17 @@ class AppLaunchTests(unittest.TestCase):
         self.assertEqual(kit.message(vm.objc.cls('NSInputManager'), 'currentInputManager'), 0)
         state = vm.handle(guest, 'NSWindow')
         state.update(frame=(15, 30, 400, 300))
+        order = list(kit.window_order)
+        self.assertEqual(kit.message(app, 'preventWindowOrdering'), 0)
+        self.assertEqual(list(kit.window_order), order)
         kit.screen = vm.obj('NSScreen', dict(frame=(0, 0, 1024, 768)))
         cg = vm.cg = CoreGraphics(vm)
+        self.assertIn('CGCursorIsVisible', cg.functions)
+        for name, visible in (('CGDisplayHideCursor', 0), ('CGDisplayHideCursor', 0),
+                              ('CGDisplayShowCursor', 0), ('CGDisplayShowCursor', 1),
+                              ('CGDisplayShowCursor', 1)):
+            self.assertEqual(cg.call(name, 1, *([0]*7)), 0)
+            self.assertEqual(cg.call('CGCursorIsVisible', *([0]*8)), visible)
         preview = vm.extension.drawable_preview = DrawablePreview(vm, {}, [])
         events = deque([('mouseMoved:', 200, 100), ('mouseDown:', 220, 120),
                         ('mouseDragged:', 208, 136), ('mouseUp:', 204, 134),
@@ -840,6 +898,7 @@ class AppLaunchTests(unittest.TestCase):
         self.assertEqual(cg.cursor, (115., 488.))
         down = poll()
         self.assertEqual(get(down)['type'], 1)
+        self.assertEqual(kit.message(guest, 'mouseDown:', down), 0)
         kit.message(down, 'pressure')
         self.assertEqual(kit._float(), 1.)
         kit.message(down, 'tilt')

@@ -249,6 +249,11 @@ class ObjCRegistry:
             require(record.name == meta.name, 'Objective-C metaclass mismatch')
             self._publish(record)
             self._publish(meta)
+        # Categories can precede their target class in the same image or
+        # attach to an imported class. Link them after all classes exist
+        # and before publishing the immutable selector table.
+        for _, address in self._pointers('__objc_catlist'):
+            self._attach_category(address)
         # An ivar-free subclass can have zero compiled size when its
         # superclass's layout was opaque to Clang. Resolve forward references
         # after publishing all classes and fill each chain only once.
@@ -277,6 +282,31 @@ class ObjCRegistry:
         self.registered = True
         return self
 
+    def _attach_category(self, address):
+        require(address and address % 8 == 0, 'invalid Objective-C category')
+        name, cls, instance, static, protocols = self._unpack(address, '5Q')
+        require(name and self.vm.text(name), 'missing category name')
+        if not cls or cls in getattr(self.vm, 'unresolved', {}):
+            return  # Weak or unavailable class. There is no receiver to extend.
+        record = self.records.get(cls)
+        require(record and not record.is_meta, 'invalid category target')
+        meta = self.records.get(record.isa)
+        require(meta and meta.is_meta, 'invalid category metaclass')
+        methods = self._read_methods(instance) if instance else {}
+        class_methods = self._read_methods(static) if static else {}
+        adopted = self._protocols(protocols) if protocols else ()
+        # Later categories shadow earlier definitions. Leave the superclass
+        # and instance layout untouched, including on host bridge classes.
+        record.methods.update(methods)
+        meta.methods.update(class_methods)
+        record.protocols = tuple(dict.fromkeys(record.protocols + adopted))
+        self._implementations.clear()
+
+    def _protocols(self, protocols):
+        count = self._ptr(protocols)
+        require(count <= 65536, 'invalid protocol count')
+        return tuple(self._ptr(protocols + 8 + i*8) for i in range(count))
+
     def _read_class(self, address, is_meta):
         require(address and address % 8 == 0, 'invalid class record')
         isa, superclass, _, _, bits = self._unpack(address, '5Q')
@@ -289,9 +319,7 @@ class ObjCRegistry:
         if methods:
             record.methods = self._read_methods(methods)
         if protocols:
-            count = self._ptr(protocols)
-            require(count <= 65536, 'invalid protocol count')
-            record.protocols = tuple(self._ptr(protocols + 8 + i*8) for i in range(count))
+            record.protocols = self._protocols(protocols)
         if ivars:
             stride, count = self._unpack(ivars, 'II')
             require(32 <= stride <= 1024 and count <= 65536, 'invalid ivar list')

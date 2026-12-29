@@ -25,7 +25,7 @@ class CoreGraphics:
                            'CGEventSourceCreate', 'CGEventSourceSetLocalEventsSuppressionInterval',
                            'CGEventSourceKeyState', 'CGEventSourceButtonState', 'CGEventSourceFlagsState',
                            'CGEventCreate', 'CGEventCreateMouseEvent', 'CGEventGetLocation', 'CGWarpMouseCursorPosition', 'CGDisplayMoveCursorToPoint',
-                           'CGDisplayBounds', 'CGDisplayScreenSize', 'CGDisplayHideCursor', 'CGDisplayShowCursor',
+                           'CGDisplayBounds', 'CGDisplayScreenSize', 'CGDisplayHideCursor', 'CGDisplayShowCursor', 'CGCursorIsVisible',
                            'CGDirectDisplayCopyCurrentMetalDevice', 'CGGetActiveDisplayList', 'CGDisplayIsBuiltin', 'CGDisplayIOServicePort',
                            'CGDisplayCopyDisplayMode', 'CGDisplayCopyAllDisplayModes', 'CGDisplayModeRelease',
                            'CGDisplayModeGetWidth', 'CGDisplayModeGetHeight', 'CGDisplayModeGetPixelWidth',
@@ -112,6 +112,8 @@ class CoreGraphics:
             self.cursor = tuple(struct.unpack('<d', struct.pack('<Q', vm.uc.reg_read(D0+i)))[0] for i in range(2))
             self.cursor_moved = True
             return 0
+        if name == 'CGCursorIsVisible':
+            return int(vm.kit.cursor_hides == 0)
         if name in ('CGDisplayHideCursor', 'CGDisplayShowCursor'):
             vm.kit.cursor_hides = max(0, vm.kit.cursor_hides + (1 if name == 'CGDisplayHideCursor' else -1))
             return 0

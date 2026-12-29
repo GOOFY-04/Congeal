@@ -858,6 +858,12 @@ The ARM64 bridge and [C++ SDK](SDK.md#raster-state-and-depth-tests) share a comm
 
 The ARM64 `TURaster` case in [guest_compute.m](../tests/guest_compute.m) and the [Windows C++ test](../tests/raster.cpp) share [MSL, draw inputs and pixel checks](../tests/raster_shared.h). One submission draws 14 triangles across eight tiles. The test checks all 32,768 pixels, tolerating one quantization step in a fractional blend and a bounded range of edge pixels for lines. It rejects a filled triangle in the line tile. Four tiles include a second draw that must fail clipping, depth or stencil tests. The test also mutates descriptors and releases resources before commit. It checks the final image and resource lifetime. It does not isolate the cost or minimum ordering of the barriers.
 
+### Objective-C categories and local events
+
+The loader links instance methods, class methods and adopted protocols in `__objc_catlist` after class registration. A category may extend a bridged AppKit class. Guest code takes precedence when it defines a selector. Category loading does not run `+load` or add missing frameworks.
+
+The AppKit event loop supports local NSEvent handlers for its own keyboard and pointer events. A handler can pass the event on, return a replacement, or return nil to stop delivery. Handlers run as guest blocks before responder dispatch. The bridge never installs a system-wide input monitor. `CGCursorIsVisible` reports the guest's nested cursor hide count.
+
 ### Single-view AppKit applications
 
 Use `--mtk-frames N` to drive an offscreen application for 1 to 10,000 presentations. This mode expects the main executable to reach `NSApplication.run`, call its launch delegate and expose one visible window with an active MTKView as its content view. The launcher resolves the view through its Objective-C superclass chain. It invokes the guest's resize callback when available and calls `drawInMTKView:` with an autorelease pool on the main guest thread. The process deadline applies throughout.

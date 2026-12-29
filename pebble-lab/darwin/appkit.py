@@ -109,6 +109,7 @@ class AppKit:
         self.run_callback = None
         self.launch_notification = 0
         self.cursor_hides = 0
+        self.event_monitors = {}
         self.env = {}
         self.stubs = {'_NSApp': vm.bytes(bytes(8))}
         self._owners = {}
@@ -358,7 +359,7 @@ class AppKit:
         d.update(title=self.string(title), action=action, keyEquivalent=self.string(key))
         return p
 
-    def _class(self, p, name, op, a=0):
+    def _class(self, p, name, op, a=0, b=0):
         if name == 'NSWindow' and op == 'windowNumberAtPoint:belowWindowWithWindowNumber:':
             x, y = self._doubles(2)
             below = not a
@@ -381,12 +382,21 @@ class AppKit:
             return 0  # This window bridge has no automatic tabs.
         if name == 'NSInputManager' and op == 'currentInputManager':
             return 0  # No active legacy input method or marked text.
-        if name == 'NSEvent' and op in ('addGlobalMonitorForEventsMatchingMask:handler:',
-                                         'addLocalMonitorForEventsMatchingMask:handler:'):
-            # No monitor service. In particular a global monitor must never
-            # observe input to another Windows application.
-            return 0
-        if name == 'NSEvent' and op == 'removeMonitor:' and not a:
+        if name == 'NSEvent' and op == 'addGlobalMonitorForEventsMatchingMask:handler:':
+            return 0  # Never observe input to another Windows application.
+        if name == 'NSEvent' and op == 'addLocalMonitorForEventsMatchingMask:handler:':
+            require(b, 'missing local event handler')
+            def install(block):
+                token = self.vm.obj('NSEventMonitor')
+                self.event_monitors[token] = (a, block)
+                return token
+            return self.vm.callbacks.copy_then(b, install)
+        if name == 'NSEvent' and op == 'removeMonitor:':
+            if a:
+                entry = self.event_monitors.pop(a, None)
+                require(entry, 'unknown local event monitor')
+                self.vm.callbacks.discard_handlers([entry[1]])
+                self.vm.ref(a, -1)
             return 0
         if name == 'NSEvent' and op == 'setMouseCoalescingEnabled:':
             self.mouse_coalescing = bool(a)
@@ -792,7 +802,7 @@ class AppKit:
             if name == 'GCController' and op == 'setShouldMonitorBackgroundEvents:':
                 self.background_controllers = bool(a)
                 return 0
-            return self._class(p, name, op, a)
+            return self._class(p, name, op, a, b)
         if v is None:
             self._initialize(p,kind)
             v = self.vm.objects[p][1]
@@ -860,6 +870,10 @@ class AppKit:
                 else:
                     state['menuItem'] = (self.string(b) if b else '', bool(c))
                 return 0  # Keep guest menu metadata, no host menu is installed.
+            if op == 'preventWindowOrdering':
+                # Delivery never implicitly raises a guest window on mouseDown.
+                # Explicit orderFront: and makeKeyAndOrderFront: still apply.
+                return 0
             if op == 'orderedWindows':
                 handles = [self.vm.ref(x, 1) for x in self.window_order
                            if x in self.vm.objects and self.vm.objects[x][1].get('visible')]
@@ -1610,6 +1624,14 @@ class AppKit:
                 return self._return_doubles(*self._doubles(2))
         if kind in ('NSView', 'NSWindow', 'NSApplication', 'NSMenu', 'NSMenuItem') and op == 'isEqual:':
             return int(a == p)
+        if kind in ('NSView', 'NSWindow') and op in (
+                'mouseMoved:', 'mouseDown:', 'mouseUp:', 'mouseDragged:', 'rightMouseDown:',
+                'rightMouseUp:', 'rightMouseDragged:', 'otherMouseDown:', 'otherMouseUp:',
+                'otherMouseDragged:', 'scrollWheel:', 'flagsChanged:'):
+            # A content view may pass the same event up to its owning window.
+            # Dispatch has already tried guest implementations on that receiver.
+            self.vm.handle(a, 'NSEvent')
+            return 0
         if kind in ('NSView', 'NSWindow') and op == 'inLiveResize':
             return 0
         if kind in ('NSView', 'NSWindow') and op in ('registerForDraggedTypes:', 'unregisterDraggedTypes'):
@@ -1846,11 +1868,6 @@ class AppKit:
                 return 0
             # A guest override may call super after handling an event. This
             # bridge has a single content view and no further pointer target.
-            if op in ('mouseMoved:', 'mouseDown:', 'mouseUp:', 'mouseDragged:', 'rightMouseDown:',
-                      'rightMouseUp:', 'rightMouseDragged:', 'otherMouseDown:', 'otherMouseUp:',
-                      'otherMouseDragged:', 'scrollWheel:', 'flagsChanged:'):
-                self.vm.handle(a, 'NSEvent')
-                return 0
             if op in ('convertPoint:fromView:', 'convertPoint:toView:',
                       'convertRect:fromView:', 'convertRect:toView:'):
                 # Axis-aligned, unflipped content views use window coordinates.

@@ -128,6 +128,36 @@ def key_event(vm, window, down, code, text, flags):
 
 
 def dispatch_event(vm, event):
+    """Run application-local filters before sending an event to a responder."""
+    monitors = getattr(vm.kit, 'event_monitors', None)
+    if not monitors:
+        return _respond(vm, event)
+    # Snapshot the order, skip monitors removed during delivery and let the
+    # active callback finish even if it removes itself. All blocks and return
+    # PCs stay inside the ARM64 emulator, including across thread switches.
+    remaining = iter(tuple(monitors.items()))
+
+    def advance(ptr):
+        if not ptr:
+            return 0
+        kind = vm.handle(ptr, 'NSEvent')['type']
+        require(0 <= kind < 64, 'invalid monitored event type')
+        for token, entry in remaining:
+            if monitors.get(token) is not entry or not entry[0] & (1 << kind):
+                continue
+            block, status = vm.callbacks.copy_block(entry[1])
+            require(status == 0, 'expected retained event handler')
+            pc = vm.abi.get(block+16)
+            def delivered():
+                result = vm.uc.reg_read(X0)
+                vm.callbacks.discard_handlers([block])
+                return advance(result)
+            return run_sources.invoke(vm, pc, (block, ptr), delivered)
+        return _respond(vm, ptr)
+    return advance(event)
+
+
+def _respond(vm, event):
     from mtk_frames import EVENT_TYPE
     data = vm.handle(event, 'NSEvent')
     window = data['window']

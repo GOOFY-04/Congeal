@@ -556,6 +556,47 @@ class SelectorTests(unittest.TestCase):
             self.assertEqual(registry.records[registry.cls(name)].instance_size, 16)
         self.assertTrue(registry.inherits('Leaf', 'Base'))
 
+    def test_categories_link_instance_and_class_methods_after_registration(self):
+        vm, r = self.vm, self.vm.objc
+        cls = r.cls('NSThread')
+        obj = vm.obj('NSThread', {})
+        self.assertFalse(r.resolve(obj, 'run'))
+        r._pack(RIGHT + 128, '3Q', RIGHT+160, RIGHT+216, RIGHT+272)
+        vm.image.sections['__DATA_CONST', '__objc_catlist'] = (RIGHT + 128, 24)
+        r._pack(RIGHT + 160, '5Q', LEFT, cls, RIGHT+384, RIGHT+416, RIGHT+512)
+        r._pack(RIGHT + 216, '5Q', LEFT, cls, RIGHT+448, 0, RIGHT+512)
+        r._pack(RIGHT + 272, '5Q', LEFT, 0, 0, 0, 0)  # absent weak import
+        r._pack(RIGHT + 384, 'II3Q', 24, 1, LEFT, LEFT, LEFT)
+        r._pack(RIGHT + 416, 'II3Q', 24, 1, LEFT+4, LEFT, LEFT+4)
+        base = RIGHT + 456
+        r._pack(RIGHT + 448, 'II3i', 0x8000000c, 1, RIGHT+64-base, LEFT-(base+4), LEFT+8-(base+8))
+        r._pack(RIGHT + 512, '2Q', 1, RIGHT + 600)
+        r.protocols[RIGHT+600] = 'Example'
+        r._pack(RIGHT + 616, 'Q', 0)
+        r.register()
+        self.assertEqual(r.resolve(cls, 'limit'), LEFT+4)
+        self.assertEqual(r.resolve(obj, 'run'), LEFT+8)
+        self.assertEqual(r.resolve(cls, 'run'), 0)
+        self.assertEqual(r.resolve(obj, 'limit'), 0)
+        self.assertEqual(r.lookup(r.cls('NSObject'), 'run'), 0)
+        self.assertTrue(r.conforms(cls, 'Example'))
+        self.assertEqual(r.records[cls].protocols, (RIGHT+600,))
+        self.assertIs(r.register(), r)
+
+    def test_category_rejects_unknown_class_metaclass_and_invalid_code(self):
+        r = self.vm.objc
+        cls = r.cls('NSThread')
+        for target in (RIGHT, r.records[cls].isa):
+            r._pack(RIGHT+128, '5Q', LEFT, target, 0, 0, 0)
+            with self.assertRaisesRegex(ValueError, 'invalid category target'):
+                r._attach_category(RIGHT+128)
+        r._pack(RIGHT+128, '5Q', LEFT, cls, RIGHT+256, RIGHT+288, 0)
+        r._pack(RIGHT+256, 'II3Q', 24, 1, LEFT, LEFT, LEFT)
+        r._pack(RIGHT+288, 'II3Q', 24, 1, LEFT, LEFT, RIGHT)
+        with self.assertRaisesRegex(ValueError, 'invalid method IMP'):
+            r._attach_category(RIGHT+128)
+        self.assertFalse(r.resolve(self.vm.obj('NSThread', {}), 'run'))
+
     def test_zero_size_is_only_for_ivar_free_subclasses(self):
         r = self.vm.objc
         parent = r.cls('NSObject')
