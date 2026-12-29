@@ -1,0 +1,265 @@
+"""Local JSON-lines worker for the Congeal desktop launcher. No shell commands."""
+import argparse
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT/'pebble-lab/darwin'), str(ROOT/'tools')]
+from app_archive import check, extract_app  # noqa: E402
+from bundle import Program  # noqa: E402
+from image import arm_executable  # noqa: E402
+import runner  # noqa: E402
+
+STORE = ROOT/'target/desktop'
+ENGINE = ROOT/'target/guest-engine/vectors'
+DLL = ROOT/'dist/Congeal/runtime/reverse_molten.dll'
+PROFILES = ('metal', 'metalkit', 'unity-mono', 'unity-il2cpp', 'godot', 'blender',
+            'gravitymark', 'unreal', 'headless')
+BLENDER_MODULES = """
+math _opcode _typing _random _sha512 _bisect _heapq _json _struct _datetime binascii zlib _csv
+_socket select array _posixsubprocess _bz2 _lzma _pickle _contextvars
+_md5 _sha1 _sha256 _sha3 _blake2 _scproxy
+""".split()
+
+
+def emit(event, **data):
+    print(json.dumps(dict(event=event, **data), ensure_ascii=True, allow_nan=False),
+          file=sys.__stdout__, flush=True)
+
+
+def label(value):
+    if not isinstance(value, str):
+        return ''
+    return ''.join(c for c in value if c.isprintable())[:120].strip()
+
+
+def identify(app):
+    check(app.suffix.lower() == '.app' and app.is_dir(), 'choose-app')
+    prog = Program.open(app, discover=True)
+    stem = prog.bundle + '/Contents/'
+    paths = {p[len(stem):]: f for p, f in prog.files.items()}
+    candidates = sorted(p for p, f in paths.items() if p.startswith('MacOS/') and
+                        f.suffix.lower() not in ('.dylib', '.so', '.bundle') and arm_executable(f))
+    if not candidates:
+        candidates = prog.candidates()
+    check(candidates, 'no-arm64')
+    check(len(candidates) <= 256, 'too-many-entries')
+    entry = prog.entry[len(stem):]
+    info = prog.info
+    identifier = info.get('CFBundleIdentifier')
+    profile = 'metal'
+    if identifier == 'com.tellusim.GravityMark' and 'MacOS/GravityMark' in candidates:
+        entry, profile = 'MacOS/GravityMark', 'gravitymark'
+    elif 'Frameworks/UnityPlayer.dylib' in paths:
+        profile = 'unity-il2cpp' if 'Frameworks/GameAssembly.dylib' in paths else 'unity-mono'
+    elif any(p.startswith('UE/') for p in paths):
+        profile = 'unreal'
+    elif identifier == 'org.blenderfoundation.blender':
+        profile = 'blender'
+    elif any(p.startswith('Resources/') and p.endswith('.pck') for p in paths):
+        profile = 'godot'
+    elif identifier == 'com.briangao.pebble':
+        profile = 'metalkit'
+    if entry not in candidates:
+        entry = candidates[0] if len(candidates) == 1 else ''
+    return dict(name=label(info.get('CFBundleDisplayName')) or label(info.get('CFBundleName'))
+                or label(app.stem), version=label(info.get('CFBundleShortVersionString')),
+                entry=entry, candidates=candidates, profile=profile, path=str(app), files=len(paths))
+
+
+def import_zip(path, store=STORE):
+    check(path.is_file() and path.suffix.lower() == '.zip', 'choose-app')
+    check(0 < path.stat().st_size <= 12 << 30, 'archive-size')
+    with path.open('rb') as source:
+        digest = hashlib.file_digest(source, 'sha256').hexdigest()
+        folder = store/'imports'/digest
+        check(folder.resolve().is_relative_to(store.resolve()), 'invalid-cache')
+        if folder.is_dir():
+            cached = list(folder.glob('*.app'))
+            if cached:
+                check(len(cached) == 1 and cached[0].resolve().parent == folder.resolve(),
+                      'invalid-cache')
+                return cached[0]
+        source.seek(0)
+        return extract_app(source, folder, validate=identify,
+                           progress=lambda n: emit('import', percent=n))
+
+
+def probe(backend, engine):
+    stdin = ['--backend', str(backend)]
+    with contextlib.redirect_stdout(io.StringIO()) as data:
+        runner.main(['doctor', *stdin, '--engine', str(engine)])
+    result = json.loads(data.getvalue())
+    adapters = []
+    if result['vulkan']['ready']:
+        with contextlib.redirect_stdout(io.StringIO()) as devices:
+            runner.main(['devices', *stdin])
+        for row in devices.getvalue().splitlines():
+            index, name = row.split(' ', 1)
+            adapters.append(dict(index=int(index), name=label(name)))
+    result['adapters'] = adapters
+    emit('doctor', **result)
+    return 0 if result['ready'] else 1
+
+
+def launch_args(app, entry, profile, *, windows, store, frames=0):
+    """Construct argument vectors from a closed set of profiles, never bundle text."""
+    check(profile in PROFILES, 'unknown-profile')
+    flags = ['--entry', entry, '--guest-macos', '13.0' if profile in ('gravitymark', 'metalkit') else '14.0']
+    guest = []
+    if profile == 'metalkit':
+        flags += ['--mtk-frames', str(frames or 10000), '--mtk-window', '--no-libcxx']
+    elif profile != 'headless':
+        flags += ['--swapchain']
+        if frames:
+            flags += ['--stop-after-present', str(frames)]
+    if profile.startswith('unity-'):
+        flags += ['--guest-cpus', '2', '--experimental-family', '2002']
+        if profile == 'unity-il2cpp':
+            flags += ['--preload-dylib', 'Frameworks/GameAssembly.dylib', '--map-mib', '6144']
+        else:
+            flags += ['--guest-jit', '--relaxed-debug-groups', '--texture-handles', '4096',
+                      '--buffer-handles', '8192']
+            for lib in ('libmonobdwgc-2.0.dylib', 'libmono-native.dylib', 'libMonoPosixHelper.dylib'):
+                if (app/'Contents/Frameworks'/lib).is_file():
+                    flags += ['--preload-dylib', 'Frameworks/'+lib]
+        for font in ('msyh.ttc', 'arial.ttf', 'arialbd.ttf'):
+            path = windows/'Fonts'/font
+            if path.is_file():
+                flags += ['--font', str(path)]
+        guest = ['-force-metal', '-screen-width', '960', '-screen-height', '540',
+                 '-screen-fullscreen', '0', '-logFile', '-']
+    elif profile == 'unreal':
+        flags += ['--guest-cpus', '2', '--experimental-family', '7', '--reserve-gib', '128', '--metal-heap-mib', '3072']
+        guest = ['-windowed', '-ResX=960', '-ResY=540', '-NoSplash', '-NoSound', '-unattended', '-stdout']
+    elif profile == 'blender':
+        flags += ['--guest-cpus', '2', '--experimental-family', '2002']
+        for mod in BLENDER_MODULES:
+            path = 'Resources/4.5/python/lib/python3.11/lib-dynload/'+mod+'.cpython-311-darwin.so'
+            if (app/'Contents'/path).is_file():
+                flags += ['--preload-module', path]
+        guest = ['--factory-startup', '-noaudio', '--disable-autoexec', '--gpu-backend', 'metal',
+                 '--window-geometry', '10', '10', '640', '480',
+                 '--python-expr', 'import bpy; bpy.context.preferences.view.show_splash=False']
+    elif profile == 'godot':
+        flags += ['--experimental-family', '4', '--godot-shader-cache', str(store/'variants'),
+                  '--buffer-mib', '4096', '--buffer-handles', '16384', '--texture-handles', '16384']
+        rtc = 'Frameworks/libwebrtc_native.macos.template_release.universal.framework'
+        if (app/'Contents'/rtc).is_dir():
+            flags += ['--preload-framework', rtc]
+        guest = ['--rendering-driver', 'metal', '--rendering-method', 'mobile', '--audio-driver',
+                 'Dummy', '--disable-crash-handler', '--single-threaded-scene',
+                 '--accessibility-driver', 'dummy', '--render-thread', 'safe']
+    elif profile == 'gravitymark':
+        flags += ['--no-libcxx', '--msl23', '--buffer-mib', '5120', '--texture-handles', '16384']
+        guest = ('-metal -width 1920 -height 1080 -asteroids 1000000 -fullscreen 0 -temporal 1 '
+                 '-vsync 0 -raster 0 -meshlet 0 -raytracing 0 -nosensors 1 -sensors 0 '
+                 '-benchmark 1 -count 1 -close 1 -status 1 -times /tmp/gravitymark-times.txt').split()
+    return [*flags, str(app), '--', *guest]
+
+
+def execute(opts, metadata):
+    profile = opts.profile or metadata['profile']
+    entry = opts.entry or metadata['entry']
+    check(entry in metadata['candidates'], 'choose-entry')
+    check(0 <= opts.frames <= 10000, 'invalid-frame-count')
+    check(not opts.gpu or (opts.gpu.isdecimal() and int(opts.gpu) < 16), 'invalid-adapter')
+    app = Path(metadata['path'])
+    report = STORE/'reports'/(time.strftime('%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:12]+'.json')
+    report.parent.mkdir(parents=True, exist_ok=True)
+    for env, folder in [('RM_METALLIB_CACHE', 'geekbench/cache'), ('RM_PIPELINE_CACHE', 'gravitymark/pipeline-cache')]:
+        cache = ROOT/'target'/folder
+        cache.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault(env, str(cache))
+    flags = launch_args(app, entry, profile, windows=Path(os.environ['SystemRoot']),
+                        store=STORE, frames=opts.frames)
+    args = ['run', '--backend', str(opts.backend), '--engine', str(opts.engine), '--gpu', opts.gpu,
+            '--high-qos', '--prefer-performance-cores', '--progress', '1', '--timeout', '7200',
+            '--quiet', '--report', str(report)]
+    if opts.workers > 1:
+        args += ['--parallel-workers', str(opts.workers)]
+    from host_tools import helper_status
+    if helper_status('guest_gate') in ('cached', 'build-on-demand'):
+        args.append('--native-imports')
+    # Peek at the private parent pipe without starting a blocking CRT read.
+    # The launcher owns this input and the guest receives no stdin.
+    if opts.control:
+        import ctypes as ct
+        import msvcrt
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+        peek = ct.WinDLL('kernel32', use_last_error=True).PeekNamedPipe
+        peek.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_uint32, ct.c_void_p,
+                         ct.POINTER(ct.c_uint32), ct.c_void_p]
+        peek.restype = ct.c_int
+
+    def progress(data):
+        if opts.control:
+            pending = ct.c_uint32()
+            if not peek(handle, None, 0, None, ct.byref(pending), None) or pending.value:
+                return False
+        emit('progress', **data)
+        return True
+
+    emit('starting', profile=profile, report=str(report))
+    with open(os.devnull, 'w') as sink, contextlib.redirect_stdout(sink):
+        code = runner.main([*args, *flags], on_progress=progress)
+    if not report.exists():
+        emit('error', code='launch-failed')
+        return code or 1
+    data = json.loads(report.read_text(encoding='utf-8'))
+    first = next(iter(data.get('processes', [])), {})
+    summary = {k: first.get(k, 0) for k in ('draws', 'dispatches', 'presents', 'submissions')}
+    summary['frames'] = max(summary['presents'], first.get('viewCapture', {}).get('frames', 0))
+    summary['swapchain'] = first.get('swapchain', {}).get('frames', 0)
+    stop = data.get('stop') or {}
+    emit('finished', **summary, status=data.get('status', 'unknown'), exitCode=code,
+         operation=stop.get('operation', ''), kind=stop.get('kind', ''), report=str(report))
+    return code
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument('action', choices=['doctor', 'inspect', 'run'])
+    p.add_argument('app', nargs='?', type=Path)
+    p.add_argument('--backend', type=Path, default=DLL if DLL.exists() else runner.BACKEND)
+    p.add_argument('--engine', type=Path, default=ENGINE)
+    p.add_argument('--gpu', default='')
+    p.add_argument('--entry')
+    p.add_argument('--profile', choices=PROFILES)
+    p.add_argument('--workers', type=int, default=1, choices=(1, 2, 4))
+    p.add_argument('--frames', type=int, default=0)
+    p.add_argument('--control', action='store_true')
+    opts = p.parse_args(argv)
+    try:
+        if opts.action == 'doctor':
+            return probe(opts.backend, opts.engine)
+        check(opts.app is not None, 'choose-app')
+        path = opts.app.resolve(strict=True)
+        if opts.action == 'inspect' and path.suffix.lower() == '.zip':
+            path = import_zip(path)
+        result = identify(path)
+        if opts.action == 'inspect':
+            emit('bundle', **result)
+            return 0
+        return execute(opts, result)
+    except Exception as error:
+        known = {'choose-app', 'no-arm64', 'too-many-entries', 'choose-entry', 'invalid-adapter',
+                 'invalid-frame-count', 'invalid-cache', 'archive-size', 'insufficient space for app',
+                 'choose an archive containing one application', 'expanded bundle exceeds import budget'}
+        message = str(error)
+        emit('error', code=message if message in known else
+             'missing-file' if isinstance(error, FileNotFoundError) else
+             'invalid-archive' if opts.app and opts.app.suffix.lower() == '.zip' else
+             'invalid-app' if opts.action == 'inspect' else 'launch-failed')
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

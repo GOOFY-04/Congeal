@@ -1,0 +1,60 @@
+# Congeal for Windows
+
+The desktop preview launches trusted macOS ARM64 applications on Windows x64. A separate Windows process loads each guest. The [ARM64 engine](ARM64-Parallel.md) executes its code and the Metal bridge sends supported commands to the selected Vulkan GPU. The launcher can inspect an application even if a GPU is unavailable.
+
+**Only run software you trust.** This is an experimental runtime with no security sandbox. A recognized app type does not guarantee compatibility. No game, model, macOS installation or Apple development tools are distributed here.
+
+## Open an app
+
+1. Start `dist/Congeal/Congeal.exe` in a prepared checkout. Use **English** or **简体中文** to switch languages.
+2. Drag in an expanded `.app` folder or a ZIP with one top-level application. The folder and ZIP buttons do the same thing. A file argument opens the inspection page. Nothing launches during inspection.
+3. Review the ARM64 executable, profile and Vulkan GPU. If the app starts through a script, select a binary entry. Congeal never runs the script. Intel-only executables are unsupported.
+4. Select **Launch**. Initial translation and shader compilation can take minutes. The status line shows guest threads, completed frames, draws and compute dispatches. Guest threads can run cooperatively even on a machine with many cores.
+5. Close the guest window or select **Stop** to interrupt at a runtime checkpoint. A force stop becomes available after eight seconds. An interrupted application can lose unsaved work. A forced stop may leave no report.
+
+**View report** opens the local JSON in a read-only viewer. A blocked guest is distinct from a closed window, a frame limit and a successful guest exit. The launcher is for interactive previews. It does not automatically save or export guest files. Use the [CLI](Launcher.md) for explicit save handling, custom arguments, model inputs, headless output and longer runs.
+
+## Profiles
+
+| Profile | Behavior |
+| --- | --- |
+| Metal window | Application-controlled loop with a native Vulkan swapchain. |
+| MetalKit | One MTKView, up to 10,000 frames. Used for Pebble. |
+| Unity Mono | Enables guest JIT and preloads the bundle's Mono runtime. |
+| Unity IL2CPP | Loads the native GameAssembly library. No guest JIT. |
+| Godot | Mobile renderer with the Metal driver and dummy audio. |
+| Blender 4.5 | Factory scene with automatic script execution disabled. No project file is opened. |
+| GravityMark | Metal, 1920 × 1080, TAA, one million asteroids. Uses an MSL 2.3 ceiling. Use the benchmark harness for score validation. |
+| Unreal Engine 5 | Experimental Apple 7 selection and sparse address reservations. See [current limitations](Game-Engines.md). |
+| No window | Runs a guest without presenting a surface. Console text is suppressed. |
+
+The Unity presets make available only the selected Windows fonts (Arial, Arial Bold and Microsoft YaHei, when present) as read-only inputs. The default scheduler is cooperative. The optional two- and four-worker modes can be slower when guest threads mostly enter host services or touch the same memory. They do not increase guest CPU count automatically.
+
+## Build and install locally
+
+Complete the [CLI setup](Launcher.md#setup) including guest C++ support, the vector engine for a compatible x86-64-v3 CPU, and Apple's Windows Metal compiler for runtime shaders. Use the x64 .NET 8 SDK to build the WPF app and the .NET 8 Desktop Runtime to run it. The application remains inside the checkout. Copying the EXE alone omits the worker, runtime and dependencies.
+
+```powershell
+.\tools\build-guest-engine.ps1 -Vectors
+.\tools\build-desktop.ps1 -BuildBackend
+.\dist\Congeal\Congeal.exe
+```
+
+If the backend is already built with the multi-draw and grid-2d features, pass `-BackendDir target/release` instead of `-BuildBackend`. Both the DLL and its stage helper are copied and checked. Set `CONGEAL_PYTHON` to the absolute path of the desired Python executable to override interpreter discovery. The worker runs in isolated mode and looks for Unicorn in `pebble-lab/build/deps` or the interpreter's installed packages.
+
+## Local data
+
+* Recent paths stay in the user's local application data under `Congeal/recent.json`. **Clear** removes this list only.
+* Imported bundles stay in `target/desktop/imports` under a SHA-256 directory. Reimporting an unchanged ZIP reuses the copy. Imports require a single outer app with a regular Info.plist and a compatible executable. The importer rejects ambiguous paths, unsupported links, encrypted files and expanded contents over 12 GiB.
+* Reports stay in `target/desktop/reports`. Imports and reports can be removed while no guest is running. Check reports before sharing them. Neither reports nor application files are uploaded by the launcher.
+
+## Verification
+
+`python -I -B tests/desktop.py` runs the offline importer and profile tests. The optional WPF self-test takes a trusted bundle or ZIP, records only the launcher's own UI under `target/desktop/smoke` and leaves normal history untouched. Without an explicit test option it only checks the selected app. Add `--run` for three frames or `--cancel` for a stop during loading.
+
+```powershell
+.\dist\Congeal\Congeal.exe --selftest .\Pebble.app --run
+.\dist\Congeal\Congeal.exe --selftest .\PAL3_v0.97_macOS_universal.zip --run --en
+```
+
+On the validation machine, the WPF path rendered three frames and nine draws with Pebble 1.0.6. The PAL3 v0.97 ZIP path delivered three swapchain presentations and nine draws. A separate PAL3 stop test produced a cancelled report. SwarmECS presented three frames with six draws. Blender 4.5.18 presented three frames with 391 draws and 19 dispatches. These are short end-to-end checks. See the [independent IL2CPP test](Game-Engines.md) for input and frame-content validation.

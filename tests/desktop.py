@@ -1,0 +1,138 @@
+"""Tests for local bundle discovery and import. No GUI, driver or third-party apps required."""
+import io
+from pathlib import Path
+import plistlib
+import stat
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'tools'))
+import app_launch as desk
+from app_archive import extract_app
+
+ARM = struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, 2, 0, 0, 0, 0)
+INTEL = struct.pack('<8I', 0xfeedfacf, 0x1000007, 0, 2, 0, 0, 0, 0)
+
+
+class Desktop(unittest.TestCase):
+    def setUp(self):
+        top = tempfile.TemporaryDirectory()
+        self.addCleanup(top.cleanup)
+        self.root = Path(top.name)
+        self.base = 'Apps/Example.app/Contents/'
+        self.binary = self.base+'MacOS/Example'
+        self.plist = self.base+'Info.plist'
+        self.entries = {self.binary: ARM, self.plist: plistlib.dumps(dict(CFBundleExecutable='Example'))}
+
+    def write(self, items=None):
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, 'w', zipfile.ZIP_DEFLATED) as z:
+            for k, v in (items or self.entries).items():
+                z.writestr(k, v)
+        stream.seek(0)
+        return stream
+
+    def test_import_validated_once_and_cached(self):
+        path = self.root/'An app & two spaces.zip'
+        path.write_bytes(self.write().getvalue())
+        with patch.object(desk, 'emit') as emit:
+            app = desk.import_zip(path, self.root/'data')
+            self.assertEqual(emit.call_args.kwargs['percent'], 100)
+            emit.reset_mock()
+            self.assertEqual(desk.import_zip(path, self.root/'data'), app)
+            emit.assert_not_called()
+        self.assertEqual(desk.identify(app)['entry'], 'MacOS/Example')
+        self.assertEqual(desk.identify(app)['profile'], 'metal')
+        with self.assertRaises(ValueError):
+            extract_app(self.write(), app.parent)
+
+    def test_wrong_slice_cleans_temporary_bundle(self):
+        self.entries[self.binary] = INTEL
+        with self.assertRaisesRegex(ValueError, 'no-arm64'):
+            extract_app(self.write(), self.root, validate=desk.identify)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_malicious_paths_or_device_names(self):
+        for bad in ('../side', 'a/../b', '/absolute', 'file:fork', 'CON.txt', 'x/nul', 'LPT1.',
+                    'space /one', './test', 'a//b', 'a/./b', 'A|name', 'dir/PRN.ext'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                extract_app(self.write({**self.entries, self.base+bad:b'x'}), self.root)
+        # zipfile normalizes backslashes on write under Windows. Exercise
+        # the raw central-directory spelling as received from another OS.
+        data = self.write({**self.entries, self.base+'a+b':b'x'}).getvalue()
+        with self.assertRaises(ValueError):
+            extract_app(io.BytesIO(data.replace(b'a+b', b'a\\b')), self.root)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_case_alias_or_directory_collision(self):
+        for name in ('MacOS/example', 'macos/Other', 'MacOS', 'MacOS/Example/nested'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                extract_app(self.write({**self.entries, self.base+name:b'x'}), self.root)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_only_sibling_file_alias(self):
+        link = zipfile.ZipInfo(self.base+'MacOS/alias')
+        link.create_system = 3
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        for bad in (b'../Info.plist', b'Missing', b'alias', b'/x'):
+            with self.assertRaises(ValueError):
+                extract_app(self.write({**self.entries, link:bad}), self.root)
+        app = extract_app(self.write({**self.entries, link:b'Example'}), self.root)
+        alias = app/'Contents/MacOS/alias'
+        self.assertFalse(alias.is_symlink())
+        self.assertEqual(alias.read_bytes(), ARM)
+
+    def test_size_limit_and_ambiguous_apps(self):
+        with self.assertRaises(ValueError):
+            extract_app(self.write(), self.root, budget=16)
+        with self.assertRaises(ValueError):
+            extract_app(self.write({**self.entries, 'App2.app/Contents/Info.plist':b'x'}), self.root)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_wrapper_not_run_and_multiple_choices(self):
+        app = extract_app(self.write({**self.entries, self.binary:b'#!/bin/sh\nexit 1\n',
+            self.base+'MacOS/a': ARM, self.base+'MacOS/b':ARM}), self.root)
+        meta = desk.identify(app)
+        self.assertEqual(meta['candidates'], ['MacOS/a', 'MacOS/b'])
+        self.assertEqual(meta['entry'], '')
+
+    def test_suggested_profiles(self):
+        for i, (profile, entries) in enumerate({
+                'unity-il2cpp':['Frameworks/UnityPlayer.dylib', 'Frameworks/GameAssembly.dylib'],
+                'unity-mono':['Frameworks/UnityPlayer.dylib'],
+                'unreal':['UE/Engine/content'], 'godot':['Resources/main.pck']}.items()):
+            data = {**self.entries, **{self.base+k:b'x' for k in entries}}
+            app = extract_app(self.write(data), self.root/str(i))
+            self.assertEqual(desk.identify(app)['profile'], profile)
+
+    def test_profiles_parse_no_implicit_external_mounts(self):
+        app = extract_app(self.write(), self.root)
+        import runner
+        for profile in desk.PROFILES:
+            flags = desk.launch_args(app, 'MacOS/Example', profile, windows=self.root,
+                                     store=self.root, frames=3)
+            opts = runner.parser().parse_args(['run', *flags[:flags.index('--')]])
+            self.assertEqual(opts.program, app)
+            self.assertEqual(opts.entry, 'MacOS/Example')
+            self.assertEqual(opts.guest_jit, profile == 'unity-mono')
+            self.assertEqual(opts.swapchain, profile not in ('headless', 'metalkit'))
+            self.assertEqual(opts.mtk_window, profile == 'metalkit')
+            self.assertNotIn('--input', flags)
+            self.assertNotIn('--export-data', flags)
+
+    def test_zip_is_never_an_execution_argument(self):
+        app = self.root/'game.zip'
+        app.write_bytes(self.write().getvalue())
+        with patch.object(desk.runner, 'main') as runner, patch.object(desk, 'emit'):
+            self.assertTrue(desk.main(['run', str(app)]))
+            runner.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [app])
+
+
+if __name__ == '__main__':
+    unittest.main()

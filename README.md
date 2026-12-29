@@ -4,7 +4,7 @@ Congeal is an experimental **Metal-to-Vulkan compatibility layer for Windows x64
 
 The ARM64 path runs inside a Windows process without a macOS VM or a remote Mac. The [launcher](docs/Launcher.md) accepts ARM64 executables and application bundles. Framework coverage is partial and real-time gameplay remains out of reach.
 
-[Try the SDK](#run-the-studio-example) · [Execution path](#how-it-works) · [Progress](#compatibility-progress) · [ARM64 application tests](docs/Metal-Apps.md) · [Native Metal comparison](docs/Differential.md) · [SDK reference](docs/SDK.md)
+[Windows desktop launcher](docs/Desktop.md) · [Try the SDK](#run-the-studio-example) · [Execution path](#how-it-works) · [Progress](#compatibility-progress) · [ARM64 application tests](docs/Metal-Apps.md) · [Native Metal comparison](docs/Differential.md) · [SDK reference](docs/SDK.md)
 
 ## Demo · Pebble on Windows
 
@@ -127,6 +127,7 @@ Congeal retains the `ReverseMolten` CMake package, library filenames and `rm_*` 
 
 Use trusted inputs only. The runtime executes guest code in the host process and provides no security isolation.
 
+- **Windows desktop** supports local `.app` folders and ZIP import, ARM64 entry selection, Vulkan device selection, live counters and cancellation. The [desktop guide](docs/Desktop.md) includes setup and verified profiles. The EXE needs a prepared checkout.
 - **Command-line applications** use [one launcher](docs/Launcher.md) for bundle discovery, GPU selection, guest arguments and reports. With Python alone, try `.\congeal.cmd inspect "Example.app"`. After [setup](docs/Launcher.md#setup), run `.\congeal.cmd doctor` to check ARM64 execution and GPU selection. For a matching CLI companion, try `.\congeal.cmd run --cli "Example.app" -- --help`.
 - **Pebble** requires the exact tested executable, matching shaders, Windows Swift libraries and Python dependencies. The [build recipe](pebble-lab/ci/pebble.yml) pins the upstream source. A fresh build can produce a different executable hash. Review the [launcher checks](pebble-lab/darwin/launch.py) and [setup notes (中文)](pebble-lab/ARM64.md) before running it.
 - **GravityMark** requires your own copy of the macOS 1.89 application. The [test notes (中文)](GRAVITYMARK.md) explain strict mode, the MSL compatibility option and how to interpret the captured frames.

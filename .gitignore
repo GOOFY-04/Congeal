@@ -1,5 +1,7 @@
 /target/
 /dist/
+/desktop/bin/
+/desktop/obj/
 *.metallib
 *.air
 *.ppm

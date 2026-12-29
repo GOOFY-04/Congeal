@@ -2,6 +2,8 @@
 
 Use `congeal.cmd` from the repository root on Windows x64. It runs trusted macOS ARM64 command-line binaries and selected single-view applications in a Windows process and sends supported Metal work to a local Vulkan GPU. The runtime needs no running Mac or macOS installation. Treat the input as native code. Congeal provides **no security isolation**.
 
+For a windowed interface, see the [desktop launcher](Desktop.md). Its worker uses the same runtime and reports.
+
 ## Setup
 
 Install a Vulkan driver, 64-bit Python 3.12, MinGW-w64 GCC, Git and the Rust GNU toolchain. Runtime MSL compilation uses [Apple Metal Developer Tools for Windows](https://developer.apple.com/metal/tools/). The validation machine used version 1.2. Set `RM_METAL_BIN` to the compiler directory if installed in a different location.
