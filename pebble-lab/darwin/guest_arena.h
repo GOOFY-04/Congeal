@@ -18,12 +18,26 @@ typedef struct Span {
     uint32_t start, units, height;
 } Span;
 
+// Synchronous services publish a small set of protected allocation bases.
+// Borrowing an unrelated range must not disable every free in the arena.
+enum { BORROW_LIMIT = 32 };
 typedef struct {
     uint64_t base, top, end, limit, reused, live, direct, inlined, can_free;
+    uint64_t borrow_count, borrowed[BORROW_LIMIT];
     uint32_t *chunks[MAX_CHUNKS];
     Span *root, *spare;
     uint32_t cached;
 } Arena;
+
+static int can_release(const Arena *a, uint64_t ptr)
+{
+    if (!a->can_free || a->borrow_count > BORROW_LIMIT)
+        return 0;
+    for (uint64_t i = 0; i < a->borrow_count; ++i)
+        if (a->borrowed[i] == ptr)
+            return 0;
+    return 1;
+}
 
 static int height(Span *s) { return s ? (int)s->height : 0; }
 

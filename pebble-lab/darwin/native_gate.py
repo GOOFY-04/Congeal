@@ -979,7 +979,7 @@ class NativeGate:
         system = self.vm.extension
         if self.arena:
             # These dictionaries can only change in synchronous services.
-            self.arena.state.can_free = not system.borrowed and not system.zone_allocations
+            self.arena.protect(system)
         thread = system.threads.current
         if self.ownership is not None:
             # A pool push or pop passes through Python, so we only need to

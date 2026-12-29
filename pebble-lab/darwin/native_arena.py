@@ -8,10 +8,14 @@ from image import require
 P, Q, U = ct.c_void_p, ct.c_uint64, ct.c_uint32
 
 
+BORROW_LIMIT = 32
+
+
 class State(ct.Structure):
     # The remainder of the allocation is private to guest_arena.h.
     _fields_ = [(k, Q) for k in ('base', 'top', 'end', 'limit', 'reused', 'live',
-                                 'direct', 'inlined', 'can_free')]
+                                 'direct', 'inlined', 'can_free', 'borrow_count')]
+    _fields_ += [('borrowed', Q * BORROW_LIMIT)]
 
 
 class Sizes(MutableMapping):
@@ -59,6 +63,24 @@ class Arena:
             raise MemoryError('guest allocator metadata unavailable')
         self._release = weakref.finalize(self, dll.arena_delete, self.ptr)
         self.state = State.from_address(self.ptr)
+        self.protected = ()
+
+    def protect(self, system):
+        # Metal and Dispatch borrow either an entire live allocation by
+        # base address or a subrange of a separate mmap. Mirror the exact
+        # key check of GuestProcess._free. Replace on changed keys even
+        # when the total number of outstanding loans is unchanged.
+        borrowed = system.borrowed
+        if system.zone_allocations or len(borrowed) > BORROW_LIMIT:
+            self.state.can_free = 0
+            return
+        bases = tuple(borrowed)
+        if self.protected != bases:
+            self.state.can_free = 0
+            self.state.borrowed[:len(bases)] = bases
+            self.state.borrow_count = len(bases)
+            self.protected = bases
+        self.state.can_free = 1
 
     def size(self, p):
         return self.lib.arena_size(self.ptr, p)

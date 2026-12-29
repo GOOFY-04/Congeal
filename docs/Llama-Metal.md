@@ -536,3 +536,23 @@ The SIMD32 rates were 5.78 and 5.16 tokens/s. The matrix rates were
 5.16 and 5.43. The difference between the means is smaller than the
 observed variation. These runs establish a working longer decode and
 lower invocation count, with a substantial gap to native Vulkan.
+
+### CPU submission improvements
+
+Each row below is its own four-run ABBA comparison on the RTX 4060 Laptop
+GPU using the same pinned 64-token SIMD32 completion. Values are the means
+of the two runs for each implementation. These are separate experiments,
+so their percentages should not be added.
+
+| Change | Decode before → after (tokens/s) | Guest process before → after | Native Vulkan after (tokens/s) |
+| --- | ---: | ---: | ---: |
+| [Keep compute batches across short format calls](ARM64-Parallel.md#short-integer-and-string-formatting) | 7.64 → 11.78 | 29.51 → 25.98 s | 47.61 |
+| [Checked NSLock and pipeline queries](ARM64-Parallel.md#foundation-locks) | 11.88 → 14.90 | 26.59 → 25.27 s | 47.33 |
+| [Track outstanding borrows by address](ARM64-Parallel.md#allocation-during-compute-encoding) | 14.44 → 23.80 | 25.90 → 23.73 s | 47.21 |
+
+The last four guest rates were 14.20, 23.80, 23.79 and 14.68 tokens/s.
+Mean GPU time changed from 2.33 to 2.27 s. Every run matched the native
+answer byte for byte with 41,472 dispatches and 384 submissions. The two
+optimized runs reached about half of the native decode rate. Process time
+also includes import, graph preparation and teardown. This small prompt
+does not measure sustained chat speed or large-context memory use.

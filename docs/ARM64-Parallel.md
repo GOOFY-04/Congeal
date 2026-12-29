@@ -624,3 +624,20 @@ the four interleaved 64-token runs gave these results.
 All answers matched, with 41,472 dispatches and 384 submissions per run.
 Mean decode throughput rose 54.2% and process time fell 12.0% in this
 comparison. Both include changes in CPU/GPU timing.
+
+### Allocation during compute encoding
+
+Only host-side bookkeeping for ordinary private malloc/free operations
+can run while a compute batch is open. The pending messages already own
+their argument bytes. A synchronous service publishes up to 32 live
+borrowed allocation bases to the arena. Free and resize check the exact
+base against that set. A match, more than 32 borrows or an active zone
+requires the original service. Changes to a loan take effect even if
+the total count is unchanged. Guest memory growth, custom allocators
+and large mmap allocations still go through the host.
+
+`tests/guest_arena.py` verifies removal, replacement, overflow, resize,
+invalid frees and render ordering. With Qwen2.5 7B, five outstanding
+loans previously forced unrelated frees onto the slow path. Across two
+runs the change raised `inlineAllocatorCalls` from 2,130,325 to 2,262,261
+out of 2,262,261 ordinary allocation imports per process.

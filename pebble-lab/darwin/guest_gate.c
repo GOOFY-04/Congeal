@@ -648,14 +648,17 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
 static int arena_import(Gate *gate, Entry *entry, uint64_t *value)
 {
     Arena *a = gate->arena;
-    if (!a || gate->draws->limit || (gate->bindings && gate->bindings->limit))
+    // A pending compute batch owns its parameter snapshots. Allocator
+    // metadata lives outside the guest and cannot alter these records.
+    if (!a || gate->draws->limit ||
+        (gate->bindings && gate->bindings->limit && gate->bindings->render))
         return 0;
     if (entry->reg == 1) {
         uint64_t p = arena_alloc(a, *value, 16, NULL);
         if (!p)
             return 0;
         *value = p;
-    } else if (entry->reg == -1 && a->can_free && arena_free(a, *value) == 1) {
+    } else if (entry->reg == -1 && can_release(a, *value) && arena_free(a, *value) == 1) {
         *value = 0;
     } else {
         return 0;
@@ -676,7 +679,7 @@ static int arena_move(Gate *gate, Entry *entry, uint64_t *x, void *uc, Transfer 
     Arena *a = gate->arena;
     int clear = entry->kind == ZEROED;
     uint64_t old = clear ? 0 : x[0], n = x[1];
-    if (!a || !a->can_free || gate->pending || !gate->draws || gate->draws->limit ||
+    if (!a || !can_release(a, old) || gate->pending || !gate->draws || gate->draws->limit ||
         (gate->bindings && gate->bindings->limit) ||
         descriptor_active(gate))
         return 0;

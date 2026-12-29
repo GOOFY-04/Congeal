@@ -168,6 +168,77 @@ class ArenaTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'invalid guest free'):
             call(vm, 'free', q)
 
+    def test_native_arena_excludes_outstanding_borrows_by_exact_token(self):
+        from native_arena import BORROW_LIMIT
+        vm = fixture(True)
+        s = vm.extension
+        state = s.arena.state
+        bases = [call(vm, 'malloc', 79) for _ in range(BORROW_LIMIT+2)]
+        a, b = bases[:2]
+        for i, p in enumerate(bases):
+            vm.uc.mem_write(p, bytes([i])*79)
+        s.borrowed[a] = 79
+        before = state.direct
+        self.assertEqual(call(vm, 'free', b), 0)
+        self.assertEqual(state.direct, before+1)
+        self.assertEqual(call(vm, 'malloc', 79), b)
+        # Swap one loan for another without changing the number of entries.
+        del s.borrowed[a]
+        s.borrowed[b] = 79
+        for name in ('free', '_ZdaPv', 'realloc'):
+            with self.assertRaisesRegex(ValueError, 'borrowed'):
+                call(vm, name, b, 13)
+            self.assertEqual(vm.uc.mem_read(b, 79), bytes([1])*79)
+            self.assertEqual(vm.sizes[b], 79)
+        self.assertEqual(call(vm, 'free', a), 0)
+        self.assertEqual(call(vm, 'malloc', 79), a)
+        s.borrowed.update(dict.fromkeys(bases[2:-1], 79))
+        self.assertEqual(len(s.borrowed), BORROW_LIMIT)
+        before = state.direct
+        self.assertEqual(call(vm, '_ZdlPv', a), 0)
+        self.assertEqual(state.direct, before+1)
+        self.assertEqual(call(vm, 'malloc', 79), a)
+        with self.assertRaisesRegex(ValueError, 'borrowed'):
+            call(vm, 'free', bases[-2])
+        s.borrowed[bases[-1]] = 79
+        before = state.direct
+        self.assertEqual(call(vm, 'free', a), 0)
+        self.assertEqual(state.direct, before)
+        with self.assertRaisesRegex(ValueError, 'borrowed'):
+            call(vm, 'free', bases[-1])
+        del s.borrowed[bases[-1]]
+        before = state.direct
+        self.assertEqual(call(vm, 'free', bases[-1]), 0)
+        self.assertEqual(state.direct, before+1)
+        s.borrowed.clear()
+        for p in bases[1:-1]:
+            call(vm, 'free', p)
+        self.assertEqual(state.borrow_count, 0)
+        self.assertFalse(s.live)
+        self.assertEqual(s.free_by_size, [(len(bases)*80, HEAP)])
+
+    def test_compute_batch_allows_metadata_only_allocations(self):
+        vm = fixture(True)
+        g = vm.native_gate
+        # Simulate a pending batch. The heap service is allowed to touch
+        # allocator metadata, never these command snapshots or borrowed RAM.
+        s = vm.extension
+        p = call(vm, 'malloc', 96)
+        s.borrowed[p] = 96
+        g.bindings.limit = 32
+        g.bindings.payload[0] = 0x11223344
+        before = s.arena.state.direct
+        pairs(vm, 32)
+        self.assertEqual(s.arena.state.direct, before+64)
+        self.assertEqual(g.bindings.payload[0], 0x11223344)
+        g.bindings.render = 1
+        pairs(vm, 32)
+        self.assertEqual(s.arena.state.direct, before+64)
+        self.assertEqual(g.bindings.payload[0], 0x11223344)
+        g.bindings.limit = g.bindings.render = 0
+        self.assertEqual(s.live[p], 96)
+        self.assertEqual(s.borrowed, {p: 96})
+
     def test_realloc_calloc_exact_bytes_and_placement(self):
         reference, fast = fixture(False), fixture(True)
         rng = random.Random(11042)
