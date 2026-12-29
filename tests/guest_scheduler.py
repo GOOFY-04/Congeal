@@ -188,6 +188,66 @@ class RunLoopTests(unittest.TestCase):
         self.assertNotIn(ptr, vm.objects)
         self.assertNotIn(target, vm.objects)
 
+    def test_initial_activation_runs_once_on_active_key_window_before_input(self):
+        from cf_loop import pump
+        vm, system = self.vm, self.vm.extension
+        vm.abi.functions = set()
+        app = vm.kit.application
+        state = vm.handle(app, 'NSApplication')
+        state.update(running=True, delegate=LEFT)
+        info = dict(visible=True, keyWindow=False, delegate=RIGHT)
+        guest = vm.obj('NSWindow', info)
+        preview = system.drawable_preview = SimpleNamespace(
+            window=SimpleNamespace(hwnd=1, guest=guest, events=[]), keyboard=True)
+        calls = []
+        def notify(observers, name, sender, *, delegate, action):
+            self.assertTrue(vm.pools)
+            self.assertTrue(state['active'])
+            calls.append((sender, name, delegate, action))
+            return vm.branch(CODE+64)
+        vm.kit.post_notification = notify
+        self.assertEqual(pump(vm), 0)
+        self.assertFalse(calls)
+        info['keyWindow'] = True
+        for i in range(3):
+            self.assertIsNone(pump(vm))
+            self.assertEqual(len(calls), i+1)
+            self.assertEqual(len(vm.pools), 1)
+        self.assertEqual(pump(vm), 0)
+        self.assertFalse(vm.pools)
+        self.assertEqual(pump(vm), 0)
+        self.assertEqual(calls, [
+            (app, 'NSApplicationDidBecomeActiveNotification', LEFT, 'applicationDidBecomeActive:'),
+            (guest, 'NSWindowDidBecomeMainNotification', RIGHT, 'windowDidBecomeMain:'),
+            (guest, 'NSWindowDidBecomeKeyNotification', RIGHT, 'windowDidBecomeKey:')])
+        self.assertFalse(preview.window.events)
+
+    def test_live_swapchain_keeps_appkit_polling_without_spinning(self):
+        from cf_loop import pump
+        from guest_errors import EventLoopReady
+        vm, system = self.vm, self.vm.extension
+        app = vm.handle(vm.kit.application, 'NSApplication')
+        app['running'] = True
+        window = SimpleNamespace(hwnd=7, events=[])
+        system.drawable_preview = SimpleNamespace(window=window, keyboard=True)
+        with patch('cf_loop.time.monotonic', return_value=10.0):
+            self.assertEqual(pump(vm), 0)
+            self.assertEqual(system.threads.main.wait, ('sleep', 10.025))
+            self.assertEqual(vm.uc.reg_read(LR), vm.event_gate)
+            system.threads.main.wait = ()
+            self.cf('CFRunLoopWakeUp', self.loop)
+            self.assertIsNone(pump(vm))
+            self.assertFalse(system.threads.main.wait)
+            timer = self.cf('CFRunLoopTimerCreateWithHandler', 0, 0, 0, LEFT)
+            self.cf('CFRunLoopAddTimer', self.loop, timer, self.mode)
+            vm.handle(timer, 'CFRunLoopTimer')['deadline'] = 10.01
+            self.assertEqual(pump(vm), 0)
+            self.assertEqual(system.threads.main.wait, ('sleep', 10.01))
+            self.cf('CFRunLoopTimerInvalidate', timer)
+        window.hwnd = None
+        with self.assertRaises(EventLoopReady):
+            pump(vm)
+
     def test_expired_timer_fires_once_and_delegate_controls_exit(self):
         from cf_loop import pump
         from guest_compares import PC

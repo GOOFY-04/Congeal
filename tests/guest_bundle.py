@@ -133,12 +133,20 @@ def run(gpu, native=False, backend=None):
                 (['--cli'], 'TWConcurrent', 0), ([], 'TWConcurrent', 0),
                 (['--cli'], 'TJReflection', 0), ([], 'TJReflection', 0),
                 (['--cli'], 'T4Samples', 0), ([], 'T4Samples', 0),
-                (['--cli'], 'TURaster', 0), ([], 'TURaster', 0))):
+                (['--cli'], 'TURaster', 0), ([], 'TURaster', 0),
+                (['--cli'], 'TBundle', 0))):
             report = Path(td)/f'execution-{index}.json'
+            prefs = Path(td)/f'preferences-{index}.json'
+            snapshot = arg in ('TBundle', 'Bad')
+            # The CLI wrapper and the worker have different ARM64 executables.
+            restore = Path(td)/('cli.json' if entry == ['--cli'] else 'worker.json')
+            importing = snapshot and restore.exists()
             replay = {'TReduce': (1, 2), 'TWConcurrent': (1,), 'TGroups': (1,),
                       'TICB': (1, 2), 'TAlias': (1,)}.get(arg, ()) if entry else ()
             command = [sys.executable, '-I', '-B', str(ROOT/'congeal.py'), 'run', '--quiet', '--checkpoints',
                        *(['--profile-blocks'] if arg == 'TBundle' else []),
+                       *(['--export-defaults', str(prefs)] if snapshot else []),
+                       *(['--import-defaults', str(restore)] if importing else []),
                        *(['--prefer-performance-cores'] if arg == 'TBundle' and entry else []),
                        *(['--compute-cache-size', '2'] if arg in ('TMacro', 'TGroups', 'TCache') and entry else []),
                        *(['--native-imports'] if native else []),
@@ -155,6 +163,12 @@ def run(gpu, native=False, backend=None):
                          ['--digest-readbacks'] if entry or arg in ('TQueue', 'TWConcurrent') else []),
                        '--report', str(report), '--gpu', gpu, '--timeout', '90', *entry, str(APP), '--', arg]
             env = dict(os.environ, CONGEAL_PRIVATE_TEST='marker')
+            if arg == 'TBundle' and not entry:
+                wrong = command.copy()
+                wrong[5:5] = ['--import-defaults', str(Path(td)/'cli.json')]
+                denied = subprocess.run(wrong, capture_output=True, timeout=150, cwd=ROOT, env=env)
+                check(denied.returncode == 125 and b'incompatible application preferences' in denied.stderr
+                      and not prefs.exists(), 'worker accepted wrapper preferences')
             result = subprocess.run(command, capture_output=True, timeout=150, cwd=ROOT, env=env)
             check(not result.stdout and report.is_file(), 'quiet mode or report failed')
             content = report.read_text(encoding='utf-8')
@@ -170,6 +184,19 @@ def run(gpu, native=False, backend=None):
                                                  'private label')),
                   'raw inputs or console text in report')
             processes = data['processes']
+            if snapshot:
+                check(prefs.exists() == (code == 0), 'unexpected defaults export after exit')
+                if not importing:
+                    check(code == 0, 'missing preferences fixture')
+                    restore.write_bytes(prefs.read_bytes())
+                buf = restore.read_bytes()
+                meta = dict(keys=0, bytes=len(buf), sha256=hashlib.sha256(buf).hexdigest())
+                if code == 0:
+                    check(prefs.read_bytes() == buf, 'empty preferences changed on a later launch')
+                for i, proc in enumerate(processes):
+                    check(proc.get('importedDefaults') == (meta if importing and not i else None)
+                          and proc.get('exportedDefaults') == (meta if code == 0 and not i else None),
+                          'unexpected defaults process or digest')
             if arg == 'TBundle':
                 policy = data['cpuPlacement']
                 check(policy['requested'] is bool(entry) and (policy['status'] == 'selected')

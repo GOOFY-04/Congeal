@@ -445,6 +445,26 @@ class AppKit:
             return self._new(name, [], True)
         return NotImplemented
 
+    def post_notification(self, center, name, sender, info=0, *, delegate=0, action=None):
+        methods = [(receiver, selector) for receiver, selector, label, source in center.get('observers', ())
+                   if (label is None or label == name) and (not source or source == sender)]
+        handlers = [(queue, block) for label, source, queue, block in center.get('blocks', {}).values()
+                    if (label is None or label == name) and (not source or source == sender)]
+        vm = self.vm
+        if delegate and delegate in vm.objects and self.objc.resolve(delegate, action):
+            entry = delegate, self.objc.sel(action)
+            if entry not in methods:
+                methods.insert(0, entry)
+        if not (methods or handlers):
+            return 0
+        for queue, _ in handlers:
+            if queue:
+                require(vm.handle(queue, 'NSOperationQueue').get('main') and
+                        vm.extension.threads.current is vm.extension.threads.main,
+                        'cross-thread notification delivery')
+        notice = self._new('NSNotification', dict(name=name, object=sender, userInfo=info), True)
+        return vm.callbacks.notification(notice, methods, handlers)
+
     def _app(self, p, v, op, a):
         if op=='setPresentationOptions:' and not a:
             v['presentationOptions']=a
@@ -889,21 +909,7 @@ class AppKit:
         if kind in ('NSNotificationCenter', 'NSDistributedNotificationCenter'):
             if op in ('postNotificationName:object:', 'postNotificationName:object:userInfo:'):
                 key = self.string(a)
-                methods = [(receiver, selector) for receiver, selector, label, source in v.get('observers', ())
-                           if (label is None or label == key) and (not source or source == b)]
-                handlers = [(queue, block) for label, source, queue, block in v.get('blocks', {}).values()
-                            if (label is None or label == key) and (not source or source == b)]
-                if not (methods or handlers):
-                    return 0
-                vm = self.vm
-                for queue, _ in handlers:
-                    if queue:
-                        require(vm.handle(queue, 'NSOperationQueue').get('main') and
-                                vm.extension.threads.current is vm.extension.threads.main,
-                                'cross-thread notification delivery')
-                notice = self._new('NSNotification', dict(name=key, object=b,
-                                    userInfo=c if op.endswith('userInfo:') else 0), True)
-                return vm.callbacks.notification(notice, methods, handlers)
+                return self.post_notification(v, key, b, c if op.endswith('userInfo:') else 0)
             if op == 'addObserverForName:object:queue:usingBlock:':
                 require(rest[0], 'missing notification observer block')
                 key = self.string(a) if a else None
@@ -1550,6 +1556,11 @@ class AppKit:
             v.update(rect=tuple(self._doubles(4)), options=a, owner=b, userInfo=c)
             return p
         if kind=='NSView':
+            if op == 'mouse:inRect:':
+                from coregraphics import mouse_in_rect
+                return mouse_in_rect(self._doubles(6), False)
+            if op == 'isFlipped':
+                return 0
             # A guest override may call super after handling an event. This
             # bridge has a single content view and no further pointer target.
             if op in ('mouseMoved:', 'mouseDown:', 'mouseUp:', 'mouseDragged:', 'rightMouseDown:',

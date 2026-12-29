@@ -7,6 +7,12 @@ from unicorn.arm64_const import UC_ARM64_REG_X20 as SELF, UC_ARM64_REG_D0 as D0
 
 DRAW = '$sSo12CGContextRefa12CoreGraphicsE4draw_2in8byTilingySo07CGImageB0a_So6CGRectVSbtF'
 
+def mouse_in_rect(coords, flipped):
+    x, y, left, base, width, height = coords
+    vertical = base <= y < base+height if flipped else base < y <= base+height
+    return int(left <= x < left+width and vertical)
+
+
 class CoreGraphics:
     functions = frozenset(('CVDisplayLinkCreateWithActiveCGDisplays', 'CVDisplayLinkCreateWithCGDisplay',
                            'CVDisplayLinkGetNominalOutputVideoRefreshPeriod', 'CVDisplayLinkGetActualOutputVideoRefreshPeriod',
@@ -45,9 +51,7 @@ class CoreGraphics:
             values = vm.kit._doubles(8)
             return int(values[:4] == values[4:])
         if name in ('NSPointInRect', 'NSMouseInRect'):
-            x, y, left, base, width, height = vm.kit._doubles(6)
-            y_hit = base <= y < base+height if name == 'NSPointInRect' or a else base < y <= base+height
-            return int(left <= x < left+width and y_hit)
+            return mouse_in_rect(vm.kit._doubles(6), name == 'NSPointInRect' or a)
         if name in ('CGPreflightScreenCaptureAccess', 'CGRequestScreenCaptureAccess'):
             return 0  # No guest access to the host desktop.
         if name == 'CGEventSourceCreate':

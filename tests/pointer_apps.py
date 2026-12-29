@@ -21,6 +21,10 @@ import runner  # noqa: E402
 
 BLENDER = (5, 9, 14, 20)
 SWARM = (1, 4, 8, 9, 14, 15, 23, 24)
+# Settings, invert vertical look, Back, Settings, Back, Controls and Close.
+MENU_CLICKS = ((480, 298), (170, 179), (480, 468), (480, 298), (480, 468), (480, 328), (480, 180))
+AFTERFALL = tuple(2 + 8*i for i in range(len(MENU_CLICKS)+1))
+SAMPLES = {'blender': BLENDER, 'swarm': SWARM, 'afterfall': AFTERFALL}
 READY = b'[SwarmECS] deterministic twin-world probe: PASS'
 REDRAW = """
 def observe():
@@ -68,6 +72,12 @@ def swarm_input(window, n):
         pointer(window, 64, 470, WM_LBUTTONUP)
 
 
+def afterfall_input(window, n):
+    i, step = divmod(n-3, 8)
+    if 0 <= i < len(MENU_CLICKS) and step in (0, 2, 4):
+        pointer(window, *MENU_CLICKS[i], (WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP)[step//2])
+
+
 def command(opts):
     if opts.test == 'viewport':
         cmd = cases.viewport(opts)
@@ -75,12 +85,20 @@ def command(opts):
         if not opts.interactive:
             cmd[-1] += REDRAW
         return cmd
-    return [*cases.unity_options(opts), '--swapchain', *cases.player(opts)]
+    cmd = cases.unity_options(opts)
+    if opts.app_name == 'afterfall':
+        cmd.extend(['--relaxed-debug-groups', '--texture-handles', '4096', '--buffer-handles', '8192',
+                    '--export-defaults', str(opts.out/'defaults.json')])
+        if opts.import_defaults:
+            cmd.extend(['--import-defaults', str(opts.import_defaults)])
+    return [*cmd, '--swapchain', *cases.player(opts)]
 
 
 def exercise(opts):
     blender = opts.test == 'viewport'
-    samples = BLENDER if blender else SWARM
+    samples = SAMPLES[opts.app_name]
+    ready = b'UnloadTime:' if opts.app_name == 'afterfall' else READY
+    inject = {'blender': blender_input, 'swarm': swarm_input, 'afterfall': afterfall_input}[opts.app_name]
     metadata = {}
 
     class HiddenWindow(Window):
@@ -96,8 +114,8 @@ def exercise(opts):
             vm = self.vm
             if self.base is None:
                 # Unity has a variable number of splash presentations. Start
-                # sampling once the original player has logged its self-test.
-                if not blender and not any(READY in s for s in (vm.stdout, vm.stderr)):
+                # sampling once the original player has reached its scene.
+                if not blender and not any(ready in s for s in (vm.stdout, vm.stderr)):
                     return info
                 self.base = metadata['offset'] = 0 if blender else frame
                 selected = [self.base+n for n in samples]
@@ -105,7 +123,7 @@ def exercise(opts):
                 vm.extension.drawable_preview.selected.update(selected)
                 vm.encoder.on_present = runner.frame_capture(opts.out/'frames', selected, metadata)
             n = frame-self.base
-            (blender_input if blender else swarm_input)(self, n)
+            inject(self, n)
             if n == samples[-1]:
                 post(self, WM_CLOSE)
             return info
@@ -158,6 +176,61 @@ def verify_swarm(frames):
     return dict(titlePixels=title, changedAgentPixels=delta)
 
 
+def game_settings(values):
+    prefix = 'afterfall.settings.'
+    settings = {k[len(prefix):]: v for k, v in values.items() if k.startswith(prefix)}
+    flags = {'captions', 'fps', 'invertY', 'shake'}
+    sliders = {'sensitivity', 'fov', 'uiScale', 'volume'}
+    check(set(settings) == flags | sliders and
+          all(type(settings[k]) is int and settings[k] in (0, 1) for k in flags) and
+          all(type(settings[k]) is float for k in sliders), 'invalid Afterfall settings')
+    return settings
+
+
+def verify_afterfall(opts, p, frames, log):
+    import plistlib
+    import guest_defaults
+    info = plistlib.loads((opts.app/'Contents/Info.plist').read_bytes())
+    identity = guest_defaults.application(cases.AFTERFALL, info)
+    before = None
+    first = 0
+    if opts.import_defaults:
+        old, meta = guest_defaults.read(opts.import_defaults, identity)
+        check(p.get('importedDefaults') == meta, 'missing settings import')
+        before = game_settings(old)
+        first = before['invertY']
+    else:
+        check('importedDefaults' not in p, 'unexpected settings import')
+    new, meta = guest_defaults.read(opts.out/'defaults.json', identity)
+    after = game_settings(new)
+    check(p.get('exportedDefaults') == meta and after['invertY'] == 1-first,
+          'missing or unchanged exported setting')
+    if before is not None:
+        check(after == dict(before, invertY=1-first), 'unrelated settings changed')
+    check('UnloadTime:' in log and '[Tour]' not in log, 'expected the ordinary main menu')
+    shots = [frames[n].convert('RGB') for n in AFTERFALL]
+
+    def gold(i, rect):
+        return sum(r > 170 and g > 134 and b < 150 for r, g, b in shots[i].crop(rect).getdata())
+
+    # The Controls panel has a gold close button across the bottom of the title at y=171.
+    titles = [gold(i, (348, 146, 613, 170)) for i in range(len(shots))]
+    check(all(1570 <= n <= 1750 if i in (0, 3, 5, 7) else n < 50 for i, n in enumerate(titles)),
+          'expected Afterfall menu between dialogs')
+    check(all(ImageChops.difference(shots[0], shots[i]).getbbox() is None for i in (3, 5, 7)),
+          'menu content changed after a dialog')
+    settings = [1, 2, 4]
+    check(all(gold(i, (80, 51, 137, 70)) >= 135 for i in settings), 'settings panel missing')
+    ticks = [sum(max(pixel) < 140 for pixel in shots[i].crop((165, 174, 175, 184)).getdata())
+             for i in settings]
+    check(all(n >= 4 if value else n == 0 for value, n in zip((first, 1-first, 1-first), ticks)),
+          'invert option did not change or survive reopening')
+    help_text = sum(min(pixel) > 140 for pixel in shots[6].crop((84, 78, 874, 167)).getdata())
+    check(help_text > 1600 and gold(6, (80, 51, 146, 70)) > 125, 'controls panel missing')
+    return dict(menuTitlePixels=titles, invertCheckPixels=ticks, controlsTextPixels=help_text,
+                invertBefore=first, invertAfter=1-first, exportedKeys=meta['keys'])
+
+
 def verify(opts, report, log):
     blender = opts.test == 'viewport'
     p = (cases.process(opts, report, cases.BLENDER, cases.GUI_LIBS) if blender
@@ -169,19 +242,25 @@ def verify(opts, report, log):
           and p['draws'] > 200 and p['gpuTimedBatches'] > 0, 'incomplete window session')
     metadata = json.loads((opts.out/'samples.json').read_text(encoding='utf-8'))
     capture = p['swapchain']
-    samples = BLENDER if blender else SWARM
+    samples = SAMPLES[opts.app_name]
+    events = {'blender': 8, 'swarm': 9, 'afterfall': len(MENU_CLICKS)*3}[opts.app_name]
     size = (640, 480) if blender else (960, 540)
     base = metadata['offset']
     check(isinstance(base, int) and (base == 0 if blender else base > 0)
           and capture['frames'] == p['presents'] == base+samples[-1]
-          and capture['readbacks'] == len(samples) and capture['pointerEvents'] == (8 if blender else 9)
+          and capture['readbacks'] == len(samples) and capture['pointerEvents'] == events
           and capture['keyEvents'] == capture['modifierEvents'] == capture['unhandledEvents'] == 0,
           'unexpected frame, readback or input counts')
     rows = metadata['capturedFrames']
     check([row['present']-base for row in rows] == list(samples), 'missing window samples')
     frames = {n: cases.frame(opts, row) for n, row in zip(samples, rows)}
     check(all(im.size == size for im in frames.values()), 'unexpected drawable size')
-    result = verify_blender(p, frames, log) if blender else verify_swarm(frames)
+    if blender:
+        result = verify_blender(p, frames, log)
+    elif opts.app_name == 'afterfall':
+        result = verify_afterfall(opts, p, frames, log)
+    else:
+        result = verify_swarm(frames)
     print(json.dumps(dict(test=opts.app_name, device=p['device'], elapsed=report['elapsedSeconds'],
                           draws=p['draws'], dispatches=p['dispatches'], submissions=p['submissions'],
                           acceptedLibraries=p['acceptedLibraries'], swapchain=capture, **result), indent=2))
@@ -189,27 +268,30 @@ def verify(opts, report, log):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('app_name', choices=('blender', 'swarm'))
+    parser.add_argument('app_name', choices=tuple(SAMPLES))
     parser.add_argument('--engine', type=Path, default=ROOT/'target/guest-engine/vectors')
     parser.add_argument('--backend', type=Path, default=ROOT/'target/multi-draw/release/reverse_molten.dll')
     for key in ('app', 'out'):
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--font', type=Path, action='append', default=[])
     parser.add_argument('--timeout', type=int, default=1200)
+    parser.add_argument('--import-defaults', type=Path, help='reopen Afterfall with saved settings')
     parser.add_argument('--gpu', required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--interactive', action='store_true', help='open a visible window without scripted input')
     mode.add_argument('--verify-only', action='store_true')
     mode.add_argument('--child', action='store_true', help=argparse.SUPPRESS)
     opts = parser.parse_args()
+    check(not opts.import_defaults or opts.app_name == 'afterfall', 'unexpected settings input')
     blender = opts.app_name == 'blender'
-    opts.test = 'viewport' if blender else 'swarm-exit-bc'
+    opts.test = {'blender': 'viewport', 'swarm': 'swarm-exit-bc', 'afterfall': 'afterfall-menu-bc'}[opts.app_name]
+    bundle = cases.AFTERFALL_FILES if opts.app_name == 'afterfall' else cases.SWARM_FILES
     if blender:
         check(not opts.font and cases.digest(opts.app/'Contents/MacOS/Blender') == cases.BLENDER,
               'expected the pinned Blender application')
     else:
-        check(opts.font and cases.bundle_digest(opts.app) == cases.SWARM_FILES,
-              'expected the pinned SwarmECS release and guest fonts')
+        check(opts.font and cases.bundle_digest(opts.app) == bundle,
+              'expected the pinned Unity release and guest fonts')
     if opts.child:
         return exercise(opts)
     if not opts.verify_only:
@@ -220,7 +302,7 @@ def main():
     report, log = cases.run_or_load(opts, lambda _: [
         sys.executable, '-I', '-B', '-u', str(Path(__file__).resolve()), *sys.argv[1:], '--child'])
     if not blender:
-        check(cases.bundle_digest(opts.app) == cases.SWARM_FILES, 'Unity release files changed')
+        check(cases.bundle_digest(opts.app) == bundle, 'Unity release files changed')
     verify(opts, report, log)
     return 0
 

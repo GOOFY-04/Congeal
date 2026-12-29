@@ -589,6 +589,15 @@ class Launcher:
                 record['preloadedModules'] = modules
             if len(system.preloads) > embedded+modules:
                 record['preloadedFrameworks'] = len(system.preloads) - embedded - modules
+            preferences = not parent and (getattr(options, 'import_defaults', None)
+                                          or getattr(options, 'export_defaults', None))
+            if preferences:
+                import guest_defaults
+                domain = guest_defaults.application(record['arm64Sha256'], program.info)
+                system.user_defaults = {}
+                if options.import_defaults:
+                    system.user_defaults, record['importedDefaults'] = guest_defaults.read(
+                        options.import_defaults, domain)
             if not parent and getattr(options, 'godot_shader_cache', None):
                 from shader_cache import ShaderCache
                 identity = [record['arm64Sha256'], record.get('linkedSha256', []),
@@ -749,9 +758,15 @@ class Launcher:
                     dims = (vm.encoder.last['width'], vm.encoder.last['height'])
                     Image.frombytes('RGBA', dims, data, 'raw', 'BGRA').save(options.frame, format='PNG')
             if not limited:
+                if preferences and options.export_defaults and code == 0:
+                    record['exportedDefaults'] = guest_defaults.write(
+                        options.export_defaults, domain, system.user_defaults)
                 record['exitCode'] = code
             return code
         except PreviewClosed:
+            if preferences and options.export_defaults:
+                record['exportedDefaults'] = guest_defaults.write(
+                    options.export_defaults, domain, system.user_defaults)
             record['closedBy'] = 'host'
             raise
         except Exception as exc:
@@ -1069,6 +1084,10 @@ def parser():
                                help='read UTF-8 lines on demand from standard input, up to 1 MiB in total')
             c.add_argument('--guest-loopback', action='store_true',
                            help='enable in-memory IPv4 loopback within each process, without host networking')
+            c.add_argument('--import-defaults', type=Path, metavar='JSON',
+                           help='restore an explicit NSUserDefaults snapshot for this application')
+            c.add_argument('--export-defaults', type=Path, metavar='JSON',
+                           help='write private NSUserDefaults to a new file on exit 0 or window close')
             c.add_argument('--guest-jit', action='store_true',
                            help='enable guest-only ARM64 MAP_JIT with per-thread write/execute switching')
             c.add_argument('--guest-env', action='append', default=[], metavar='NAME=VALUE',
@@ -1304,6 +1323,20 @@ def main(argv=None, *, observer=None):
             opts.export_data = (src, dest)
             outputs.append(dest)
             exports.append((dest, dest.suffix.lower()))
+        if opts.import_defaults:
+            src = opts.import_defaults
+            require(src.is_file() and not src.is_symlink() and src.suffix.lower() == '.json'
+                    and not any(p.suffix.lower() == '.app' for p in src.resolve().parents),
+                    'expected preferences JSON outside app bundles')
+        if opts.export_defaults:
+            dest = opts.export_defaults
+            require(not (opts.mtk_frames or opts.stop_after_present or opts.stop_after_png),
+                    'preferences export requires application exit or window close')
+            require(not dest.exists() and not dest.is_symlink()
+                    and not any(p and dest.resolve() == p.resolve() for p in (opts.report, *outputs)),
+                    'choose a separate new preferences file')
+            outputs.append(dest)
+            exports.append((dest, '.json'))
         captures = []
         for folder in (opts.capture_msl, opts.capture_readbacks, opts.capture_replay,
                        opts.capture_replay_prefixes, opts.capture_frames):
@@ -1324,6 +1357,8 @@ def main(argv=None, *, observer=None):
                 continue
             dest = output.resolve()
             require(dest.suffix.lower() == suffix, 'expected output suffix ' + suffix)
+            require(not opts.import_defaults or dest != opts.import_defaults.resolve(),
+                    'outputs must be separate from imported preferences')
             require(dest != opts.stdin_file and dest not in opts.inputs.values() and dest not in program.files.values() and
                     (opts.metal_manifest is None or dest != opts.metal_manifest.resolve()) and not any(
                 ancestor.suffix.lower() == '.app' for ancestor in dest.parents),

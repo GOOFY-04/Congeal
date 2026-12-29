@@ -578,10 +578,11 @@ class Foundation:
                 for k, x in items.items()}, True)
         if obj[:2] == ['Class', 'NSUserDefaults'] and op == 'standardUserDefaults':
             if not self.defaults:
-                self.defaults = self._new('NSUserDefaults', {})
+                domain = getattr(getattr(vm, 'extension', None), 'user_defaults', {})
+                self.defaults = self._new('NSUserDefaults', domain)
             return self.defaults
         if obj[0] == 'NSUserDefaults':
-            # Application-local volatile preferences, confined to this VM.
+            # Registered fallbacks are never part of the application domain.
             values = obj[1]
             if op == 'registerDefaults:':
                 for key, ptr in vm.handle(a, 'NSDictionary').items():

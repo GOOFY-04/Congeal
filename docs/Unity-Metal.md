@@ -82,6 +82,36 @@ The [universal release](https://github.com/Ale-Newport/AfterFall/releases/tag/v0
 
 The menu run stopped at presentation 167 with 377 submissions, 601 draws, no compute dispatches and 10,368,000 bytes of managed texture readback. All eight shader requests succeeded without a language version fallback. Presentations 160 through 167 all matched the controls screenshot. The run took 449.39 seconds on the host. Timed GPU work summed to 160.43 ms. The `png-limit` status indicates a screenshot checkpoint. It does not establish normal shutdown or gameplay. Audio initialization failed and Unity used software texture decompression.
 
+### Menu input and preferences
+
+The ordinary player starts without the tour flag. It needs a key window to receive input. The guest main loop sends the initial application, main window and key window notifications to delegates and observers once the guest window is ready. The test keeps the host window hidden and posts Win32 messages to that window alone. It uses a Vulkan swapchain and reads back only eight checkpoints.
+
+In each launch seven clicks open Settings, toggle **Invert vertical look**, go back, reopen Settings, go back, open Controls and close it. The test checks the checkbox on screen before and after the click and after reopening the panel. It also checks the controls text and compares all four main menu images pixel for pixel in RGB. Each launch ends with a host window close. The [full tour](#complete-tour-and-save-recovery) separately exercises normal guest exit.
+
+Both runs delivered all 21 pointer messages with zero unhandled events. The first run showed the option off, on and on again. The second opened with the option on, switched it off and kept it off. Its first Settings image matched the reopened panel from the first run byte for byte in RGB. The other seven game settings were unchanged. The two sessions took 291.92 and 289.48 seconds and presented 150 and 147 frames, including the splash screen. Each accepted all eight shader requests.
+
+Use the [pinned release](#reproduce-the-tour), a fresh output directory for each run and the same two fonts. Run the second test in a new process with the first run's private preferences file.
+
+```powershell
+$menu = @(
+  '--app', 'target/apps/AFTERFALL.app',
+  '--engine', 'target/guest-engine/vectors',
+  '--backend', 'target/multi-draw/release/reverse_molten.dll',
+  '--gpu', '4060', '--timeout', '1200',
+  '--font', (Join-Path $env:WINDIR 'Fonts/arial.ttf'),
+  '--font', (Join-Path $env:WINDIR 'Fonts/arialbd.ttf')
+)
+$first = 'target/apps/afterfall-menu-1'
+$second = 'target/apps/afterfall-menu-2'
+$restore = Join-Path $first 'defaults.json'
+python -I -B tests/pointer_apps.py afterfall @menu --out $first
+python -I -B tests/pointer_apps.py afterfall @menu --out $second --import-defaults $restore
+python -I -B tests/pointer_apps.py afterfall @menu --out $first --verify-only
+python -I -B tests/pointer_apps.py afterfall @menu --out $second --import-defaults $restore --verify-only
+```
+
+For a visible window with manual input, add `--interactive` to a fresh run. The [launcher](Launcher.md) saves explicit scalar `NSUserDefaults` values to a new file. It identifies an application by the ARM64 executable digest and bundle identifier. These files can include private Unity identifiers. Keep them out of source control. The snapshots exclude world saves.
+
 ### Starting a new game
 
 The `afterfall-camp` test continues through world generation and navigation mesh creation. The game captured the starting camp, character and HUD at 960 × 540. Its sixth screenshot matched presentation 221 exactly. The test also checks the health bars, selected quick slot, clock and color variation in the central landscape. It stops at the screenshot boundary and leaves later gameplay and shutdown unverified.

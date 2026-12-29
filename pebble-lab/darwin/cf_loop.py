@@ -168,6 +168,41 @@ def run(vm, ptr):
     return vm.branch(vm.event_gate)
 
 
+def activate_window(vm, loop, app, state, preview):
+    """Deliver initial focus for a guest key window on its main event loop."""
+    win = preview.window
+    if not win or not getattr(win, 'hwnd', None) or not state.get('running'):
+        return False
+    window = getattr(win, 'guest', 0)
+    if not window or window not in vm.objects:
+        return False
+    info = vm.objects[window][1]
+    if not info.get('visible') or not info.get('keyWindow'):
+        return False
+    # The presentation thread may differ from the owner. Enter guest code
+    # only here. Resume at the event gate after each delegate and observer.
+    if 'activation' not in loop:
+        loop['activation'] = [
+            (app, 'NSApplicationDidBecomeActiveNotification', 'applicationDidBecomeActive:'),
+            (window, 'NSWindowDidBecomeMainNotification', 'windowDidBecomeMain:'),
+            (window, 'NSWindowDidBecomeKeyNotification', 'windowDidBecomeKey:')]
+    while loop['activation']:
+        sender, name, action = loop['activation'].pop(0)
+        if sender not in (app, window):
+            continue
+        if sender == app:
+            state['active'] = True
+        center = getattr(vm.kit, 'singletons', {}).get('NSNotificationCenter', 0)
+        observers = vm.objects[center][1] if center else {}
+        pool = vm.service('objc_autoreleasePoolPush', *([0]*8))
+        delegate = vm.objects[sender][1].get('delegate', 0)
+        if vm.kit.post_notification(observers, name, sender, delegate=delegate, action=action) is None:
+            loop['callback'] = ('input', pool)
+            return True
+        vm.service('objc_autoreleasePoolPop', pool, *([0]*7))
+    return False
+
+
 def pump(vm):
     """Resume guest code from the import gate, never re-enter the CPU emulator."""
     system = vm.extension
@@ -209,6 +244,8 @@ def pump(vm):
                 return vm.branch(addr, delegate, vm.objc.sel(op), note)
             return vm.branch(vm.event_gate)
     preview = getattr(system, 'drawable_preview', None)
+    if preview and loop.get('activation') != [] and activate_window(vm, loop, app, state, preview):
+        return None
     if ((getattr(system, 'key_events', None) and system.key_events[0][0] <= vm.encoder.presented)
             or (preview and preview.keyboard and preview.window and preview.window.events)):
         if deliver_event(vm, loop, app):
@@ -230,11 +267,19 @@ def pump(vm):
             del loop['cycle']
             if loop.pop('wake', False):
                 return vm.branch(vm.event_gate)
-            if timers:
-                system.threads.pause('sleep', timers[0][0])
-                return 0
             if 'returnAddress' in loop and not sources:
                 vm.uc.reg_write(LR, loop.pop('returnAddress'))
+                return 0
+            deadline = timers[0][0] if timers else None
+            # A live swapchain is an external event source. Let other guest
+            # threads run and revisit AppKit on the next window poll, even
+            # when an observer is waiting for a worker to wake the loop.
+            if (preview and preview.window and getattr(preview.window, 'hwnd', None)
+                    and state.get('running')):
+                poll = time.monotonic() + .025
+                deadline = min(poll, deadline) if deadline is not None else poll
+            if deadline is not None:
+                system.threads.pause('sleep', deadline)
                 return 0
             raise EventLoopReady('NSApplication.run waiting for an external input source')
         ptr, args = cycle.pop(0), (BEFORE_WAITING,)

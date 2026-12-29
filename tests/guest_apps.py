@@ -16,6 +16,83 @@ from foundation import Foundation
 class ModuleTests(unittest.TestCase):
     setUp = launcher.BundleTests.setUp
 
+    def test_preference_snapshot_round_trip_is_scoped_and_private(self):
+        import guest_defaults as prefs
+        path = self.app.parent/'settings.json'
+        brand = {'CFBundleIdentifier': 'org.example.A'}
+        key = prefs.application('1'*64, brand)
+        values = dict(volume=0.75, paused=False, name='Åδ', level=-9)
+        counts = prefs.write(path, key, values)
+        self.assertEqual(set(counts), {'keys', 'bytes', 'sha256'})
+        self.assertEqual(counts['keys'], 4)
+        loaded, meta = prefs.read(path, key)
+        self.assertEqual(meta, counts)
+        self.assertEqual(loaded, values)
+        self.assertIs(loaded['paused'], False)
+        self.assertIs(type(loaded['volume']), float)
+        with self.assertRaises(FileExistsError):
+            prefs.write(path, key, {})
+        for other in (prefs.application('2'*64, brand), prefs.application('1'*64, {}),
+                      prefs.application('1'*64, {'CFBundleIdentifier': 'org.example.B'})):
+            with self.assertRaisesRegex(ValueError, 'incompatible application'):
+                prefs.read(path, other)
+        self.assertEqual(prefs.read(path, key)[0], values)
+
+    def test_preferences_reject_invalid_or_large_files(self):
+        import json
+        import guest_defaults as prefs
+        path = self.app.parent/'defaults.json'
+        for bad in ([1], {'n': None}, {'tag': {}}, {'a': float('inf')}, {'b': float('nan')},
+                    {'n': 1 << 63}, {'k': 'x\0'}, {'a'*4097: True}, {'a': 'x'*prefs.LIMIT},
+                    {str(n): 1 for n in range(4097)}):
+            with self.assertRaises(ValueError):
+                prefs.write(path, 'key', bad)
+            self.assertFalse(path.exists())
+            path.write_text(json.dumps(dict(schema=1, application='key', values=bad)), encoding='utf-8')
+            with self.assertRaises(ValueError):
+                prefs.read(path, 'key')
+            path.unlink()
+        for s in ('', '{', '[]', '{"schema":1,"application":"key","values":{"x":1,"x":2}}',
+                  '{"schema":true,"application":"key","values":{}}', '[' * 3000):
+            path.write_text(s, encoding='utf-8')
+            with self.assertRaises(ValueError):
+                prefs.read(path, 'key')
+
+    def test_preference_cli_rejects_aliases_and_partial_sessions(self):
+        import contextlib
+        import io
+        import runner
+        from unittest.mock import patch
+        src = self.app.parent/'prefs.json'
+        src.write_bytes(b'{}')
+        dest = self.app.parent/'fresh.json'
+        with patch('runner.Launcher') as launch:
+            for args in (['--import-defaults', str(src), '--report', str(src)],
+                         ['--export-defaults', str(src)],
+                         ['--export-defaults', str(dest), '--report', str(dest)],
+                         ['--export-defaults', str(dest), '--stop-after-present', '1'],
+                         ['--export-defaults', str(self.root/'bad.json')],
+                         ['--import-defaults', str(dest)]):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(runner.main(['run', *args, str(self.app)]), 125)
+            launch.assert_not_called()
+        self.assertEqual(src.read_bytes(), b'{}')
+        self.assertFalse(dest.exists())
+
+    def test_afterfall_verifier_requires_all_typed_settings(self):
+        from pointer_apps import game_settings
+        flags = dict(captions=1, fps=0, invertY=1, shake=1)
+        data = dict(flags, sensitivity=1.0, fov=55.0, uiScale=1.0, volume=0.8)
+
+        def snapshot(settings):
+            return {'other': 42, **{'afterfall.settings.'+k: v for k, v in settings.items()}}
+
+        self.assertEqual(game_settings(snapshot(data)), data)
+        for sample in (flags, dict(data, invertY='1'), dict(data, invertY=True),
+                       dict(data, invertY=0.1), dict(data, volume=1), dict(data, fps=2)):
+            with self.assertRaisesRegex(ValueError, 'invalid Afterfall'):
+                game_settings(snapshot(sample))
+
     def test_export_only_closed_guest_png_to_new_file(self):
         from io import BytesIO
         from PIL import Image as PNG
@@ -222,6 +299,24 @@ class AppLaunchTests(unittest.TestCase):
         self.assertEqual(calls, [None, b'frame', 'stop'])
         self.assertTrue(vm.extension.threads.present_limit_reached)
 
+    def test_standard_defaults_share_only_explicit_values_with_the_snapshot(self):
+        from appkit import AppKit
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace = {}, [], []
+        kit = vm.kit = AppKit(vm)
+        vm.extension = SimpleNamespace(user_defaults={'choice': 9})
+        fs = Foundation.__new__(Foundation)
+        fs.vm, fs.registered_defaults, fs.defaults, fs.db = vm, {'choice': 2}, 0, None
+        defaults = fs.message(vm.objc.cls('NSUserDefaults'), 'standardUserDefaults')
+        key = kit.nsstring('choice')
+        self.assertEqual(fs.message(defaults, 'integerForKey:', key), 9)
+        fs.message(defaults, 'removeObjectForKey:', key)
+        self.assertEqual(fs.message(defaults, 'integerForKey:', key), 2)
+        self.assertEqual(vm.extension.user_defaults, {})
+        fs.message(defaults, 'setBool:forKey:', 1, key)
+        self.assertIs(vm.extension.user_defaults['choice'], True)
+        self.assertEqual(fs.message(defaults, 'synchronize'), 1)
+
     def test_volatile_defaults_use_arm_float_and_double_registers(self):
         from appkit import AppKit
         vm = self.vm
@@ -405,6 +500,48 @@ class AppLaunchTests(unittest.TestCase):
         self.assertEqual(cg.cursor, (131., 73.))
         kit._class(vm.objc.cls('NSEvent'), 'NSEvent', 'mouseLocation')
         self.assertEqual(tuple(kit._doubles(2)), (131., 647.))
+
+    def test_activation_delegate_and_registered_observers_are_distinct(self):
+        from appkit import AppKit
+        from unittest.mock import Mock
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace = {}, [], []
+        kit = vm.kit = AppKit(vm)
+        app = kit.alloc(vm.objc.cls('NSApplication'))
+        delegate = kit.alloc(vm.objc.cls('NSWindow'))
+        action = 'applicationDidBecomeActive:'
+        callback = vm.objc.sel(action)
+        other = vm.objc.sel('handler:')
+        name = 'NSApplicationDidBecomeActiveNotification'
+        vm.objc.resolve = lambda ptr, op: LEFT if ptr == delegate and op == action else 0
+        vm.callbacks = Mock()
+        center = dict(observers=[(delegate, callback, name, app), (app, other, name, app),
+                                 (app, other, name, delegate), (app, other, 'unrelated', app)])
+        kit.post_notification(center, name, app, delegate=delegate, action=action)
+        notice, methods, blocks = vm.callbacks.notification.call_args.args
+        self.assertEqual(methods, [(delegate, callback), (app, other)])
+        self.assertEqual(blocks, [])
+        self.assertEqual(vm.handle(notice, 'NSNotification'), dict(name=name, object=app, userInfo=0))
+        kit.post_notification({}, name, app, delegate=delegate, action=action)
+        self.assertEqual(vm.callbacks.notification.call_args.args[1], [(delegate, callback)])
+        self.assertEqual(kit.post_notification({}, name, app, delegate=RIGHT, action=action), 0)
+        self.assertEqual(vm.callbacks.notification.call_count, 2)
+
+    def test_view_mouse_in_rect_uses_unflipped_top_and_left_edges(self):
+        from appkit import AppKit
+        from coregraphics import CoreGraphics
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace = {}, [], []
+        kit = vm.kit = AppKit(vm)
+        view = kit.alloc(vm.objc.cls('NSView'))
+        cg = CoreGraphics(vm)
+        self.assertEqual(kit.message(view, 'isFlipped'), 0)
+        for x, y, unflipped, flipped in ((4, 9, 1, 1), (4, 8, 0, 1), (4, 12, 1, 0),
+                                        (14, 9, 0, 0), (3.9, 11, 0, 0), (13.9, 11, 1, 1)):
+            kit._return_doubles(x, y, 4, 8, 10, 4)
+            self.assertEqual(kit.message(view, 'mouse:inRect:'), unflipped)
+            self.assertEqual(cg.call('NSMouseInRect', 0, *([0]*7)), unflipped)
+            self.assertEqual(cg.call('NSMouseInRect', 1, *([0]*7)), flipped)
 
     def test_quartz_mouse_event_is_a_snapshot_without_cursor_side_effects(self):
         from appkit import AppKit
