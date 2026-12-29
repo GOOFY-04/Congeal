@@ -830,3 +830,65 @@ A separate trace went from 1,368 addition and 456 maximum traps to
 zero for both. Throughput rose 15.6% while elapsed time fell 5.1%.
 The workers spent 20.8% more aggregate CPU time. These figures include
 busy waits and do not establish improved energy efficiency.
+
+### CPU placement for shared workers
+
+On a hybrid Windows processor, `--prefer-performance-cores` now includes
+the private threads created for a shared ARM64 pool. An earlier implementation
+set a [Windows CPU Set preference](https://learn.microsoft.com/en-us/windows/win32/procthread/cpu-sets)
+on the caller alone. A diagnostic run found that the three native pool
+threads had no selection and often ended their slices on efficiency cores.
+One logical processor per physical performance core worked best in a short
+comparison against the original policy, a shared set containing both SMT
+siblings and separate per-lane core assignments.
+
+The pool uses [CoreIndex and Group](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-system_cpu_set_information)
+from the Windows topology. When the pool is smaller than the eligible
+physical core count, the launch thread and private workers request the
+same set with one logical processor per physical core. Larger pools keep
+the caller-only preference and leave the private threads to Windows. The OS chooses where each
+thread runs. Each worker checks its own group, mask and explicit assignments.
+Existing process or thread assignments, uniform hosts and unavailable APIs
+leave placement unchanged. Guest CPU count, priorities and the system power
+plan are unchanged. The launch preference is cleared on exit and pool
+threads end with their guest.
+
+`cpuPlacement.selected` counts logical processors selected for the caller.
+`parallel.nativeWorkerPreferences` counts private pool threads with a
+successful preference request. Neither measures simultaneous execution.
+Use `maxConcurrentEngines` and `overlapSeconds` for that.
+
+The same four-thread Qwen2.5 0.5B control used the same guest, vector DLL
+and native pool for both policies. Eight runs alternated ABBA then BAAB,
+restoring the original caller-only policy for A. No block profiling, CPU
+sampling or GPU dispatches were active. The prompt and 16 generated tokens
+were identical, with four concurrent engines and no shared fallback or replay.
+
+| Mean per run | Caller only | Shared preference |
+| --- | ---: | ---: |
+| Decode, tokens/s | 3.2575 | 4.2075 |
+| Elapsed, s | 17.684 | 15.610 |
+| Summed worker CPU, s | 30.918 | 23.988 |
+| Shared groups | 549 | 475.5 |
+| Overlapping wall time, s | 8.106 | 6.237 |
+
+Decode improved by 29.2% and worker CPU time fell by 22.4%. The shorter
+overlap accompanied a shorter run. A separate ten-run sweep of 2, 4, 8,
+12 and 25 ms maximum shared slices kept the original 25 ms default.
+Shorter slices required more scheduling groups and failed to improve
+mean decode throughput.
+
+On this eight-performance-core system the same policy applied to all
+eight workers regressed from 3.89 to 3.29 tokens/s in an ABBA comparison.
+A second eight-run comparison tried every SMT sibling on those cores.
+It averaged 3.88 versus 4.96 tokens/s for the caller-only control, with
+a particularly slow 1.96 tokens/s run. The final rule leaves both
+saturated pools and systems with fewer eligible cores on the earlier
+placement policy. All eight engines can still run concurrently.
+
+Blender 4.5.18 provides a second control. The four-worker, 32-sample
+Cycles CPU cube took 10.13 and 10.29 s to render under the old policy
+versus 9.53 and 9.73 s with the shared preference (ABBA order).
+Total process time averaged 35.32 versus 33.46 s. Summed worker CPU
+time fell from 12.39 to 9.91 s. All four images had the same RGBA
+digest with no GPU dispatches, shared fallbacks or guest replay.

@@ -1,12 +1,18 @@
-"""Optional Windows CPU Set preference for the current emulation thread."""
+"""Optional Windows CPU Set preferences scoped to a single guest launch."""
 from contextlib import contextmanager
+from contextvars import ContextVar
 import ctypes as ct
 import struct
 
 from image import require
 
 
-def topology(data):
+# A native pool is created lazily inside the launch context. Nothing is
+# inherited by unrelated host threads or by launches with no preference.
+_worker_sets = ContextVar('congeal_cpu_sets', default=())
+
+
+def topology(data, cores=None):
     """Return (group, processor) -> (set ID, efficiency class, available)."""
     result, ids = {}, set()
     pos = 0
@@ -16,13 +22,15 @@ def topology(data):
         require(8 <= size <= len(data)-pos, 'bad CPU set record length')
         if kind == 0:
             require(size >= 32, 'short CPU set information')
-            ident, group, number, grade, flags = struct.unpack_from('<IHB3xBB', data, pos+8)
+            ident, group, number, core, grade, flags = struct.unpack_from('<IHBB2xBB', data, pos+8)
             key = (group, number)
             require(number < 64 and key not in result and ident not in ids, 'invalid CPU set index')
             # Parked processors can wake. Reserved processors owned by
             # another process cannot be selected.
             result[key] = (ident, grade, not (flags & 2) or bool(flags & 4))
             ids.add(ident)
+            if cores is not None:
+                cores[ident] = group, core
         pos += size
     require(result, 'no Windows CPU sets')
     return result
@@ -53,38 +61,67 @@ class WindowsCPU:
         raw = ct.create_string_buffer(size.value)
         if not self.query(raw, len(raw), ct.byref(size), self.process(), 0):
             raise OSError('CPU set information unavailable')
-        return topology(raw.raw[:size.value])
+        self.cores = {}
+        return topology(raw.raw[:size.value], self.cores)
 
-    def allowed(self):
+    def allowed(self, handle=None):
         # Never replace caller policy. The launcher can be embedded or run
         # inside a job that already has a CPU assignment.
-        for query, target in ((self.thread_sets, self.thread), (self.process_sets, self.process)):
+        thread = self.thread() if handle is None else handle
+        for query, target in ((self.thread_sets, thread), (self.process_sets, self.process())):
             count = ct.c_uint32()
-            if not query(target(), None, 0, ct.byref(count)):
+            if not query(target, None, 0, ct.byref(count)):
                 if ct.get_last_error() != 122:
                     raise OSError('CPU selection unavailable')
                 return None
             if count.value:
                 return None
         affinity = ct.create_string_buffer(16)  # GROUP_AFFINITY, x64
-        if not self.affinity(self.thread(), affinity):
+        if not self.affinity(thread, affinity):
             raise OSError('thread affinity unavailable')
         mask, group = struct.unpack_from('<QH', affinity)
         return group, mask
 
-    def apply(self, ids):
+    def apply(self, ids, handle=None):
         values = (ct.c_uint32 * len(ids))(*ids) if ids else None
-        if not self.select(self.thread(), values, len(ids)):
+        if not self.select(self.thread() if handle is None else handle, values, len(ids)):
             raise OSError('thread CPU selection failed')
 
 
+def worker_sets():
+    return _worker_sets.get()
+
+
+def place_worker(plan, handle=None, api_factory=WindowsCPU):
+    """Apply a soft preference to a new private pool thread, once."""
+    if not plan:
+        return False
+    try:
+        api = api_factory()
+        limits = api.allowed(handle)
+        if limits is None:
+            return False
+        group, mask = limits
+        ids = tuple(ident for g, n, ident in plan if g == group and (mask >> n) & 1)
+        if ids:
+            api.apply(ids, handle)
+            return True
+    except (AttributeError, OSError, ValueError):
+        pass
+    return False
+
+
 @contextmanager
-def placement(prefer, profile, api_factory=WindowsCPU):
+def placement(prefer, profile, api_factory=WindowsCPU, *, workers=1):
     """Apply soft placement for one launch only. No change on unsupported hosts."""
     if not (prefer or profile):
-        yield None, None
+        token = _worker_sets.set(())
+        try:
+            yield None, None
+        finally:
+            _worker_sets.reset(token)
         return
-    classes, selected = {}, ()
+    classes, selected, plan = {}, (), ()
     status = 'observe'
     try:
         api = api_factory()
@@ -100,17 +137,36 @@ def placement(prefer, profile, api_factory=WindowsCPU):
                 status = 'inherited'
             else:
                 group, mask = limits
-                ids = tuple(ident for (g, n), (ident, grade, available) in items.items()
-                            if g == group and (mask >> n) & 1 and available and grade == highest)
+                candidates = [(g, n, ident) for (g, n), (ident, grade, available) in items.items()
+                              if g == group and (mask >> n) & 1 and available and grade == highest]
+                extend = False
+                if workers > 1:
+                    # Leave scheduling headroom. Filling every performance
+                    # core caused prolonged spin waits at guest barriers.
+                    # Do not infer SMT siblings from processor number parity.
+                    cores = getattr(api, 'cores', {})
+                    distinct = {}
+                    for item in sorted(candidates):
+                        key = cores.get(item[2])
+                        if key is not None:
+                            distinct.setdefault(key, item)
+                    if len(distinct) > workers:
+                        candidates = list(distinct.values())
+                        extend = True
+                ids = tuple(item[2] for item in candidates)
                 status = 'restricted'
                 if ids:
                     api.apply(ids)
                     selected, status = ids, 'selected'
+                    if extend:
+                        plan = tuple(candidates)
     except (AttributeError, OSError, ValueError):
         status = 'unavailable'
+    token = _worker_sets.set(plan)
     try:
         yield dict(requested=prefer, status=status, selected=len(selected)), classes
     finally:
+        _worker_sets.reset(token)
         if selected:
             api.apply(())  # No previous explicit selection was present.
 

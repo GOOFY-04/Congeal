@@ -903,7 +903,9 @@ class Launcher:
     def execute(self, args):
         try:
             from host_cpu import high_qos, placement
-            with (placement(self.options.prefer_performance_cores, self.options.profile_blocks) as (policy, classes),
+            workers = self.options.parallel_workers if getattr(self.options, 'shared_workers', False) else 1
+            with (placement(self.options.prefer_performance_cores, self.options.profile_blocks,
+                            workers=workers) as (policy, classes),
                   high_qos(self.options.high_qos) as qos):
                 if qos is not None:
                     self.report['highQoS'] = qos

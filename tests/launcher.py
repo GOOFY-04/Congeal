@@ -20,7 +20,7 @@ from objc_registry import Method, ObjCRegistry
 from pipeline_abi import PipelineABI
 from verify_geekbench import check_compute_cache, check_linear_storage
 from runner import engine_digest, failure, diagnostic, record_lines
-from host_cpu import high_qos, topology, placement
+from host_cpu import high_qos, place_worker, topology, placement, worker_sets
 from verify_cpu import check_frame_profile, check_placement
 from swift_abi import SwiftABI
 import math_abi
@@ -100,6 +100,62 @@ class PlacementTests(unittest.TestCase):
         del items[0, 0]
         with placement(True, False, lambda: api) as (policy, _):
             self.assertEqual(policy['status'], 'uniform')
+
+    def test_shared_preference_uses_distinct_cores_when_pool_fits(self):
+        # Irregular SMT numbering and duplicate CoreIndex values across groups.
+        entries = [(500, 0, 1, 3, 2), (900, 0, 2, 4, 2), (10, 0, 3, 3, 2),
+                   (7, 0, 7, 4, 2), (55, 0, 8, 8, 0), (98, 1, 0, 3, 2), (75, 0, 6, 7, 2)]
+        blob = b''.join(struct.pack('<IIIHBB2xBB12x', 32, 0, *e, 0) for e in entries)
+        cores, calls = {}, []
+        items = topology(blob, cores)
+        self.assertEqual(cores[500], cores[10])
+        self.assertNotEqual(cores[500], cores[98])
+        api = SimpleNamespace(read=lambda: items, cores=cores, apply=calls.append,
+                              allowed=lambda: (0, 0x1ff))
+        self.assertFalse(worker_sets())
+        with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+            with placement(True, False, lambda: api, workers=2) as (policy, _):
+                self.assertEqual(calls, [(500, 900, 75)])
+                self.assertEqual(policy['selected'], 3)
+                self.assertEqual(worker_sets(), ((0, 1, 500), (0, 2, 900), (0, 6, 75)))
+                with placement(False, False, lambda: self.fail()):
+                    self.assertFalse(worker_sets())
+                self.assertEqual(len(worker_sets()), 3)
+                raise RuntimeError('interrupted')
+        self.assertFalse(worker_sets())
+        self.assertEqual(calls[-1], ())
+        for n in (1, 3, 4):
+            with placement(True, False, lambda: api, workers=n) as (policy, _):
+                self.assertEqual(policy['selected'], 5)
+                self.assertFalse(worker_sets())
+        api.allowed = lambda: None
+        with placement(True, False, lambda: api, workers=2):
+            self.assertFalse(worker_sets())
+        api.allowed = lambda: (0, 0x1ff)
+        api.apply = lambda ids: (_ for _ in ()).throw(OSError('cannot set'))
+        with placement(True, False, lambda: api, workers=2) as (policy, _):
+            self.assertFalse(worker_sets())
+            self.assertEqual(policy['status'], 'unavailable')
+
+    def test_worker_selection_respects_its_own_group_and_mask(self):
+        applied = []
+        plan = ((0, 1, 20), (0, 6, 60), (1, 1, 99))
+        api = SimpleNamespace(allowed=lambda h: (0, 2),
+                              apply=lambda ids, h: applied.append((ids, h)))
+        self.assertFalse(place_worker((), 9, lambda: self.fail()))
+        self.assertTrue(place_worker(plan, 9, lambda: api))
+        self.assertEqual(applied, [((20,), 9)])
+        for limits in (None, (0, 0x80), (2, 0xff)):
+            api.allowed = lambda h: limits
+            self.assertFalse(place_worker(plan, 10, lambda: api))
+        self.assertEqual(len(applied), 1)
+        api.allowed = lambda h: (1, 2)
+        self.assertTrue(place_worker(plan, api_factory=lambda: api))
+        self.assertEqual(applied[-1], ((99,), None))
+        def denied(ids, handle):
+            raise OSError('no selection')
+        api.apply = denied
+        self.assertFalse(place_worker(plan, 9, lambda: api))
 
     def test_thread_qos_restores_only_its_own_preference(self):
         def unavailable():

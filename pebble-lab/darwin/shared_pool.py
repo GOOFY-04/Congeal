@@ -12,6 +12,7 @@ from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_X0 as X0
 from unicorn.unicorn_py3.unicorn import uclib
 
 from image import require
+from host_cpu import place_worker, worker_sets
 from native_gate import Gate
 from runtime import GATE
 from slice_clock import State, build, publish_bounds
@@ -60,8 +61,17 @@ class NativePool:
         self.handle = lib.congeal_lanes_open(count, ct.byref(api), ct.sizeof(api), ct.sizeof(Lane),
                                              ct.sizeof(Trap), ct.sizeof(State), ct.byref(hz))
         self.hz = hz.value
+        self.placed = 0
         if self.handle:
             self._release = weakref.finalize(self, lib.congeal_lanes_close, self.handle)
+            plan = worker_sets()
+            if plan:
+                thread = lib.congeal_lane_thread
+                thread.argtypes, thread.restype = [P, U], P
+                for index in range(1, count):
+                    handle = thread(self.handle, index)
+                    if handle and place_worker(plan, handle):
+                        self.placed += 1
 
     def close(self):
         if self.handle:

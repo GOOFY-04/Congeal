@@ -16,6 +16,7 @@ from unicorn.unicorn_py3.unicorn import uclib
 from guest_regions import intersecting
 from image import require
 from parallel_imports import WorkerHook
+from host_cpu import place_worker, worker_sets
 from runtime import GATE
 from slice_clock import SliceClock, publish_bounds
 
@@ -263,7 +264,9 @@ class SharedWorkers:
         self.blocks = self.build_ns = 0
         self.rejections = {}
         self.last_rejection = None
-        self.executor = ThreadPoolExecutor(count, thread_name_prefix='congeal-ram')
+        # Fallback workers are private to this guest and exit with it.
+        self.executor = ThreadPoolExecutor(count, thread_name_prefix='congeal-ram',
+                                           initializer=place_worker, initargs=(worker_sets(),))
 
     def close(self):
         self.disabled = True
@@ -288,6 +291,7 @@ class SharedWorkers:
                     mappedRounds=self.buffer_rounds, mappedSlices=self.buffer_slices,
                     peakSharedMappings=self.buffer_peak, nativeRounds=self.pool.rounds if self.pool else 0,
                     nativeTraps=self.pool.traps if self.pool else 0,
+                    nativeWorkerPreferences=self.pool.placed if self.pool else 0,
                     sharedRebuilds=self.rebuilds, sharedRefreshes=self.refreshes, sharedHints=self.yields,
                     sharedFallbacks=self.fallbacks, sharedFallbackReasons=dict(self.rejections),
                     sharedBlocks=self.blocks,

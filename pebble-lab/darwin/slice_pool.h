@@ -160,6 +160,12 @@ __declspec(dllexport) LanePool *congeal_lanes_open(unsigned count, const LaneAPI
     return pool;
 }
 
+// Borrow only during setup, before the first group. The pool retains
+// ownership. Lane zero uses the launch thread and has no private handle.
+__declspec(dllexport) HANDLE congeal_lane_thread(LanePool *pool, unsigned index) {
+    return pool && index && index < pool->count ? pool->slots[index].thread : NULL;
+}
+
 __declspec(dllexport) int congeal_lanes_run(LanePool *pool, Lane *lanes, unsigned count) {
     if (!pool || count < 2 || count > pool->count || !lanes)
         return 0;

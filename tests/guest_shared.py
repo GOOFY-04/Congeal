@@ -283,6 +283,37 @@ class SharedTests(unittest.TestCase):
                 self.assertEqual(result['nativeTraps'], 2 if native else 0)
                 self.assertEqual(result['nativeRounds'], int(native))
 
+    def test_native_worker_preference_visits_only_private_threads(self):
+        from unittest.mock import patch
+        import shared_pool
+        plan = ((0, 1, 42),)
+        handles = []
+
+        def record(sets, handle):
+            self.assertEqual(sets, plan)
+            self.assertTrue(handle)
+            handles.append(handle)
+            return len(handles) < 3
+
+        with patch('shared_pool.worker_sets', return_value=plan), patch('shared_pool.place_worker', record):
+            pool = shared_pool.NativePool(4)
+            self.addCleanup(pool.close)
+            self.assertTrue(pool.handle)
+            self.assertEqual(len(set(handles)), 3)
+            self.assertEqual(pool.placed, 2)
+            thread = pool.dll.congeal_lane_thread
+            self.assertFalse(thread(pool.handle, 0))
+            self.assertFalse(thread(pool.handle, 4))
+            self.assertFalse(thread(None, 1))
+            self.assertEqual(handles, [thread(pool.handle, i) for i in range(1, 4)])
+            pool.close()
+        with patch('shared_pool.worker_sets', return_value=()), patch('shared_pool.place_worker') as unexpected:
+            pool = shared_pool.NativePool(2)
+            self.addCleanup(pool.close)
+            self.assertTrue(pool.handle)
+            self.assertEqual(pool.placed, 0)
+            unexpected.assert_not_called()
+
     def test_pool_creation_failure_uses_threaded_path(self):
         from unittest.mock import patch
         with patch('shared_pool.NativePool', return_value=SimpleNamespace(handle=None)):
