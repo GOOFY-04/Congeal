@@ -119,6 +119,44 @@ class CacheTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load(*args)
 
+    def test_declared_empty_xcode_libraries(self):
+        for version, target, os_major in [('3.0', msl.TARGET, 13), ('3.1', msl.TARGET_14, 14)]:
+            data = (b'MTLB' + bytes.fromhex('0180020007000081') + bytes([os_major, 0, 0, 0])
+                    + struct.pack('<9QI4s', 96, 88, 0, 96, 0, 96, 0, 96, 0, 0, b'ENDT'))
+            metal_manifest.check_library(data, version, target=target, empty=True)
+            with self.assertRaises(ValueError):
+                metal_manifest.check_library(data, version, target=target)
+            for n in range(len(data)):
+                with self.assertRaises(ValueError):
+                    metal_manifest.check_library(data[:n] + bytes([data[n] ^ 1]) + data[n+1:],
+                                                 version, target=target, empty=True)
+            with self.assertRaises(ValueError):
+                metal_manifest.check_library(data[:-1], version, target=target, empty=True)
+            with self.assertRaises(ValueError):
+                metal_manifest.check_library(data, '2.3', target=target, empty=True)
+            with self.assertRaises(ValueError):
+                metal_manifest.check_library(data, version, target='wrong', empty=True)
+            lib = self.bin.parent/'tensor.metallib'
+            lib.write_bytes(data)
+            row = dict(file=lib.name, sha256='1'*64, version=version, fastMath=True,
+                       librarySha256=msl.hashlib.sha256(data).hexdigest(), empty=True)
+            path = self.bin.parent/'manifest.json'
+
+            def load(record, schema=2):
+                raw = json.dumps(dict(schema=schema, target=target, libraries=[record])).encode()
+                path.write_bytes(raw)
+                return metal_manifest.load(path, msl.hashlib.sha256(raw).hexdigest())
+
+            self.assertEqual(list(load(row).values()), [data])
+            for value in (False, 1, None, 'yes'):
+                with self.assertRaises(ValueError):
+                    load(dict(row, empty=value))
+            with self.assertRaises(ValueError):
+                load(row, 1)
+            del row['empty']
+            with self.assertRaises(ValueError):
+                load(row)
+
     def test_manifest_validation(self):
         # Tiny container, with just the function/version table and target.
         directory = self.bin.parent

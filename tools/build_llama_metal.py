@@ -13,6 +13,12 @@ from metal_requests import request_key  # noqa: E402
 
 LIBRARY = '42fcf8d0f3c82bf5e674cb5a53facc1367e62720d39df7c472012bdacbda2cd2'
 DEFINITIONS = ['-DGGML_METAL_EMBED_LIBRARY=1']
+# Both modules are entirely conditional on GGML_METAL_HAS_TENSOR.
+# A Metal 3 device never enables the Metal 4 tensor API.
+EMPTY = frozenset((
+    'ac9243659f95bdad79d2477f420ef4d09b639d7d4b1def2a01afc704777985d7',  # fa_tensor
+    '44de5deeb3f20eaecdc43ea1493ee5e4f611ffe2bab9fb306f48deb0f6d9efc4',  # mul_mm_tensor
+))
 
 
 def requests(archive, version):
@@ -49,9 +55,12 @@ def embedded(package, version):
         h = sha256(source).hexdigest()
         key = request_key(h, version, True, DEFINITIONS)
         spec = dict(sha256=h, version=version, fastMath=True, definitions=DEFINITIONS)
+        if h in EMPTY:
+            spec['empty'] = True
         entries[key] = (spec, source)
         cursor = end
     require(len(entries) == len(regions) == 39 and cursor == base+size, 'incomplete Metal source set')
+    require(EMPTY <= {key[0] for key in entries}, 'unexpected tensor source set')
     return entries, notice
 
 
@@ -70,7 +79,8 @@ def main():
     from msl import TARGET, TARGET_14
     target = TARGET_14 if opts.msl == '3.1' else TARGET
     out = checked_directory(opts.out)
-    binaries = (compile_one(spec, source, target=target) for spec, source in entries.values())
+    binaries = (compile_one(spec, source, target=target, empty=spec.get('empty', False))
+                for spec, source in entries.values())
     result = publish(out, entries, binaries, target=target)
     (out/'LICENSE').write_bytes(notice)
     (out/'NOTICE.txt').write_text(

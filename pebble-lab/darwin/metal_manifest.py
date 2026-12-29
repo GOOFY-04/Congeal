@@ -9,9 +9,24 @@ from image import get, require, reserved_name, span
 from msl import TARGET, TARGET_14, _MAX_METALLIB, _valid_library
 
 
-def check_library(data, version, *, target=TARGET):
+def empty_container(version, target):
+    """Exact macOS Xcode 16.4 container without a function or an AIR bitstream."""
+    # No VERS records exist. Only accept the pinned format and deployment
+    # target for an explicitly declared empty result. No caller can obtain
+    # code from such a library.
+    if (version, target) not in (('3.0', TARGET), ('3.1', TARGET_14)):
+        return None
+    os_major = 14 if target == TARGET_14 else 13
+    header = b'MTLB' + struct.pack('<HHHHI', 0x8001, 2, 7, 0x8100, os_major)
+    return header + struct.pack('<9QI4s', 96, 88, 0, 96, 0, 96, 0, 96, 0, 0, b'ENDT')
+
+
+def check_library(data, version, *, target=TARGET, empty=False):
     """Check the function records and AIR triples produced by the Xcode builder."""
     require(_valid_library(data), 'invalid Metal library')
+    if empty:
+        require(data == empty_container(version, target), 'invalid empty Metal library')
+        return
     position, size = get(data, 24, 'QQ')
     count = get(data, position, 'I')[0]
     require(0 < count <= 65536, 'invalid Metal function count')
@@ -94,10 +109,12 @@ def _load(path, expected, *, allow_archive, archive_only=False):
         with file.open('rb') as f:
             data = f.read(size + 1)
         require(len(data) == size and sha256(data).hexdigest() == library, 'Metal library digest mismatch')
+        if 'empty' in row:
+            require(doc['schema'] == 2 and row['empty'] is True, 'invalid empty library declaration')
         if archived:
             target, _ = inspect_archive(data, version, fast)
             require(target == doc['target'], 'Metal archive AIR target mismatch')
         else:
-            check_library(data, version, target=doc['target'])
+            check_library(data, version, target=doc['target'], empty=row.get('empty', False))
         cache[key] = data
     return cache, doc['target']

@@ -25,7 +25,7 @@ def tool(name):
     return [directory/(name+'.exe')]
 
 
-def compile_one(request, source, *, target=TARGET):
+def compile_one(request, source, *, target=TARGET, empty=False):
     flags = compile_flags(source, request['version'], request['fastMath'], request['definitions'],
                           target=target)
     with tempfile.TemporaryDirectory() as temp:
@@ -39,7 +39,7 @@ def compile_one(request, source, *, target=TARGET):
         library = directory/'shader.metallib'
         require(0 < library.stat().st_size <= _MAX_METALLIB, 'oversized Metal library')
         data = library.read_bytes()
-        check_library(data, request['version'], target=target)
+        check_library(data, request['version'], target=target, empty=empty)
         return data
 
 
@@ -68,6 +68,9 @@ def publish(destination, requests, binaries, *, reused=0, archive_target=None, t
         libraries.append((filename, data))
         row = dict(sha256=key[0], version=request['version'], fastMath=key[2],
                    file=filename, librarySha256=sha256(data).hexdigest())
+        if request.get('empty'):
+            require(not archive_target, 'empty libraries cannot be system archives')
+            row['empty'] = True
         if len(key) == 5:
             row['macroSha256'] = key[4]
         rows.append(row)
