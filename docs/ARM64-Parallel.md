@@ -241,11 +241,11 @@ The next vector build accepts contiguous `vDSP_vadd`, `vDSP_maxv` and
 `vDSP_vsmul` on the original engine and resident workers. Each operation
 reads at most 4,096 floats per operand into private scratch space before
 writing the complete destination. The normal handler covers other strides,
-ineligible mappings, nonfinite inputs and signed-zero ties in the maximum.
+ineligible mappings, NaN operands and signed-zero ties in the maximum.
 The worker reports include the committed vector calls in `inlineVectorCalls`.
 The isolated snapshot path keeps these operations on the original CPU.
 
-In the same completion test each mode used 13,402 native vector calls.
+In the initial completion test each mode used 13,402 native vector calls.
 Rates in table order were 1.21, 0.92 and 1.76 tokens/s. The four-engine
 run made 13,859 guest context switches, down from 19,973 in the preceding
 run. All three answer digests matched the original reference.
@@ -789,3 +789,44 @@ four. With the new translation the four-worker rate was 1.78× the
 one-thread rate. Native groups reached four concurrent engines, with
 7.04 and 7.49 seconds of overlap and 24.91 and 26.31 seconds of summed
 worker CPU time. Neither build had any shared-worker fallback or replay.
+
+### Keeping attention reductions on their ARM64 workers
+
+The same b13743 CPU completion exposed two distinct causes of handoffs.
+The initial path rejected the negative infinity in causal masks. It also
+required writable RAM for both inputs to a vector sum even when the first
+input was a read-only weight. Checking only the final answer or total
+number of inline calls can miss this problem. The original engine may
+serve the request after the lane has already stopped.
+
+* A maximum can include either infinity. Addition still defers to the
+  ordinary service for opposite infinities, as well as NaNs. Scaling
+  stays finite-only and reduction results of either zero sign still
+  take the reference path.
+* Read-only data is accepted for bounded vector inputs only. The worker
+  pointer mapper now propagates the read-only flag into its memory view
+  before publication. A single live RW section is still required for the
+  entire output. Executable sources, incomplete spans and active memory
+  observers disable this path. No host pointer is returned to guest code.
+* The two-worker test verifies zero native traps in addition to exact
+  sums and unchanged shared input. It fails if the normal engine handles
+  the operations on behalf of the workers.
+
+Two interleaved ABBA / BAAB sequences compared the dot-product engine
+above with the same engine plus these changes, using four native workers.
+All eight runs generated the pinned 16-token answer without GPU work,
+shared fallback or replay. These are means of four runs per build.
+
+| Qwen2.5 0.5B Q4_K_M | Before | After |
+| --- | ---: | ---: |
+| Decode, tokens/s | 2.8925 | 3.3425 |
+| Total elapsed, s | 18.074 | 17.144 |
+| Inline vector operations | 13,402 | 27,682 |
+| Worker service traps | 1,958.25 | 132.75 |
+| Shared groups | 3,336.25 | 538.75 |
+| Summed worker CPU, s | 24.92 | 30.10 |
+
+A separate trace went from 1,368 addition and 456 maximum traps to
+zero for both. Throughput rose 15.6% while elapsed time fell 5.1%.
+The workers spent 20.8% more aggregate CPU time. These figures include
+busy waits and do not establish improved energy efficiency.

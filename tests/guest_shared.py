@@ -86,17 +86,37 @@ class SharedTests(unittest.TestCase):
         nan = np.array([1., np.nan, -2.], dtype='<f4')
         vm.uc.mem_write(a, nan.tobytes())
         invoke('vDSP_maxv', (a, 1, c, 3), nan.max(), False)
+        mask = np.array([-np.inf, -np.inf, -1., 2., np.inf], dtype='<f4')
+        vm.uc.mem_write(a, mask.tobytes())
+        for n in (1, 2, 3, 4, 5):
+            invoke('vDSP_maxv', (a, 1, c, n), mask[:n].max())
+        invoke('vDSP_vadd', (a, 1, b, 1, c, 1, 5), mask+y[:5])
+        invoke('vDSP_vadd', (b, 1, a, 1, c, 1, 5), y[:5]+mask)
+        invoke('vDSP_vadd', (a, 1, a, 1, c, 1, 5), mask+mask)
+        invoke('vDSP_vsmul', (a, 1, b, c, 1, 5), mask*y[0], False)
+        with np.errstate(invalid='ignore'):
+            invoke('vDSP_vadd', (a, 1, a+16, 1, c, 1, 1), mask[:1]+mask[4:], False)
+        vm.uc.mem_write(a, np.array([-np.inf, -0., 0.], dtype='<f4').tobytes())
+        invoke('vDSP_maxv', (a, 1, c, 3), np.float32(0), False)
         # Legal destination spanning two mappings uses the original service.
         vm.uc.mem_map(c+32768, 4096, 3)
         invoke('vDSP_vadd', (b, 1, b, 1, c+32764, 1, 8), y[:8]+y[:8], False, c+32764)
 
     @unittest.skipUnless(hasattr(uclib, 'congeal_import_vector_v1'), 'vector transfer hook')
     def test_vector_workers(self):
+        self.vector_workers(3)
+
+    @unittest.skipUnless(hasattr(uclib, 'congeal_import_vector_ro_v1'), 'read-only vector input')
+    def test_readonly_vector_workers(self):
+        self.vector_workers(1)
+
+    def vector_workers(self, permission):
         # Two ARM64 lanes add in place with no shared destinations.
         vm = workers(2, (0xaa1e03f8, 0xaa0003e4, 0xd63f0260, 0xd65f0300), same=False)
         b = 0x90000
         vm.uc.mem_map(b, 4096, 3)
         vm.uc.mem_write(b, struct.pack('<256f', *range(256)))
+        vm.uc.mem_protect(b, 4096, permission)
         vm.uc.reg_write(X0+19, vm.stubs['_vDSP_vadd'])
         for i in range(2):
             vm.uc.mem_write(DATA+i*4096, struct.pack('<256f', *([i+.5]*256)))
@@ -104,11 +124,50 @@ class SharedTests(unittest.TestCase):
         values, _, stats = join(vm)
         self.assertEqual(values, [0, 0])
         self.assertEqual(stats['sharedSlices'], 2)
+        self.assertEqual(stats['nativeTraps'], 0)
+        self.assertEqual(vm.uc.mem_read(b, 1024), struct.pack('<256f', *range(256)))
         self.assertEqual(vm.native_gate.state.vector_calls, 2)
         self.assertEqual(vm.events['vDSP_vadd'], 2)
         for i in range(2):
             actual = struct.unpack('<256f', vm.uc.mem_read(DATA+i*4096, 1024))
             self.assertEqual(actual, tuple(i+.5+j for j in range(256)))
+
+    @unittest.skipUnless(hasattr(uclib, 'congeal_import_vector_ro_v1'), 'read-only vector input')
+    def test_readonly_vectors_are_sources_only(self):
+        from unittest.mock import patch
+        from guest_scheduler import SchedulerGuest
+        from unicorn.arm64_const import UC_ARM64_REG_LR as LR
+        vm = SchedulerGuest(native=True, resources=True)
+        vm.heap_size = 4096
+        a, b, c = DATA, DATA+16384, DATA+32768
+        data = struct.pack('<4096f', *range(4096))
+        for addr in (a, b, c):
+            vm.uc.mem_map(addr, 16384, 3)
+            vm.uc.mem_write(addr, data)
+        for addr in (a, b):
+            vm.uc.mem_protect(addr, 16384, 1)
+
+        def add(left, right, dest, count=4096, *, inline=True):
+            before = vm.native_gate.state.vector_calls
+            args = left, 1, right, 1, dest, 1, count
+            vm.uc.reg_write_batch([(LR, RETURN), *((X0+i, x) for i, x in enumerate(args))])
+            # Observe misses without letting the ordinary host service write.
+            with patch('accelerate.call', return_value=0) as slow:
+                vm.scheduler.run(vm.stubs['_vDSP_vadd'], RETURN, 2_000_000)
+                self.assertEqual(slow.call_count, int(not inline))
+            self.assertEqual(vm.native_gate.state.vector_calls-before, int(inline))
+
+        add(a, b, c)
+        self.assertEqual(vm.uc.mem_read(c, 16384), struct.pack('<4096f', *range(0, 8192, 2)))
+        add(a, b, a, inline=False)
+        add(c, a, b, inline=False)
+        add(a+4, b, c, inline=False)  # consecutive read-only regions
+        add(b, c, c+8, inline=False)  # incomplete destination
+        for perm in (5, 0, 2, 7, 1):
+            vm.uc.mem_protect(a, 16384, perm)
+            add(a, b, c, 3, inline=perm == 1)
+        self.assertEqual(vm.uc.mem_read(a, 16384), data)
+        self.assertEqual(vm.uc.mem_read(b, 16384), data)
 
     def test_contended_rmw(self):
         # Every lane increments the same guest word. Return the value before

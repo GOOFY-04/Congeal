@@ -498,6 +498,15 @@ void address_space_dispatch_compact(AddressSpaceDispatch *d)
     }''')
     execution += '\n' + Path(__file__).with_name('guest-radix.inc').read_text(encoding='utf-8')
     helpers = Path(__file__).with_name('guest-flat.inc').read_text(encoding='utf-8')
+    # The pointer-backed mapper sets perms but normally leaves readonly
+    # clear. Mirror the parent's R/RX distinction before a worker publishes
+    # the region to the flat view and the address-space dispatch.
+    anchor = '    memory_region_init_ram_ptr(uc, ram, size, ptr);'
+    if memory.count(anchor) != 1:
+        raise SystemExit('unexpected pointer-backed RAM mapper')
+    memory = memory.replace(anchor, anchor + '''
+    if (uc->congeal_shared_cpu && !(perms & UC_PROT_WRITE))
+        ram->readonly = true;''')
     marker = 'static bool flatview_update(FlatView *fv, MemoryRegion *mr)'
     memory = memory.replace(marker, helpers + '\n' + marker)
     memory = memory.replace('''        mr->readonly = readonly;
@@ -1122,6 +1131,12 @@ unsigned congeal_import_vector_v1(void)
 }
 
 UNICORN_EXPORT
+unsigned congeal_import_vector_ro_v1(void)
+{
+    return 1;
+}
+
+UNICORN_EXPORT
 int congeal_import_data_v1(uc_engine *uc, uc_hook hh,
     int (*attempt)(void *, uint32_t, uint64_t *, void *,
                    int (*)(void *, uint64_t, uint64_t *, uint32_t, int)))
@@ -1653,12 +1668,14 @@ void *HELPER(congeal_dynamic_target)(CPUARMState *env)
  * trigger an I/O callback, or expose a pointer to the mapped RAM. */
 MemoryRegion *congeal_direct_region_aarch64(struct uc_struct *, hwaddr, hwaddr, bool);
 
-static inline uint8_t *congeal_ram(struct uc_struct *uc, uint64_t addr, hwaddr bytes)
+static inline uint8_t *congeal_ram_span(struct uc_struct *uc, uint64_t addr,
+                                         hwaddr bytes, bool vector_read)
 {
-    MemoryRegion *mr = congeal_direct_region_aarch64(uc, addr, bytes, false);
-    if (!mr || !mr->ram || !mr->enabled || mr->subpage || mr->readonly ||
-        mr->is_iommu || mr->container != uc->system_memory ||
-        mr->perms != (UC_PROT_READ | UC_PROT_WRITE) || addr < mr->addr) {
+    MemoryRegion *mr = congeal_direct_region_aarch64(uc, addr, bytes, vector_read);
+    if (!mr || !mr->ram || !mr->enabled || mr->subpage ||
+        mr->is_iommu || mr->container != uc->system_memory || addr < mr->addr ||
+        (mr->readonly ? (!vector_read || mr->perms != UC_PROT_READ)
+                      : mr->perms != (UC_PROT_READ | UC_PROT_WRITE))) {
         return NULL;
     }
     hwaddr offset = addr - mr->addr;
@@ -1669,6 +1686,11 @@ static inline uint8_t *congeal_ram(struct uc_struct *uc, uint64_t addr, hwaddr b
         return NULL;
     }
     return (uint8_t *)ram->host + offset;
+}
+
+static inline uint8_t *congeal_ram(struct uc_struct *uc, uint64_t addr, hwaddr bytes)
+{
+    return congeal_ram_span(uc, addr, bytes, false);
 }
 
 static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
@@ -1766,7 +1788,9 @@ static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
                   (addr & uc->target_page_align) + bytes > uc->target_page_size))) {
         return 0;
     }
-    uint8_t *p = congeal_ram(uc, addr, bytes);
+    /* Read-only weights are legal vector inputs. Keep the short string,
+     * scalar and write paths restricted to read/write mappings. */
+    uint8_t *p = congeal_ram_span(uc, addr, bytes, !write && raw && tag == 0x30000u);
     if (!p) {
         return 0;
     }

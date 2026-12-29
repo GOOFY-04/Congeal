@@ -973,9 +973,14 @@ static int vector_import(void *uc, Gate *gate, Entry *entry, uint64_t *x, Transf
         return 0;
     // Preserve NaN payloads and the original reduction's signed-zero
     // behavior by routing those cases to the ordinary service.
+    // Attention masks contain -infinity. Both infinities are ordered,
+    // but adding opposite signs would create a NaN. Keep SCALE finite.
     for (uint32_t i = 0; i < n; ++i) {
-        if ((a.bits[i] & 0x7fffffffu) >= 0x7f800000u ||
-            (op == ADD && (b.bits[i] & 0x7fffffffu) >= 0x7f800000u))
+        uint32_t left = a.bits[i] & 0x7fffffffu;
+        if (left > 0x7f800000u || (op == SCALE && left == 0x7f800000u))
+            return 0;
+        if (op == ADD && ((b.bits[i] & 0x7fffffffu) > 0x7f800000u ||
+            (left == 0x7f800000u && (a.bits[i] ^ b.bits[i]) == 0x80000000u)))
             return 0;
     }
     if (op == SCALE && (b.bits[0] & 0x7fffffffu) >= 0x7f800000u)
