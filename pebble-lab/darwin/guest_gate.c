@@ -2,6 +2,10 @@
 // Optional fast path for the launcher's synchronous ARM64 import traps.
 // Guest addresses are never host pointers. All guest memory transfers
 // go through Unicorn. The table and every callback come from the host.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#define NOGDI
+#include <windows.h>
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
@@ -140,7 +144,8 @@ _Static_assert(sizeof(Gate) == 408 && sizeof(Entry) == 24, "native import ABI mi
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
-       MUTEX = 4096, UNFAIR = 8192, RESIZE = 16384, ZEROED = 32768, TSD = 65536, FREAD = 131072 };
+       MUTEX = 4096, UNFAIR = 8192, RESIZE = 16384, ZEROED = 32768, TSD = 65536, FREAD = 131072,
+       UPTIME = 262144 };
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -731,8 +736,11 @@ static int simple_lock(Gate *gate, Entry *entry, uint64_t *x, void *uc, Transfer
             return 0;
         ++gate->unfair_calls;
     }
+    // A trylock reaches this point only for a known, free slot. Contention
+    // and recursive acquisition stay with the scheduler. The two APIs
+    // return different values on success (zero for pthreads, true for os).
     slot[1] = unlock ? 0 : gate->thread;
-    *x = 0;
+    *x = unfair && entry->reg == 2;
     ++entry->calls;
     ++gate->lock_calls;
     return 1;
@@ -755,6 +763,19 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     }
     if (entry->kind == MUTEX)
         return simple_lock(gate, entry, x, NULL, NULL);
+    if (entry->kind == UPTIME) {
+        // The host verified an exact integral nanosecond scale and epoch.
+        // A time query must not overtake deferred guest messages.
+        LARGE_INTEGER now;
+        if (entry->reg <= 0 || gate->pending || gate->draws->limit ||
+            (gate->bindings && gate->bindings->limit) || descriptor_active(gate) ||
+            !QueryPerformanceCounter(&now) || now.QuadPart < 0 ||
+            now.QuadPart > INT64_MAX / entry->reg)
+            return 0;
+        x[0] = (uint64_t)now.QuadPart * (unsigned)entry->reg;
+        ++entry->calls;
+        return 1;
+    }
     if (entry->kind == UNARY && arena_import(gate, entry, x)) {
         ++gate->arena->inlined;
         return 1;

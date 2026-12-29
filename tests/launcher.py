@@ -2159,10 +2159,13 @@ class BenchmarkTests(unittest.TestCase):
         combined = dict(fast, nativeObjCCalls=36, batchedIndirectDraws=12, nativeNilArcCalls=4,
                         nativeResourceCalls=19, nativeStrongStores=8, inlineImportCalls=27)
         check_imports(dict(record, processes=[combined]))
-        counted = dict(combined, inlineLockCalls=9, inlineUnfairLockCalls=3, inlineMathCalls=5)
+        counted = dict(combined, inlineLockCalls=9, inlineUnfairLockCalls=3, inlineMathCalls=5,
+                       clockCalls=10, inlineClockCalls=7)
         check_imports(dict(record, processes=[counted, counted]))
         for change in (dict(inlineMathCalls=7), dict(inlineMathCalls=True), dict(inlineLockCalls=2),
-                       dict(inlineUnfairLockCalls=-1), dict(inlineLockCalls=True)):
+                       dict(inlineUnfairLockCalls=-1), dict(inlineLockCalls=True),
+                       dict(inlineClockCalls=11), dict(inlineClockCalls=-1),
+                       dict(inlineClockCalls=True), dict(clockCalls=None)):
             with self.assertRaises(ValueError):
                 check_imports(dict(record, processes=[dict(counted, **change)]))
         with self.assertRaises(ValueError):

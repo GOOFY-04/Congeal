@@ -172,6 +172,7 @@ def counters(vm):
         nativeImports=bool(vm.native_gate),
         inlineImportCalls=vm.native_gate.state.inline_calls if vm.native_gate else 0,
         inlineMathCalls=vm.native_gate.state.inline_math if vm.native_gate else 0,
+        inlineClockCalls=vm.native_gate.clock_calls if vm.native_gate else 0,
         inlinePthreadSpecificCalls=vm.native_gate.state.tsd_calls if vm.native_gate else 0,
         inlineFreadCalls=vm.native_gate.state.file_calls if vm.native_gate else 0,
         inlineFreadBytes=vm.native_gate.state.file_bytes if vm.native_gate else 0,

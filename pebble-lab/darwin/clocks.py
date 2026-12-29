@@ -22,6 +22,25 @@ if os.name == 'nt':
         return (stamp.value - 116444736000000000)*100
 
 
+def counter_scale():
+    """Nanoseconds per Windows tick, only for an exact match to guest uptime."""
+    if os.name != 'nt' or uptime_ns is not time.perf_counter_ns:
+        return 0
+    kernel = ct.windll.kernel32
+    rate, stamp = ct.c_int64(), ct.c_int64()
+    if not kernel.QueryPerformanceFrequency(ct.byref(rate)) or rate.value <= 0:
+        return 0
+    scale, remainder = divmod(1_000_000_000, rate.value)
+    if remainder:
+        return 0
+    # Older interpreters may subtract a process-specific offset. Raw ticks
+    # must lie between two ordinary calls in the guest's existing epoch.
+    before = uptime_ns()
+    if not kernel.QueryPerformanceCounter(ct.byref(stamp)):
+        return 0
+    return scale if before <= stamp.value * scale <= uptime_ns() else 0
+
+
 # Dispatch time points use the same 1:1 Mach timebase as posix_abi. Wall
 # deadlines encode negative UTC nanoseconds. Continuous time sets bit 63.
 FOREVER = (1 << 64) - 1

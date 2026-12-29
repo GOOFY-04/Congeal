@@ -23,6 +23,19 @@ The [universal release](https://github.com/futuredo/swarm-ecs-sandbox/releases/t
 * **Keyboard input.** The launcher sends Space, 2 and Space as six key events. The test checks the highlighted Overview and Navigation tabs, the pause label and motion in a fixed 182 × 119 region. It counts pixels where at least one RGB channel changed by more than 20. The region changed by 3,417 pixels before pause, zero during pause, zero after the view switch while paused, and 3,712 after resume.
 * **Readback and exit.** The player's [built-in capture mode](https://github.com/futuredo/swarm-ecs-sandbox/blob/v0.4.0/Assets/SwarmSandbox/Runtime/SwarmAutomatedCapture.cs) synchronized 2,073,600 bytes and wrote a PNG to the guest filesystem. After the application exited normally, the harness decoded that PNG and compared all 518,400 RGB pixels with the last four independently captured drawables. Presentation 117 matched exactly in the default run and 118 in the BC run. The check allows a different matching frame within that range on another run.
 
+### Lock and clock overhead
+
+The native import bridge handles a successful `pthread_mutex_trylock` or `os_unfair_lock_trylock` only after observing a release and finding a free cached slot. Contended and recursive acquisitions still go through the scheduler. For `mach_absolute_time` and `mach_continuous_time`, the bridge checks whether the Windows performance counter has the same epoch as the existing guest clock and an exact integer conversion to nanoseconds. Pending graphics work forces the ordinary service. The [scheduler tests](../tests/guest_scheduler.py) cover return values, ownership handoffs, clock bounds and fallback.
+
+Two `swarm-exit-bc` runs on the same host with the same vector engine and Vulkan DLL both ended at a matching screenshot and a normal guest exit.
+
+| Run | Wall seconds | Presentations | Inlined locks | Inlined Mach calls / all clock calls | Exact screenshot match |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before | 163.28 | 99 | 1,123,673 | 0 / 275,814 | 98 |
+| After | 118.14 | 90 | 1,439,544 | 269,589 / 276,391 | 89 |
+
+Splash timing, simulation work and host load varied. These are end-to-end observations. Use the counters to confirm the fast paths on a new run.
+
 ### Mouse input
 
 The [window test](../tests/pointer_apps.py) waits for the player's deterministic probe to pass before scheduling input. Its hidden Win32 window receives nine pointer messages, including a press and release on separate frames. The test clicks Pause, Navigation and Resume and checks the tab highlight and agent movement. It uses the same 182 × 119 image region as the keyboard test. Changed pixel counts were 3,266 before pause, zero while paused, zero after switching tabs and 3,005 after resume.

@@ -22,6 +22,11 @@ def check_fast_imports(row, *, draws=None):
         if not (type(locks) is int and type(unfair) is int and 0 <= unfair <= locks
                 and (row.get('nativeImports', True) or not locks)):
             raise ValueError('inconsistent inline lock counters')
+    if 'inlineClockCalls' in row:
+        fast, total = row['inlineClockCalls'], row.get('clockCalls')
+        if not (type(fast) is int and type(total) is int and 0 <= fast <= total
+                and (row.get('nativeImports', True) or not fast)):
+            raise ValueError('inconsistent inline clock counters')
     if 'inlineMathCalls' in row:
         fp, math = row['inlineMathCalls'], row.get('nativeMathCalls')
         if not (type(fp) is int and type(math) is int and 0 <= fp <= math

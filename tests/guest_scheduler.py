@@ -38,7 +38,7 @@ class SchedulerGuest(Guest):
             'objc_autoreleaseReturnValue', 'objc_retainAutoreleasedReturnValue',
             'swift_bridgeObjectRetain', 'swift_bridgeObjectRelease', 'swift_beginAccess', 'swift_endAccess',
             DATA_INDEX, STRING_COMPARE, *HASH_ARITY, '_tlv_bootstrap',
-            'pthread_getspecific', 'pthread_setspecific',
+            'pthread_getspecific', 'pthread_setspecific', 'mach_absolute_time', 'mach_continuous_time',
             'pthread_join', 'pthread_exit', 'pthread_cond_timedwait', 'pthread_cond_timedwait_relative_np',
             'dispatch_time', 'dispatch_walltime', 'dispatch_semaphore_wait', 'dispatch_semaphore_signal',
         ))
@@ -422,6 +422,47 @@ class SchedulerTests(unittest.TestCase):
         del owners[a]
         self.assertFalse(owners)
 
+    def test_mach_uptime_matches_slow_clock_and_drains_pending_work(self):
+        def setup():
+            vm = SchedulerGuest(native=True, resources=True)
+            vm.heap_size = 4096
+            vm.scheduler.slice_end = time.monotonic() + 15
+            return vm, vm.native_gate
+
+        def invoke(name):
+            vm.uc.reg_write_batch([(X0, 123), (X0+1, 456), (LR, RETURN)])
+            gate.begin_slice()
+            try:
+                vm.uc.emu_start(vm.stubs['_'+name], RETURN)
+                self.assertEqual(vm.uc.reg_read(X0+1), 456)
+                return vm.uc.reg_read(X0)
+            finally:
+                gate.collect()
+
+        vm, gate = setup()
+        names = ('mach_absolute_time', 'mach_continuous_time')
+        active = int(gate.inline and bool(clocks.counter_scale()))
+        interrupted = []
+        for i, name in enumerate(names):
+            start = clocks.uptime_ns()
+            now = invoke(name)
+            self.assertLessEqual(start, now)
+            self.assertLessEqual(now, clocks.uptime_ns())
+            self.assertEqual(gate.clock_calls, active * (i+1))
+            vm.pending_graphics = SimpleNamespace(
+                interrupt=lambda op, *args, **kwargs: interrupted.append(op) or False)
+            self.assertGreaterEqual(invoke(name), now)
+            self.assertEqual(gate.clock_calls, active * (i+1))
+            self.assertEqual(vm.events[name], 2)
+            vm.pending_graphics = None
+        self.assertEqual(interrupted, list(names))
+        self.assertEqual(gate.math_calls, 0)
+        with patch.object(clocks, 'uptime_ns', return_value=13579):
+            self.assertEqual(clocks.counter_scale(), 0)
+            vm, gate = setup()
+            self.assertEqual([invoke(n) for n in names], [13579, 13579])
+            self.assertEqual(gate.clock_calls, 0)
+
     def test_cached_locks_match_handoffs_trylock_and_recursive_ownership(self):
         from audio_abi import AudioABI
         from swift_abi import SwiftABI
@@ -476,6 +517,21 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(gate.math_calls, 0)
             self.assertEqual(vm.events[prefix+'lock'], 5)
             self.assertEqual(vm.events[prefix+'unlock'], 5)
+            # Only a free slot is eligible. A busy trylock must run the
+            # ordinary scheduler, promote the owner and leave neither blocked.
+            success = int(prefix.startswith('os_'))
+            calls = gate.state.lock_calls
+            self.assertEqual(invoke(one, 'trylock'), success)
+            self.assertEqual(gate.state.lock_calls, calls + active)
+            self.assertEqual(invoke(two, 'trylock'), 0 if success else 16)
+            self.assertFalse(two.wait)
+            self.assertEqual(invoke(one, 'unlock'), 0)
+            self.assertEqual(gate.state.lock_calls, calls + active)
+            self.assertEqual(invoke(two, 'trylock'), success)
+            self.assertEqual(invoke(two, 'unlock'), 0)
+            self.assertEqual(gate.state.lock_calls, calls + 3 * active)
+            self.assertEqual(vm.events[prefix+'trylock'], 4)
+            self.assertEqual(vm.uc.mem_read(LEFT, 12), struct.pack('<III', 0x11111111, 0, 0x77777777))
             # A slow or invalid operation must see the cached owner, never
             # overwrite it. Even a failed release invalidates that slot.
             invoke(one, 'lock')
@@ -497,7 +553,7 @@ class SchedulerTests(unittest.TestCase):
             if prefix.startswith('pthread'):
                 scheduler.mutex_types[address] = 2
                 invoke(one, 'lock')
-                invoke(one, 'lock')
+                self.assertEqual(invoke(one, 'trylock'), 0)
                 self.assertEqual(scheduler.mutex_depth[address], 1)
                 invoke(one, 'unlock')
                 self.assertEqual(scheduler.mutex[address], one.ident)

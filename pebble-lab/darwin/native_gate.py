@@ -19,10 +19,12 @@ P, Q, U, I = ct.c_void_p, ct.c_uint64, ct.c_uint32, ct.c_int
 SINGLE, BINARY, MATH, UNARY, SERVICE, HASH, NIL_ARC, STORE = 1, 2, 4, 8, 16, 32, 64, 128
 ARC_OFFER, TLV, LDEXP, SINCOS = 256, 512, 1024, 2048
 MUTEX, UNFAIR, RESIZE, ZEROED = 4096, 8192, 16384, 32768
-TSD, FREAD = 65536, 131072
-NON_MATH = (TLV, MUTEX, UNFAIR, RESIZE, ZEROED, TSD, FREAD)
+TSD, FREAD, UPTIME = 65536, 131072, 262144
+NON_MATH = (TLV, MUTEX, UNFAIR, RESIZE, ZEROED, TSD, FREAD, UPTIME)
 LOCK_OPS = {'pthread_mutex_lock': (MUTEX, 1), 'pthread_mutex_unlock': (MUTEX, -1),
-            'os_unfair_lock_lock': (UNFAIR, 1), 'os_unfair_lock_unlock': (UNFAIR, -1)}
+            'pthread_mutex_trylock': (MUTEX, 2),
+            'os_unfair_lock_lock': (UNFAIR, 1), 'os_unfair_lock_unlock': (UNFAIR, -1),
+            'os_unfair_lock_trylock': (UNFAIR, 2)}
 # Restrict direct Swift exports to scalar arguments. The raw-buffer
 # overload and all calls with guest object references stay in the VM.
 HASH_ARITY = {
@@ -258,6 +260,7 @@ class NativeGate:
         self.arena = install(vm, self.dll)
         self.crt = ct.CDLL('ucrtbase.dll')
         self.math_calls = self.unary_calls = self.objc_calls = self.swift_calls = 0
+        self.clock_calls = 0
         self.indexed_draws = self.inline_bytes = self.range_calls = self.range_records = 0
         self.render_calls = self.render_bindings = self.render_states = self.nil_arc_calls = 0
         self.ownership = Ownership() if getattr(vm.extension, 'native_resource_refs', False) else None
@@ -289,6 +292,13 @@ class NativeGate:
                 continue
             if name in LOCK_OPS and self.ownership is not None:
                 table[index].kind, table[index].reg = LOCK_OPS[name]
+            elif (name in ('mach_absolute_time', 'mach_continuous_time')
+                  and self.ownership is not None and name in vm.extension.functions):
+                import clocks
+                scale = clocks.counter_scale()
+                if not scale:
+                    continue
+                table[index].kind, table[index].reg = UPTIME, scale
             elif name == 'fread' and self.ownership is not None:
                 table[index].kind = FREAD
             elif name == '_tlv_bootstrap' and self.ownership is not None:
@@ -415,7 +425,7 @@ class NativeGate:
             return 2 if self.inline_data else 0
         if kind & (MATH | LDEXP | SINCOS):
             return 4 if self.inline_fp else 0
-        if kind in (NIL_ARC, ARC_OFFER, UNARY, MUTEX):
+        if kind in (NIL_ARC, ARC_OFFER, UNARY, MUTEX, UPTIME):
             return 1
         return 0
 
@@ -945,6 +955,8 @@ class NativeGate:
                     self.objc_calls += entry.calls
                 elif entry.kind == HASH:
                     self.swift_calls += entry.calls
+                elif entry.kind == UPTIME:
+                    self.clock_calls += entry.calls
                 elif entry.kind not in NON_MATH:
                     self.math_calls += entry.calls
                 entry.calls = 0
