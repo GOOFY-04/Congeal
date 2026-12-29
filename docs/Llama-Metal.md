@@ -337,3 +337,49 @@ A separate development run used the same pp32 and tg16 settings with `--repack 0
 | SIMD32 | 51.30 ± 1.16 | 2.934 ± 0.030 | 318 / 34,344 |
 
 The SIMD32 generation mean was 4.62 times the translated CPU mean. To reproduce it, select `qwen2.5-1.5b-instruct-q4_k_m.gguf` in the benchmark loop above and run the `simd` order. The harness checks the repack flag in each timing record.
+
+## Windows CPU and Vulkan controls
+
+[llama_windows.py](../tests/llama_windows.py) compares the ARM64 distributions with a second build of [b13743](https://github.com/ggml-org/llama.cpp/releases/tag/b13743) on the same computer. It runs the upstream x64 Windows versions of `llama-perplexity` and `llama-bench` from `llama-b13743-bin-win-vulkan-x64.zip` (SHA-256 `d6c64cfcc83d06215347d721d76b2ed865e4ae248b09117bb2a3a469b7450832`). The ARM64 tarball has SHA-256 `fb427cec41ab9f33b0be11c321cf532b4e469b486a2db37fcaff3ae5c09f313d`. Test inputs, extracted executables, logs and logits stay local.
+
+Both builds read the same Q4_K_M file and score the same 30 positions. The native CPU setting uses `-dev none -ngl 0`. The GPU setting selects the single adapter matching the guest report by name. On this hybrid laptop that was the RTX 4060 Laptop, listed second. The check requires 25/25 or 29/29 layers offloaded and the expected GPU weight buffer in both utilities. CPU runs must place zero layers on the GPU. Model repacking is off for 1.5B.
+
+| Qwen2.5 | Windows CPU PPL | Windows Vulkan PPL | ARM64 Metal SIMD32 PPL | Top-1 vs Vulkan | Mean TV vs Vulkan | Mean KL from Vulkan |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.5B | 77.7679 | 76.8051 | 76.9950 | 30/30 | 0.00813 | 0.000234 |
+| 1.5B | 68.8523 | 68.9732 | 69.0000 | 30/30 | 0.01256 | 0.000556 |
+
+Reversing the native run order gave identical KLD files per backend. The Vulkan comparison requires 30 top-1 matches, mean KL below 0.001 and an absolute relative PPL difference below 0.5% on this input. These are separate sample-specific checks. The 1.5B result still exceeds the translated CPU comparison limit above. Against the Windows CPU, SIMD32 matches 28/30 top choices with mean KL 0.01312.
+
+| Qwen2.5 | Windows backend | pp32 tokens/s, run 1 / 2 | tg16 tokens/s, run 1 / 2 |
+| --- | --- | ---: | ---: |
+| 0.5B | CPU | 65.85 / 87.41 | 21.15 / 26.53 |
+| 0.5B | Vulkan | 4112.46 / 5267.81 | 245.73 / 244.25 |
+| 1.5B | CPU | 48.31 / 39.15 | 12.02 / 11.19 |
+| 1.5B | Vulkan | 3120.59 / 3140.91 | 142.02 / 143.54 |
+
+Values are means of three timed samples per run. The Windows and ARM64 builds use different CPU implementations, GPU kernels, command paths and instrumentation. The Unity tour ran concurrently. The gap includes all of these effects.
+
+First produce the ARM64 probability directories above. Supply the engine and backend used to create those reports. The verifier checks the recorded execution and exported distributions even when the separate CPU-distance assertion fails.
+
+```powershell
+$inputs = 'target/llama'
+foreach ($size in '0.5b', '1.5b') {
+  $model = "qwen2.5-$size-instruct-q4_k_m.gguf"
+  foreach ($first in 'vulkan', 'cpu') {
+    $opts = @(
+      '--archive', "$inputs/llama-b13743-bin-macos-arm64.tar.gz",
+      '--windows', "$inputs/llama-b13743-bin-win-vulkan-x64.zip",
+      '--model', "$inputs/$model", '--gpu', '4060', '--first', $first,
+      '--engine', 'target/guest-engine/vectors',
+      '--backend', 'target/multi-draw/release/reverse_molten.dll',
+      '--guest', "$inputs/probabilities-$model",
+      '--out', "$inputs/windows-$first-$model"
+    )
+    python -I -B tests/llama_windows.py @opts
+    if ($LASTEXITCODE) { throw 'Native comparison failed' }
+    python -I -B tests/llama_windows.py @opts --verify-only
+    if ($LASTEXITCODE) { throw 'Native evidence changed' }
+  }
+}
+```

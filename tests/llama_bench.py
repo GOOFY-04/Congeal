@@ -60,7 +60,7 @@ def throughput(row, tokens):
     return dict(mean=row['avg_ts'], stdev=row['stddev_ts'], samples=ts)
 
 
-def results(text, mode, device, model):
+def results(text, mode, device, model, *, windows=None):
     check('Validation Error' not in text and 'VUID-' not in text and 'Congeal stopped' not in text,
           'validation or launcher error')
     rows = [json.loads(s) for s in text.splitlines() if s.startswith('{')]
@@ -70,6 +70,16 @@ def results(text, mode, device, model):
                     model_size=spec['size'], model_n_params=spec['params'], n_batch=2048, n_ubatch=512,
                     repack=model != QWEN15, n_threads=1, n_gpu_layers=0 if mode == 'cpu' else 99, flash_attn=0, n_depth=0,
                     type_k='f16', type_v='f16', type_act='f32', no_kv_offload=False, embeddings=False)
+    if windows is not None:
+        # Native -dev selects one adapter. gpu_info can list all adapters,
+        # including an integrated GPU. Check the selected device in both
+        # the timing record and the verbose layer-placement log.
+        expected.pop('cpu_info')
+        expected.pop('gpu_info')
+        expected.pop('model_filename')
+        expected.update(devices=windows, backends='Vulkan')
+        check(all(Path(row['model_filename']).name == model and device in row['gpu_info'].split(', ')
+                  for row in rows), 'unexpected native benchmark model or GPU')
     check([(row['n_prompt'], row['n_gen']) for row in rows] == [(PROMPT, 0), (0, GENERATION)]
           and all(row[k] == v for row in rows for k, v in expected.items()), 'unexpected benchmark options')
     return dict(pp32=throughput(rows[0], PROMPT), tg16=throughput(rows[1], GENERATION))
