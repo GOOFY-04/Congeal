@@ -1,7 +1,8 @@
 """Paired ARM64 dispatch timings for two trusted Windows Unicorn builds.
 
 Only one worker executes at a time. The measured interval includes the first
-translation and the real scheduler. VM construction and explicit GC are outside it.
+translation and the real scheduler for guest loops. Mapping tests time host API
+calls with live ranges already installed. VM construction and explicit GC are outside it.
 """
 import argparse
 from contextlib import contextmanager
@@ -18,7 +19,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CASES = ('loop', 'direct', 'blr', 'rotate-96', 'stride-64k', 'stub', 'release-nil')
-CASES = (*DEFAULT_CASES, 'text-call', 'text-branch', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf')
+CASES = (*DEFAULT_CASES, 'text-call', 'text-branch', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf',
+         'maps-32', 'maps-160', 'maps-384', 'maps-768')
 WARMUPS = 4
 
 
@@ -59,10 +61,47 @@ def counter(thread):
     return read
 
 
+def mapping_trial(name, count, read):
+    """Measure a borrowed buffer lifecycle against disjoint live RAM."""
+    import unicorn as u
+    from unicorn.arm64_const import UC_CPU_ARM64_MAX
+
+    uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+    uc.ctl_set_page_size(4096)
+    uc.ctl_set_cpu_model(UC_CPU_ARM64_MAX)
+    uc.mem_map(0x10000, 0x4000, 5)
+    live = int(name.split('-')[1])
+    for j in range(live):
+        uc.mem_map(0x1000000 + j*0x600000, 4096, 3)
+    buf = ct.create_string_buffer(65536)
+    host = ct.addressof(buf)
+    calls = max(16, (count//16384//16)*16)
+
+    def cycle(i):
+        addr = (1 << 34) + 0x20000*((i*37) % 15)
+        size = 4096*(1+i % 16)
+        uc.mem_map_ptr(addr, size, 3, host)
+        uc.mem_protect(addr, size, 1)
+        uc.mem_protect(addr, size, 3)
+        uc.mem_unmap(addr, size)
+
+    for i in range(16):
+        cycle(i)
+    start = read()
+    for i in range(calls):
+        cycle(i)
+    cycles = read()-start
+    if cycles <= 0 or len(list(uc.mem_regions())) != live+1 or any(buf.raw):
+        raise RuntimeError('incorrect mapping count or changed external storage')
+    return cycles/calls
+
+
 def trial(name, count, read):
     from guest_scheduler import CODE, LEFT, RETURN, X0, SchedulerGuest
     from unicorn.arm64_const import UC_CPU_ARM64_MAX, UC_ARM64_REG_PC
 
+    if name.startswith('maps-'):
+        return mapping_trial(name, count, read), None, None
     vm = SchedulerGuest(native=True, resources=name == 'tlv', cpu_model=UC_CPU_ARM64_MAX)
     vm.abi.functions = set()
     uc = vm.uc
@@ -228,6 +267,8 @@ def measure(channels, options):
             for i in (first, 1-first):
                 channels[i].send((name, options.iterations))
                 row[i], clock, gate = receive(channels[i])
+                if clock is None and gate is None and name.startswith('maps-'):
+                    continue
                 flags = dict(inlineClock=clock, inlineImports=gate)
                 if caps[i] is not None and caps[i] != flags:
                     raise RuntimeError('engine options changed')

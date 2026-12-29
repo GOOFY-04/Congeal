@@ -916,6 +916,90 @@ def mapping_churn(record):
             raise RuntimeError('mapping retained after churn')
 
 
+def range_reuse(record):
+    """Check stale translations, large leaf holes and moving section numbers."""
+    for page in (1024, 4096, 16384):
+        uc = machine(page)
+        uc.mem_write(CODE, struct.pack('<II', 0xf9400001, 0xf9000002))
+        slot = page * 512
+        start = 16 * slot
+        last = start + slot - page
+        anchor = start - 2*page
+        uc.mem_map(anchor, page, 3)
+        upper = start + slot
+        uc.mem_map(upper, page, 3)
+        uc.mem_write(upper, struct.pack('<Q', 0x5555))
+
+        def load(p, expected):
+            uc.reg_write(reg(0), p)
+            uc.reg_write(reg(1), 0x1111)
+            err = run(uc, CODE)
+            got = uc.reg_read(reg(1))
+            if expected is None:
+                if err != u.UC_ERR_READ_UNMAPPED:
+                    raise RuntimeError('hole resolved to a previous mapping')
+            elif err or got != expected:
+                raise RuntimeError(f'wrong mapping at {p:#x}, expected {expected}, got {got} (err={err})')
+            record('range-reuse', [page, p, err, got])
+
+        for cycle in range(3):
+            # Map an entire second-level slot, touch both ends and remove
+            # it while another section is still live beyond the slot.
+            raw = ct.create_string_buffer(slot)
+            uc.mem_map_ptr(start, slot, 3, ct.addressof(raw))
+            for i, p in enumerate((start, last)):
+                uc.mem_write(p, struct.pack('<Q', 100 + cycle*2 + i))
+                load(p, 100 + cycle*2 + i)
+            uc.mem_map(start+2*slot, page, 3)
+            uc.mem_write(start+2*slot, struct.pack('<Q', 0x7777))
+            uc.mem_unmap(start, slot)
+            load(start+2*slot, 0x7777)
+            for p in (last, start, start+page*255):
+                load(p, None)
+                uc.mem_map(p, page, 3)
+                uc.mem_write(p, struct.pack('<Q', 42+cycle))
+                load(p, 42+cycle)
+                uc.mem_protect(p, page, 1)
+                uc.reg_write(reg(2), 1234)
+                if run(uc, CODE+4) != u.UC_ERR_WRITE_PROT:
+                    raise RuntimeError('writable stale translation')
+                uc.mem_protect(p, page, 3)
+                if run(uc, CODE+4):
+                    raise RuntimeError('failed to restore write access')
+                load(p, 1234)
+                uc.mem_unmap(p, page)
+                load(p, None)
+                load(upper, 0x5555)
+            uc.mem_unmap(start+2*slot, page)
+            load(start+2*slot, None)
+            if struct.unpack_from('<Q', raw, 0)[0] != 100+cycle*2:
+                raise RuntimeError('released external buffer overwritten')
+
+        # A compacted MMIO view must fall back to the general update path.
+        def mmread(vm, offset, size, user):
+            # A 64-bit load may be split into two 32-bit reads.
+            return (0x1234 >> (8 * offset)) & ((1 << (8 * size)) - 1)
+
+        uc.mmio_map(start, page, mmread, None, None, None)
+        load(start, 0x1234)
+        uc.mem_map(start+page, page, 3)
+        load(start+page, 0)
+        uc.mem_unmap(start, page)
+        load(start, None)
+        load(start+page, 0)
+        # Allocate sparse nodes, including enough churn to cross the
+        # incremental tree's rebuild threshold.
+        for i in range(540):
+            p = start + (8+i) * slot
+            uc.mem_map(p, page, 3)
+            if i % 31 == 0:
+                load(p, 0)
+                load(upper, 0x5555)
+            uc.mem_unmap(p, page)
+        load(start+page, 0)
+        load(upper, 0x5555)
+
+
 def exercise(local):
     global u, a
     sys.path.insert(0, str(ROOT/'pebble-lab/build/deps'))
@@ -944,6 +1028,7 @@ def exercise(local):
         ordinary(record, *config)
     scalar(record)
     mapping_churn(record)
+    range_reuse(record)
     jump_targets(record)
     changing_stub_targets(record)
     fixed_targets(record)

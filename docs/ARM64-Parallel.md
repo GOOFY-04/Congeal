@@ -315,3 +315,34 @@ With this additional change the 49-frame replay reached the menu at
 input events passed the same checks. That is 42.5% less elapsed time than
 the first run, with only 0.39 FPS between presentations 24 and 49. These
 are instrumented single runs. The scene and frame timing vary across starts.
+
+### Incremental edits of ordinary RAM
+
+For a direct RAM address space the engine now keeps the page table
+uncompressed so individual mappings can change in place. Insertions and
+deletions update the ordered address ranges and the matching page table
+entries. Deletion can move the last section into a free slot. The engine
+updates its index, clears the most recent lookup and performs the standard
+TCG listener commit. A subsequent small insertion into a freed large leaf
+builds a new subtree. The engine rebuilds the full map if node growth
+exceeds its budget.
+
+Subpages, MMIO, snapshots, nested containers, extra region observers,
+overlays and ambiguous ranges retain the upstream path. The topology
+tests compare guest RAM, borrowed buffers, mixed page sizes, permission
+changes, sparse churn and reuse of a large slot against the wheel. The
+combined check covered 10,749 comparisons and 888 independent cases.
+
+```powershell
+python -I -B tests/guest_dispatch.py target/guest-engine/vectors --reference $previous --cases maps-32 maps-160 maps-384 maps-768 --pairs 8 --iterations 524288
+```
+
+Each timed operation maps an external 4–64 KiB buffer, makes it read-only,
+restores write access and unmaps it. The example runs 32 operations per
+sample with 32, 160, 384 or 768 disjoint live ranges. Across eight pairs
+per case on one logical CPU, median paired cycles fell 36.4%, 78.8%,
+89.2% and 97.4%. The benchmarks isolate host mapping cost. In the
+instrumented Director's Cut run, menu time changed from 111.55 to 107.84 s,
+and all 49 presentations took 166.95 s instead of 176.22 s. Input and
+visual checks passed. This single comparison saw a 5.3% reduction in
+total time. Event timing and draw counts vary between runs.

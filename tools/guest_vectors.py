@@ -258,6 +258,62 @@ static ram_addr_t congeal_ram_offset(struct uc_struct *uc, ram_addr_t size,
     return execution, memory
 
 
+def incremental_ram(execution, memory):
+    """Edit only page-aligned RAM views whose tree has never been compacted."""
+    execution = execution.replace(
+        'struct AddressSpaceDispatch {', '''struct AddressSpaceDispatch {
+    bool congeal_editable;
+    unsigned congeal_limit;''')
+    # A full intermediate slot was unmapped, then a smaller range was
+    # inserted. Recreate the missing subtree. The ordinary construction
+    # path starts with the same NIL entry at that level.
+    execution = execution.replace(
+        '    if (lp->skip && lp->ptr == PHYS_MAP_NODE_NIL) {',
+        '''    if (!lp->skip && lp->ptr == PHYS_SECTION_UNASSIGNED) {
+        lp->skip = 1;
+        lp->ptr = PHYS_MAP_NODE_NIL;
+    }
+    if (lp->skip && lp->ptr == PHYS_MAP_NODE_NIL) {''')
+    execution = execution.replace(
+        'void address_space_dispatch_compact(AddressSpaceDispatch *d)\n{',
+        '''static bool congeal_editable(AddressSpaceDispatch *d);
+
+void address_space_dispatch_compact(AddressSpaceDispatch *d)
+{
+    d->congeal_editable = congeal_editable(d);
+    if (d->congeal_editable) {
+        d->congeal_limit = d->map.nodes_nb + 512;
+        return;
+    }''')
+    execution += '\n' + Path(__file__).with_name('guest-radix.inc').read_text(encoding='utf-8')
+    helpers = Path(__file__).with_name('guest-flat.inc').read_text(encoding='utf-8')
+    marker = 'static bool flatview_update(FlatView *fv, MemoryRegion *mr)'
+    memory = memory.replace(marker, helpers + '\n' + marker)
+    memory = memory.replace('''        mr->readonly = readonly;
+        mr->uc->memory_region_update_pending |= mr->enabled;''',
+                            '''        mr->readonly = readonly;
+        if (congeal_ram_edit(mr->container, mr, 0))
+            return;
+        mr->uc->memory_region_update_pending |= mr->enabled;''')
+    memory = memory.replace('''done:
+    mr->uc->memory_region_update_pending = true;
+    memory_region_transaction_commit(subregion);''', '''done:
+    if (congeal_ram_edit(mr, subregion, 1))
+        return;
+    mr->uc->memory_region_update_pending = true;
+    memory_region_transaction_commit(subregion);''')
+    memory = memory.replace('''    QTAILQ_REMOVE(&mr->subregions, subregion, subregions_link);
+    mr->uc->memory_region_update_pending = true;
+    memory_region_transaction_commit(mr);''', '''    QTAILQ_REMOVE(&mr->subregions, subregion, subregions_link);
+    if (congeal_ram_edit(mr, subregion, -1))
+        return;
+    mr->uc->memory_region_update_pending = true;
+    memory_region_transaction_commit(mr);''')
+    if memory.count('if (congeal_ram_edit(') != 3:
+        raise SystemExit('missing memory edit sites')
+    return execution, memory
+
+
 def permission_updates(root):
     """Change guest JIT permissions with a single memory listener transaction."""
     execution = root/'qemu/exec.c'
@@ -265,6 +321,7 @@ def permission_updates(root):
     e = read(execution, 'cd1217667dec694f6a2f4466ee7d5415475b38744f3b389167eb9c4bd1afb215')
     m = read(memory, '7515f142c56d8cea782f6259933b5eb3e390270c74e78d4f4f655982264e24cc')
     e, m = ram_index(root, e, m)
+    e, m = incremental_ram(e, m)
     # Import transfers only accept ordinary, directly mapped RW RAM.
     # Ask the *current* address-space dispatch for its live section on
     # every call. Do not copy a whole MemoryRegionSection across the ABI.
