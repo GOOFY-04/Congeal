@@ -77,6 +77,50 @@ reductions and cross-lane operations, and eight transposed 8 × 8 matrix
 products with row padding. The previous backend rejected the first shader.
 These tests cover a subset of Metal 3.
 
+## Cycles orrery
+
+![Cycles Metal render of the brass orrery with a teal planet and three moons](media/blender-cycles-orrery.png)
+
+[This comparison](../tests/cycles_orrery.py) runs the ARM64 application
+three times. The first process creates the [orrery](../examples/orrery.py)
+and saves 81 objects and 36,659 polygons. Two more processes open that
+same project. They render 960 × 640 at 16 samples with three bounces,
+a fixed seed, no adaptive sampling and no denoising. Both request four
+Blender render threads. Only the GPU run selects the Metal device.
+The CPU control uses the [native shared worker pool](ARM64-Parallel.md#native-windows-worker-pool).
+
+| Measurement | Metal via Vulkan | Translated ARM64 CPU |
+| --- | ---: | ---: |
+| Blender log time at the final sample | 10.38 s | 255.53 s |
+| Whole render process, including startup | 37.844 s | 283.250 s |
+| Timed Vulkan work | 4.317 s | 0 |
+| Dispatches / submissions | 160 / 79 | 0 / 0 |
+| Compute pipelines | 63 | 0 |
+
+The initial save took another 43.25 seconds. The Metal run matched the
+same MSL 3.0 kernel as the factory scene, with zero version fallbacks.
+The CPU run recorded 9,561 native groups, 38,235 shared slices and
+237.18 seconds of overlap, reaching four concurrent engines without
+fallback or replay. Both processes exited normally. Timing is from one
+warm-cache run on the same laptop. This comparison says nothing about
+native Windows Blender or the speed of an Apple GPU.
+
+All nine sampled regions passed. Of 614,400 pixels, 611,293 matched
+exactly. 688 differed by more than two levels in at least one RGB
+channel, including 41 by more than 64. The mean absolute RGB error was
+0.013934 and the largest channel error was 169 on the 0–255 scale.
+An earlier paired trial also had 688 pixels over two levels. The time
+to the last sample was 10.44 s and 258.34 s in that trial.
+
+Use the exact MSL 3.0 manifest above. Rebuild the vector engine first.
+
+```powershell
+python -I -B tests/cycles_orrery.py --app .\Blender.app --engine .\target\guest-engine\vectors --backend .\target\release\reverse_molten.dll --gpu 4060 --metal-manifest .\cycles-metal3\manifest.json --manifest-sha256 $Digest --out .\target\cycles-orrery
+```
+
+Append `--verify-only` to verify the saved project, both PNG files,
+logs, binary identities, device counters, worker statistics and summary.
+
 ## What the profile does
 
 * [Cycles filters devices](https://github.com/blender/blender/blob/v4.5.18/intern/cycles/device/metal/util.mm) by name and unified memory. The explicit `--experimental-unified-metal` flag adds a virtual Apple Metal label around the physical adapter name and exposes the bridge's shared buffer mapping. It requires `--experimental-family 5001` and a successful SIMD32 and compute-limit check. The physical GPU remains discrete. The report identifies both the Vulkan device and the emulated guest memory profile.

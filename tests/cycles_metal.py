@@ -28,6 +28,10 @@ def metal(opts):
     cmd = arm.blender(opts)
     check(cmd[-1].count("s.cycles.device='CPU'") == 1, 'missing Cycles control')
     cmd[-1] = cmd[-1].replace("s.cycles.device='CPU'", GPU)
+    return metal_options(opts, cmd)
+
+
+def metal_options(opts, cmd):
     at = cmd.index(str(opts.app))
     compiler = (['--metal-manifest', str(opts.metal_manifest),
                  '--manifest-sha256', opts.manifest_sha256] if opts.metal_manifest else ['--msl23'])
@@ -37,7 +41,7 @@ def metal(opts):
     return cmd
 
 
-def verify_metal(opts, report, log):
+def verify_device(opts, report):
     p = arm.process(opts, report, arm.BLENDER, arm.BLENDER_LIBS)
     check(report['status'] == 'guest-exited' and report['exitCode'] == p['exitCode'] == 0
           and not p.get('stop') and p['errorBytes'] == 0 and p['preloadedModules'] == len(arm.MODULES)
@@ -57,6 +61,11 @@ def verify_metal(opts, report, log):
           and p['computePipelines'] == p['compilationCallbacks'] >= 50
           and p['dispatches'] >= 14 and p['submissions'] > 0 and p['directInvocations'] >= 256**2
           and p['gpuTimedBatches'] > 0 and p['gpuNanoseconds'] > 0, 'incomplete Metal workload')
+    return p
+
+
+def verify_metal(opts, report, log):
+    p = verify_device(opts, report)
     offset = 0
     for marker in ("SCENE (4, 5, 18) ['Camera', 'Cube', 'Light']", "ACTIVE ['METAL'] GPU",
                    'START CYCLES', 'Sample 4/4', "Saved: '/tmp/cube.png'", "{'FINISHED'}",
@@ -68,9 +77,9 @@ def verify_metal(opts, report, log):
     return p, {'samplesRGBMean': arm.cube_pixels(path, 256, 'cycles')}
 
 
-def compare(a, b):
+def compare(a, b, size=(256, 256)):
     with Image.open(a) as left, Image.open(b) as right:
-        check(left.mode == right.mode == 'RGBA' and left.size == right.size == (256, 256),
+        check(left.mode == right.mode == 'RGBA' and left.size == right.size == size,
               'mismatched image formats')
         diff = ImageChops.difference(left.convert('RGB'), right.convert('RGB'))
         stats = ImageStat.Stat(diff)
@@ -86,8 +95,8 @@ def compare(a, b):
         return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def arguments(description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
     for name in ('app', 'engine', 'backend', 'out'):
         parser.add_argument('--'+name, type=Path, required=True)
     parser.add_argument('--gpu', required=True)
@@ -108,6 +117,11 @@ def main():
         from build_cycles import SOURCE
         libraries = load(opts.metal_manifest, opts.manifest_sha256, allow_archive=False)
         check(list(libraries) == [request_key(SOURCE, '3.0', True, [])], 'wrong Cycles kernel')
+    return opts
+
+
+def main():
+    opts = arguments()
     summary = {}
     helper = opts.backend.with_name('congeal-stage.exe')
     check(helper.is_file(), 'build congeal-stage.exe beside the DLL')

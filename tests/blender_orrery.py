@@ -73,7 +73,7 @@ def stage(opts, task, markers):
     return report, p
 
 
-def verify(opts):
+def create_project(opts):
     check(digest(opts.app/'Contents/MacOS/Blender') == apps.BLENDER, 'expected Blender 4.5.18 ARM64')
     if not opts.verify_only:
         opts.out.mkdir(parents=True, exist_ok=False)
@@ -84,6 +84,11 @@ def verify(opts):
     meta = dict(bytes=project.stat().st_size, sha256=digest(project))
     check(first['exportedData'] == meta and first['draws'] == first['dispatches'] == 0,
           'project export mismatch')
+    return saved, first, project, meta
+
+
+def verify(opts):
+    saved, first, project, meta = create_project(opts)
     report, p = stage(opts, render, ('Read blend: "/Inputs/orrery.blend"',
                                    'ORRERY RENDER Orrery 81 BLENDER_EEVEE_NEXT 64',
                                    'Rendering 64 / 64 samples', "Saved: '/tmp/orrery.png'",
