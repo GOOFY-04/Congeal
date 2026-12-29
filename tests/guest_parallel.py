@@ -323,6 +323,24 @@ class ParallelTests(unittest.TestCase):
                 self.assertEqual(report['replayedSlices'], int(shared))
                 self.assertEqual(report['committedSlices'], 2-int(shared))
 
+    def test_nil_message_rollback(self):
+        # Four reads and writes to one page force three isolated retries.
+        code = (0xaa1e03f8, 0xaa0003f5, 0xd2800000, 0xd63f0260,
+                0xaa1503e0, *INC[:-1], 0xd65f0300)
+        vm = machine(4, 4, code, 10, shared=True, native=True)
+        vm.uc.reg_write(X0+19, vm.stubs['_objc_msgSend'])
+        if not vm.native_gate.inline:
+            vm.scheduler.parallel.close()
+            self.skipTest('requires inline imports')
+        values, _, report = join(vm)
+        self.assertEqual(values, [11, 12, 13, 14])
+        self.assertEqual(report['replayedSlices'], 3)
+        self.assertEqual(report['committedNilImports'], 1)
+        vm.native_gate.collect()
+        self.assertEqual(vm.events['objc_msgSend'], 4)
+        self.assertEqual(vm.native_gate.nil_messages, 4)
+        self.assertEqual(vm.native_gate.objc_calls, 4)
+
     def test_parallel_identity_and_math_rollback(self):
         # mov x24, lr / mov x21, x0 / blr x19 (pthread_self) /
         # mov x20, x0 / fmov d0,xzr / blr x23 (cos) / str d0,[x21,#8] /

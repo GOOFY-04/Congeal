@@ -147,7 +147,8 @@ _Static_assert(sizeof(Gate) == 456 && sizeof(Entry) == 24, "native import ABI mi
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
        MUTEX = 4096, UNFAIR = 8192, RESIZE = 16384, ZEROED = 32768, TSD = 65536, FREAD = 131072,
-       UPTIME = 262144, RW_LOCK = 524288, THREAD_IDENTITY = 1048576, VECTOR = 2097152 };
+       UPTIME = 262144, RW_LOCK = 524288, THREAD_IDENTITY = 1048576, VECTOR = 2097152,
+       NIL_ONLY = 4194304 };
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -768,6 +769,17 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     if (!gate->enabled || index >= gate->count || !gate->draws)
         return 0;
     Entry *entry = gate->entries + index;
+    // Worker table only. A non-null receiver must trap even for a known
+    // selector or an otherwise eligible retain. There is no object table.
+    if (entry->kind == NIL_ONLY) {
+        if (x[0] || gate->pending || (gate->arc_return && *gate->arc_return))
+            return 0;
+        ++entry->calls;
+        ++gate->inline_calls;
+        if (entry->reg == SERVICE)
+            ++gate->nil_messages;
+        return 1;
+    }
     if ((gate->arc_return && *gate->arc_return) || entry->kind == ARC_OFFER) {
         if (!arc_return(gate, entry, x[0]))
             return 0;

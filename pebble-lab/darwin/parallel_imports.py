@@ -12,7 +12,7 @@ from unicorn.unicorn_py3.unicorn import uclib, uccallback
 from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_X0 as X0
 
 from native_gate import (Entry, Gate, DrawRun, MATH, LDEXP, SINCOS, THREAD_IDENTITY,
-                         Ownership, TLV, TSD, VECTOR, P, Q, U)
+                         Ownership, TLV, TSD, VECTOR, P, Q, U, SERVICE, NIL_ARC, NIL_ONLY)
 
 
 class ScalarImports:
@@ -28,7 +28,15 @@ class ScalarImports:
         self.routes = (ct.c_uint8 * self.count)()
         self.allow_data = parent.inline_data
         self.vectors = set()
+        self.nil_calls = 0
         for index, entry in enumerate(parent.state.entries[:self.count]):
+            if entry.kind == NIL_ARC or (entry.kind == SERVICE and entry.reg == 1):
+                # Preserve the name for accounting only. Workers cannot
+                # borrow service pointers, selectors or the parent's ARC.
+                self.routes[index] = 1
+                table[index] = Entry(None, 0, NIL_ONLY, entry.kind)
+                self.entries[index] = parent.vm.imports[self.base+8*index][1:]
+                continue
             if entry.kind == VECTOR and self.allow_data:
                 self.vectors.add(index)
             if (entry.kind == THREAD_IDENTITY or
@@ -158,7 +166,8 @@ class Dispatch:
 
     def calls(self):
         state = self.state
-        return state.inline_math + state.identity_calls + state.tsd_calls + state.inline_tlv + state.vector_calls
+        return (state.inline_math + state.identity_calls + state.tsd_calls + state.inline_tlv +
+                state.vector_calls + state.inline_calls)
 
     def publish(self, vm):
         state = self.state
@@ -170,6 +179,15 @@ class Dispatch:
             calls = self.entries[index].calls
             if calls:
                 vm.events[name] += calls
+        if state.inline_calls:
+            # Only NIL_ONLY contributes to this counter in a worker. Events
+            # were published above, so advance the parent's baseline too.
+            self.spec.nil_calls += state.inline_calls
+            host.state.inline_calls += state.inline_calls
+            host.state.nil_messages += state.nil_messages
+            host.nil_messages += state.nil_messages
+            host.nil_arc_calls += state.inline_calls - state.nil_messages
+            host.objc_calls += state.inline_calls
         host.math_calls += state.inline_math
         host.state.inline_math += state.inline_math
         host.state.identity_calls += state.identity_calls

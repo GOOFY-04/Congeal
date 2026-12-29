@@ -243,6 +243,7 @@ class Parallel:
                     skippedPeer=self.busy_peers, mainReturns=self.main_returns,
                     conflictingSlices=self.conflicts, replayedSlices=self.retries,
                     committedScalarImports=self.import_calls,
+                    committedNilImports=self.imports.nil_calls if self.imports else 0,
                     committedBlockVisits=self.blocks, committedPages=self.pages,
                     maxConcurrentEngines=self.max_overlap,
                     overlapSeconds=round(self.overlap_ns / 1e9, 6),

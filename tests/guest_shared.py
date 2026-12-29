@@ -102,6 +102,46 @@ class SharedTests(unittest.TestCase):
                     self.assertEqual(report['sharedFallbacks'], 0)
                     self.assertEqual(report['replayedSlices'], 0)
 
+    def test_worker_nil_messages_and_arc(self):
+        # Preserve LR and supply an invalid selector. Sending to nil
+        # must not inspect it or touch the parent's object table.
+        code = (0xaa1e03f8, 0xd2800000, 0xd2800021, 0xd63f0260, 0xd65f0300)
+        for symbol in ('objc_msgSend', 'objc_retain', 'objc_release', 'objc_retainAutoreleasedReturnValue'):
+            with self.subTest(symbol=symbol):
+                vm = workers(4, code)
+                vm.uc.reg_write(X0+19, vm.stubs['_'+symbol])
+                vm.dispatch = lambda *_: self.fail('nil escaped to dispatch')
+                values, _, report = join(vm)
+                self.assertEqual(values, [0]*4)
+                self.assertEqual(report['committedNilImports'], 4)
+                self.assertEqual(report['committedScalarImports'], 4)
+                self.assertEqual(report['nativeTraps'], 0)
+                gate = vm.native_gate
+                gate.collect()
+                self.assertEqual(vm.events[symbol], 4)
+                self.assertEqual(gate.objc_calls, 4)
+                self.assertEqual(gate.nil_messages, 4 if symbol == 'objc_msgSend' else 0)
+                self.assertEqual(gate.nil_arc_calls, 0 if symbol == 'objc_msgSend' else 4)
+
+    def test_worker_objc_miss_traps_once(self):
+        code = (0xaa1e03f8, 0xd63f0260, 0xd65f0300)
+        for symbol in ('objc_msgSend', 'objc_msgSendSuper2'):
+            with self.subTest(symbol=symbol):
+                vm = workers(2, code, same=False)
+                calls = []
+                def send(super_call, arg, *_):
+                    calls.append((super_call, arg))
+                    return arg+7
+                vm.dispatch = send
+                vm.uc.reg_write(X0+19, vm.stubs['_'+symbol])
+                values, _, report = join(vm)
+                self.assertEqual(values, [DATA+7, DATA+4103])
+                self.assertEqual(calls, [('Super' in symbol, addr) for addr in (DATA, DATA+4096)])
+                self.assertEqual(report['committedNilImports'], 0)
+                self.assertEqual(report['nativeTraps'], 2)
+                self.assertEqual(vm.events[symbol], 2)
+                self.assertEqual(vm.native_gate.nil_messages, 0)
+
     def test_same_service_semantics_in_both_pools(self):
         for native in (False, True):
             with self.subTest(native=native):

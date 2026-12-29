@@ -34,8 +34,8 @@ newer than the 0.2.0-preview.1 source archive.
   thread may already have made progress.
 - During a full group, YIELD hints can wait for a running peer. When any
   worker stops, the remaining spinners switch to the bounded hint quota.
-  The normal slice deadline still applies. Window priority and Objective-C,
-  lock, allocation, I/O and graphics services remain on the scheduler.
+  The normal slice deadline still applies. Window priority, object dispatch,
+  locks, allocation, I/O and graphics services remain on the scheduler.
 - Inspect `sharedRounds`, `sharedSlices`, `sharedRebuilds`, `sharedRefreshes`,
   `sharedHints` and `sharedFallbacks` in the process report. A successful
   launch with zero shared slices does not demonstrate concurrent execution.
@@ -191,7 +191,13 @@ run. All three answer digests matched the original reference.
 - A worker can call a small set of checked imports through a private table
   on the vector engine. These include finite scalar math, the current
   pthread identity and access to live pthread keys or already initialized
-  thread-local variables. Only the scheduler can publish results or counts.
+  thread-local variables. The private table also accepts a zero receiver
+  for `objc_msgSend`, `objc_retain`, `objc_release` and
+  `objc_retainAutoreleasedReturnValue` with no pending return claim. It
+  carries no method pointers, object state or reference counts. A nonzero
+  receiver or super send traps before dispatch. `committedNilImports`
+  includes only calls in accepted slices. Only the scheduler can publish
+  results or counts.
   ARM64 byte loops use the same checked memory view as other guest code.
 - Other imports stop at the service instruction. The original engine
   handles callbacks, synchronization and cleanup. A return from the main
