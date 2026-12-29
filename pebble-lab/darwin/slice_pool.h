@@ -1,0 +1,204 @@
+// Windows x64, shared ARM64 CPU execution only. Each lane owns its Unicorn
+// instance. The caller keeps every context, hook and backing allocation live
+// until the whole group returns. The calling thread participates as lane 0.
+#include <process.h>
+#include <stdlib.h>
+
+typedef struct {
+    void *engine;
+    int (*stop)(void *);
+    uint32_t armed, trapped, number;
+    int status;
+} LaneTrap;
+
+typedef struct {
+    int (*restore)(void *, void *);
+    int (*save)(void *, void *);
+    int (*read)(void *, int, void *);
+    int (*start)(void *, uint64_t, uint64_t, uint64_t, size_t);
+    int pc_reg;
+} LaneAPI;
+
+typedef struct {
+    void *engine, *context;
+    SliceClock *clock;
+    LaneTrap *trap;
+    uint64_t pc, stop, micros;
+    int64_t begin, end;
+    uint64_t cpu_ns;
+    int status;
+} Lane;
+
+enum { LANE_CAP = 8 };
+typedef struct {
+    LaneAPI api;
+    HANDLE thread, ready, done;
+    Lane *job;
+} LaneThread;
+
+typedef struct {
+    unsigned count;
+    LaneThread slots[LANE_CAP];
+} LanePool;
+
+// The hook's user data points at a normal Gate preceded by a LaneTrap.
+// Only the parent decodes a service, after all worker engines have stopped.
+__declspec(dllexport) void congeal_lane_intr(void *engine, uint32_t number, void *gate) {
+    LaneTrap *trap = (LaneTrap *)((unsigned char *)gate - sizeof(LaneTrap));
+    trap->number = number;
+    trap->trapped++;
+    trap->status = trap->stop(engine);
+    if (engine != trap->engine || !trap->armed || trap->trapped != 1)
+        trap->status = -1;
+}
+
+static uint64_t lane_cpu_ns(void) {
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user))
+        return 0;
+    uint64_t k = ((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime;
+    uint64_t u = ((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime;
+    return (k + u) * 100;
+}
+
+static void run_lane(const LaneAPI *api, Lane *lane) {
+    LaneTrap *trap = lane->trap;
+    trap->number = trap->trapped = 0;
+    trap->status = 0;
+    int rc = api->restore(lane->engine, lane->context);
+    if (rc) {
+        lane->status = rc;
+        return;
+    }
+    LARGE_INTEGER start, end;
+    uint64_t cpu = lane_cpu_ns();
+    arm_slice(lane->clock, lane->micros);
+    trap->armed = 1;
+    QueryPerformanceCounter(&start);
+    rc = api->start(lane->engine, lane->pc, lane->stop, 0, 0);
+    QueryPerformanceCounter(&end);
+    trap->armed = 0;
+    uint64_t finish = lane_cpu_ns();
+    lane->begin = start.QuadPart;
+    lane->end = end.QuadPart;
+    lane->cpu_ns = cpu && finish >= cpu ? finish - cpu : 0;
+    if (!rc)
+        rc = lane->clock->status;
+    if (!rc)
+        rc = trap->status;
+    if (!rc)
+        rc = api->read(lane->engine, api->pc_reg, &lane->pc);
+    if (!rc && lane->clock->stopped_at && lane->clock->stopped_at != lane->pc)
+        rc = -2;
+    if (!rc)
+        rc = api->save(lane->engine, lane->context);
+    lane->status = rc;
+}
+
+static unsigned __stdcall lane_main(void *arg) {
+    LaneThread *slot = arg;
+    for (;;) {
+        if (WaitForSingleObject(slot->ready, INFINITE) != WAIT_OBJECT_0)
+            return 1;
+        Lane *job = slot->job;
+        if (!job)
+            return 0;
+        run_lane(&slot->api, job);
+        if (!SetEvent(slot->done))
+            return 1;
+    }
+}
+
+__declspec(dllexport) void congeal_lanes_close(LanePool *pool) {
+    if (!pool)
+        return;
+    for (unsigned i = 1; i < pool->count; i++) {
+        LaneThread *slot = &pool->slots[i];
+        if (slot->thread) {
+            slot->job = NULL;
+            SetEvent(slot->ready);
+            WaitForSingleObject(slot->thread, INFINITE);
+            CloseHandle(slot->thread);
+        }
+        if (slot->ready)
+            CloseHandle(slot->ready);
+        if (slot->done)
+            CloseHandle(slot->done);
+    }
+    free(pool);
+}
+
+__declspec(dllexport) LanePool *congeal_lanes_open(unsigned count, const LaneAPI *api,
+                                                   size_t api_size, size_t lane_size,
+                                                   size_t trap_size, size_t clock_size,
+                                                   int64_t *frequency) {
+    LARGE_INTEGER ticks;
+    if (count < 2 || count > LANE_CAP || !api || !frequency ||
+        api_size != sizeof(LaneAPI) || lane_size != sizeof(Lane) ||
+        trap_size != sizeof(LaneTrap) || clock_size != sizeof(SliceClock) ||
+        !api->restore || !api->save || !api->read || !api->start ||
+        !QueryPerformanceFrequency(&ticks) || ticks.QuadPart <= 0)
+        return NULL;
+    LanePool *pool = calloc(1, sizeof(*pool));
+    if (!pool)
+        return NULL;
+    *frequency = ticks.QuadPart;
+    pool->count = count;
+    pool->slots[0].api = *api;
+    for (unsigned i = 1; i < count; i++) {
+        LaneThread *slot = &pool->slots[i];
+        slot->api = *api;
+        slot->ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+        slot->done = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (slot->ready && slot->done)
+            slot->thread = (HANDLE)_beginthreadex(NULL, 0, lane_main, slot, 0, NULL);
+        if (!slot->thread) {
+            congeal_lanes_close(pool);
+            return NULL;
+        }
+    }
+    return pool;
+}
+
+__declspec(dllexport) int congeal_lanes_run(LanePool *pool, Lane *lanes, unsigned count) {
+    if (!pool || count < 2 || count > pool->count || !lanes)
+        return 0;
+    for (unsigned i = 0; i < count; i++) {
+        Lane *lane = &lanes[i];
+        if (!lane->engine || !lane->context || !lane->clock || !lane->trap ||
+            lane->trap->engine != lane->engine || !lane->trap->stop ||
+            lane->trap->armed || !lane->micros || lane->micros > UINT32_MAX)
+            return 0;
+        for (unsigned j = 0; j < i; j++)
+            if (lane->engine == lanes[j].engine || lane->clock == lanes[j].clock ||
+                lane->context == lanes[j].context || lane->trap == lanes[j].trap)
+                return 0;
+    }
+
+    // Once a lane starts, no replay or early return is permitted. Wait for
+    // each completion even on guest faults or a partial submission failure.
+    unsigned next;
+    for (next = 1; next < count; next++) {
+        LaneThread *slot = &pool->slots[next];
+        slot->job = &lanes[next];
+        if (!SetEvent(slot->ready)) {
+            slot->job = NULL;
+            break;
+        }
+    }
+    int ok = next == count;
+    if (ok)
+        run_lane(&pool->slots[0].api, &lanes[0]);
+    for (unsigned i = 1; i < next; i++) {
+        LaneThread *slot = &pool->slots[i];
+        HANDLE events[2] = { slot->done, slot->thread };
+        DWORD state = WaitForMultipleObjects(2, events, FALSE, INFINITE);
+        if (state != WAIT_OBJECT_0) {
+            if (state != WAIT_OBJECT_0 + 1)
+                WaitForSingleObject(slot->done, INFINITE);
+            ok = 0;
+        }
+        slot->job = NULL;
+    }
+    return ok;
+}

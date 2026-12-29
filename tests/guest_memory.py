@@ -416,6 +416,46 @@ def observer_changes(record):
         record('write-exec', [value])
 
 
+def jump_cache_clear(record):
+    """Populate every 16-slot group, then flush very sparse refills too."""
+    for page in (1024, 4096):
+        uc = machine(page)
+        length = 256*page
+        uc.mem_map(DATA, length, 5)
+        uc.reg_write(a.UC_ARM64_REG_LR, CODE+64)
+        offsets = [p*page+s*64 for p in range(256) for s in range(16)]
+        sparse = [offsets[k] for k in (0, 1, 62, 63, 64, 127, 193, 2048, 4094, 4095)]
+
+        def publish(round_index):
+            raw = bytearray(length)
+            for i, delta in enumerate(offsets):
+                value = i+round_index*4096
+                struct.pack_into('<II', raw, delta, 0xd2800000 | value<<5, 0xd65f03c0)
+            uc.mem_write(DATA, bytes(raw))
+
+        def verify(round_index, subset):
+            for delta in subset:
+                uc.emu_start(DATA+delta, CODE+64)
+                got = uc.reg_read(reg(0))
+                expected = round_index*4096 + (delta//page)*16 + (delta % page)//64
+                if got != expected or uc.reg_read(a.UC_ARM64_REG_PC) != CODE+64:
+                    raise RuntimeError('stale instruction after jump cache reset')
+                record('jump-clear', [page, delta, got])
+
+        publish(0)
+        verify(0, offsets)
+        uc.ctl_flush_tb()
+        publish(1)
+        verify(1, sparse)
+        uc.ctl_flush_tb()
+        publish(2)
+        verify(2, reversed(sparse))
+        uc.mem_unmap(DATA, length)
+        uc.mem_map(DATA, length, 5)
+        publish(3)
+        verify(3, reversed(offsets))
+
+
 def branch_state(record):
     """Cross-page BLR/RET with register changes and alternate CPU contexts."""
     for page in (1024, 4096):
@@ -1033,6 +1073,7 @@ def exercise(local):
     changing_stub_targets(record)
     fixed_targets(record)
     branch_state(record)
+    jump_cache_clear(record)
     dynamic_aliases(record)
     exit_positions(record)
     mixed_width(record)

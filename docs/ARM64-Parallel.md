@@ -103,6 +103,40 @@ are specific to the prompt and model.
 | 4 | 1 | 0.90 | 37.953 |
 | 4 | 4 | 1.47 | 24.859 |
 
+### Native Windows worker pool
+
+The shared scheduler now submits each group through one native call.
+One lane runs on the calling thread. Up to seven persistent Windows
+threads run the other lanes without Python callbacks. Each lane restores
+and saves a separate CPU context. A service miss records the interrupt
+and stops that lane. The parent validates the address and executes the
+pending service only after every lane has stopped. A failed pool allocation
+keeps the Python worker path. The report distinguishes `nativeRounds` and
+`nativeTraps` from the totals for all shared groups.
+
+For a controlled comparison, add `--compare-pools` to the CPU-only
+`tests/llama_parallel.py` run above. It starts two controls, then four
+fresh processes in Python, native, native, Python order. For the Cycles
+command above, use `--python-worker-pool` for the first and last shared
+runs. Use the same engine and inputs throughout. Pool selection only
+affects shared workers.
+
+| Workload | Python pool | Native pool | Process mean, Python → native |
+| --- | ---: | ---: | ---: |
+| Qwen2.5 0.5B, 4 guest threads | 1.79, 1.86 tokens/s | 2.26, 2.28 tokens/s | 22.961 → 20.937 s |
+| Cycles CPU, 4 guest threads, 32 samples | 10.13, 10.33 s | 10.03, 10.28 s | 35.141 → 35.039 s |
+
+These runs used the same Windows x64 laptop and engine as the jump
+cache test below. All six Qwen completions were byte-identical, including
+the single-thread (1.17 tokens/s) and four-thread cooperative (1.05)
+controls. The native pair completed 6,776 shared rounds and 24,021 slices.
+The two native Cycles runs completed 419 groups and 1,654 slices. All four
+Cycles images had identical RGBA bytes. Every shared trial reached four
+overlapping engines, with zero shared fallbacks and zero replayed slices.
+The 24.4% mean generation gain is specific to this short CPU prompt.
+The change in Cycles time is smaller than the observed run-to-run spread.
+Windows thread CPU times are coarse and should be interpreted in aggregate.
+
 ### Checked Accelerate calls
 
 The next vector build accepts contiguous `vDSP_vadd`, `vDSP_maxv` and
@@ -362,3 +396,8 @@ about 3.2%. The instrumented UE5 test passed all checks again at 98.02 s
 to the menu and 152.14 s for 49 frames. Presentations 24–49 averaged
 0.47 FPS. Tests comparing the ARM64 CPU and memory state against the
 reference also passed.
+
+`tests/guest_memory.py` fills every group at 1 and 4 KiB guest page
+sizes, then checks full flushes, sparse refills, remapping, replacement
+instructions and return PCs. This brings memory coverage to 27,173 wheel
+comparisons plus 888 independent cases.

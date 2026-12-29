@@ -1,0 +1,120 @@
+"""Submit a whole group of stopped ARM64 engines to native Windows workers.
+
+The scheduler owns every buffer and context. The native call joins all
+started lanes before it returns. A lane uses only native callbacks, including
+a private interrupt hook that records an SVC and stops at its boundary.
+"""
+import ctypes as ct
+import weakref
+
+import unicorn as u
+from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_X0 as X0
+from unicorn.unicorn_py3.unicorn import uclib
+
+from image import require
+from native_gate import Gate
+from runtime import GATE
+from slice_clock import State, build, publish_bounds
+
+
+P, Q, U, I = ct.c_void_p, ct.c_uint64, ct.c_uint32, ct.c_int
+
+
+class Trap(ct.Structure):
+    _fields_ = [('engine', P), ('stop', P), ('armed', U), ('trapped', U), ('number', U), ('status', I)]
+
+
+class Cookie(ct.Structure):
+    _fields_ = [('trap', Trap), ('gate', Gate)]
+
+
+class API(ct.Structure):
+    _fields_ = [('restore', P), ('save', P), ('read', P), ('start', P), ('pc', I)]
+
+
+class Lane(ct.Structure):
+    _fields_ = [('engine', P), ('context', P), ('clock', P), ('trap', P),
+                ('pc', Q), ('stop', Q), ('micros', Q), ('begin', Q), ('end', Q),
+                ('cpu_ns', Q), ('status', I)]
+
+
+class NativePool:
+    """One private Windows pool, reused until the guest scheduler closes."""
+
+    def __init__(self, count):
+        self.handle = None
+        self.rounds = self.traps = 0
+        self.lanes = (Lane*count)()
+        self.dll = lib = ct.CDLL(str(build()))
+        lib.congeal_lanes_open.restype = P
+        lib.congeal_lanes_open.argtypes = [U, P, ct.c_size_t, ct.c_size_t, ct.c_size_t,
+                                           ct.c_size_t, ct.POINTER(ct.c_int64)]
+        lib.congeal_lanes_run.restype = I
+        lib.congeal_lanes_run.argtypes = [P, ct.POINTER(Lane), U]
+        lib.congeal_lanes_close.restype = None
+        lib.congeal_lanes_close.argtypes = [P]
+        require(Cookie.gate.offset == ct.sizeof(Trap), 'unexpected shared worker cookie alignment')
+        api = API(ct.cast(uclib.uc_context_restore, P), ct.cast(uclib.uc_context_save, P),
+                  ct.cast(uclib.uc_reg_read, P), ct.cast(uclib.uc_emu_start, P), PC)
+        hz = ct.c_int64()
+        self.handle = lib.congeal_lanes_open(count, ct.byref(api), ct.sizeof(api), ct.sizeof(Lane),
+                                             ct.sizeof(Trap), ct.sizeof(State), ct.byref(hz))
+        self.hz = hz.value
+        if self.handle:
+            self._release = weakref.finalize(self, lib.congeal_lanes_close, self.handle)
+
+    def close(self):
+        if self.handle:
+            self._release()
+            self.handle = None
+
+    def cookie(self, uc):
+        data = Cookie(Trap(uc._uch, ct.cast(uclib.uc_emu_stop, P)))
+        data.callback = self.dll.congeal_lane_intr
+        return data
+
+    def run(self, requests, stop, micros, outcome):
+        require(self.handle and 2 <= len(requests) <= len(self.lanes), 'invalid shared worker pool')
+        previous = []
+        try:
+            for i, (view, ctx, pc, resume, dispatch, limits) in enumerate(requests):
+                uc, clock, hook = view.uc, view.clock, view.hook
+                if resume is not None:
+                    ctx.reg_write(X0, resume)
+                if limits:
+                    publish_bounds(uc, GATE+0xb000, *limits)
+                clock.quota[0] = 32 if clock.hints else 0
+                self.lanes[i] = Lane(uc._uch, ctx.context, ct.addressof(clock.state),
+                                     ct.addressof(hook.lane.trap), pc, stop, micros)
+                dispatch.attach(hook, view, view)
+                previous.append((clock.blocks, clock.yields))
+            require(self.dll.congeal_lanes_run(self.handle, self.lanes, len(requests)),
+                    'failed to submit shared ARM64 worker group')
+        finally:
+            for view, _, _, _, dispatch, _ in requests:
+                if view.hook.current is dispatch:
+                    dispatch.detach(view.hook)
+
+        self.rounds += 1
+        rows = []
+        for i, (view, ctx, _, _, dispatch, _) in enumerate(requests):
+            lane, trap = self.lanes[i], view.hook.lane.trap
+            if lane.status > 0:
+                raise u.UcError(lane.status)
+            require(not lane.status and not trap.armed and lane.end >= lane.begin,
+                    'invalid shared ARM64 worker status')
+            pc = lane.pc
+            if trap.trapped:
+                # The worker stopped *after* the SVC without performing the
+                # service. Replay only the SVC on the canonical engine.
+                pc -= 4
+                offset = pc - dispatch.spec.base
+                require(trap.number == 2 and trap.trapped == 1 and offset % 8 == 0 and
+                        0 <= offset < len(dispatch.spec.code), 'invalid shared ARM64 service trap')
+                ctx.reg_write(PC, pc)
+                dispatch.trapped = True
+                self.traps += 1
+            blocks, hints = previous[i]
+            rows.append(outcome(ctx, pc, lane.begin*10**9//self.hz, lane.end*10**9//self.hz,
+                                lane.cpu_ns, view.clock.blocks-blocks, dispatch, view.clock.yields-hints))
+        return rows

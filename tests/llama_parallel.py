@@ -20,6 +20,8 @@ def command(o, mode, threads, workers):
     flags = ['--guest-cpus', str(threads), '--parallel-workers', str(workers)]
     if workers > 1:
         flags.append('--shared-workers')
+        if mode.startswith('python-'):
+            flags.append('--python-worker-pool')
     return [sys.executable, '-I', '-B', '-u', str(ROOT/'congeal.py'), args[0], *flags, *args[1:],
             '-p', CHAT['prompt'], '-n', str(CHAT['predictions']), '-ngl', '0',
             '-t', str(threads), '-tb', str(threads), '--temp', '0', '--seed', '42',
@@ -37,6 +39,8 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--guest-bin', type=Path, help='reuse a verified release extraction')
     parser.add_argument('--verify', action='store_true')
+    parser.add_argument('--compare-pools', action='store_true',
+                        help='run four shared trials in Python/native/native/Python order')
     o = parser.parse_args()
     check(o.model.name == MODEL, 'expected Qwen2.5 0.5B Instruct Q4_K_M')
     reuse = bool(o.guest_bin) or o.verify
@@ -46,8 +50,10 @@ def main():
     hashes = prepare(o.archive, o.model, o.guest_bin, reuse)
     cpu, backend = digest(o.engine/'unicorn.dll'), digest(o.backend)
     rows, transcripts = [], []
-    for mode, threads, workers in (('one', 1, 1), ('cooperative', o.threads, 1),
-                                    ('parallel', o.threads, o.threads)):
+    modes = ['python-a', 'parallel', 'native-b', 'python-b'] if o.compare_pools else ['parallel']
+    trials = [('one', 1, 1), ('cooperative', o.threads, 1)]
+    trials.extend((m, o.threads, o.threads) for m in modes)
+    for mode, threads, workers in trials:
         log = o.out/(mode+'.log')
         if not o.verify:
             with log.open('xb') as stream:
@@ -67,6 +73,11 @@ def main():
         if workers > 1:
             check(stats['sharedSlices'] >= workers and stats['overlapSeconds'] > 0
                   and stats['maxConcurrentEngines'] >= 2, 'no concurrent guest execution')
+            if o.compare_pools:
+                expected = 0 if mode.startswith('python-') else stats['sharedRounds']
+                check(stats['sharedRounds'] > 0 and stats['nativeRounds'] == expected
+                      and not stats['sharedFallbacks'] and not stats['replayedSlices'],
+                      'mixed or unexpected worker pools')
         rows.append(dict(mode=mode, threads=threads, workers=workers, elapsed=report['elapsedSeconds'],
                          tokensPerSecond=speed, switches=p['contextSwitches'],
                          sha256=hashlib.sha256(transcript).hexdigest(), parallel=stats))

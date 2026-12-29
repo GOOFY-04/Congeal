@@ -64,13 +64,17 @@ class ScalarImports:
 class WorkerHook:
     """One lifetime per worker CPU, with fresh state for each invocation."""
 
-    def __init__(self, uc, spec):
+    def __init__(self, uc, spec, *, lane=None):
         self.current = None
-        self.state = Gate()
+        self.lane = lane
+        self.state = Gate() if lane is None else lane.gate
         # Deferred hook deletion would leave two interrupt hooks in the
         # next slice. A single stable C cookie keeps inline dispatch active.
-        callback = uccallback(uc, ct.CFUNCTYPE(None, P, U, P))
-        self.callback = callback(self.interrupt)
+        if lane is None:
+            callback = uccallback(uc, ct.CFUNCTYPE(None, P, U, P))
+            self.callback = callback(self.interrupt)
+        else:
+            self.callback = lane.callback
         handle = ct.c_size_t()
         rc = uclib.uc_hook_add(uc._uch, ct.byref(handle), u.UC_HOOK_INTR,
                                ct.cast(self.callback, P), ct.byref(self.state), 1, 0)

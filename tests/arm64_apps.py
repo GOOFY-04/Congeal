@@ -48,7 +48,8 @@ def options(opts):
             '--high-qos', '--prefer-performance-cores', '--timeout', str(opts.timeout),
             '--report', str(opts.out/'report.json'), '--progress', '15',
             '--parallel-workers', str(getattr(opts, 'parallel_workers', 1)),
-            *(['--shared-workers'] if getattr(opts, 'shared_workers', False) else [])]
+            *(['--shared-workers'] if getattr(opts, 'shared_workers', False) else []),
+            *(['--python-worker-pool'] if getattr(opts, 'python_worker_pool', False) else [])]
 
 
 def blender_options(opts):
@@ -738,6 +739,7 @@ def main():
     parser.add_argument('--profile-blocks', action='store_true', help='count ARM64 JIT samples for Unity')
     parser.add_argument('--parallel-workers', type=int, choices=range(1, 9), default=1)
     parser.add_argument('--shared-workers', action='store_true')
+    parser.add_argument('--python-worker-pool', action='store_true')
     parser.add_argument('--cycles-threads', type=int, choices=range(1, 9), default=1)
     parser.add_argument('--cycles-samples', type=int, choices=(4, 8, 16, 32, 64, 128), default=4)
     opts = parser.parse_args()
@@ -749,6 +751,7 @@ def main():
              'afterfall-play-bc': (AFTERFALL_FILES, afterfall, verify_afterfall),
              'afterfall-tour-bc': (AFTERFALL_FILES, afterfall, verify_afterfall)}
     check(not opts.profile_blocks or opts.test in unity, 'profiling requires a Unity test')
+    check(not opts.python_worker_pool or opts.shared_workers, 'Python pool needs shared workers')
     check(not opts.shared_workers or (opts.test == 'cycles' and opts.parallel_workers > 1),
           'shared CPU control requires cycles and two or more workers')
     check((opts.cycles_threads, opts.cycles_samples) == (1, 4) or opts.test == 'cycles',
@@ -793,6 +796,8 @@ def main():
                 check(opts.shared_workers == ('sharedRounds' in p['parallel']), 'wrong worker mode')
                 if opts.shared_workers:
                     check(p['parallel']['sharedSlices'] > 0, 'shared workers never ran')
+                    if opts.python_worker_pool:
+                        check(not p['parallel'].get('nativeRounds'), 'expected Python pool')
     if opts.test in ('project', 'edit-save'):
         check(meta == verify_save(save, saved, messages), 'input project changed during render')
         check(saved['nativeImportsSha256'] == report['nativeImportsSha256'], 'import bridge changed')

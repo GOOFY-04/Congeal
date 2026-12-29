@@ -47,7 +47,7 @@ class Outcome:
 class View:
     """Resident per-lane engine. No worker may enter a stale mapping."""
 
-    def __init__(self, parent, spec, generation, group_end):
+    def __init__(self, parent, spec, generation, group_end, pool=None):
         self.parent = parent
         self.generation = None
         uc = self.uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
@@ -57,7 +57,11 @@ class View:
         uc._congeal_group_end = group_end
         require(uclib.congeal_group_v1(uc._uch, ct.byref(group_end)), 'shared stop word unavailable')
         self.clock = SliceClock(uc)
-        self.hook = WorkerHook(uc, spec)
+        self.hook = WorkerHook(uc, spec, lane=pool.cookie(uc) if pool else None)
+        if pool:
+            # uc_hook_add keeps a raw pointer. The cookie must also survive
+            # a retired View when a diagnostic still references the CPU.
+            uc._congeal_worker_cookie = self.hook.lane
         # The host rewrites the stack-bound words at every context switch.
         # The helper code and its bounds are the only private mapping here.
         uc.mem_map(GATE, 65536, 5)
@@ -114,8 +118,10 @@ class UnsupportedView(Exception):
 class SharedWorkers:
     """Host views are valid only during a parked scheduler epoch."""
 
-    def __init__(self, count):
+    def __init__(self, count, *, native=True):
         bind()
+        self.native = native
+        self.pool = None
         self.count = count
         self.views = []
         self.group_end = ct.c_uint32(1)
@@ -126,6 +132,9 @@ class SharedWorkers:
         self.executor = ThreadPoolExecutor(count, thread_name_prefix='congeal-ram')
 
     def close(self):
+        self.disabled = True
+        if self.pool:
+            self.pool.close()
         self.executor.shutdown(wait=True)
         self.clear()
 
@@ -136,6 +145,8 @@ class SharedWorkers:
 
     def report(self):
         return dict(sharedRounds=self.rounds, sharedSlices=self.slices,
+                    nativeRounds=self.pool.rounds if self.pool else 0,
+                    nativeTraps=self.pool.traps if self.pool else 0,
                     sharedRebuilds=self.rebuilds, sharedRefreshes=self.refreshes, sharedHints=self.yields,
                     sharedFallbacks=self.fallbacks, sharedBlocks=self.blocks,
                     sharedBuildSeconds=round(self.build_ns/1e9, 6))
@@ -175,8 +186,15 @@ class SharedWorkers:
                     self.clear()
                     self.rebuilds += 1
                 self.generation = generation
+            if self.native and self.pool is None:
+                from shared_pool import NativePool
+                pool = NativePool(self.count)
+                if pool.handle:
+                    self.pool = pool
+                else:
+                    self.native = False
             while len(self.views) < count:
-                self.views.append(View(parent, spec, generation, self.group_end))
+                self.views.append(View(parent, spec, generation, self.group_end, self.pool))
         except UnsupportedView:
             self.clear()
             self.disabled = True
@@ -197,15 +215,21 @@ class SharedWorkers:
             limits = (thread.stack, thread.stack+thread.size) if bounds else None
             requests.append((view, ctx, pc, resume, spec.worker(thread, scheduler, shared=True), limits))
         self.group_end.value = int(len(group) < len(scheduler.ready)+1)
+        if self.pool:
+            outcomes = self.pool.run(requests, stop, micros, Outcome)
+        else:
+            outcomes = self._threaded(requests, stop, micros)
+        self.rounds += 1
+        self.slices += len(outcomes)
+        self.yields += sum(row.yields for row in outcomes)
+        self.blocks += sum(row.blocks for row in outcomes)
+        return outcomes
+
+    def _threaded(self, requests, stop, micros):
         futures = []
         try:
             for view, ctx, pc, resume, dispatch, limits in requests:
                 futures.append(self.executor.submit(view.execute, ctx, pc, resume, stop, micros, dispatch, limits))
         finally:
             wait(futures)
-        outcomes = [job.result() for job in futures]
-        self.rounds += 1
-        self.slices += len(outcomes)
-        self.yields += sum(row.yields for row in outcomes)
-        self.blocks += sum(row.blocks for row in outcomes)
-        return outcomes
+        return [job.result() for job in futures]

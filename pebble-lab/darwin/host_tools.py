@@ -11,10 +11,13 @@ import tempfile
 from msl import compiler_directory
 
 
+HELPER_HEADERS = {'guest_gate': 'guest_arena.h', 'slice_clock': 'slice_pool.h'}
+
+
 def helper_path(source):
     digest = hashlib.sha256(source.read_bytes())
-    if source.name == 'guest_gate.c':
-        digest.update(source.with_name('guest_arena.h').read_bytes())
+    if source.suffix == '.c' and source.stem in HELPER_HEADERS:
+        digest.update(source.with_name(HELPER_HEADERS[source.stem]).read_bytes())
     key = digest.hexdigest()[:16]
     return source.parents[1] / 'build' / f'{source.stem.replace("_", "-")}-{key}.dll'
 
@@ -38,7 +41,7 @@ def build_helper(source):
 
 def helper_status(name):
     source = Path(__file__).resolve().with_name(name + '.c')
-    if not source.is_file() or (name == 'guest_gate' and not source.with_name('guest_arena.h').is_file()):
+    if not source.is_file() or (name in HELPER_HEADERS and not source.with_name(HELPER_HEADERS[name]).is_file()):
         return 'source-missing'
     if helper_path(source).is_file():
         return 'cached'

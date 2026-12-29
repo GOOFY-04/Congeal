@@ -130,11 +130,17 @@ class Checks(unittest.TestCase):
         source = src / 'slice_clock.c'
         source.write_bytes(b'first')
         with patch('host_tools.__file__', str(src / 'host_tools.py')), patch('shutil.which', return_value=None):
+            self.assertEqual(helper_status('slice_clock'), 'source-missing')
+            header = src / 'slice_pool.h'
+            header.write_bytes(b'pool')
             self.assertEqual(helper_status('slice_clock'), 'gcc-missing')
             path = helper_path(source)
             path.parent.mkdir()
             path.touch()
             self.assertEqual(helper_status('slice_clock'), 'cached')
+            header.write_bytes(b'changed pool')
+            self.assertEqual(helper_status('slice_clock'), 'gcc-missing')
+            header.write_bytes(b'pool')
             source.write_bytes(b'changed')
             self.assertEqual(helper_status('slice_clock'), 'gcc-missing')
             self.assertEqual(helper_status('guest_gate'), 'source-missing')

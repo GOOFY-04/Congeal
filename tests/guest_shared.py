@@ -12,9 +12,9 @@ from unicorn.unicorn_py3.unicorn import uclib
 import unicorn as u
 
 
-def workers(n, words, value=0, *, same=True):
+def workers(n, words, value=0, *, same=True, native=True):
     vm = machine(1, n, words, value, shared=same, native=True)
-    vm.scheduler.parallel = Parallel(n, shared=True)
+    vm.scheduler.parallel = Parallel(n, shared=True, native=native)
     return vm
 
 
@@ -102,18 +102,81 @@ class SharedTests(unittest.TestCase):
                     self.assertEqual(report['sharedFallbacks'], 0)
                     self.assertEqual(report['replayedSlices'], 0)
 
-    def test_import_trap_once_after_write(self):
-        # Use two workers. Three would trigger the probe fixture’s own
-        # simulated join wakeup before pthread cleanup.
-        vm = workers(2, (0xaa1e03f8, 0xd2800021, 0xf8e10002, 0xd2800020,
-                         0xd63f02c0, 0xd65f0300), 9)
-        vm.n = 1
-        values, _, result = join(vm)
-        self.assertEqual(values, [101]*2)
-        self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA, 8))[0], 11)
-        self.assertEqual([vm.results[i] for i in range(2, 4)], [[1]]*2)
-        self.assertEqual(result['sharedSlices'], 2)
-        self.assertEqual(result['replayedSlices'], 0)
+    def test_same_service_semantics_in_both_pools(self):
+        for native in (False, True):
+            with self.subTest(native=native):
+                vm = workers(2, (0xaa1e03f8, 0xd2800021, 0xf8e10002, 0xd2800020,
+                                 0xd63f02c0, 0xd65f0300), 9, native=native)
+                vm.n = 1
+                values, _, result = join(vm)
+                self.assertEqual(values, [101]*2)
+                self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA, 8))[0], 11)
+                self.assertEqual([vm.results[i] for i in range(2, 4)], [[1]]*2)
+                self.assertEqual(result['sharedSlices'], 2)
+                self.assertEqual(result['replayedSlices'], 0)
+                self.assertEqual(result['nativeTraps'], 2 if native else 0)
+                self.assertEqual(result['nativeRounds'], int(native))
+
+    def test_pool_creation_failure_uses_threaded_path(self):
+        from unittest.mock import patch
+        with patch('shared_pool.NativePool', return_value=SimpleNamespace(handle=None)):
+            vm = workers(2, INC, 9, same=False)
+            values, _, report = join(vm)
+        self.assertEqual(values, [10, 11])
+        self.assertEqual(report['nativeRounds'], 0)
+        self.assertEqual(report['sharedRounds'], 1)
+        self.assertEqual(report['sharedFallbacks'], 0)
+
+    def test_bad_service_fails_after_all_writes(self):
+        vm = workers(2, (0xd2800021, 0xf8e10002, 0xd4001021, 0xd65f03c0))
+        with self.assertRaisesRegex(ValueError, 'invalid shared ARM64 service trap'):
+            join(vm)
+        self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA, 8))[0], 2)
+
+    def test_native_group_validation_and_context_reuse(self):
+        from shared_workers import Outcome
+        from unicorn.arm64_const import UC_ARM64_REG_LR as LR
+        vm = workers(4, INC, same=False)
+        parallel = vm.scheduler.parallel
+        self.addCleanup(parallel.close)
+        spec = parallel._imports(vm)
+        shared = parallel.shared
+        self.assertTrue(shared.prepare(vm, spec, 4))
+        pool = shared.pool
+        self.assertIsNotNone(pool)
+        contexts = [vm.uc.context_save() for _ in shared.views]
+        for ctx in contexts:
+            ctx.reg_write(LR, RETURN)
+
+        def submit(count, duplicate=False):
+            reqs = []
+            for i, view in enumerate(shared.views[:count]):
+                thread = vm.scheduler.threads[2+i]
+                dispatch = spec.worker(thread, vm.scheduler, shared=True)
+                ctx = contexts[0 if duplicate else i]
+                reqs.append((view, ctx, CODE+512, DATA+4096*i, dispatch, None))
+            return pool.run(reqs, RETURN, 100_000, Outcome)
+
+        with self.assertRaisesRegex(ValueError, 'failed to submit'):
+            submit(4, duplicate=True)
+        self.assertTrue(all(v.hook.current is None for v in shared.views))
+        self.assertEqual(pool.rounds, 0)
+        counts = list(range(4))
+        for i in range(36):
+            n = 2+i % 3
+            result = submit(n)
+            for j in range(n):
+                counts[j] += 1
+                self.assertIs(result[j].context, contexts[j])
+                self.assertEqual(result[j].pc, RETURN)
+                self.assertEqual(contexts[j].reg_read(X0), counts[j])
+        self.assertEqual(pool.rounds, 36)
+        self.assertEqual(pool.traps, 0)
+        self.assertTrue(all(v.hook.current is None for v in shared.views))
+        shared.close()
+        shared.close()
+        self.assertFalse(pool.handle)
+        self.assertFalse(shared.prepare(vm, spec, 4))
 
     def test_independent_tls_imports(self):
         vm = workers(4, (0xaa1e03f8, 0xd63f0260, 0xd65f0300))

@@ -678,6 +678,8 @@ class Launcher:
             vm.msl_capture = self.msl_capture
             vm.pipeline.cache_capacity = options.compute_cache_size
             shared = getattr(options, 'shared_workers', False)
+            python_pool = getattr(options, 'python_worker_pool', False)
+            require(not python_pool or shared, '--python-worker-pool requires --shared-workers')
             if shared:
                 require(options.parallel_workers > 1 and vm.native_gate and vm.native_gate.inline,
                         'shared workers require --parallel-workers 2 or more and --native-imports')
@@ -685,7 +687,8 @@ class Launcher:
                 from parallel import Parallel
                 require(not options.profile_blocks and self.observer is None,
                         'parallel execution is incompatible with block or instruction tracing')
-                system.threads.parallel = Parallel(options.parallel_workers, shared=shared)
+                system.threads.parallel = Parallel(options.parallel_workers, shared=shared,
+                                                   native=not python_pool)
             if options.profile_blocks:
                 from slice_clock import BlockProfile
                 jit = (system.jit_ranges, system.mapped) if system.guest_jit else None
@@ -1195,6 +1198,8 @@ def parser():
                            help='logical CPUs reported to guest worker pools (default 1)')
             c.add_argument('--parallel-workers', type=int, choices=range(1, 9), default=1,
                            help='experimental host workers for independent ARM64 slices (default 1, cooperative)')
+            c.add_argument('--python-worker-pool', action='store_true',
+                           help='compare shared execution using the Python thread pool')
             c.add_argument('--shared-workers', action='store_true',
                            help='experimental common RAM for timed CPU groups with native imports')
             c.add_argument('--guest-macos', choices=('13.0', '14.0'), default='13.0',

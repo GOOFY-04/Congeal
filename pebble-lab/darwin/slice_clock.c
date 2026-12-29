@@ -72,3 +72,5 @@ __declspec(dllexport) void check_slice(void *engine, uint64_t pc, uint32_t size,
         clock->status = clock->stop(engine);
     }
 }
+
+#include "slice_pool.h"

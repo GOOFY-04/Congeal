@@ -206,14 +206,14 @@ class Slice:
 
 
 class Parallel:
-    def __init__(self, workers, *, page_limit=256, shared=False):
+    def __init__(self, workers, *, page_limit=256, shared=False, native=True):
         from runtime import GATE
         require(2 <= workers <= 8, 'parallel worker limit')
         self.gate = GATE
         self.shared = None
         if shared:
             from shared_workers import SharedWorkers
-            self.shared = SharedWorkers(workers)
+            self.shared = SharedWorkers(workers, native=native)
         self.workers = workers
         self.page_limit = page_limit
         self.local = threading.local()
