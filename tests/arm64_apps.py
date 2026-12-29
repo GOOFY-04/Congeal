@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import statistics
 import subprocess
 import sys
@@ -527,41 +528,57 @@ def verify_swarm_exit(opts, report, log):
 TOUR_MENU = ('01_main_menu', '01b_new_game', '01c_load_game', '01d_settings', '01e_controls')
 TOUR_PLAY = ('02_start_camp', '02b_midday', '03_inventory_crafting', '04_build_menu',
              '05_placement_ghost', '06_infected')
+TOUR_END = ('07_strategic_view', '07b_strategic_unexplored', '09_furnace_window', '08_base_built',
+            '10_workshop_window', '11_settlement_strategic', '12_power_outage', '13_colonist_at_work',
+            '14_colony_panel', '15_crops', '16_shelter', '17_breach', '18_two_colonists',
+            '19_pump_outpost', '20_power_shedding', '21_night_at_base', '22_death_screen',
+            '23_belongings_beacon', '24_pause_menu', '25_f3_overlay', '26_after_reload')
+TOUR_GAME = ('afterfall-play-bc', 'afterfall-tour-bc')
+TOUR_WORLD = ('afterfall-camp', *TOUR_GAME)
 
 
 def tour_images(opts):
-    if opts.test == 'afterfall-play-bc':
-        return TOUR_MENU + TOUR_PLAY
+    if opts.test in TOUR_GAME:
+        return TOUR_MENU + TOUR_PLAY + (TOUR_END if opts.test == 'afterfall-tour-bc' else ())
     return TOUR_MENU + (TOUR_PLAY[:1] if opts.test == 'afterfall-camp' else ())
 
 
 def afterfall(opts):
     cmd = unity_options(opts)
-    if opts.test in ('afterfall-camp', 'afterfall-play-bc'):
+    if opts.test in TOUR_WORLD:
         cmd.extend(['--relaxed-debug-groups', '--texture-handles', '4096', '--buffer-handles', '8192'])
+    output = '--export-png' if opts.test == 'afterfall-tour-bc' else '--stop-after-png'
     for name in tour_images(opts):
-        cmd.extend(['--stop-after-png', f'/tmp/Tour/{name}.png', str(opts.out/(name+'.png'))])
+        cmd.extend([output, f'/tmp/Tour/{name}.png', str(opts.out/(name+'.png'))])
     return [*cmd, '--capture-frames', str(opts.out/'frames'), '--capture-last', '8', *player(opts),
             '-afterfall-tour', '/tmp/Tour', '-afterfall-tour-patience',
-            '8' if opts.test == 'afterfall-play-bc' else '4']
+            '8' if opts.test in TOUR_GAME else '4']
 
 
 def verify_afterfall(opts, report, log):
     p = unity_process(opts, report, log)
     names = tour_images(opts)
-    check(report['status'] == 'png-limit' and 'exitCode' not in report and 'exitCode' not in p
-          and p['pngLimit'] == p['presents'] and p['synchronizedTextures'] >= len(names)
-          and p['managedTextureReadbackBytes'] >= len(names)*960*540*4,
-          'missing guest PNG boundary or GPU readback')
+    complete = opts.test == 'afterfall-tour-bc'
+    if complete:
+        check(report['status'] == 'guest-exited' and report['exitCode'] == p['exitCode'] == 0
+              and 'stop' not in report and p['gpuTimedBatches'] == p['submissions']
+              and 'pngLimit' not in p and 'presentLimit' not in p and not p['activeCommandBuffers'],
+              'expected normal Unity shutdown')
+    else:
+        check(report['status'] == 'png-limit' and 'exitCode' not in report and 'exitCode' not in p
+              and p['pngLimit'] == p['presents'], 'missing guest PNG boundary')
+    check(p['synchronizedTextures'] >= len(names) and p['managedTextureReadbackBytes'] >= len(names)*960*540*4,
+          'missing GPU readback')
     check('[Tour] AFTERFALL tour' in log and '[Tour] FAIL' not in log, 'incomplete tour')
     # The game prints each marker two frames after requesting its screenshot.
     # The last image can be closed and presented before its marker is logged.
     offset = 0
-    for name in names[:-1]:
+    for name in names if complete else names[:-1]:
         marker = '[Tour] Captured ' + name
         offset = log.index(marker, offset) + len(marker)
     images = []
-    for name, meta in zip(names, p['capturedPNGs'], strict=True):
+    artifacts = p['exportedPNGs' if complete else 'capturedPNGs']
+    for name, meta in zip(names, artifacts, strict=True):
         path = opts.out/(name+'.png')
         check(meta == dict(width=960, height=540, bytes=path.stat().st_size, sha256=digest(path)),
               'missing or changed tour image')
@@ -588,7 +605,7 @@ def verify_afterfall(opts, report, log):
     matched = [row['present'] for row in rows if frame(opts, row).convert('RGB').tobytes() == pixels]
     check(matched, 'last screenshot did not match the completed drawables')
     result = dict(menuHighlights=highlights, screenshotMatches=matched)
-    if opts.test in ('afterfall-camp', 'afterfall-play-bc'):
+    if opts.test in TOUR_WORLD:
         check('[Tour] New game ready' in log and '[Tour] NavMesh ready: True' in log
               and p['draws'] >= 10000 and p['acceptedLibraries'] >= 70, 'incomplete camp load')
         # Life bars, selected quick slot and clock overlay around a detailed landscape.
@@ -599,7 +616,7 @@ def verify_afterfall(opts, report, log):
               'missing camp world or HUD')
         result.update(hudHighlights=hud, worldColors=colors,
                       unmatchedPops=p['unmatchedDebugPops'], unclosedGroups=p['unclosedDebugGroups'])
-    if opts.test == 'afterfall-play-bc':
+    if opts.test in TOUR_GAME:
         check(p['bcTextureAllocations'].get('130', 0) >= 2 and p['draws'] >= 80000,
               'missing gameplay or BC1 texture path')
         for previous, event, following in (
@@ -619,21 +636,52 @@ def verify_afterfall(opts, report, log):
             return green > 135 and green > red+28 and green > blue+30
 
         # Craft button and readiness, placement buttons, translucent foundation
-        # and placement status. The last frame should be back in the world.
+        # and placement status. The infected scene should be back in the world.
         craft = count('03_inventory_crafting', (389, 330, 879, 352), gold)
         ready = count('03_inventory_crafting', (389, 287, 482, 326), green_text)
         buttons = count('04_build_menu', (800, 112, 862, 455), gold)
         ghost = count('05_placement_ghost', (305, 192, 638, 329),
                       lambda r, g, b: g > 175 and g > r+20 and b > 130 and g > b+16)
         valid = count('05_placement_ghost', (350, 450, 600, 468), green_text)
-        last = len(images)-1
+        last = names.index('06_infected')
         check(craft >= 500 and ready >= 60 and buttons >= 500 and ghost >= 120 and valid >= 140
               and bright(last, (10, 440, 155, 495)) >= 3000
               and len(set(images[last].crop((240, 110, 702, 415)).getdata())) >= 10000,
               'missing crafting, construction, placement preview or gameplay HUD')
         result.update(craftButton=craft, craftReady=ready, placeButtons=buttons, preview=ghost,
                       validPlacement=valid, bcTextures=p['bcTextureAllocations'], paddedBlits=p['bcPaddedBlits'])
+    if complete:
+        result.update(check_tour_end(log, p, names))
     return p, result
+
+
+def check_tour_end(log, p, names):
+    events = [s[7:] for s in log.splitlines() if s.startswith('[Tour] ')]
+    check([s[9:] for s in events if s.startswith('Captured ')] == list(names),
+          'unexpected checkpoint sequence')
+    check(not any(s.startswith('FAIL') for s in events)
+          and [s for s in events if s.startswith('Errors logged:')] == ['Errors logged: 0'],
+          'guest tour assertion failed')
+    checkpoints = ('The workshop connected itself to the generator', 'Generator switched off: workshop MissingPower',
+                   'Generator back on: workshop Working', 'The colonist hauled the planks and nails',
+                   'The colonist harvested the ripe bed', 'The barricade seals the doorway',
+                   'Killed the infected with a stone axe', 'Machining gears unlocked Water Works',
+                   'The pump irrigates', 'Cutting the cable isolates the lamp',
+                   'Surplus generator power charged the battery',
+                   'Generator off at night: the battery runs', 'The survivor died', 'Respawn: You wake up',
+                   'Recovered the belongings:',
+                   'The pause menu pauses the simulation', 'Closing the pause menu resumes the simulation',
+                   'Save and reload: OK', 'Captured 26_after_reload',
+                   "The tour left the player's save folder untouched", 'Errors logged: 0')
+    pending = iter(events)
+    for label in checkpoints:
+        check(any(line.startswith(label) for line in pending), 'missing tour result '+label)
+    saved = next(line for line in events if line.startswith('Save and reload: OK'))
+    state = re.fullmatch(r'Save and reload: OK \(structures ([1-9]\d*)/\1, colonists recruited 2, '
+                         r'crop planted True, workshop recipe kept True, power link kept True, '
+                         r'battery charge kept True\)', saved)
+    check(state is not None and p.get('guestHardLinks', 0) > 0, 'incomplete save replacement or reload')
+    return dict(tourImages=len(names), reloadedStructures=int(state[1]), colonists=2, hardLinks=p['guestHardLinks'])
 
 
 def run_or_load(opts, launch):
@@ -649,7 +697,7 @@ def run_or_load(opts, launch):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('test', choices=(*RENDERERS, *GUI_FRAMES, 'swarm', 'swarm-exit', 'swarm-exit-bc',
-                                          'afterfall', 'afterfall-camp', 'afterfall-play-bc'))
+                                          'afterfall', *TOUR_WORLD))
     for key in ('app', 'engine', 'backend', 'out'):
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--font', type=Path, action='append', default=[])
@@ -662,7 +710,8 @@ def main():
              'swarm-exit-bc': (SWARM_FILES, swarm_exit, verify_swarm_exit),
              'afterfall': (AFTERFALL_FILES, afterfall, verify_afterfall),
              'afterfall-camp': (AFTERFALL_FILES, afterfall, verify_afterfall),
-             'afterfall-play-bc': (AFTERFALL_FILES, afterfall, verify_afterfall)}
+             'afterfall-play-bc': (AFTERFALL_FILES, afterfall, verify_afterfall),
+             'afterfall-tour-bc': (AFTERFALL_FILES, afterfall, verify_afterfall)}
     if opts.test in unity:
         manifest, launch, verify = unity[opts.test]
         check(bundle_digest(opts.app) == manifest, 'unexpected Unity release files')

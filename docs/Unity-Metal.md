@@ -81,6 +81,24 @@ The `afterfall-play-bc` test continues to midday, harvests fallen branches, open
 
 The Mac2Graphics run allocated two BC1 and two BC3 textures and used three padded blits. Unity reported no software decompression. The run took 901.80 seconds, issued 154,738 draws in 971 submissions and read 22,809,600 bytes back through managed textures. All 84 MSL 2.3 requests succeeded. Timed GPU work totaled 2.75 seconds. The game's six-frame camp sample averaged 1,020.9 ms per frame. The tour uses an eightfold timeout allowance, the same resource limits as the camp test and relaxed debug markers (178 unmatched pops, 55 unclosed groups). The run stops at `06_infected.png`. It does not test placing a completed building, combat, the remaining tour or shutdown. Audio initialization still fails.
 
+### Complete tour and save recovery
+
+The original ARM64 player finished its built-in tour at 960 × 540 and exited with code zero. All 32 requested RGB images were distinct. The last screenshot, taken after the save was reopened, matched presentation 1,840 of 1,842 byte for byte in RGB. The harness uses the release's own checkpoints, verifies the exported image hashes and checks the final eight completed Vulkan drawables. The run kept all 176 bundle files unchanged.
+
+The player built a settlement, recruited two colonists, grew and harvested a crop, defended a shelter, ran a pump and charged a battery. The battery powered three workshops at night after the generator was switched off. The tour also covered a death, respawn, recovery of ten items, pause, resume and the debug overlay. The guest restored 56 of 56 structures, both colonists, the planted crop, workshop recipe, power connection and battery charge. Save replacement used two guest hard links. The save lived in the guest filesystem for the lifetime of this process. This test does not cover opening that save on a later launch.
+
+| Measurement | Full tour |
+| --- | ---: |
+| Elapsed time | 2,314.55 s |
+| Submissions with GPU timestamps | 5,260 / 5,260 |
+| GPU timestamp intervals, summed | 35.75 s |
+| Draws | 2,542,558 |
+| Accepted MSL 2.3 requests | 96 / 96 |
+| Managed texture readback | 66,355,200 bytes |
+| Start camp / strategic map / night | 998 / 482 / 1,450 ms per frame |
+
+The guest sampled only six, seven and three frames respectively. Other work ran on the laptop during this tour. The game reported zero tour errors. Audio initialization failed, Mono warned about six worker aborts during shutdown, and relaxed Metal debug markers counted 5,422 unmatched pops and 1,396 unclosed groups. With the two font files mounted, the debug overlay no longer logged a missing font. No command buffer remained active at exit.
+
 ### Reproduce the tour
 
 Use the same build as above. Verify `AFTERFALL-v0.1.1-macOS-universal.zip` against SHA-256 `568bff3f5d61b2f27f1f83e40be139d316fc3b3934d3195cb709545dcef91913` and extract the complete app. The harness checks all 176 relative filenames and file contents before and after execution. No game files or screenshots are distributed here.
@@ -89,6 +107,19 @@ Use the same build as above. Verify `AFTERFALL-v0.1.1-macOS-universal.zip` again
 python -I -B tests/arm64_apps.py afterfall --app target/apps/AFTERFALL.app --engine target/guest-engine/vectors --backend target/multi-draw/release/reverse_molten.dll --gpu 4060 --timeout 1300 --out target/apps/afterfall-1
 python -I -B tests/arm64_apps.py afterfall-camp --app target/apps/AFTERFALL.app --engine target/guest-engine/vectors --backend target/multi-draw/release/reverse_molten.dll --gpu 4060 --timeout 2250 --out target/apps/camp-1
 python -I -B tests/arm64_apps.py afterfall-play-bc --app target/apps/AFTERFALL.app --engine target/guest-engine/vectors --backend target/multi-draw/release/reverse_molten.dll --gpu 4060 --timeout 3000 --out target/apps/play-bc-1
+
+$full = @(
+  '--app', 'target/apps/AFTERFALL.app',
+  '--engine', 'target/guest-engine/vectors',
+  '--backend', 'target/multi-draw/release/reverse_molten.dll',
+  '--gpu', '4060', '--timeout', '10800',
+  '--font', (Join-Path $env:WINDIR 'Fonts/arial.ttf'),
+  '--font', (Join-Path $env:WINDIR 'Fonts/arialbd.ttf'),
+  '--out', 'target/apps/full-tour-1'
+)
+python -I -B tests/arm64_apps.py afterfall-tour-bc @full
+if ($LASTEXITCODE) { throw 'Tour failed' }
+python -I -B tests/arm64_apps.py afterfall-tour-bc @full --verify-only
 ```
 
 Add `--verify-only` to recheck an existing run. The guest writes PNGs into its virtual filesystem. The launcher exports only the requested files and the last eight completed frames.
