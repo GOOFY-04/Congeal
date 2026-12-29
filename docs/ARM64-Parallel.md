@@ -508,3 +508,29 @@ cost 1.5% more. The instrumented UE5 input replay took 84.17 s versus
 84.14 s, effectively unchanged. No game-level speedup is implied.
 The memory suite compared 36,801 cases against the wheel and ran 2,533
 independent checks including a data observer installed after warmup.
+
+### Short integer and string formatting
+
+On the scheduler's ARM64 engine, an eligible `snprintf` can now return
+without stopping at the Python service. This covers ASCII literals, `%%`,
+`%s` and plain signed, unsigned and hexadecimal integers. The checked
+helper reads up to 16 Darwin variadic arguments from the guest stack.
+It stages up to 127 output bytes, commits one checked write and returns
+the full length even when the destination is truncated. It never passes
+a guest format string to a host formatter. Unsupported formats, observers,
+deferred messages and cross-page strings take the existing service path.
+See `inlineFormatCalls` in the process report.
+
+```powershell
+python -I -B tests/guest_dispatch.py target/guest-engine/vectors --reference $previous --cases snprintf --pairs 12 --iterations 16384
+```
+
+The paired median for a short label and integer fell from 112,131 to
+393 cycles per call on this host (12/12 wins). In an ABBA comparison
+of [Qwen2.5 7B](Llama-Metal.md#qwen25-7b-on-a-discrete-gpu) with 64 output
+tokens, the previous engine decoded at 6.03 and 6.24 tokens/s and the
+updated one at 7.15 and 7.70 tokens/s. The mean process time fell from
+32.52 to 30.79 s. Both updated runs handled over 41,800 calls in the
+helper. All four answers matched the pinned bytes. These were untraced
+SIMD32 runs, with GPU time also changing from 3.46 to 3.22 s on average.
+The two paired means do not isolate the time spent in the formatter.

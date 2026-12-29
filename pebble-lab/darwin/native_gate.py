@@ -21,9 +21,10 @@ ARC_OFFER, TLV, LDEXP, SINCOS = 256, 512, 1024, 2048
 MUTEX, UNFAIR, RESIZE, ZEROED = 4096, 8192, 16384, 32768
 TSD, FREAD, UPTIME = 65536, 131072, 262144
 RW_LOCK, THREAD_IDENTITY, VECTOR = 524288, 1048576, 2097152
+SHORT_FORMAT = 8388608
 NIL_ONLY = 4194304  # Worker-only predicate, never a general service route.
 VECTOR_OPS = {'vDSP_vadd': 1, 'vDSP_maxv': 2, 'vDSP_vsmul': 3}
-NON_MATH = (TLV, MUTEX, UNFAIR, RESIZE, ZEROED, TSD, FREAD, UPTIME, RW_LOCK, THREAD_IDENTITY, VECTOR)
+NON_MATH = (TLV, MUTEX, UNFAIR, RESIZE, ZEROED, TSD, FREAD, UPTIME, RW_LOCK, THREAD_IDENTITY, VECTOR, SHORT_FORMAT)
 LOCK_OPS = {'pthread_mutex_lock': (MUTEX, 1), 'pthread_mutex_unlock': (MUTEX, -1),
             'pthread_mutex_trylock': (MUTEX, 2),
             'os_unfair_lock_lock': (UNFAIR, 1), 'os_unfair_lock_unlock': (UNFAIR, -1),
@@ -273,7 +274,7 @@ class NativeGate:
         self.arena = install(vm, self.dll)
         self.crt = ct.CDLL('ucrtbase.dll')
         self.math_calls = self.unary_calls = self.objc_calls = self.swift_calls = 0
-        self.clock_calls = self.nil_messages = 0
+        self.clock_calls = self.nil_messages = self.format_calls = 0
         self.indexed_draws = self.inline_bytes = self.range_calls = self.range_records = 0
         self.render_calls = self.render_bindings = self.render_states = self.nil_arc_calls = 0
         self.ownership = Ownership() if getattr(vm.extension, 'native_resource_refs', False) else None
@@ -318,6 +319,9 @@ class NativeGate:
                   and hasattr(uclib, 'congeal_import_vector_v1')):
                 table[index].kind = VECTOR
                 table[index].reg = VECTOR_OPS[name]
+            elif (name == 'snprintf' and self.ownership is not None and name in vm.extension.functions
+                  and hasattr(uclib, 'congeal_import_cstring_v1')):
+                table[index].kind = SHORT_FORMAT
             elif name == 'fread' and self.ownership is not None:
                 table[index].kind = FREAD
             elif name == '_tlv_bootstrap' and self.ownership is not None:
@@ -442,7 +446,7 @@ class NativeGate:
         """Select predicates, never implementations. Misses keep the ordinary trap."""
         if kind == SERVICE:
             return 3 if self.inline_data else 1
-        if kind in (STORE, TLV, UNFAIR, RESIZE, ZEROED, TSD, FREAD, VECTOR):
+        if kind in (STORE, TLV, UNFAIR, RESIZE, ZEROED, TSD, FREAD, VECTOR, SHORT_FORMAT):
             return 2 if self.inline_data else 0
         if kind & (MATH | LDEXP | SINCOS):
             return 4 if self.inline_fp else 0
@@ -1019,6 +1023,8 @@ class NativeGate:
                     self.objc_calls += entry.calls
                 elif entry.kind == HASH:
                     self.swift_calls += entry.calls
+                elif entry.kind == SHORT_FORMAT:
+                    self.format_calls += entry.calls
                 elif entry.kind == UPTIME:
                     self.clock_calls += entry.calls
                 elif entry.kind not in NON_MATH:

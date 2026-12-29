@@ -30,7 +30,7 @@ class SchedulerGuest(Guest):
             '_dyld_register_func_for_add_image', 'lab_image_added',
             'fgetc', 'flockfile', 'funlockfile',
             'vDSP_vadd', 'vDSP_maxv', 'vDSP_vsmul',
-            'probe', 'usleep', 'poll', 'recv', 'accept', 'fread', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
+            'probe', 'snprintf', 'usleep', 'poll', 'recv', 'accept', 'fread', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
             'sin', 'sinf', 'pow', 'powf', 'ldexp', 'ldexpf', '__sincos_stret', '__sincosf_stret',
             'pthread_mutex_lock', 'pthread_mutex_unlock', 'pthread_mutex_trylock',
             'pthread_rwlock_init', 'pthread_rwlock_destroy', 'pthread_rwlock_rdlock', 'pthread_rwlock_tryrdlock',
@@ -853,6 +853,82 @@ class SchedulerTests(unittest.TestCase):
                                 self.assertEqual(fast.native_gate.state.inline_math, before)
                 self.assertEqual(control.events[name], fast.events[name])
         self.assertEqual(fast.native_gate.state.inline_math > 0, fast.native_gate.inline_fp)
+
+    def test_bounded_arm64_snprintf(self):
+        import ctypes as ct
+        import unicorn as u
+        from unicorn.unicorn_py3.unicorn import uclib
+        vm = SchedulerGuest(native=True, resources=True)
+        vm.heap_size = 4096
+        uc, gate = vm.uc, vm.native_gate
+        active = gate.inline_data and hasattr(uclib, 'congeal_import_cstring_v1')
+        vm.scheduler.slice_end = time.monotonic() + 30
+        totals = [0, 0]
+        sp, dest, value = LEFT+512, RIGHT+128, LEFT+1024
+        uc.mem_write(value, b'test-name\x00')
+        uc.mem_write(CODE+768, b'%s_%d\x00')
+        raw = ct.create_string_buffer(4096)
+        uc.mem_map_ptr(LEFT+8192, 4096, 3, ct.addressof(raw))
+        uc.mem_write(LEFT+8192, b'borrowed\x00')
+
+        def invoke(fmt, args, capacity, expected, eligible=True, out=dest):
+            if isinstance(fmt, bytes):
+                uc.mem_write(LEFT, fmt+b'\0')
+                fmt = LEFT
+            uc.mem_write(sp, struct.pack('<%dQ' % len(args), *args))
+            uc.mem_write(out-1, b'!'*259)
+            uc.reg_write_batch([(X0, out if capacity else 0), (X0+1, capacity), (X0+2, fmt),
+                                (SP, sp), (LR, RETURN)])
+            vm.scheduler.run(vm.stubs['_snprintf'], RETURN, 1_000_000)
+            totals[0] += 1
+            totals[1] += int(active and eligible)
+            self.assertEqual(uc.reg_read(X0), len(expected))
+            raw = expected[:capacity-1]+b'\0' if capacity else b''
+            self.assertEqual(bytes(uc.mem_read(out-1, 259)), b'!'+raw+b'!'*(258-len(raw)))
+            self.assertEqual(vm.events['snprintf'], totals[0])
+            self.assertEqual(gate.format_calls, totals[1])
+            self.assertEqual(gate.math_calls, 0)
+
+        for limit in (0, 1, 3, 11, 12, 13, 128, 4096, (1 << 64)-1):
+            invoke(CODE+768, (value, 0xffffffff00000003), limit, b'test-name_3')
+        invoke(b'%s %d,%lld %ju %x %zX %% %i', (0, 1<<31, 1<<63, (1<<64)-1, 0xab, 0xcdef, 0), 128,
+               b'(null) -2147483648,-9223372036854775808 18446744073709551615 ab CDEF % 0')
+        invoke(b'%s', (LEFT+8192,), 128, b'borrowed', False)
+        invoke(b'prefix_%s', (value,), 128, b'prefix_test-name')
+        invoke(b'%%'*32, (), 128, b'%'*32)
+        invoke(b'x'*127, (), 256, b'x'*127)
+        invoke(b'x'*128, (), 256, b'x'*128, False)
+        invoke(b'%s'*16, (value,)*16, 256, b'test-name'*16, False)
+        for count in (16, 17):
+            invoke(b'%d'*count, (7,)*count, 128, b'7'*count, count == 16)
+        for count in (124, 125, 126):
+            invoke(b'#'*count+b'%d', (0xffffffff,), 128, b'#'*count+b'-1', count <= 125)
+        for count in (107, 108):
+            invoke(b'#'*count+b'%lld', (1 << 63,), 128,
+                   b'#'*count+b'-9223372036854775808', count == 107)
+        invoke(b'', (), 1, b'')
+        invoke(b'%ld%lu%tX', (0xffffffffffffffff, 0xffffffffffffffff, 0xdeadc0de),
+               0, b'-118446744073709551615DEADC0DE')
+        invoke(b'%x/%x', (0x100000005, 0xabcde), 8, b'5/abcde')
+        invoke(b'%s', (value,), 128, b'test-name')
+        uc.mem_write(value, b'new-name\0')
+        invoke(b'%s', (value,), 128, b'new-name')
+        uc.mem_write(value, b'test-name\0')
+        invoke(b'%03d', (5,), 8, b'005', False)
+        invoke(b'%.*s', (4, value), 8, b'test', False)
+        invoke(b'%d', (37,), 128, b'37', out=RIGHT+256)
+        uc.mem_write(value, 'é'.encode()+b'\0')
+        invoke(b'%s', (value,), 2, 'é'.encode(), False)
+        uc.mem_write(LEFT+2046, b'abc\x00')
+        invoke(LEFT+2046, (), 128, b'abc', False)
+        uc.mem_write(LEFT+2046, b'x\x00')
+        invoke(LEFT+2046, (), 128, b'x')
+        hook = uc.hook_add(u.UC_HOOK_MEM_WRITE, lambda *_: None)
+        invoke(b'%u', (1,), 8, b'1', False)
+        uc.hook_del(hook)
+        hook = uc.hook_add(u.UC_HOOK_MEM_READ, lambda *_: None)
+        invoke(b'%d', (1,), 8, b'1', False)
+        uc.hook_del(hook)
 
     def test_buffered_fread_preserves_bytes_and_descriptor_position(self):
         import tempfile
@@ -1835,7 +1911,7 @@ class SchedulerTests(unittest.TestCase):
                 with self.subTest(symbol=symbol, resources=resources):
                     if kind & (ng.MATH | ng.SINCOS | ng.LDEXP):
                         self.assertEqual(mask, 4 * int(gate.inline_fp))
-                    if kind in (ng.TLV, ng.STORE, ng.RESIZE, ng.ZEROED, ng.UNFAIR, ng.TSD, ng.FREAD):
+                    if kind in (ng.TLV, ng.STORE, ng.RESIZE, ng.ZEROED, ng.UNFAIR, ng.TSD, ng.FREAD, ng.SHORT_FORMAT):
                         self.assertEqual(mask, 2 * int(gate.inline_data))
                     if symbol == '_objc_msgSend':
                         self.assertEqual(mask, 3 if gate.inline_data else 1)

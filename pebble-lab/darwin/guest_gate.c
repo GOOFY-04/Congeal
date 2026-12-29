@@ -148,7 +148,7 @@ enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
        MUTEX = 4096, UNFAIR = 8192, RESIZE = 16384, ZEROED = 32768, TSD = 65536, FREAD = 131072,
        UPTIME = 262144, RW_LOCK = 524288, THREAD_IDENTITY = 1048576, VECTOR = 2097152,
-       NIL_ONLY = 4194304 };
+       NIL_ONLY = 4194304, SHORT_FORMAT = 8388608 };
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -930,6 +930,116 @@ static int vector_import(void *uc, Gate *gate, Entry *entry, uint64_t *x, Transf
     return 1;
 }
 
+// Darwin ARM64 variadic arguments occupy consecutive eight-byte stack
+// slots. This path accepts only bounded ASCII and decimal/hex integers.
+// No guest format is passed to the host CRT. A miss has no side effects.
+typedef union {
+    uint64_t words[16];
+    unsigned char bytes[128];
+} ShortText;
+
+static int short_text(void *uc, Transfer access, uint64_t address, ShortText *text)
+{
+    if (!address || !access(uc, address, text->words, 0x50080u, 0))
+        return 0;
+    for (unsigned i = 0; i < sizeof(text->bytes); ++i) {
+        if (!text->bytes[i])
+            return 1;
+        if (text->bytes[i] > 127)
+            return 0;
+    }
+    return 0;
+}
+
+static int short_format(void *uc, Gate *gate, Entry *entry, uint64_t *x, Transfer access)
+{
+    if (gate->pending || !gate->draws || gate->draws->limit ||
+        (gate->bindings && gate->bindings->limit) || descriptor_active(gate))
+        return 0;
+    ShortText fmt, output, text;
+    if (!short_text(uc, access, x[2], &fmt))
+        return 0;
+    unsigned n = 0, args = 0;
+    const unsigned char *f = fmt.bytes;
+    const unsigned cap = sizeof(output.bytes) - 1;
+    while (*f) {
+        if (n == cap)
+            return 0;
+        if (*f != '%') {
+            output.bytes[n++] = *f++;
+            continue;
+        }
+        if (*++f == '%') {
+            output.bytes[n++] = *f++;
+            continue;
+        }
+        int wide = *f == 'l' || *f == 'z' || *f == 't' || *f == 'j';
+        if (wide) {
+            unsigned length = *f++;
+            if (length == 'l' && *f == 'l')
+                ++f;
+        }
+        unsigned c = *f++;
+        if (!c || (c != 's' && c != 'i' && c != 'u' && c != 'd' && c != 'x' && c != 'X'))
+            return 0;
+        uint64_t value, sp = x[31];
+        if (args >= 16 || !sp || sp > UINT64_MAX - (args*8 + 7) ||
+            !access(uc, sp + args*8, &value, 1, 0))
+            return 0;
+        ++args;
+        if (c == 's') {
+            if (wide)
+                return 0;
+            if (value) {
+                if (!short_text(uc, access, value, &text))
+                    return 0;
+            } else {
+                memcpy(text.bytes, "(null)", 7);
+            }
+            size_t len = strlen((const char *)text.bytes);
+            if (len > cap - n)
+                return 0;
+            memcpy(output.bytes + n, text.bytes, len);
+            n += (unsigned)len;
+        } else {
+            int sign = c == 'd' || c == 'i';
+            if (!wide)
+                value = sign ? (uint64_t)(int64_t)(int32_t)value : (uint32_t)value;
+            if (sign && (value >> 63)) {
+                output.bytes[n++] = '-';
+                value = 0 - value;
+            }
+            unsigned char rev[20];
+            unsigned len = 0;
+            if (c == 'x' || c == 'X') {
+                const char *digits = c == 'x' ? "0123456789abcdef" : "0123456789ABCDEF";
+                do {
+                    rev[len++] = digits[value & 15];
+                    value >>= 4;
+                } while (value);
+            } else {
+                do {
+                    rev[len++] = '0' + value % 10;
+                    value /= 10;
+                } while (value);
+            }
+            if (len > cap - n)
+                return 0;
+            while (len)
+                output.bytes[n++] = rev[--len];
+        }
+    }
+    if (x[1]) {
+        unsigned written = x[1] > n ? n : (unsigned)x[1] - 1;
+        output.bytes[written] = 0;
+        if (!x[0] || !access(uc, x[0], output.words, 0x20000u + written + 1, 1))
+            return 0;
+    }
+    x[0] = n;
+    ++entry->calls;
+    return 1;
+}
+
 // A second, optional predicate may use checked copies only. The engine
 // retains control of the address space and all ordinary memory hooks.
 __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, void *uc, Transfer access)
@@ -939,6 +1049,8 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
         (gate->arc_return && *gate->arc_return))
         return 0;
     Entry *entry = gate->entries + index;
+    if (entry->kind == SHORT_FORMAT)
+        return short_format(uc, gate, entry, x, access);
     if (entry->kind == VECTOR)
         return vector_import(uc, gate, entry, x, access);
     if (entry->kind == RESIZE || entry->kind == ZEROED)

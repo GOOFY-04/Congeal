@@ -441,14 +441,15 @@ def permission_updates(root):
     # Ask the *current* address-space dispatch for its live section on
     # every call. Do not copy a whole MemoryRegionSection across the ABI.
     e += '''
-MemoryRegion *congeal_direct_region_aarch64(struct uc_struct *uc, hwaddr addr, hwaddr bytes)
+MemoryRegion *congeal_direct_region_aarch64(struct uc_struct *uc, hwaddr addr, hwaddr bytes,
+                                               bool allow_readonly)
 {
     FlatView *fv = address_space_to_flatview(&uc->address_space_memory);
     AddressSpaceDispatch *d = flatview_to_dispatch(fv);
     if (!d || d->uc != uc || !bytes || addr > UINT64_MAX - bytes)
         return NULL;
     MemoryRegionSection *s = address_space_lookup_region(d, addr, false);
-    if (!s || !s->mr || s->fv != fv || s->readonly || int128_gethi(s->size) ||
+    if (!s || !s->mr || s->fv != fv || (s->readonly && !allow_readonly) || int128_gethi(s->size) ||
         addr < s->offset_within_address_space || s->offset_within_region ||
         s->offset_within_address_space != s->mr->addr)
         return NULL;
@@ -981,6 +982,14 @@ unsigned congeal_import_short_write_v1(void)
     return 128;
 }
 
+/* A readable, owned, NUL-terminated string of at most 127 bytes.
+ * This operation never copies bytes following the terminator. */
+UNICORN_EXPORT
+unsigned congeal_import_cstring_v1(void)
+{
+    return 128;
+}
+
 /* Checked vector copies into and out of a host-owned scratch buffer. */
 UNICORN_EXPORT
 unsigned congeal_import_vector_v1(void)
@@ -1488,11 +1497,11 @@ void *HELPER(congeal_dynamic_target)(CPUARMState *env)
 /* The synchronous import uses physical uc_mem_read/write. Resolve that
  * same address space anew for every transfer. Do not fill a guest TLB,
  * trigger an I/O callback, or expose a pointer to the mapped RAM. */
-MemoryRegion *congeal_direct_region_aarch64(struct uc_struct *, hwaddr, hwaddr);
+MemoryRegion *congeal_direct_region_aarch64(struct uc_struct *, hwaddr, hwaddr, bool);
 
 static inline uint8_t *congeal_ram(struct uc_struct *uc, uint64_t addr, hwaddr bytes)
 {
-    MemoryRegion *mr = congeal_direct_region_aarch64(uc, addr, bytes);
+    MemoryRegion *mr = congeal_direct_region_aarch64(uc, addr, bytes, false);
     if (!mr || !mr->ram || !mr->enabled || mr->subpage || mr->readonly ||
         mr->is_iommu || mr->container != uc->system_memory ||
         mr->perms != (UC_PROT_READ | UC_PROT_WRITE) || addr < mr->addr) {
@@ -1516,6 +1525,29 @@ static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
         HOOK_EXISTS(uc, UC_HOOK_TLB_FILL) || HOOK_EXISTS(uc, UC_HOOK_MEM_READ) ||
         HOOK_EXISTS(uc, UC_HOOK_MEM_WRITE) || HOOK_EXISTS(uc, UC_HOOK_MEM_READ_AFTER)) {
         return 0;
+    }
+    /* Read only from an ordinary, live guest mapping. Immutable text and
+     * constants can hold format strings, but never accept borrowed RAM,
+     * an incomplete section, MMIO or a cross-region scan. Each read is
+     * bounded by the region, the allocation and the host scratch size. */
+    if (!write && count == 0x50080u) {
+        uint64_t n = MIN(128u, uc->target_page_size - (addr & uc->target_page_align));
+        MemoryRegion *mr = congeal_direct_region_aarch64(uc, addr, n, true);
+        if (uc->congeal_shared_cpu || !mr || !mr->ram || !mr->enabled ||
+            mr->subpage || mr->is_iommu || mr->container != uc->system_memory ||
+            !(mr->perms & UC_PROT_READ) || addr < mr->addr || addr >= mr->end)
+            return 0;
+        RAMBlock *ram = mr->ram_block;
+        uint64_t offset = addr - mr->addr;
+        if (!ram || !ram->host || ram->mr != mr || (ram->flags & RAM_PREALLOC) ||
+            offset >= ram->used_length || n > ram->used_length - offset || n > mr->end - addr)
+            return 0;
+        const uint8_t *p = (const uint8_t *)ram->host + offset;
+        const uint8_t *end = memchr(p, 0, n);
+        if (!end)
+            return 0;
+        memcpy(words, p, end - p + 1);
+        return 1;
     }
     /* Older engines reject both extensions before touching memory. For
      * an arena move, validate BOTH complete spans in owned RW RAM before

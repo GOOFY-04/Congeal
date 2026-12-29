@@ -19,7 +19,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CASES = ('loop', 'direct', 'blr', 'rotate-96', 'stride-64k', 'stub', 'release-nil')
-CASES = (*DEFAULT_CASES, 'pair-32', 'pair-64', 'pair-stack', 'text-call', 'text-branch', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf',
+CASES = (*DEFAULT_CASES, 'snprintf', 'pair-32', 'pair-64', 'pair-stack', 'text-call', 'text-branch', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf',
          'maps-32', 'maps-160', 'maps-384', 'maps-768',
          'maps-1k-1022', 'maps-1k-1024', 'maps-1k-1280', 'maps-1k-1600')
 WARMUPS = 4
@@ -104,14 +104,26 @@ def trial(name, count, read):
 
     if name.startswith('maps-'):
         return mapping_trial(name, count, read), None, None
-    vm = SchedulerGuest(native=True, resources=name == 'tlv', cpu_model=UC_CPU_ARM64_MAX)
+    vm = SchedulerGuest(native=True, resources=name in ('tlv', 'snprintf'), cpu_model=UC_CPU_ARM64_MAX)
     vm.abi.functions = set()
     uc = vm.uc
     if uc.ctl_get_cpu_model() != UC_CPU_ARM64_MAX:
         raise RuntimeError('expected ARM64 MAX CPU model')
     base, entry = 0x100000, CODE+640
     regs = [(X0, 0), (X0+24, RETURN)]
-    if name.startswith('pair-'):
+    if name == 'snprintf':
+        from guest_scheduler import SP, RIGHT
+        vm.heap_size = 4096
+        uc.mem_write(CODE+768, b'%s_%d\x00')
+        uc.mem_write(LEFT, b'layer\x00')
+        uc.mem_write(LEFT+256, struct.pack('<QQ', LEFT, 11))
+        regs += [(X0+19, RIGHT), (X0+20, CODE+768), (X0+22, vm.stubs['_snprintf']),
+                 (X0+23, count), (SP, LEFT+256)]
+        # Restore arguments, call, count down to zero, return via x24.
+        vm.code(640, 0xaa1303e0, 0xd2800801, 0xaa1403e2, 0xd63f02c0,
+                0xf10006f7, 0x54ffff61, 0xd65f0300)
+        calls, expected = count, 8
+    elif name.startswith('pair-'):
         # Six stores and loads around a tiny function, or one pair in
         # each direction. Check the loaded data after every timed run.
         from guest_memory import integer_pair
@@ -204,6 +216,12 @@ def trial(name, count, read):
             or uc.reg_read(X0+23) or vm.scheduler.block_visits <= 0
             or vm.events['objc_release'] != (calls if name == 'release-nil' else 0)):
         raise RuntimeError(f'unexpected {name} CPU state or import count')
+    if name == 'snprintf':
+        from unicorn.unicorn_py3.unicorn import uclib
+        active = vm.native_gate.inline_data and hasattr(uclib, 'congeal_import_cstring_v1')
+        if (uc.mem_read(RIGHT, 9) != b'layer_11\0' or vm.events['snprintf'] != calls
+                or vm.native_gate.format_calls != (calls if active else 0)):
+            raise RuntimeError('incorrect formatting result or call count')
     if name.startswith('pair-') and any(uc.reg_read(X0+10+i) != i+104 for i in range(index*2)):
         raise RuntimeError('incorrect pair result')
     if name == 'tlv' and (vm.events['_tlv_bootstrap'] != calls or uc.reg_read(X0+25) != expected*calls
