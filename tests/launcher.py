@@ -2162,6 +2162,9 @@ class BenchmarkTests(unittest.TestCase):
         counted = dict(combined, inlineLockCalls=9, inlineUnfairLockCalls=3, inlineMathCalls=5,
                        clockCalls=10, inlineClockCalls=7)
         check_imports(dict(record, processes=[counted, counted]))
+        with self.assertRaises(ValueError):
+            check_imports(dict(record, processes=[counted, {k: v for k, v in counted.items()
+                                                          if k != 'inlineClockCalls'}]))
         for change in (dict(inlineMathCalls=7), dict(inlineMathCalls=True), dict(inlineLockCalls=2),
                        dict(inlineUnfairLockCalls=-1), dict(inlineLockCalls=True),
                        dict(inlineClockCalls=11), dict(inlineClockCalls=-1),
