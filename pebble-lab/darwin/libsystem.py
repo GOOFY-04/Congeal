@@ -255,6 +255,10 @@ class LibSystem:
         self.borrowed = {}
         self.map_free = []
         self.map_limit = 512 << 20
+        self.map_end = 0x600000000
+        self.vm_region_limit = None
+        self.file_map_limit = 2 << 30
+        self.large_read_bytes = 0
         self.map_live = self.map_peak = 0
         self.iterators = set()
         self.handles = {}
@@ -553,7 +557,7 @@ class LibSystem:
     def _large_file_range(self, size, prot, flags, fd, offset):
         # Only an existing read-only mount can exceed the ordinary per-map
         # cap. The aggregate, page-rounded guest budget still applies.
-        if prot != 1 or flags not in (1, 2) or size > 2 << 30 or offset < 0:
+        if prot != 1 or flags not in (1, 2) or size > self.file_map_limit or offset < 0:
             return False
         stream = self.fds.get(fd)
         if not isinstance(stream, io.BufferedReader) or stream.closed or stream.writable():
@@ -564,6 +568,38 @@ class LibSystem:
             return size <= os.fstat(stream.fileno()).st_size - offset
         except OSError:
             return False
+
+    def _stream_mount(self, stream, dest, size, token=None):
+        """Fill an existing writable guest range with bounded host reads."""
+        # Large transfers require an explicitly expanded vm_allocate budget.
+        # The default 64 MiB read and fread caps are unchanged.
+        require(self.vm_region_limit and self.vm_region_limit > self.single_map_limit
+                and 0 < size <= self.vm_region_limit and isinstance(stream, io.BufferedReader)
+                and not stream.closed and not stream.writable()
+                and any(os.fspath(p) == stream.name for p in self.readonly.values()),
+                'oversized read outside mounted file')
+        limit = dest + size
+        require(0 < dest < limit <= 1 << 64 and
+                (self._covered(dest, limit, anonymous=True) or
+                 any(base <= dest and limit <= base + length for base, length in self.live.items())),
+                'large read needs a single allocation or anonymous mapping')
+        cursor = dest
+        for low, high, prot in sorted(self.vm.uc.mem_regions()):
+            if low <= cursor <= high and prot & 2:
+                cursor = high + 1
+                if cursor >= limit:
+                    break
+        require(cursor >= limit, 'large read destination is not writable')
+        done = 0
+        while done < size:
+            n = min(size - done, 1 << 20)
+            chunk = stream.read(n) if token is None else self.read_bytes(token, n)
+            if not chunk:
+                break
+            self.vm.uc.mem_write(dest + done, chunk)
+            done += len(chunk)
+        self.large_read_bytes += done
+        return done
 
     def _covered(self, start, end, anonymous=False):
         """Validate a gap-free interval. Adjacent reservations keep independent lifetimes."""
@@ -781,7 +817,7 @@ class LibSystem:
         for base in self.jit_ranges:
             self.vm.uc.mem_protect(base, self.mapped[base], 3 if writable else 5)
 
-    def call(self, name, a, b, c, d, e, f, g, h):
+    def call(self, name, a, b, c, d, e, f, g, h, *, vm_request=False):
         if self.read_window is not None and name in (
                 'fread', 'fwrite', 'getc', 'fgetc', 'ungetc', 'ftell', 'ftello', 'fseek', 'fseeko',
                 'flockfile', 'ftrylockfile', 'funlockfile', '__srget', 'fgets', 'fgetpos', 'fsetpos',
@@ -1186,8 +1222,9 @@ class LibSystem:
                 return vm.syscall(3, 0, b, c, 0)[0]
             if a not in self.fds:
                 return self.fail(9)
-            require(c <= 64 << 20, 'oversized read')
             stream = self.fds[a]
+            if c > 64 << 20:
+                return self._stream_mount(stream, b, c)
             if isinstance(stream, MemoryFile) and not stream.readable():
                 return self.fail(9)
             if isinstance(stream, PipeEnd):
@@ -1281,7 +1318,8 @@ class LibSystem:
                 return 0 if not c or self.call('munmap', b, c, 0, 0, 0, 0, 0, 0) == 0 else 1
             if not b or (d & 0xffffffff) != 1:  # VM_FLAGS_ANYWHERE
                 return 4
-            address = self.call('mmap', 0, c, 3, 0x1002, 0, 0, 0, 0) if c else 0
+            address = LibSystem.call(self, 'mmap', 0, c, 3, 0x1002, 0, 0, 0, 0,
+                                     vm_request=True) if c else 0
             if address < 0:
                 return 3  # KERN_NO_SPACE
             try:
@@ -1320,7 +1358,9 @@ class LibSystem:
                 return a
             # Non-fixed addresses are placement hints. The bounded arena
             # chooses an available address and never overwrites a mapping.
-            large = b > self.single_map_limit
+            if vm_request and b > (self.vm_region_limit or self.single_map_limit):
+                return self.fail(22)
+            large = b > self.single_map_limit and not vm_request
             if not 0 < b <= self.map_limit or (c & ~3 and not jit) or d not in (1, 2, 0x1002):
                 return self.fail(22)
             if large and not self._large_file_range(b, c, d, e, f):
@@ -1350,7 +1390,7 @@ class LibSystem:
                     self.map_free.insert(i, (base + length, n - length))
             else:
                 base = vm.page
-                if base + length > 0x600000000:  # start of the Metal mapping arena
+                if base + length > self.map_end:  # start of the Metal mapping arena
                     return self.fail(12)
                 vm.page += length
             if jit:
@@ -1574,6 +1614,11 @@ class LibSystem:
         if name in ('fread', 'fwrite'):
             if not b or not c:
                 return 0
+            if name == 'fread' and b*c > 64 << 20:
+                n = self._stream_mount(self.stream(d), a, b*c, d)
+                if n < b*c:
+                    self.streams[d][3] = True
+                return n // b
             require(b * c <= 64 << 20, 'oversized stream transfer')
             if name == 'fwrite':
                 stream = self.stream(d)

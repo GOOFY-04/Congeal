@@ -41,6 +41,32 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn('-p', guest)
         self.assertEqual(guest[guest.index('-ngl')+1], '99')
 
+    def test_split_qwen_mount(self):
+        host, guest = self.command('--prompt', 'test', '--model', str(self.root/app.QWEN7))
+        self.assertEqual([host[i+1] for i, flag in enumerate(host) if flag == '--input'],
+                         [str(self.root/name) for name in (app.QWEN7, release.QWEN7_TAIL)])
+        self.assertEqual(guest[guest.index('-m')+1], '/Inputs/' + app.QWEN7)
+        self.assertEqual(guest[guest.index('--load-mode')+1], 'none')
+        self.assertEqual(guest[guest.index('--lazy-mode')+1], 'off')
+        self.assertIn('--no-repack', guest)
+        self.assertEqual(host[host.index('--map-mib')+1], '6144')
+        self.assertNotIn(str(self.root), ' '.join(guest))
+        with self.assertRaises(ValueError):
+            self.command('--interactive', '--model', str(self.root/release.QWEN7_TAIL))
+
+    def test_missing_or_corrupt_shard(self):
+        first = self.root/app.QWEN7
+        second = self.root/release.QWEN7_TAIL
+        first.write_bytes(b'weights')
+        with patch.object(release, 'ARCHIVE', release.digest(first)), patch.dict(
+                release.MODEL_SHA, {first.name: release.digest(first)}):
+            for data in (None, b'wrong'):
+                if data:
+                    second.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, 'shard'):
+                    release.prepare(first, first, self.root/'tmp', False)
+            self.assertFalse((self.root/'tmp').exists())
+
     def test_larger_qwen_mount(self):
         host, guest = self.command('--interactive', '--model', str(self.root/app.QWEN15))
         self.assertTrue(any(app.QWEN15 in arg for arg in host))

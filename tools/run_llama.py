@@ -8,7 +8,7 @@ import tarfile
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from llama_release import ROOT, QWEN15, check, options, prepare  # noqa: E402
+from llama_release import ROOT, QWEN15, QWEN7, check, options, prepare  # noqa: E402
 
 INPUTS = ROOT/'target/llama'
 QWEN = 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
@@ -23,7 +23,7 @@ def parser():
     source.add_argument('--stdin-file', type=Path, help='UTF-8 turns ending in /exit, up to 1 MiB')
     source.add_argument('--prompt', help='send one message as a command-line argument and exit')
     p.add_argument('--archive', type=Path, default=INPUTS/'llama-b13743-bin-macos-arm64.tar.gz')
-    p.add_argument('--model', type=Path, default=INPUTS/QWEN, help='verified Qwen2.5 0.5B, 1.5B or SmolLM2 135M Q4_K_M')
+    p.add_argument('--model', type=Path, default=INPUTS/QWEN, help='Qwen2.5 0.5B, 1.5B, 7B (first shard) or SmolLM2 135M Q4_K_M')
     p.add_argument('--mode', choices=('simd', 'shared', 'cpu'), default='simd')
     p.add_argument('--tokens', type=int, default=32, help='maximum generated tokens per turn (default 32)')
     p.add_argument('--context', type=int, default=256, help='context tokens (default 256)')
@@ -53,7 +53,7 @@ def stage(opts):
 
 
 def arguments(opts):
-    check(opts.model.name in (QWEN, QWEN15, SMOL), 'choose a supported Qwen2.5 or SmolLM2 instruction model')
+    check(opts.model.name in (QWEN, QWEN15, QWEN7, SMOL), 'choose a supported Qwen2.5 or SmolLM2 instruction model')
     check(1 <= opts.timeout <= 86400, 'timeout must be 1 to 86400 seconds')
     check(128 <= opts.context <= 4096 and 1 <= opts.tokens <= 256 and opts.tokens < opts.context,
           'use 128 to 4096 context tokens and 1 to 256 output tokens below the context size')

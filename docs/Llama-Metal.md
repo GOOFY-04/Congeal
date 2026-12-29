@@ -455,3 +455,23 @@ We repeated the placement test with `--require-batching` on an RTX 4060 Laptop G
 The bridge batched compute messages under both policies, so these differences measure the effect of memory placement in this configuration. The earlier validation runs had different host load. These short runs show considerable variation, particularly for the smaller model.
 
 All four pairs reproduced the original SIMD32 probability files byte for byte, with the same kernel order and dispatch counts. This connects the faster runs to the [Windows Vulkan comparison](#windows-cpu-and-vulkan-controls). The separate 1.5B CPU distance check still exceeds its limit.
+
+## Qwen2.5 7B on a discrete GPU
+
+Use both original Q4_K_M shards from the [pinned Qwen release](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/tree/bb5d59e06d9551d752d08b292a50eb208b07ab1f) in `target/llama`. Leave the names intact and select the first shard. The launcher verifies both SHA-256 digests and mounts the pair read-only. The test also requires the original macOS arm64 and Windows Vulkan x64 archives from [llama.cpp b13743](https://github.com/ggml-org/llama.cpp/releases/tag/b13743). Neither models nor executables are included. Use the [same build](#reproduce-the-three-controls) and enough free host memory and commit space for both guest memory and GPU allocations. The test machine has 40 GiB of RAM and 8 GiB of VRAM.
+
+```powershell
+python -I -B tests/llama_7b.py --gpu 4060 --out target/qwen7-run
+python -I -B tests/llama_7b.py --gpu 4060 --out target/qwen7-run --verify-only
+```
+
+The first command runs ARM64 `llama-completion` with Metal and then x64 `llama-completion` with Vulkan on the same named GPU. The second verifies the saved results against the current binaries and inputs. Use a fresh directory for each run. The fixed prompt requests a count in words. Both paths use greedy sampling, a 128-token context, one CPU thread, disabled Flash Attention and no warmup. Both report 29/29 layers offloaded and a 4,168.09 MiB GPU model buffer. The check compares the generated text against both the other runtime and a fixed digest. This exercises one short prompt, with no claim of bitwise logit parity.
+
+| RTX 4060 Laptop GPU | ARM64 Metal via Congeal | Windows Vulkan |
+| --- | ---: | ---: |
+| Decode, warm caches, first run | 4.61 tokens/s | 32.58 tokens/s |
+| Decode, warm caches, repeat | 4.65 tokens/s | 32.96 tokens/s |
+
+Each rate covers the 15 timed decode steps for a 16-token answer after 20 input tokens. The first output token comes from prompt evaluation. The guest took 39.44 seconds including startup in the repeat. It bound 39 Metal libraries without a version fallback, built 13 compute pipelines, made 10,368 dispatches in 96 submissions and recorded 1.37 seconds in GPU timestamp intervals. The measured decode rate is about 14% of native. These are short runs with an already populated cache. The GPU time excludes translation, model loading, CPU work and gaps between submissions.
+
+The 7B profile streams tensor data with upstream `--load-mode none --lazy-mode off --no-repack` to avoid overlapping borrowed Metal buffers. It raises the aggregate mapping and buffer budgets to 6,144 MiB each, the individual private VM allocation limit to 2,048 MiB and the large allocation budget to 5,632 MiB. Larger reads require an explicitly expanded VM limit, a mounted read-only file and a writable guest range. The bridge copies up to 1 MiB at a time. The repeat streamed 753,629,184 bytes through this path and peaked at 4,450,287,616 bytes of GPU-local shared memory. The optional Metal 3 profile exposes SIMD32 only after device checks. It does not implement the entire feature set, BF16 or matrix instructions.

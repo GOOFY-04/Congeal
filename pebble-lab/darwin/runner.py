@@ -255,6 +255,7 @@ def counters(vm):
         mirroredDownloadBytes=metal.shadow_download,
         peakBufferHandles=metal.peak_buffer_handles,
         peakMappedBytes=system.map_peak, heapBytes=vm.heap_size,
+        **(dict(streamedMountBytes=system.large_read_bytes) if getattr(system, 'large_read_bytes', 0) else {}),
         guestJitMaps=system.jit_maps, guestJitFlushes=system.jit_flushes, guestHardLinks=system.hard_links,
         guestJitBatches=system.jit_batches, guestJitFallbacks=system.jit_fallbacks,
         largeAllocations=system.large_count, largeAllocationFailures=system.large_failures,
@@ -620,7 +621,11 @@ class Launcher:
                 shader_cache = ShaderCache(options.godot_shader_cache, json.dumps(identity).encode())
                 shader_cache.load(system)
                 record['godotShaderCache'] = shader_cache.stats
-            system.map_limit = 3 << 30
+            system.map_limit = getattr(options, 'map_mib', 3072) << 20
+            if system.map_limit > 3 << 30:
+                system.map_end = 0x800000000
+                system.file_map_limit = min(system.map_limit, 4 << 30)
+            system.vm_region_limit = getattr(options, 'vm_region_mib', 512) << 20
             system.large_limit = options.large_mib << 20
             if parent:
                 system.files = parent.files
@@ -704,6 +709,7 @@ class Launcher:
                           file=sys.stderr, flush=True)
                     return options.progress
                 system.threads.progress = progress
+            vm.metal_abi.mapping_top = system.map_end
             vm.metal_abi.max_buffer = min(2 << 30, options.buffer_mib << 20)
             vm.metal_abi.buffer_limit = options.buffer_mib << 20
             vm.metal_abi.texture_limit = 1 << 30
@@ -1129,6 +1135,10 @@ def parser():
             c.add_argument('--progress', type=int, default=0, metavar='SECONDS',
                            help='print cumulative counters to stderr periodically (0 disables)')
             c.add_argument('--buffer-mib', type=int, default=2048, help='Metal buffer budget in MiB')
+            c.add_argument('--map-mib', type=int, default=3072,
+                           help='total guest mmap and vm_allocate budget in MiB (default 3072)')
+            c.add_argument('--vm-region-mib', type=int, default=512,
+                           help='largest private Darwin vm_allocate region in MiB (default 512)')
             c.add_argument('--large-mib', type=int, default=3072,
                            help='separate guest malloc budget for requests above 512 MiB (default 3072)')
             c.add_argument('--buffer-handles', type=int, default=2048,
@@ -1291,6 +1301,8 @@ def main(argv=None, *, observer=None):
         require(0 <= opts.progress <= 3600, 'progress must be 0 to 3600 seconds')
         require(1 <= opts.buffer_mib <= 6144, 'buffer budget must be 1 to 6144 MiB')
         require(0 <= opts.compute_cache_size <= 256, 'compute cache size must be 0 to 256')
+        require(1 <= opts.map_mib <= 8192, 'mapping budget must be 1 to 8192 MiB')
+        require(1 <= opts.vm_region_mib <= 2048, 'VM region limit must be 1 to 2048 MiB')
         require(0 <= opts.large_mib <= 6144, 'large allocation budget must be 0 to 6144 MiB')
         require(1 <= opts.buffer_handles <= 32768, 'buffer handle limit must be 1 to 32768')
         require(1 <= opts.texture_handles <= 16384, 'texture handle limit must be 1 to 16384')

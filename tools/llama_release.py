@@ -10,7 +10,13 @@ LIBS = [f'lib{x}.dylib' for x in ('llama-completion-impl', 'llama-common.1', 'll
                                 'ggml-cpu.1', 'ggml-blas.1', 'ggml-metal.1', 'ggml-rpc.1', 'ggml-base.1')]
 SMALL = 'stories260K.gguf'
 QWEN15 = 'qwen2.5-1.5b-instruct-q4_k_m.gguf'
+QWEN7 = 'qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf'
+QWEN7_TAIL = 'qwen2.5-7b-instruct-q4_k_m-00002-of-00002.gguf'
 MODEL_SHA = {
+    QWEN7:
+        'dfce12e3862a5283ccfb88221b48480e58745165de856439950d0f22590580db',
+    QWEN7_TAIL:
+        '539cf93f78e887edea1c04e2d7d8cdaca9d01dae9c9025bcb8accbe29df3d72a',
     'stories260K.gguf':
         '270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d',
     'stories15M-q4_0.gguf':
@@ -43,10 +49,16 @@ def libraries(cli):
     return [name.replace(CLI, cli) for name in LIBS]
 
 
+def model_parts(model):
+    return [model, model.with_name(QWEN7_TAIL)] if model.name == QWEN7 else [model]
+
+
 def prepare(archive, model, folder, verify, cli=CLI, *, also=()):
     check(digest(archive) == ARCHIVE, 'expected b13743 macOS arm64 archive')
-    expected = MODEL_SHA.get(model.name)
-    check(expected and digest(model) == expected, 'unexpected GGUF name or digest')
+    check(model.name != QWEN7_TAIL, 'choose the first GGUF shard')
+    for part in model_parts(model):
+        expected = MODEL_SHA.get(part.name)
+        check(expected and part.is_file() and digest(part) == expected, 'missing or unexpected GGUF file or shard')
     if not verify:
         folder.mkdir(parents=True, exist_ok=False)
     names = [cli, *libraries(cli)]
@@ -74,6 +86,10 @@ def options(opts, mode, cli=CLI, *, trace=True, timeout=600):
                '--engine', str(opts.engine), '--backend', str(opts.backend), '--native-imports',
                '--guest-macos', '14.0', '--timeout', str(timeout), '--high-qos', '--prefer-performance-cores',
                '--input', str(opts.model)]
+    if opts.model.name == QWEN7:
+        command.extend(['--input', str(opts.model.with_name(QWEN7_TAIL)),
+                        '--map-mib', '6144', '--vm-region-mib', '2048',
+                        '--buffer-mib', '6144', '--large-mib', '5632'])
     if trace:
         command.extend(['--report', str(opts.out/(mode+'.json')), '--digest-transfers', '--grid-runs'])
     for lib in libraries(cli):
@@ -85,7 +101,11 @@ def options(opts, mode, cli=CLI, *, trace=True, timeout=600):
     if mode in ('shared', 'simd'):
         command.extend(['--guest-env', 'GGML_METAL_SHARED_BUFFERS_ENABLE=1'])
     args = [*command, str(directory/cli), '--', '-m', '/Inputs/' + opts.model.name]
-    if opts.model.name == QWEN15:
+    if opts.model.name == QWEN7:
+        # Keep both GGUF shards intact. Stream tensors into the buffers
+        # allocated by llama.cpp instead of borrowing overlapping views.
+        args.extend(['--load-mode', 'none', '--lazy-mode', 'off'])
+    if opts.model.name in (QWEN15, QWEN7):
         # The optional CPU_REPACK copy would request a single 934 MiB
         # allocation. Keep all three controls on the mounted Q4_K_M weights.
         args.extend(['--repack', '0'] if cli == 'llama-bench' else ['--no-repack'])

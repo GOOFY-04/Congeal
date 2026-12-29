@@ -850,6 +850,45 @@ class GuestServices(unittest.TestCase):
         else:
             self.assertEqual(system.jit_fallbacks, 4)
 
+    def test_vm_allocation_region_limit_and_streamed_mount(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        system, call, unit = self.proc, self.invoke, 16384
+        system.single_map_limit = unit
+        system.map_limit = 4*unit
+        system.vm_region_limit = unit
+        with self.assertRaisesRegex(ValueError, 'outside mounted file'):
+            system._stream_mount(None, RIGHT, (64 << 20) + 1)
+        system.vm_region_limit = 2*unit
+        self.assertEqual(call('mmap', 0, 2*unit, 3, 0x1002, -1), -1)
+        self.assertEqual(call('vm_allocate', 0x101, RIGHT, 3*unit, 1), 3)
+        self.assertEqual(call('vm_allocate', 0x101, RIGHT, 2*unit, 1), 0)
+        dest = struct.unpack('<Q', self.vm.uc.mem_read(RIGHT, 8))[0]
+        self.assertEqual(system.map_live, 2*unit)
+        self.assertFalse(system.large_file_maps)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve()/'weights'
+            path.write_bytes(bytes(range(256))*100)
+            with path.open('rb') as stream:
+                with self.assertRaisesRegex(ValueError, 'outside mounted file'):
+                    system._stream_mount(stream, dest, 2*unit)
+                system.readonly['/Inputs/weights'] = path
+                with self.assertRaisesRegex(ValueError, 'allocation'):
+                    system._stream_mount(stream, dest+unit, 2*unit)
+                self.assertEqual(call('mprotect', dest+unit, unit, 1), 0)
+                with self.assertRaisesRegex(ValueError, 'writable'):
+                    system._stream_mount(stream, dest, 2*unit)
+                self.assertEqual(call('mprotect', dest+unit, unit, 3), 0)
+                self.assertEqual(stream.tell(), 0)
+                with patch.object(stream, 'read', wraps=stream.read) as reads:
+                    self.assertEqual(system._stream_mount(stream, dest, 2*unit), 25600)
+                    self.assertTrue(all(c.args[0] <= 1 << 20 for c in reads.call_args_list))
+                self.assertEqual(self.vm.uc.mem_read(dest, 25600), path.read_bytes())
+                self.assertEqual(system.large_read_bytes, 25600)
+        self.assertEqual(call('vm_deallocate', 0x101, dest, 2*unit), 0)
+        self.assertEqual(system.map_live, 0)
+
     def test_large_mount_is_bounded_and_stays_read_only_after_partial_unmap(self):
         # Exercise the real slow path with a small fixture.
         from pathlib import Path
