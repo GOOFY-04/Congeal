@@ -24,8 +24,8 @@ newer than the 0.2.0-preview.1 source archive.
 - A change to a mapping invalidates the old view before the next execution.
   Only a stopped scheduler may refresh it. New stacks and changed protections
   can reuse the code cache. A write to executable bytes requires rebuilding
-  the views. Uncommitted address reservations remain inaccessible. External
-  RAM, sparse reservations, GPU buffer mappings and guest JITs are excluded.
+  the views. Uncommitted address reservations remain inaccessible. Sparse
+  reservations, guest JITs and arbitrary external RAM are excluded.
 - If the group is ineligible before execution, the scheduler can still
   use isolated slices or the original engine. Once a shared group starts,
   writes are visible immediately. A fault ends the run. Replaying a slice
@@ -39,6 +39,31 @@ newer than the 0.2.0-preview.1 source archive.
 - Inspect `sharedRounds`, `sharedSlices`, `sharedRebuilds`, `sharedRefreshes`,
   `sharedHints` and `sharedFallbacks` in the process report. A successful
   launch with zero shared slices does not demonstrate concurrent execution.
+
+### Idle Metal buffers
+
+A guest that has called `contents` can still run on shared workers. The
+scheduler checks the guest address, allocation length, host backing and
+live storage handles of every mapped buffer. The vector engine checks
+each complete external region in guest address order before installing
+a worker view. Only standalone, non-device-local shared storage and
+managed staging allocations are eligible. Heap aliases, borrowed memory,
+partial mappings and active graphics or readback work disqualify a group.
+A GPU command still runs on the parent. A change of backing retires the
+old view before any worker can execute. Older engines without
+`congeal_sync_v2` keep the previous restrictions.
+
+`mappedRounds` and `mappedSlices` count executions with one or more eligible
+mappings present. `peakSharedMappings` counts the most simultaneous mappings.
+These counters cannot establish that a particular worker accessed a buffer.
+Run `tests/shared_buffers.py --workers --backend <DLL> --gpu <adapter>`
+with the current vector engine for a direct check. Four ARM64 workers
+increment a word 400,000 times in total, then the test checks Vulkan
+copies in both directions. Shared and managed storage passed on the
+RTX 4060 Laptop GPU. See the [Unity checks](Game-Engines.md#shared-workers)
+for two interactive examples.
+
+### CPU checks
 
 Run `python -B tests/guest_shared.py` with `LIBUNICORN_PATH` set to the
 new engine directory. The contention tests use two, four and eight ARM64

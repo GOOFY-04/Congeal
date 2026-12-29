@@ -1038,9 +1038,17 @@ class MetalABI:
             address = self.mapping_top
             end = address + entry['size'] + self.page_size
             require(end < 0x10000000000, 'guest Metal address range exhausted')
-            native = vm.metal.checked(self.lib.rm_contents(entry.get('staging') or entry['handle']))
+            storage = entry.get('staging') or entry['handle']
+            native = vm.metal.checked(self.lib.rm_contents(storage))
             vm.uc.mem_map_ptr(address, entry['size'], UC_PROT_READ | UC_PROT_WRITE, native)
             entry['address'] = address
+            # Only standalone, cached host allocations may be shared while
+            # the scheduler owns an idle queue. Heap views may alias buffers.
+            location = getattr(self.lib, 'rm_buffer_device_local', None)
+            if (buffer not in self.placements and not entry.get('borrowed') and
+                    location and not location(storage)):
+                entry['_worker_mapping'] = (address, entry['size'], native)
+                entry['_worker_storage'] = (entry['handle'], entry.get('staging'))
             self.mapping_top = end
         return entry['address']
 

@@ -10,7 +10,7 @@ from PIL import ImageChops
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import arm64_apps as arm
 from arm64_apps import check
-from engine_games import command
+from engine_games import command, worker_summary
 from pointer_apps import Window, post, runner
 from window import WM_KEYDOWN, WM_KEYUP
 
@@ -87,6 +87,7 @@ def verify(opts, report, log):
     verify_race(frames)
     summary = {k: p[k] for k in ('presents', 'draws', 'submissions', 'renderPipelines', 'pipelineFailures',
                                   'gpuNanoseconds', 'guestThreads', 'acceptedLibraries')}
+    summary.update(worker_summary(opts, p))
     summary.update(keyEvents=w['keyEvents'], readbacks=w['readbacks'], elapsedSeconds=report['elapsedSeconds'],
                    raceFPS=round((SAMPLES[-1]-SAMPLES[1])/(records[-1]['elapsedSeconds']-records[1]['elapsedSeconds']), 2))
     print(json.dumps(summary, sort_keys=True))
@@ -99,10 +100,12 @@ def main():
     parser.add_argument('--gpu', required=True)
     parser.add_argument('--font', type=Path, action='append', default=[])
     parser.add_argument('--timeout', type=int, default=240)
+    parser.add_argument('--shared-workers', action='store_true', help='verify two native IL2CPP workers')
     parser.add_argument('--child', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--verify-only', action='store_true')
     opts = parser.parse_args()
     opts.test = 'il2cpp'
+    opts.parallel_workers = 2 if opts.shared_workers else 1
     check(arm.bundle_digest(opts.app) == BAYSHIFT[0], 'unexpected BAYSHIFT build')
     if opts.child:
         check(not opts.verify_only, 'unexpected test mode')

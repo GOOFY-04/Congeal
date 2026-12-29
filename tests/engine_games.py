@@ -39,6 +39,21 @@ def command(opts, *, actions=None):
             '-unattended', '-stdout']
 
 
+def worker_summary(opts, p):
+    if not opts.shared_workers:
+        check('parallel' not in p, 'expected the cooperative guest scheduler')
+        return {}
+    stats = p['parallel']
+    check(stats['workers'] == opts.parallel_workers and
+          stats['nativeRounds'] == stats['sharedRounds'] >= stats['mappedRounds'] > 0 and
+          stats['mappedSlices'] >= 2*stats['mappedRounds'] and stats['peakSharedMappings'] > 0 and
+          stats['maxConcurrentEngines'] >= 2 and stats['overlapSeconds'] > 0 and
+          stats['sharedFallbacks'] == stats['replayedSlices'] == 0,
+          'expected concurrent native execution with idle host buffer mappings')
+    return {k: stats[k] for k in ('nativeRounds', 'mappedRounds', 'mappedSlices', 'peakSharedMappings',
+                                  'maxConcurrentEngines', 'overlapSeconds', 'sharedFallbacks', 'replayedSlices')}
+
+
 def verify_il2cpp(opts, report, log):
     p = arm.process(opts, report, *PAL[1:])
     check(report['status'] == 'frame-limit' and 'exitCode' not in report and 'exitCode' not in p
@@ -70,7 +85,7 @@ def verify_il2cpp(opts, report, log):
           'missing data folder or sidebar icons')
     check(sum(sum(rgb)>400 for rgb in last.crop((120, 50, 680, 122)).getdata()) > 200,
           'missing folder chooser heading')
-    return dict(stage='data-chooser', keyEvents=p['keyEventsSent'], pipelinesFailed=p['pipelineFailures'],
+    return dict(**worker_summary(opts, p), stage='data-chooser', keyEvents=p['keyEventsSent'], pipelinesFailed=p['pipelineFailures'],
                 **{k:p[k] for k in ('initialized', 'presents', 'draws', 'submissions', 'mslRequests')})
 
 
@@ -131,8 +146,11 @@ def main():
     parser.add_argument('--gpu', required=True)
     parser.add_argument('--timeout', type=int, default=600)
     parser.add_argument('--font', type=Path, action='append', default=[])
+    parser.add_argument('--shared-workers', action='store_true', help='verify two native IL2CPP workers')
     parser.add_argument('--verify-only', action='store_true')
     opts = parser.parse_args()
+    check(not opts.shared_workers or opts.test == 'il2cpp', 'UE5 uses sparse reservations')
+    opts.parallel_workers = 2 if opts.shared_workers else 1
     check(arm.bundle_digest(opts.app) == (PAL if opts.test == 'il2cpp' else DIRECTORS)[0],
           'unexpected bundle contents')
     if opts.test == 'il2cpp':

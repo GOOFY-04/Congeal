@@ -276,6 +276,82 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(vm.events['pthread_getspecific'], 2)
         self.assertEqual(report['committedScalarImports'], 0)
 
+    @unittest.skipUnless(hasattr(uclib, 'congeal_sync_v2'), 'requires idle buffer support')
+    def test_idle_map_identity_and_retirement(self):
+        vm = workers(2, INC, same=False)
+        parallel = vm.scheduler.parallel
+        self.addCleanup(parallel.close)
+        shared = parallel.shared
+        spec = parallel._imports(vm)
+        addr = 0x90000
+        memory = (ct.c_ubyte*8208)()
+        ptr = (ct.addressof(memory)+15) & -16
+        vm.uc.mem_map_ptr(addr, 4096, 3, ptr)
+        entry = dict(address=addr, size=4096, handle=1, _worker_storage=(1, None),
+                     _worker_mapping=(addr, 4096, ptr))
+        vm.metal_abi = SimpleNamespace(buffers={2: entry})
+        vm.encoder = SimpleNamespace()
+        vm.metal_abi._transfer = object()
+        self.assertFalse(shared.prepare(vm, spec, 2))
+        vm.metal_abi._transfer = None
+        for key in ('_presenting', 'readback_executor'):
+            setattr(vm.encoder, key, object())
+            self.assertFalse(shared.prepare(vm, spec, 2))
+            setattr(vm.encoder, key, None)
+        for key in ('borrowed', 'staging', 'localSharedDevice'):
+            entry[key] = True
+            self.assertFalse(shared.prepare(vm, spec, 2))
+            del entry[key]
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        first = shared.views[0].uc
+        vm.uc.mem_write(addr, b'changed!')
+        self.assertEqual(first.mem_read(addr, 8), b'changed!')
+        first.mem_write(addr, b'visible!')
+        self.assertEqual(vm.uc.mem_read(addr, 8), b'visible!')
+        entry['_worker_mapping'] = (addr, 4096, ptr+4096)
+        self.assertFalse(shared.prepare(vm, spec, 2))
+        vm.uc.mem_unmap(addr, 4096)
+        with self.assertRaises(u.UcError):
+            first.emu_start(CODE+512, RETURN)
+        vm.uc.mem_map_ptr(addr, 4096, 3, ptr+4096)
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        self.assertEqual(first.mem_read(addr, 8), bytes(8))
+        vm.uc.mem_unmap(addr, 4096)
+        vm.metal_abi.buffers.clear()
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        self.assertFalse(shared.mappings)
+        with self.assertRaises(u.UcError):
+            first.mem_read(addr, 1)
+
+    @unittest.skipUnless(hasattr(uclib, 'congeal_sync_v2'), 'requires idle buffer support')
+    def test_mismatched_or_aliasing_host_spans(self):
+        for mode in ('length', 'address', 'host', 'readonly', 'alias', 'extra', 'omitted'):
+            with self.subTest(mode=mode):
+                vm = workers(2, INC, same=False)
+                parallel = vm.scheduler.parallel
+                self.addCleanup(parallel.close)
+                addr = 0x90000
+                memory = (ct.c_ubyte*12304)()
+                ptr = (ct.addressof(memory)+15) & -16
+                vm.uc.mem_map_ptr(addr, 4096, 1 if mode == 'readonly' else 3, ptr)
+                entry = dict(address=addr, size=4096, handle=1, _worker_storage=(1, None))
+                if mode == 'address':
+                    entry['address'] += 4096
+                if mode == 'length':
+                    entry['size'] *= 2
+                entry['_worker_mapping'] = (entry['address'], entry['size'], ptr+16 if mode == 'host' else ptr)
+                vm.metal_abi = SimpleNamespace(buffers={2: entry})
+                if mode in ('extra', 'alias', 'omitted'):
+                    other = ptr+(1024 if mode == 'alias' else 4096)
+                    if mode != 'extra':
+                        vm.uc.mem_map_ptr(addr+8192, 4096, 3, other)
+                    if mode != 'omitted':
+                        vm.metal_abi.buffers[3] = dict(address=addr+8192, size=4096, handle=2,
+                                                       _worker_storage=(2, None),
+                                                       _worker_mapping=(addr+8192, 4096, other))
+                self.assertFalse(parallel.shared.prepare(vm, parallel._imports(vm), 2))
+                self.assertEqual(parallel.shared.views, [])
+
     def test_external_buffers_are_not_exposed(self):
         for mode in ('external', 'guestJIT', 'metal'):
             vm = workers(2, INC, 30, same=False)

@@ -1039,8 +1039,8 @@ int congeal_regions_v1(uc_engine *uc, uint64_t start, uint64_t limit,
 }
 
 // Shared views are only used by a trusted scheduler with the parent parked.
-// Reject external mappings, mixed permissions and partial regions. Never
-// return a RAM address or a borrowed section to Python or the guest.
+// Reject mixed permissions and partial regions. The host identifies any
+// idle buffer allocations explicitly. No backing pointer is returned.
 UNICORN_EXPORT
 uint64_t congeal_generation_v1(uc_engine *uc)
 {
@@ -1120,7 +1120,8 @@ int congeal_group_v1(uc_engine *uc, uint32_t *stop)
 // Return 1 on success. Return 0 for an ineligible parent or a change
 // to any executable region. A failed refresh is never used for execution.
 // Both CPUs are stopped throughout this operation.
-static int congeal_owned_region(uc_engine *uc, MemoryRegion *mr)
+static int congeal_owned_region(uc_engine *uc, MemoryRegion *mr,
+                                const uint64_t *buffers, unsigned n, unsigned *used)
 {
     if (!mr || !mr->ram || !mr->enabled || mr->subpage || mr->is_iommu ||
         mr->uc != uc || mr->container != uc->system_memory || mr->end <= mr->addr ||
@@ -1129,18 +1130,29 @@ static int congeal_owned_region(uc_engine *uc, MemoryRegion *mr)
         mr->readonly != !(mr->perms & UC_PROT_WRITE))
         return 0;
     RAMBlock *rb = mr->ram_block;
-    return rb && rb->mr == mr && rb->host && !(rb->flags & 1) &&
-           rb->used_length >= mr->end - mr->addr && !((uintptr_t)rb->host & 15);
+    if (!rb || rb->mr != mr || !rb->host ||
+        rb->used_length < mr->end - mr->addr || ((uintptr_t)rb->host & 15))
+        return 0;
+    if (!(rb->flags & 1))
+        return 1;
+    // The only allowed preallocated ranges are complete, non-executable,
+    // explicitly identified host buffers in increasing guest VA order.
+    if (*used >= n || mr->perms != (UC_PROT_READ | UC_PROT_WRITE) ||
+        rb->used_length != mr->end - mr->addr)
+        return 0;
+    const uint64_t *item = buffers + 3 * (*used)++;
+    return item[0] == mr->addr && item[1] == rb->used_length &&
+           item[2] == (uintptr_t)rb->host;
 }
 
 UNICORN_EXPORT
-int congeal_sync_v1(uc_engine *dst, uc_engine *src,
-                    uint64_t generation, uint64_t gate)
+int congeal_sync_v2(uc_engine *dst, uc_engine *src, uint64_t generation,
+                    uint64_t gate, const uint64_t *buffers, unsigned n)
 {
-    if (!generation || !congeal_generation_v1(dst) ||
+    if (!generation || !congeal_generation_v1(dst) || n > 4096 || (n && !buffers) ||
         generation != congeal_generation_v1(src) ||
         !dst->congeal_shared_cpu || src->congeal_shared_cpu ||
-        src->mapped_block_count > 1024 || !gate ||
+        src->mapped_block_count > 4096 || !gate ||
         (dst->congeal_parent && (dst->congeal_parent != src ||
          dst->congeal_parent_text_generation != src->congeal_text_generation)))
         return 0;
@@ -1150,17 +1162,19 @@ int congeal_sync_v1(uc_engine *dst, uc_engine *src,
         stubs->perms != (UC_PROT_READ | UC_PROT_EXEC) || private_stubs->addr != gate ||
         private_stubs->end != stubs->end || private_stubs->perms != stubs->perms)
         return 0;
-    unsigned mapped = 0;
+    unsigned mapped = 0, used = 0;
     for (unsigned i = 0; i < src->mapped_block_count; ++i) {
         MemoryRegion *mr = src->mapped_blocks[i];
         // Reserved tails and guard pages must stay inaccessible. Do
         // not put their backing addresses in any worker's RAM view.
         if (mr && !mr->perms)
             continue;
-        if (!congeal_owned_region(src, mr))
+        if (!congeal_owned_region(src, mr, buffers, n, &used))
             return 0;
         ++mapped;
     }
+    if (used != n)
+        return 0;
     for (unsigned i = dst->mapped_block_count; i-- > 0;) {
         MemoryRegion *old = dst->mapped_blocks[i];
         if (old == private_stubs)
@@ -1186,6 +1200,13 @@ int congeal_sync_v1(uc_engine *dst, uc_engine *src,
     dst->congeal_parent_text_generation = src->congeal_text_generation;
     dst->congeal_expected = generation;
     return dst->mapped_block_count == mapped;
+}
+
+UNICORN_EXPORT
+int congeal_sync_v1(uc_engine *dst, uc_engine *src,
+                    uint64_t generation, uint64_t gate)
+{
+    return congeal_sync_v2(dst, src, generation, gate, NULL, 0);
 }
 '''
     # Every block on this fresh engine uses MTTCG atomics and barriers.

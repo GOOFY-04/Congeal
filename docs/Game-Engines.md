@@ -1,6 +1,24 @@
 # ARM64 game engine probes
 
-These probes run the developers' release binaries through the [Windows launcher](Launcher.md). No game source is rebuilt. The tests use a local RTX 4060 Laptop GPU, the vector engine, an explicit graphics profile, two guest CPUs and the normal serial guest scheduler. A guest thread count is not a count of simultaneous host workers.
+These probes run the developers' release binaries through the [Windows launcher](Launcher.md). No game source is rebuilt. Unless specified otherwise, the tests use a local RTX 4060 Laptop GPU, the vector engine, an explicit graphics profile, two guest CPUs and the normal serial guest scheduler. A guest thread count is not a count of simultaneous host workers.
+
+## Shared workers
+
+Add `--shared-workers` to the IL2CPP and BAYSHIFT probes below to require
+two host workers, actual overlap and at least one round with eligible
+[Metal buffer mappings](ARM64-Parallel.md#idle-metal-buffers). A shared
+round runs two translated threads at once when both are ready.
+
+| Test | Frames | Key events | Readbacks | Rounds with mappings / native rounds | Peak mappings | Overlap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BAYSHIFT race | 160 | 8 | 6 | 449 / 457 | 13 | 6.87 ms |
+| Pal3.Unity data chooser | 72 | 4 | 4 | 534 / 542 | 10 | 8.32 ms |
+
+Both runs reported zero shared fallbacks, replayed slices and pipeline
+failures. The BAYSHIFT race interval averaged 17.63 FPS. The short
+overlap establishes concurrent execution in the games. It is too small
+to infer a frame rate benefit. The Pal3.Unity run ends before game data
+is loaded. This mode is opt-in.
 
 ## Unity IL2CPP
 

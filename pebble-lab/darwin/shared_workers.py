@@ -31,6 +31,45 @@ def bind():
         require(function is not None, 'shared workers require an updated vector engine')
         function.restype = result
         function.argtypes = args
+    sync = getattr(uclib, 'congeal_sync_v2', None)
+    if sync is not None:
+        sync.argtypes = [p, p, q, q, ct.POINTER(q), i]
+        sync.restype = i
+
+
+def buffer_views(vm):
+    """Return a sorted, host-only identity table or reject the entire view."""
+    metal = getattr(vm, 'metal_abi', None)
+    if not metal:
+        return ()
+    rows = []
+    for entry in metal.buffers.values():
+        if not entry.get('address'):
+            continue
+        row = entry.get('_worker_mapping')
+        if (not row or row[:2] != (entry['address'], entry['size']) or
+                not entry.get('handle') or
+                entry.get('_worker_storage') != (entry['handle'], entry.get('staging')) or
+                entry.get('localSharedDevice') or entry.get('borrowed')):
+            return None
+        rows.append(row)
+    if not rows:
+        return ()
+    encoder = getattr(vm, 'encoder', None)
+    if (not hasattr(uclib, 'congeal_sync_v2') or len(rows) > 4096 or
+            getattr(vm, 'pending_graphics', None) is not None or
+            getattr(metal, '_transfer', None) is not None or
+            getattr(encoder, '_presenting', None) is not None or
+            getattr(encoder, 'readback_executor', None) is not None):
+        return None
+    # Heap aliasing and duplicate host ranges would break the one-to-one
+    # backing assumption. Adjacent suballocations are permitted.
+    end = 0
+    for _, length, host in sorted(rows, key=lambda row: row[2]):
+        if host < end or not length or not host or host & 15 or host+length >= 1 << 64:
+            return None
+        end = host+length
+    return tuple(sorted(rows))
 
 
 @dataclass
@@ -48,7 +87,7 @@ class Outcome:
 class View:
     """Resident per-lane engine. No worker may enter a stale mapping."""
 
-    def __init__(self, parent, spec, generation, group_end, pool=None):
+    def __init__(self, parent, spec, generation, group_end, pool=None, buffers=None):
         self.parent = parent
         self.generation = None
         uc = self.uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
@@ -67,13 +106,18 @@ class View:
         # The helper code and its bounds are the only private mapping here.
         uc.mem_map(GATE, 65536, 5)
         uc.mem_write(GATE, bytes(parent.mem_read(GATE, 65536)))
-        if not self.sync(generation):
+        if not self.sync(generation, buffers):
             self.close()
             raise UnsupportedView
 
-    def sync(self, generation):
+    def sync(self, generation, buffers=None):
         if generation != self.generation:
-            if not uclib.congeal_sync_v1(self.uc._uch, self.parent._uch, generation, GATE):
+            args = self.uc._uch, self.parent._uch, generation, GATE
+            if buffers is not None:
+                ok = uclib.congeal_sync_v2(*args, buffers, len(buffers)//3)
+            else:
+                ok = uclib.congeal_sync_v1(*args)
+            if not ok:
                 return False
             self.generation = generation
         return True
@@ -128,6 +172,8 @@ class SharedWorkers:
         self.group_end = ct.c_uint32(1)
         self.generation = None
         self.disabled = False
+        self.mappings = ()
+        self.buffer_rounds = self.buffer_slices = self.buffer_peak = 0
         self.rebuilds = self.refreshes = self.rounds = self.slices = self.yields = self.fallbacks = 0
         self.blocks = self.build_ns = 0
         self.executor = ThreadPoolExecutor(count, thread_name_prefix='congeal-ram')
@@ -146,7 +192,8 @@ class SharedWorkers:
 
     def report(self):
         return dict(sharedRounds=self.rounds, sharedSlices=self.slices,
-                    nativeRounds=self.pool.rounds if self.pool else 0,
+                    mappedRounds=self.buffer_rounds, mappedSlices=self.buffer_slices,
+                    peakSharedMappings=self.buffer_peak, nativeRounds=self.pool.rounds if self.pool else 0,
                     nativeTraps=self.pool.traps if self.pool else 0,
                     sharedRebuilds=self.rebuilds, sharedRefreshes=self.refreshes, sharedHints=self.yields,
                     sharedFallbacks=self.fallbacks, sharedBlocks=self.blocks,
@@ -156,9 +203,9 @@ class SharedWorkers:
         if not spec or self.disabled:
             return False
         parent = vm.uc
-        # No Vulkan-visible storage or user callbacks can access a view.
-        metal = getattr(vm, 'metal_abi', None)
-        if ((metal and any(b.get('address') for b in metal.buffers.values())) or
+        # External mappings require an exact proof of origin on every
+        # refresh. Do not enter shared memory during asynchronous work.
+        if (getattr(vm, 'pending_graphics', None) is not None or
                 getattr(vm.extension, 'guest_jit', False) or
                 getattr(vm.extension, 'borrowed', None) or
                 getattr(vm.extension, 'sparse', None) is not None or
@@ -173,20 +220,29 @@ class SharedWorkers:
         generation = uclib.congeal_generation_v1(parent._uch)
         if not generation:
             return False
-        if self.generation == generation and len(self.views) >= count:
-            return True
+        mappings = buffer_views(vm)
+        if mappings is None:
+            return False
+        if self.generation == generation:
+            if self.mappings != mappings or (self.views and self.views[0].parent is not parent):
+                return False
+            if len(self.views) >= count:
+                return True
+        buffers = ((ct.c_uint64*(len(mappings)*3))(*(n for row in mappings for n in row))
+                   if mappings else None)
         begin = time.perf_counter_ns()
         try:
             if self.generation != generation:
                 if not any(start == GATE and end == GATE+65535 and mode == 5
                            for start, end, mode in intersecting(parent, GATE, GATE+65536)):
                     return False
-                if self.views and all(view.sync(generation) for view in self.views):
+                if self.views and all(view.sync(generation, buffers) for view in self.views):
                     self.refreshes += 1
                 else:
                     self.clear()
                     self.rebuilds += 1
                 self.generation = generation
+                self.mappings = mappings
             if self.native and self.pool is None:
                 from shared_pool import NativePool
                 pool = NativePool(self.count)
@@ -195,7 +251,7 @@ class SharedWorkers:
                 else:
                     self.native = False
             while len(self.views) < count:
-                self.views.append(View(parent, spec, generation, self.group_end, self.pool))
+                self.views.append(View(parent, spec, generation, self.group_end, self.pool, buffers))
         except UnsupportedView:
             self.clear()
             self.disabled = True
@@ -222,6 +278,10 @@ class SharedWorkers:
             outcomes = self._threaded(requests, stop, micros)
         self.rounds += 1
         self.slices += len(outcomes)
+        if self.mappings:
+            self.buffer_rounds += 1
+            self.buffer_slices += len(outcomes)
+            self.buffer_peak = max(self.buffer_peak, len(self.mappings))
         self.yields += sum(row.yields for row in outcomes)
         self.blocks += sum(row.blocks for row in outcomes)
         return outcomes

@@ -33,8 +33,9 @@ The Unity presets make available only the selected Windows fonts (Arial, Arial B
 ### Choosing a scheduler
 
 Leave **Cooperative** selected for a first launch. The two- and four-worker options are experimental.
-Isolated workers use private snapshots. Shared workers are intended for CPU tasks such as Blender
-Cycles or llama.cpp and require the updated vector engine and native imports. The launcher checks
+Isolated workers use private snapshots. Shared workers support CPU tasks such as Blender
+Cycles or llama.cpp and some Unity IL2CPP builds with [idle Metal buffers](ARM64-Parallel.md#idle-metal-buffers).
+They require the updated vector engine and native imports. The launcher checks
 availability before launch. Unity Mono uses guest JIT and Unreal uses sparse reservations, so those
 profiles support cooperative or isolated workers only.
 
