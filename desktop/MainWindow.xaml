@@ -174,10 +174,21 @@
                     <RowDefinition Height="14"/>
                     <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
-                <StackPanel>
-                    <TextBlock x:Name="EntryTitle" Style="{StaticResource Label}"/>
-                    <ComboBox x:Name="Entry" SelectionChanged="EntryChanged"/>
-                </StackPanel>
+                <DockPanel>
+                    <StackPanel x:Name="WindowSizePanel" DockPanel.Dock="Right" Width="124" Margin="14,0,0,0" Visibility="Collapsed">
+                        <TextBlock x:Name="SizeTitle" Style="{StaticResource Label}"/>
+                        <ComboBox x:Name="WindowSize" SelectedIndex="0">
+                            <ComboBoxItem Content="960 × 540"/>
+                            <ComboBoxItem Content="1280 × 720"/>
+                            <ComboBoxItem Content="1920 × 1080"/>
+                        </ComboBox>
+                    </StackPanel>
+                    <StackPanel>
+                        <TextBlock x:Name="EntryTitle" Style="{StaticResource Label}"/>
+                        <ComboBox x:Name="Entry" SelectionChanged="EntryChanged"
+                                  ToolTip="{Binding SelectedItem, RelativeSource={RelativeSource Self}}"/>
+                    </StackPanel>
+                </DockPanel>
                 <StackPanel Grid.Column="2">
                     <TextBlock x:Name="ProfileTitle" Style="{StaticResource Label}"/>
                     <ComboBox x:Name="Profile" SelectionChanged="ProfileChanged"/>

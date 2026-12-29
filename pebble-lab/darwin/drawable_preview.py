@@ -42,6 +42,7 @@ class DrawablePreview:
         self.stats.update(frames=n, generations=info['generation'], mode=info['mode'],
                           width=info['width'], height=info['height'])
         win.drawable_size = desc.get('width', info['width']), desc.get('height', info['height'])
+        self.stats['drawableWidth'], self.stats['drawableHeight'] = win.drawable_size
         self.stats['readbacks'] += int(read)
         if desc['pixelFormat'] == 115:
             self.stats['linearToSRGB'] = self.stats.get('linearToSRGB', 0)+1

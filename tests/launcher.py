@@ -329,6 +329,8 @@ class FrameCaptureTests(unittest.TestCase):
         self.assertEqual([draw() for _ in range(5)], [False, True, False, False, True])
         self.assertEqual(row['swapchain']['readbacks'], 2)
         self.assertEqual(row['swapchain']['linearToSRGB'], 5)
+        self.assertEqual((row['swapchain']['drawableWidth'], row['swapchain']['drawableHeight']), (640, 480))
+        self.assertEqual((row['swapchain']['width'], row['swapchain']['height']), (800, 450))
         self.assertEqual(win.drawable_size, (640, 480))
         self.assertFalse(win.events)
         with self.assertRaisesRegex(ValueError, 'sequence'):

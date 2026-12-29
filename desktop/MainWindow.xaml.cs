@@ -34,6 +34,8 @@ public partial class MainWindow : Window
     private string safeSummary = "";
     private int defaultAdapter = -1;
     private ComboBoxItem? restoredAdapter;
+    private bool CanRequestSize => Selected is "unity-mono" or "unity-il2cpp" or "unreal";
+    private int SizeChoice => CanRequestSize && WindowSize.SelectedIndex is 1 or 2 ? WindowSize.SelectedIndex : 0;
     private bool SharedSelected => Workers.SelectedIndex >= 3;
     private bool SharedProfile => Selected != "unreal" || sparseAvailable;
     private bool SchedulerReady => Workers.SelectedIndex >= 0 &&
@@ -111,6 +113,9 @@ public partial class MainWindow : Window
         OpenFolder.Content = T("Choose .app folder", "选择 .app 文件夹");
         OpenZip.Content = T("Import ZIP", "导入 ZIP");
         EntryTitle.Text = T("ARM64 executable", "ARM64 可执行文件");
+        SizeTitle.Text = T("Window size", "窗口分辨率");
+        WindowSize.ToolTip = T("Games can override this request. The report lists the last rendered and displayed sizes.",
+            "部分游戏会自行调整尺寸。报告会列出最后一帧的渲染尺寸和显示尺寸。");
         ProfileTitle.Text = T("Launch profile", "启动配置");
         AdapterTitle.Text = T("Vulkan device", "Vulkan 显卡");
         WorkersTitle.Text = T("ARM64 scheduling", "ARM64 调度方式");
@@ -118,8 +123,8 @@ public partial class MainWindow : Window
         Stop.Content = T("Stop", "停止");
         Report.Content = T("View report", "查看报告");
         Remember.Content = T("Remember settings", "记住此应用的配置");
-        Remember.ToolTip = T("When you launch, save the entry, profile, GPU and scheduling mode on this PC. Clear this checkbox to forget them.",
-            "启动时在本机保存入口、配置、显卡和调度方式。取消勾选可清除该应用的设置。");
+        Remember.ToolTip = T("When you launch, save the entry, profile, window size, GPU and scheduling mode on this PC. Clear this checkbox to forget them.",
+            "启动时在本机保存入口、配置、窗口尺寸、显卡和调度方式。取消勾选可清除该应用的设置。");
         int previous = Profile.SelectedIndex, selectedWorker = Workers.SelectedIndex;
         Profile.ItemsSource = new[] { T("Metal window", "通用 Metal 窗口"), "MetalKit · MTKView",
             "Unity · Mono", "Unity · IL2CPP", "Godot · Metal", "Blender 4.5", "GravityMark · 1080p",
@@ -206,6 +211,7 @@ public partial class MainWindow : Window
         Settings.IsEnabled = !busy;
         Remember.IsEnabled = !busy && loaded;
         Entry.IsEnabled = Profile.IsEnabled = loaded;
+        WindowSizePanel.Visibility = loaded && CanRequestSize ? Visibility.Visible : Visibility.Collapsed;
         OpenFolder.IsEnabled = OpenZip.IsEnabled = Clear.IsEnabled = Refresh.IsEnabled =
             Recent.IsEnabled = LanguageButton.IsEnabled = !busy;
         Stop.IsEnabled = running && !stopping;
@@ -222,12 +228,12 @@ public partial class MainWindow : Window
             "metalkit" => T("Up to 10,000 frames. ", "最多显示 10,000 帧。"),
             _ => ""
         };
-        Warning.Text = hint + T("Only run apps you trust. Congeal is experimental and does not provide a security sandbox.",
+        Warning.Text = hint + T("Only run trusted apps. Congeal has no sandbox.",
                                 "仅运行可信来源的应用。Congeal 为实验性兼容层，不提供安全沙箱。");
     }
 
     private sealed record Preference(string Version, string Detected, string Entry,
-                                      string Profile, int Scheduler, string GPU);
+                                      string Profile, int Scheduler, string GPU, int Size = 0);
     private readonly Dictionary<string, Preference> preferences = new(StringComparer.OrdinalIgnoreCase);
     private string? testPreferences;
     private string? PreferenceFile => testing ? testPreferences :
@@ -247,7 +253,7 @@ public partial class MainWindow : Window
                 var v = pair.Value;
                 if (v == null || string.IsNullOrWhiteSpace(v.Entry) || !recent.Contains(pair.Key,
                     StringComparer.OrdinalIgnoreCase) || !Ids.Contains(v.Profile) || !Ids.Contains(v.Detected)
-                    || v.Scheduler is < 0 or > 4) continue;
+                    || v.Scheduler is < 0 or > 4 || v.Size is < 0 or > 2) continue;
                 preferences[pair.Key] = v;
             }
         }
@@ -283,6 +289,7 @@ public partial class MainWindow : Window
         Profile.SelectedIndex = Array.IndexOf(Ids, pref.Profile);
         Entry.SelectedItem = pref.Entry;
         Workers.SelectedIndex = pref.Scheduler;
+        WindowSize.SelectedIndex = CanRequestSize ? pref.Size : 0;
         Adapter.SelectedItem = restoredAdapter = gpu[0];
         Remember.IsChecked = true;
     }
@@ -292,7 +299,7 @@ public partial class MainWindow : Window
         if (Remember.IsChecked != true || Entry.SelectedItem is not string entry ||
             Adapter.SelectedItem is not ComboBoxItem gpu || !SchedulerReady || !recent.Contains(bundle)) return;
         preferences[bundle] = new Preference(version, detected, entry, Selected, Workers.SelectedIndex,
-                                              (string)gpu.Content);
+                                              (string)gpu.Content, SizeChoice);
         WritePreferences();
     }
 
@@ -490,7 +497,7 @@ public partial class MainWindow : Window
                     "window-closed" => T("Window closed", "窗口已关闭"),
                     "frame-limit" => T("Frame limit reached", "已达到帧数上限"),
                     _ => T("App exited", "应用已退出")
-                }, Counters() + SchedulingResult(), "#129875");
+                }, Counters() + SchedulingResult() + DisplaySizes(e), "#129875");
                 break;
             case "error":
                 failed = true;
@@ -524,6 +531,16 @@ public partial class MainWindow : Window
         (fps is double n ? (ended ? T("Avg ", "平均 ") : "") + $"{n:N2} FPS    ·    " : "") +
         T($"{frames:N0} frames    ·    {draws:N0} draws    ·    {dispatches:N0} dispatches",
                                    $"{frames:N0} 帧    ·    {draws:N0} 次绘制    ·    {dispatches:N0} 次计算");
+
+    private string DisplaySizes(JsonElement e)
+    {
+        long w = Number(e, "drawableWidth"), h = Number(e, "drawableHeight");
+        long sw = Number(e, "swapWidth"), sh = Number(e, "swapHeight");
+        if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return "";
+        return w == sw && h == sh ? $"    ·    {w} × {h}" :
+            T($"    ·    Rendered {w} × {h}, shown {sw} × {sh}",
+              $"    ·    渲染 {w} × {h}，显示 {sw} × {sh}");
+    }
 
     private string SchedulingResult()
     {
@@ -594,7 +611,7 @@ public partial class MainWindow : Window
         restoredAdapter = null;
         Remember.IsChecked = false;
         SetIcon("");
-        Profile.SelectedIndex = Workers.SelectedIndex = 0;
+        Profile.SelectedIndex = Workers.SelectedIndex = WindowSize.SelectedIndex = 0;
         BundleDetails();
         History();
         Notice(T("Inspecting app", "正在检查应用"), T("Looking for an ARM64 executable…", "正在识别 ARM64 可执行文件…"));
@@ -620,6 +637,11 @@ public partial class MainWindow : Window
                 "--profile", Selected, "--control", "--workers", new[] { "1", "2", "4", "2", "4" }[Workers.SelectedIndex],
                 "--frames", limit.ToString(CultureInfo.InvariantCulture) };
             if (SharedSelected) args.Add("--shared-workers");
+            if (CanRequestSize)
+            {
+                args.Add("--resolution");
+                args.Add(new[] { "540p", "720p", "1080p" }[SizeChoice]);
+            }
             await Invoke(args.ToArray());
         }
         finally
@@ -737,6 +759,8 @@ public partial class MainWindow : Window
         };
         if (status == "blocked" || Number(e, "exitCode") != 0) summary["reason"] = reason;
         foreach (string key in new[] { "frames", "swapchain", "draws", "dispatches", "submissions",
+                                       "requestedWidth", "requestedHeight", "swapWidth", "swapHeight",
+                                       "drawableWidth", "drawableHeight",
                                        "pipelineFailures", "versionFallbacks", "guestThreads",
                                        "maxConcurrentEngines", "nativeRounds", "committedSlices",
                                        "sharedSlices", "replayedSlices", "sharedFallbacks", "mappedRounds",
@@ -868,19 +892,27 @@ public partial class MainWindow : Window
                 testPreferences = Path.Combine(dir, "test-profiles.json");
                 Remember.IsChecked = true;
                 Workers.SelectedIndex = 1;
+                int chosen = CanRequestSize ? 2 : 0;
+                if (WindowSizePanel.IsVisible != CanRequestSize || SizeChoice != 0) return;
+                WindowSize.SelectedIndex = chosen;
                 SavePreference();
                 LoadPreferences();
                 var saved = preferences[bundle];
                 preferences[bundle] = saved with { GPU = "" };
                 await Inspect(Path.GetFullPath(arguments[1]));
-                if (Remember.IsChecked == true || Workers.SelectedIndex != 0) return;
+                if (Remember.IsChecked == true || Workers.SelectedIndex != 0 || SizeChoice != 0) return;
                 preferences[bundle] = saved;
                 await Inspect(Path.GetFullPath(arguments[1]));
-                if (Remember.IsChecked != true || Workers.SelectedIndex != 1) return;
+                if (Remember.IsChecked != true || Workers.SelectedIndex != 1 || SizeChoice != chosen) return;
                 Remember.IsChecked = false;
                 RememberChanged(Remember, new RoutedEventArgs());
                 if (File.Exists(testPreferences) || preferences.Count != 0) return;
-                Workers.SelectedIndex = 0;
+                Workers.SelectedIndex = WindowSize.SelectedIndex = 0;
+            }
+            if (arguments.Contains("--720p") || arguments.Contains("--1080p"))
+            {
+                if (!CanRequestSize) return;
+                WindowSize.SelectedIndex = arguments.Contains("--1080p") ? 2 : 1;
             }
             if (arguments.Contains("--shared-two")) Workers.SelectedIndex = 3;
             else if (arguments.Contains("--shared")) Workers.SelectedIndex = 4;
@@ -902,6 +934,13 @@ public partial class MainWindow : Window
                 if (ended)
                 {
                     if (safeSummary == "" || !Report.IsEnabled) return;
+                    using var summary = JsonDocument.Parse(safeSummary);
+                    if (CanRequestSize != summary.RootElement.TryGetProperty("requestedHeight", out var requested) ||
+                        CanRequestSize && requested.GetInt32() != new[] { 540, 720, 1080 }[SizeChoice]) return;
+                    if (swapFrames > 0 && (Number(summary.RootElement, "drawableWidth") <= 0 ||
+                                           Number(summary.RootElement, "drawableHeight") <= 0 ||
+                                           Number(summary.RootElement, "swapWidth") <= 0 ||
+                                           Number(summary.RootElement, "swapHeight") <= 0)) return;
                     using var hostile = JsonDocument.Parse("""
                         {"status":"private","reason":"private","report":"private","name":"private",
                          "frames":"private","gpuNanoseconds":-1,"draws":3,"exitCode":1,"fps":null}
@@ -943,7 +982,7 @@ public partial class MainWindow : Window
             File.WriteAllText(Path.Combine(dir, "summary.json"), JsonSerializer.Serialize(
                 new { ok, ready, canRun, result, frames, swapFrames, draws, dispatches, profile = Selected,
                       icon = BundleIcon.Source != null, scheduler = Workers.SelectedIndex, sharedAvailable, peakEngines,
-                      sharedSlices, sharedFallbacks, committedSlices, sparseAvailable, fps }));
+                      sharedSlices, sharedFallbacks, committedSlices, sparseAvailable, size = SizeChoice, fps }));
             code = ok ? 0 : 1;
         }
         finally { Application.Current.Shutdown(code); }

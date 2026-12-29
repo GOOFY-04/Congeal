@@ -25,6 +25,8 @@ if not DLL.is_file():
     DLL = ROOT/'dist/Congeal/runtime/reverse_molten.dll'
 PROFILES = ('metal', 'metalkit', 'unity-mono', 'unity-il2cpp', 'godot', 'blender',
             'gravitymark', 'unreal', 'headless')
+GAME_SIZES = {'540p': ('960', '540'), '720p': ('1280', '720'), '1080p': ('1920', '1080')}
+SIZED_PROFILES = ('unity-mono', 'unity-il2cpp', 'unreal')
 BLENDER_MODULES = """
 math _opcode _typing _random _sha512 _bisect _heapq _json _struct _datetime binascii zlib _csv
 _socket select array _posixsubprocess _bz2 _lzma _pickle _contextvars
@@ -162,9 +164,12 @@ def probe(backend, engine):
     return 0 if result['ready'] else 1
 
 
-def launch_args(app, entry, profile, *, windows, store, frames=0):
+def launch_args(app, entry, profile, *, windows, store, frames=0, resolution=None):
     """Construct argument vectors from a closed set of profiles, never bundle text."""
     check(profile in PROFILES, 'unknown-profile')
+    check(resolution is None or (profile in SIZED_PROFILES and resolution in GAME_SIZES),
+          'unsupported-resolution')
+    width, height = GAME_SIZES[resolution or '540p']
     flags = ['--entry', entry, '--guest-macos', '13.0' if profile in ('gravitymark', 'metalkit') else '14.0']
     guest = []
     if profile == 'metalkit':
@@ -187,11 +192,11 @@ def launch_args(app, entry, profile, *, windows, store, frames=0):
             path = windows/'Fonts'/font
             if path.is_file():
                 flags += ['--font', str(path)]
-        guest = ['-force-metal', '-screen-width', '960', '-screen-height', '540',
+        guest = ['-force-metal', '-screen-width', width, '-screen-height', height,
                  '-screen-fullscreen', '0', '-logFile', '-']
     elif profile == 'unreal':
         flags += ['--guest-cpus', '2', '--experimental-family', '7', '--reserve-gib', '128', '--metal-heap-mib', '3072']
-        guest = ['-windowed', '-ResX=960', '-ResY=540', '-NoSplash', '-NoSound', '-unattended', '-stdout']
+        guest = ['-windowed', f'-ResX={width}', f'-ResY={height}', '-NoSplash', '-NoSound', '-unattended', '-stdout']
     elif profile == 'blender':
         flags += ['--guest-cpus', '2', '--experimental-family', '2002']
         for mod in BLENDER_MODULES:
@@ -299,7 +304,7 @@ def execute(opts, metadata):
         cache.mkdir(parents=True, exist_ok=True)
         os.environ.setdefault(env, str(cache))
     flags = launch_args(app, entry, profile, windows=Path(os.environ['SystemRoot']),
-                        store=STORE, frames=opts.frames)
+                        store=STORE, frames=opts.frames, resolution=opts.resolution)
     args = ['run', '--backend', str(opts.backend), '--engine', str(opts.engine), '--gpu', opts.gpu,
             '--high-qos', '--prefer-performance-cores', '--progress', '1', '--timeout', '7200',
             '--quiet', '--report', str(report)]
@@ -342,7 +347,14 @@ def execute(opts, metadata):
     first = next(iter(data.get('processes', [])), {})
     summary = {k: first.get(k, 0) for k in ('draws', 'dispatches', 'presents', 'submissions')}
     summary['frames'] = max(summary['presents'], first.get('viewCapture', {}).get('frames', 0))
-    summary['swapchain'] = first.get('swapchain', {}).get('frames', 0)
+    swap = first.get('swapchain', {})
+    summary['swapchain'] = swap.get('frames', 0)
+    if summary['swapchain']:
+        summary.update(swapWidth=swap.get('width', 0), swapHeight=swap.get('height', 0),
+                       drawableWidth=swap.get('drawableWidth', 0), drawableHeight=swap.get('drawableHeight', 0))
+    if profile in SIZED_PROFILES:
+        w, h = GAME_SIZES[opts.resolution or '540p']
+        summary.update(requestedWidth=int(w), requestedHeight=int(h))
     emit('finished', **summary, **scheduler_stats(first), status=data.get('status', 'unknown'), exitCode=code,
          fps=average_fps(first), reason=stop_reason(data), report=str(report),
          elapsedSeconds=data.get('elapsedSeconds', 0), gpuNanoseconds=first.get('gpuNanoseconds', 0),
@@ -360,6 +372,7 @@ def main(argv=None):
     p.add_argument('--gpu', default='')
     p.add_argument('--entry')
     p.add_argument('--profile', choices=PROFILES)
+    p.add_argument('--resolution', choices=tuple(GAME_SIZES))
     p.add_argument('--workers', type=int, default=1, choices=(1, 2, 4))
     p.add_argument('--shared-workers', action='store_true')
     p.add_argument('--frames', type=int, default=0)
@@ -379,7 +392,7 @@ def main(argv=None):
         return execute(opts, result)
     except Exception as error:
         known = {'choose-app', 'no-arm64', 'too-many-entries', 'choose-entry', 'invalid-adapter',
-                 'invalid-frame-count', 'invalid-cache', 'archive-size', 'insufficient space for app',
+                 'invalid-frame-count', 'invalid-cache', 'unsupported-resolution', 'archive-size', 'insufficient space for app',
                  'shared-unavailable', 'shared-profile', 'invalid-workers',
                  'choose an archive containing one application', 'expanded bundle exceeds import budget'}
         message = str(error)

@@ -207,6 +207,33 @@ class Desktop(unittest.TestCase):
             self.assertNotIn('--input', flags)
             self.assertNotIn('--export-data', flags)
 
+    def test_window_requests_are_bounded_and_profile_specific(self):
+        app = extract_app(self.write(), self.root)
+
+        def guest(profile, size=None):
+            flags = desk.launch_args(app, 'MacOS/Example', profile, windows=self.root,
+                                     store=self.root, resolution=size)
+            return flags[flags.index('--')+1:]
+
+        for profile in desk.PROFILES:
+            if profile not in ('unreal', 'unity-mono', 'unity-il2cpp'):
+                with self.assertRaisesRegex(ValueError, 'unsupported-resolution'):
+                    guest(profile, '720p')
+                continue
+            self.assertEqual(guest(profile), guest(profile, '540p'))
+            for size, width, height in [('540p', '960', '540'), ('720p', '1280', '720'),
+                                        ('1080p', '1920', '1080')]:
+                args = guest(profile, size)
+                if profile == 'unreal':
+                    self.assertEqual(args[1:3], ['-ResX='+width, '-ResY='+height])
+                else:
+                    self.assertEqual(args[1:5], ['-screen-width', width, '-screen-height', height])
+            for bad in ('4k', '', '720p -script', '1080p\\n'):
+                with self.assertRaisesRegex(ValueError, 'unsupported-resolution'):
+                    guest(profile, bad)
+        fixed = guest('gravitymark')
+        self.assertEqual(fixed[1:7], ['-width', '1920', '-height', '1080', '-asteroids', '1000000'])
+
     def test_desktop_workers_keep_profile_cpu_counts(self):
         import runner
         app = extract_app(self.write(), self.root)

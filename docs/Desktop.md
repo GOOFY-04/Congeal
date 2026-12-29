@@ -8,11 +8,31 @@ The desktop preview launches trusted macOS ARM64 applications on Windows x64. A 
 
 1. Start `Congeal.exe` in the local Windows folder or `dist/Congeal/Congeal.exe` in a prepared checkout. Use **English** or **简体中文** to switch languages.
 2. Drag in an expanded `.app` folder or a ZIP with one top-level application. The folder and ZIP buttons do the same thing. A file argument opens the inspection page. Nothing launches during inspection.
-3. Review the ARM64 executable, profile and Vulkan GPU. Select **Remember settings** to reuse these choices and the scheduling mode for this app on the next launch. If the app starts through a script, select a binary entry. Congeal never runs the script. Intel-only executables are unsupported.
+3. Review the ARM64 executable, profile and Vulkan GPU. Select **Remember settings** to reuse these choices, the window size and the scheduling mode for this app on the next launch. If the app starts through a script, select a binary entry. Congeal never runs the script. Intel-only executables are unsupported.
 4. Select **Launch**. Initial translation and shader compilation can take minutes. Before the first draw or dispatch, the status line shows guest threads, mapped memory, shader libraries and pipeline creations. It switches to frames, draws and compute dispatches as GPU work completes. Guest threads can run cooperatively even on a machine with many cores.
 5. Close the guest window or select **Stop** to interrupt at a runtime checkpoint. A force stop becomes available after eight seconds. An interrupted application can lose unsaved work. A forced stop may leave no report.
 
 **View report** starts on **Shareable summary** for a completed run. Choose **Select summary**, then press Ctrl+C. The summary includes only recognized profile, scheduler and result codes and numeric counters. It excludes guest output, app identifiers, device names, files and paths. The **Full report** tab opens the original local JSON on demand. It can contain private data. Neither tab uploads anything.
+
+For Unity Mono, Unity IL2CPP and Unreal Engine 5, **Window size** requests
+960 × 540 (default), 1280 × 720 or 1920 × 1080. Unity receives the
+windowed screen arguments and Unreal receives `-ResX` and `-ResY`.
+The guest can change size during startup. The Windows preview can also
+scale the last frame to fit the available desktop. With Vulkan presentation
+the report distinguishes the requested size (`requestedWidth` and
+`requestedHeight`), the final Metal drawable (`drawableWidth` and
+`drawableHeight`) and the Vulkan display surface (`swapWidth` and
+`swapHeight`). No extra pixel readback is needed. Other profiles keep
+their own sizing rules, including the fixed 1080p GravityMark scene.
+
+A three-frame launcher check on one Windows desktop measured the following.
+These are startup frames. A game may change its drawable later.
+
+| App | Requested | Metal drawable | Vulkan surface |
+| --- | --- | --- | --- |
+| SwarmECS (Mono) | 1920 × 1080 | 1920 × 1080 | 1691 × 951 |
+| BAYSHIFT (IL2CPP) | 1920 × 1080 | 800 × 600 | 1691 × 951 |
+| Director's Cut (UE5) | 1280 × 720 | 1280 × 720 | 1280 × 720 |
 
 The live FPS estimate uses consecutive progress updates after the first frame. It clears after three seconds without an update. The final average divides completed intervals by the time from first to last presentation across views, excluding startup. It requires three frames over at least 0.2 seconds. Use longer runs for comparisons.
 
@@ -104,7 +124,7 @@ explanations for common failures and keeps detailed diagnostics local.
 
 ## Verification
 
-`python -I -B tests/desktop.py` runs the offline importer and profile tests. The optional WPF self-test takes a trusted bundle or ZIP, records only the launcher's own UI under `target/desktop/smoke` and leaves normal history untouched. Without an explicit test option it only checks the selected app. Add `--run` for three frames or `--cancel` for a stop during loading. Add `--settings` to check saving, reopening and forgetting a profile in an isolated directory, `--shared` to select four shared workers, or `--isolated` for two isolated workers.
+`python -I -B tests/desktop.py` runs the offline importer and profile tests. The optional WPF self-test takes a trusted bundle or ZIP, records only the launcher's own UI under `target/desktop/smoke` and leaves normal history untouched. Without an explicit test option it only checks the selected app. Add `--run` for three frames or `--cancel` for a stop during loading. Add `--settings` to check saving, reopening and forgetting a profile in an isolated directory, `--shared` to select four shared workers, or `--isolated` for two isolated workers. Unity and Unreal tests also accept `--720p` or `--1080p`. For example, `--settings --run --720p` verifies preference handling and a three-frame launch.
 
 ```powershell
 .\dist\Congeal\Congeal.exe --selftest .\Pebble.app --run
