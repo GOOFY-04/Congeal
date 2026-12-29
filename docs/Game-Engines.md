@@ -36,6 +36,28 @@ The test stops at a frame boundary. It does not imply a clean exit or real-time 
 
 A fresh drawable returned by an empty callback without a producer is released and logged under `unwrittenDrawables`. It does not trigger a readback, swapchain presentation or frame count. The harness returns status 2 for partial initialization and status 0 for verified frames. This short test stops during loading. It does not establish gameplay, responsiveness or a clean exit.
 
+### Window input and live scene
+
+A [separate check](../tests/ue_scene.py) presents to a private Win32 window with a Vulkan swapchain. It moves the pointer and clicks **New run**, then clicks the toolbar to open **Recruits**. AppKit delivers the original game's Objective-C event monitor on the main guest thread. The filter, engine and game logic all execute in the ARM64 application. The check loads no replacement menu, script or level. It verifies the bundle before and after execution, checks eight captured pixel buffers against the presented BGRA digests and looks for the following transitions.
+
+* The loading screen becomes a menu with a 3D backdrop, title, leaderboard and highlighted action.
+* A new game shows a vehicle, two HUD strips and an advancing clock. The starting vehicle and lighting can vary.
+* The Recruits panel opens over the live scene and shows four action buttons. This stops short of hiring anyone.
+
+| Measurement | Window run |
+| --- | ---: |
+| Presentations / selected readbacks | 49 / 8 |
+| Pointer events | 6 |
+| Draws / dispatches | 26,835 / 3,105 |
+| GPU submissions | 1,103 |
+| Render / compute pipelines | 806 / 64 |
+| Failed pipelines | 0 |
+| Time to menu sample at frame 24 | 155.719 s |
+| Time to frame limit including startup | 271.297 s |
+| Sum of GPU timestamps | 2.890 s |
+
+This run used the serial guest scheduler and no CPU profiler. GPU timing excludes guest translation, host preparation and most window overhead. Frames 24 to 49 took 114.359 seconds, about 0.22 FPS. The guest responds to input but does not yet run at interactive speed. A count of two unhandled view events refers to mouse moves without a content-view method. The local event monitor still receives the moves. The test uses no audio and ends at a frame limit.
+
 The guest requests a 77 GiB anonymous reservation. The opt-in `--reserve-gib 128` address budget handles non-executable MAP_NORESERVE regions on first touch. Backing pages are charged to the separate mapping budget. Large NSThread stacks have their own address range and retain the total 512 MiB guest thread stack cap. File handles, pipes, local locks and notifications remain guest-local. The bridge cannot validate Apple code signing or run an external macOS utility.
 
 ### Metal resource initialization
@@ -102,4 +124,5 @@ $common = @('--engine', 'target/guest-engine/vectors', '--backend', 'target/rele
 $fonts = @('--font', "$env:WINDIR\Fonts\msyh.ttc", '--font', "$env:WINDIR\Fonts\arial.ttf", '--font', "$env:WINDIR\Fonts\arialbd.ttf")
 python -I -B tests/engine_games.py il2cpp --app .\PAL3.app @common @fonts --out target/il2cpp-check
 python -I -B tests/engine_games.py ue5 --app .\DirectorsCut-Mac-Shipping.app @common --out target/ue5-check
+python -I -B tests/ue_scene.py --app .\DirectorsCut-Mac-Shipping.app @common --out target/ue5-window
 ```

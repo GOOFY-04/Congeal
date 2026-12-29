@@ -898,6 +898,8 @@ class AppLaunchTests(unittest.TestCase):
         self.assertEqual(cg.cursor, (115., 488.))
         down = poll()
         self.assertEqual(get(down)['type'], 1)
+        self.assertEqual(kit.message(down, 'windowNumber'), kit.message(guest, 'windowNumber'))
+        self.assertGreater(kit.message(down, 'windowNumber'), 0)
         self.assertEqual(kit.message(guest, 'mouseDown:', down), 0)
         kit.message(down, 'pressure')
         self.assertEqual(kit._float(), 1.)

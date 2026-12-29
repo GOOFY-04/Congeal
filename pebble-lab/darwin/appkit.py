@@ -1112,8 +1112,16 @@ class AppKit:
                 return 0  # Standard mouse, no tablet or pen identity.
             if op == 'timestamp' and 'timestamp' in v:
                 return self._return_doubles(v['timestamp'])
-            if op == 'window':
+            if op in ('window', 'windowNumber'):
                 window = v.get('window', 0)
+                if op == 'windowNumber':
+                    if 'windowNumber' in v:
+                        return v['windowNumber']
+                    if window in self.vm.objects:
+                        kind, state, _ = self.vm.objects[window]
+                        if self.objc.inherits(kind, 'NSWindow'):
+                            return state['windowNumber']
+                    return 0
                 return window if window in self.vm.objects else 0
             if op == 'type' and 'type' in v:
                 return v['type']
