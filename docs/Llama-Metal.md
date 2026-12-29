@@ -630,3 +630,36 @@ python -I -B tests/llama_7b.py --gpu 4060 --tokens 64 --guest-bin target/qwen7-r
 
 As in the earlier runs, repeat a command with `--verify-only` for an
 offline check. Use a new output directory for each live run.
+
+### BF16 keys and values
+
+The same unmodified ARM64 b13743 executable ran with a 14 MiB BF16
+key/value cache on the RTX 4060 Laptop GPU. Model weights stayed Q4_K_M.
+All 29 layers were offloaded. Both executables used
+`--cache-type-k bf16 --cache-type-v bf16` and the same prompt, seed
+and greedy decoding settings.
+
+Build a separate MSL 3.1 manifest with `--bf16` in the command above,
+or enable the BF16 option in the [workflow](../.github/workflows/llama-metal.yml).
+Use its own folder and digest in `$msl`. The BF16 macro changes all 39
+source request keys. The ordinary 3.1 libraries cannot substitute for it.
+
+```powershell
+python -I -B tests/llama_7b.py --gpu 4060 --tokens 64 --guest-bin target/qwen7-run/bin --simd-matrix --bf16-kv @msl --out target/qwen7-bf16
+```
+
+| Generated tokens | ARM64 Metal tokens/s | Windows Vulkan tokens/s | Dispatches per run | Traced submissions |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 18.38, 20.03 | 11.24, 38.04 | 10,368 | 80 |
+| 64 | 21.35, 21.00 | 47.07, 46.82 | 41,472 | 320 |
+
+The first short control was unusually slow. The two longer runs measured
+63 decode steps each and took 24.69 and 24.14 seconds end to end for
+the ARM64 guest, including model startup. The verifier checks the
+selected adapter, cache type and size, BF16 row writes, the BF16 matrix
+kernel and both BF16 matrix-vector variants. The output text matched
+native Vulkan and the pinned reference in all four runs. Only the two
+function identity fields differed from the corresponding FP16 submission
+records. Both identities and the full remaining schedule are pinned.
+These results cover the two prompts above. They do not measure the
+effect of cache precision on arbitrary model output.

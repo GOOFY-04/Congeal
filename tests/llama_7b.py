@@ -58,24 +58,40 @@ MATRIX_SCHEDULE = {
 }
 
 
+BF16_FUNCTIONS = {
+    16: '1cec197e46ec200718f6d3a85158e6ec8b4e3e8562199f1ed91329c26f4579c2',
+    64: '0a267d0c2ecf64fec8a02eaa1cf01081d12f7ad419c6176548de35b03d5415ca',
+}
+BF16_SOURCE = {
+    16: 'aa9de14300db6d92b8688eac3fdf7b8b2c363e3831892f722265e610a32a204c',
+    64: '052b19edb7073009558d4dd55e7d5b7b0ad69d1488751ee692f69af992b1807e',
+}
+BF16_SCHEDULE = {
+    16: '0be8e2d3ab91a0118ae8795cf316375f02095f669848842ac071d5f51b05600f',
+    64: '42782cdefb757205deac9b0c25aacf5e61a10a36a5373c5e7f6200b9ab5a2377',
+}
+
+
 def schedule_digest(rows):
     schedule = [{k: v for k, v in row.items() if k != 'functionSha256'} for row in rows]
     payload = json.dumps(schedule, separators=(',', ':'), sort_keys=True, allow_nan=False)
     return hashlib.sha256(payload.encode('ascii')).hexdigest()
 
 
-def verify_schedule(rows, tokens):
+def verify_schedule(rows, tokens, bf16=False):
     key = schedule_digest(rows)
-    check(key == MATRIX_SCHEDULE[tokens], 'unexpected cross-dialect matrix schedule')
+    check(key == (BF16_SCHEDULE if bf16 else MATRIX_SCHEDULE)[tokens], 'unexpected cross-dialect matrix schedule')
     return key
 
 
-def check_trace(rows, tokens, version):
-    checks = {'functionSha256': MATRIX_FUNCTIONS[version][tokens], 'gridSha256': MATRIX_TRACE[tokens][1]}
+def check_trace(rows, tokens, version, bf16=False):
+    check(not bf16 or version == '3.1', 'unexpected BF16 shader version')
+    functions = BF16_FUNCTIONS if bf16 else MATRIX_FUNCTIONS[version]
+    checks = {'functionSha256': functions[tokens], 'gridSha256': MATRIX_TRACE[tokens][1]}
     # Retain offline verification of earlier 2.3 reports which recorded
     # the full function identity but no separate source key.
     if version != '2.3' or any('sourceFunctionSha256' in row for row in rows):
-        checks['sourceFunctionSha256'] = MATRIX_SOURCE[tokens]
+        checks['sourceFunctionSha256'] = (BF16_SOURCE if bf16 else MATRIX_SOURCE)[tokens]
     for key, expected in checks.items():
         items = [row.get(key) for row in rows]
         check(all(isinstance(v, str) and re.fullmatch('[a-f0-9]{64}', v) for v in items),
@@ -84,8 +100,9 @@ def check_trace(rows, tokens, version):
         check(hashlib.sha256(trace).hexdigest() == expected, 'unexpected matrix trace for ' + key)
 
 
-def params(tokens):
-    return ['-v', '-p', PROMPTS[tokens], '-n', str(tokens), '-ngl', '99', '-t', '1', '--temp', '0',
+def params(tokens, bf16=False):
+    cache = ['--cache-type-k', 'bf16', '--cache-type-v', 'bf16'] if bf16 else []
+    return [*cache, '-v', '-p', PROMPTS[tokens], '-n', str(tokens), '-ngl', '99', '-t', '1', '--temp', '0',
             '--seed', '42', '--no-warmup', '-fa', 'off', '-c', '128', '--single-turn']
 
 
@@ -110,11 +127,23 @@ def windows(opts, env, device):
                                  timeout=60, check=True).stdout.decode('utf8')
         adapter = reference.select_adapter(devices, device)
         cmd = [tool, '-dev', adapter, '-m', str(opts.model.resolve()), '--load-mode', 'none',
-               '--lazy-mode', 'off', '--no-repack', *params(opts.tokens)]
+               '--lazy-mode', 'off', '--no-repack', *params(opts.tokens, opts.bf16_kv)]
         execute(cmd, folder, env, opts, 'native')
 
 
-def answer(log, device, metal, tokens):
+def check_bf16(text, metal, adapter):
+    formats = re.findall(r'llama_kv_cache: size =.*?K \((\w+)\):\s*7\.00 MiB, V \((\w+)\):\s*7\.00 MiB', text)
+    owners = re.findall(r'llama_kv_cache:\s+(\S+) KV buffer size =\s+(\d+\.\d+) MiB', text)
+    check(set(formats) == {('bf16', 'bf16')} and owners and owners[-1] == (adapter, '14.00'),
+          'expected BF16 keys and values on selected GPU')
+    if metal:
+        check(re.search(r'has bfloat\s*=\s*true', text)
+              and re.search(r'loaded kernel_set_rows_f32_i64_bf16\b', text)
+              and {int(v) for v in re.findall(r'loaded kernel_mul_mv_bf16_f32_4_nsg=(\d+)_', text)} == {1, 2},
+              'missing BF16 KV write or decode kernels')
+
+
+def answer(log, device, metal, tokens, bf16=False):
     text = log.read_text(encoding='utf8')
     generated = log.with_suffix('.txt').read_text(encoding='utf8')
     check(set(re.findall(r'offloaded (\d+/\d+) layers to GPU', text)) == {'29/29'},
@@ -124,6 +153,8 @@ def answer(log, device, metal, tokens):
     adapter, reported = next(iter(locations))
     check(reported == device and (adapter == 'MTL0' if metal else adapter.startswith('Vulkan')),
           'wrong accelerator')
+    if bf16:
+        check_bf16(text, metal, adapter)
     buffers = re.findall(r'\b(MTL\d+|Vulkan\d+) model buffer size =\s+(\d+\.\d+) MiB', text)
     check(buffers and buffers[-1] == (adapter, '4168.09'), 'wrong GPU model buffer')
     check(all(s not in text for s in ('VUID-', 'Validation Error', 'Congeal stopped')), 'execution error')
@@ -140,10 +171,11 @@ def answer(log, device, metal, tokens):
     return output, float(speed[1])
 
 
-def verify_matrix(p, log, tokens, timing_only, version):
+def verify_matrix(p, log, tokens, timing_only, version, bf16=False):
     text = log.read_text(encoding='utf8')
+    kernels = {'q4_K', 'q6_K', 'bf16' if bf16 else 'f16'}
     check('MTLGPUFamilyApple7' in text and re.search(r'simdgroup matrix mul\.\s*=\s*true', text)
-          and set(re.findall(r'loaded kernel_mul_mm_(\w+?)_f32_bci=', text)) == {'q4_K', 'q6_K', 'f16'},
+          and set(re.findall(r'loaded kernel_mul_mm_(\w+?)_f32_bci=', text)) == kernels,
           'missing SIMD-group matrix kernels')
     if timing_only:
         return
@@ -156,11 +188,11 @@ def verify_matrix(p, log, tokens, timing_only, version):
           and sum(r['count'] for r in rows) == p['dispatches']
           and sum(r['directInvocations'] for r in rows) == p['directInvocations'],
           'incomplete SIMD-group matrix trace')
-    check_trace(rows, tokens, version)
+    check_trace(rows, tokens, version, bf16)
     if version != '2.3' or any('sourceFunctionSha256' in row for row in rows):
         check(p.get('transferDigests') == [] and p.get('transferDigestsTruncated') is False,
               'unexpected transfers in matrix run')
-        return verify_schedule(rows, tokens)
+        return verify_schedule(rows, tokens, bf16)
 
 
 def metal_options(opts):
@@ -171,7 +203,7 @@ def metal_options(opts):
     from build_llama_metal import requests
     from metal_manifest import load
     manifest = opts.metal_manifest.resolve(strict=True)
-    entries, _ = requests(opts.archive, opts.msl_default)
+    entries, _ = requests(opts.archive, opts.msl_default, bf16=opts.bf16_kv)
     cache = load(manifest, opts.manifest_sha256, allow_archive=False, guest_macos='14.0')
     check(cache.keys() == entries.keys(), 'unexpected llama.cpp Metal library requests')
     for key, (spec, _) in entries.items():
@@ -209,11 +241,12 @@ def verify(opts, hashes, report):
         check('dispatchDigests' not in p and 'transferDigests' not in p, 'unexpected trace in timing run')
     schedule = None
     if opts.simd_matrix:
-        schedule = verify_matrix(p, opts.out/'simd.log', tokens, opts.timing_only, opts.msl_default or '2.3')
+        schedule = verify_matrix(p, opts.out/'simd.log', tokens, opts.timing_only,
+                                 opts.msl_default or '2.3', opts.bf16_kv)
     else:
         check(p['simd32Accepted'] == p['simd32Queries'] > 0, 'missing SIMD32 support')
-    arm, speed = answer(opts.out/'simd.log', p['device'], True, tokens)
-    native, control = answer(opts.out/'native.log', p['device'], False, tokens)
+    arm, speed = answer(opts.out/'simd.log', p['device'], True, tokens, opts.bf16_kv)
+    native, control = answer(opts.out/'native.log', p['device'], False, tokens, opts.bf16_kv)
     check(digest(opts.windows) == reference.WIN_ARCHIVE, 'wrong native control')
     check(arm == native and hashlib.sha256(arm.encode()).hexdigest() == ANSWERS[tokens],
           'greedy generation differs from native Vulkan or the reference')
@@ -224,6 +257,8 @@ def verify(opts, hashes, report):
           'incomplete Qwen 7B dispatches, shaders or GPU storage')
     extra = (dict(msl=opts.msl_default, manifestSha256=opts.manifest_sha256.lower(),
                   manifestHits=p['manifestHits'], emptyTensorLibraries=2) if opts.msl_default else {})
+    if opts.bf16_kv:
+        extra.update(kvCache='bf16', weights='Q4_K_M')
     if schedule is not None:
         extra.update(scheduleSha256=schedule, tracedSubmissions=len(p['dispatchDigests']))
     return dict(schema=1, device=p['device'], simdMatrix=opts.simd_matrix, tokens=tokens, **extra,
@@ -255,11 +290,14 @@ def main():
                         help='disable matrix tracing for timing while still checking kernels, totals and both answers')
     parser.add_argument('--simd-matrix', action='store_true',
                         help='select the experimental Apple 7 profile and verify the matrix kernel trace')
+    parser.add_argument('--bf16-kv', action='store_true', help='use a BF16 KV cache on both devices (MSL 3.1 matrix)')
     parser.add_argument('--msl-default', choices=('3.0', '3.1'), help='requires a pinned Xcode manifest')
     parser.add_argument('--metal-manifest', type=Path)
     parser.add_argument('--manifest-sha256')
     parser.add_argument('--verify-only', action='store_true')
     opts = parser.parse_args()
+    check(not opts.bf16_kv or (opts.simd_matrix and opts.msl_default == '3.1'),
+          'BF16 KV requires an MSL 3.1 BF16 manifest and --simd-matrix')
     for key in ('model', 'engine', 'backend', 'out'):
         setattr(opts, key, getattr(opts, key).resolve())
     check(opts.model.name == QWEN7, 'expected Qwen 7B shard one')
@@ -272,7 +310,8 @@ def main():
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('LLAMA_', 'GGML_'))}
     if not opts.verify_only:
         cmd = [sys.executable, '-I', '-B', '-u', str(ROOT/'congeal.py'),
-               *options(opts, 'simd', timeout=opts.timeout, trace=False), *params(opts.tokens)]
+               *options(opts, 'simd', timeout=opts.timeout, trace=False, bf16=opts.bf16_kv),
+               *params(opts.tokens, opts.bf16_kv)]
         cmd[cmd.index('run')+1:cmd.index('run')+1] = [
             *compiler, '--progress', '60', '--report', str(opts.out/'simd.json')]
         if opts.simd_matrix:

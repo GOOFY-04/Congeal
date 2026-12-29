@@ -80,7 +80,7 @@ def prepare(archive, model, folder, verify, cli=CLI, *, also=()):
     return [*(files[name] for name in names), digest(ROOT/'pebble-lab/build/libc++.1.dylib')]
 
 
-def options(opts, mode, cli=CLI, *, trace=True, timeout=600):
+def options(opts, mode, cli=CLI, *, trace=True, timeout=600, bf16=False):
     directory = getattr(opts, 'guest_bin', opts.out/'bin')
     command = ['run', '--gpu', opts.gpu,
                '--engine', str(opts.engine), '--backend', str(opts.backend), '--native-imports',
@@ -94,7 +94,7 @@ def options(opts, mode, cli=CLI, *, trace=True, timeout=600):
         command.extend(['--report', str(opts.out/(mode+'.json')), '--digest-transfers', '--grid-runs'])
     for lib in libraries(cli):
         command.extend(['--library', str(directory/lib)])
-    if opts.model.name != SMALL:
+    if opts.model.name != SMALL and not bf16:
         command.extend(['--guest-env', 'GGML_METAL_BF16_DISABLE=1'])
     if mode == 'simd':
         command.extend(['--experimental-family', '5001'])

@@ -59,6 +59,26 @@ class NativeControlTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'matrix schedule'):
                     app.verify_schedule(changed, 16)
 
+    def test_bf16_kv_and_decode_evidence(self):
+        import llama_7b as app
+
+        sample = ('llama_kv_cache: MTL0 KV buffer size = 14.00 MiB\n'
+                  'llama_kv_cache: size = 14.00 MiB (256 cells), K (bf16): 7.00 MiB, V (bf16): 7.00 MiB\n'
+                  'has bfloat = true\nloaded kernel_set_rows_f32_i64_bf16\n'
+                  'loaded kernel_mul_mv_bf16_f32_4_nsg=1_ne12=28\n'
+                  'loaded kernel_mul_mv_bf16_f32_4_nsg=2_ne12=28')
+        app.check_bf16(sample, True, 'MTL0')
+        app.check_bf16(sample.split('has bfloat')[0].replace('MTL0', 'Vulkan1'), False, 'Vulkan1')
+        for key in ('MTL0', '14.00', 'K (bf16)', 'V (bf16)', 'true', 'kernel_set_rows', 'nsg=1', 'nsg=2'):
+            with self.assertRaisesRegex(ValueError, 'BF16'):
+                app.check_bf16(sample.replace(key, 'wrong'), True, 'MTL0')
+        with self.assertRaisesRegex(ValueError, 'BF16'):
+            app.check_trace([], 16, '3.0', bf16=True)
+        with self.assertRaisesRegex(ValueError, 'BF16'):
+            app.check_bf16(sample, False, 'Vulkan1')
+        self.assertEqual(app.params(64, True)[:4], ['--cache-type-k', 'bf16', '--cache-type-v', 'bf16'])
+        self.assertEqual(app.params(64), app.params(64, True)[4:])
+
     def test_exact_device(self):
         pick = native.select_adapter
         self.assertEqual(pick(self.adapters, 'Discrete'), 'Vulkan1')
