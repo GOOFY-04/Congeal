@@ -26,3 +26,17 @@ kernel void bf16_product(device const bfloat *left [[buffer(0)]],
     simdgroup_multiply_accumulate(d, a, b, bias);
     simdgroup_store(d, result + id * 96, 12, ulong2(3, 0));
 }
+
+// The result and the accumulator both use BF16, unlike bf16_product.
+kernel void bf16_output(device const float *left [[buffer(0)]],
+                        device const bfloat *right [[buffer(1)]],
+                        device bfloat *result [[buffer(2)]],
+                        uint id [[threadgroup_position_in_grid]]) {
+    simdgroup_float8x8 a;
+    simdgroup_bfloat8x8 b, c, d;
+    simdgroup_load(a, left + id * 96, 12, ulong2(2, 0));
+    simdgroup_load(b, right + id * 96, 12, ulong2(1, 0), true);
+    simdgroup_load(c, result + id * 96, 12, ulong2(3, 0));
+    simdgroup_multiply_accumulate(d, a, b, c);
+    simdgroup_store(d, result + id * 96, 12, ulong2(3, 0));
+}

@@ -29,6 +29,21 @@ fn main() {
         source.replace(anchor, "| AtomicOp::Store | AtomicOp::CmpXchgWeak => true,"),
     )
     .unwrap();
+    // Metal 3.1 also returns BF16 matrix fragments. The existing lowering
+    // checks each argument, computes mixed products in FP32 and narrows
+    // the final fragment to the declared result type.
+    let matrix = src.join("intrinsics/matrix.rs");
+    let source = fs::read_to_string(&matrix).unwrap();
+    let anchor = "matches!(result, MatElem::F16 | MatElem::F32)";
+    assert_eq!(source.matches(anchor).count(), 1);
+    fs::write(
+        matrix,
+        source.replace(
+            anchor,
+            "matches!(result, MatElem::F16 | MatElem::F32 | MatElem::BF16)",
+        ),
+    )
+    .unwrap();
     let canon = src.join("canon/mod.rs");
     let raw = fs::read_to_string(&canon).unwrap();
     let entry = "    let (forwarded, changed) = forward::forward(body, &parts, &params, m)?;";

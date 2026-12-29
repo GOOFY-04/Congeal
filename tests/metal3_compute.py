@@ -65,6 +65,27 @@ def bfloat_checks(submit):
     require(result == floats(expected), 'mixed-precision matrix product or row guards differ')
     print('PASS 32 transposed 8x8 BF16 products with FP32 accumulation and padded rows')
 
+    # Exact binary fractions. Each integer dot product (including bias)
+    # fits in a float mantissa before rounding the final BF16 result.
+    precise = [((j*137+i*19+j//12)%2039-1019)/256 for i in range(tiles) for j in range(96)]
+    seeds = [((i*13)%59-29)/8 for i in range(len(left))]
+    args = floats(precise), bf16(right)
+    a, b, output = submit('bf16_output', tiles, 32, *args, bf16(seeds))
+    require((a, b) == args, 'BF16 output test overwrote its inputs')
+    expected = bytearray(bf16(seeds))
+    ties = 0
+    for offset in range(0, len(left), 96):
+        for y in range(8):
+            for x in range(8):
+                index = offset+12*y+x+3
+                value = seeds[index]+sum(precise[offset+12*y+2+k]*right[offset+12*x+1+k] for k in range(8))
+                bits, = struct.unpack('<I', struct.pack('<f', value))
+                ties += (bits & 65535) == 32768
+                rounded = (bits + 0x7fff + ((bits >> 16) & 1)) >> 16
+                struct.pack_into('<H', expected, index*2, rounded)
+    require(ties > 0 and output == expected, 'BF16 output rounding, accumulator or row guards differ')
+    print('PASS 32 FP32 by BF16 matrix products with BF16 accumulator and output')
+
 
 def exercise(vm, manifest, digest, version='3.0'):
     def send(receiver, selector, *args):
@@ -164,7 +185,7 @@ def exercise(vm, manifest, digest, version='3.0'):
     print('PASS 8 transposed 8x8 matrix products with padded input and output rows')
     if version == '3.1':
         bfloat_checks(submit)
-        require(vm.encoder.completed_dispatches == 9, 'incomplete BF16 run')
+        require(vm.encoder.completed_dispatches == 10, 'incomplete BF16 run')
 
 
 if __name__ == '__main__':
