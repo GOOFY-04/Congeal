@@ -24,10 +24,10 @@ EEVEE = ('eevee', 'project', 'edit-save')
 
 
 def guest_macos(opts):
-    # Blender selects the buffer-backed atomic path for macOS 13. Its newer
-    # MSL 3.1 path needs a compiler beyond the Windows toolchain used here.
+    # The selected OS changes the Cycles source as well as its dialect.
+    # Use the same guest configuration for the CPU control.
     if opts.test == 'cycles' and getattr(opts, 'cycles_comparison', False):
-        return '13.0'
+        return '14.0' if getattr(opts, 'msl', '3.0') == '3.1' else '13.0'
     return '13.0' if opts.test in EEVEE and not getattr(opts, 'gui_save', False) else '14.0'
 
 

@@ -51,8 +51,8 @@ def verify_device(opts, report):
     if opts.metal_manifest:
         check(report.get('metalManifestSha256') == opts.manifest_sha256.lower()
               and p['manifestHits'] == p['mslRequests'] == 1 and p['manifestMisses'] == 0
-              and p['mslVersions'] == {'3.0': 1} and p['versionFallbacks'] == 0,
-              'expected the exact Cycles MSL 3.0 library')
+              and p['mslVersions'] == {opts.msl: 1} and p['versionFallbacks'] == 0,
+              f'expected the exact Cycles MSL {opts.msl} library')
     else:
         check(not report.get('metalManifestSha256') and p['mslVersions'] == {'2.3': p['mslRequests']}
               and p['versionFallbacks'] == p['mslRequests'], 'expected Windows compiler mode')
@@ -102,11 +102,14 @@ def arguments(description=__doc__):
     parser.add_argument('--gpu', required=True)
     parser.add_argument('--timeout', type=int, default=2400)
     parser.add_argument('--verify-only', action='store_true')
-    parser.add_argument('--metal-manifest', type=Path, help='use a pinned Xcode MSL 3.0 library')
+    parser.add_argument('--msl', choices=('3.0', '3.1'), default='3.0',
+                        help='select macOS 13 with MSL 3.0 or macOS 14 with MSL 3.1')
+    parser.add_argument('--metal-manifest', type=Path, help='use a pinned Xcode library')
     parser.add_argument('--manifest-sha256')
     opts = parser.parse_args()
     check(bool(opts.metal_manifest) == bool(opts.manifest_sha256),
           'supply both the manifest and its trusted digest')
+    check(opts.metal_manifest or opts.msl == '3.0', 'MSL 3.1 requires an exact Metal manifest')
     if opts.metal_manifest:
         check(arm.digest(opts.metal_manifest) == opts.manifest_sha256.lower(),
               'incorrect Metal manifest hash')
@@ -114,9 +117,10 @@ def arguments(description=__doc__):
         from metal_manifest import load
         from metal_requests import request_key
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
-        from build_cycles import SOURCE
-        libraries = load(opts.metal_manifest, opts.manifest_sha256, allow_archive=False)
-        check(list(libraries) == [request_key(SOURCE, '3.0', True, [])], 'wrong Cycles kernel')
+        from build_cycles import SOURCES
+        libraries = load(opts.metal_manifest, opts.manifest_sha256, allow_archive=False,
+                         guest_macos='14.0' if opts.msl == '3.1' else '13.0')
+        check(list(libraries) == [request_key(SOURCES[opts.msl], opts.msl, True, [])], 'wrong Cycles kernel')
     return opts
 
 
@@ -145,7 +149,7 @@ def main():
     summary['rgb'] = compare(opts.out/'cpu/cube.png', opts.out/'metal/cube.png')
     if opts.metal_manifest:
         summary['metal']['manifestSha256'] = opts.manifest_sha256.lower()
-        summary['metal']['msl'] = '3.0'
+        summary['metal']['msl'] = opts.msl
         with Image.open(opts.out/'cpu/cube.png') as a, Image.open(opts.out/'metal/cube.png') as b:
             summary['rgbaIdentical'] = a.tobytes() == b.tobytes()
     output = json.dumps(summary, indent=2, sort_keys=True) + '\n'

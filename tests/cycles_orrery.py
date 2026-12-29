@@ -95,7 +95,7 @@ def stage(opts, cpu, project, meta, saved, first):
 
 def main():
     opts = cycles.arguments(__doc__)
-    check(opts.metal_manifest, 'supply the pinned MSL 3.0 manifest for this workload')
+    check(opts.metal_manifest, 'supply the pinned Cycles Metal manifest for this workload')
     save_opts = SimpleNamespace(**vars(opts), test='eevee')
     saved, first, project, meta = orrery.create_project(save_opts)
     helper = opts.backend.with_name('congeal-stage.exe')

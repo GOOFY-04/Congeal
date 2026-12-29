@@ -38,7 +38,7 @@ from the ARM64 app on Windows byte for byte. No capture or application is
 uploaded. Xcode compiles the library. Windows translates the resulting AIR
 and runs the Vulkan dispatches locally.
 
-Run **Compile Cycles Metal 3.0** on a trusted commit, download the
+Run **Compile Cycles Metal 3** with `3.0` on a trusted commit, download the
 `cycles-metal3` artifact and check the archive digest. Use the printed
 manifest SHA-256 from that build. Alternatively, on macOS with Xcode run
 `python3 -I -B tools/build_cycles.py --app /Applications/Blender.app --out cycles-metal3`
@@ -58,7 +58,23 @@ The translator now accepts `air.atomic.global.cmpxchg.weak.f32`, compares
 expected slot. This uses the existing integer compare-exchange lowering and
 keeps the memory scope and order checks.
 
-### Standalone compute probes
+## Exact MSL 3.1
+
+Select `3.1` in the [Cycles build workflow](https://github.com/GOOFY-04/Congeal/actions/runs/52512227208)
+or add `--msl 3.1` to the macOS build command. Pass `--msl 3.1` to
+`tests/cycles_metal.py` or `tests/cycles_orrery.py` with the matching manifest
+and its SHA-256. This selects the macOS 14 guest profile. The schema 2 manifest
+pins `air64-apple-macosx14.0` and the hash of the original 3.1 source request.
+A macOS 13 profile rejects this library.
+
+The first 3.1 run on the same GPU matched the ARM64 CPU control on all
+65,536 RGBA pixels. It used one manifest hit, zero misses, zero version
+fallbacks, 63 compute pipelines and 28 dispatches. The cold Metal process
+took 349.438 s including pipeline creation, with 80.41 ms of timed GPU work.
+The CPU process took 24.937 s. The cold time and the cached 3.0 time above
+measure different startup costs.
+
+## Standalone compute probes
 
 The separate [compute workflow](../.github/workflows/metal3-compute.yml)
 compiles three repository shaders with Xcode and precise MSL 3.0. Extract
