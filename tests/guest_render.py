@@ -171,18 +171,20 @@ class ComputeImports(unittest.TestCase):
             gate = vm.native_gate
             self.assertIsNone(gate.binding_context)
             self.assertEqual(gate.objc_calls, len(MIXED)*98)
-            if retained:
-                self.assertGreater(gate.binding_calls, 540)
-                self.assertGreater(gate.dispatch_calls, 230)
-                self.assertGreater(gate.barrier_calls, 160)
-                self.assertLessEqual(gate.state.inline_calls + gate.state.inline_barriers,
-                                     gate.binding_calls + gate.barrier_calls)
-                self.assertEqual(bool(gate.state.inline_dispatches), gate.inline_data)
-                self.assertEqual(bool(gate.state.inline_barriers), gate.inline_data)
-                self.assertLessEqual(gate.state.inline_dispatches, gate.dispatch_calls)
-                self.assertLessEqual(gate.state.inline_barriers, gate.barrier_calls)
-            else:
-                self.assertEqual((gate.binding_calls, gate.dispatch_calls, gate.barrier_calls), (0, 0, 0))
+            self.assertGreater(gate.binding_calls, 540)
+            self.assertGreater(gate.dispatch_calls, 230)
+            self.assertGreater(gate.barrier_calls, 160)
+            self.assertLessEqual(gate.state.inline_calls + gate.state.inline_barriers,
+                                 gate.binding_calls + gate.barrier_calls)
+            self.assertEqual(bool(gate.state.inline_dispatches), gate.inline_data)
+            self.assertEqual(bool(gate.state.inline_barriers), gate.inline_data)
+            self.assertLessEqual(gate.state.inline_dispatches, gate.dispatch_calls)
+            self.assertLessEqual(gate.state.inline_barriers, gate.barrier_calls)
+            if not retained:
+                self.assertEqual(set(vm.encoder.borrowed[COMMAND]), set(checked.encoder.borrowed[COMMAND]))
+                for token, obj in vm.encoder.borrowed[COMMAND].items():
+                    self.assertIs(obj, vm.objects[token])
+                    self.assertEqual(obj[2], 1)
 
     def test_reused_command_scratch_keeps_the_first_run_immutable(self):
         import ctypes as ct
@@ -225,6 +227,85 @@ class ComputeImports(unittest.TestCase):
                     self.assertEqual(bool(gate.state.inline_dispatches),
                                      gate.inline_data and pointer == 0x1fe8)
             self.assertEqual(*states)
+
+    def test_compute_payloads_survive_reuse_and_batch_rollover(self):
+        import ctypes as ct
+        from native_gate import COMPUTE_OPS
+        data, shared = (BIND_COMPUTE + COMPUTE_OPS.index(op) for op in
+                        ('setBytes:length:atIndex:', 'setThreadgroupMemoryLength:atIndex:'))
+        source = bytes(range(256)) + b'z'
+        for retained in (False, True):
+            vm, state = mixed_fixture(retained=retained)
+            state['data'] = []
+            vm.uc.mem_write(0x1401, source)
+            calls = ((data, 0x1401, 19, 1), (data, 0x1401, 216, 3),
+                     (shared, 768, 2), (data, 0x1401, 256, 4))
+            invoke(vm, (FIRST, SECOND) + calls)
+            invoke(vm, ((data, 0x1401, 256, 4),), 264)
+            # Never widen a final partial copy or keep an address into scratch.
+            invoke(vm, calls + ((data, 0x1401, 257, 5),))
+            vm.uc.mem_write(0x1401, b'!'*len(source))
+            gate = vm.native_gate
+            self.assertEqual(state['buffers'], {})
+            self.assertTrue(state['indirectUnsupportedBindings'])
+            self.assertEqual(len(state['records']), 2+2*len(calls)+264+1)
+            self.assertGreater(gate.threadgroup_lengths, 0)
+            if gate.inline_data:
+                self.assertGreater(gate.compute_bytes, 250)
+            for row in state['records'][2:]:
+                if row.op == 17:
+                    self.assertEqual((row.args[0], row.slot), (768, 2))
+                else:
+                    self.assertEqual(row.op, 13)
+                    self.assertEqual(ct.string_at(row.data, row.length), source[:row.length])
+            for slot, n in ((1, 19), (3, 216), (4, 256), (5, 257)):
+                row = state['computeBindings'][slot]
+                self.assertEqual((row.slot, row.length), (slot, n))
+
+    def test_borrowed_inline_data_is_read_before_guest_rewrites_the_second_half(self):
+        import ctypes as ct
+        from native_gate import COMPUTE_OPS
+        vm, state = mixed_fixture(retained=False)
+        state['data'] = []
+        data = BIND_COMPUTE + COMPUTE_OPS.index('setBytes:length:atIndex:')
+        address = 0x1400
+        vm.uc.mem_write(address, b'a'*216)
+        invoke(vm, ((data, address, 216, 1),))
+        # Arm with an ordinary binding. Issue two sends separated by a
+        # guest store into the second part of the first send's input.
+        code = []
+        def send(*values):
+            code.extend(0xD2800000 | (v << 5) | i for i, v in enumerate((RECEIVER, *values)))
+            code.append(0xD63F02C0)
+        send(BIND_COMPUTE, BUF_A, 0, 3)
+        send(data, address, 216, 1)
+        code.extend((0xD2800008 | ((address+128) << 5), 0xD2800009 | (17 << 5), 0xF9000109))
+        send(data, address, 216, 2)
+        vm.code(2048, *code, 0xD65F0300)
+        vm.uc.reg_write_batch([(X0+22, vm.stubs['_objc_msgSend']), (X0+24, RETURN)])
+        vm.scheduler.run(CODE+2048, RETURN, 60_000_000)
+        a, b = state['records'][-2:]
+        self.assertEqual(ct.string_at(a.data, 216), b'a'*216)
+        self.assertEqual(ct.string_at(b.data, 216), b'a'*128 + (17).to_bytes(8, 'little') + b'a'*80)
+        if vm.native_gate.inline_data:
+            self.assertGreaterEqual(vm.native_gate.compute_bytes, 2)
+
+    def test_compute_inline_bytes_invalidate_offsets_and_preserve_error_boundary(self):
+        from native_gate import COMPUTE_OPS
+        data = BIND_COMPUTE + COMPUTE_OPS.index('setBytes:length:atIndex:')
+        shared = BIND_COMPUTE + COMPUTE_OPS.index('setThreadgroupMemoryLength:atIndex:')
+        for bad, message in (((UPDATE_COMPUTE, 8, 1), 'compute buffer offset'),
+                             ((data, GRID, 0, 1), 'inline compute data'),
+                             ((data, GRID, 16, 31), 'inline compute data'),
+                             ((shared, 16, 31), 'threadgroup memory slot')):
+            vm, state = mixed_fixture(retained=False)
+            state['data'] = []
+            invoke(vm, (FIRST, (data, GRID, 24, 1), (shared, 128, 2)))
+            with self.assertRaisesRegex(ValueError, message):
+                invoke(vm, (SECOND, FIRST, (data, GRID, 24, 1), bad, FIRST))
+            self.assertEqual([r.op for r in state['records']], [12, 13, 17, 12, 12, 13])
+            self.assertNotIn((12, 1), state['buffers'])
+            self.assertEqual(state['computeBindings'][1].op, 13)
 
     def test_mixed_compute_stops_exactly_at_invalid_call(self):
         for bad, msg in (((INDIRECT_GRID, BUF_A, 2, LANES), 'invalid indirect compute'),
@@ -449,6 +530,55 @@ class ComputeImports(unittest.TestCase):
                 self.assertEqual(vm.native_gate.bindings.pending_count, 0)
                 self.assertFalse(vm.objects[BUF_A].slot.pending)
 
+    def test_borrowed_new_binding_flushes_before_final_release_and_address_reuse(self):
+        for native in (False, True):
+            vm, state = compute_fixture(native, retained=False)
+            vm.abi.functions = set()
+            vm.metal_labels, vm.pipeline = {}, None
+            vm.objc.drop_refs = lambda p: None  # no associated objects in the fixture
+            old = vm.objects[BUF_A]
+            vm.metal_abi.release_buffer = lambda ptr: vm.metal_abi.buffers.pop(ptr)
+            invoke(vm, (FIRST, SECOND))
+            vm.encoder._cancel(COMMAND)
+            state = dict(state, records=[], buffers={}, computeBindings={})
+            state.pop('_bindingEpoch', None)
+            vm.objects[COMMAND][1] = state
+            vm.encoder.active[COMMAND] = set()
+            vm.encoder.borrowed[COMMAND] = {}
+            bind_and_release(vm, (SECOND, FIRST))
+            self.assertEqual(len(state['records']), 2)
+            self.assertNotIn(BUF_A, vm.objects)
+            self.assertIs(vm.encoder.borrowed[COMMAND][BUF_A], old)
+            self.assertEqual(vm.objects[BUF_B][2], 1)
+            if native:
+                self.assertEqual(vm.native_gate.reused_bindings, 1)
+                self.assertEqual(vm.native_gate.bindings.pending_count, 0)
+                self.assertIsNone(old.slot)
+            vm.alloc = lambda n: BUF_A
+            vm.obj('MTLBuffer', dict(device=1, length=4096))
+            self.assertIsNot(vm.encoder.borrowed[COMMAND][BUF_A], vm.objects[BUF_A])
+            vm.encoder._cancel(COMMAND)
+            self.assertEqual(vm.objects[BUF_A][2], 1)
+
+    def test_borrowed_compute_rejects_mismatched_command_policy_and_device(self):
+        vm, state = compute_fixture(retained=False)
+        state['retainedReferences'] = 1
+        invoke(vm, (SECOND,), 12)
+        self.assertEqual(vm.native_gate.binding_calls, 0)
+        state['retainedReferences'] = 0
+        invoke(vm, (FIRST,), 6)
+        self.assertGreater(vm.native_gate.binding_calls, 0)
+        other = dict(state, device=2, records=[], buffers={}, computeBindings={})
+        other.pop('_bindingEpoch')
+        vm.objects[COMMAND][1] = other
+        vm.encoder.active[COMMAND] = set()
+        vm.encoder.borrowed[COMMAND] = {}
+        vm.objects[BUF_B][1]['device'] = 2
+        with self.assertRaisesRegex(ValueError, 'cross-device compute binding'):
+            invoke(vm, (SECOND, FIRST))
+        self.assertEqual(vm.encoder.active[COMMAND], {BUF_B})
+        self.assertEqual(vm.objects[BUF_A][2], 1)
+
     def test_previously_checked_token_cannot_cross_devices(self):
         vm, old = compute_fixture()
         invoke(vm, (FIRST,))
@@ -504,7 +634,11 @@ class ComputeImports(unittest.TestCase):
             invoke(vm, (call,), 37, 16)
             self.assertEqual(len(state['records']), 37)
             self.assertEqual(vm.objects[BUF_A][2], 2 if retained else 1)
-            self.assertEqual(vm.native_gate.binding_calls, 0)
+            if retained:
+                self.assertEqual(vm.native_gate.binding_calls, 0)
+            else:
+                self.assertGreater(vm.native_gate.binding_calls, 0)
+                self.assertIs(vm.encoder.borrowed[COMMAND][BUF_A], vm.objects[BUF_A])
 
     def test_binding_run_obeys_record_limit(self):
         from metal_abi import Record

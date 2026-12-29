@@ -423,3 +423,18 @@ foreach ($size in '0.5b', '1.5b') {
   }
 }
 ```
+
+## Batching compute encoder messages
+
+The ARM64 guest uses command buffers with unretained references. The [native import bridge](../pebble-lab/darwin/native_gate.py) can batch their checked compute messages while retaining the original lifetime rules. A potentially final release drains pending identity checks before the object disappears. Submission still rejects a dead object or a different object at the same guest address. Render batches still require retained references.
+
+The bridge copies up to 256 bytes per inline compute parameter at send time. It validates both chunks before publishing the record and removes any previous buffer offset binding in that slot. Larger inputs and failed checks take the ordinary message path. Threadgroup memory lengths use a separate checked record. The [ARM64 tests](../tests/guest_render.py) reuse guest storage inside one translated loop, exceed a batch's payload capacity, replace inline values, and exercise final releases, invalid slots and cross-device resources.
+
+Add `--require-batching` to the placement commands above with the vector engine. In a repeat with synchronization validation and the same RTX 4060 Laptop, the pinned kernel sequence, dispatch counts and probability files remained unchanged. The following counters are from the local-memory benchmark runs including warmup. Inline parameter and threadgroup counts are subsets of bindings.
+
+| Qwen2.5 | Batched dispatches / total | Batched bindings | Inline parameters | Threadgroup lengths | Batched barriers |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.5B | 29,283 / 29,468 | 138,375 | 29,467 | 15,369 | 20,351 |
+| 1.5B | 34,127 / 34,344 | 161,271 | 34,343 | 17,913 | 23,743 |
+
+These counts describe Objective-C messages. The guest still issues the same Metal commands and the backend executes the same kernel launches.

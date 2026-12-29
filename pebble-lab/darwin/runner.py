@@ -197,6 +197,8 @@ def counters(vm):
         batchedComputeBindings=vm.native_gate.binding_calls if vm.native_gate else 0,
         batchedComputeDispatches=vm.native_gate.dispatch_calls if vm.native_gate else 0,
         batchedComputeBarriers=vm.native_gate.barrier_calls if vm.native_gate else 0,
+        batchedComputeBytesCalls=vm.native_gate.compute_bytes if vm.native_gate else 0,
+        batchedThreadgroupLengths=vm.native_gate.threadgroup_lengths if vm.native_gate else 0,
         **host_counters(vm), **submission_times(enc),
         queryMPS=vm.events['MPSSupportsMTLDevice'],
         computeEncoders=sum(vm.events['msg.' + name] for name in (

@@ -38,6 +38,15 @@ def measure(args, policy, test):
               'expected a complete device-local mapping and restore')
     stats = dict(elapsedSeconds=report['elapsedSeconds'], guestGpuSeconds=p['gpuNanoseconds']/1e9,
                  localSharedPeak=size, restoreBytes=restored, dispatches=p['dispatches'])
+    if args.require_batching:
+        batched = {key: p.get(key, 0) for key in ('batchedComputeDispatches', 'batchedComputeBindings',
+                                                 'batchedComputeBarriers', 'batchedComputeBytesCalls',
+                                                 'batchedThreadgroupLengths')}
+        check(p['unretainedCommandBuffers'] > 0 and all(v > 0 for v in batched.values())
+              and batched['batchedComputeDispatches'] <= p['dispatches']
+              and batched['batchedComputeBytesCalls'] + batched['batchedThreadgroupLengths']
+              <= batched['batchedComputeBindings'], 'incomplete compute batching')
+        stats.update(batched)
     if test is bench:
         stats.update(bench.results(log, mode, p['device'], model))
     else:
@@ -53,6 +62,7 @@ def main():
     parser.add_argument('--gpu', required=True)
     parser.add_argument('--first', choices=POLICIES, default='cached')
     parser.add_argument('--verify-only', action='store_true')
+    parser.add_argument('--require-batching', action='store_true', help='check optional vector engine fast paths')
     args = parser.parse_args()
     check(args.model.name in (bench.QWEN15, 'qwen2.5-0.5b-instruct-q4_k_m.gguf'), 'expected Qwen')
     if not args.verify_only:

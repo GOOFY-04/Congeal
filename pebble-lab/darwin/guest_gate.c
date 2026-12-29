@@ -40,12 +40,13 @@ typedef struct {
     int (*store)(void *, uint64_t, const void *, uint64_t);
 } Ownership;
 
-// A run is armed after an ordinary checked send on a live, retained Metal
+// A run is armed after an ordinary checked send on a live, host-owned Metal
 // encoder. Selector addresses are frozen by the Objective-C registry. Unseen
 // selectors, new resources and any uncertain arguments return to the VM.
 enum { MAX_BINDINGS = 256, SLOTS = 31, MAX_BARRIER = 32 };
 enum {
     BUFFER, OFFSET, PIPELINE, TEXTURE, SAMPLER, GROUPS, THREADS, INDIRECT, BARRIER, SCOPE,
+    COMPUTE_BYTES, THREADGROUP_MEMORY,
     VERTEX_BUFFER, FRAGMENT_BUFFER, OBJECT_BUFFER, MESH_BUFFER,
     VERTEX_TEXTURE, FRAGMENT_TEXTURE, VERTEX_SAMPLER, FRAGMENT_SAMPLER,
     OBJECT_TEXTURE, MESH_TEXTURE, OBJECT_SAMPLER, MESH_SAMPLER,
@@ -131,7 +132,7 @@ typedef struct {
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
 _Static_assert(OPS <= 256, "binding code overflow");
-_Static_assert(sizeof(BindingRun) == 85104, "binding run ABI mismatch");
+_Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
@@ -352,12 +353,12 @@ static void binding_record(BindingRecord *r, unsigned op, uint64_t a, uint64_t b
                            uint64_t c, const uint64_t *grid)
 {
     // Object and mesh bindings on a vertex pipeline affect state only.
-    static const uint32_t codes[OPS] = {12, 14, 11, 15, 16, 19, 18, 20, 21, 21,
+    static const uint32_t codes[OPS] = {12, 14, 11, 15, 16, 19, 18, 20, 21, 21, 13, 17,
                                         23, 28, 0, 0, 26, 31, 27, 32, 0, 0, 0, 0,
                                         22, 43, 51, 35, 36, 52, 54, 54, 24, 29, 38};
     memset(r, 0, sizeof(*r));
     r->op = codes[op];
-    if (op == VERTEX_BYTES || op == FRAGMENT_BYTES) {
+    if (op == COMPUTE_BYTES || op == VERTEX_BYTES || op == FRAGMENT_BYTES) {
         r->slot = (uint32_t)c;
         r->length = b;  // The data pointer is fixed up after the copy
     } else if (op == INDEXED_DRAW) {
@@ -371,7 +372,7 @@ static void binding_record(BindingRecord *r, unsigned op, uint64_t a, uint64_t b
     } else if (op == BUFFER || (op >= VERTEX_BUFFER && op <= MESH_BUFFER)) {
         r->slot = (uint32_t)c;
         r->args[0] = b;
-    } else if (op == OFFSET) {
+    } else if (op == OFFSET || op == THREADGROUP_MEMORY) {
         r->slot = (uint32_t)b;
         r->args[0] = a;
     } else if (op == TEXTURE || op == SAMPLER || (op >= VERTEX_TEXTURE && op <= MESH_SAMPLER)) {
@@ -464,7 +465,7 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     while (op < end && args[1] != run->selectors[op])
         ++op;
     if (op == end || (access && op < VERTEX_BYTES &&
-                      op != GROUPS && op != THREADS && op != INDIRECT && op != BARRIER))
+                      op != GROUPS && op != THREADS && op != INDIRECT && op != BARRIER && op != COMPUTE_BYTES))
         return 0;
     if (op >= VERTEX_BUFFERS)
         return append_range(uc, gate, args, op, access);
@@ -473,12 +474,28 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     if (run->pending_count >= MAX_BINDINGS)
         return 0;
     switch (op) {
+    case COMPUTE_BYTES:
     case VERTEX_BYTES:
-    case FRAGMENT_BYTES:
-        if (!access || !a || !b || b > 128 || c >= SLOTS ||
-            !access(uc, a, run->payload + run->byte_count / 8, 0x10000u + (uint32_t)b, 0))
+    case FRAGMENT_BYTES: {
+        // Copy now. The guest may immediately reuse its parameter storage.
+        // Each call to the translation engine accepts at most 128 bytes.
+        // Do not publish the offset, slot or record on a partial read.
+        if (!access || !a || !b || b > (op == COMPUTE_BYTES ? 256u : 128u) || c >= SLOTS ||
+            a > UINT64_MAX - (b - 1) || b > sizeof(run->payload) - run->byte_count)
             return 0;
+        uint64_t *dst = run->payload + run->byte_count / 8;
+        uint32_t n = b > 128 ? 128 : (uint32_t)b;
+        if (!access(uc, a, dst, 0x10000u + n, 0) ||
+            (b > n && !access(uc, a + n, dst + 16, 0x10000u + (uint32_t)b - n, 0)))
+            return 0;
+        if (op == COMPUTE_BYTES)
+            run->valid_slots &= ~(1u << c);
         run->byte_count += ((uint32_t)b + 7) & ~7u;
+        break;
+    }
+    case THREADGROUP_MEMORY:
+        if (b >= SLOTS)
+            return 0;
         break;
     case INDEXED_DRAW:
         if (!access)
@@ -591,7 +608,7 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     binding_record(run->records + run->used, op, a, b, c, grid);
     ++run->used;
     if (access) {
-        if (run->render)
+        if (run->render || op == COMPUTE_BYTES)
             ++gate->inline_calls;
         else if (op == BARRIER)
             ++gate->inline_barriers;

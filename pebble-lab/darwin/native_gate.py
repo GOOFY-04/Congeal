@@ -71,7 +71,8 @@ COMPUTE_OPS = ('setBuffer:offset:atIndex:', 'setBufferOffset:atIndex:', 'setComp
                'setTexture:atIndex:', 'setSamplerState:atIndex:', 'dispatchThreadgroups:threadsPerThreadgroup:',
                'dispatchThreads:threadsPerThreadgroup:',
                'dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:',
-               'memoryBarrierWithResources:count:', 'memoryBarrierWithScope:')
+               'memoryBarrierWithResources:count:', 'memoryBarrierWithScope:',
+               'setBytes:length:atIndex:', 'setThreadgroupMemoryLength:atIndex:')
 RENDER_OPS = ('setVertexBuffer:offset:atIndex:', 'setFragmentBuffer:offset:atIndex:',
               'setObjectBuffer:offset:atIndex:', 'setMeshBuffer:offset:atIndex:',
               'setVertexTexture:atIndex:', 'setFragmentTexture:atIndex:',
@@ -92,6 +93,7 @@ ENCODER_EVENTS = tuple('msg.'+name for name in ENCODER_OPS)
 RECENT_MESSAGES = tuple('msg '+name+' ' for name in ENCODER_OPS)
 ENCODER_INDEX = {name: i for i, name in enumerate(ENCODER_OPS)}
 BUFFER, OFFSET, PIPELINE, TEXTURE, SAMPLER, GROUPS, THREADS, INDIRECT, BARRIER, SCOPE = range(10)
+COMPUTE_BYTES, THREADGROUP_MEMORY = range(10, 12)
 
 
 @lru_cache(maxsize=256)
@@ -248,7 +250,7 @@ class NativeGate:
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
                 and ct.sizeof(Gate) == 408 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208
-                and ct.sizeof(BindingRun) == 85104,
+                and ct.sizeof(BindingRun) == 85120,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
@@ -271,7 +273,7 @@ class NativeGate:
         self.texture = TextureRun()
         self.texture_calls = self.texture_names = 0
         self.binding_context = self.slot_owner = None
-        self.reused_bindings = 0
+        self.reused_bindings = self.compute_bytes = self.threadgroup_lengths = 0
         self.binding_epoch = self.binding_calls = self.dispatch_calls = self.barrier_calls = 0
         self.services = {}
         self.handlers = {}
@@ -498,17 +500,22 @@ class NativeGate:
         self._messages(state, op, count)
 
     def capture_encoder(self, cmd, state, op, token=0, slot=0, *, render=False, resources=()):
-        """Learn only from a checked send on a retained, host-owned encoder."""
+        """Learn only from a checked send on a host-owned encoder."""
         index, code = self.message_index, ENCODER_INDEX.get(op)
         if (index is None or code is None or self.ownership is None or
-                render != (code >= len(COMPUTE_OPS)) or not state.get('retainedReferences')):
+                render != (code >= len(COMPUTE_OPS))):
             return
         vm, args, run = self.vm, self.state.args, self.bindings
         receiver, selector = args[:2]
         kind = 'MTLRenderCommandEncoder' if render else 'MTLComputeCommandEncoder'
         # A registered guest class could implement just one of the selectors
         # we are about to combine. In that case resolve *every* send normally.
-        if (cmd in vm.encoder.borrowed or vm.callbacks.deallocators or not vm.objc.registered
+        # Borrowed compute commands register the checked identity through
+        # _hold without acquiring a reference. A potential last release
+        # flushes the run first. Commit checks the identity before use.
+        borrowed = cmd in vm.encoder.borrowed
+        if ((borrowed and render) or state.get('retainedReferences') != int(not borrowed)
+                or vm.callbacks.deallocators or not vm.objc.registered
                 or receiver != state['encoder'] or receiver in vm.objc.records
                 or kind in vm.objc.classes
                 or vm.objc._selector_names.get(selector) != op):
@@ -569,7 +576,7 @@ class NativeGate:
                 obj = vm.objects[token]
                 require(type(obj) is NativeResource and obj.slot is not None and obj.slot.pending
                         and obj.slot.binding_epoch == run.epoch and obj.data['device'] == state['device'],
-                        'stale retained binding')
+                        'stale encoder binding')
                 obj.slot.pending = 0
                 vm.encoder._hold(cmd, token)
             self.reused_bindings += len(pending)
@@ -579,12 +586,12 @@ class NativeGate:
         rows = list((Record * count).from_buffer_copy(run.records))
         codes = bytes(run.messages)[:sends]
         tokens = run.tokens[:count]
+        payload = None
+        if size:
+            payload = (ct.c_ubyte * size).from_buffer_copy(run.payload)
+            state['data'].append(payload)
         if run.render:
             selectors, events, indexed, inline_bytes, ranges = _render_layout(codes)
-            payload = None
-            if size:
-                payload = (ct.c_ubyte * size).from_buffer_copy(run.payload)
-                state['data'].append(payload)
             # Range messages expand to scalar rows but remain one event.
             row_ops = bytes(run.codes)[:count]
             row_selectors = selectors if row_ops == codes else _binding_layout(row_ops)[0]
@@ -597,7 +604,9 @@ class NativeGate:
             self.render_states += states
         else:
             selectors, events, dispatches, barriers = _binding_layout(codes)
-            self._compute_records(state, rows, codes, tokens)
+            self._compute_records(state, rows, codes, tokens, payload)
+            self.compute_bytes += codes.count(COMPUTE_BYTES)
+            self.threadgroup_lengths += codes.count(THREADGROUP_MEMORY)
             self.dispatch_calls += dispatches
             self.barrier_calls += barriers
             self.binding_calls += count - dispatches - barriers
@@ -613,11 +622,12 @@ class NativeGate:
             suffix = hex(state['encoder'])
             vm.recent.extend([RECENT_MESSAGES[c] + suffix for c in codes[-vm.recent.maxlen:]])
 
-    def _compute_records(self, state, rows, codes, tokens):
+    def _compute_records(self, state, rows, codes, tokens, payload):
         from metal_abi import Record
         vm = self.vm
         buffers = vm.metal_abi.buffers
         slots, bindings = state['buffers'], state['computeBindings']
+        offset = 0
         # Offsets update the slot's effective Buffer binding, never its
         # earlier command, which must keep the original offset.
         for record, code, token in zip(rows, codes, tokens):
@@ -625,6 +635,13 @@ class NativeGate:
                 record.a = buffers[token]['handle']
                 slots[12, record.slot] = token
                 bindings[record.slot] = record
+            elif code == COMPUTE_BYTES:
+                record.data = ct.addressof(payload) + offset
+                offset += (record.length + 7) & -8
+                slots.pop((12, record.slot), None)
+                bindings[record.slot] = record
+            elif code == THREADGROUP_MEMORY:
+                state['indirectUnsupportedBindings'] = True
             elif code == OFFSET:
                 binding = Record(12, record.slot, buffers[token]['handle'])
                 binding.args[0] = record.args[0]
