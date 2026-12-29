@@ -249,7 +249,7 @@ def scheduler_args(flags, workers, shared, native):
     args = ['--native-imports'] if native else []
     if shared:
         check(workers > 1 and native, 'shared-unavailable')
-        check('--guest-jit' not in flags and '--reserve-gib' not in flags, 'shared-profile')
+        check('--guest-jit' not in flags, 'shared-profile')
         args.append('--shared-workers')
     if workers > 1:
         args += ['--parallel-workers', str(workers)]
@@ -260,8 +260,29 @@ def scheduler_args(flags, workers, shared, native):
 
 def scheduler_stats(data):
     stats = data.get('parallel', {})
-    return {key: stats.get(key, 0) for key in ('maxConcurrentEngines', 'sharedSlices',
-                                              'sharedFallbacks', 'committedSlices')}
+    return {key: stats.get(key, 0) for key in
+            ('maxConcurrentEngines', 'sharedSlices', 'sharedFallbacks', 'committedSlices',
+             'replayedSlices', 'mappedRounds', 'mappedHeapRounds', 'peakHeapMappings',
+             'nativeRounds', 'sparseTouches', 'overlapSeconds')}
+
+
+def average_fps(data):
+    """Use only measured intervals between presentations. Exclude startup."""
+    n, duration = data.get('presents', 0), data.get('presentationSeconds', 0)
+    return round((n-1)/duration, 2) if n >= 3 and duration >= .2 else None
+
+
+class LiveRate:
+    """One rolling, bounded sample per progress tick. Never count app loading."""
+
+    def __init__(self):
+        self.last = None
+
+    def sample(self, frames, now):
+        before, self.last = self.last, (frames, now)
+        if before and frames >= before[0] > 0 and now-before[1] >= .25:
+            return round((frames-before[0])/(now-before[1]), 2)
+        return None
 
 
 def execute(opts, metadata):
@@ -287,7 +308,7 @@ def execute(opts, metadata):
     args += scheduler_args(flags, opts.workers, opts.shared_workers, native)
     if opts.shared_workers:
         runner.load_engine(opts.engine)
-        check(shared_engine_available(), 'shared-unavailable')
+        check(shared_engine_available(sparse='--reserve-gib' in flags), 'shared-unavailable')
     # Peek at the private parent pipe without starting a blocking CRT read.
     # The launcher owns this input and the guest receives no stdin.
     if opts.control:
@@ -299,12 +320,16 @@ def execute(opts, metadata):
                          ct.POINTER(ct.c_uint32), ct.c_void_p]
         peek.restype = ct.c_int
 
+    rate = LiveRate()
+
     def progress(data):
         if opts.control:
             pending = ct.c_uint32()
             if not peek(handle, None, 0, None, ct.byref(pending), None) or pending.value:
                 return False
-        emit('progress', **data)
+        stats = scheduler_stats(data)
+        data = {k: v for k, v in data.items() if k not in ('parallel', 'presentationSeconds')}
+        emit('progress', **data, **stats, fps=rate.sample(data['frames'], time.monotonic()))
         return True
 
     emit('starting', profile=profile, report=str(report))
@@ -319,7 +344,10 @@ def execute(opts, metadata):
     summary['frames'] = max(summary['presents'], first.get('viewCapture', {}).get('frames', 0))
     summary['swapchain'] = first.get('swapchain', {}).get('frames', 0)
     emit('finished', **summary, **scheduler_stats(first), status=data.get('status', 'unknown'), exitCode=code,
-         reason=stop_reason(data), report=str(report))
+         fps=average_fps(first), reason=stop_reason(data), report=str(report),
+         elapsedSeconds=data.get('elapsedSeconds', 0), gpuNanoseconds=first.get('gpuNanoseconds', 0),
+         presentationSeconds=first.get('presentationSeconds', 0), guestThreads=first.get('guestThreads', 0),
+         versionFallbacks=first.get('versionFallbacks', 0), pipelineFailures=first.get('pipelineFailures', 0))
     return code
 
 

@@ -12,7 +12,11 @@ The desktop preview launches trusted macOS ARM64 applications on Windows x64. A 
 4. Select **Launch**. Initial translation and shader compilation can take minutes. Before the first draw or dispatch, the status line shows guest threads, mapped memory, shader libraries and pipeline creations. It switches to frames, draws and compute dispatches as GPU work completes. Guest threads can run cooperatively even on a machine with many cores.
 5. Close the guest window or select **Stop** to interrupt at a runtime checkpoint. A force stop becomes available after eight seconds. An interrupted application can lose unsaved work. A forced stop may leave no report.
 
-**View report** opens the local JSON in a read-only viewer. A blocked guest is distinct from a closed window, a frame limit and a successful guest exit. The launcher is for interactive previews. It does not automatically save or export guest files. Use the [CLI](Launcher.md) for explicit save handling, custom arguments, model inputs, headless output and longer runs.
+**View report** starts on **Shareable summary** for a completed run. Choose **Select summary**, then press Ctrl+C. The summary includes only recognized profile, scheduler and result codes and numeric counters. It excludes guest output, app identifiers, device names, files and paths. The **Full report** tab opens the original local JSON on demand. It can contain private data. Neither tab uploads anything.
+
+The live FPS estimate uses consecutive progress updates after the first frame. It clears after three seconds without an update. The final average divides completed intervals by the time from first to last presentation across views, excluding startup. It requires three frames over at least 0.2 seconds. Use longer runs for comparisons.
+
+A blocked guest is distinct from a closed window, a frame limit and a successful guest exit. The launcher is for interactive previews. It does not automatically save or export guest files. Use the [CLI](Launcher.md) for explicit save handling, custom arguments, model inputs, headless output and longer runs.
 
 ## Profiles
 
@@ -36,8 +40,7 @@ Leave **Cooperative** selected for a first launch. The two- and four-worker opti
 Isolated workers use private snapshots. Shared workers support CPU tasks such as Blender
 Cycles or llama.cpp and some Unity IL2CPP builds with [idle Metal buffers](ARM64-Parallel.md#idle-metal-buffers).
 They require the updated vector engine and native imports. The launcher checks
-availability before launch. Unity Mono uses guest JIT and Unreal uses sparse reservations, so those
-profiles support cooperative or isolated workers only.
+availability before launch. Unreal requires the additional [sparse memory extension](ARM64-Parallel.md#sparse-guest-memory) for shared scheduling. Unity Mono uses guest JIT, so its profile supports cooperative or isolated workers only.
 
 For profiles with a fixed guest CPU count, this selection changes the host workers only.
 For other profiles, explicitly choosing more workers also exposes that many CPUs to the guest.

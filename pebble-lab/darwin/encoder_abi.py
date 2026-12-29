@@ -147,6 +147,7 @@ class EncoderABI:
         self.frame = None
         self.last_view = 0
         self.presented = 0
+        self.first_present_time = self.latest_present_time = None
         self.unwritten_drawables = 0
         self.parallel_passes = self.parallel_children = self.max_parallel_children = 0
         self.depth_snapshots = 0
@@ -1741,7 +1742,9 @@ class EncoderABI:
             require(raw is None and frame.get('swapchain'), 'unpresented drawable')
         self.frame, self.last, self.last_view = raw, frame, view
         self.presented += 1
-        self.last_present_times[view] = time.monotonic()
+        now = self.latest_present_time = self.last_present_times[view] = time.monotonic()
+        if self.presented == 1:
+            self.first_present_time = now
         frame['status'] = 4
         vm.trace.append('CAMetalDrawable presented %dx%d' % (frame['width'], frame['height']))
         if self.on_present:

@@ -219,7 +219,7 @@ class Desktop(unittest.TestCase):
                 self.assertEqual(parsed.parallel_workers, workers)
                 self.assertEqual(parsed.guest_cpus, 2 if fixed else workers)
                 self.assertFalse(parsed.shared_workers)
-            if name in ('unreal', 'unity-mono'):
+            if name == 'unity-mono':
                 with self.assertRaisesRegex(ValueError, 'shared-profile'):
                     desk.scheduler_args(flags, 4, True, native=True)
             else:
@@ -240,7 +240,28 @@ class Desktop(unittest.TestCase):
     def test_worker_results_do_not_claim_parallelism_from_thread_count(self):
         self.assertFalse(any(desk.scheduler_stats({'guestThreads': 21}).values()))
         data = dict(maxConcurrentEngines=3, sharedSlices=11, sharedFallbacks=2, committedSlices=13)
-        self.assertEqual(desk.scheduler_stats(dict(parallel=dict(data, workers=4, skipped={}))), data)
+        stats = desk.scheduler_stats(dict(parallel=dict(data, workers=4, skipped={}, nativeRounds=7,
+                                                       mappedHeapRounds=2, overlapSeconds=.5, sparseTouches=5)))
+        self.assertEqual({k: stats[k] for k in data}, data)
+        self.assertNotIn('skipped', stats)
+        self.assertEqual((stats['nativeRounds'], stats['mappedHeapRounds'], stats['overlapSeconds'],
+                          stats['sparseTouches']), (7, 2, .5, 5))
+
+    def test_rates_exclude_startup_and_missing_frames(self):
+        import runner
+        from types import SimpleNamespace
+        enc = SimpleNamespace(presented=1, first_present_time=130.5, latest_present_time=130.5)
+        self.assertEqual(runner.presentation_stats(enc), {})
+        for data in ({}, {'frames': 30, 'elapsedSeconds': 3}, {'presents': 2, 'presentationSeconds': 2},
+                     {'presents': 10, 'presentationSeconds': .05}):
+            self.assertIsNone(desk.average_fps(data))
+        enc.presented, enc.latest_present_time = 61, 132.5
+        self.assertEqual(desk.average_fps(dict(presents=61, **runner.presentation_stats(enc))), 30)
+        rate = desk.LiveRate()
+        for count, now, expected in [(0, 120, None), (0, 130, None), (10, 131, None),
+                                     (70, 133, 30), (70, 134, 0), (70, 134.1, None),
+                                     (0, 136, None), (1, 137, None), (4, 138.5, 2)]:
+            self.assertEqual(rate.sample(count, now), expected)
 
     def test_zip_is_never_an_execution_argument(self):
         app = self.root/'game.zip'

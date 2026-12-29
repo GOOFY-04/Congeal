@@ -125,6 +125,15 @@ def submission_times(enc):
                 commitNanoseconds=enc.commit_ns, waitNanoseconds=enc.wait_ns)
 
 
+def presentation_stats(enc):
+    """Elapsed time between completed drawable presentations, across views."""
+    first = getattr(enc, 'first_present_time', None)
+    last = getattr(enc, 'latest_present_time', None)
+    if enc.presented < 2 or first is None or last is None or last <= first:
+        return {}
+    return dict(presentationSeconds=round(last-first, 9))
+
+
 def counters(vm):
     enc, metal, system = vm.encoder, vm.metal_abi, vm.extension
     versions = {}
@@ -240,7 +249,7 @@ def counters(vm):
         unretainedCommandBuffers=enc.queues.unretained,
         metalFences=enc.fence_count, fenceUpdates=enc.fence_updates, fenceWaits=enc.fence_waits,
         liveFences=len(enc.fences),
-        draws=enc.completed_draws, presents=enc.presented,
+        draws=enc.completed_draws, presents=enc.presented, **presentation_stats(enc),
         **(dict(unwrittenDrawables=enc.unwritten_drawables) if getattr(enc, 'unwritten_drawables', 0) else {}),
         liveDrawableViews=len(enc.drawables), liveTextures=len(metal.textures),
         textureViews=metal.texture_views_created, peakTextureViews=metal.peak_texture_views,
@@ -734,7 +743,10 @@ class Launcher:
                         metal, pipelines = vm.metal_abi, vm.pipeline
                         loaded = metal.file_libraries + metal.data_libraries
                         loaded += sum(bool(x['accepted']) for x in vm.compilations)
+                        workers = getattr(system.threads, 'parallel', None)
                         if not self.on_progress(dict(threads=live, frames=enc.presented,
+                                                     parallel=workers.report() if workers else {},
+                                                     **presentation_stats(enc),
                                                      draws=enc.completed_draws, dispatches=enc.completed_dispatches,
                                                      mappedMiB=system.map_live >> 20, libraries=loaded,
                                                      pipelines=pipelines.render_creates + pipelines.compute_count)):

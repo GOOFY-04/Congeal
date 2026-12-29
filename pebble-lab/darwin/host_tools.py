@@ -48,9 +48,11 @@ def helper_status(name):
     return 'build-on-demand' if shutil.which('gcc.exe') else 'gcc-missing'
 
 
-def shared_engine_available():
+def shared_engine_available(*, sparse=False):
     """Check the selected engine for the shared ARM64 worker ABI."""
     from unicorn.unicorn_py3.unicorn import uclib
+    if sparse and not (hasattr(uclib, 'congeal_touch_v1') and hasattr(uclib, 'congeal_sync_v2')):
+        return False
     return all(hasattr(uclib, f'congeal_{name}_v1') for name in (
         'worker', 'group', 'sync', 'generation', 'imports', 'slice', 'yield', 'import_data'))
 
@@ -91,6 +93,8 @@ def probe(cpu, backend, cxx, gpu):
     result['optional']['sharedWorkers'] = bool(
         result['cpu']['ready'] and result['optional']['nativeImports'] in ('cached', 'build-on-demand')
         and shared_engine_available())
+    result['optional']['sparseWorkers'] = bool(
+        result['optional']['sharedWorkers'] and shared_engine_available(sparse=True))
     result['ready'] = (host['windowsX64'] and host['pythonSupported'] and result['cpu']['ready']
                        and result['vulkan']['ready'] and result['timedSlices'] in ('cached', 'build-on-demand'))
     return result
