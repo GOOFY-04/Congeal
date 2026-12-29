@@ -149,6 +149,7 @@ class EncoderABI:
         self.presented = 0
         self.unwritten_drawables = 0
         self.parallel_passes = self.parallel_children = self.max_parallel_children = 0
+        self.depth_snapshots = 0
         self.last_present_times = {}
         self.submissions=0
         self.vulkan_submissions=0
@@ -589,6 +590,8 @@ class EncoderABI:
         # Complete validation first. A failed descriptor must not leave prefix
         # records or retained resources on a reusable command buffer.
         state['visibilityBuffer'] = visibility
+        state['depthSource'] = z if z and depth['loadAction'] == 1 else 0
+        state['boundDepth'] = False
         for ptr in [*targets, z, visibility, *outputs, *(pair[1] for pair in deferred.values())]:
             if ptr:
                 self._hold(cmd, ptr)
@@ -641,6 +644,54 @@ class EncoderABI:
         state['encoder'] = self.make_encoder(PARALLEL if parallel else ENC, cmd)
         return state['encoder']
 
+    def _snapshot_depth(self, cmd, state):
+        """Sample loaded, read-only depth without a Vulkan attachment feedback loop."""
+        source = state.get('depthSource', 0)
+        if not source or not state['boundDepth']:
+            return
+        vm, gpu = self.vm, self.vm.metal_abi
+        info = vm.handle(source, 'MTLTexture')
+        if (info['pixelFormat'] not in (250, 252, 260) or info.get('textureType', 2) != 2
+                or info.get('sampleCount', 1) != 1 or info.get('mipmapLevelCount', 1) != 1
+                or not info.get('usage', 0) & 1):
+            return
+        # Read every state transition, including batched and parallel children.
+        # Reject a writable pass. A snapshot of its initial depth would be stale.
+        start = state['storePrefix']
+        records = state['records']
+        native = gpu.textures[source]
+        reads = []
+        writes = False
+        for r in records[start:]:
+            if r.op == 65:
+                writes = False
+            elif r.op in (43, 55):
+                writes = bool(r.args[1])
+            elif r.op in (37, 38, 45, 46) and writes:
+                return
+            elif r.op in (26, 31) and r.a == native:
+                reads.append(r)
+        if not reads:
+            return
+        require(len(records) + 3 < 65536, 'too many depth copy records')
+        # This private copy is part of the same command buffer, after any
+        # earlier producers. Keep the guest descriptor and test target intact.
+        desc = vm.obj('MTLTextureDescriptor', dict(info, usage=1, storageMode=2))
+        try:
+            copy = gpu._texture(state['device'], desc)
+        finally:
+            vm.ref(desc, -1)
+        self.active[cmd].add(copy)
+        scratch = gpu.textures[copy]
+        transfer = Record(op=7, a=native, b=scratch)
+        transfer.args[10:12] = info['width'], info['height']
+        if type(records) is DrawCommands:
+            state['records'] = records = list(records)
+        records[start:start] = [Record(op=1), transfer, Record(op=4)]
+        for row in reads:
+            row.a = scratch
+        self.depth_snapshots += 1
+
     def _parallel(self, cmd, state, op, args):
         """Build one pass. Child command order is independent of finish order."""
         children, active = state['parallelChildren'], state['openChildren']
@@ -648,7 +699,7 @@ class EncoderABI:
             require(len(children) < 256, 'too many parallel render encoders')
             p = self.make_encoder(ENC, cmd)
             child = dict(encoder=p, status=0, device=state['device'], pipeline=0,
-                         visibilityBuffer=state['visibilityBuffer'],
+                         visibilityBuffer=state['visibilityBuffer'], depthSource=state['depthSource'],
                          retainedReferences=state['retainedReferences'], data=state['data'],
                          records=[], draws=[], textures={}, samplers={}, uniforms={}, buffers={}, extraStages={})
             children.append(child)
@@ -676,6 +727,7 @@ class EncoderABI:
         for i, child in enumerate(nonempty):
             if i:
                 state['records'].append(Record(op=65))
+            state['boundDepth'] |= child.get('boundDepth', False)
             state['records'].extend(child['records'])
             for draw in child['draws']:
                 state['draws'].append(draw)
@@ -879,6 +931,8 @@ class EncoderABI:
     @staticmethod
     def bind_render_image(state, op, ptr, slot, native):
         code, kind = BINDINGS[op]
+        if ptr and ptr == state.get('depthSource') and kind == 'MTLTexture':
+            state['boundDepth'] = True
         state['textures' if kind == 'MTLTexture' else 'samplers'][code, slot] = ptr
         state['records'].append(Record(code, slot, native))
 
@@ -916,6 +970,8 @@ class EncoderABI:
                 tex = BINDINGS[op][1] == 'MTLTexture'
                 if ptr:
                     record.a = vm.metal_abi.textures[ptr] if tex else vm.pipeline.native(ptr)
+                    if tex and ptr == state.get('depthSource'):
+                        state['boundDepth'] = True
                 state['textures' if tex else 'samplers'][record.op, record.slot] = ptr
             elif op == 'setRenderPipelineState:':
                 record.a = vm.pipeline.native(ptr)
@@ -1186,6 +1242,7 @@ class EncoderABI:
                 if type(records) is DrawCommands:
                     state['records'] = records = list(records)
                 records[i:i] = prefix
+            self._snapshot_depth(cmd, state)
             state.pop('deferredStores', None)
             state.pop('deferredResolves', None)
             records.append(Record(op=4))

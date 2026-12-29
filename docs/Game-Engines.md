@@ -21,9 +21,20 @@ The test stops at a frame boundary. It does not imply a clean exit or real-time 
 
 ## Unreal Engine 5
 
-[Director's Cut v1.0.0](https://github.com/jamieweavis/directors-cut/releases/tag/v1.0.0) ships a thin ARM64 application with a 5.9.0 bundle version. The launcher loads six libraries, runs all 12,706 initializers, enters the real game thread and reaches engine pre-initialization, package discovery and localization. The Apple 7 experiment also reaches Metal device initialization and resource creation. A local run allocated two shared heaps and one private heap with a 1,536 MiB combined peak and reached graphics pipeline creation. The original release processed 239 precompiled Metal libraries and successfully created 295 render pipelines with no creation failures. Nine GPU batches took 6.96 ms combined on the test adapter. These batches initialized resources. They did not contain a draw.
+[Director's Cut v1.0.0](https://github.com/jamieweavis/directors-cut/releases/tag/v1.0.0) ships a thin ARM64 application with a 5.9.0 bundle version. The launcher loads six libraries, runs all 12,706 initializers, enters the real game thread and reaches engine pre-initialization, package discovery and localization. The experimental Apple 7 profile reaches the loading screen. The check verifies the third drawable's SHA-256 against its captured pixels and checks the title, amber lettering, background and progress bar at 960 × 540. It also requires GPU timestamps, successful pipelines, parallel render children and depth copies.
 
-A fresh drawable returned by an empty callback without a producer is released and logged under `unwrittenDrawables`. It does not trigger a readback, swapchain presentation or frame count. There were no validated frame presentations. The UE5 probe is incomplete. The harness returns status 2 for a partial result, including GPU work before a verified frame, and does not count this as playable or rendered.
+| First three presentations | Observed |
+| --- | ---: |
+| Metal library loads from data | 3,191 |
+| Render / compute pipelines | 781 / 61 |
+| Pipeline creation failures | 0 |
+| Render passes with child encoders / children | 29 / 33 |
+| Read-only depth copies | 43 |
+| Draws / compute dispatches | 2,010 / 250 |
+| GPU batches with timestamps | 106 |
+| Peak heap capacity (two shared, one private) | 1,536 MiB |
+
+A fresh drawable returned by an empty callback without a producer is released and logged under `unwrittenDrawables`. It does not trigger a readback, swapchain presentation or frame count. The harness returns status 2 for partial initialization and status 0 for verified frames. This short test stops during loading. It does not establish gameplay, responsiveness or a clean exit.
 
 The guest requests a 77 GiB anonymous reservation. The opt-in `--reserve-gib 128` address budget handles non-executable MAP_NORESERVE regions on first touch. Backing pages are charged to the separate mapping budget. Large NSThread stacks have their own address range and retain the total 512 MiB guest thread stack cap. File handles, pipes, local locks and notifications remain guest-local. The bridge cannot validate Apple code signing or run an external macOS utility.
 
@@ -57,6 +68,23 @@ occlusion queries. It verifies two covered samples in counting mode, a
 nonzero boolean result, an empty query that returns zero, and one untouched
 64-bit guard. The pass descriptor snapshot retains its original result
 buffer. Enabling a query requires an eight-byte aligned in-bounds slot.
+
+## Sampling loaded depth
+
+A pass that loads its depth attachment, issues no depth writes and also
+binds that same 2D, single-level, single-sample texture can sample an
+ordered private copy. The bridge inserts a GPU blit before the pass,
+after earlier producers, and keeps depth testing on the original. Copies
+use the command lifetime even with unretained guest references. The
+`depthAttachmentCopies` counter excludes passes without an alias.
+Writable depth, other views and multisample feedback remain outside
+this path.
+
+Run `python -I -B tests/depth_feedback.py --backend target/release/reverse_molten.dll`
+after setup with the local Metal compiler. Two passes first clear a
+combined depth/stencil target to 0.75 or 0.25 and then test at 0.5 while
+reading the depth. Both the sampled color and rejected draw are checked
+over all 8,192 pixels, followed by an allocation accounting check.
 
 ## Run the checks
 

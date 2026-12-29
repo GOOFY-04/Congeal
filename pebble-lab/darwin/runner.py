@@ -154,6 +154,7 @@ def counters(vm):
         computeCacheSize=vm.pipeline.cache_capacity, computeCacheHits=vm.pipeline.cache_hits,
         computeCacheEvictions=vm.pipeline.cache_evictions, idleComputePipelines=len(vm.pipeline.idle_compute),
         submissions=enc.submissions, backendBatches=enc.vulkan_submissions,
+        **(dict(depthAttachmentCopies=enc.depth_snapshots) if getattr(enc, 'depth_snapshots', 0) else {}),
         **(dict(parallelRenderPasses=enc.parallel_passes, parallelRenderChildren=enc.parallel_children,
                 maxOpenRenderChildren=enc.max_parallel_children) if getattr(enc, 'parallel_passes', 0) else {}),
         activeCommandBuffers=len(enc.active), liveBlockCopies=len(vm.callbacks.copies),

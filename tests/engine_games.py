@@ -73,6 +73,19 @@ def verify_il2cpp(opts, report, log):
                 **{k:p[k] for k in ('initialized', 'presents', 'draws', 'submissions', 'mslRequests')})
 
 
+def verify_title(frame):
+    """Check the title, subtitle and bar separately. Reject a clear or placeholder."""
+    def count(region, predicate):
+        return sum(predicate(*color[:3]) for color in frame.crop(region).getdata())
+    paper = count((54, 207, 337, 241), lambda r, g, b: min(r, g, b) > 175 and max(r, g, b)-min(r, g, b) < 24)
+    amber = lambda r, g, b: r > 185 and 95 < g < 190 and b < 90
+    word = count((56, 240, 164, 277), amber)
+    progress = count((58, 305, 332, 313), amber)
+    background = count((400, 100, 800, 400), lambda r, g, b: 15 < r < 50 and r <= g <= b < 65)
+    check(800 < paper < 2700 and 225 < word < 1000 and 10 < progress < 670 and background > 110000,
+          'unexpected UE loading screen')
+
+
 def verify_ue(opts, report):
     p = arm.process(opts, report, *DIRECTORS[1:])
     check(report['experimentalFamily'] == 'Apple7' and p['initialized'] == 12706
@@ -95,15 +108,18 @@ def verify_ue(opts, report):
         check(record['present'] == 3, 'unexpected UE capture')
         frame = arm.frame(opts, record)
         check(frame.size == (960, 540), 'unexpected UE dimensions')
-        check(frame.convert('L').getextrema()[1] - frame.convert('L').getextrema()[0] > 16,
-              'empty UE drawable')
+        verify_title(frame)
+        check(p.get('parallelRenderPasses', 0) > 0 and p.get('parallelRenderChildren', 0) > 0
+              and p.get('depthAttachmentCopies', 0) > 0 and p['dispatches'] > 0,
+              'missing graphics work during UE loading')
         stage = 'first-frames'
     return dict(stage=stage, status=report['status'], unwrittenDrawables=p.get('unwrittenDrawables', 0),
                 renderPipelines=p.get('renderPipelines', 0), **{k:p.get(k, 0) for k in (
         'initialized', 'presents', 'draws', 'submissions', 'mslRequests', 'sparseReservedBytes',
         'sparseCommittedBytes', 'guestThreads', 'gpuNanoseconds', 'gpuTimedBatches',
         'metalHeapCreates', 'sharedMetalHeapCreates', 'peakMetalHeapBytes', 'pipelineFailures',
-        'dataLibraries')})
+        'dataLibraries', 'computePipelines', 'dispatches', 'parallelRenderPasses', 'parallelRenderChildren',
+        'maxOpenRenderChildren', 'depthAttachmentCopies')})
 
 
 def main():
