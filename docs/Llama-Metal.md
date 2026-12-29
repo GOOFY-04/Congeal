@@ -474,4 +474,29 @@ The first command runs ARM64 `llama-completion` with Metal and then x64 `llama-c
 
 Each rate covers the 15 timed decode steps for a 16-token answer after 20 input tokens. The first output token comes from prompt evaluation. The guest took 39.44 seconds including startup in the repeat. It bound 39 Metal libraries without a version fallback, built 13 compute pipelines, made 10,368 dispatches in 96 submissions and recorded 1.37 seconds in GPU timestamp intervals. The measured decode rate is about 14% of native. These are short runs with an already populated cache. The GPU time excludes translation, model loading, CPU work and gaps between submissions.
 
-The 7B profile streams tensor data with upstream `--load-mode none --lazy-mode off --no-repack` to avoid overlapping borrowed Metal buffers. It raises the aggregate mapping and buffer budgets to 6,144 MiB each, the individual private VM allocation limit to 2,048 MiB and the large allocation budget to 5,632 MiB. Larger reads require an explicitly expanded VM limit, a mounted read-only file and a writable guest range. The bridge copies up to 1 MiB at a time. The repeat streamed 753,629,184 bytes through this path and peaked at 4,450,287,616 bytes of GPU-local shared memory. The optional Metal 3 profile exposes SIMD32 only after device checks. It does not implement the entire feature set, BF16 or matrix instructions.
+The 7B profile streams tensor data with upstream `--load-mode none --lazy-mode off --no-repack` to avoid overlapping borrowed Metal buffers. It raises the aggregate mapping and buffer budgets to 6,144 MiB each, the individual private VM allocation limit to 2,048 MiB and the large allocation budget to 5,632 MiB. Larger reads require an explicitly expanded VM limit, a mounted read-only file and a writable guest range. The bridge copies up to 1 MiB at a time. The repeat streamed 753,629,184 bytes through this path and peaked at 4,450,287,616 bytes of GPU-local shared memory. The default test uses the partial Metal 3 compute profile after checking the Vulkan device. It leaves BF16 and SIMD-group matrices disabled.
+
+### Qwen 7B SIMD-group matrix control
+
+Reuse the first run's local extraction after verifying every file against the pinned archive.
+The additional test selects the experimental Apple 7 profile to enable llama.cpp's matrix kernels.
+It still disables BF16 and uses the application's MSL 2.3 shaders. This workload does not establish
+full Apple GPU or Metal 3 language compatibility.
+
+```powershell
+python -I -B tests/llama_7b.py --gpu 4060 --simd-matrix --guest-bin target/qwen7-run/bin --out target/qwen7-matrix
+python -I -B tests/llama_7b.py --gpu 4060 --simd-matrix --guest-bin target/qwen7-run/bin --out target/qwen7-matrix --verify-only
+```
+
+The test checks the Q4_K, Q6_K and FP16 matrix pipelines, the ordered function and grid digests
+across 80 dispatch batches and the same fixed completion as the native Windows control. One
+pair of runs with the shared-worker-capable engine used 39 libraries, 10,368 dispatches and
+96 submissions in each profile. Both generated the same text.
+
+| GPU profile | Compute pipelines | Direct invocations | GPU time | Decode | Paired native Vulkan |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Metal 3 SIMD32 | 13 | 1,061,301,632 | 1.221 s | 6.15 tokens/s | 33.21 tokens/s |
+| Apple 7 matrix | 16 | 504,433,024 | 1.181 s | 5.38 tokens/s | 34.49 tokens/s |
+
+Only the matrix check records full dispatch traces. Lower invocation counts did not translate
+into higher decode throughput in this sample. Use the same instrumentation for timing studies.

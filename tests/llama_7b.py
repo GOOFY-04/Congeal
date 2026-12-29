@@ -70,9 +70,32 @@ def answer(log, device, metal):
     return output, float(speed[1])
 
 
+def verify_matrix(p, log):
+    text = log.read_text(encoding='utf8')
+    check('MTLGPUFamilyApple7' in text and re.search(r'simdgroup matrix mul\.\s*=\s*true', text)
+          and set(re.findall(r'loaded kernel_mul_mm_(\w+?)_f32_bci=', text)) == {'q4_K', 'q6_K', 'f16'},
+          'missing SIMD-group matrix kernels')
+    rows = p['dispatchDigests']
+    order = [r['submission'] for r in rows]
+    check(len(rows) == 80 and order == sorted(set(order)) and 0 < order[0] <= order[-1] <= p['submissions']
+          and all(r['gridRuns'] and not r['unknownFunctions'] and not r['indirectGridDispatches']
+                  and sum(g[0] for g in r['gridRuns']) == r['count'] for r in rows)
+          and sum(r['count'] for r in rows) == p['dispatches']
+          and sum(r['directInvocations'] for r in rows) == p['directInvocations'],
+          'incomplete SIMD-group matrix trace')
+    for key, expected in (
+        ('functionSha256', '4661ab161a94fbce56c0e8e4494b52982e5505053a6c0efffb273f9d3a6712e7'),
+        ('gridSha256', '21a19116290d15da5ddca70e766dcca6eb28042ed6c0e8f556684dd33b43c2e0'),
+    ):
+        trace = ''.join(r[key] for r in rows).encode('ascii')
+        check(hashlib.sha256(trace).hexdigest() == expected, 'unexpected matrix kernel or grid sequence')
+
+
 def verify(opts, hashes, report):
+    family = 'Apple7' if opts.simd_matrix else 'Metal3Compute'
+    pipelines, invocations = (16, 504433024) if opts.simd_matrix else (13, 1061301632)
     check(report['backend'] == 'Vulkan' and report['guestNetwork'] is False and
-          report['experimentalFamily'] == 'Metal3Compute' and report['guestMacOS'] == '14.0' and
+          report['experimentalFamily'] == family and report['guestMacOS'] == '14.0' and
           report['engineSha256'] == digest(opts.engine/'unicorn.dll') and
           report['backendSha256'] == digest(opts.backend), 'wrong launcher configuration')
     p, = report['processes']
@@ -81,23 +104,27 @@ def verify(opts, hashes, report):
           and p['enteredMain'] and report['status'] == 'guest-exited' and p['exitCode'] == report['exitCode'] == 0
           and p['deniedNetworkCalls'] == 0 and 'stop' not in report, 'incomplete ARM64 guest')
     check(p['acceptedLibraries'] == p['mslRequests'] > 0 and p['versionFallbacks'] == p['pipelineFailures'] == 0
-          and p['simd32Accepted'] == p['simd32Queries'] > 0 and p['draws'] == p['presents'] == 0
+          and p['draws'] == p['presents'] == 0
           and p['dispatches'] > 1000 and p['computePipelines'] > 0 and p['gpuNanoseconds'] > 0
           and p['peakBufferBytes'] > 3 << 30 and p['streamedMountBytes'] > 0, 'incomplete compute workload')
+    if opts.simd_matrix:
+        verify_matrix(p, opts.out/'simd.log')
+    else:
+        check(p['simd32Accepted'] == p['simd32Queries'] > 0, 'missing SIMD32 support')
     arm, speed = answer(opts.out/'simd.log', p['device'], True)
     native, control = answer(opts.out/'native.log', p['device'], False)
     check(digest(opts.windows) == reference.WIN_ARCHIVE, 'wrong native control')
     check(arm == native and hashlib.sha256(arm.encode()).hexdigest() ==
           'c9c1c1ecadd3acc15c99d2260e8dbaa2d3fc9c5d60d0fa0bb0e7a868d0d52bc2',
           'greedy generation differs from native Vulkan or the reference')
-    check(p['dispatches'] == 10368 and p['submissions'] == 96 and p['directInvocations'] == 1061301632
-          and p['mslRequests'] == 39 and p['computePipelines'] == 13 and
+    check(p['dispatches'] == 10368 and p['submissions'] == 96 and p['directInvocations'] == invocations
+          and p['mslRequests'] == 39 and p['computePipelines'] == pipelines and
           p['gpuTimedBatches'] == p['backendBatches'] and p['peakDeviceLocalSharedBytes'] > 3 << 30,
           'incomplete Qwen 7B dispatches, shaders or GPU storage')
-    return dict(schema=1, device=p['device'], tokens=16, answerSha256=hashlib.sha256(arm.encode()).hexdigest(),
+    return dict(schema=1, device=p['device'], simdMatrix=opts.simd_matrix, tokens=16, answerSha256=hashlib.sha256(arm.encode()).hexdigest(),
                 arm64TokensPerSecond=speed, nativeTokensPerSecond=control,
                 wallSeconds=report['elapsedSeconds'], gpuSeconds=p['gpuNanoseconds']/1e9,
-                **{k: p[k] for k in ('mslRequests', 'dispatches', 'computePipelines', 'submissions',
+                **{k: p[k] for k in ('mslRequests', 'dispatches', 'computePipelines', 'submissions', 'directInvocations',
                                       'peakBufferBytes', 'peakDeviceLocalSharedBytes',
                                       'peakMappedBytes', 'streamedMountBytes')})
 
@@ -110,9 +137,13 @@ def main():
     parser.add_argument('--model', type=Path, default=inputs/QWEN7)
     parser.add_argument('--engine', type=Path, default=ROOT/'target/guest-engine/vectors')
     parser.add_argument('--backend', type=Path, default=ROOT/'target/multi-draw/release/reverse_molten.dll')
+    parser.add_argument('--guest-bin', type=Path,
+                        help='reuse a previously extracted guest after checking each file against the archive')
     parser.add_argument('--gpu', required=True)
     parser.add_argument('--timeout', type=int, default=1200)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--simd-matrix', action='store_true',
+                        help='select the experimental Apple 7 profile and verify the matrix kernel trace')
     parser.add_argument('--verify-only', action='store_true')
     opts = parser.parse_args()
     for key in ('model', 'engine', 'backend', 'out'):
@@ -120,13 +151,18 @@ def main():
     check(opts.model.name == QWEN7, 'expected Qwen 7B shard one')
     if not opts.verify_only:
         opts.out.mkdir(parents=True, exist_ok=False)
-    hashes = prepare(opts.archive, opts.model, opts.out/'bin', opts.verify_only)
+    reuse = opts.verify_only or opts.guest_bin is not None
+    opts.guest_bin = (opts.guest_bin or opts.out/'bin').resolve()
+    hashes = prepare(opts.archive, opts.model, opts.guest_bin, reuse)
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('LLAMA_', 'GGML_'))}
     if not opts.verify_only:
         cmd = [sys.executable, '-I', '-B', '-u', str(ROOT/'congeal.py'),
                *options(opts, 'simd', timeout=opts.timeout, trace=False), *PARAMS]
         cmd[cmd.index('run')+1:cmd.index('run')+1] = [
             '--progress', '60', '--report', str(opts.out/'simd.json')]
+        if opts.simd_matrix:
+            cmd[cmd.index('--experimental-family')+1] = '7'
+            cmd[cmd.index('run')+1:cmd.index('run')+1] = ['--grid-runs', '--digest-transfers']
         execute(cmd, ROOT, dict(env, RM_LOCAL_SHARED='1'), opts, 'simd')
     report = json.loads((opts.out/'simd.json').read_bytes())
     if not opts.verify_only:
