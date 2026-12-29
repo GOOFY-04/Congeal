@@ -740,11 +740,11 @@ class RenderPayloads(unittest.TestCase):
             self.assertEqual([v[2] for v in vm.objects.values()], [v[2] for v in ref.objects.values()])
             gate = vm.native_gate
             self.assertEqual(gate.objc_calls, 164 * len(calls))
-            if retained and gate.inline_data:
+            if gate.inline_data:
                 self.assertGreater(gate.indexed_draws, 100)
                 self.assertGreater(gate.range_calls, 700)
                 self.assertGreater(gate.range_records, gate.range_calls)
-            if not retained or not gate.inline_data:
+            else:
                 self.assertEqual((gate.range_calls, gate.inline_bytes, gate.indexed_draws), (0, 0, 0))
 
     def test_queued_sends_snapshot_bytes_stack_and_arrays_at_each_call(self):
@@ -886,10 +886,10 @@ class RasterBindings(unittest.TestCase):
                 self.assertEqual(state['records'][14].args[:2], [7, 0])
                 self.assertEqual(state['records'][15].args[:2], [3, 1])
             self.assertEqual(vm.native_gate.objc_calls, 98*len(calls))
-            if retained:
-                self.assertGreater(vm.native_gate.render_states, 1600)
-            else:
-                self.assertEqual(vm.native_gate.render_states, 0)
+            self.assertGreater(vm.native_gate.render_states, 1600)
+            if not retained:
+                self.assertIs(vm.encoder.borrowed[COMMAND][RPIPE], vm.objects[RPIPE])
+                self.assertIs(vm.encoder.borrowed[COMMAND][ZSTATE], vm.objects[ZSTATE])
 
     def test_state_fallback_preserves_checked_prefix(self):
         for invalid, error in (((FILL, 2), 'fill or clip'), ((CLIP, 2), 'fill or clip'),
@@ -933,6 +933,39 @@ class RasterBindings(unittest.TestCase):
 
 
 class RenderBindings(unittest.TestCase):
+    def test_borrowed_render_binding_final_release_and_reuse(self):
+        for native in (False, True):
+            vm, state = stage_fixture(native, False)
+            vm.abi.functions = set()
+            vm.metal_labels, vm.pipeline = {}, None
+            vm.objc.drop_refs = lambda p: None
+            vm.metal_abi.release_buffer = lambda p: vm.metal_abi.buffers.pop(p)
+            old = vm.objects[BUF_A]
+            a, b = (VBUF, BUF_A, 12, 1), (FBUF, BUF_B, 8, 2)
+            invoke(vm, (a, b))
+            vm.encoder._cancel(COMMAND)
+            state = dict(state, status=0, records=[], buffers={}, data=[])
+            state.pop('_bindingEpoch', None)
+            vm.objects[COMMAND][1] = state
+            vm.encoder.active[COMMAND] = set()
+            vm.encoder.borrowed[COMMAND] = {}
+            bind_and_release(vm, (b, a))
+            self.assertEqual([r.op for r in state['records']], [28, 23])
+            self.assertNotIn(BUF_A, vm.objects)
+            self.assertIs(vm.encoder.borrowed[COMMAND][BUF_A], old)
+            if native:
+                self.assertEqual(vm.native_gate.reused_bindings, 1)
+                self.assertEqual(vm.native_gate.bindings.pending_count, 0)
+                self.assertIsNone(old.slot)
+            vm.alloc = lambda n: BUF_A
+            vm.obj('MTLBuffer', dict(device=1, length=4096))
+            vm.metal_abi.lib = None
+            vm.encoder.send(RECEIVER, 'endEncoding', ())
+            with self.assertRaisesRegex(ValueError, 'unretained Metal resource'):
+                vm.encoder._submit(COMMAND, state)
+            vm.encoder._cancel(COMMAND)
+            self.assertEqual(vm.objects[BUF_A][2], 1)
+
     def test_inactive_stages_keep_bindings_without_extra_draw_commands(self):
         from metal_abi import pack_records
         snapshots = []
@@ -1021,11 +1054,13 @@ class RenderBindings(unittest.TestCase):
             gate = vm.native_gate
             self.assertEqual(gate.binding_calls, 0)
             self.assertEqual(gate.objc_calls, 18*len(calls))
+            self.assertGreater(gate.render_bindings, 220)
             if retained:
-                self.assertGreater(gate.render_bindings, 220)
                 self.assertGreater(gate.render_calls, 500)
             else:
-                self.assertEqual((gate.render_bindings, gate.render_calls), (0, 0))
+                self.assertEqual(gate.render_calls, 0)
+                self.assertIs(vm.encoder.borrowed[COMMAND][TEX], vm.objects[TEX])
+                self.assertIs(vm.encoder.borrowed[COMMAND][SAMP], vm.objects[SAMP])
 
     def test_mixed_render_rejects_invalid_inputs_and_preserves_prefix(self):
         for call, msg in (((VBUF, BUF_B, 4096, 0), 'invalid buffer device or offset'),

@@ -526,11 +526,11 @@ class NativeGate:
         kind = 'MTLRenderCommandEncoder' if render else 'MTLComputeCommandEncoder'
         # A registered guest class could implement just one of the selectors
         # we are about to combine. In that case resolve *every* send normally.
-        # Borrowed compute commands register the checked identity through
+        # Borrowed commands register the checked identity through
         # _hold without acquiring a reference. A potential last release
         # flushes the run first. Commit checks the identity before use.
         borrowed = cmd in vm.encoder.borrowed
-        if ((borrowed and render) or state.get('retainedReferences') != int(not borrowed)
+        if (state.get('retainedReferences') != int(not borrowed)
                 or vm.callbacks.deallocators or not vm.objc.registered
                 or receiver != state['encoder'] or receiver in vm.objc.records
                 or kind in vm.objc.classes
