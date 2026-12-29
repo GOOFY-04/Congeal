@@ -255,6 +255,9 @@ def counters(vm):
         mirroredDownloadBytes=metal.shadow_download,
         peakBufferHandles=metal.peak_buffer_handles,
         peakMappedBytes=system.map_peak, heapBytes=vm.heap_size,
+        **(dict(sparseReservedBytes=system.sparse.peak, sparseCommittedBytes=system.sparse.resident)
+           if getattr(system, 'sparse', None) else {}),
+        **(dict(largestReservation=system.reserved_peak) if getattr(system, 'reserved_peak', 0) else {}),
         **(dict(streamedMountBytes=system.large_read_bytes) if getattr(system, 'large_read_bytes', 0) else {}),
         guestJitMaps=system.jit_maps, guestJitFlushes=system.jit_flushes, guestHardLinks=system.hard_links,
         guestJitBatches=system.jit_batches, guestJitFallbacks=system.jit_fallbacks,
@@ -625,6 +628,9 @@ class Launcher:
                 shader_cache.load(system)
                 record['godotShaderCache'] = shader_cache.stats
             system.map_limit = getattr(options, 'map_mib', 3072) << 20
+            if getattr(options, 'reserve_gib', 0):
+                from reserved_vm import SparseVM
+                system.sparse = SparseVM(system, options.reserve_gib << 30)
             if system.map_limit > 3 << 30:
                 system.map_end = 0x800000000
                 system.file_map_limit = min(system.map_limit, 4 << 30)
@@ -640,6 +646,8 @@ class Launcher:
                             frameworks=True, gpu=options.gpu, backend=options.backend, timeout=options.timeout,
                             deadline=self.deadline, msl_ceiling=0x20003 if options.msl23 else None,
                             retry=options.retry_optimization)
+            if system.sparse:
+                system.sparse.attach(vm.uc)
             if not parent and getattr(options, 'stdin_file', None):
                 system.feed_stdin(options.stdin_data)
             if not parent and getattr(options, 'stdin_lines', False):
@@ -1140,6 +1148,8 @@ def parser():
             c.add_argument('--buffer-mib', type=int, default=2048, help='Metal buffer budget in MiB')
             c.add_argument('--map-mib', type=int, default=3072,
                            help='total guest mmap and vm_allocate budget in MiB (default 3072)')
+            c.add_argument('--reserve-gib', type=int, default=0,
+                           help='sparse MAP_NORESERVE address budget in GiB (resident pages use --map-mib)')
             c.add_argument('--vm-region-mib', type=int, default=512,
                            help='largest private Darwin vm_allocate region in MiB (default 512)')
             c.add_argument('--large-mib', type=int, default=3072,
@@ -1309,6 +1319,7 @@ def main(argv=None, *, observer=None):
         require(not opts.experimental_unified_metal or opts.experimental_family == 5001,
                 'the experimental shared memory device requires --experimental-family 5001')
         require(1 <= opts.map_mib <= 8192, 'mapping budget must be 1 to 8192 MiB')
+        require(0 <= opts.reserve_gib <= 256, 'sparse address budget must be 0 to 256 GiB')
         require(1 <= opts.vm_region_mib <= 2048, 'VM region limit must be 1 to 2048 MiB')
         require(0 <= opts.large_mib <= 6144, 'large allocation budget must be 0 to 6144 MiB')
         require(1 <= opts.buffer_handles <= 32768, 'buffer handle limit must be 1 to 32768')

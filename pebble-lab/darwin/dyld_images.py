@@ -5,14 +5,20 @@ from unicorn.arm64_const import UC_ARM64_REG_LR as LR
 from image import require
 
 FUNCTIONS = {
-    'getsectbynamefromheader_64', '_dyld_image_count', '_dyld_get_image_header', '_dyld_get_image_name', '_dyld_get_image_vmaddr_slide',
+    'getsectiondata', 'getsectbynamefromheader_64', '_dyld_image_count', '_dyld_get_image_header', '_dyld_get_image_name', '_dyld_get_image_vmaddr_slide',
     '_dyld_register_func_for_add_image', '_dyld_register_func_for_remove_image', 'lab_image_added',
 }
 
 
-def call(system, name, a, b=0, c=0):
+def call(system, name, a, b=0, c=0, d=0):
     vm = system.vm
     images = getattr(vm.image, 'images', (vm.image,))
+    if name == 'getsectiondata':
+        image = next((candidate for candidate in images if candidate.base == a), None)
+        section = image.sections.get((vm.text(b), vm.text(c))) if image else None
+        if d:
+            system.put(d, 'Q', section[1] if section else 0)
+        return section[0] if section else 0
     if name == 'getsectbynamefromheader_64':
         image = next((candidate for candidate in images if candidate.base == a), None)
         if not image:

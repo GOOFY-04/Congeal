@@ -207,6 +207,8 @@ class DispatchQueues(GuestWorkers):
         target = args[2] if function else 0
         require((target if function else argument), 'missing dispatch function or block')
         state = self.vm.handle(queue, QUEUE)
+        if op == 'dispatch_async' and queue == getattr(getattr(self.vm, 'foundation', None), 'main_queue', None):
+            return self.vm.callbacks.copy_then(argument, self.vm.callbacks.enqueue_main)
         if not state.get('dispatch') and op == 'dispatch_sync':
             # Preserve the original Swift serial-queue path.
             return self.vm.callbacks.call(op, queue, argument, 0, 0)

@@ -163,7 +163,7 @@ class LibSystem:
     functions = (
         set(
             """
-        __cxa_atexit atexit _tlv_atexit pthread_atfork __cxa_guard_acquire __cxa_guard_release __cxa_guard_abort setjmp longjmp _setjmp _longjmp
+        __cxa_atexit atexit _tlv_atexit pthread_atfork __cxa_guard_acquire __cxa_guard_release __cxa_guard_abort setjmp longjmp _setjmp _longjmp sigsetjmp siglongjmp
         malloc calloc free _Znwm _Znam _ZdlPv _ZdaPv __error getuid getcwd getenv setenv unsetenv
         __memcpy_chk __memset_chk __strcat_chk __strcpy_chk realloc memchr strcpy strncpy strcat strchr strrchr
         strncmp strstr strtol strtoll strtoul strtoull strtoll_l strtoull_l time
@@ -175,9 +175,9 @@ class LibSystem:
         _availability_version_check __assert_rtn
         feof ferror fputs putc fputc fputwc fflush remove rename link unlink fsync ftruncate chmod
         vsnprintf snprintf snprintf_l vsnprintf_l sprintf __sprintf_chk fprintf NSLog
-        localtime localtime_r gmtime gmtime_r strftime strftime_l mktime sysctl sysctlbyname popen system strerror strerror_r
+        localtime localtime_r gmtime gmtime_r tzset strftime strftime_l mktime difftime sysctl sysctlbyname popen system strerror strerror_r
         pthread_jit_write_protect_np sys_icache_invalidate
-        open close pipe write mmap munmap mprotect posix_madvise madvise vm_allocate vm_deallocate read fdopen dlopen dlsym dlclose dlerror
+        open close dup flock pipe write mmap munmap mprotect posix_madvise madvise vm_allocate vm_deallocate read fdopen dlopen dlsym dlclose dlerror
         IOServiceMatching IOServiceGetMatchingServices IOIteratorNext IOObjectRelease IODisplayCreateInfoDictionary
         alcIsExtensionPresent alcOpenDevice AudioComponentFindNext AudioComponentInstanceDispose
         AudioOutputUnitStop AudioUnitUninitialize AudioOutputUnitStart AudioUnitInitialize
@@ -231,6 +231,7 @@ class LibSystem:
                 parent = posixpath.dirname(parent)
         self.streams = {}
         self.file_locks = {}
+        self.advisory_locks = {}
         self.read_window = None
         self.last_small_read = 0
         self.pushback = {}
@@ -246,6 +247,9 @@ class LibSystem:
         self.fd_flags = {}
         self.mapped = {}
         self.anonymous_maps = set()
+        self.reservations = set()  # PROT_NONE initially has no Unicorn backing
+        self.reserved_peak = 0
+        self.sparse = None
         self.large_file_maps = set()
         self.guest_jit = False
         self.jit_ranges = set()
@@ -359,6 +363,7 @@ class LibSystem:
             stream.close()
         self.streams.clear()
         self.file_locks.clear()
+        self.advisory_locks.clear()
         self.pushback.clear()
         for stream in self.fds.values():
             stream.close()
@@ -429,6 +434,11 @@ class LibSystem:
             stubs[symbol] = vm.bytes(struct.pack('<Q', boolean))
             stubs['__' + symbol] = boolean
         self.cf_array_callbacks = stubs['_kCFTypeArrayCallBacks'] = vm.alloc(40)
+        if {'_tzname', '_timezone', '_daylight'}.intersection(imports):
+            stubs['_timezone'] = vm.bytes(struct.pack('<q', time.timezone))
+            stubs['_daylight'] = vm.bytes(struct.pack('<i', time.daylight))
+            zones = [vm.bytes(z.encode('utf-8') + bytes(1)) for z in time.tzname]
+            stubs['_tzname'] = vm.bytes(struct.pack('<QQ', *zones))
         self.cf_callbacks = tuple(vm.alloc(64) for _ in range(2))
         stubs['_kCFTypeDictionaryKeyCallBacks'], stubs['_kCFTypeDictionaryValueCallBacks'] = self.cf_callbacks
         self.null_allocator = vm.alloc(16)
@@ -600,6 +610,33 @@ class LibSystem:
             done += len(chunk)
         self.large_read_bytes += done
         return done
+
+    def _reserved(self, lo, hi):
+        return any(lo < p+self.mapped[p] and p < hi for p in self.reservations)
+
+    def _backing(self, start, end):
+        # Only callers that validated the entire logical guest mapping may
+        # use these ranges. Return half-open spans, including any holes.
+        cursor = start
+        for lo, last, _ in sorted(self.vm.uc.mem_regions()):
+            if last < start:
+                continue
+            if lo >= end:
+                break
+            if lo > cursor:
+                yield cursor, lo, False
+            cursor = min(end, last+1)
+            yield max(lo, start), cursor, True
+        if cursor < end:
+            yield cursor, end, False
+
+    def _discard(self, start, end):
+        if self._reserved(start, end):
+            for lo, hi, mapped in self._backing(start, end):
+                if mapped:
+                    self.vm.uc.mem_unmap(lo, hi-lo)
+        else:
+            self.vm.uc.mem_unmap(start, end-start)
 
     def _covered(self, start, end, anonymous=False):
         """Validate a gap-free interval. Adjacent reservations keep independent lifetimes."""
@@ -832,7 +869,7 @@ class LibSystem:
         if name in directories.FUNCTIONS:
             return directories.call(self, name, a, b, c, d, e)
         if name in dyld_images.FUNCTIONS:
-            return dyld_images.call(self, name, a, b, c)
+            return dyld_images.call(self, name, a, b, c, d)
         if self.loopback and (name in local_streams.CALLS or
                               (name in ('read', 'write') and self.loopback.endpoint(a))):
             return self.loopback.call(name, a, b, c, 0 if name in ('read', 'write') else d, e, f, g, h)
@@ -856,10 +893,16 @@ class LibSystem:
         if name == '__assert_rtn':
             # The guest may include paths and application data in the assertion.
             raise RuntimeError('guest assertion failed')
-        if name in ('setjmp', '_setjmp'):
+        if name in ('setjmp', '_setjmp', 'sigsetjmp'):
             self.put(a, 'Q' * len(PRESERVED), *vm.uc.reg_read_batch(PRESERVED))
+            if name == 'sigsetjmp':
+                self.put(a + 8*len(PRESERVED), 'II', int(bool(b & 0xffffffff)), self.threads.current.signal_mask)
             return 0
-        if name in ('longjmp', '_longjmp'):
+        if name in ('longjmp', '_longjmp', 'siglongjmp'):
+            if name == 'siglongjmp':
+                save, mask = struct.unpack('<II', read(a + 8*len(PRESERVED), 8))
+                if save:
+                    self.threads.current.signal_mask = mask & ~((1 << 8) | (1 << 16))
             values = struct.unpack('<' + 'Q' * len(PRESERVED), read(a, len(PRESERVED) * 8))
             for reg, value in zip(PRESERVED, values):
                 vm.uc.reg_write(reg, value)
@@ -918,6 +961,10 @@ class LibSystem:
             if a:
                 self.put(a, 'Q', now)
             return now
+        if name == 'tzset':
+            # The guest follows the fixed localtime policy below. Never
+            # change the host process timezone or read the host environment.
+            return 0
         if name in ('localtime', 'localtime_r', 'gmtime', 'gmtime_r'):
             return self._write_calendar(self.get(a, 'q'), b if name.endswith('_r') else self.tm,
                                         name.startswith('localtime'))
@@ -933,6 +980,11 @@ class LibSystem:
                 return 0
             write(a, data+b'\0')
             return len(data)
+        if name == 'difftime':
+            from unicorn.arm64_const import UC_ARM64_REG_D0
+            end, start = struct.unpack('<qq', struct.pack('<QQ', a, b))
+            vm.uc.reg_write(UC_ARM64_REG_D0, struct.unpack('<Q', struct.pack('<d', end-start))[0])
+            return 0
         if name == 'mktime':
             s, m, h, day, mon, y, wd, yd, dst = struct.unpack('<9i', read(a, 36))
             try:
@@ -1194,6 +1246,41 @@ class LibSystem:
                     return self.fail(27)
                 stream.truncate(b)
             return 0
+        if name == 'flock':
+            stream = self.fds.get(a)
+            if stream is None:
+                return self.fail(9)
+            if isinstance(stream, (PipeEnd, CharacterInput, local_streams.Endpoint)):
+                return self.fail(45)
+            mode = b & ~4
+            if mode == 8:
+                self.advisory_locks.pop(stream, None)
+                return 0
+            if mode not in (1, 2):
+                return self.fail(22)
+            # Names of readonly host files are only internal identity keys.
+            # No host locks or guest-dependent paths leave the virtual FS.
+            key = ('memory', id(stream.data)) if isinstance(stream, MemoryFile) else ('file', stream.name)
+            if any(other is not stream and k == key and (mode == 2 or m == 2)
+                   for other, (k, m) in self.advisory_locks.items()):
+                require(b & 4, 'blocking guest flock contention')
+                return self.fail(35)
+            self.advisory_locks[stream] = key, mode
+            return 0
+        if name == 'dup':
+            # Share the guest open-file description, including its cursor.
+            # Never duplicate a host descriptor or a host stdio stream.
+            if a not in self.fds and a not in self.dir_fds:
+                return self.fail(9)
+            if isinstance(self.fds.get(a), local_streams.Endpoint):
+                return self.fail(45)
+            fd = directories.next_fd(self)
+            if fd is None:
+                return self.fail(24)
+            table = self.dir_fds if a in self.dir_fds else self.fds
+            table[fd] = table[a]
+            self.fd_flags.pop(fd, None)
+            return fd
         if name == 'close':
             if a in self.dir_fds:
                 if any(cur.fd == a for cur in self.dir_streams.values()):
@@ -1213,6 +1300,9 @@ class LibSystem:
                     del self.stream_fds[ptr]
                     self.streams.pop(ptr, None)
                     self.pushback.pop(ptr, None)
+            if any(other is stream for other in self.fds.values()):
+                return 0
+            self.advisory_locks.pop(stream, None)
             stream.close()
             if isinstance(stream, PipeEnd) and stream.writer:
                 stream.peer.deliver(self)
@@ -1289,6 +1379,8 @@ class LibSystem:
                 return 0
             length = (b + 16383) & -16384
             end = a + length
+            if self.sparse and self.sparse.contains(a, length):
+                return self.sparse.change(a, length, prot)
             if not self._covered(a, end):
                 return self.fail(12)
             if prot & 2 and any(a < p+self.mapped[p] and p < end for p in self.large_file_maps):
@@ -1297,8 +1389,22 @@ class LibSystem:
                 return self.fail(13)
             if any(a < p+n and p < end for p, n in self.borrowed.items()):
                 return self.fail(16)
-            vm.uc.mem_protect(a, length, prot)
+            if self._reserved(a, end):
+                # A large reservation counts against --map-mib from the
+                # outset. Only a bounded activation materializes new pages.
+                spans = list(self._backing(a, end))
+                if prot and sum(y-x for x,y,present in spans if not present) > self.single_map_limit:
+                    return self.fail(12)
+                for x, y, present in spans:
+                    if present:
+                        vm.uc.mem_protect(x, y-x, prot)
+                    elif prot:
+                        vm.uc.mem_map(x, y-x, prot)
+            else:
+                vm.uc.mem_protect(a, length, prot)
             return 0
+        if name == 'madvise' and self.sparse and self.sparse.contains(a, b):
+            return self.sparse.advise(a, b, c)
         if name in ('posix_madvise', 'madvise'):
             # Anonymous/private guest mappings are already resident copies.
             # Only accept advisory access patterns, never discard guest data.
@@ -1335,6 +1441,8 @@ class LibSystem:
             c, d = c & 0xffffffff, d & 0xffffffff
             # Some allocators also mark their non-executable data and
             # guard-page reservations MAP_JIT. Keep those NX permanently.
+            if d == 0x1042 and self.sparse:  # MAP_ANON | MAP_NORESERVE | MAP_PRIVATE
+                return self.sparse.reserve(b, c)
             jit = d == 0x1802 and c == 7
             if d == 0x1802 and c in (0, 1, 2, 3):
                 d = 0x1002
@@ -1353,7 +1461,7 @@ class LibSystem:
                     return self.fail(12)
                 if any(a < p+n and p < a+length for p, n in self.borrowed.items()):
                     return self.fail(16)
-                vm.uc.mem_unmap(a, length)
+                self._discard(a, a+length)
                 vm.uc.mem_map(a, length, c)
                 return a
             # Non-fixed addresses are placement hints. The bounded arena
@@ -1363,10 +1471,13 @@ class LibSystem:
             large = b > self.single_map_limit and not vm_request
             if not 0 < b <= self.map_limit or (c & ~3 and not jit) or d not in (1, 2, 0x1002):
                 return self.fail(22)
-            if large and not self._large_file_range(b, c, d, e, f):
+            reserve = large and d == 0x1002 and c == 0 and not jit
+            if large and not reserve and not self._large_file_range(b, c, d, e, f):
                 return self.fail(22)
             length = (b + 16383) & ~16383
             if self.map_live + length > self.map_limit or len(self.mapped) >= 16384:
+                if getattr(self, 'dispatch_data', None):
+                    self.dispatch_data.pressure(4)
                 return self.fail(12)
             if d != 0x1002 and e not in self.fds:
                 return self.fail(9)
@@ -1400,7 +1511,11 @@ class LibSystem:
                 self.jit_maps += 1
             # Populate a large snapshot during the host call, then seal it
             # once. Reprotecting the arena on every 1 MiB write is expensive.
-            vm.uc.mem_map(base, length, 3 if large else c)
+            if reserve:
+                self.reservations.add(base)
+                self.reserved_peak = max(self.reserved_peak, length)
+            else:
+                vm.uc.mem_map(base, length, 3 if large else c)
             if d != 0x1002:
                 file = self.fds[e]
                 try:
@@ -1429,9 +1544,13 @@ class LibSystem:
                 self.anonymous_maps.add(base)
             self.map_live += length
             self.map_peak = max(self.map_peak, self.map_live)
+            if getattr(self, 'dispatch_data', None) and self.map_live >= self.map_limit * 7 // 8:
+                self.dispatch_data.pressure(2)
             return base
         if name == 'munmap':
             length = (b + 16383) & -16384
+            if self.sparse and self.sparse.contains(a, length):
+                return self.sparse.change(a, length)
             if a % 16384 or b == 0:
                 return self.fail(22)
             start = a if a in self.mapped else next(
@@ -1444,7 +1563,8 @@ class LibSystem:
             if jit:
                 self._before_jit_change()
                 self.jit_ranges.remove(start)
-            for group in (self.anonymous_maps, self.large_file_maps):
+            self._discard(a, a+length)
+            for group in (self.anonymous_maps, self.large_file_maps, self.reservations):
                 if start in group:
                     group.remove(start)
                     if start < a:
@@ -1460,9 +1580,10 @@ class LibSystem:
                 self.mapped[a + length] = end - (a + length)
                 if jit:
                     self.jit_ranges.add(a + length)
-            vm.uc.mem_unmap(a, length)
             self.map_live -= length
             self._release_map(vm, a, length)
+            if getattr(self, 'dispatch_data', None) and self.map_live < self.map_limit * 3 // 4:
+                self.dispatch_data.pressure(1)
             return 0
         if name == 'NSLog':
             line = self.format(vm.handle(a, 'NSString'), vm.uc.reg_read(SP), objective_c=True)
@@ -1557,7 +1678,9 @@ class LibSystem:
                 fd = self.stream_fds.pop(a)
                 self.fd_flags.pop(fd, None)
                 self.fds.pop(fd)
-            stream.close()
+            if not any(other is stream for other in self.fds.values()):
+                self.advisory_locks.pop(stream, None)
+                stream.close()
             return 0
         if name == '__srget':
             # Darwin's inline getc decremented FILE._r before calling us.

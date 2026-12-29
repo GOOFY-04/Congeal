@@ -69,6 +69,8 @@ class Thread:
     signal_mask: int = 0
     signal_stack: tuple = (0, 0, 4)
     thread_name: bytes = b''
+    initial_args: tuple = ()
+    ns_thread: int = 0
 
     @property
     def pending_return(self):
@@ -327,6 +329,9 @@ class Threads:
         return None
 
     def _reap(self, worker):
+        if worker.ns_thread:
+            self.vm.ref(worker.ns_thread, -1)
+            worker.ns_thread = 0
         if worker.service_queue is not None:
             worker.service_queue.reap(worker)
             return
@@ -337,15 +342,20 @@ class Threads:
                 self.ready.append(waiter)
                 break
 
-    def start(self, pc, arg, size=512 << 10, service_queue=None):
+    def start(self, pc, arg, size=512 << 10, service_queue=None, *, large_stack=False):
         ident = len(self.threads) + 1
         # Keep pthread identities stable through join, even when Mono retires
         # and recreates workers. At most 128 slots end below the import arena
         # at 0x400000000. Retain the previous aggregate 64 x 8 MiB stack cap.
-        if (ident > 128 or not 0 < size <= 8 << 20
+        ceiling = (128 if large_stack else 8) << 20
+        if (ident > 128 or not 0 < size <= ceiling
                 or size + sum(t.size for t in self.threads.values()) > 512 << 20):
             return None
         base = 0x310000000 + ident * 0x1000000
+        if size > 8 << 20:
+            # Large NSThread stacks occupy separate, guarded address slots
+            # between the Swift marker table and sparse VM reservations.
+            base = 0x28000000000 + ident * 0x10000000
         self.vm.uc.mem_map(base, size, 3)
         thread = Thread(ident, base, size, self.vm.alloc(4), pc, arg,
                         detached=service_queue is not None, service_queue=service_queue,
@@ -983,6 +993,8 @@ class Threads:
             self.vm.callbacks.releasing = nxt.releasing
             if nxt.context is None:
                 uc.reg_write(X0, nxt.arg)
+                for index, value in enumerate(nxt.initial_args, 1):
+                    uc.reg_write(X0+index, value)
                 uc.reg_write(SP, nxt.stack + nxt.size - 256)
                 uc.reg_write(LR, stop)
             elif nxt is not t:

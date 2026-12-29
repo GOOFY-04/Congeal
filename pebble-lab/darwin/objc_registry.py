@@ -63,7 +63,7 @@ class ObjCRegistry:
         NSSet NSMutableSet NSTrackingArea NSAttributedString NSMutableAttributedString
         NSAutoreleasePool AVAudioEngine NSFileManager NSUserDefaults NSOperationQueue NSURL OS_dispatch_queue OS_dispatch_data NSError NSDate
         NSURLRequest NSMutableURLRequest NSURLConnection NSMutableData
-        NSRunLoop NSTimer NSAppleEventManager NSDateFormatter NSRegularExpression NSTextCheckingResult
+        NSRunLoop NSTimer NSThread NSFileHandle NSAppleEventManager NSDateFormatter NSRegularExpression NSTextCheckingResult
         AVAudioOutputNode AVAudioMixerNode AVAudioFormat AVAudioSourceNode
         NSJSONSerialization NSEvent NSCursor NSInputManager NSNull
         NSRunningApplication NSScreen NSWorkspace NSLocale NSAppearance NSView GCController NSNotificationCenter NSDistributedNotificationCenter CAMetalLayer NSColor NSColorSpace

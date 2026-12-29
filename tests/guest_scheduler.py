@@ -134,6 +134,61 @@ class RunLoopTests(unittest.TestCase):
         from corefoundation import call
         return call(self.vm.extension, name, *args, *([0] * (8-len(args))))
 
+    def test_run_loop_manual_source_coalesces_and_holds_context(self):
+        from cf_loop import pump
+        from guest_compares import PC
+        vm = self.vm
+        info = vm.obj('NSString', 'context')
+        vm.imports = {CODE+16: '_CFRetain', CODE+20: '_CFRelease'}
+        vm.uc.mem_write(RIGHT, struct.pack('<10Q', 0, info, CODE+16, CODE+20, 0, 0, 0, 0, 0, CODE+64))
+        source = self.cf('CFRunLoopSourceCreate', 0, 7, RIGHT)
+        self.assertEqual(vm.objects[info][2], 2)
+        for _ in range(2):
+            self.cf('CFRunLoopAddSource', self.loop, source, self.mode)
+            self.cf('CFRunLoopSourceSignal', source)
+        self.assertEqual(vm.objects[source][2], 2)
+        self.assertEqual(self.cf('CFRunLoopContainsSource', self.loop, source, self.mode), 1)
+        self.assertEqual(self.cf('CFRunLoopSourceGetOrder', source), 7)
+        pump(vm)
+        self.assertEqual(vm.uc.reg_read(X0), info)
+        self.assertEqual(vm.uc.reg_read(PC), CODE+64)
+        self.assertFalse(vm.handle(source, 'CFRunLoopSource')['signaled'])
+        vm.uc.emu_start(CODE+64, RETURN)
+        self.cf('CFRunLoopSourceInvalidate', source)
+        self.assertFalse(self.cf('CFRunLoopContainsSource', self.loop, source, self.mode))
+        self.assertFalse(self.cf('CFRunLoopSourceIsValid', source))
+        self.cf('CFRelease', source)
+        self.cf('CFRunLoopWakeUp', self.loop)
+        pump(vm)
+        self.assertNotIn(source, vm.objects)
+        self.assertEqual(vm.objects[info][2], 1)
+
+    def test_guest_pressure_is_masked_and_edge_triggered(self):
+        from dispatch_data import DispatchData
+        vm = self.vm
+        service = vm.extension.dispatch_data = DispatchData(vm.extension)
+        service.pressure_type = RIGHT
+        queue = vm.obj('OS_dispatch_queue', {})
+        vm.foundation = SimpleNamespace(main_queue=queue)
+        events = []
+        vm.callbacks.enqueue_main = events.append
+        source = service.call('dispatch_source_create', RIGHT, 0, 3, queue)
+        def send(name, arg=0):
+            return service.call('dispatch_'+name, source, arg, 0, 0)
+        send('source_set_event_handler', LEFT)
+        send('activate')
+        for level in (2, 2, 4, 1):
+            service.pressure(level)
+        self.assertEqual(events, [LEFT, LEFT])
+        self.assertEqual(send('source_get_data'), 1)
+        send('source_cancel')
+        service.pressure(2)
+        self.assertTrue(send('source_testcancel'))
+        self.assertEqual(events, [LEFT, LEFT])
+        vm.ref(source, -1)
+        self.assertFalse(service.sources)
+        self.assertEqual(self.discarded, [LEFT])
+
     def test_observer_runs_guest_and_is_live_during_removal(self):
         from cf_loop import pump
         from guest_compares import PC
@@ -1278,6 +1333,15 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(struct.unpack('<4Q', vm.uc.mem_read(LEFT, 32)), (0x100000000, 0, 0x140000000, 0x2000))
         self.assertEqual(vm.uc.reg_read(LR), RETURN)
         self.assertFalse(vm.scheduler.current.image_callbacks)
+
+    def test_extended_stack_requires_explicit_request_and_is_separate(self):
+        scheduler = SchedulerGuest().scheduler
+        self.assertIsNone(scheduler.start(CODE, 0, size=16 << 20))
+        worker = scheduler.start(CODE, 0, size=16 << 20, large_stack=True)
+        self.assertEqual(worker.size, 16 << 20)
+        self.assertGreater(worker.stack, 0x20000000000)
+        self.assertLess(worker.stack + worker.size, 0x30000000000)
+        self.assertIsNone(scheduler.start(CODE, 0, size=129 << 20, large_stack=True))
 
     def test_worker_slots_retain_stack_and_identity_limits(self):
         vm = SchedulerGuest()

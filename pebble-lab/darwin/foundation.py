@@ -746,6 +746,21 @@ class Foundation:
             if c:
                 system.put(c, 'Q', 0 if found else vm.obj('NSError', {'code': 4}, True))
             return int(found)
+        if obj[0] == 'NSURL' and vm.extension and obj[1] and obj[1].startswith('/'):
+            path = obj[1].rstrip('/') or '/'
+            if op == 'lastPathComponent':
+                return self._new('NSString', posixpath.basename(path) or '/', True)
+            if op == 'pathExtension':
+                return self._new('NSString', posixpath.splitext(path)[1][1:], True)
+            if op == 'URLByDeletingLastPathComponent':
+                return self._new('NSURL', posixpath.dirname(path), True)
+            if op == 'URLByDeletingPathExtension':
+                return self._new('NSURL', posixpath.splitext(path)[0], True)
+            if op in ('URLByAppendingPathComponent:', 'URLByAppendingPathComponent:isDirectory:'):
+                component = vm.handle(a, 'NSString').lstrip('/')
+                return self._new('NSURL', posixpath.join(path, component), True)
+            if op == 'URLByStandardizingPath':
+                return self._new('NSURL', posixpath.normpath(path), True)
         if obj[0] == 'NSURL' and op == 'fileSystemRepresentation':
             return vm.bytes(obj[1].encode()+bytes(1)) if obj[1].startswith('/') else 0
         if obj[0] == 'NSURL' and op == 'isFileURL':
@@ -767,6 +782,10 @@ class Foundation:
             if op == 'currentDirectoryPath':
                 return self._new('NSString', system.cwd, True)
             if op in ('fileExistsAtPath:', 'fileExistsAtPath:isDirectory:'):
+                if not a or not vm.handle(a, 'NSString'):
+                    if op.endswith('isDirectory:') and b:
+                        self._write(b, 0, 'B')
+                    return 0
                 path = self._path(vm.handle(a, 'NSString'))
                 folder = path in system.dirs
                 if op.endswith('isDirectory:') and b:

@@ -227,6 +227,8 @@ class Parallel:
             ctx = uc.context_save() if thread is t or thread.context is None else thread.context
             if thread is not t and thread.context is None:
                 ctx.reg_write(X0, thread.arg)
+                for index, value in enumerate(getattr(thread, 'initial_args', ()), 1):
+                    ctx.reg_write(X0+index, value)
                 ctx.reg_write(SP, thread.stack + thread.size - 256)
                 ctx.reg_write(LR, stop)
             if scheduler.publish_tsd:

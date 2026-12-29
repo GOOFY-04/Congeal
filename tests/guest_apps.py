@@ -433,6 +433,22 @@ class ModuleTests(unittest.TestCase):
 class AppLaunchTests(unittest.TestCase):
     setUp = launcher.SelectorTests.setUp
 
+    def test_string_components_and_guest_filename_normalization(self):
+        from appkit import AppKit
+        vm = self.vm
+        vm.image.binds = {}
+        vm.pools, vm.trace = [], []
+        vm.kit = kit = AppKit(vm)
+        sep = kit.nsstring('.')
+        parts = kit.message(kit.nsstring('14..06.'), 'componentsSeparatedByString:', sep)
+        self.assertEqual([kit.string(p) for p in vm.handle(parts, 'NSArray')], ['14', '', '06', ''])
+        path = kit.message(parts, 'componentsJoinedByString:', sep)
+        self.assertEqual(kit.string(path), '14..06.')
+        self.assertEqual(kit.message(path, 'integerValue'), 14)
+        name = kit.nsstring('e\u0301')
+        normalized = kit.message(name, 'precomposedStringWithCanonicalMapping')
+        self.assertEqual(kit.string(normalized), '\xe9')
+
     def test_guest_class_alloc_uses_full_instance_layout(self):
         from collections import Counter, deque
         vm, obj = self.vm, self.vm.objc
@@ -797,6 +813,156 @@ class GuestServices(unittest.TestCase):
             return ptr
         vm.alloc, vm.bytes = alloc, blob
         vm.image = SimpleNamespace(segments=[SimpleNamespace(address=LEFT, filesz=1024, prot=5)])
+
+    def test_sparse_vm_activation_protection_and_reuse(self):
+        from reserved_vm import SparseVM, PAGE
+        from unicorn import UcError
+        s, call, uc = self.proc, self.invoke, self.vm.uc
+        self.assertEqual(call('mmap', 0, 4 << 30, 3, 0x1042), -1)
+        s.sparse = SparseVM(s, 128 << 30)
+        s.sparse.attach(uc)
+        addr = call('mmap', 0, 77 << 30, 3, 0x1042)
+        self.assertGreater(addr, 0)
+        self.assertEqual(s.map_live, 0)
+        self.assertEqual(call('mmap', 0, 77 << 30, 3, 0x1042), -1)
+        self.assertEqual(call('mmap', 0, 4096, 7, 0x1042), -1)
+        p = addr + (72 << 30)
+        uc.mem_write(p, b'abc')
+        self.assertEqual(uc.mem_read(p, 3), b'abc')
+        self.assertEqual(s.map_peak, 1 << 20)
+        self.assertEqual(call('mprotect', p, PAGE, 1), 0)
+        with self.assertRaises(UcError):
+            uc.mem_write(p, b'123')
+        self.assertEqual(call('mprotect', p, PAGE, 7), -1)
+        self.assertEqual(call('mprotect', p, PAGE, 3), 0)
+        self.assertEqual(call('madvise', p, PAGE, 7), 0)
+        self.assertEqual(s.map_live, (1 << 20)-PAGE)
+        self.assertEqual(call('madvise', p, PAGE, 8), 0)
+        self.assertEqual(uc.mem_read(p, 3), bytes(3))
+        self.assertEqual(call('munmap', p, PAGE), 0)
+        self.assertFalse(s.sparse.touch(p-1, 2, 1))
+        with self.assertRaises(UcError):
+            uc.mem_write(p, b'x')
+        self.assertEqual(call('mmap', 0, PAGE, 3, 0x1042), p)
+        self.assertEqual(call('munmap', addr, 77 << 30), 0)
+        self.assertEqual((s.sparse.live, s.sparse.reserved, s.map_live), (0, 0, 0))
+        self.assertEqual(call('munmap', addr, PAGE), -1)
+
+    def test_sparse_vm_budget_and_protected_reservation(self):
+        from reserved_vm import SparseVM, PAGE
+        from unicorn import UcError
+        s, call, uc = self.proc, self.invoke, self.vm.uc
+        s.sparse = SparseVM(s, 1 << 30)
+        s.map_limit = 2 << 20
+        s.single_map_limit = PAGE
+        addr = call('mmap', 0, 1 << 30, 3, 0x1042)
+        self.assertTrue(s.sparse.touch(addr+4, 4, 2))
+        self.assertTrue(s.sparse.touch(addr+4, 4, 2))
+        self.assertEqual(s.map_live, 1 << 20)
+        self.assertFalse(s.sparse.touch(addr+(1 << 20), (1 << 20)+1, 1))
+        self.assertEqual(s.map_live, 1 << 20)
+        slot = call('mmap', 0, PAGE*4, 0, 0x1002)
+        self.assertNotEqual(slot, -1)
+        with self.assertRaises(UcError):
+            uc.mem_read(slot, 4)
+        self.assertEqual(call('mprotect', slot+PAGE, 2*PAGE, 3), -1)
+        self.assertEqual(call('mprotect', slot+PAGE, PAGE, 3), 0)
+        uc.mem_write(slot+PAGE, b'q')
+        self.assertEqual(call('mprotect', slot, 4*PAGE, 0), 0)
+        self.assertEqual(call('mprotect', slot+PAGE, PAGE, 3), 0)
+        self.assertEqual(uc.mem_read(slot+PAGE, 1), b'q')
+        self.assertEqual(call('munmap', slot+2*PAGE, PAGE), 0)
+        self.assertEqual(call('mmap', slot, PAGE, 3, 0x1012), slot)
+        self.assertEqual(call('munmap', slot, 2*PAGE), 0)
+        self.assertEqual(call('munmap', slot+3*PAGE, PAGE), 0)
+        self.assertFalse(s.reservations)
+        self.assertEqual(call('munmap', addr, 1 << 30), 0)
+        self.assertEqual(s.map_live, 0)
+
+    def test_guest_flock_lifetime_follows_last_descriptor(self):
+        import io
+        call = self.invoke
+        for fd in (3, 4):
+            self.proc.fds[fd] = f = io.BytesIO(b'test')
+            f.name = 'shared'
+        other = call('dup', 3)
+        self.assertEqual(call('flock', 3, 2), 0)
+        self.assertEqual(call('close', 3), 0)
+        self.assertEqual(call('flock', 4, 1 | 4), -1)
+        self.assertEqual(call('close', other), 0)
+        self.assertEqual(call('flock', 4, 1 | 4), 0)
+        self.assertEqual(call('flock', 4, 8 | 4), 0)
+        self.assertEqual(call('flock', 4, 3), -1)
+        self.assertEqual(call('close', 4), 0)
+        self.assertFalse(self.proc.advisory_locks)
+
+    def test_guest_dup_shares_cursor_and_survives_close(self):
+        import io
+        call = self.invoke
+        stream = self.proc.fds[3] = io.BytesIO(b'one-two')
+        self.proc.fd_flags[3] = 1
+        other = call('dup', 3)
+        self.assertEqual(other, 4)
+        self.assertNotIn(other, self.proc.fd_flags)
+        self.assertEqual(call('read', 3, LEFT, 4), 4)
+        self.assertEqual(call('close', 3), 0)
+        self.assertFalse(stream.closed)
+        self.assertEqual(call('read', other, RIGHT, 3), 3)
+        self.assertEqual(self.vm.uc.mem_read(RIGHT, 3), b'two')
+        self.assertEqual(call('close', other), 0)
+        self.assertTrue(stream.closed)
+        self.assertEqual(call('dup', 3), -1)
+
+    def test_image_section_lookup_and_checked_append(self):
+        vm, call = self.vm, self.invoke
+        vm.image.base = LEFT
+        vm.image.sections = {('__DATA', '__slot'): (RIGHT+16, 123)}
+        names = vm.bytes(b'__DATA\0__slot\0')
+        self.assertEqual(call('getsectiondata', LEFT, names, names+7, RIGHT), RIGHT+16)
+        self.assertEqual(self.proc.get(RIGHT), 123)
+        self.assertEqual(call('getsectiondata', LEFT+1, names, names+7, RIGHT), 0)
+        self.assertEqual(self.proc.get(RIGHT), 0)
+        dest, src = vm.bytes(b'xx\0____'), vm.bytes(b'12345\0')
+        with self.assertRaisesRegex(ValueError, 'destination'):
+            call('__strncat_chk', dest, src, 3, 5)
+        self.assertEqual(call('__strncat_chk', dest, src, 3, 6), dest)
+        self.assertEqual(vm.uc.mem_read(dest, 7), b'xx123\0_')
+
+    def test_guest_uuid_round_trip_and_jump_mask(self):
+        vm, call = self.vm, self.invoke
+        call('uuid_generate', LEFT)
+        call('uuid_unparse_upper', LEFT, RIGHT)
+        self.assertEqual(call('uuid_parse', RIGHT, LEFT+16), 0)
+        self.assertEqual(call('uuid_compare', LEFT, LEFT+16), 0)
+        self.assertEqual(call('uuid_is_null', LEFT), 0)
+        call('uuid_clear', LEFT+16)
+        self.assertEqual(call('uuid_is_null', LEFT+16), 1)
+        for save in (0, 1):
+            t = self.proc.threads.current
+            t.signal_mask = 3
+            self.assertEqual(call('sigsetjmp', LEFT+128, save), 0)
+            t.signal_mask = 16
+            self.assertEqual(call('siglongjmp', LEFT+128, 0), 1)
+            self.assertEqual(t.signal_mask, 3 if save else 16)
+
+    def test_dladdr_uses_resolved_guest_path(self):
+        def image(address, install):
+            obj = object.__new__(Image)
+            obj.base, obj.install_name = address, install
+            obj.segments = [SimpleNamespace(address=address, size=1024)]
+            obj.symbols = {'_entry': address + 8}
+            return obj
+        main, lib = image(LEFT, ''), image(RIGHT, '@rpath/component.dylib')
+        self.vm.image = SimpleNamespace(images=[main, lib])
+        self.proc.executable = '/Applications/Test.app/Contents/MacOS/Test'
+        self.proc.image_paths = {lib: '/Applications/Test.app/Contents/lib/component.dylib'}
+        for i, obj in enumerate((main, lib)):
+            self.assertEqual(self.invoke('dladdr', obj.base+16, LEFT), 1)
+            path, base, symbol, exact = struct.unpack('<4Q', self.vm.uc.mem_read(LEFT, 32))
+            self.assertEqual(path, self.invoke('_dyld_get_image_name', i))
+            self.assertEqual(self.vm.text(path), self.proc.image_paths.get(obj, self.proc.executable))
+            self.assertEqual((base, self.vm.text(symbol), exact), (obj.base, '_entry', obj.base+8))
+        self.assertEqual(self.invoke('dladdr', 123, LEFT), 0)
 
     def test_jit_sample_counts_survive_split_holes_and_address_reuse(self):
         from slice_clock import BlockProfile

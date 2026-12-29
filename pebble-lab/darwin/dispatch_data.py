@@ -7,6 +7,8 @@ FUNCTIONS = frozenset('''
     dispatch_data_create dispatch_data_get_size dispatch_data_create_map
     dispatch_data_create_concat dispatch_data_create_subrange
     dispatch_get_global_queue dispatch_retain dispatch_release
+    dispatch_source_create dispatch_source_set_event_handler dispatch_activate dispatch_source_get_data
+    dispatch_source_cancel dispatch_source_testcancel
 '''.split())
 LIMIT = 32 << 20
 KIND = 'OS_dispatch_data'
@@ -26,6 +28,9 @@ class DispatchData:
         self.live = self.peak = 0
         self.empty = self.free_token = 0
         self.queues = {}
+        self.pressure_type = 0
+        self.sources = set()
+        self.pressure_level = 1
 
     def _singleton(self, kind, data):
         ptr = self.vm.obj(kind, data)
@@ -39,6 +44,15 @@ class DispatchData:
 
     def bind(self, stubs):
         imports = set(self.vm.image.binds.values())
+        if '__dispatch_main_q' in imports:
+            foundation = self.vm.foundation
+            if not foundation.main_queue:
+                foundation.main_queue = self._singleton('OS_dispatch_queue', dict(
+                    label='com.apple.main-thread', qos=0, concurrent=False))
+            stubs['__dispatch_main_q'] = foundation.main_queue
+        if '__dispatch_source_type_memorypressure' in imports:
+            self.pressure_type = self.vm.alloc(8)
+            stubs['__dispatch_source_type_memorypressure'] = self.pressure_type
         if '__dispatch_data_empty' in imports:
             stubs['__dispatch_data_empty'] = self._empty()
         if '__dispatch_data_destructor_free' in imports:
@@ -94,7 +108,53 @@ class DispatchData:
             self.system._free(region.address)
             self.live -= region.size
 
+    def release_source(self, ptr, state):
+        self.sources.discard(ptr)
+        if state['handler']:
+            self.vm.callbacks.discard_handlers([state['handler']])
+        self.vm.ref(state['queue'], -1)
+
+    def pressure(self, level):
+        # Only guest-budget transitions. Do not observe host memory events.
+        if level == self.pressure_level:
+            return
+        self.pressure_level = level
+        for ptr in self.sources:
+            state = self.vm.handle(ptr, 'OS_dispatch_source')
+            if state['active'] and not state['cancelled'] and state['mask'] & level:
+                state['data'] = level
+                if state['handler']:
+                    callbacks = self.vm.callbacks
+                    callbacks.copy_then(state['handler'], callbacks.enqueue_main)
+
     def call(self, name, a, b, c, d, *rest):
+        if name == 'dispatch_source_create':
+            require(self.pressure_type and a == self.pressure_type and not b and c and not c & ~7
+                    and d and d == self.vm.foundation.main_queue, 'unsupported Dispatch source')
+            require(len(self.sources) < 64, 'too many memory pressure sources')
+            obj = self.vm.obj('OS_dispatch_source', dict(queue=self.vm.ref(d, 1), mask=c, handler=0,
+                                                        active=False, cancelled=False, data=0))
+            self.sources.add(obj)
+            return obj
+        if name.startswith('dispatch_source_') or name == 'dispatch_activate':
+            state = self.vm.handle(a, 'OS_dispatch_source')
+            if name == 'dispatch_source_get_data':
+                return state['data']
+            if name == 'dispatch_source_testcancel':
+                return int(state['cancelled'])
+            if name == 'dispatch_source_cancel':
+                state['cancelled'] = True
+                return 0
+            if name == 'dispatch_activate':
+                state['active'] = True
+                return 0
+            if name == 'dispatch_source_set_event_handler':
+                def assign(block):
+                    if state['handler']:
+                        self.vm.callbacks.discard_handlers([state['handler']])
+                    state['handler'] = block
+                    return 0
+                return self.vm.callbacks.copy_then(b, assign)
         vm = self.vm
         if name == 'dispatch_get_global_queue':
             if b or a not in (0, 2, (1 << 64)-2, (1 << 64)-32768, 9, 17, 21, 25, 33):
@@ -106,7 +166,7 @@ class DispatchData:
             return self.queues[a]
         if name in ('dispatch_retain', 'dispatch_release'):
             require(vm.objects.get(a, [None])[0] in (KIND, 'OS_dispatch_queue', 'OS_dispatch_semaphore',
-                                                     'OS_dispatch_group'),
+                                                     'OS_dispatch_group', 'OS_dispatch_source'),
                     'expected Dispatch object')
             vm.ref(a, 1 if name == 'dispatch_retain' else -1)
             return 0

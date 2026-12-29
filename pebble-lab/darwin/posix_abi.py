@@ -19,15 +19,17 @@ from memory_file import MemoryFile
 from local_streams import Endpoint, CALLS as STREAM_CALLS
 
 FUNCTIONS = STREAM_CALLS | accelerate.FUNCTIONS | set("""
+uuid_generate uuid_generate_random uuid_clear uuid_copy uuid_is_null uuid_compare
+uuid_parse uuid_unparse uuid_unparse_lower uuid_unparse_upper
 CCRandomGenerateBytes arc4random arc4random_buf rand srand random srandom SecTrustCopyAnchorCertificates
 clGetPlatformIDs MPSSupportsMTLDevice _dyld_find_unwind_sections
 sigaction signal sigaltstack sigprocmask pthread_sigmask sigpending sbrk OSAtomicCompareAndSwap32Barrier OSAtomicCompareAndSwap64Barrier
 os_log_create os_log_type_enabled os_signpost_enabled os_signpost_id_make_with_pointer
 _os_log_impl _os_signpost_emit_with_name_impl
-CC_MD5 CC_SHA1 CC_SHA256 CC_SHA512 strncat div ldiv abs labs
+CC_MD5 CC_SHA1 CC_SHA256 CC_SHA512 strncat __strncat_chk div ldiv abs labs
 CC_MD5_Init CC_MD5_Update CC_MD5_Final CC_SHA1_Init CC_SHA1_Update CC_SHA1_Final
 CC_SHA256_Init CC_SHA256_Update CC_SHA256_Final
-NSSearchPathForDirectoriesInDomains NSHomeDirectory NSTemporaryDirectory listxattr getxattr _tlv_bootstrap
+NSSearchPathForDirectoriesInDomains NSHomeDirectory NSTemporaryDirectory NSUserName NSFullUserName listxattr getxattr _tlv_bootstrap
 _NSGetEnviron _NSGetArgv _NSGetArgc getprogname
 CFPreferencesCopyAppValue CFPreferencesGetAppBooleanValue CFPreferencesGetAppIntegerValue
 proc_pidpath _NSGetExecutablePath access isatty tcgetattr tcsetattr ioctl fileno getc fgetc ungetc realpath realpath$DARWIN_EXTSN
@@ -40,7 +42,7 @@ host_get_clock_service clock_get_time host_page_size host_statistics64 task_set_
 geteuid getegid getgid getpwuid_r getppid sysconf getrlimit setrlimit getrusage getpagesize kqueue uname gethostname getentropy task_info
 malloc_create_zone malloc_destroy_zone malloc_default_zone malloc_set_zone_name malloc_zone_malloc
 malloc_zone_free malloc_zone_realloc malloc_zone_calloc malloc_zone_size malloc_zone_valloc
-posix_memalign aligned_alloc dladdr
+posix_memalign aligned_alloc backtrace dladdr
 mbtowc mbtowc_l mbrtowc mbrtowc_l mbrlen_l btowc_l wctob_l mbsrtowcs_l mbsnrtowcs_l
 wcsrtombs_l wcsnrtombs_l
 wctomb wcrtomb_l ___mb_cur_max ___mb_cur_max_l
@@ -247,7 +249,7 @@ def _compare(system, name, a, b, c, d, e):
 
 def _scan_integers(system, data, fmt, ap):
     """Small ARM64 sscanf subset. All destination pointers are guest stack arguments."""
-    parts = re.findall(rb'%%|%[0-9]{0,4}(?:h{0,2}[duxX]|[sc])|\s+|[^%\s]+', fmt)
+    parts = re.findall(rb'%%|%[0-9]{0,4}(?:(?:h{0,2}|l{1,2}|z)[duxX]|[sc])|\s+|[^%\s]+', fmt)
     require(b''.join(parts) == fmt and len(parts) <= 128, 'unsupported sscanf format')
     pos = written = 0
     for token in parts:
@@ -277,8 +279,8 @@ def _scan_integers(system, data, fmt, ap):
                 continue
             base = 16 if kind in (b'x', b'X') else 10
             pattern = rb'[+-]?(?:0[xX])?[0-9a-fA-F]+' if base == 16 else rb'[+-]?[0-9]+'
-            digits = token[1:-1].rstrip(b'h')
-            size = 4 >> (len(token) - 2 - len(digits))
+            digits = token[1:-1].rstrip(b'hlz')
+            size = {b'': 4, b'h': 2, b'hh': 1, b'l': 8, b'll': 8, b'z': 8}[token[len(digits)+1:-1]]
             width = int(digits or 4096)
             require(0 < width <= 4096, 'invalid sscanf width')
             match = re.compile(pattern).match(data, pos, pos+width)
@@ -288,7 +290,7 @@ def _scan_integers(system, data, fmt, ap):
             value = int(match[0], base)
             dest = system.get(ap+8*written)
             require(dest and dest <= (1 << 64)-size, 'invalid sscanf destination')
-            system.put(dest, {4: 'I', 2: 'H', 1: 'B'}[size], value & ((1 << (8 * size)) - 1))
+            system.put(dest, {8: 'Q', 4: 'I', 2: 'H', 1: 'B'}[size], value & ((1 << (8 * size)) - 1))
             written += 1
             pos = match.end()
         else:
@@ -546,9 +548,11 @@ def call(system, name, a, b, c, d, e, f, g, h):
             digest.update(read(a + offset, min(length-offset, 1 << 20)))
         write(c, digest.digest())
         return c
-    if name == 'strncat':
+    if name in ('strncat', '__strncat_chk'):
         length = call(system, 'strnlen', b, c, 0, 0, 0, 0, 0, 0)
-        write(a + len(vm.cstring(a)), bytes(read(b, length)) + b'\0')
+        prefix = len(vm.cstring(a))
+        require(name == 'strncat' or prefix + length < d, 'checked string exceeds destination')
+        write(a + prefix, bytes(read(b, length)) + b'\0')
         return a
     if name == '_NSGetEnviron':
         return system.environ_ptr
@@ -586,6 +590,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
                 gate.remember_tlv(t, a, offset, address)
             return address
         raise ValueError('invalid thread local descriptor')
+    if name in ('NSUserName', 'NSFullUserName'):
+        return vm.kit.nsstring('guest', True)
     if name in ('NSHomeDirectory', 'NSTemporaryDirectory'):
         return vm.kit.nsstring('/Users/guest' if name == 'NSHomeDirectory' else '/tmp/', True)
     if name == 'NSSearchPathForDirectoriesInDomains':
@@ -622,6 +628,50 @@ def call(system, name, a, b, c, d, e, f, g, h):
         if b:
             write(a, os.urandom(b))
         return 0
+    if name.startswith('uuid_'):
+        import uuid
+        if name in ('uuid_generate', 'uuid_generate_random'):
+            write(a, uuid.uuid4().bytes)
+        elif name == 'uuid_clear':
+            write(a, bytes(16))
+        elif name == 'uuid_copy':
+            write(a, bytes(read(b, 16)))
+        elif name == 'uuid_is_null':
+            return int(not any(read(a, 16)))
+        elif name == 'uuid_compare':
+            x, y = read(a, 16), read(b, 16)
+            return int(x > y) - int(x < y)
+        elif name == 'uuid_parse':
+            raw = vm.text(a)
+            if not re.fullmatch('[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', raw):
+                return -1
+            write(b, uuid.UUID(raw).bytes)
+        elif name.startswith('uuid_unparse'):
+            raw = str(uuid.UUID(bytes=bytes(read(a, 16))))
+            write(b, (raw if name.endswith('_lower') else raw.upper()).encode() + b'\0')
+        else:
+            raise NotImplementedError(name)
+        return 0
+    if name == 'backtrace':
+        from unicorn.arm64_const import UC_ARM64_REG_FP as FP, UC_ARM64_REG_LR as LR
+        thread = system.threads.current
+        count = min(ct.c_int32(b).value, 4096)
+        if count <= 0:
+            return 0
+        fp, pc, low = vm.uc.reg_read_batch((FP, LR, SP))
+        low = max(thread.stack, low)
+        result = []
+        while len(result) < count:
+            if not any(s.prot & 4 and s.address <= pc < s.address+s.filesz for s in vm.image.segments):
+                break
+            result.append(pc)
+            if fp % 16 or fp < low or fp+16 > thread.stack+thread.size:
+                break
+            low = fp+16
+            fp, pc = struct.unpack('<QQ', read(fp, 16))
+        if result:
+            system.put(a, 'Q'*len(result), *result)
+        return len(result)
     if name == 'dladdr':
         import dyld_images
         for index, image in enumerate(getattr(vm.image, 'images', [vm.image])):

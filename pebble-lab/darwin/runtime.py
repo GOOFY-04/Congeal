@@ -252,6 +252,10 @@ class Darwin:
         self.blocks.add(current.pc)
         self.blocks.add(previous.pc)
     def _invalid(self,uc,access,addr,size,value,user):
+        if access in (u.UC_MEM_READ_UNMAPPED, u.UC_MEM_WRITE_UNMAPPED):
+            sparse = getattr(self.extension, 'sparse', None)
+            if sparse and sparse.touch(addr, size, 2 if access == u.UC_MEM_WRITE_UNMAPPED else 1):
+                return True
         key=(addr+0x8000)&~0xffff
         if key in self.unresolved:
             self.trace.append('unresolved '+self.unresolved[key]+' offset='+str(addr-key))
@@ -296,6 +300,12 @@ class Darwin:
             require(region and (region(dst,size) or (not fill and region(src,size))), 'copy length')
         else:
             require(size>=0,'copy length')
+        sparse = getattr(getattr(self, 'extension', None), 'sparse', None)
+        if sparse and size:
+            if sparse.contains(dst, size):
+                require(sparse.touch(dst, size, 2), 'invalid sparse write')
+            if not fill and sparse.contains(src, size):
+                require(sparse.touch(src, size, 1), 'invalid sparse read')
         backward=not fill and src<dst<src+size
         # The Python wrapper creates a ctypes buffer, a bytearray and a
         # bytes object for each chunk. Keep a single bounded host buffer per
@@ -376,6 +386,10 @@ class Darwin:
                 self.ref(ob[1]['info'],-1)
             if kind in ('CFRunLoopTimer','CFRunLoopObserver'):
                 self.callbacks.discard_handlers([ob[1]['block']])
+            if kind=='NSFileHandle' and ob[1] and ob[1].get('owns'):
+                self.kit.message(p, 'closeFile')
+            if kind=='CFRunLoopSource' and ob[1].get('owns'):
+                self.ref(ob[1]['context'],-1)
             if kind=='CFURLEnumerator':
                 self.ref(ob[1][0],-1)
             if kind=='NSMenu' and ob[1]:
@@ -409,6 +423,7 @@ class Darwin:
             if kind=='MTLCommandBuffer' and self.encoder:self.encoder.release_command(p,ob[1])
             if kind=='MTLCommandQueue' and self.encoder:self.encoder.queues.release(p)
             if kind=='OS_dispatch_data' and ob[1]:self.extension.dispatch_data.destroy(ob[1])
+            if kind=='OS_dispatch_source':self.extension.dispatch_data.release_source(p,ob[1])
             if self.pipeline and kind.startswith('MTL'):
                 self.pipeline.release(p)
             if kind=='MTLLibrary':self.library_sources.pop(p,None)

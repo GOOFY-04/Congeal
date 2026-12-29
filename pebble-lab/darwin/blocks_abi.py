@@ -287,6 +287,14 @@ class Blocks:
             return 0
         raise NotImplementedError(name)
 
+    def enqueue_main(self, copied):
+        queue = self.vm.foundation.main_queue
+        fifo = self.ready.setdefault(queue, deque())
+        require(queue and len(fifo) < 256, 'invalid main queue or dispatch backlog')
+        fifo.append(copied)
+        self.vm.ref(queue, 1)
+        return 0
+
     def backlog(self):
         return {self.vm.handle(q, 'OS_dispatch_queue')['label']:len(fifo)
                 for q,fifo in self.ready.items() if fifo}

@@ -33,6 +33,9 @@ def executable(path):
 
 FAT_MAGIC = (b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf')
 MACH_MAGIC = b'\xcf\xfa\xed\xfe'
+# Large UE shipping binaries can include over 100 MiB of __LINKEDIT.
+# Keep the selected slice within the existing whole-file and mapping limits.
+MAX_ARM_SLICE = 512 << 20
 
 def arm_slice(header, length):
     """Locate an ARM64 (not arm64e) slice using at most the fat directory."""
@@ -46,7 +49,7 @@ def arm_slice(header, length):
     for i in range(count):
         cpu, sub, off, size, *_ = st.unpack_from(header, 8+i*st.size)
         if cpu == 0x100000c and sub & 0xffffff == 0:
-            require(32 <= size <= 256*1024**2 and end <= off <= length-size,
+            require(32 <= size <= MAX_ARM_SLICE and end <= off <= length-size,
                     'invalid arm64 slice bounds')
             return off, size
     raise ValueError('no arm64 slice')
@@ -84,7 +87,7 @@ class Image:
         self.fat=raw[:4] in FAT_MAGIC
         if self.fat:
             raw=span(raw,*arm_slice(raw,len(raw)))
-        require(len(raw)<=256*1024**2,'unexpected arm64 image size')
+        require(len(raw)<=MAX_ARM_SLICE,'unexpected arm64 image size')
         magic,cpu,sub,kind,ncmds,sz,flags,_=get(raw,0,'8I')
         require(magic==0xfeedfacf and cpu==0x100000c and sub&0xffffff==0 and kind==(8 if module else (6 if dylib else 2)),
                 'unexpected image type or architecture (requires arm64)')
@@ -157,13 +160,22 @@ class Image:
         weak_refs=set()
         if sym:
             npos,n,sp,ss=sym
-            require(n<=1000000 and npos+n*16<=len(raw),'invalid symbol table')
-            strings=span(raw,sp,ss)
-            for i in range(n):
-                no,tag,sect,desc,val=get(raw,npos+i*16,'IBBHQ')
-                nm=string(strings,no)
-                names.append(nm)
-                if not tag&0x0e and desc&0x40:weak_refs.add(i)  # N_UNDF, N_WEAK_REF
+            require(n<=2000000 and npos+n*16<=len(raw) and sp+ss<=len(raw),'invalid symbol table')
+            # Chained and dyld fixups carry their own import names. Avoid
+            # copying the string table and building a second index for them.
+            indexed = not (fix or (dyld and any(dyld[1:8:2])))
+            entries = memoryview(raw)[npos:npos+n*16]
+            remaining = 192 << 20
+            for i, (no,tag,sect,desc,val) in enumerate(struct.iter_unpack('<IBBHQ', entries)):
+                start = sp + no
+                end = raw.find(b'\0', start, min(start+4096,sp+ss))
+                require(0<=no<ss and end>=start,'unterminated string')
+                remaining -= end-start
+                require(remaining>=0, 'symbol names exceed budget')
+                nm=raw[start:end].decode('utf8')
+                if indexed:
+                    names.append(nm)
+                    if not tag&0x0e and desc&0x40:weak_refs.add(i)  # N_UNDF, N_WEAK_REF
                 if tag&14==14 and nm:
                     self.symbols[nm]=val
                     if tag==0xf:self.exports[nm]=val

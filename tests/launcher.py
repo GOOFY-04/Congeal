@@ -1697,10 +1697,14 @@ class AvailabilityTests(unittest.TestCase):
         self.assertEqual(struct.unpack('<iii', vm.uc.mem_read(RIGHT+32, 12)), (-2, 8, 15))
         self.assertEqual(scan(b'none'), 0)
         self.assertEqual(scan(b''), -1)
-        for fmt in (b'%n', b'%s%n', b'%d%d%f', b'%', b'%ld'):
+        for fmt in (b'%n', b'%s%n', b'%d%d%f', b'%', b'%llld'):
             with self.assertRaisesRegex(ValueError, 'sscanf'):
                 scan(b'2 3 4', fmt)
         self.assertEqual(struct.unpack('<iii', vm.uc.mem_read(RIGHT+32, 12)), (-2, 8, 15))
+        self.assertEqual(scan(b'-12500478001', b'%ld'), 1)
+        self.assertEqual(struct.unpack('<q', vm.uc.mem_read(RIGHT+32, 8))[0], -12500478001)
+        self.assertEqual(scan(b'70000', b'%zu'), 1)
+        self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(RIGHT+32, 8))[0], 70000)
         self.assertEqual(scan(b'  abcdef g', b'%3s%s%c'), 3)
         self.assertEqual(bytes(vm.uc.mem_read(RIGHT+32, 9)), b'abc\0def\0 ')
         self.system.put(RIGHT, 'Q', 0)

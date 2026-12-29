@@ -2,18 +2,21 @@
 import struct
 import uuid
 import cf_loop
+import font_catalog
+import run_sources
 from image import require
 
-FUNCTIONS = cf_loop.FUNCTIONS | set("""
-UpdateSystemActivity IORegisterForSystemPower IONotificationPortGetRunLoopSource CFRunLoopAddSource CFRunLoopRemoveSource
+FUNCTIONS = cf_loop.FUNCTIONS | run_sources.FUNCTIONS | set("""
+IOPSCopyPowerSourcesInfo IOPSCopyPowerSourcesList IOPSGetPowerSourceDescription
+SecStaticCodeCreateWithPath UpdateSystemActivity IORegisterForSystemPower IONotificationPortGetRunLoopSource CFRunLoopAddSource CFRunLoopRemoveSource
 CFURLEnumeratorCreateForMountedVolumes CFURLEnumeratorGetNextURL CFURLCopyResourcePropertyForKey
 CFURLCopyFileSystemPath CFURLGetFileSystemRepresentation CFURLCreateWithFileSystemPath
-CFBundleGetMainBundle CFBundleCreate CFBundleGetIdentifier CFBundleCopyExecutableURL CFBundleCopyPrivateFrameworksURL
+CFBundleGetMainBundle CFBundleCreate CFBundleCopyBundleURL CFBundleGetIdentifier CFBundleCopyExecutableURL CFBundleCopyPrivateFrameworksURL
 SCDynamicStoreCopyComputerName SCDynamicStoreCopyProxies CFNetworkCopySystemProxySettings
-LSSharedFileListCreate LSSharedFileListCopySnapshot CFBooleanGetValue CFLocaleCopyCurrent CFLocaleGetIdentifier CFLocaleGetValue CFUUIDCreate CFUUIDCreateString CFUUIDGetUUIDBytes CFUUIDCreateFromUUIDBytes CFRelease CFRetain TISCopyCurrentKeyboardInputSource
+LSSharedFileListCreate LSSharedFileListCopySnapshot CFBooleanGetValue CFLocaleCopyPreferredLanguages CFLocaleCopyCurrent CFLocaleGetIdentifier CFLocaleGetValue CFUUIDCreate CFUUIDCreateString CFUUIDGetUUIDBytes CFUUIDCreateFromUUIDBytes CFRelease CFRetain TISCopyCurrentKeyboardInputSource
 TISCopyCurrentASCIICapableKeyboardLayoutInputSource TISCopyCurrentKeyboardLayoutInputSource TISGetInputSourceProperty LMGetKbdType UCKeyTranslate
 CTFontManagerCopyAvailableFontFamilyNames CTFontDescriptorCreateWithAttributes
-CTFontCreateWithFontDescriptor CTFontDescriptorCopyAttribute
+CTFontCreateWithFontDescriptor CTFontDescriptorCopyAttribute CTFontCreateWithName CTFontCopyAttribute
 CFRunLoopGetCurrent CFRunLoopGetMain CFRunLoopRun CFRunLoopRunInMode CFRunLoopStop CFRunLoopWakeUp
 CFNotificationCenterGetDistributedCenter CFNotificationCenterAddObserver CFNotificationCenterRemoveObserver
 IONotificationPortCreate IOPMAssertionCreateWithDescription IOPMAssertionRelease
@@ -24,7 +27,7 @@ CFSetGetCount CFSetGetValues CFNumberCreate CFNumberGetValue
 CFGetTypeID CFArrayGetTypeID CFDictionaryGetTypeID CFNumberGetTypeID CFStringGetTypeID CFDataGetTypeID CFEqual
 CFDictionaryAddValue CFDictionaryContainsKey CFStringGetSystemEncoding CFDictionaryCreate CFDictionaryCreateMutableCopy
 CFArrayCreate CFArrayCreateMutable CFArrayAppendValue CFArrayRemoveValueAtIndex
-CFStringCompare CFStringHasPrefix CFStringHasSuffix CFStringCreateWithCharacters
+CFStringCompare CFStringHasPrefix CFStringHasSuffix CFStringCreateWithCharacters CFStringCreateWithBytes
 CFStringCreateWithCString CFStringCreateWithCStringNoCopy CFStringGetCString
 CFStringGetCStringPtr CFStringGetLength CFStringGetFastestEncoding
 CFStringGetMaximumSizeForEncoding CFStringGetBytes CFArrayGetCount CFArrayGetValueAtIndex
@@ -36,7 +39,9 @@ CFDictionaryCreateMutable CFDictionarySetValue CFDictionaryGetValue CFDictionary
 _TYPES = {'NSString': 1, 'NSData': 2, 'NSDictionary': 3, 'NSArray': 4, 'NSNumber': 5, 'NSSet': 6}
 _NUMBER = {i: t for i, t in enumerate('bhiqfdbhiqqfdqqd', 1)}
 UTF8 = 0x08000100
-_CODECS = {UTF8: 'utf-8', 0x600: 'ascii', 0x100: 'utf-16-le', 0x201: 'latin-1', 0: 'mac_roman'}
+_CODECS = {UTF8: 'utf-8', 0x600: 'ascii', 0x100: 'utf-16-le', 0x201: 'latin-1', 0: 'mac_roman',
+           0x14000100: 'utf-16-le', 0x10000100: 'utf-16-be', 0x0c000100: 'utf-32-le',
+           0x1c000100: 'utf-32-le', 0x18000100: 'utf-32-be'}
 
 
 def codec(n):
@@ -113,6 +118,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return 0  # No Darwin Mach notification service in the guest.
     if name in ('CFRunLoopGetCurrent', 'CFRunLoopGetMain'):
         return cf_loop.current(system, name == 'CFRunLoopGetMain')
+    if name in run_sources.FUNCTIONS or name in ('CFRunLoopAddSource', 'CFRunLoopRemoveSource'):
+        return run_sources.call(system, name, a, b, c)
     if name in cf_loop.FUNCTIONS:
         return cf_loop.call(system, name, a, b, c, d, e)
     if name in ('CFRunLoopRun', 'CFRunLoopRunInMode'):
@@ -123,6 +130,18 @@ def call(system, name, a, b, c, d, e, f, g, h):
         if state.pop('stop', False):
             return 2  # kCFRunLoopRunStopped
         require(not state.get('timers'), 'CFRunLoop with live timers')
+        if state.get('custom'):
+            mode = vm.handle(a, 'NSString') if name == 'CFRunLoopRunInMode' else run_sources.DEFAULT
+            ready = run_sources.pending(vm, state, mode)
+            if ready:
+                source, pc, context = ready
+
+                def handled():
+                    vm.ref(source, -1)
+                    return 4  # kCFRunLoopRunHandledSource
+                return run_sources.invoke(vm, pc, (context,), handled)
+            if name == 'CFRunLoopRunInMode' and any(k[1] in (mode, run_sources.COMMON) for k in state['custom']):
+                return 3  # nonblocking polling
         if name == 'CFRunLoopRun' and state.get('hid'):
             system.threads.pause('cf_run_loop', ptr)
             return 0
@@ -135,10 +154,26 @@ def call(system, name, a, b, c, d, e, f, g, h):
         else:
             state['wake'] = True
         return 0
+    if name == 'SecStaticCodeCreateWithPath':
+        # Windows does not provide a Security.framework signing service.
+        # Return errSecUnimplemented, never a fabricated code object or
+        # verification result. The guest decides how to handle this error.
+        if c:
+            system.put(c, 'Q', 0)
+        return -4
     if name == 'UpdateSystemActivity':
         # Refresh only the guest idle clock. Do not alter Windows power policy.
         import time
         system.last_system_activity = time.monotonic()
+        return 0
+    if name == 'IOPSCopyPowerSourcesInfo':
+        return vm.obj('PowerSourcesInfo', ())
+    if name == 'IOPSCopyPowerSourcesList':
+        vm.handle(a, 'PowerSourcesInfo')
+        # The virtual desktop has no battery or UPS.
+        return vm.objc.array_taking_ownership([])
+    if name == 'IOPSGetPowerSourceDescription':
+        vm.handle(a, 'PowerSourcesInfo')
         return 0
     if name == 'IORegisterForSystemPower':
         # Guest-local registration. No host power transitions are forwarded.
@@ -155,17 +190,6 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return handle
     if name == 'IONotificationPortGetRunLoopSource':
         return vm.handle(a, 'IONotificationPort')
-    if name in ('CFRunLoopAddSource', 'CFRunLoopRemoveSource'):
-        vm.handle(a, 'NSRunLoop')
-        loops = vm.handle(b, 'CFRunLoopSource')['loops']
-        key = (a, vm.handle(c, 'NSString'))
-        if name == 'CFRunLoopAddSource' and key not in loops:
-            loops.add(key)
-            vm.ref(b, 1)
-        elif name == 'CFRunLoopRemoveSource' and key in loops:
-            loops.remove(key)
-            vm.ref(b, -1)
-        return 0
     if name == 'IOHIDManagerCreate':
         # No physical devices are forwarded from the host. Enumerate a
         # process-local empty device set and preserve registration state.
@@ -256,9 +280,18 @@ def call(system, name, a, b, c, d, e, f, g, h):
             vm.ref(items.pop(b), -1)
         return 0
     if name == 'CTFontManagerCopyAvailableFontFamilyNames':
-        # No system fonts are mounted in the guest. Bundled game fonts
-        # remain accessible through their ordinary resource paths.
-        return vm.objc.array_taking_ownership([])
+        families = sorted({family for family, _, _ in font_catalog.catalog(system)})
+        return vm.objc.array_taking_ownership(vm.kit.nsstring(family) for family in families)
+    if name == 'CTFontCreateWithName':
+        return font_catalog.match(system, vm.handle(a, 'NSString'), fallback=True)
+    if name == 'CTFontCopyAttribute':
+        font = vm.handle(a, 'CTFont')
+        attribute = vm.handle(b, 'NSString')
+        if attribute == 'kCTFontURLAttribute':
+            return vm.obj('NSURL', font['url'])
+        if attribute == 'kCTFontFamilyNameAttribute':
+            return vm.kit.nsstring(font['family'])
+        return 0
     if name == 'CTFontDescriptorCreateWithAttributes':
         values = vm.handle(a, 'NSDictionary')
         key = 'kCTFontFamilyNameAttribute'
@@ -268,8 +301,7 @@ def call(system, name, a, b, c, d, e, f, g, h):
         family = vm.handle(values[key], 'NSString') if key in values else None
         return vm.obj('CTFontDescriptor', dict(family=family))
     if name == 'CTFontCreateWithFontDescriptor':
-        vm.handle(a, 'CTFontDescriptor')
-        return 0
+        return font_catalog.match(system, vm.handle(a, 'CTFontDescriptor')['family'])
     if name == 'CTFontDescriptorCopyAttribute':
         desc = vm.handle(a, 'CTFontDescriptor')
         key = vm.handle(b, 'NSString')
@@ -310,7 +342,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
     if name == 'CFBundleCreate':
         bundle = vm.foundation.message(vm.objc.cls('NSBundle'), 'bundleWithURL:', b, 0, 0)
         return vm.ref(bundle, 1) if bundle else 0
-    if name in ('CFBundleCopyExecutableURL', 'CFBundleCopyPrivateFrameworksURL', 'CFBundleGetIdentifier'):
+    if name in ('CFBundleCopyBundleURL', 'CFBundleCopyExecutableURL', 'CFBundleCopyPrivateFrameworksURL',
+                'CFBundleGetIdentifier'):
         info = vm.handle(a, 'NSBundle') or {}
         if name == 'CFBundleGetIdentifier':
             if 'bundleRoot' in info:
@@ -321,6 +354,9 @@ def call(system, name, a, b, c, d, e, f, g, h):
             if not hasattr(system, 'cf_bundle_identifier'):
                 system.cf_bundle_identifier = vm.obj('NSString', identifier)
             return system.cf_bundle_identifier
+        if name == 'CFBundleCopyBundleURL':
+            root = info.get('bundleRoot', system.bundle)
+            return vm.obj('NSURL', root) if root else 0
         if name == 'CFBundleCopyPrivateFrameworksURL':
             path = info.get('bundleRoot', system.bundle) + '/Contents/Frameworks'
             return vm.obj('NSURL', path) if path in system.dirs else 0
@@ -350,6 +386,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
         return vm.obj('NSArray', [])
     if name == 'CFBooleanGetValue':
         return int(bool(vm.handle(a, 'NSNumber')))
+    if name == 'CFLocaleCopyPreferredLanguages':
+        return vm.objc.array_taking_ownership([vm.obj('NSString', 'en-US')])
     if name == 'CFLocaleCopyCurrent':
         return vm.obj('NSLocale', 'en_US')
     if name in ('CFLocaleGetIdentifier', 'CFLocaleGetValue'):
@@ -437,6 +475,19 @@ def call(system, name, a, b, c, d, e, f, g, h):
         if c:
             write(d, raw[b:b+c])
         return 0
+    if name == 'CFStringCreateWithBytes':
+        require(not a and c <= 8 << 20 and (not c or b), 'invalid CFString byte range')
+        data = bytes(vm.uc.mem_read(b, c)) if c else b''
+        encoding = codec(d)
+        if e & 255:
+            if d == UTF8:
+                encoding = 'utf-8-sig'
+            elif d == 0x100:
+                encoding = 'utf-16' if data.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-16-be'
+        try:
+            return vm.obj('NSString', data.decode(encoding))
+        except UnicodeError:
+            return 0
     if name == 'CFStringCreateWithCharacters':
         require(c <= 4 << 20, 'oversized Unicode string')
         return vm.obj('NSString', bytes(vm.uc.mem_read(b, c*2)).decode('utf-16-le', 'surrogatepass') if c else '')
@@ -463,7 +514,8 @@ def call(system, name, a, b, c, d, e, f, g, h):
         except UnicodeError:
             return 0
     if name == 'CFStringGetMaximumSizeForEncoding':
-        return min(2**63-1, a*{'utf-8': 3, 'utf-16-le': 2}.get(codec(b), 1))
+        return min(2**63-1, a*{'utf-8': 3, 'utf-16-le': 2, 'utf-16-be': 2,
+                               'utf-32-le': 4, 'utf-32-be': 4}.get(codec(b), 1))
     s = vm.handle(a, 'NSString')
     if name == 'CFStringGetLength':
         return len(s.encode('utf-16-le')) // 2

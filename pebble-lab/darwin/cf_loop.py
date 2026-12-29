@@ -2,6 +2,7 @@
 import math
 import time
 import clocks
+import run_sources
 from unicorn.arm64_const import UC_ARM64_REG_LR as LR, UC_ARM64_REG_X0 as X0
 from guest_errors import EventLoopReady
 from image import require
@@ -250,6 +251,9 @@ def pump(vm):
             or (preview and preview.keyboard and preview.window and preview.window.events)):
         if deliver_event(vm, loop, app):
             return None
+    if loop.get('custom') and (ready := run_sources.pending(vm, loop)):
+        loop['callback'], perform, info = ready
+        return vm.branch(perform, info)
     sources = {ptr: kind for (ptr, _), kind in loop.get('sources', {}).items()}
     timers = sorted((vm.handle(p, k)['deadline'], vm.handle(p, k)['order'], p)
                     for p, k in sources.items() if k in (TIMER, 'NSTimer'))
@@ -277,6 +281,10 @@ def pump(vm):
             if (preview and preview.window and getattr(preview.window, 'hwnd', None)
                     and state.get('running')):
                 poll = time.monotonic() + .025
+                deadline = min(poll, deadline) if deadline is not None else poll
+            if loop.get('custom') and any(not t.exited and t is not system.threads.main
+                                          for t in system.threads.threads.values()):
+                poll = time.monotonic() + .005
                 deadline = min(poll, deadline) if deadline is not None else poll
             if deadline is not None:
                 system.threads.pause('sleep', deadline)

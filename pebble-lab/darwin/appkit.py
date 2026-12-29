@@ -4,6 +4,7 @@ All object addresses are guest addresses. The menu graph is built exclusively by
 guest messages. No application resources, host environment or clipboard are read.
 """
 import cf_loop
+import ns_thread
 import hashlib
 import math
 import posixpath
@@ -96,7 +97,7 @@ class AppKit:
         NSApplication NSMenu NSMenuItem NSString NSWindow NSAlert NSButton NSTextField NSNotification
         NSProcessInfo NSLock NSBundle NSDictionary NSMutableDictionary NSArray NSMutableArray NSEnumerator NSNumber AVAudioEngine
         NSSet NSMutableSet NSTrackingArea NSAttributedString NSMutableAttributedString
-        NSDate NSDateFormatter NSRunLoop NSTimer NSAppleEventManager NSRegularExpression NSTextCheckingResult NSEvent NSCursor NSInputManager
+        NSDate NSDateFormatter NSRunLoop NSTimer NSThread NSFileHandle NSAppleEventManager NSRegularExpression NSTextCheckingResult NSEvent NSCursor NSInputManager
         NSRunningApplication NSScreen NSNotificationCenter NSDistributedNotificationCenter NSWorkspace NSLocale NSAppearance NSView GCController CAMetalLayer NSColor NSColorSpace
         MTLCompileOptions NSBitmapImageRep NSImage
     """.split())
@@ -123,6 +124,8 @@ class AppKit:
             '_kCFRunLoopDefaultMode': 'kCFRunLoopDefaultMode',
             '_NSRunLoopCommonModes': 'kCFRunLoopCommonModes',
             '_NSDefaultRunLoopMode': 'kCFRunLoopDefaultMode',
+            '_NSModalPanelRunLoopMode': 'NSModalPanelRunLoopMode',
+            '_NSEventTrackingRunLoopMode': 'NSEventTrackingRunLoopMode',
             '_NSPasteboardTypeString': 'public.utf8-plain-text',
             '_AVMediaTypeAudio': 'soun',
             '_AVMediaTypeVideo': 'vide',
@@ -427,6 +430,13 @@ class AppKit:
             item = self._new(name, auto=True)
             self.vm.handle(item, name)['separator'] = True
             return item
+        if name == 'NSThread' and op in ('mainThread', 'currentThread', 'isMainThread', 'isMultiThreaded'):
+            scheduler = self.vm.extension.threads
+            if op == 'isMainThread':
+                return int(scheduler.current is scheduler.main)
+            if op == 'isMultiThreaded':
+                return int(len(scheduler.threads) > 1)
+            return ns_thread.current(self, scheduler.main if op == 'mainThread' else scheduler.current)
         if name == 'NSProcessInfo' and op == 'processInfo':
             if not self.process:
                 self.process = self._new(name)
@@ -642,7 +652,7 @@ class AppKit:
             for record in self.objc.hierarchy(self.objc.cls(kind)):
                 if record.is_host and record.name == 'MTKView':
                     return self._view(p, v, op, a)
-                if record.is_host and record.name in ('NSApplication','NSWindow','NSView'):
+                if record.is_host and record.name in ('NSApplication','NSWindow','NSView','NSThread'):
                     kind=record.name
                     break
         name = v if kind == 'Class' else kind
@@ -727,6 +737,38 @@ class AppKit:
             v = self.vm.objects[p][1]
         if op == 'init':
             return p
+        if kind == 'NSFileHandle':
+            system = self.vm.extension
+            if op in ('initWithFileDescriptor:', 'initWithFileDescriptor:closeOnDealloc:'):
+                if a not in system.fds:
+                    self.vm.ref(p, -1)
+                    return 0
+                v.update(fd=a, stream=system.fds[a], owns=(op.endswith('closeOnDealloc:') and bool(b)))
+                return p
+            fd = v.get('fd', -1)
+            if op == 'fileDescriptor':
+                return fd
+            if op == 'closeFile':
+                if fd >= 0 and system.fds.get(fd) is v['stream']:
+                    system.call('close', fd, *([0]*7))
+                v.update(fd=-1, owns=False)
+                return 0
+            if op in ('availableData', 'readDataToEndOfFile', 'readDataOfLength:'):
+                stream = system.fds.get(fd)
+                require(stream and stream is v.get('stream'), 'invalid NSFileHandle')
+                size = a if op.endswith(':') else 16 << 20
+                require(size <= 16 << 20, 'NSFileHandle read exceeds limit')
+                from libsystem import PipeEnd
+                if isinstance(stream, PipeEnd):
+                    require(not stream.writer, 'cannot read a pipe writer')
+                    require(stream.buffer or stream.peer.closed or not size, 'blocking NSFileHandle read')
+                    data = bytes(stream.buffer[:size])
+                    del stream.buffer[:size]
+                else:
+                    data = stream.read(size)
+                return self.vm.obj('NSData', data, True)
+        if kind == 'NSThread':
+            return ns_thread.send(self, p, v, op, a, b, c)
         if kind == 'NSTextField' and op == 'setAlignment:':
             v['alignment'] = a
             return 0
@@ -872,6 +914,12 @@ class AppKit:
             if op=='backingScaleFactor':return self._return_doubles(1.)
             if op=='localizedName':return self.nsstring('Windows primary display',True)
         if kind == 'NSWorkspace':
+            if op == 'URLForApplicationWithBundleIdentifier:':
+                identifier = getattr(self.vm.extension, 'bundle_info', {}).get('CFBundleIdentifier')
+                if not a or self.string(a) != identifier:
+                    return 0
+                bundle = self.message(self.objc.cls('NSBundle'), 'mainBundle')
+                return self.vm.foundation.message(bundle, 'bundleURL', 0, 0, 0)
             if op == 'notificationCenter':
                 if 'center' not in v:
                     v['center'] = self._new('NSNotificationCenter', {})
@@ -1044,6 +1092,10 @@ class AppKit:
             if op in ('object', 'userInfo'):
                 return v[op]
         if kind == 'NSProcessInfo':
+            if op in ('disableSuddenTermination', 'enableSuddenTermination'):
+                delta = 1 if op == 'disableSuddenTermination' else -1
+                v['suddenTerminationLocks'] = max(0, v.get('suddenTerminationLocks', 0) + delta)
+                return 0
             if op == 'systemUptime':
                 import time
                 return self._return_doubles(time.monotonic())
@@ -1096,6 +1148,20 @@ class AppKit:
             if op in ('scriptCode', 'variantCode'):
                 return 0
         if kind == 'NSString':
+            if op == 'componentsSeparatedByString:':
+                separator = self.string(a)
+                require(not separator or v.count(separator) < 65536, 'too many string components')
+                items = [self.nsstring(part) for part in (v.split(separator) if separator else [v])]
+                return self.vm.autorelease(self.objc.array_taking_ownership(items))
+            if op in ('intValue', 'integerValue', 'longLongValue'):
+                digits = re.match(r'\s*([+-]?[0-9]+)', v)
+                if not digits:
+                    return 0
+                number = digits[1]
+                limit = 1 << (31 if op == 'intValue' else 63)
+                magnitude = number.lstrip('+-0')
+                value = int(magnitude[:20] or '0') * (-1 if number.startswith('-') else 1)
+                return max(-limit, min(limit - 1, value))
             if op == 'stringByReplacingOccurrencesOfString:withString:':
                 old, new = self.string(a), self.string(b)
                 require(len(v) + v.count(old)*max(0, len(new)-len(old)) <= 4 << 20, 'oversized string replacement')
@@ -1111,6 +1177,13 @@ class AppKit:
                 return self.nsstring(posixpath.splitext(v)[1][1:], True)
             if op == 'stringByDeletingPathExtension':
                 return self.nsstring(posixpath.splitext(v)[0], True)
+            if op in ('precomposedStringWithCanonicalMapping', 'decomposedStringWithCanonicalMapping',
+                      'precomposedStringWithCompatibilityMapping', 'decomposedStringWithCompatibilityMapping'):
+                import unicodedata
+                form = 'NF' + ('K' if 'Compatibility' in op else '') + ('C' if op.startswith('pre') else 'D')
+                text = unicodedata.normalize(form, v)
+                require(len(text) <= 4 << 20, 'oversized normalized string')
+                return self.nsstring(text, True)
             if op in ('lowercaseString', 'uppercaseString'):
                 return self.nsstring(v.lower() if op == 'lowercaseString' else v.upper(), True)
             if op in ('hasPrefix:', 'hasSuffix:'):
@@ -1279,6 +1352,12 @@ class AppKit:
         if kind == 'NSArray' and op == 'sortedArrayUsingComparator:' and len(v) <= 1:
             # There is no pair to compare in a single-device list.
             return self.vm.autorelease(self.objc.array_taking_ownership([self.vm.ref(x, 1) for x in v]))
+        if kind == 'NSArray' and op == 'componentsJoinedByString:':
+            separator = self.string(a)
+            parts = [self.string(item) for item in v]
+            require(sum(map(len, parts)) + len(separator)*max(0, len(parts)-1) <= 4 << 20,
+                    'oversized string join')
+            return self.nsstring(separator.join(parts), True)
         if kind == 'NSArray' and op in ('firstObject', 'lastObject'):
             return v[0 if op == 'firstObject' else -1] if v else 0
         if kind == 'NSArray' and op in ('objectAtIndex:', 'objectAtIndexedSubscript:'):
@@ -1340,6 +1419,8 @@ class AppKit:
                 return v['info']
             if op == 'timeInterval':
                 return self._return_doubles(v['interval'])
+        if kind == 'NSRunLoop' and op == 'getCFRunLoop':
+            return p
         if kind == 'NSRunLoop' and op == 'run':
             return cf_loop.run(self.vm, p)
         if kind == 'NSRunLoop' and op == 'addTimer:forMode:':
