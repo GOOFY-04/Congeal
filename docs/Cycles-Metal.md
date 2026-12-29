@@ -91,6 +91,22 @@ Six dispatches checked 32 float comparisons including signed zero and NaN
 payloads, three groups of 512 competing increments, 12 SIMD32 groups with
 reductions and cross-lane operations, and eight transposed 8 × 8 matrix
 products with row padding. The previous backend rejected the first shader.
+
+The same workflow also builds a separate `metal31-compute` artifact for
+macOS 14. Add `--msl 3.1` and use its manifest and corresponding digest.
+On an RTX 4060 Laptop GPU all nine dispatches passed, including these three
+additional kernels from [bfloat.metal](../tests/bfloat.metal).
+
+- Widen all 65,536 BF16 encodings, checking NaNs by class and other values
+  bit for bit, including signed zeros and subnormals.
+- Convert 262,144 FP32 inputs to BF16, including values on both sides of
+  a nearest-even rounding boundary and the boundary itself.
+- Multiply 32 pairs of padded 8 × 8 BF16 matrices with FP32 accumulation,
+  a transposed right operand and a bias. Check every output and padding byte.
+
+These are standalone Metal ABI tests with Xcode-built libraries. The
+translator can represent BF16 in wider registers. Passing doesn't imply
+native BF16 hardware instructions or that a particular scene uses BF16.
 These tests cover a subset of Metal 3.
 
 ## Cycles orrery

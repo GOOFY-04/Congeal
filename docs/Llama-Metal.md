@@ -602,6 +602,12 @@ only that version from the source request identity. It is unavailable
 for opaque binary libraries. The 2.3 baseline supplies the common
 source and grid sequences.
 
+The verifier additionally pins the ordered, full submission records for
+both prompt lengths. It canonicalizes the JSON, excluding only the separately
+checked version-specific function identity. Reordering records, changing a
+buffer binding or altering a single grid run invalidates this digest. Older
+2.3 reports without source identifiers retain the original narrower check.
+
 To reproduce, use the pinned b13743 archive specified above. Run the
 [manual workflow](../.github/workflows/llama-metal.yml) or build on a Mac
 from this checkout. The builder needs no model, guest log or private capture.

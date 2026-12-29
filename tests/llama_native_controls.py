@@ -39,6 +39,26 @@ class NativeControlTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'functionSha256'):
                 app.check_trace(rows, 16, '3.0')
 
+    def test_matrix_schedule_excludes_only_versioned_function_identity(self):
+        from unittest.mock import patch
+        import llama_7b as app
+
+        rows = [dict(submission=i, functionSha256='a'*64, sourceFunctionSha256='b'*64,
+                     inlineSha256='c'*64, bindingSha256='d'*64, gridRuns=[[1, 3, 4, 5, 6, 7, 8, 9]])
+                for i in (1, 2)]
+        fingerprint = app.schedule_digest(rows)
+        with patch.dict(app.MATRIX_SCHEDULE, {16: fingerprint}):
+            alternate = [dict(reversed(list(row.items()))) for row in rows]
+            alternate[0]['functionSha256'] = 'e'*64
+            self.assertEqual(app.verify_schedule(alternate, 16), fingerprint)
+            for changed in [rows[::-1], rows[:1], rows + rows[:1],
+                            [dict(rows[0], gridRuns=[[1, 3, 4, 5, 6, 7, 9, 8]]), rows[1]],
+                            [dict(rows[0], inlineSha256='a'*64), rows[1]],
+                            [dict(rows[0], unexpected=0), rows[1]],
+                            [{k: v for k, v in rows[0].items() if k != 'bindingSha256'}, rows[1]]]:
+                with self.assertRaisesRegex(ValueError, 'matrix schedule'):
+                    app.verify_schedule(changed, 16)
+
     def test_exact_device(self):
         pick = native.select_adapter
         self.assertEqual(pick(self.adapters, 'Discrete'), 'Vulkan1')

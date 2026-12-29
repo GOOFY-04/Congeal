@@ -49,6 +49,27 @@ MATRIX_FUNCTIONS = {
 }
 
 
+# A cross-dialect check covering every recorded submission field besides
+# the separately pinned versioned function identity. Include the complete
+# run-length encoded grids, group shapes, resource slots and inline data.
+MATRIX_SCHEDULE = {
+    16: 'e0bb5cf73d11ffa45590fde45ea30d8d49935c6056ae0242d089a2e953b638b0',
+    64: 'f54e0543ea3c5a9430663c8907443df438a26fa7ba10cbcb711279d36285924d',
+}
+
+
+def schedule_digest(rows):
+    schedule = [{k: v for k, v in row.items() if k != 'functionSha256'} for row in rows]
+    payload = json.dumps(schedule, separators=(',', ':'), sort_keys=True, allow_nan=False)
+    return hashlib.sha256(payload.encode('ascii')).hexdigest()
+
+
+def verify_schedule(rows, tokens):
+    key = schedule_digest(rows)
+    check(key == MATRIX_SCHEDULE[tokens], 'unexpected cross-dialect matrix schedule')
+    return key
+
+
 def check_trace(rows, tokens, version):
     checks = {'functionSha256': MATRIX_FUNCTIONS[version][tokens], 'gridSha256': MATRIX_TRACE[tokens][1]}
     # Retain offline verification of earlier 2.3 reports which recorded
@@ -136,6 +157,10 @@ def verify_matrix(p, log, tokens, timing_only, version):
           and sum(r['directInvocations'] for r in rows) == p['directInvocations'],
           'incomplete SIMD-group matrix trace')
     check_trace(rows, tokens, version)
+    if version != '2.3' or any('sourceFunctionSha256' in row for row in rows):
+        check(p.get('transferDigests') == [] and p.get('transferDigestsTruncated') is False,
+              'unexpected transfers in matrix run')
+        return verify_schedule(rows, tokens)
 
 
 def metal_options(opts):
@@ -182,8 +207,9 @@ def verify(opts, hashes, report):
           and p['peakBufferBytes'] > 3 << 30 and p['streamedMountBytes'] > 0, 'incomplete compute workload')
     if opts.timing_only or not opts.simd_matrix:
         check('dispatchDigests' not in p and 'transferDigests' not in p, 'unexpected trace in timing run')
+    schedule = None
     if opts.simd_matrix:
-        verify_matrix(p, opts.out/'simd.log', tokens, opts.timing_only, opts.msl_default or '2.3')
+        schedule = verify_matrix(p, opts.out/'simd.log', tokens, opts.timing_only, opts.msl_default or '2.3')
     else:
         check(p['simd32Accepted'] == p['simd32Queries'] > 0, 'missing SIMD32 support')
     arm, speed = answer(opts.out/'simd.log', p['device'], True, tokens)
@@ -198,6 +224,8 @@ def verify(opts, hashes, report):
           'incomplete Qwen 7B dispatches, shaders or GPU storage')
     extra = (dict(msl=opts.msl_default, manifestSha256=opts.manifest_sha256.lower(),
                   manifestHits=p['manifestHits'], emptyTensorLibraries=2) if opts.msl_default else {})
+    if schedule is not None:
+        extra.update(scheduleSha256=schedule, tracedSubmissions=len(p['dispatchDigests']))
     return dict(schema=1, device=p['device'], simdMatrix=opts.simd_matrix, tokens=tokens, **extra,
                 promptTokens=PROMPT_LENGTH[tokens], traced='dispatchDigests' in p,
                 answerSha256=hashlib.sha256(arm.encode()).hexdigest(),
