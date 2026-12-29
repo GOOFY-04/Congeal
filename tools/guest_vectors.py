@@ -20,6 +20,120 @@ def insert(text, function, token, snippet):
     return text[:pos] + snippet + '\n' + text[pos:]
 
 
+def paired_gpr(base, opc, tcg, template, x86):
+    """Use one full-span TLB check for an A64 pair of plain GPR accesses."""
+    optfile = base/'tcg/optimize.c'
+    optimize = read(optfile, '3f65a03776efb29d6a744b414ba3a02de4a0c4266447a47ccc585364f52e2d0d')
+    flags = 'TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_64BIT'
+    opc = opc.replace('DEF(qemu_ld_i32,', f'''DEF(congeal_ldp, 2, 1, 2, {flags})
+DEF(congeal_stp, 0, 3, 2, {flags})
+DEF(qemu_ld_i32,''')
+    for_arms = '''case INDEX_op_congeal_ldp:
+{indent}case INDEX_op_congeal_stp:
+{indent}case INDEX_op_qemu_ld_i32:'''
+    tcg = tcg.replace('case INDEX_op_qemu_ld_i32:', for_arms.format(indent='    '), 1)
+    optimize = optimize.replace('case INDEX_op_qemu_ld_i32:', for_arms.format(indent='            '))
+    if optimize.count('congeal_ldp') != 1:
+        raise SystemExit('unexpected memory barrier optimizer')
+    optfile.write_text(optimize, encoding='utf-8', newline='\n')
+
+    template = template.replace('    tcg_insn_unit *congeal_exit;', '''    tcg_insn_unit *congeal_exit;
+    tcg_insn_unit *congeal_pair;''')
+    template = template.replace('    l->congeal_exit = NULL;', '    l->congeal_exit = l->congeal_pair = NULL;')
+    template = template.replace('static int tcg_out_ldst_finalize(', '''static void congeal_pair_miss(TCGContext *, TCGLabelQemuLdst *);
+
+static int tcg_out_ldst_finalize(''')
+    template = template.replace('        if (lb->congeal_exit) {', '''        if (lb->congeal_pair) {
+            congeal_pair_miss(s, lb);
+        } else if (lb->congeal_exit) {''')
+
+    # The TLB tag comes from the start page. Form the comparison tag
+    # with the LAST byte of the second element. A page crossing, MMIO,
+    # write tracking, watchpoint or any flagged entry must take the miss.
+    x86 = x86.replace('tcg_insn_unit **label_ptr, int which)',
+                      'tcg_insn_unit **label_ptr, int which, unsigned pair)')
+    x86 = x86.replace('unsigned s_bits = opc & MO_SIZE;', 'unsigned s_bits = (opc & MO_SIZE) + pair;')
+    for field in ('addr_read', 'addr_write'):
+        old = 'label_ptr, offsetof(CPUTLBEntry, ' + field + '));'
+        x86 = x86.replace(old, old[:-2] + ', 0);')
+
+    # The slow path has a 24-byte workspace above the ABI shadow area
+    # inside the existing 128-byte TCG call area. Save the input values
+    # before populating argument registers. Publish neither result early.
+    x86 = x86.replace('static inline void tcg_out_op(', '''static void congeal_pair_miss(TCGContext *s, TCGLabelQemuLdst *l)
+{
+    const int slot = TCG_TARGET_CALL_STACK_OFFSET;
+    QEMU_BUILD_BUG_ON(TCG_STATIC_CALL_ARGS_SIZE < TCG_TARGET_CALL_STACK_OFFSET + 24);
+    tcg_patch32(l->label_ptr[0], s->code_ptr - l->label_ptr[0] - 4);
+    if (!l->is_ld) {
+        tcg_out_st(s, TCG_TYPE_I64, l->datalo_reg, TCG_REG_ESP, slot);
+        tcg_out_st(s, TCG_TYPE_I64, l->datahi_reg, TCG_REG_ESP, slot + 8);
+    }
+    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_L1, l->addrlo_reg);
+    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_L0, (uintptr_t)l->raddr);
+    tcg_out_st(s, TCG_TYPE_PTR, TCG_REG_L0, TCG_REG_ESP, slot + 16);
+    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_L0, TCG_AREG0);
+    tcg_out_modrm_offset(s, OPC_LEA + P_REXW, tcg_target_call_iarg_regs[2],
+                         TCG_REG_ESP, slot);
+    tcg_out_movi(s, TCG_TYPE_I32, tcg_target_call_iarg_regs[3], l->oi);
+    tcg_out_call(s, l->congeal_pair);
+    if (l->is_ld) {
+        tcg_out_ld(s, TCG_TYPE_I64, l->datalo_reg, TCG_REG_ESP, slot);
+        tcg_out_ld(s, TCG_TYPE_I64, l->datahi_reg, TCG_REG_ESP, slot + 8);
+    }
+    tcg_out_jmp(s, l->raddr);
+}
+
+static void congeal_pair_hit(TCGContext *s, const TCGArg *args, bool load)
+{
+    const TCGReg a = args[0], b = args[1], addr = args[2];
+    unsigned info = args[3];
+    MemOp op = info & MO_SIZE;
+    int offset = 1 << op;
+    TCGLabelQemuLdst *l = new_ldst_label(s);
+    l->is_ld = load;
+    l->oi = info;
+    l->datalo_reg = a;
+    l->datahi_reg = b;
+    l->addrlo_reg = addr;
+    l->congeal_pair = (tcg_insn_unit *)args[4];
+    tcg_out_tlb_load(s, addr, 0, info >> 4, op, l->label_ptr,
+                     load ? offsetof(CPUTLBEntry, addr_read) : offsetof(CPUTLBEntry, addr_write), 1);
+    if (load) {
+        tcg_out_qemu_ld_direct(s, a, 0, TCG_REG_L1, addr, 0, 0, true, op);
+        tcg_out_qemu_ld_direct(s, b, 0, TCG_REG_L1, addr, offset, 0, true, op);
+    } else {
+        tcg_out_qemu_st_direct(s, a, 0, TCG_REG_L1, addr, 0, 0, op);
+        tcg_out_qemu_st_direct(s, b, 0, TCG_REG_L1, addr, offset, 0, op);
+    }
+    l->raddr = s->code_ptr;
+}
+
+static inline void tcg_out_op(''')
+    x86 = x86.replace('    case INDEX_op_qemu_ld_i32:\n        tcg_out_qemu_ld', '''    case INDEX_op_congeal_ldp:
+    case INDEX_op_congeal_stp:
+        congeal_pair_hit(s, args, opc == INDEX_op_congeal_ldp);
+        break;
+    case INDEX_op_qemu_ld_i32:
+        tcg_out_qemu_ld''')
+    # L excludes both TLB scratch registers. An early-clobber constraint
+    # on the first result keeps addr alive until the second load.
+    x86 = x86.replace('    case INDEX_op_qemu_ld_i32:\n        return', '''    case INDEX_op_congeal_ldp: {
+        static const TCGTargetOpDef pair = { .args_ct_str = { "&L", "r", "L" } };
+        return &pair;
+    }
+    case INDEX_op_congeal_stp:
+        return &L_L_L;
+    case INDEX_op_qemu_ld_i32:
+        return''')
+    if (x86.count('INDEX_op_congeal_ldp') != 3 or x86.count('INDEX_op_congeal_stp') != 2 or
+            x86.count('s_bits = (opc & MO_SIZE) + pair') != 1 or
+            x86.count('label_ptr, offsetof(CPUTLBEntry, addr_') != 2 or
+            x86.count('int which, unsigned pair') != 1):
+        raise SystemExit('unexpected host pair lookup layout')
+    return opc, tcg, template, x86
+
+
 def memory_exits(root):
     """Check the asynchronous exit bit without an unconditional C call on every load/store."""
     base = root/'qemu'
@@ -112,7 +226,6 @@ DEF(congeal_tick, 0, 1, 1, TCG_OPF_SIDE_EFFECTS | TCG_OPF_BB_END)''')
     QSIMPLEQ_INSERT_TAIL(&s->ldst_labels, l, next);''')
     if template.count('congeal_exit') != 4:
         raise SystemExit('unexpected TCG slow-path layout')
-    ldst.write_text(template, encoding='utf-8', newline='\n')
     x86 = x86.replace('    case INDEX_op_mb:', '''    case INDEX_op_congeal_exit: {
         ptrdiff_t off = (ptrdiff_t)offsetof(ArchCPU, neg.icount_decr.u32)
                       - (ptrdiff_t)offsetof(ArchCPU, env);
@@ -157,6 +270,8 @@ DEF(congeal_tick, 0, 1, 1, TCG_OPF_SIDE_EFFECTS | TCG_OPF_BB_END)''')
     if (x86.count('TCG_REG_L1, l->addrlo_reg') != 2 or x86.count('? (int)addrlo : -1') != 2
             or x86.count('TCG_TYPE_PTR, r1, r0, offsetof(CPUTLBEntry, addend)') != 1):
         raise SystemExit('unexpected host TLB addressing layout')
+    opc, tcg, template, x86 = paired_gpr(base, opc, tcg, template, x86)
+    ldst.write_text(template, encoding='utf-8', newline='\n')
 
     # Share the pinned implementation of nested execution, PC restore
     # and JIT unlock with the standard entry point.
@@ -1336,9 +1451,9 @@ static inline void *congeal_cached_target(CPUARMState *env, uint32_t bucket, uin
 {
     CPUState *cpu = env_cpu(env);
     TranslationBlock *tb = cpu->tb_jmp_cache[bucket];
+    const uint32_t state = R_TBFLAG_ANY_AARCH64_STATE_MASK | R_TBFLAG_ANY_SS_ACTIVE_MASK;
     if (likely(tb && tb->pc == env->pc && tb->cs_base == 0 &&
-               FIELD_EX32(flags, TBFLAG_ANY, AARCH64_STATE) &&
-               !FIELD_EX32(flags, TBFLAG_ANY, SS_ACTIVE) && tb->flags == flags &&
+               (flags & state) == R_TBFLAG_ANY_AARCH64_STATE_MASK && tb->flags == flags &&
                tb->trace_vcpu_dstate == *cpu->trace_dstate &&
                (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) ==
                  ((curr_cflags() & ~CF_CLUSTER_MASK) |
@@ -1348,6 +1463,8 @@ static inline void *congeal_cached_target(CPUARMState *env, uint32_t bucket, uin
     return HELPER(lookup_tb_ptr)(env);
 }
 
+/* Keep hot jump lookups aligned independently of the other helpers. */
+__attribute__((aligned(64)))
 void *HELPER(congeal_fixed_target)(CPUARMState *env, uint32_t bucket)
 {
     uint32_t flags = env->hflags;
@@ -1357,6 +1474,7 @@ void *HELPER(congeal_fixed_target)(CPUARMState *env, uint32_t bucket)
     return congeal_cached_target(env, bucket, flags);
 }
 
+__attribute__((aligned(64)))
 void *HELPER(congeal_dynamic_target)(CPUARMState *env)
 {
     uint32_t flags = env->hflags;
@@ -2014,6 +2132,44 @@ static bool congeal_join_index(DisasContext *s, TCGContext *tcg_ctx)
         TCGv_i32 value = tcg_const_i32(tcg_ctx, info);
         gen_helper_congeal_pair_q(tcg_ctx, tcg_ctx->cpu_env, clean_addr, value);
         tcg_temp_free_i32(tcg_ctx, value);
+        check_exit_request(tcg_ctx);
+    } else''')
+    # A miss uses the original helpers in guest order. A load commits
+    # neither register until both accesses complete. A store can commit
+    # only its first word on a second-word fault. Never hold a TLB pointer
+    # across a helper or use its out-of-line return PC for a guest fault.
+    c += '''
+void HELPER(congeal_pair_gpr)(CPUARMState *env, uint64_t addr, void *p, uint32_t info)
+{
+    uint64_t *slot = p;
+    uintptr_t pc = slot[2];
+    unsigned mmu = info >> 4, size = info & MO_SIZE;
+    for (int i = 0; i < 2; ++i, addr += 1u << size) {
+        if (info & 4) {
+            slot[i] = size == MO_64 ? cpu_ldq_mmuidx_ra(env, addr, mmu, pc)
+                                     : cpu_ldl_mmuidx_ra(env, addr, mmu, pc);
+        } else if (size == MO_64) {
+            cpu_stq_mmuidx_ra(env, addr, slot[i], mmu, pc);
+        } else {
+            cpu_stl_mmuidx_ra(env, addr, slot[i], mmu, pc);
+        }
+        if (cpu_loop_exit_requested(env->uc->cpu))
+            HELPER(congeal_exit_request)(env->uc, (void *)pc);
+    }
+}
+'''
+    a += '\nDEF_HELPER_4(congeal_pair_gpr, void, env, i64, ptr, i32)\n'
+    t = insert(t, 'disas_ldst_pair', '    if (is_vector && size == 4 && s->be_data == MO_LE &&', '''    if (!is_vector && !is_signed && s->be_data == MO_LE &&
+        (!is_load || rt != rt2) && !s->base.singlestep_enabled && !s->ss_active &&
+        !tcg_uc_has_hookmem(tcg_ctx) && !s->uc->no_exit_request &&
+        !HOOK_EXISTS(s->uc, UC_HOOK_TCG_OPCODE) && !HOOK_EXISTS(s->uc, UC_HOOK_TLB_FILL) &&
+        !HOOK_EXISTS(s->uc, UC_HOOK_CODE) && get_mem_index(s) < 16) {
+        TCGv_i64 first = cpu_reg(s, rt);
+        TCGv_i64 second = cpu_reg(s, rt2);
+        unsigned info = size | ((unsigned)is_load << 2) | (get_mem_index(s) << 4);
+        tcg_gen_op5(tcg_ctx, is_load ? INDEX_op_congeal_ldp : INDEX_op_congeal_stp,
+                    tcgv_i64_arg(tcg_ctx, first), tcgv_i64_arg(tcg_ctx, second),
+                    tcgv_i64_arg(tcg_ctx, clean_addr), info, (uintptr_t)HELPER(congeal_pair_gpr));
         check_exit_request(tcg_ctx);
     } else''')
     compare.write_text(c, encoding='utf-8', newline='\n')

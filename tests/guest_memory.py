@@ -98,6 +98,106 @@ def ordinary(record, page, big=False, external=False):
         raise RuntimeError('external mapping did not retain writes')
 
 
+def integer_pair(load, width, first, second, base, mode, delta):
+    return ((0xa8000000 if width == 8 else 0x28000000) | mode << 23 | load << 22 |
+            (delta & 127) << 15 | second << 10 | base << 5 | first)
+
+
+def integer_pairs(record, page, big=False, external=False):
+    uc = machine(page, big)
+    size = page*4
+    if external:
+        buf = ct.create_string_buffer(size)
+        uc.mem_map_ptr(DATA, size, 3, ct.addressof(buf))
+    else:
+        uc.mem_map(DATA, size, 3)
+    uc.mem_write(DATA, pattern(size, 143))
+    mid = DATA+page*2
+    pc = CODE
+    order = 'big' if big else 'little'
+    keys = [*range(a.UC_ARM64_REG_X0, a.UC_ARM64_REG_X0+29),
+            a.UC_ARM64_REG_FP, a.UC_ARM64_REG_LR, a.UC_ARM64_REG_SP]
+    for width in (4, 8):
+        for load in (True, False):
+            for mode, delta in ((0, -1), (1, 3), (1, -3), (2, 63), (2, -64), (3, -6), (3, 2)):
+                for rn, t, t2 in ((31, 29, 30), (11, 4, 19), (9, 31, 0), (7, 5, 31), (3, 1, 1)):
+                    insn = integer_pair(load, width, t, t2, rn, mode, delta)
+                    uc.mem_write(pc, struct.pack('<I', insn))
+                    for d in [*range(-2*width-1, 2), 32, 96]:
+                        addr = mid+d
+                        start = addr if mode == 1 else addr-width*delta
+                        for k in (t, t2):
+                            if k != 31:
+                                uc.reg_write(keys[k], (0xf1e2000000001111*(k+1)+addr) & MASK)
+                        uc.reg_write(keys[rn], start)
+                        before = bytes(uc.mem_read(addr-1, 2*width+2))
+                        expected = before
+                        if not load:
+                            def word(k):
+                                v = 0 if k == 31 else uc.reg_read(keys[k])
+                                return (v & ((1 << (8*width))-1)).to_bytes(width, order)
+                            expected = before[:1]+word(t)+word(t2)+before[-1:]
+                        status = run(uc, pc)
+                        after = bytes(uc.mem_read(addr-1, 2*width+2))
+                        result = [uc.reg_read(keys[k]) for k in (t, t2, rn)]
+                        final = start + (width*delta if mode in (1, 3) else 0)
+                        if status or result[-1] != final or after != expected:
+                            raise RuntimeError(f'bad integer pair {insn:x} {page} {d} {status}')
+                        for i, k in enumerate((t, t2)):
+                            if load and k != 31 and t != t2:
+                                raw = before[1+i*width:1+(i+1)*width]
+                                if result[i] != int.from_bytes(raw, order):
+                                    raise RuntimeError(f'wrong load {insn:x} {d} word {i}')
+                        record(f'integer-pair-{width}-{load}-{mode}', [result, after.hex()])
+                    pc += 4
+
+
+def integer_boundary(record, load, width, kind, dist):
+    uc = machine()
+    end = DATA+1024
+    uc.mem_map(DATA, 1024, 3)
+    uc.mem_write(DATA, pattern(1024, 51))
+    events = []
+    if kind == 'protected':
+        uc.mem_map(end, 1024, u.UC_PROT_WRITE if load else u.UC_PROT_READ)
+    if kind == 'mmio':
+        def read_cb(vm, off, size, _):
+            events.append(['read', off, size])
+            return 27+off
+        def write_cb(vm, off, size, value, _):
+            events.append(['write', off, size, value & MASK])
+        uc.mmio_map(end, 1024, read_cb, None, write_cb, None)
+
+    def access(vm, op, addr, size, value, _):
+        events.append([op, addr, size, value & MASK, vm.reg_read(a.UC_ARM64_REG_PC),
+                       vm.reg_read(reg(11)), vm.reg_read(reg(4)), vm.reg_read(reg(5))])
+        if kind == 'map':
+            vm.mem_map(end, 1024, 3)
+            return True
+        if kind == 'stop':
+            vm.emu_stop()
+        return False
+
+    if kind != 'plain':
+        uc.hook_add(u.UC_HOOK_MEM_INVALID, access)
+    if kind in ('observe', 'stop'):
+        uc.mem_map(end, 1024, 3)
+        uc.hook_add(u.UC_HOOK_MEM_READ if load else u.UC_HOOK_MEM_WRITE, access)
+    addr = end-dist
+    values = [0xf123456789abcd00, 0xa1f3445d67eb8980]
+    uc.reg_write_batch([(reg(11), addr), (reg(4), values[0]), (reg(5), values[1])])
+    code = (0xd28000a2, integer_pair(load, width, 4, 5, 11, 1, 2), 0xd28000e2)
+    uc.mem_write(CODE, struct.pack('<III', *code))
+    status = run(uc, CODE, 3)
+    regs = list(uc.reg_read_batch([a.UC_ARM64_REG_PC, reg(2), reg(11), reg(4), reg(5)]))
+    if kind in ('plain', 'invalid', 'protected'):
+        if (not status or regs[:3] != [CODE+4, 5, addr] or regs[3:] != values):
+            raise RuntimeError(f'integer pair fault {kind} {width} {dist} {load} {status} {regs}')
+    elif kind != 'stop' and (status or regs[:3] != [CODE+12, 7, addr+2*width]):
+        raise RuntimeError(f'integer pair continuation {kind} {width} {dist} {load}')
+    record(f'integer-{kind}-{load}-{width}', [status, regs, events, uc.mem_read(end-24, 24).hex()])
+
+
 def boundary(record, load, kind, dist):
     page = 1024
     uc = machine(page)
@@ -381,8 +481,10 @@ def mixed_width(record):
 def observer_changes(record):
     uc = machine()
     uc.mem_map(DATA, 1024, 3)
-    uc.mem_write(CODE, struct.pack('<IIIII', pair(False, 17, 7, 11, 2, 0),
-                                   pair(True, 17, 7, 11, 2, 0), 0xf9000164, 0xf9400163, 0xd65f03c0))
+    uc.mem_write(CODE, struct.pack('<7I', pair(False, 17, 7, 11, 2, 0),
+                                   pair(True, 17, 7, 11, 2, 0), 0xf9000164, 0xf9400163,
+                                   integer_pair(False, 8, 4, 7, 11, 2, 3),
+                                   integer_pair(True, 8, 6, 7, 11, 2, 3), 0xd65f03c0))
     uc.reg_write(reg(11), DATA)
     uc.reg_write(a.UC_ARM64_REG_LR, CODE + 64)
     uc.reg_write(q(17), 0xd2800022)
@@ -401,7 +503,7 @@ def observer_changes(record):
     access()
     uc.hook_del(handle)
     access()
-    if len(events) != 10:
+    if len(events) != 14 or [event[1] for event in events[-4:]] != [DATA+24, DATA+32]*2:
         raise RuntimeError(f'installed or removed hooks missed after warmup, {len(events)} events')
     record('observers', events)
     for value in (1, 2, 3):
@@ -1153,6 +1255,16 @@ def exercise(local):
 
     for config in ((1024,), (4096,), (1024, True), (1024, False, True)):
         ordinary(record, *config)
+        integer_pairs(record, *config)
+    for width in (4, 8):
+        for load in (False, True):
+            for kind in ('plain', 'invalid', 'protected', 'mmio', 'map', 'observe', 'stop'):
+                for dist in (0, width, width+1, 2*width-1):
+                    # The wheel may not enforce split read protection.
+                    if kind != 'protected' or not load or dist % width == 0:
+                        integer_boundary(record, load, width, kind, dist)
+                    elif local:
+                        integer_boundary(check_only, load, width, kind, dist)
     scalar(record)
     mapping_churn(record)
     range_reuse(record)

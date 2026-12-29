@@ -19,7 +19,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CASES = ('loop', 'direct', 'blr', 'rotate-96', 'stride-64k', 'stub', 'release-nil')
-CASES = (*DEFAULT_CASES, 'text-call', 'text-branch', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf',
+CASES = (*DEFAULT_CASES, 'pair-32', 'pair-64', 'pair-stack', 'text-call', 'text-branch', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf',
          'maps-32', 'maps-160', 'maps-384', 'maps-768',
          'maps-1k-1022', 'maps-1k-1024', 'maps-1k-1280', 'maps-1k-1600')
 WARMUPS = 4
@@ -111,7 +111,20 @@ def trial(name, count, read):
         raise RuntimeError('expected ARM64 MAX CPU model')
     base, entry = 0x100000, CODE+640
     regs = [(X0, 0), (X0+24, RETURN)]
-    if name == 'tlv':
+    if name.startswith('pair-'):
+        # Six stores and loads around a tiny function, or one pair in
+        # each direction. Check the loaded data after every timed run.
+        from guest_memory import integer_pair
+        width = 4 if name == 'pair-32' else 8
+        index = 3 if name == 'pair-stack' else 1
+        regs += [(X0+3, LEFT+128), (X0+23, count)]
+        regs += [(X0+i, i+100) for i in range(4, 4+2*index)]
+        body = [integer_pair(False, width, 4+i*2, 5+i*2, 3, 2, 2*i) for i in range(index)]
+        body += [integer_pair(True, width, 10+i*2, 11+i*2, 3, 2, 2*i) for i in reversed(range(index))]
+        body += [0x8b0a0000, 0xf10006f7, 0x54000001 | ((-(len(body)+2) & 0x7ffff) << 5), 0xd65f0300]
+        vm.code(640, *body)
+        calls, expected = count, 104*count
+    elif name == 'tlv':
         from types import SimpleNamespace
         from guest_scheduler import RIGHT
         vm.image = SimpleNamespace(sections={('__DATA', '__thread_vars'): (LEFT, 24),
@@ -191,6 +204,8 @@ def trial(name, count, read):
             or uc.reg_read(X0+23) or vm.scheduler.block_visits <= 0
             or vm.events['objc_release'] != (calls if name == 'release-nil' else 0)):
         raise RuntimeError(f'unexpected {name} CPU state or import count')
+    if name.startswith('pair-') and any(uc.reg_read(X0+10+i) != i+104 for i in range(index*2)):
+        raise RuntimeError('incorrect pair result')
     if name == 'tlv' and (vm.events['_tlv_bootstrap'] != calls or uc.reg_read(X0+25) != expected*calls
                           or vm.native_gate.state.inline_tlv != (calls-1 if vm.native_gate.inline_data else 0)):
         raise RuntimeError('unexpected TLV result or cache usage')

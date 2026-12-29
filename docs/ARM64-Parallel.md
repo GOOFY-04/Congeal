@@ -482,3 +482,29 @@ Total time was 84.05 s and the menu appeared at 58.53 s. Presentations
 24–49 took 25.047 s, approximately 1 FPS. The replay passed all eight
 image checks and six input events with no pipeline failures. These are
 individual instrumented runs with a cooperative guest scheduler.
+
+### Integer register pairs
+
+The x64 vector engine checks the entire 8 or 16 byte span of a plain
+little-endian AArch64 LDP or STP against one TLB tag. A hit issues two
+ordered host accesses. An unaligned crossing, tagged entry or miss uses
+the existing slow accesses in guest order, with the instruction's own
+fault PC. The first store can survive a fault on the second word. A
+failed load cannot publish a partial pair. Sign-extending loads, repeated
+load destinations, single stepping and data observers keep the ordinary
+path. The branch lookup checks the AArch64 and single-step flags together
+and the two hot lookup helpers are aligned independently.
+
+```powershell
+python -I -B tests/guest_memory.py target/guest-engine/vectors
+python -I -B tests/guest_dispatch.py target/guest-engine/vectors --reference $previous --cases direct blr text-call text-branch loop pair-64 pair-32 pair-stack tlv release-nil cosf --pairs 20 --iterations 2500000
+```
+
+Against the preceding vector build on the i9-13900HX, the paired median
+cycle cost dropped 21.2% for one 64-bit store/load pair, 20.2% for 32-bit
+and 33.0% for three pairs in each direction. All three won 20/20 trials.
+The two unregistered call controls dropped 2.9% and 2.4%. An empty loop
+cost 1.5% more. The instrumented UE5 input replay took 84.17 s versus
+84.14 s, effectively unchanged. No game-level speedup is implied.
+The memory suite compared 36,801 cases against the wheel and ran 2,533
+independent checks including a data observer installed after warmup.
