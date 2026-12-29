@@ -18,6 +18,17 @@ fn main() {
     let raw = fs::read_to_string(&lib).unwrap();
     let start = raw.find("#[cfg_attr(").expect("crate header");
     fs::write(lib, &raw[start..]).unwrap();
+    // MSL 3.0 emits a weak float compare-exchange with a thread-local
+    // expected operand. Keep the signature, memory order and scope checks.
+    let atomics = src.join("intrinsics/atomic.rs");
+    let source = fs::read_to_string(&atomics).unwrap();
+    let anchor = "| AtomicOp::Store => true,";
+    assert_eq!(source.matches(anchor).count(), 1);
+    fs::write(
+        atomics,
+        source.replace(anchor, "| AtomicOp::Store | AtomicOp::CmpXchgWeak => true,"),
+    )
+    .unwrap();
     let canon = src.join("canon/mod.rs");
     let raw = fs::read_to_string(&canon).unwrap();
     let entry = "    let (forwarded, changed) = forward::forward(body, &parts, &params, m)?;";

@@ -20,6 +20,26 @@ fn patch(dir: &Path, file: &str, replacements: &[(&str, &str)]) {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let src = pinned::extract("metal2vulkan", TREE);
+    // The atomic storage word is integer typed, but AIR's expected
+    // pointer contains the original scalar. Preserve its bits in both
+    // directions, including signed zero and NaN payloads.
+    patch(
+        &src,
+        "lower/access/atomic.rs",
+        &[
+            ("Some(x) => Some(x),", "Some(x) => Some(bits(fb, x)?),"),
+            (
+                "local::emit_access(cx, fb, e, Some(old))?;",
+                r#"let observed = if a.float {
+                let ty = f32_ty(fb)?;
+                fb.convert(ConvOp::Bitcast, old, ty)?
+            } else {
+                old
+            };
+            local::emit_access(cx, fb, e, Some(observed))?;"#,
+            ),
+        ],
+    );
     let lib = src.join("lib.rs");
     let raw = fs::read_to_string(&lib).unwrap();
     let start = raw

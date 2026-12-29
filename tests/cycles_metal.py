@@ -29,7 +29,9 @@ def metal(opts):
     check(cmd[-1].count("s.cycles.device='CPU'") == 1, 'missing Cycles control')
     cmd[-1] = cmd[-1].replace("s.cycles.device='CPU'", GPU)
     at = cmd.index(str(opts.app))
-    cmd[at:at] = ['--experimental-family', '5001', '--experimental-unified-metal', '--msl23',
+    compiler = (['--metal-manifest', str(opts.metal_manifest),
+                 '--manifest-sha256', opts.manifest_sha256] if opts.metal_manifest else ['--msl23'])
+    cmd[at:at] = ['--experimental-family', '5001', '--experimental-unified-metal', *compiler,
                   '--guest-env', 'CYCLES_METAL_ADAPTIVE_COMPILE=1',
                   '--guest-env', 'CYCLES_METAL_SPECIALIZATION_LEVEL=0']
     return cmd
@@ -42,10 +44,16 @@ def verify_metal(opts, report, log):
           and report['experimentalFamily'] == 'Metal3Compute'
           and report['guestMemoryProfile'] == 'emulated-shared'
           and p['simd32Queries'] == p['simd32Accepted'] > 0, 'unexpected Metal device or exit')
+    if opts.metal_manifest:
+        check(report.get('metalManifestSha256') == opts.manifest_sha256.lower()
+              and p['manifestHits'] == p['mslRequests'] == 1 and p['manifestMisses'] == 0
+              and p['mslVersions'] == {'3.0': 1} and p['versionFallbacks'] == 0,
+              'expected the exact Cycles MSL 3.0 library')
+    else:
+        check(not report.get('metalManifestSha256') and p['mslVersions'] == {'2.3': p['mslRequests']}
+              and p['versionFallbacks'] == p['mslRequests'], 'expected Windows compiler mode')
     check(p['presents'] == p['draws'] == p['pipelineFailures'] == p['pendingCompilationCallbacks']
           == p['activeCommandBuffers'] == 0 and p['mslRequests'] == p['acceptedLibraries'] > 0
-          and p['mslVersions'] == {'2.3': p['mslRequests']}
-          and p['versionFallbacks'] == p['mslRequests']
           and p['computePipelines'] == p['compilationCallbacks'] >= 50
           and p['dispatches'] >= 14 and p['submissions'] > 0 and p['directInvocations'] >= 256**2
           and p['gpuTimedBatches'] > 0 and p['gpuNanoseconds'] > 0, 'incomplete Metal workload')
@@ -85,7 +93,21 @@ def main():
     parser.add_argument('--gpu', required=True)
     parser.add_argument('--timeout', type=int, default=2400)
     parser.add_argument('--verify-only', action='store_true')
+    parser.add_argument('--metal-manifest', type=Path, help='use a pinned Xcode MSL 3.0 library')
+    parser.add_argument('--manifest-sha256')
     opts = parser.parse_args()
+    check(bool(opts.metal_manifest) == bool(opts.manifest_sha256),
+          'supply both the manifest and its trusted digest')
+    if opts.metal_manifest:
+        check(arm.digest(opts.metal_manifest) == opts.manifest_sha256.lower(),
+              'incorrect Metal manifest hash')
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'pebble-lab/darwin'))
+        from metal_manifest import load
+        from metal_requests import request_key
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
+        from build_cycles import SOURCE
+        libraries = load(opts.metal_manifest, opts.manifest_sha256, allow_archive=False)
+        check(list(libraries) == [request_key(SOURCE, '3.0', True, [])], 'wrong Cycles kernel')
     summary = {}
     helper = opts.backend.with_name('congeal-stage.exe')
     check(helper.is_file(), 'build congeal-stage.exe beside the DLL')
@@ -107,6 +129,11 @@ def main():
                                'directInvocations', 'peakBufferBytes', 'versionFallbacks', 'gpuNanoseconds')})
         print(key, summary[key], flush=True)
     summary['rgb'] = compare(opts.out/'cpu/cube.png', opts.out/'metal/cube.png')
+    if opts.metal_manifest:
+        summary['metal']['manifestSha256'] = opts.manifest_sha256.lower()
+        summary['metal']['msl'] = '3.0'
+        with Image.open(opts.out/'cpu/cube.png') as a, Image.open(opts.out/'metal/cube.png') as b:
+            summary['rgbaIdentical'] = a.tobytes() == b.tobytes()
     output = json.dumps(summary, indent=2, sort_keys=True) + '\n'
     path = opts.out/'summary.json'
     if opts.verify_only:

@@ -28,9 +28,58 @@ python -I -B tests/cycles_metal.py --app .\Blender.app --engine .\target\guest-e
 
 Repeat the last command with `--verify-only` to recheck the binaries, reports, guest image hashes, logs, the exported PNGs, face lighting, RGB errors and aggregate file. The verifier allows small sampling differences across drivers. The observed maximum absolute error was zero. Keep logs and caches private.
 
+## Exact MSL 3.0
+
+A second run used the original MSL 3.0 request without a compiler fallback.
+The [manual Xcode workflow](../.github/workflows/cycles-metal.yml) verifies the
+official Blender DMG checksum, reads its public Cycles headers and reconstructs
+the adaptive factory kernel. The 2,442,498-byte result matched the request
+from the ARM64 app on Windows byte for byte. No capture or application is
+uploaded. Xcode compiles the library. Windows translates the resulting AIR
+and runs the Vulkan dispatches locally.
+
+Run **Compile Cycles Metal 3.0** on a trusted commit, download the
+`cycles-metal3` artifact and check the archive digest. Use the printed
+manifest SHA-256 from that build. Alternatively, on macOS with Xcode run
+`python3 -I -B tools/build_cycles.py --app /Applications/Blender.app --out cycles-metal3`
+and transfer the resulting directory with its notices. Append
+`--metal-manifest .\cycles-metal3\manifest.json --manifest-sha256 $Digest`
+to the command above and select a new output folder. A different source,
+option, binary or digest fails the check. Keep the CPU run in the pair.
+
+On the RTX 4060 Laptop GPU, the cached Metal process took 28.125 seconds,
+including 69.20 ms of timed GPU work. It recorded one MSL 3.0 manifest hit,
+zero misses, zero version fallbacks, 63 pipelines and 28 dispatches. The
+CPU control completed in 28.531 seconds. Both decoded RGBA buffers had
+SHA-256 `a966fca5076de19dc42e57f3790012af10aebba5e45fd9b49ece4585b045013f`.
+The shader that previously failed was `cycles_metal_integrator_shade_surface`.
+The translator now accepts `air.atomic.global.cmpxchg.weak.f32`, compares
+32-bit representations, then returns the observed bits to the thread-local
+expected slot. This uses the existing integer compare-exchange lowering and
+keeps the memory scope and order checks.
+
+### Standalone compute probes
+
+The separate [compute workflow](../.github/workflows/metal3-compute.yml)
+compiles three repository shaders with Xcode and precise MSL 3.0. Extract
+`metal3-compute` into a trusted directory and use its build log digest.
+With the diagnostic probe app installed, run
+
+```powershell
+$env:LIBUNICORN_PATH = (Resolve-Path .\target\guest-engine\vectors).Path
+python -I -B tests/metal3_compute.py --backend target/release/reverse_molten.dll `
+  --gpu 4060 --manifest .\metal3-compute\manifest.json --sha256 $Digest
+```
+
+Six dispatches checked 32 float comparisons including signed zero and NaN
+payloads, three groups of 512 competing increments, 12 SIMD32 groups with
+reductions and cross-lane operations, and eight transposed 8 × 8 matrix
+products with row padding. The previous backend rejected the first shader.
+These tests cover a subset of Metal 3.
+
 ## What the profile does
 
 * [Cycles filters devices](https://github.com/blender/blender/blob/v4.5.18/intern/cycles/device/metal/util.mm) by name and unified memory. The explicit `--experimental-unified-metal` flag adds a virtual Apple Metal label around the physical adapter name and exposes the bridge's shared buffer mapping. It requires `--experimental-family 5001` and a successful SIMD32 and compute-limit check. The physical GPU remains discrete. The report identifies both the Vulkan device and the emulated guest memory profile.
-* The probe uses the macOS 13 guest profile and the Windows compiler with `--msl23`. One library request required a language version fallback. [Cycles' own adaptive compilation](https://github.com/blender/blender/blob/v4.5.18/intern/cycles/util/debug.cpp) selects kernels for this scene with specialization disabled. This does not establish full Metal 3 language or API support.
+* Both modes use the macOS 13 guest profile. The default local Windows compiler mode uses `--msl23` and reports one language version fallback. [Cycles' own adaptive compilation](https://github.com/blender/blender/blob/v4.5.18/intern/cycles/util/debug.cpp) selects kernels for this scene with specialization disabled. This does not establish full Metal 3 language or API support.
 * Argument encoders support compact resource tables with GPU buffer addresses, texture IDs and samplers. [A separate test](../tests/sampler_arguments.py) performs a GPU read and write through two encoded pointers. No hardware ray-tracing API, MetalRT, production scene coverage or denoiser is claimed here.
 * Large Vulkan stages compile in a separate process on Windows. Each helper handles one request under a 5 GiB process memory limit and a 600 second deadline. The most expensive surface kernel in a preceding cold 64 × 64 probe took 226.8 seconds. The paired run reused cached stages. Keep the shader and driver caches local to trusted builds and allow ample free memory on first launch.
