@@ -500,3 +500,39 @@ pair of runs with the shared-worker-capable engine used 39 libraries, 10,368 dis
 
 Only the matrix check records full dispatch traces. Lower invocation counts did not translate
 into higher decode throughput in this sample. Use the same instrumentation for timing studies.
+
+### Sustained 7B decode
+
+`--tokens 64` selects a pinned 21-token prompt that produces a 64-token
+greedy completion within the same 128-token context. The speed reported
+by llama.cpp covers 63 decode calls. The first token comes from prompt
+evaluation. Both profiles require the full 29/29 layer offload, an exact
+answer digest and a fresh matching Windows control. They request MSL 2.3
+even on the experimental device profiles.
+
+```powershell
+python -I -B tests/llama_7b.py --gpu 4060 --tokens 64 --guest-bin target/qwen7-run/bin --out target/qwen7-long
+python -I -B tests/llama_7b.py --gpu 4060 --tokens 64 --simd-matrix --guest-bin target/qwen7-run/bin --out target/qwen7-long-mm
+```
+
+The second command additionally verifies 320 ordered kernel and grid
+digests. For comparable timings, use new output directories and pass
+`--timing-only` to both commands. This retains the kernel load checks,
+work totals and answer comparison while suppressing the detailed trace.
+Use the same options with `--verify-only` to recheck a run.
+
+In one SIMD32, matrix, matrix, SIMD32 sequence on the RTX 4060 Laptop
+GPU, each run loaded 39 libraries, submitted 384 batches and dispatched
+41,472 kernels. The table gives the means of two untraced trials per
+profile. GPU time covers all timed batches. Wall time includes guest
+startup and model loading and excludes the separate control.
+
+| Profile | Direct invocations | GPU time | Wall time | Decode | Native Vulkan |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SIMD32 | 2,628,889,600 | 4.155 s | 36.95 s | 5.47 tokens/s | 47.13 tokens/s |
+| Apple 7 matrix | 2,044,012,544 | 4.040 s | 38.26 s | 5.30 tokens/s | 46.15 tokens/s |
+
+The SIMD32 rates were 5.78 and 5.16 tokens/s. The matrix rates were
+5.16 and 5.43. The difference between the means is smaller than the
+observed variation. These runs establish a working longer decode and
+lower invocation count, with a substantial gap to native Vulkan.

@@ -15,9 +15,23 @@ sys.path[:0] = [str(ROOT/'tests'), str(ROOT/'tools')]
 import llama_windows as reference  # noqa: E402
 from llama_release import QWEN7, check, digest, options, prepare  # noqa: E402
 
-PROMPT = 'Count from one to twenty in words, separated by commas.'
-PARAMS = ['-v', '-p', PROMPT, '-n', '16', '-ngl', '99', '-t', '1', '--temp', '0',
-          '--seed', '42', '--no-warmup', '-fa', 'off', '-c', '128', '--single-turn']
+PROMPTS = {16: 'Count from one to twenty in words, separated by commas.',
+           64: 'Count from one to one hundred in words, separated by commas.'}
+PROMPT_LENGTH = {16: 20, 64: 21}
+ANSWERS = {16: 'c9c1c1ecadd3acc15c99d2260e8dbaa2d3fc9c5d60d0fa0bb0e7a868d0d52bc2',
+           64: '6057dfc87ed6f243ffb17954c7c88fb92ae1e697ad19de7a373e08efd1cd60d7'}
+INVOCATIONS = {16: (1061301632, 504433024), 64: (2628889600, 2044012544)}
+MATRIX_TRACE = {
+    16: ('4661ab161a94fbce56c0e8e4494b52982e5505053a6c0efffb273f9d3a6712e7',
+         '21a19116290d15da5ddca70e766dcca6eb28042ed6c0e8f556684dd33b43c2e0'),
+    64: ('75a4f9394e1a6bf9bb888e226aea7da82ec42c4dcf4fa9db8b98ea40afbcb16d',
+         '55a12892824c5617fc2bb0bfab789e7a2f852430413742e77b8b28b11e067fba'),
+}
+
+
+def params(tokens):
+    return ['-v', '-p', PROMPTS[tokens], '-n', str(tokens), '-ngl', '99', '-t', '1', '--temp', '0',
+            '--seed', '42', '--no-warmup', '-fa', 'off', '-c', '128', '--single-turn']
 
 
 def execute(command, folder, env, opts, name):
@@ -41,11 +55,11 @@ def windows(opts, env, device):
                                  timeout=60, check=True).stdout.decode('utf8')
         adapter = reference.select_adapter(devices, device)
         cmd = [tool, '-dev', adapter, '-m', str(opts.model.resolve()), '--load-mode', 'none',
-               '--lazy-mode', 'off', '--no-repack', *PARAMS]
+               '--lazy-mode', 'off', '--no-repack', *params(opts.tokens)]
         execute(cmd, folder, env, opts, 'native')
 
 
-def answer(log, device, metal):
+def answer(log, device, metal, tokens):
     text = log.read_text(encoding='utf8')
     generated = log.with_suffix('.txt').read_text(encoding='utf8')
     check(set(re.findall(r'offloaded (\d+/\d+) layers to GPU', text)) == {'29/29'},
@@ -58,42 +72,45 @@ def answer(log, device, metal):
     buffers = re.findall(r'\b(MTL\d+|Vulkan\d+) model buffer size =\s+(\d+\.\d+) MiB', text)
     check(buffers and buffers[-1] == (adapter, '4168.09'), 'wrong GPU model buffer')
     check(all(s not in text for s in ('VUID-', 'Validation Error', 'Congeal stopped')), 'execution error')
-    marker = 'user\n' + PROMPT + '\nassistant\n'
-    check(generated.startswith(marker) and generated.count(marker) == 1 and 'n_predict = 16,' in text
-          and re.search(r'samplers time\s*=.*?/\s*36 tokens', text)
-          and re.search(r'prompt eval time\s*=.*?/\s*20 tokens', text), 'unexpected chat format')
+    marker = 'user\n' + PROMPTS[tokens] + '\nassistant\n'
+    prompt = PROMPT_LENGTH[tokens]
+    check(generated.startswith(marker) and generated.count(marker) == 1 and f'n_predict = {tokens},' in text
+          and re.search(rf'samplers time\s*=.*?/\s*{prompt+tokens} tokens', text)
+          and re.search(rf'prompt eval time\s*=.*?/\s*{prompt} tokens', text), 'unexpected chat format')
     output, sep, extra = generated.split(marker)[1].partition('\n\n')
     check(not extra.strip(), 'unexpected text after answer')
-    speed = re.search(r'common_perf_print:\s+eval time\s*=[^\n]*/\s*15 runs\s*'
+    speed = re.search(rf'common_perf_print:\s+eval time\s*=[^\n]*/\s*{tokens-1} runs\s*'
                       r'\(.*?,\s*([0-9.]+) tokens per second\)', text)
     check(output and sep and speed and float(speed[1]) > 0, 'incomplete decode')
     return output, float(speed[1])
 
 
-def verify_matrix(p, log):
+def verify_matrix(p, log, tokens, timing_only):
     text = log.read_text(encoding='utf8')
     check('MTLGPUFamilyApple7' in text and re.search(r'simdgroup matrix mul\.\s*=\s*true', text)
           and set(re.findall(r'loaded kernel_mul_mm_(\w+?)_f32_bci=', text)) == {'q4_K', 'q6_K', 'f16'},
           'missing SIMD-group matrix kernels')
-    rows = p['dispatchDigests']
+    if timing_only:
+        return
+    rows = p.get('dispatchDigests', [])
     order = [r['submission'] for r in rows]
-    check(len(rows) == 80 and order == sorted(set(order)) and 0 < order[0] <= order[-1] <= p['submissions']
+    check(len(rows) == 5*tokens and not p.get('dispatchDigestsTruncated')
+          and order == sorted(set(order)) and 0 < order[0] <= order[-1] <= p['submissions']
           and all(r['gridRuns'] and not r['unknownFunctions'] and not r['indirectGridDispatches']
                   and sum(g[0] for g in r['gridRuns']) == r['count'] for r in rows)
           and sum(r['count'] for r in rows) == p['dispatches']
           and sum(r['directInvocations'] for r in rows) == p['directInvocations'],
           'incomplete SIMD-group matrix trace')
-    for key, expected in (
-        ('functionSha256', '4661ab161a94fbce56c0e8e4494b52982e5505053a6c0efffb273f9d3a6712e7'),
-        ('gridSha256', '21a19116290d15da5ddca70e766dcca6eb28042ed6c0e8f556684dd33b43c2e0'),
-    ):
+    for key, expected in zip(('functionSha256', 'gridSha256'), MATRIX_TRACE[tokens], strict=True):
         trace = ''.join(r[key] for r in rows).encode('ascii')
         check(hashlib.sha256(trace).hexdigest() == expected, 'unexpected matrix kernel or grid sequence')
 
 
 def verify(opts, hashes, report):
     family = 'Apple7' if opts.simd_matrix else 'Metal3Compute'
-    pipelines, invocations = (16, 504433024) if opts.simd_matrix else (13, 1061301632)
+    tokens = opts.tokens
+    pipelines = 16 if opts.simd_matrix else 13
+    invocations = INVOCATIONS[tokens][int(opts.simd_matrix)]
     check(report['backend'] == 'Vulkan' and report['guestNetwork'] is False and
           report['experimentalFamily'] == family and report['guestMacOS'] == '14.0' and
           report['engineSha256'] == digest(opts.engine/'unicorn.dll') and
@@ -107,21 +124,25 @@ def verify(opts, hashes, report):
           and p['draws'] == p['presents'] == 0
           and p['dispatches'] > 1000 and p['computePipelines'] > 0 and p['gpuNanoseconds'] > 0
           and p['peakBufferBytes'] > 3 << 30 and p['streamedMountBytes'] > 0, 'incomplete compute workload')
+    if opts.timing_only or not opts.simd_matrix:
+        check('dispatchDigests' not in p and 'transferDigests' not in p, 'unexpected trace in timing run')
     if opts.simd_matrix:
-        verify_matrix(p, opts.out/'simd.log')
+        verify_matrix(p, opts.out/'simd.log', tokens, opts.timing_only)
     else:
         check(p['simd32Accepted'] == p['simd32Queries'] > 0, 'missing SIMD32 support')
-    arm, speed = answer(opts.out/'simd.log', p['device'], True)
-    native, control = answer(opts.out/'native.log', p['device'], False)
+    arm, speed = answer(opts.out/'simd.log', p['device'], True, tokens)
+    native, control = answer(opts.out/'native.log', p['device'], False, tokens)
     check(digest(opts.windows) == reference.WIN_ARCHIVE, 'wrong native control')
-    check(arm == native and hashlib.sha256(arm.encode()).hexdigest() ==
-          'c9c1c1ecadd3acc15c99d2260e8dbaa2d3fc9c5d60d0fa0bb0e7a868d0d52bc2',
+    check(arm == native and hashlib.sha256(arm.encode()).hexdigest() == ANSWERS[tokens],
           'greedy generation differs from native Vulkan or the reference')
-    check(p['dispatches'] == 10368 and p['submissions'] == 96 and p['directInvocations'] == invocations
+    check(p['dispatches'] == 648*tokens and p['submissions'] == 6*tokens and p['directInvocations'] == invocations
           and p['mslRequests'] == 39 and p['computePipelines'] == pipelines and
-          p['gpuTimedBatches'] == p['backendBatches'] and p['peakDeviceLocalSharedBytes'] > 3 << 30,
+          p['gpuTimedBatches'] == p['backendBatches'] == p['submissions'] and
+          p['mslVersions'] == {'2.3': 39} and p['peakDeviceLocalSharedBytes'] > 3 << 30,
           'incomplete Qwen 7B dispatches, shaders or GPU storage')
-    return dict(schema=1, device=p['device'], simdMatrix=opts.simd_matrix, tokens=16, answerSha256=hashlib.sha256(arm.encode()).hexdigest(),
+    return dict(schema=1, device=p['device'], simdMatrix=opts.simd_matrix, tokens=tokens,
+                promptTokens=PROMPT_LENGTH[tokens], traced='dispatchDigests' in p,
+                answerSha256=hashlib.sha256(arm.encode()).hexdigest(),
                 arm64TokensPerSecond=speed, nativeTokensPerSecond=control,
                 wallSeconds=report['elapsedSeconds'], gpuSeconds=p['gpuNanoseconds']/1e9,
                 **{k: p[k] for k in ('mslRequests', 'dispatches', 'computePipelines', 'submissions', 'directInvocations',
@@ -142,6 +163,10 @@ def main():
     parser.add_argument('--gpu', required=True)
     parser.add_argument('--timeout', type=int, default=1200)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--tokens', type=int, choices=(16, 64), default=16,
+                        help='select the short or sustained pinned greedy prompt')
+    parser.add_argument('--timing-only', action='store_true',
+                        help='disable matrix tracing for timing while still checking kernels, totals and both answers')
     parser.add_argument('--simd-matrix', action='store_true',
                         help='select the experimental Apple 7 profile and verify the matrix kernel trace')
     parser.add_argument('--verify-only', action='store_true')
@@ -157,12 +182,13 @@ def main():
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('LLAMA_', 'GGML_'))}
     if not opts.verify_only:
         cmd = [sys.executable, '-I', '-B', '-u', str(ROOT/'congeal.py'),
-               *options(opts, 'simd', timeout=opts.timeout, trace=False), *PARAMS]
+               *options(opts, 'simd', timeout=opts.timeout, trace=False), *params(opts.tokens)]
         cmd[cmd.index('run')+1:cmd.index('run')+1] = [
             '--progress', '60', '--report', str(opts.out/'simd.json')]
         if opts.simd_matrix:
             cmd[cmd.index('--experimental-family')+1] = '7'
-            cmd[cmd.index('run')+1:cmd.index('run')+1] = ['--grid-runs', '--digest-transfers']
+            if not opts.timing_only:
+                cmd[cmd.index('run')+1:cmd.index('run')+1] = ['--grid-runs', '--digest-transfers']
         execute(cmd, ROOT, dict(env, RM_LOCAL_SHARED='1'), opts, 'simd')
     report = json.loads((opts.out/'simd.json').read_bytes())
     if not opts.verify_only:
