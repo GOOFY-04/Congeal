@@ -9,7 +9,7 @@ The desktop preview launches trusted macOS ARM64 applications on Windows x64. A 
 1. Start `dist/Congeal/Congeal.exe` in a prepared checkout. Use **English** or **简体中文** to switch languages.
 2. Drag in an expanded `.app` folder or a ZIP with one top-level application. The folder and ZIP buttons do the same thing. A file argument opens the inspection page. Nothing launches during inspection.
 3. Review the ARM64 executable, profile and Vulkan GPU. If the app starts through a script, select a binary entry. Congeal never runs the script. Intel-only executables are unsupported.
-4. Select **Launch**. Initial translation and shader compilation can take minutes. The status line shows guest threads, completed frames, draws and compute dispatches. Guest threads can run cooperatively even on a machine with many cores.
+4. Select **Launch**. Initial translation and shader compilation can take minutes. Before the first draw or dispatch, the status line shows guest threads, mapped memory, shader libraries and pipeline creations. It switches to frames, draws and compute dispatches as GPU work completes. Guest threads can run cooperatively even on a machine with many cores.
 5. Close the guest window or select **Stop** to interrupt at a runtime checkpoint. A force stop becomes available after eight seconds. An interrupted application can lose unsaved work. A forced stop may leave no report.
 
 **View report** opens the local JSON in a read-only viewer. A blocked guest is distinct from a closed window, a frame limit and a successful guest exit. The launcher is for interactive previews. It does not automatically save or export guest files. Use the [CLI](Launcher.md) for explicit save handling, custom arguments, model inputs, headless output and longer runs.

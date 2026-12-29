@@ -27,6 +27,7 @@ public partial class MainWindow : Window
     private string bundle = "", name = "", version = "", report = "", detected = "", lastError = "";
     private int files;
     private long frames, draws, dispatches, threads, swapFrames;
+    private Action<string>? captureLoading;
     private string result = "";
     private static readonly string[] Ids = { "metal", "metalkit", "unity-mono", "unity-il2cpp",
                                            "godot", "blender", "gravitymark", "unreal", "headless" };
@@ -298,10 +299,23 @@ public partial class MainWindow : Window
                 threads = Number(e, "threads");
                 ReadCounters(e);
                 if (!stopping)
+                {
+                    long libs = Number(e, "libraries"), pipelines = Number(e, "pipelines"), mib = Number(e, "mappedMiB");
+                    bool loading = frames + draws + dispatches == 0;
+                    string detail = loading
+                        ? T($"{threads} guest threads    ·    {mib:N0} MiB mapped    ·    {libs:N0} libraries    ·    {pipelines:N0} pipelines",
+                            $"{threads} 个客体线程    ·    映射 {mib:N0} MiB    ·    {libs:N0} 个着色器库    ·    {pipelines:N0} 条管线")
+                        : T($"{threads} guest threads    ·    ", $"{threads} 个客体线程    ·    ") + Counters();
                     Notice(frames > 0 ? T("Rendering", "正在渲染") :
-                           draws + dispatches > 0 ? T("Processing GPU work", "正在处理 GPU 任务") : T("Loading app", "正在加载应用"),
-                           T($"{threads} guest threads    ·    ", $"{threads} 个客体线程    ·    ") + Counters(),
-                           frames > 0 ? "#129875" : "#6457DD");
+                           !loading ? T("Processing GPU work", "正在处理 GPU 任务") :
+                           libs + pipelines > 0 ? T("Preparing graphics", "正在准备图形资源") : T("Loading app", "正在加载应用"),
+                           detail, frames > 0 ? "#129875" : "#6457DD");
+                    if (loading && pipelines > 0 && captureLoading != null)
+                    {
+                        captureLoading("loading");
+                        captureLoading = null;
+                    }
+                }
                 break;
             case "finished":
                 ReadCounters(e);
@@ -552,6 +566,7 @@ public partial class MainWindow : Window
             bool run = arguments.Contains("--run"), cancel = arguments.Contains("--cancel");
             if (canRun && (run || cancel))
             {
+                captureLoading = Capture;
                 Task execution = RunApp(cancel ? 0 : 3);
                 if (cancel)
                 {

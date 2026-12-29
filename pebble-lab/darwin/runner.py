@@ -711,9 +711,13 @@ class Launcher:
                     enc = vm.encoder
                     live = sum(not t.exited for t in system.threads.threads.values())
                     if self.on_progress:
+                        metal, pipelines = vm.metal_abi, vm.pipeline
+                        loaded = metal.file_libraries + metal.data_libraries
+                        loaded += sum(bool(x['accepted']) for x in vm.compilations)
                         if not self.on_progress(dict(threads=live, frames=enc.presented,
                                                      draws=enc.completed_draws, dispatches=enc.completed_dispatches,
-                                                     mappedMiB=system.map_live >> 20)):
+                                                     mappedMiB=system.map_live >> 20, libraries=loaded,
+                                                     pipelines=pipelines.render_creates + pipelines.compute_count)):
                             self.cancelled = True
                             raise PreviewClosed()
                     pc = vm.uc.reg_read(PC)
