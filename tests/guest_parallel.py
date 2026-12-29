@@ -8,7 +8,7 @@ import unittest
 from types import SimpleNamespace
 
 from guest_scheduler import CODE, RETURN, RIGHT, X0, LR, SchedulerGuest
-from parallel import Parallel, Snapshot
+from parallel import Parallel, Slice, Snapshot
 from unicorn.arm64_const import UC_CPU_ARM64_MAX
 
 DATA = 0x60000
@@ -152,6 +152,67 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual(values, [26, 27])
         self.assertEqual(report['committedSlices'], 1)
         self.assertEqual(report['replayedSlices'], 1)
+
+    def test_completed_import_ret_and_pending_import(self):
+        # The SVC has completed. RET must not repeat it or pop a fresh call.
+        vm = machine(2, 2, INC, 11)
+        parallel = vm.scheduler.parallel
+        thread = vm.scheduler.main
+        probe = vm.stubs['_probe']
+        try:
+            vm.uc.reg_write(LR, CODE + 64)
+            self.assertIsNone(parallel._start(vm.scheduler, thread, probe, RETURN))
+            self.assertEqual(parallel._start(vm.scheduler, thread, probe + 4, RETURN), CODE + 64)
+            vm.uc.reg_write(LR, RETURN)
+            self.assertIsNone(parallel._start(vm.scheduler, thread, probe + 4, RETURN))
+            self.assertIsNone(parallel._start(vm.scheduler, thread, RETURN, RETURN))
+            self.assertEqual(dict(vm.results), {})
+        finally:
+            parallel.close()
+
+    def test_engine_reuse_clears_readonly_code_data_and_faults(self):
+        vm = machine(2, 2, INC, 9)
+        parallel = vm.scheduler.parallel
+        ctx = vm.uc.context_save()
+        ctx.reg_write(LR, RETURN)
+        ctx.reg_write(X0, DATA)
+        local = SimpleNamespace()
+        try:
+            def execute(limit=256):
+                return Slice(Snapshot(vm), parallel.gate, limit).execute(
+                    local, ctx, CODE + 512, RETURN, 2_000_000)
+
+            first = execute()
+            self.assertEqual(first.context.reg_read(X0), 10)
+            engine = local.engine
+            self.assertEqual(list(engine[0].mem_regions()), [])
+            vm.code(512, INC[0], 0x91000821, *INC[2:])  # Same PC, add two.
+            vm.uc.mem_write(DATA, struct.pack('<Q', 40))
+            second = execute()
+            self.assertIs(local.engine, engine)
+            self.assertEqual(second.context.reg_read(X0), 42)
+            self.assertGreater(second.blocks, 0)
+            self.assertEqual(first.blocks, second.blocks)
+            self.assertEqual(first.context.reg_read(X0), 10)
+            self.assertIsNone(execute(limit=1))
+            self.assertIsNone(local.engine)
+            self.assertEqual(execute().context.reg_read(X0), 42)
+            self.assertIsNot(local.engine, engine)
+        finally:
+            parallel.close()
+
+    def test_pending_integer_return_committed_and_replayed(self):
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                vm = machine(2, 2, INC, 9, shared=shared)
+                peer = vm.scheduler.threads[3]
+                peer.resume_value = peer.arg
+                peer.arg = 0
+                values, _, report = join(vm)
+                self.assertEqual(values, [10, 11])
+                self.assertIsNone(peer.resume_value)
+                self.assertEqual(report['replayedSlices'], int(shared))
+                self.assertEqual(report['committedSlices'], 2-int(shared))
 
     def test_import_exactly_once(self):
         # mov x24, lr / mov x0, #1 / blr x22 (_probe) / ret x24

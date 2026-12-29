@@ -25,7 +25,12 @@ forces an app to create runnable work.
   computation. With main-thread window priority, a runnable UI thread
   keeps the normal path. Instruction observers and block sampling require
   the serial scheduler.
-- Each new engine has setup and translation costs. Threads doing frequent
+- Each host worker reuses a private CPU and timer. At the end of a slice
+  every mapping and temporary hook is removed. Traps discard the engine.
+  A completed import can resume at its return address only after verifying
+  the timed SVC/RET stub. Pending integer return values become final on
+  commit. Object lifetime changes stay on the canonical engine.
+- Mapping and translation still cost time. Threads doing frequent
   imports, locks or large streaming transfers can cost more than they save.
   A short cooldown limits retries. Leave the option off for ordinary use
   until a paired run on the actual application shows a gain.
@@ -35,7 +40,10 @@ and `overlapSeconds` count overlapping emulation intervals of committed
 slices only. `committedCPUSeconds` sums OS thread CPU time, which is coarse on
 Windows. `wallSeconds` includes setup, speculative retries and commit.
 `guestBlockVisits` includes committed worker visits. No page contents, host
-thread IDs or guest addresses appear in these statistics.
+thread IDs or guest addresses appear in these statistics. The `skipped`
+counters separate UI priority, short budgets, cooldown and import stops.
+`gateReturns` counts eligible return sites encountered during scheduling,
+including attempts that did not result in committed parallel work.
 
 ## Reproducing the checks
 
@@ -58,10 +66,12 @@ That result describes a compute loop with independent outputs.
 
 A four-thread Blender 4.5.18 Cycles CPU control (256 square, four samples)
 returned the same decoded RGBA pixels as the single-thread control. The
-scheduler saw 721 runnable pairs but committed just five slices in two
-rounds, with 5.2 ms of overlap and a maximum of three engines. This small
-render is a correctness check. It establishes neither a Cycles speedup nor
-GPU rendering. Use `tests/arm64_apps.py cycles` with `--cycles-threads 4`
+original scheduler committed five slices in two rounds with 5.2 ms
+of overlap across at most three engines. Resuming completed import returns
+with worker reuse committed 95 slices in 28 rounds and overlapped 115 ms
+across up to four engines. Both runs took about 29 seconds including
+startup. This small render checks correctness. No application speedup
+was established. Use `tests/arm64_apps.py cycles` with `--cycles-threads 4`
 and `--parallel-workers 4` plus the standard Blender arguments to repeat it.
 
 ## Fixed branches

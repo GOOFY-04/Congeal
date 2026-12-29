@@ -90,6 +90,7 @@ class Slice:
         self.gate = gate
         self.page_limit = page_limit
         self.reads = set()
+        self.mapped = []
         self.writable = {}
         self.failed = False
 
@@ -103,6 +104,7 @@ class Slice:
             return False
         base, data, protection = page
         uc.mem_map(base, len(data), protection)
+        self.mapped.append((base, len(data)))
         uc.mem_write(base, data)
         self.reads.add(base)
         if protection & 2:
@@ -119,15 +121,41 @@ class Slice:
         # Stop before the first instruction of an import or helper.
         uc.emu_stop()
 
-    def execute(self, ctx, pc, stop, micros):
-        uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
-        uc.ctl_set_cpu_model(self.snapshot.model)
-        require(uc.ctl_get_page_size() == self.snapshot.page, 'inconsistent guest page size')
+    def execute(self, local, ctx, pc, stop, micros, resume=None):
+        # Reuse CPU / timer setup on this worker thread only. The register
+        # image comes from this slice. Never cache guest mappings between
+        # snapshots, including read-only or previously executable pages.
+        engine = getattr(local, 'engine', None)
+        if engine is None:
+            uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+            uc.ctl_set_cpu_model(self.snapshot.model)
+            require(uc.ctl_get_page_size() == self.snapshot.page, 'inconsistent guest page size')
+            clock = SliceClock(uc)
+            local.engine = uc, clock
+        else:
+            uc, clock = engine
+        before = clock.blocks
         uc.context_restore(ctx)
-        clock = SliceClock(uc)
+        if resume is not None:
+            # Keep the scheduler's copy of a pending return until commit.
+            uc.reg_write(X0, resume)
         hooks = (uc.hook_add(u.UC_HOOK_MEM_UNMAPPED, self.fault),
                  uc.hook_add(u.UC_HOOK_INTR, self.interrupt),
                  uc.hook_add(u.UC_HOOK_CODE, self.boundary, begin=self.gate, end=self.gate + 65535))
+        try:
+            result = self.run(uc, clock, pc, stop, micros, before)
+            if result is None:
+                # Discard an interrupted engine rather than assuming that
+                # the fault left all non-architectural state reusable.
+                local.engine = None
+            return result
+        finally:
+            for hook in hooks:
+                uc.hook_del(hook)
+            for base, length in self.mapped:
+                uc.mem_unmap(base, length)
+
+    def run(self, uc, clock, pc, stop, micros, before):
         start = time.perf_counter_ns()
         cpu = time.thread_time_ns()
         try:
@@ -137,10 +165,6 @@ class Slice:
         finally:
             cpu = time.thread_time_ns() - cpu
             end = time.perf_counter_ns()
-            # Python callback wrappers hold a reference to their engine.
-            # Drop these cycles now to free each private code cache promptly.
-            for hook in hooks:
-                uc.hook_del(hook)
         if self.failed:
             return
         changed = {}
@@ -149,7 +173,7 @@ class Slice:
             if data != old:
                 changed[base] = data
         return Result(uc.context_save(), uc.reg_read(PC), self.reads, changed,
-                      start, end, cpu, clock.blocks)
+                      start, end, cpu, clock.blocks - before)
 
 
 class Parallel:
@@ -159,17 +183,23 @@ class Parallel:
         self.gate = GATE
         self.workers = workers
         self.page_limit = page_limit
+        self.local = threading.local()
         self.pool = ThreadPoolExecutor(workers, thread_name_prefix='congeal')
         self.rounds = self.conflicts = self.retries = self.committed = self.blocks = 0
         self.runnable = self.main_rounds = self.busy_peers = self.main_returns = 0
         self.max_overlap = self.overlap_ns = self.cpu_ns = self.wall_ns = self.pages = 0
         self.cooldown = 0
+        self.gate_returns = self.gate_calls = self.gate_stops = 0
+        self.skips = {name: 0 for name in (
+            'shortBudget', 'state', 'foreground', 'gate', 'cooldown', 'peerMain', 'peerGate',
+            'peerResume', 'peerBusy')}
 
     def close(self):
         self.pool.shutdown(wait=True)
 
     def report(self):
-        return dict(workers=self.workers, rounds=self.rounds, committedSlices=self.committed,
+        return dict(skipped=dict(self.skips), gateReturns=self.gate_returns, gateCalls=self.gate_calls,
+                    gateStops=self.gate_stops, workers=self.workers, rounds=self.rounds, committedSlices=self.committed,
                     runnablePairs=self.runnable, mainRounds=self.main_rounds,
                     skippedPeer=self.busy_peers, mainReturns=self.main_returns,
                     conflictingSlices=self.conflicts, replayedSlices=self.retries,
@@ -194,27 +224,66 @@ class Parallel:
             self.max_overlap = max(self.max_overlap, active)
             last = timestamp
 
+    def _start(self, scheduler, thread, pc, stop):
+        if not self.gate <= pc < self.gate + 65536:
+            return pc
+        if pc == stop:
+            self.gate_stops += 1
+            return
+        vm = scheduler.vm
+        if pc - 4 in vm.imports and vm.timed_slices:
+            # A timed import is an SVC followed by RET. The SVC has already
+            # completed on the main engine. Execute from its return address
+            # without repeating that call or speculating across a fresh one.
+            context = vm.uc if thread is scheduler.current else thread.context
+            if context is not None and vm.uc.mem_read(pc-4, 8) == bytes.fromhex('211000d4c0035fd6'):
+                target = context.reg_read(LR)
+                if not self.gate <= target < self.gate + 65536 and target != stop and target & 3 == 0:
+                    self.gate_returns += 1
+                    return target
+        self.gate_calls += 1
+
     def step(self, scheduler, pc, stop, micros):
         t = scheduler.current
         if not scheduler.ready:
             return False
         self.runnable += 1
-        if (micros < 2000 or t.finishing or t.jit_write or scheduler.block_profile
-                or (not scheduler.main.wait and scheduler._interactive())
-                or getattr(scheduler.vm, 'pending_graphics', None) is not None
-                or self.gate <= pc < self.gate + 65536):
+        if micros < 2000:
+            self.skips['shortBudget'] += 1
+            return False
+        if (t.finishing or t.jit_write or scheduler.block_profile
+                or getattr(scheduler.vm, 'pending_graphics', None) is not None):
+            self.skips['state'] += 1
+            return False
+        if not scheduler.main.wait and scheduler._interactive():
+            self.skips['foreground'] += 1
+            return False
+        pc = self._start(scheduler, t, pc, stop)
+        if pc is None:
+            self.skips['gate'] += 1
             return False
         if self.cooldown:
+            self.skips['cooldown'] += 1
             self.cooldown -= 1
             return False
         group = [(t, pc)]
         for nxt in islice(scheduler.ready, self.workers - 1):
-            if (nxt is scheduler.main or nxt.wait or nxt.exited or nxt.jit_write or nxt.finishing
-                    or nxt.resume_value is not None or nxt.resume_object or nxt.suspensions
-                    or nxt.parallel_done or self.gate <= nxt.pc < self.gate + 65536):
+            if nxt is scheduler.main:
+                reason = 'peerMain'
                 break
-            group.append((nxt, nxt.pc))
+            if nxt.wait or nxt.exited or nxt.jit_write or nxt.finishing or nxt.suspensions or nxt.parallel_done:
+                reason = 'peerBusy'
+                break
+            if nxt.resume_object:
+                reason = 'peerResume'
+                break
+            start = self._start(scheduler, nxt, nxt.pc, stop)
+            if start is None:
+                reason = 'peerGate'
+                break
+            group.append((nxt, start))
         if len(group) < 2:
+            self.skips[reason] += 1
             self.busy_peers += 1
             return False
         self.main_rounds += int(t is scheduler.main)
@@ -233,13 +302,13 @@ class Parallel:
                 ctx.reg_write(LR, stop)
             if scheduler.publish_tsd:
                 ctx.reg_write(TPIDRRO, thread.tsd)
-            jobs.append((ctx, start))
+            jobs.append((ctx, start, thread.resume_value if thread is not t else None))
         snap = Snapshot(scheduler.vm)
         futures = []
         try:
-            for ctx, start in jobs:
+            for ctx, start, resume in jobs:
                 worker = Slice(snap, self.gate, self.page_limit)
-                futures.append(self.pool.submit(worker.execute, ctx, start, stop, micros))
+                futures.append(self.pool.submit(worker.execute, self.local, ctx, start, stop, micros, resume))
         finally:
             # Do not resume the parent while a worker can still read its memory.
             wait(futures)
@@ -259,6 +328,7 @@ class Parallel:
             if thread is t:
                 uc.context_restore(result.context)
             else:
+                thread.resume_value = None
                 thread.pc = result.pc
                 thread.context = result.context
                 thread.parallel_done = True
