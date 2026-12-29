@@ -132,7 +132,8 @@ s.render.use_stamp_render_time=False
     if opts.test in EEVEE:
         expr += 's.eevee.taa_render_samples=4\n'
     if opts.test == 'cycles':
-        expr += """s.cycles.samples=4
+        samples = getattr(opts, 'cycles_samples', 4)
+        expr += f"""s.cycles.samples={samples}
 s.cycles.use_denoising=False
 s.cycles.max_bounces=2
 s.cycles.device='CPU'
@@ -230,9 +231,11 @@ def verify_blender(opts, report, log):
               and p['managedReadbackBytes'] >= dim*dim*4 and p['activeCommandBuffers'] == 0,
               'incomplete Metal workload')
     else:
-        check('experimentalFamily' not in report and 'Sample 4/4' in log
+        samples = getattr(opts, 'cycles_samples', 4)
+        check('experimentalFamily' not in report and f'Sample {samples}/{samples}' in log
+              and report['guestCPUs'] == getattr(opts, 'cycles_threads', 1)
               and p['submissions'] == p['draws'] == p['dispatches'] == p['mslRequests'] == 0,
-              'expected four-sample CPU control')
+              'wrong sample count or device for Cycles CPU control')
     path = opts.out/'cube.png'
     check(p['exportedPNG'] == dict(width=dim, height=dim, bytes=path.stat().st_size, sha256=digest(path)),
           'guest PNG missing or changed')
@@ -734,6 +737,7 @@ def main():
     parser.add_argument('--profile-blocks', action='store_true', help='count ARM64 JIT samples for Unity')
     parser.add_argument('--parallel-workers', type=int, choices=range(1, 9), default=1)
     parser.add_argument('--cycles-threads', type=int, choices=range(1, 9), default=1)
+    parser.add_argument('--cycles-samples', type=int, choices=(4, 8, 16, 32, 64, 128), default=4)
     opts = parser.parse_args()
     unity = {'swarm': (SWARM_FILES, swarm, verify_swarm),
              'swarm-exit': (SWARM_FILES, swarm_exit, verify_swarm_exit),
@@ -743,7 +747,8 @@ def main():
              'afterfall-play-bc': (AFTERFALL_FILES, afterfall, verify_afterfall),
              'afterfall-tour-bc': (AFTERFALL_FILES, afterfall, verify_afterfall)}
     check(not opts.profile_blocks or opts.test in unity, 'profiling requires a Unity test')
-    check(opts.cycles_threads == 1 or opts.test == 'cycles', 'thread override requires Cycles')
+    check((opts.cycles_threads, opts.cycles_samples) == (1, 4) or opts.test == 'cycles',
+          'thread and sample overrides require Cycles')
     if opts.test in unity:
         manifest, launch, verify = unity[opts.test]
         check(bundle_digest(opts.app) == manifest, 'unexpected Unity release files')
@@ -773,6 +778,14 @@ def main():
         p, result = verify_viewport(opts, report, log)
     else:
         p, result = verify_blender(opts, report, log)
+        if opts.test == 'cycles':
+            workers = (p.get('parallel') or {}).get('workers', 1)
+            check(workers == opts.parallel_workers, 'wrong parallel worker count')
+            with Image.open(opts.out/'cube.png') as im:
+                result.update(samples=opts.cycles_samples, threads=report['guestCPUs'], workers=workers,
+                              rgbaSha256=hashlib.sha256(im.tobytes()).hexdigest())
+            if workers > 1:
+                result['parallel'] = p['parallel']
     if opts.test in ('project', 'edit-save'):
         check(meta == verify_save(save, saved, messages), 'input project changed during render')
         check(saved['nativeImportsSha256'] == report['nativeImportsSha256'], 'import bridge changed')

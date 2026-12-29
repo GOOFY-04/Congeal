@@ -71,6 +71,7 @@ class Thread:
     thread_name: bytes = b''
     initial_args: tuple = ()
     ns_thread: int = 0
+    stack_slot: int = 0
 
     @property
     def pending_return(self):
@@ -139,6 +140,9 @@ class Threads:
         )
         self.current = self.main
         self.threads = {1: self.main}
+        self.created = 1
+        self.recycled = 0
+        self.hint_yields = 0
         self.ready = deque()
         self.switches = 0
         self.slice_end = float('inf')
@@ -343,24 +347,53 @@ class Threads:
                 self.ready.append(waiter)
                 break
 
+    def _retire_one(self):
+        # Retain join results until explicitly consumed. An idle service
+        # queue still owns its stack. A detached pthread becomes disposable
+        # only after its final destructor has run and execution moved on.
+        metal = getattr(self.vm, 'metal_abi', None)
+        for thread in self.threads.values():
+            if (thread is self.main or thread is self.current or not thread.stack_slot or
+                    not thread.exited or not (thread.joined or thread.detached) or
+                    thread.service_queue is not None or thread.ns_thread or thread in self.ready):
+                continue
+            lo, hi = thread.stack, thread.stack + thread.size
+            if metal and any(b.get('address', 0) < hi and
+                             b.get('address', 0) + b.get('size', 0) > lo
+                             for b in metal.buffers.values() if b.get('address')):
+                continue
+            # Only retire a whole stack with its original RW permissions.
+            if (lo, hi-1, 3) not in self.vm.uc.mem_regions():
+                continue
+            self.vm.uc.mem_unmap(lo, thread.size)
+            self.pthread_ids.pop(thread.pthread, None)
+            del self.threads[thread.ident]
+            self.recycled += 1
+            return True
+        return False
+
     def start(self, pc, arg, size=512 << 10, service_queue=None, *, large_stack=False):
-        ident = len(self.threads) + 1
-        # Keep pthread identities stable through join, even when Mono retires
-        # and recreates workers. At most 128 slots end below the import arena
-        # at 0x400000000. Retain the previous aggregate 64 x 8 MiB stack cap.
+        # Keep identities monotonically increasing and independent of the
+        # bounded stack slots. Stale thread ports must never name a new task.
+        ident = max(self.created, max(self.threads)) + 1
         ceiling = (128 if large_stack else 8) << 20
-        if (ident > 128 or not 0 < size <= ceiling
-                or size + sum(t.size for t in self.threads.values()) > 512 << 20):
+        if ident > 0x7fffffff or not 0 < size <= ceiling:
             return None
-        base = 0x310000000 + ident * 0x1000000
+        while len(self.threads) >= 128 or size + sum(t.size for t in self.threads.values()) > 512 << 20:
+            if not self._retire_one():
+                return None
+        used = {t.stack_slot or t.ident for t in self.threads.values()}
+        slot = next(n for n in range(2, 129) if n not in used)
+        base = 0x310000000 + slot * 0x1000000
         if size > 8 << 20:
             # Large NSThread stacks occupy separate, guarded address slots
             # between the Swift marker table and sparse VM reservations.
-            base = 0x28000000000 + ident * 0x10000000
+            base = 0x28000000000 + slot * 0x10000000
         self.vm.uc.mem_map(base, size, 3)
         thread = Thread(ident, base, size, self.vm.alloc(4), pc, arg,
                         detached=service_queue is not None, service_queue=service_queue,
-                        signal_mask=self.current.signal_mask)
+                        signal_mask=self.current.signal_mask, stack_slot=slot)
+        self.created = ident
         self.threads[ident] = thread
         self.ready.append(thread)
         return thread
@@ -882,7 +915,8 @@ class Threads:
                     if gate:
                         gate.begin_slice()
                     try:
-                        self.clock.run(uc, pc, stop, budget)
+                        self.clock.run(uc, pc, stop, budget, hints=bool(self.ready))
+                        self.hint_yields = self.clock.yields
                     finally:
                         if gate:
                             gate.collect()

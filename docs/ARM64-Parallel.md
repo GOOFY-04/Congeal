@@ -17,16 +17,22 @@ forces an app to create runnable work.
   mapping, raw trap or page budget exhaustion discards that slice and its
   successors. Discarded work resumes from the original context. Disjoint
   data sharing one page can still cause a conservative rejection.
-- An import stops the worker before the service instruction. The original
-  engine performs the call, callbacks, synchronization and cleanup. A
-  return from the main callback ends the group. GPU-backed pages, active
-  JIT writes and per-thread stack-bound cells stay on the serial path.
+- A worker can call a small set of checked imports through a private table
+  on the vector engine. These include finite scalar math, the current
+  pthread identity and access to live pthread keys or already initialized
+  thread-local variables. Only the scheduler can publish results or counts.
+  ARM64 byte loops use the same checked memory view as other guest code.
+- Other imports stop at the service instruction. The original engine
+  handles callbacks, synchronization and cleanup. A return from the main
+  callback ends the group. GPU-backed pages, active JIT writes and the
+  per-thread stack bounds cell stay on the serial path.
 - Eligible work may include the main context during a noninteractive
   computation. With main-thread window priority, a runnable UI thread
   keeps the normal path. Instruction observers and block sampling require
   the serial scheduler.
 - Each host worker reuses a private CPU and timer. At the end of a slice
-  every mapping and temporary hook is removed. Traps discard the engine.
+  every mapping and temporary hook is removed. The one permanent import
+  hook is cleared of guest context and counters. Faults discard the engine.
   A completed import can resume at its return address only after verifying
   the timed SVC/RET stub. Pending integer return values become final on
   commit. Object lifetime changes stay on the canonical engine.
@@ -44,6 +50,31 @@ thread IDs or guest addresses appear in these statistics. The `skipped`
 counters separate UI priority, short budgets, cooldown and import stops.
 `gateReturns` counts eligible return sites encountered during scheduling,
 including attempts that did not result in committed parallel work.
+`committedScalarImports` excludes every discarded call, including a later
+thread reading a page changed by a preceding thread in the same group.
+
+## Spin waits and thread lifetime
+
+A vector engine with the optional YIELD hook counts hints within a slice
+only when another guest context is ready. After 32 hints it returns to
+the scheduler at the next instruction. WFE, WFI, exclusive accesses and
+barriers retain their previous behavior. Engines without this extension
+still use the normal timer. `scheduledYields` counts these voluntary
+returns on the canonical machine.
+
+The scheduler reserves at most 128 thread slots and 512 MiB of aggregate
+stacks. Under pressure it can retire a fully exited, joined or detached
+pthread and reuse its address slot with a freshly mapped stack. It keeps
+thread identities unique and preserves joinable tasks, service queues and
+stacks backing Metal buffers. `createdThreads` includes the main thread.
+`guestThreads` counts retained slots and `recycledStacks` counts removals.
+
+An ARM64 llama-bench b13743 CPU run with four guest threads, stories15M
+Q4_0, 32 prompt tokens and four generated tokens created 153 threads over
+the lifetime of one process. It previously stopped at the 128th slot. The
+new scheduler recycled 25 slots and completed with both one and four host
+engines. The four-engine run took longer on that small model, including
+replays at synchronization barriers.
 
 ## Reproducing the checks
 
@@ -54,6 +85,7 @@ Run from the repository root in PowerShell.
 $env:LIBUNICORN_PATH = (Resolve-Path target/guest-engine/vectors).Path
 python -B tests/guest_parallel.py
 python -B tests/guest_parallel.py --bench 80000000 5
+python -B tests/guest_parallel.py --bench-imports 2000000 5
 ```
 
 The test runs four ARM64 pthreads and joins them using the real import
@@ -63,6 +95,25 @@ permissions, TSD, external mappings, page budgets, the primary return and
 exactly-once imports. In the first five-run check on an i9-13900HX, elapsed
 medians were 435 ms with one engine, 264 ms with two, and 157 ms with four.
 That result describes a compute loop with independent outputs.
+
+After adding the private import table, five-run medians on the same laptop
+with the vector engine were as follows. Each benchmark has four independent
+guest threads. The mixed loop calls `pthread_self` and `cos(0)` once per
+iteration and checks all 16,000,012 calls, return values and guest RAM.
+
+| Guest loop | One engine | Two engines | Four engines | Speedup at four |
+| --- | ---: | ---: | ---: | ---: |
+| Integer sum | 444.5 ms | 248.7 ms | 141.0 ms | 3.15× |
+| Identity and scalar math | 257.5 ms | 150.1 ms | 83.8 ms | 3.07× |
+
+These numbers describe the loops only. Compare application performance
+using the same guest CPU count and image or token checks.
+
+A larger Cycles CPU check with `--cycles-threads 4 --cycles-samples 32`
+produced identical 256 × 256 RGBA bytes at one and four host workers.
+The first pair took 40.75 and 41.27 seconds, respectively. The latter run
+only committed 70 of 223 attempted slices and overlapped 29 ms. That
+workload still benefits little from the isolated execution path.
 
 A four-thread Blender 4.5.18 Cycles CPU control (256 square, four samples)
 returned the same decoded RGBA pixels as the single-thread control. The

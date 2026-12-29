@@ -1,0 +1,164 @@
+"""Private import tables for isolated ARM64 workers.
+
+All state here belongs to a single snapshot. No host service, allocator,
+graphics API, clock or lock can be called. Only the scheduler may publish
+a successful slice's counters. Gate registers are checked by the same
+native predicates as the serial machine.
+"""
+import ctypes as ct
+
+import unicorn as u
+from unicorn.unicorn_py3.unicorn import uclib, uccallback
+from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_X0 as X0
+
+from native_gate import (Entry, Gate, DrawRun, MATH, LDEXP, SINCOS, THREAD_IDENTITY,
+                         Ownership, TLV, TSD, P, Q, U)
+
+
+class ScalarImports:
+    """Freeze a short allowlist once per canonical machine."""
+
+    def __init__(self, parent):
+        self.dll = parent.dll
+        self.count = parent.state.count
+        self.base = parent.state.gate
+        self.code = bytes.fromhex('211000d4c0035fd6') * self.count
+        table = (Entry*self.count)()
+        self.entries = {}
+        self.routes = (ct.c_uint8 * self.count)()
+        self.allow_data = parent.inline_data
+        for index, entry in enumerate(parent.state.entries[:self.count]):
+            if (entry.kind == THREAD_IDENTITY or
+                    (entry.kind in (TSD, TLV) and parent.inline_data) or
+                    (entry.kind & (MATH | LDEXP | SINCOS) and parent.inline_fp)):
+                self.routes[index] = parent._route(entry.kind)
+                table[index] = Entry(entry.function, 0, entry.kind, entry.reg)
+                self.entries[index] = parent.vm.imports[self.base+8*index][1:]
+        self.prototype = bytes(table)
+        self.cosine = parent.state.cosine
+
+    def worker(self, thread, scheduler):
+        if thread.pending_return:
+            return None
+        pthread = thread.pthread if scheduler.publish_tsd else thread.ident
+        dispatch = Dispatch(self, thread.ident, pthread)
+        if self.allow_data:
+            if scheduler.publish_tsd and thread.tsd:
+                dispatch.state.tsd = thread.tsd
+                dispatch.state.tsd_keys = (ct.c_ubyte*512).from_buffer_copy(scheduler.active_keys)
+            slots = getattr(thread, '_tlv_cache', None)
+            if slots is not None:
+                dispatch.state.tlv = (Q*(64*3)).from_buffer_copy(slots)
+        return dispatch
+
+
+class WorkerHook:
+    """One lifetime per worker CPU, with fresh state for each invocation."""
+
+    def __init__(self, uc, spec):
+        self.current = None
+        self.state = Gate()
+        # Deferred hook deletion would leave two interrupt hooks in the
+        # next slice. A single stable C cookie keeps inline dispatch active.
+        callback = uccallback(uc, ct.CFUNCTYPE(None, P, U, P))
+        self.callback = callback(self.interrupt)
+        handle = ct.c_size_t()
+        rc = uclib.uc_hook_add(uc._uch, ct.byref(handle), u.UC_HOOK_INTR,
+                               ct.cast(self.callback, P), ct.byref(self.state), 1, 0)
+        if rc:
+            raise u.UcError(rc)
+        if uclib.congeal_imports_v1(uc._uch, handle, spec.base, spec.count,
+                                    ct.cast(spec.dll.try_import, P)):
+            fp = getattr(uclib, 'congeal_import_fp_v1', None)
+            if fp:
+                fp(uc._uch, handle, ct.cast(spec.dll.try_fp, P))
+            if spec.allow_data:
+                uclib.congeal_import_data_v1(uc._uch, handle, ct.cast(spec.dll.try_data, P))
+            route = getattr(uclib, 'congeal_import_routes_v1', None)
+            if route:
+                route(uc._uch, handle, spec.routes, spec.count)
+
+    def interrupt(self, uc, number, opaque):
+        self.current.interrupt(uc, number, opaque)
+
+
+class Dispatch:
+    def __init__(self, spec, ident, pthread):
+        self.spec = spec
+        self.entries = (Entry*spec.count).from_buffer_copy(spec.prototype)
+        self.state = Gate(entries=self.entries, count=spec.count, gate=spec.base, enabled=1,
+                          cosine=spec.cosine, thread=ident, pthread=pthread,
+                          draws=ct.pointer(DrawRun()))
+        self.failed = False
+
+    def attach(self, hook, local, worker):
+        self.worker = worker
+        if self.state.tsd or self.state.tlv:
+            # The data predicate requires an owner table. Never expose real
+            # resource slots. No ownership operation exists in this table.
+            if not hasattr(local, 'empty_ownership'):
+                local.empty_ownership = Ownership()
+            self.state.ownership = ct.pointer(local.empty_ownership)
+        # The Dispatch keeps all tables alive through the native call.
+        hook.current = self
+        ct.memmove(ct.byref(hook.state), ct.byref(self.state), ct.sizeof(Gate))
+
+    def detach(self, hook):
+        ct.memmove(ct.byref(self.state), ct.byref(hook.state), ct.sizeof(Gate))
+        ct.memset(ct.byref(hook.state), 0, ct.sizeof(Gate))
+        hook.current = self.worker = None
+        self.state.ownership = None
+
+    def materialize(self, uc, index):
+        # Native checked transfers do not create mappings. On the first
+        # miss, load only the page for a live key or an already initialized
+        # TLV descriptor. Retry once on the worker. Changed offsets, invalid
+        # keys, read-only mappings and missing pages keep the serial path.
+        if self.spec.routes[index] != 2:
+            return False
+        arg = uc.reg_read(X0)
+        state = self.state
+        if self.entries[index].kind == TSD:
+            if not (state.tsd and 256 <= arg < 768 and state.tsd_keys[arg-256]):
+                return False
+            address = state.tsd + arg*8
+        elif state.tlv and arg and state.tlv[3*((arg >> 3) & 63)] == arg:
+            address = arg + 16
+        else:
+            return False
+        return self.worker.map_word(uc, address)
+
+    def interrupt(self, uc, number, opaque):
+        # Failed predicate. Resume on the canonical machine at the original
+        # SVC, never at the RET following the instruction. A raw trap aborts
+        # every change made by this worker.
+        pc = uc.reg_read(PC) - 4
+        offset = pc - self.spec.base
+        if number == 2 and 0 <= offset < len(self.spec.code) and offset % 8 == 0:
+            uc.reg_write(PC, pc)
+            if self.materialize(uc, offset//8):
+                return
+        else:
+            self.failed = True
+        uc.emu_stop()
+
+    def calls(self):
+        state = self.state
+        return state.inline_math + state.identity_calls + state.tsd_calls + state.inline_tlv
+
+    def publish(self, vm):
+        state = self.state
+        total = self.calls()
+        if not total:
+            return 0
+        host = vm.native_gate
+        for index, name in self.spec.entries.items():
+            calls = self.entries[index].calls
+            if calls:
+                vm.events[name] += calls
+        host.math_calls += state.inline_math
+        host.state.inline_math += state.inline_math
+        host.state.identity_calls += state.identity_calls
+        host.state.tsd_calls += state.tsd_calls
+        host.state.inline_tlv += state.inline_tlv
+        return total

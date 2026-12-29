@@ -566,11 +566,30 @@ int congeal_slice_v1(uc_engine *uc, uc_hook hh, uint32_t *blocks)
     hk->congeal_blocks = blocks;
     return 1;
 }
+
+// Optional, scoped to one timed engine. A zero quota disables shortcuts.
+// The scheduler owns both words for the lifetime of its block hook.
+UNICORN_EXPORT
+int congeal_yield_v1(uc_engine *uc, uc_hook hh, uint32_t *quota)
+{
+    struct list_item *item = uc->hook[UC_HOOK_BLOCK_IDX].head;
+    if (uc->arch != UC_ARCH_ARM64 || uc->nested_level || !item || item->next ||
+        !quota || (uc_hook)item->data != hh) {
+        return 0;
+    }
+    struct hook *hk = item->data;
+    if (!hk->congeal_blocks || hk->to_delete || hk->congeal_yield) {
+        return 0;
+    }
+    hk->congeal_yield = quota;
+    return 1;
+}
 '''
     # Register one host-only predicate on a single interrupt hook. Store
     # it on the hook so removal, replacement and multiple observers always
     # recover the ordinary path, including already translated code.
     h = h.replace('    uint32_t *congeal_blocks;', '''    uint32_t *congeal_blocks;
+    uint32_t *congeal_yield;
     int (*congeal_import)(void *, uint32_t, uint64_t *);
     int (*congeal_fp)(void *, uint32_t, uint64_t, uint64_t *, uint64_t *);
     int (*congeal_data)(void *, uint32_t, uint64_t *, void *,
@@ -978,6 +997,48 @@ void HELPER(congeal_import)(CPUARMState *env, uint32_t syndrome, uint32_t target
 }
 '''
     h += '\nDEF_HELPER_3(congeal_import, void, env, i32, i32)\n'
+    h += 'DEF_HELPER_2(congeal_yield, void, env, i32)\n'
+    # Only the scheduling hint YIELD. WFE, WFI, barriers and exclusive
+    # operations retain their existing translations. The PC is already at
+    # the next instruction when returning to the guest thread scheduler.
+    op += '''
+void HELPER(congeal_yield)(CPUARMState *env, uint32_t parallel)
+{
+    struct uc_struct *uc = env->uc;
+    struct list_item *item = uc->hook[UC_HOOK_BLOCK_IDX].head;
+    struct hook *hk = item && !item->next ? item->data : NULL;
+    if (hk && hk->congeal_yield && !hk->to_delete && uc->nested_level == 1 &&
+        !uc->emu_count && !uc->stop_request && !HOOK_EXISTS(uc, UC_HOOK_CODE) &&
+        !HOOK_EXISTS(uc, UC_HOOK_EDGE_GENERATED) && !HOOK_EXISTS(uc, UC_HOOK_TCG_OPCODE) &&
+        hk->congeal_yield[0]) {
+        if (!--hk->congeal_yield[0]) {
+            hk->congeal_yield[1]++;
+            uc_emu_stop(uc);
+            cpu_loop_exit(env_cpu(env));
+        }
+        return;
+    }
+    if (!parallel) {
+        HELPER(yield)(env);
+    }
+}
+'''
+    anchor = '    case 1: // 0b00001: /* YIELD */'
+    if t.count(anchor) != 1:
+        raise SystemExit('unexpected AArch64 YIELD layout')
+    t = t.replace(anchor, anchor + '''
+        if (!s->base.singlestep_enabled && !s->ss_active) {
+            struct list_item *item = s->uc->hook[UC_HOOK_BLOCK_IDX].head;
+            struct hook *hk = item && !item->next ? item->data : NULL;
+            if (hk && hk->congeal_yield && !hk->to_delete) {
+                TCGv_i32 parallel = tcg_const_i32(tcg_ctx, !!(tb_cflags(s->base.tb) & CF_PARALLEL));
+                gen_a64_set_pc_im(tcg_ctx, s->base.pc_next);
+                gen_helper_congeal_yield(tcg_ctx, tcg_ctx->cpu_env, parallel);
+                tcg_temp_free_i32(tcg_ctx, parallel);
+                gen_goto_tb(s, 0, s->base.pc_next);
+                break;
+            }
+        }''')
     anchor = '            gen_exception_insn(s, s->base.pc_next, EXCP_SWI,'
     if t.count(anchor) != 1:
         raise SystemExit('unexpected AArch64 SVC layout')

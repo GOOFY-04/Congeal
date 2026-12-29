@@ -17,8 +17,9 @@ SUM = (0xf9400001, 0xd2800002, 0x8b010042, 0xf1000421, 0x54ffffc1,
 INC = (0xf9400001, 0x91000421, 0xf9000001, 0xaa0103e0, 0xd65f03c0)
 
 
-def machine(workers, count, words, value, shared=False, *, limit=256):
-    vm = SchedulerGuest(cpu_model=UC_CPU_ARM64_MAX)
+def machine(workers, count, words, value, shared=False, *, limit=256, native=False):
+    vm = SchedulerGuest(cpu_model=UC_CPU_ARM64_MAX, native=native, resources=native)
+    vm.heap_size = 4096
     vm.code(512, *words)
     vm.uc.mem_map(DATA, 4096 * count, 3)
     scheduler = vm.scheduler
@@ -59,7 +60,30 @@ def measure(workers, count, value):
     return elapsed, report
 
 
+def measure_imports(workers, count, value):
+    # Each guest calls pthread_self and cos(0) once
+    # per term, keeping the loop state entirely in guest nonvolatile registers.
+    # mov x24,lr / mov x21,x0 / ldr x25,[x0] / blr x19 / fmov d0,xzr /
+    # blr x23 / subs x25,x25,1 / b.ne -16 / str d0,[x21,#8] / ret x24
+    code = (0xaa1e03f8, 0xaa0003f5, 0xf9400019, 0xd63f0260, 0x9e6703e0, 0xd63f02e0,
+            0xf1000739, 0x54ffff81, 0xfd0006a0, 0xd65f0300)
+    vm = machine(workers, count, code, value, native=True)
+    vm.uc.reg_write_batch([(X0+19, vm.stubs['_pthread_self']), (X0+23, vm.stubs['_cos'])])
+    actual, elapsed, report = join(vm)
+    total = sum(range(value, value + count))
+    if actual != list(range(2, count+2)) or vm.events['pthread_self'] != total or vm.events['cos'] != total:
+        raise AssertionError((actual, vm.events, total))
+    for i in range(count):
+        if struct.unpack('<Qd', vm.uc.mem_read(DATA+i*4096, 16)) != (value+i, 1.):
+            raise AssertionError('lost worker state')
+    return elapsed, report
+
+
 class ParallelTests(unittest.TestCase):
+    def test_import_loop(self):
+        for workers in (1, 2, 4):
+            measure_imports(workers, 4, 311)
+
     def test_independent(self):
         _, report = measure(4, 4, 4_000_000)
         self.assertGreaterEqual(report['committedSlices'], 4)
@@ -127,6 +151,59 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual(len(set(values)), 3)
         self.assertEqual(report['committedSlices'], 3)
 
+    def test_live_thread_local_words(self):
+        # Copy a unique argument through a key and read it back. Test both
+        # valid and retired keys with the exact same guest program.
+        for live in (True, False):
+            code = (0xaa1e03f8, 0xaa0003e1, 0xd2802000, 0xd63f0260,
+                    0xd2802000, 0xd63f02e0, 0xd65f0300)
+            vm = machine(3, 3, code, 5, native=True)
+            vm.uc.mem_map(0x90000, 0x40000, 3)
+            slots = iter(range(0x90000, 0xd0000, 0x4000))
+            vm.alloc = lambda size: next(slots)
+            vm.abi.put = lambda addr, fmt, *nums: vm.uc.mem_write(addr, struct.pack('<' + fmt, *nums))
+            vm.abi.get = lambda addr: struct.unpack('<Q', vm.uc.mem_read(addr, 8))[0]
+            sched = vm.scheduler
+            sched.publish_tsd = True
+            self.assertEqual(sched.call('pthread_key_create', RIGHT, 0, 0, 0), 0)
+            self.assertEqual(vm.abi.get(RIGHT), 256)
+            if not live:
+                self.assertEqual(sched.call('pthread_key_delete', 256, 0, 0, 0), 0)
+            vm.uc.reg_write_batch([(X0+19, vm.stubs['_pthread_setspecific']),
+                                   (X0+23, vm.stubs['_pthread_getspecific'])])
+            cleanup = sched._cleanup_thread
+            before = {}
+
+            def observe(thread):
+                before[thread.ident] = vm.abi.get(thread.tsd+2048)
+                return cleanup(thread)
+
+            sched._cleanup_thread = observe
+            values, _, report = join(vm)
+            expected = [DATA+4096*i if live else 0 for i in range(3)]
+            self.assertEqual(values, expected)
+            self.assertEqual([before[i] for i in (2, 3, 4)], expected)
+            self.assertEqual([vm.abi.get(sched.threads[i].tsd+2048) for i in (2, 3, 4)], [0]*3)
+            self.assertEqual(vm.events['pthread_setspecific'], 3)
+            self.assertEqual(vm.events['pthread_getspecific'], 3)
+            if vm.native_gate.inline_data:
+                self.assertEqual(report['committedScalarImports'], 6 if live else 0)
+                self.assertEqual(vm.native_gate.state.tsd_calls, 6 if live else 0)
+
+    def test_cached_thread_local_variables(self):
+        # Descriptor is the same for each worker, cached address is private.
+        vm = machine(3, 3, (0xaa1e03f8, 0xd63f0260, 0xd65f0300), 0, True, native=True)
+        for thread in list(vm.scheduler.threads.values())[1:]:
+            vm.native_gate.remember_tlv(thread, DATA, 0, DATA + thread.ident*16)
+        if not vm.native_gate.inline_data:
+            self.skipTest('requires checked worker transfers')
+        vm.uc.reg_write(X0+19, vm.stubs['__tlv_bootstrap'])
+        values, _, report = join(vm)
+        self.assertEqual(values, [DATA + i*16 for i in (2, 3, 4)])
+        self.assertEqual(report['committedScalarImports'], 3)
+        self.assertEqual(vm.events['_tlv_bootstrap'], 3)
+        self.assertEqual(vm.native_gate.state.inline_tlv, 3)
+
     def test_permissions_and_short_regions(self):
         vm = machine(1, 2, INC, 5)
         vm.uc.mem_map(0xa0400, 1024, 1)
@@ -167,6 +244,38 @@ class ParallelTests(unittest.TestCase):
             self.assertIsNone(parallel._start(vm.scheduler, thread, probe + 4, RETURN))
             self.assertIsNone(parallel._start(vm.scheduler, thread, RETURN, RETURN))
             self.assertEqual(dict(vm.results), {})
+        finally:
+            parallel.close()
+
+    def test_engine_reuse_keeps_one_private_gate(self):
+        vm = machine(2, 2, INC, 5, native=True)
+        parallel = vm.scheduler.parallel
+        try:
+            spec = parallel._imports(vm)
+            if not spec:
+                self.skipTest('requires inline imports')
+            gate = vm.stubs['_pthread_self']
+            ctx = vm.uc.context_save()
+            ctx.reg_write(LR, RETURN)
+            local = SimpleNamespace()
+            for ident in [2, 3]*8:
+                t = vm.scheduler.threads[ident]
+                self.assertEqual(parallel._start(vm.scheduler, t, gate, RETURN), gate)
+                dispatch = spec.worker(t, vm.scheduler)
+                result = Slice(Snapshot(vm), parallel.gate, 256, dispatch).execute(
+                    local, ctx, gate, RETURN, 2_000_000)
+                self.assertEqual(result.pc, RETURN)
+                self.assertEqual(result.context.reg_read(X0), ident)
+                self.assertEqual(dispatch.calls(), 1)
+                self.assertIsNone(local.engine[3].current)
+                self.assertEqual(local.engine[3].state.enabled, 0)
+                # Uncommitted service calls must never reach the parent.
+                self.assertEqual(vm.events['pthread_self'], 0)
+            vm.callbacks.deallocators.append(1)
+            self.assertIsNone(parallel._imports(vm))
+            vm.callbacks.deallocators.clear()
+            vm.uc.mem_write(gate, bytes(4))
+            self.assertIsNone(parallel._imports(vm))
         finally:
             parallel.close()
 
@@ -214,6 +323,40 @@ class ParallelTests(unittest.TestCase):
                 self.assertEqual(report['replayedSlices'], int(shared))
                 self.assertEqual(report['committedSlices'], 2-int(shared))
 
+    def test_parallel_identity_and_math_rollback(self):
+        # mov x24, lr / mov x21, x0 / blr x19 (pthread_self) /
+        # mov x20, x0 / fmov d0,xzr / blr x23 (cos) / str d0,[x21,#8] /
+        # ldr x1,[x21] / add x1,x1,x20 / str x1,[x21] / mov x0,x20 / ret x24
+        code = (0xaa1e03f8, 0xaa0003f5, 0xd63f0260, 0xaa0003f4, 0x9e6703e0, 0xd63f02e0,
+                0xfd0006a0, 0xf94002a1, 0x8b140021, 0xf90002a1, 0xaa1403e0, 0xd65f0300)
+        for shared in (False, True):
+            vm = machine(4, 4, code, 5, shared=shared, native=True)
+            vm.uc.reg_write_batch([(X0+19, vm.stubs['_pthread_self']), (X0+23, vm.stubs['_cos'])])
+            values, _, stats = join(vm)
+            self.assertEqual(values, [2, 3, 4, 5])
+            for i in range(1 if shared else 4):
+                data = struct.unpack('<Qd', vm.uc.mem_read(DATA + i*4096, 16))
+                self.assertEqual(data, (19 if shared else 7+i*2, 1.))
+            self.assertEqual(vm.events['pthread_self'], 4)
+            self.assertEqual(vm.events['cos'], 4)
+            self.assertEqual(vm.native_gate.math_calls, 4)
+            if vm.native_gate.inline_fp:
+                self.assertEqual(stats['committedScalarImports'], 2 if shared else 8)
+                self.assertEqual(vm.native_gate.state.identity_calls, 4)
+                self.assertEqual(vm.native_gate.state.inline_math, 4)
+                self.assertEqual(stats['replayedSlices'], 3 if shared else 0)
+
+    def test_parallel_mixed_service_invoked_only_once(self):
+        # A checked identity is immediately followed by an unhandled service.
+        vm = machine(2, 2, (0xaa1e03f8, 0xd63f0260, 0xd2800020, 0xd63f02c0, 0xd65f0300), 0, native=True)
+        vm.n = 1
+        vm.uc.reg_write(X0+19, vm.stubs['_pthread_self'])
+        values, _, stats = join(vm)
+        self.assertEqual(values, [101, 101])
+        self.assertEqual([vm.results[i] for i in (2, 3)], [[1], [1]])
+        self.assertEqual(vm.events['pthread_self'], 2)
+        self.assertEqual(stats['committedScalarImports'], 2*int(vm.native_gate.inline))
+
     def test_import_exactly_once(self):
         # mov x24, lr / mov x0, #1 / blr x22 (_probe) / ret x24
         vm = machine(2, 2, (0xaa1e03f8, 0xd2800020, 0xd63f02c0, 0xd65f0300), 0)
@@ -225,18 +368,20 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual(report['committedSlices'], 2)
 
 
-def bench(value=24_000_000, repeat=3):
+def bench(value=24_000_000, repeat=3, *, run=measure):
+    if min(value, repeat) <= 0:
+        raise ValueError('expected positive iterations and repeats')
     for workers in (1, 2, 4):
         times = []
         for _ in range(repeat):
-            elapsed, report = measure(workers, 4, value)
+            elapsed, report = run(workers, 4, value)
             times.append(round(elapsed, 6))
         print(json.dumps(dict(workers=workers, terms=value, guestThreads=4, seconds=times,
                               median=statistics.median(times), last=report)), flush=True)
 
 
 if __name__ == '__main__':
-    if len(sys.argv) > 1 and sys.argv[1] == '--bench':
-        bench(*map(int, sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] in ('--bench', '--bench-imports'):
+        bench(*map(int, sys.argv[2:]), run=measure if sys.argv[1] == '--bench' else measure_imports)
     else:
         unittest.main()

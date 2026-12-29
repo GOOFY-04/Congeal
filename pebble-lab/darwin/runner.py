@@ -172,6 +172,8 @@ def counters(vm):
         backendSeconds=round(enc.backend_seconds, 6), longestBatchSeconds=round(enc.longest_batch_seconds, 6),
         sleepSeconds=round(system.threads.sleep_seconds, 6),
         guestThreads=len(system.threads.threads), contextSwitches=system.threads.switches,
+        createdThreads=system.threads.created, recycledStacks=system.threads.recycled,
+        scheduledYields=system.threads.hint_yields,
         guestBlockVisits=system.threads.block_visits,
         **(dict(parallel=system.threads.parallel.report()) if getattr(system.threads, 'parallel', None) else {}),
         **(dict(mainThreadScheduling=dict(shortSlices=system.threads.short_slices,

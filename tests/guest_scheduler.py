@@ -1447,6 +1447,65 @@ class SchedulerTests(unittest.TestCase):
         self.assertIsNone(sched.start(CODE, 0, size=16384))
         self.assertEqual(len(sched.threads), 128)
 
+    def test_reuse_stack_slots_without_reusing_thread_ports(self):
+        vm = SchedulerGuest()
+        sched = vm.scheduler
+        for ident in range(2, 129):
+            t = sched.start(CODE + 64, ident, size=16384)
+            self.assertEqual(t.ident, ident)
+        # A completed but joinable task still occupies its slot.
+        old = sched.ready.popleft()
+        old.exited = True
+        self.assertIsNone(sched.start(CODE, 0, 16384))
+        self.assertEqual(sched.call('pthread_join', old.ident, 0, 0, 0), 0)
+        vm.uc.mem_write(old.stack, b'stale')
+        old.pthread = 0x777777
+        sched.pthread_ids[old.pthread] = old.ident
+        vm.metal_abi = SimpleNamespace(buffers={1: dict(address=old.stack+16, size=16)})
+        self.assertIsNone(sched.start(CODE, 0, 16384))
+        vm.metal_abi.buffers.clear()
+        new = sched.start(CODE, 0, 16384)
+        self.assertEqual((new.ident, new.stack), (129, old.stack))
+        self.assertEqual(vm.uc.mem_read(new.stack, 5), bytes(5))
+        self.assertNotIn(old.pthread, sched.pthread_ids)
+        self.assertEqual(sched.call('pthread_join', old.ident, 0, 0, 0), 3)
+        self.assertEqual(sched.call('pthread_mach_thread_np', old.ident, 0, 0, 0), 0)
+        # Retain a reusable service even if detached and marked exited.
+        service = sched.ready.popleft()
+        service.exited = service.detached = True
+        service.service_queue = object()
+        self.assertIsNone(sched.start(CODE, 0, 16384))
+        for ident in range(130, 370):
+            retired = sched.ready.popleft()
+            retired.exited = retired.detached = True
+            worker = sched.start(CODE, 0, 16384)
+            self.assertEqual((worker.ident, worker.stack), (ident, retired.stack))
+            self.assertEqual(len(sched.threads), 128)
+        self.assertEqual((sched.created, sched.recycled), (369, 241))
+
+    def test_yield_hint_slices_resume_at_next_pc(self):
+        from slice_clock import SliceClock
+        from unicorn.arm64_const import UC_ARM64_REG_PC as PC
+        vm = SchedulerGuest()
+        clock = SliceClock(vm.uc)
+        if not clock.hints:
+            self.skipTest('requires the timed ARM64 YIELD extension')
+        # YIELD / ADD x0,x0,#1 / SUBS x1,x1,#1 / B.NE -12 / RET
+        vm.code(512, 0xd503203f, 0x91000400, 0xf1000421, 0x54ffffa1, 0xd65f03c0)
+        for enabled in (False, True, False):
+            before = clock.yields
+            vm.uc.reg_write_batch([(X0, 0), (X0+1, 100), (LR, RETURN)])
+            pc = CODE+512
+            for _ in range(5):
+                clock.run(vm.uc, pc, RETURN, 500000, hints=enabled)
+                pc = vm.uc.reg_read(PC)
+                if pc == RETURN:
+                    break
+                self.assertEqual(pc, CODE+516)
+            self.assertEqual(pc, RETURN)
+            self.assertEqual(vm.uc.reg_read(X0), 100)
+            self.assertEqual(clock.yields-before, 3 if enabled else 0)
+
     def test_thread_attributes_and_disposition_are_copied(self):
         vm = SchedulerGuest()
         sched = vm.scheduler

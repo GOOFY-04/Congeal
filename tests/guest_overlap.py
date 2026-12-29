@@ -407,8 +407,9 @@ class Scheduled(unittest.TestCase):
                 clock = SliceClock(uc)
                 stops = []
 
-                def run(cpu, pc, stop, us):
-                    clock.run(cpu, pc, stop, 0 if not stops else us)
+                def run(cpu, pc, stop, us, *, hints=False):
+                    self.assertFalse(hints)
+                    clock.run(cpu, pc, stop, 0 if not stops else us, hints=hints)
                     stops.append(cpu.reg_read(PC))
                     if len(stops) == 1:
                         self.assertEqual(stops[0], CODE + 660)
@@ -417,7 +418,7 @@ class Scheduled(unittest.TestCase):
                         self.assertFalse(vm.callbacks.metal_stack)
                         main.pending_return = PIPELINE
 
-                vm.scheduler.clock = SimpleNamespace(run=run)
+                vm.scheduler.clock = SimpleNamespace(run=run, yields=0)
                 vm.scheduler.run(CODE + 640, RETURN, 60_000_000)
                 self.assertEqual(stops, [CODE + 660, RETURN])
                 self.assertEqual(uc.reg_read_batch([X0, X0 + 1, SP]), (0, 9000, stack))

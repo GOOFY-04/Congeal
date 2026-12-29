@@ -2,8 +2,8 @@
 
 Only the scheduler owns the canonical machine. While it is parked, workers
 read a common snapshot through a serialized page reader. Each worker runs a
-private ARM64 engine, never a guest service. Commit in FIFO order. Discard
-any later slice whose read set intersects previously committed changes.
+private ARM64 engine, never a service with external effects. Commit in FIFO
+order. Discard a slice when its read set intersects a preceding write.
 """
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -80,12 +80,14 @@ class Result:
     end: int
     cpu_ns: int
     blocks: int
+    imports: object = None
 
 
 class Slice:
     access = {u.UC_MEM_FETCH_UNMAPPED: 4, u.UC_MEM_READ_UNMAPPED: 1, u.UC_MEM_WRITE_UNMAPPED: 2}
 
-    def __init__(self, snapshot, gate, page_limit):
+    def __init__(self, snapshot, gate, page_limit, imports=None):
+        self.imports = imports
         self.snapshot = snapshot
         self.gate = gate
         self.page_limit = page_limit
@@ -102,6 +104,19 @@ class Slice:
         if page is None or page[0] in self.reads:
             self.failed = True
             return False
+        self.map_page(uc, page)
+        return True
+
+    def map_word(self, uc, address):
+        if len(self.reads) >= self.page_limit or address & 7:
+            return False
+        page = self.snapshot.fetch(address, 1)
+        if page is None or page[0] in self.reads or page[2] != 3:
+            return False
+        self.map_page(uc, page)
+        return True
+
+    def map_page(self, uc, page):
         base, data, protection = page
         uc.mem_map(base, len(data), protection)
         self.mapped.append((base, len(data)))
@@ -109,7 +124,6 @@ class Slice:
         self.reads.add(base)
         if protection & 2:
             self.writable[base] = data
-        return True
 
     def interrupt(self, uc, kind, data):
         # Replay traps (including raw syscalls) on the canonical engine.
@@ -126,22 +140,35 @@ class Slice:
         # image comes from this slice. Never cache guest mappings between
         # snapshots, including read-only or previously executable pages.
         engine = getattr(local, 'engine', None)
-        if engine is None:
+        spec = self.imports.spec if self.imports is not None else None
+        if engine is None or engine[2] is not spec:
             uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
             uc.ctl_set_cpu_model(self.snapshot.model)
             require(uc.ctl_get_page_size() == self.snapshot.page, 'inconsistent guest page size')
             clock = SliceClock(uc)
-            local.engine = uc, clock
+            hook = None
+            if spec is not None:
+                from parallel_imports import WorkerHook
+                hook = WorkerHook(uc, spec)
+            local.engine = uc, clock, spec, hook
         else:
-            uc, clock = engine
+            uc, clock, _, hook = engine
         before = clock.blocks
         uc.context_restore(ctx)
         if resume is not None:
             # Keep the scheduler's copy of a pending return until commit.
             uc.reg_write(X0, resume)
-        hooks = (uc.hook_add(u.UC_HOOK_MEM_UNMAPPED, self.fault),
-                 uc.hook_add(u.UC_HOOK_INTR, self.interrupt),
-                 uc.hook_add(u.UC_HOOK_CODE, self.boundary, begin=self.gate, end=self.gate + 65535))
+        hooks = [uc.hook_add(u.UC_HOOK_MEM_UNMAPPED, self.fault)]
+        if self.imports is not None:
+            self.imports.attach(hook, local, self)
+        else:
+            # The lower 32 KiB hold host service traps. The upper part
+            # contains ARM64 memory helpers, which operate on this snapshot.
+            # Their slow paths branch back to the lower half. Stack bounds
+            # remain excluded and traps outside the service table abort.
+            hooks.append(uc.hook_add(u.UC_HOOK_INTR, self.interrupt))
+            hooks.append(uc.hook_add(u.UC_HOOK_CODE, self.boundary,
+                                     begin=self.gate, end=self.gate + 32767))
         try:
             result = self.run(uc, clock, pc, stop, micros, before)
             if result is None:
@@ -150,6 +177,8 @@ class Slice:
                 local.engine = None
             return result
         finally:
+            if self.imports is not None:
+                self.imports.detach(hook)
             for hook in hooks:
                 uc.hook_del(hook)
             for base, length in self.mapped:
@@ -159,13 +188,13 @@ class Slice:
         start = time.perf_counter_ns()
         cpu = time.thread_time_ns()
         try:
-            clock.run(uc, pc, stop, micros)
+            clock.run(uc, pc, stop, micros, hints=True)
         except u.UcError:
             return
         finally:
             cpu = time.thread_time_ns() - cpu
             end = time.perf_counter_ns()
-        if self.failed:
+        if self.failed or (self.imports is not None and self.imports.failed):
             return
         changed = {}
         for base, old in self.writable.items():
@@ -173,7 +202,7 @@ class Slice:
             if data != old:
                 changed[base] = data
         return Result(uc.context_save(), uc.reg_read(PC), self.reads, changed,
-                      start, end, cpu, clock.blocks - before)
+                      start, end, cpu, clock.blocks - before, self.imports)
 
 
 class Parallel:
@@ -190,6 +219,8 @@ class Parallel:
         self.max_overlap = self.overlap_ns = self.cpu_ns = self.wall_ns = self.pages = 0
         self.cooldown = 0
         self.gate_returns = self.gate_calls = self.gate_stops = 0
+        self.imports = None
+        self.import_calls = 0
         self.skips = {name: 0 for name in (
             'shortBudget', 'state', 'foreground', 'gate', 'cooldown', 'peerMain', 'peerGate',
             'peerResume', 'peerBusy')}
@@ -203,6 +234,7 @@ class Parallel:
                     runnablePairs=self.runnable, mainRounds=self.main_rounds,
                     skippedPeer=self.busy_peers, mainReturns=self.main_returns,
                     conflictingSlices=self.conflicts, replayedSlices=self.retries,
+                    committedScalarImports=self.import_calls,
                     committedBlockVisits=self.blocks, committedPages=self.pages,
                     maxConcurrentEngines=self.max_overlap,
                     overlapSeconds=round(self.overlap_ns / 1e9, 6),
@@ -230,7 +262,16 @@ class Parallel:
         if pc == stop:
             self.gate_stops += 1
             return
+        if self.gate + 0x9000 <= pc < self.gate + 0xb000:
+            return pc
         vm = scheduler.vm
+        # A timed stop may also land just before an allowlisted SVC. Only
+        # resume one whose original code and private gate can be used. A
+        # predicate miss at this PC must fall through to the serial engine.
+        if pc in vm.imports and not thread.pending_return:
+            spec = self._imports(vm)
+            if spec and ((pc - self.gate) // 8) in spec.entries:
+                return pc
         if pc - 4 in vm.imports and vm.timed_slices:
             # A timed import is an SVC followed by RET. The SVC has already
             # completed on the main engine. Execute from its return address
@@ -242,6 +283,23 @@ class Parallel:
                     self.gate_returns += 1
                     return target
         self.gate_calls += 1
+
+    def _imports(self, vm):
+        gate = getattr(vm, 'native_gate', None)
+        if (not gate or not gate.inline or not vm.timed_slices or
+                getattr(vm.extension, 'fork_state', None) is not None or
+                getattr(vm.callbacks, 'deallocators', None)):
+            return None
+        if self.imports is None:
+            from parallel_imports import ScalarImports
+            self.imports = ScalarImports(gate)
+        spec = self.imports
+        # Only use an unmodified, contiguous RX stub table. The guest must
+        # not be able to change any service instruction within this round.
+        if not any(start <= spec.base and end >= spec.base+len(spec.code)-1 and prot == 5
+                   for start, end, prot in vm.uc.mem_regions()):
+            return None
+        return spec if vm.uc.mem_read(spec.base, len(spec.code)) == spec.code else None
 
     def step(self, scheduler, pc, stop, micros):
         t = scheduler.current
@@ -304,10 +362,12 @@ class Parallel:
                 ctx.reg_write(TPIDRRO, thread.tsd)
             jobs.append((ctx, start, thread.resume_value if thread is not t else None))
         snap = Snapshot(scheduler.vm)
+        imports = self._imports(scheduler.vm)
         futures = []
         try:
-            for ctx, start, resume in jobs:
-                worker = Slice(snap, self.gate, self.page_limit)
+            for (thread, _), (ctx, start, resume) in zip(group, jobs, strict=True):
+                dispatch = imports.worker(thread, scheduler) if imports is not None else None
+                worker = Slice(snap, self.gate, self.page_limit, dispatch)
                 futures.append(self.pool.submit(worker.execute, self.local, ctx, start, stop, micros, resume))
         finally:
             # Do not resume the parent while a worker can still read its memory.
@@ -316,11 +376,16 @@ class Parallel:
         self.rounds += 1
         dirty = set()
         accepted = []
-        for (thread, _), result in zip(group, results):
+        for (thread, pc), result in zip(group, results):
             # Preserve FIFO order even on failure. Every later thread must
             # start afresh after an uncommitted preceding slice.
-            if result is None or not dirty.isdisjoint(result.reads):
-                self.conflicts += int(result is not None)
+            if result is None:
+                break
+            if (result.pc == pc and result.imports is not None and
+                    pc in scheduler.vm.imports and not result.imports.calls()):
+                break
+            if not dirty.isdisjoint(result.reads):
+                self.conflicts += 1
                 break
             for base, data in result.changes.items():
                 uc.mem_write(base, data)
@@ -332,6 +397,8 @@ class Parallel:
                 thread.pc = result.pc
                 thread.context = result.context
                 thread.parallel_done = True
+            if result.imports is not None:
+                self.import_calls += result.imports.publish(scheduler.vm)
             self.blocks += result.blocks
             accepted.append(result)
             # Returning from the primary callback ends this scheduler run.

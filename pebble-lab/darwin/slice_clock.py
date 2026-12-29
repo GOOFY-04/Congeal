@@ -139,13 +139,27 @@ class SliceClock:
             register.restype = ct.c_int
             self.inline = bool(register(uc._uch, self.handle, ct.byref(self.state, State.blocks.offset)))
 
+        self.quota = (ct.c_uint32 * 2)()
+        self.hints = False
+        register = getattr(uclib, 'congeal_yield_v1', None)
+        if self.inline and register:
+            register.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_void_p]
+            register.restype = ct.c_int
+            self.hints = bool(register(uc._uch, self.handle, self.quota))
+
+    @property
+    def yields(self):
+        return self.quota[1]
+
     @property
     def blocks(self):
         """Cumulative block hook visits. The current block may stop before execution."""
         state = self.state
         return state.full_blocks + (4096 - state.blocks if state.blocks else 0)
 
-    def run(self, uc, pc, stop, us):
+    def run(self, uc, pc, stop, us, *, hints=False):
+        # Bound repeated spin hints only if a peer can make progress.
+        self.quota[0] = 32 if self.hints and hints else 0
         self.dll.arm_slice(ct.byref(self.state), us)
         uc.emu_start(pc, stop, timeout=0, count=0)
         if self.state.status:
