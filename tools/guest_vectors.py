@@ -922,6 +922,35 @@ int congeal_stack_cell_v1(uc_engine *uc, uint64_t address)
     return 1;
 }
 
+/* Bounds data live on their own page in the private helper mapping.
+ * Update only a stopped CPU. Never grant the guest write access to its
+ * executable helper region or share this write between worker CPUs. */
+UNICORN_EXPORT
+int congeal_publish_bounds_v1(uc_engine *uc, uint64_t low, uint64_t high)
+{
+    const uint64_t gate = UINT64_C(0x400000000), cell = gate + 0xb000;
+    if (!congeal_generation_v1(uc) || low >= high || (low | high) & 15 ||
+        (uc->mode & UC_MODE_BIG_ENDIAN))
+        return 0;
+    MemoryRegion *mr = uc->memory_mapping(uc, cell);
+    if (!mr || !mr->ram || !mr->enabled || !mr->readonly || mr->subpage ||
+        mr->is_iommu || mr->uc != uc || mr->container != uc->system_memory ||
+        mr->addr != gate || mr->end != gate + 65536 ||
+        mr->perms != (UC_PROT_READ | UC_PROT_EXEC))
+        return 0;
+    RAMBlock *rb = mr->ram_block;
+    if (!rb || rb->mr != mr || !rb->host || rb->used_length < 65536 ||
+        (rb->flags & 1))
+        return 0;
+    for (unsigned i = 0; i < uc->congeal_rx_count; ++i)
+        if (uc->congeal_rx[i].begin < cell + 16 && cell < uc->congeal_rx[i].end)
+            return 0;
+    uc->uc_invalidate_tb(uc, cell, 16);
+    memcpy(rb->host + 0xb000, &low, 8);
+    memcpy(rb->host + 0xb008, &high, 8);
+    return 1;
+}
+
 UNICORN_EXPORT
 int congeal_worker_v1(uc_engine *uc)
 {

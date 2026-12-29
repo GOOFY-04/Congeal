@@ -290,5 +290,19 @@ against the reference engine at 1 KiB and 4 KiB page sizes. On the test machine
 A local pair of [Director's Cut](Game-Engines.md#unreal-engine-5) runs with
 the same Python sampling enabled reached the menu at 182.98 and 137.98 s.
 The complete 49-frame replay took 306.50 and 220.59 s. Both passed the
-visual and input checks using the cooperative scheduler. This is one
-instrumented comparison. The scene and frame timing vary across starts.
+visual and input checks using the cooperative scheduler.
+
+The scheduler publishes two 64-bit stack bounds on each change of guest
+thread. The updated engine writes them to the fixed private helper cell
+on a stopped CPU, invalidating the affected translations while keeping the
+mapping read-only for the guest. It refuses external storage, unaligned
+intervals, shared immutable text registrations, snapshots and unexpected
+mapping layouts. Older engines retain the existing checked host write.
+Tests at three page sizes check guest loads, failed guest writes and rejected
+intervals and external mappings, bringing the independent checks to 888.
+
+With this additional change the 49-frame replay reached the menu at
+111.55 s and finished in 176.22 s. All eight captured surfaces and six
+input events passed the same checks. That is 42.5% less elapsed time than
+the first run, with only 0.39 FPS between presentations 24 and 49. These
+are instrumented single runs. The scene and frame timing vary across starts.

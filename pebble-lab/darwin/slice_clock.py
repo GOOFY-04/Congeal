@@ -2,6 +2,7 @@
 
 from bisect import bisect_right
 import ctypes as ct
+import struct
 from collections import Counter
 from pathlib import Path
 
@@ -99,6 +100,21 @@ class State(ct.Structure):
 def build(source=None):
     source = source or Path(__file__).resolve().with_suffix('.c')
     return build_helper(source)
+
+
+def publish_bounds(uc, address, low, high):
+    """Publish a private stack interval without changing guest permissions."""
+    if address == 0x40000b000 and isinstance(uc, u.Uc):
+        if not hasattr(uc, '_congeal_publish'):
+            from unicorn.unicorn_py3.unicorn import uclib
+            fn = getattr(uclib, 'congeal_publish_bounds_v1', None)
+            if fn:
+                fn.argtypes = [ct.c_void_p, ct.c_uint64, ct.c_uint64]
+                fn.restype = ct.c_int
+            uc._congeal_publish = fn
+        if uc._congeal_publish and uc._congeal_publish(uc._uch, low, high):
+            return
+    uc.mem_write(address, struct.pack('<QQ', low, high))
 
 
 def link_text(uc, segments):

@@ -876,6 +876,8 @@ class Threads:
             from slice_clock import SliceClock
             self.clock = SliceClock(uc, profile=self.block_profile)
         bounds = getattr(self.vm, 'stack_bounds_address', None)
+        if bounds is not None:
+            from slice_clock import publish_bounds
         published = None
         deadline = time.monotonic() + timeout / 1e6
         while True:
@@ -884,7 +886,7 @@ class Threads:
                 self.ensure_tsd(t)
                 uc.reg_write(TPIDRRO, t.tsd)
             if bounds is not None and t is not published:
-                uc.mem_write(bounds, struct.pack('<QQ', t.stack, t.stack + t.size))
+                publish_bounds(uc, bounds, t.stack, t.stack + t.size)
                 published = t
             self.yielded = False
             self.reslice = self.main_handoff = False

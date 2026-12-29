@@ -7,7 +7,6 @@ Metal and lock ownership stay on the parent. A worker never owns RAM.
 from concurrent.futures import ThreadPoolExecutor, wait
 import ctypes as ct
 from dataclasses import dataclass
-import struct
 import time
 
 import unicorn as u
@@ -17,7 +16,7 @@ from unicorn.unicorn_py3.unicorn import uclib
 from image import require
 from parallel_imports import WorkerHook
 from runtime import GATE
-from slice_clock import SliceClock
+from slice_clock import SliceClock, publish_bounds
 
 
 def bind():
@@ -90,7 +89,7 @@ class View:
         if resume is not None:
             uc.reg_write(X0, resume)
         if bounds:
-            uc.mem_write(GATE+0xb000, bounds)
+            publish_bounds(uc, GATE+0xb000, *bounds)
         dispatch.attach(self.hook, self, self)
         try:
             before, y0 = clock.blocks, clock.yields
@@ -195,7 +194,7 @@ class SharedWorkers:
         bounds = getattr(scheduler.vm, 'stack_bounds_address', None)
         requests = []
         for (thread, _), (ctx, pc, resume), view in zip(group, jobs, self.views):
-            limits = struct.pack('<QQ', thread.stack, thread.stack+thread.size) if bounds else None
+            limits = (thread.stack, thread.stack+thread.size) if bounds else None
             requests.append((view, ctx, pc, resume, spec.worker(thread, scheduler, shared=True), limits))
         self.group_end.value = int(len(group) < len(scheduler.ready)+1)
         futures = []

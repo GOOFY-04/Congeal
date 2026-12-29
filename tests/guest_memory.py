@@ -823,6 +823,51 @@ def registered_text(record):
             raise RuntimeError('accepted external memory for linking')
 
 
+def private_stack_updates(record):
+    from unicorn.unicorn_py3.unicorn import uclib
+    fn = uclib.congeal_publish_bounds_v1
+    fn.argtypes = [ct.c_void_p, ct.c_uint64, ct.c_uint64]
+    fn.restype = ct.c_int
+    generation = uclib.congeal_generation_v1
+    generation.argtypes, generation.restype = [ct.c_void_p], ct.c_uint64
+    gate = 0x400000000
+    cell = gate+0xb000
+    for page in (1024, 4096, 16384):
+        uc = machine(page)
+        # ldp x1,x2,[x0] / str x1,[x0]
+        uc.mem_write(CODE, struct.pack('<II', 0xa9400801, 0xf9000001))
+        uc.reg_write(reg(0), cell)
+
+        def update(lo, hi, accepted):
+            if fn(uc._uch, lo, hi) != int(accepted):
+                raise RuntimeError('incorrect stack mapping eligibility')
+
+        update(DATA, DATA+page, False)
+        uc.mem_map(gate, 65536, 5)
+        current = generation(uc._uch)
+        update(DATA, DATA, False)
+        update(DATA+page, DATA, False)
+        update(DATA+1, DATA+page, False)
+        for i in range(8):
+            lo = DATA+i*page
+            hi = lo+2*page
+            update(lo, hi, True)
+            if generation(uc._uch) != current or run(uc, CODE) or (
+                    uc.reg_read(reg(1)), uc.reg_read(reg(2))) != (lo, hi):
+                raise RuntimeError('stale guest stack interval')
+            if run(uc, CODE+4) != u.UC_ERR_WRITE_PROT:
+                raise RuntimeError('guest modified stack bounds')
+            record('private-stack-update', [page, i])
+        uc.mem_protect(gate, 65536, 3)
+        update(DATA, DATA+page, False)
+        uc.mem_unmap(gate, 65536)
+        buf = ct.create_string_buffer(65536)
+        uc.mem_map_ptr(gate, 65536, 5, ct.addressof(buf))
+        update(DATA, DATA+page, False)
+        if any(buf.raw):
+            raise RuntimeError('external memory was changed')
+
+
 def mapping_churn(record):
     """Exercise disjoint RAM, external buffers, partial splits and reused holes."""
     for page in (1024, 4096):
@@ -917,6 +962,7 @@ def exercise(local):
                 if not oracle or local:
                     boundary(record if not oracle else check_only, load, kind, dist)
     if local:
+        private_stack_updates(check_only)
         registered_text(check_only)
         batched_permissions(check_only)
         repeated_permissions(check_only)
