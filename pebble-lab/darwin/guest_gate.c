@@ -87,7 +87,7 @@ typedef struct {
     uint8_t codes[MAX_ATTACHMENT];
 } AttachmentRun;
 
-// One live host texture, no references to guest storage or driver memory.
+// One live host texture or color descriptor. No guest storage or driver memory.
 // The same 32-send bound as the descriptor path also bounds diagnostics.
 enum { TEXTURE_QUERIES = 10 };
 typedef struct {
@@ -133,7 +133,7 @@ typedef struct {
     uint64_t file_token, file_calls, file_bytes;
     uint32_t file_size, file_used;
     uint64_t *rw_slots;
-    uint64_t pthread, rw_calls, identity_calls;
+    uint64_t pthread, rw_calls, identity_calls, nil_messages;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -142,7 +142,7 @@ _Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
-_Static_assert(sizeof(Gate) == 440 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 448 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
@@ -751,6 +751,17 @@ static int simple_lock(Gate *gate, Entry *entry, uint64_t *x, void *uc, Transfer
 // Invoked only by a cooperating AArch64 translator at a registered SVC.
 // On a miss leave all registers and bridge state untouched. Never invoke
 // Python, stop the VM, or touch guest memory inside a translated block.
+// Only the ordinary objc_msgSend slot is marked here. Its nil branch
+// returns zero before selector resolution. No reads of x1, object tables,
+// guest memory or ARC state. Super sends take a non-null objc_super *.
+static int nil_message(Gate *gate, Entry *entry, uint64_t receiver)
+{
+    if (receiver || entry->kind != SERVICE || entry->reg != 1 || gate->pending)
+        return 0;
+    ++gate->nil_messages;
+    return 1;
+}
+
 __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
 {
     Gate *gate = opaque;
@@ -817,6 +828,10 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     }
     if (entry->kind == UNARY && arena_import(gate, entry, x)) {
         ++gate->arena->inlined;
+        return 1;
+    }
+    if (nil_message(gate, entry, x[0])) {
+        ++gate->inline_calls;
         return 1;
     }
     if (entry->kind == SERVICE && (append_draw(gate->draws, index, x) || append_binding(NULL, gate, index, x, NULL))) {
@@ -920,6 +935,8 @@ static int service_import(void *uc, Gate *gate, uint32_t index)
     }
     if (gate->batch(uc, ids, values, 8))
         return 0;
+    if (nil_message(gate, gate->entries + index, gate->args[0]))
+        return 1;
     uint64_t output = 0;
     if (append_draw(gate->draws, index, gate->args) || append_binding(uc, gate, index, gate->args, NULL) ||
         append_attachment(gate->attachment, index, gate->args, &output) ||

@@ -221,6 +221,10 @@ ATTACH_FIELDS = ('level', 'slice', 'loadAction', 'storeAction', 'clearStencil')
 ATTACH_KINDS = ('MTLRenderPassColorAttachmentDescriptor', 'MTLRenderPassDepthAttachmentDescriptor',
                 'MTLRenderPassStencilAttachmentDescriptor')
 ATTACH_SLOTS = 32
+COLOR_QUERIES = ('sourceRGBBlendFactor', 'destinationRGBBlendFactor', 'rgbBlendOperation',
+                 'sourceAlphaBlendFactor', 'destinationAlphaBlendFactor', 'alphaBlendOperation',
+                 'writeMask', 'pixelFormat', 'blendingEnabled', 'isBlendingEnabled')
+COLOR_CLASS = 'MTLRenderPipelineColorAttachmentDescriptor'
 
 
 class AttachmentRun(ct.Structure):
@@ -249,14 +253,14 @@ class Gate(ct.Structure):
                 ('tsd', Q), ('tsd_keys', ct.POINTER(ct.c_ubyte)), ('tsd_calls', Q),
                 ('file_data', ct.c_char_p), ('file_token', Q), ('file_calls', Q), ('file_bytes', Q),
                 ('file_size', U), ('file_used', U), ('rw_slots', ct.POINTER(Q)),
-                ('pthread', Q), ('rw_calls', Q), ('identity_calls', Q)]
+                ('pthread', Q), ('rw_calls', Q), ('identity_calls', Q), ('nil_messages', Q)]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(Gate) == 440 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
+                and ct.sizeof(Gate) == 448 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208
                 and ct.sizeof(BindingRun) == 85120,
                 'native import ABI mismatch')
@@ -266,7 +270,7 @@ class NativeGate:
         self.arena = install(vm, self.dll)
         self.crt = ct.CDLL('ucrtbase.dll')
         self.math_calls = self.unary_calls = self.objc_calls = self.swift_calls = 0
-        self.clock_calls = 0
+        self.clock_calls = self.nil_messages = 0
         self.indexed_draws = self.inline_bytes = self.range_calls = self.range_records = 0
         self.render_calls = self.render_bindings = self.render_states = self.nil_arc_calls = 0
         self.ownership = Ownership() if getattr(vm.extension, 'native_resource_refs', False) else None
@@ -280,7 +284,9 @@ class NativeGate:
         self.attachment_context = None
         self.attachment_selectors = None
         self.texture = TextureRun()
-        self.texture_calls = self.texture_names = 0
+        self.texture_calls = self.texture_names = self.color_queries = 0
+        self.query_ops = TEXTURE_QUERIES
+        self.color_names, self.color_selectors = -1, ()
         self.binding_context = self.slot_owner = None
         self.reused_bindings = self.compute_bytes = self.threadgroup_lengths = 0
         self.binding_epoch = self.binding_calls = self.dispatch_calls = self.barrier_calls = 0
@@ -339,6 +345,8 @@ class NativeGate:
                                         'objc_retainAutoreleasedReturnValue': 2}[name]
                 else:
                     table[index].kind = SERVICE
+                    if name == 'objc_msgSend' and vm.frameworks:
+                        table[index].reg = 1
                     if self.ownership is not None and name == 'objc_autoreleaseReturnValue':
                         table[index].kind = ARC_OFFER
                     continue  # The checked service counts every slow call.
@@ -688,7 +696,8 @@ class NativeGate:
             return
         # Registration can add new read-only literals. A writable name or
         # a second address for the same name always has a checked fallback.
-        if len(frozen) != self.texture_names:
+        if len(frozen) != self.texture_names or self.query_ops is not TEXTURE_QUERIES:
+            self.query_ops = TEXTURE_QUERIES
             names = {name: ptr for ptr, name in frozen.items() if name in TEXTURE_QUERIES}
             run.selectors[:] = tuple(names.get(name, 0) for name in TEXTURE_QUERIES)
             self.texture_names = len(frozen)
@@ -697,6 +706,36 @@ class NativeGate:
             run.values[:] = values
             run.index, run.receiver = index, receiver
 
+    def capture_color(self, receiver, op, data):
+        """Read scalar fields only until another import or the next slice."""
+        vm, run, index = self.vm, self.texture, self.message_index
+        if (index is None or not self.ownership or not vm.objc.registered or vm.pending_graphics
+                or receiver != self.state.args[0] or receiver in vm.objc.records
+                or vm.callbacks.deallocators or type(data) is not dict):
+            return
+        frozen = vm.objc._selector_names
+        if frozen.get(self.state.args[1]) != op:
+            return
+        # A category on a host class or its parent can implement just ONE
+        # getter. Never infer the remaining selectors from the first send.
+        cls = vm.objc.cls(COLOR_CLASS)
+        if cls and any(not c.is_host or not c.methods.keys().isdisjoint(COLOR_QUERIES)
+                       for c in vm.objc.hierarchy(cls)):
+            return
+        if len(frozen) != self.color_names:
+            names = {name: ptr for ptr, name in frozen.items() if name in COLOR_QUERIES}
+            self.color_selectors = tuple(names.get(name, 0) for name in COLOR_QUERIES)
+            self.color_names = len(frozen)
+        values = tuple(data.get(name) for name in COLOR_QUERIES[:-1])
+        if not all(type(v) is int and 0 <= v <= 0xffffffff for v in values):
+            return
+        # Share the bounded scalar query buffer. No object handles are
+        # returned and a setter always drains the run before mutation.
+        self.query_ops = COLOR_QUERIES
+        run.selectors[:] = self.color_selectors
+        run.values[:] = values + (values[-1],)
+        run.index, run.receiver = index, receiver
+
     def _flush_texture(self):
         run = self.texture
         count, receiver = run.used, run.receiver
@@ -704,12 +743,15 @@ class NativeGate:
         if not count:
             return
         self.objc_calls += count
-        self.texture_calls += count
+        if self.query_ops is COLOR_QUERIES:
+            self.color_queries += count
+        else:
+            self.texture_calls += count
         vm = self.vm
         vm.events['objc_msgSend'] += count
         suffix = ' ' + hex(receiver)
         for code in run.codes[:count]:
-            name = TEXTURE_QUERIES[code]
+            name = self.query_ops[code]
             vm.events['msg.' + name] += 1
             vm.last_selectors.append(name)
             vm.recent.append('msg ' + name + suffix)
@@ -945,6 +987,11 @@ class NativeGate:
         # Called on every exit from the emulator including errors and yields.
         self.state.enabled = 0
         self._drain_messages()
+        if self.state.nil_messages != self.nil_messages:
+            count = self.state.nil_messages - self.nil_messages
+            self.vm.events['objc_msgSend'] += count
+            self.objc_calls += count
+            self.nil_messages += count
         if self.ownership is not None:
             totals = self.all_arc_counts()
             for name, n, old in zip(('objc_retain', 'objc_release', 'objc_storeStrong',

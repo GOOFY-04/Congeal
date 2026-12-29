@@ -100,6 +100,8 @@ def host_counters(vm):
     system, gate = vm.extension, vm.native_gate
     math, allocations, swift, nil_arc = gate.pending_calls() if gate else (0, 0, 0, 0)
     extra = sum(gate.all_arc_counts())-sum(gate.collected_arc) if gate else 0
+    if gate:
+        extra += gate.state.nil_messages - gate.nil_messages
     return dict(hostThreadNanoseconds=time.thread_time_ns()-system.thread_start_ns,
                 allocatorImports=sum(vm.events[name] for name in system.unary_imports)+allocations,
                 reusedAllocationBytes=system.reused_bytes,
@@ -181,6 +183,7 @@ def counters(vm):
         clockCalls=sum(vm.events[n] for n in ('clock', 'clock_gettime', 'clock_gettime_nsec_np', 'mach_absolute_time', 'mach_continuous_time',
                                               'gettimeofday', 'CACurrentMediaTime', 'GetCurrentEventTime')),
         nativeImports=bool(vm.native_gate),
+        nativeNilMessages=vm.native_gate.state.nil_messages if vm.native_gate else 0,
         inlineImportCalls=vm.native_gate.state.inline_calls if vm.native_gate else 0,
         inlineMathCalls=vm.native_gate.state.inline_math if vm.native_gate else 0,
         inlineClockCalls=vm.native_gate.clock_calls if vm.native_gate else 0,
@@ -207,6 +210,7 @@ def counters(vm):
         batchedRenderStates=vm.native_gate.render_states if vm.native_gate else 0,
         batchedAttachmentCalls=vm.native_gate.attachment_calls if vm.native_gate else 0,
         batchedTextureQueries=vm.native_gate.texture_calls if vm.native_gate else 0,
+        batchedColorQueries=vm.native_gate.color_queries if vm.native_gate else 0,
         reusedBindingChecks=vm.native_gate.reused_bindings if vm.native_gate else 0,
         batchedComputeBindings=vm.native_gate.binding_calls if vm.native_gate else 0,
         batchedComputeDispatches=vm.native_gate.dispatch_calls if vm.native_gate else 0,

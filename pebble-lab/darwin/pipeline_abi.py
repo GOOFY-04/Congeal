@@ -711,6 +711,8 @@ class PipelineABI:
             if key in BOOL_FIELDS and key in value:
                 return value[key]
         if op in DEFAULTS[kind]:
+            if kind == COLOR and getattr(vm, 'native_gate', None):
+                vm.native_gate.capture_color(p, op, value)
             return value[op]
         if op.startswith('set') and op.endswith(':') and len(op) > 4:
             key = op[3].lower() + op[4:-1]

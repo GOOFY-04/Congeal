@@ -1121,6 +1121,69 @@ def send_attachments(vm, calls, count=1):
     return invoke(vm, [c[1:] for c in calls], count, receivers=[c[0] for c in calls])
 
 
+class ColorQueries(unittest.TestCase):
+    @staticmethod
+    def fixture(native=True):
+        from native_gate import COLOR_QUERIES
+        from pipeline_abi import COLOR, DEFAULTS, PipelineABI
+        vm = TextureQueries.fixture(native)
+        vm.objc._selector_names.update(dict(enumerate(COLOR_QUERIES, 550)))
+        vm.objc._selector_names[560] = 'setWriteMask:'
+        vm.objects[C] = [COLOR, DEFAULTS[COLOR].copy(), 1]
+        vm.kit.message = lambda *a: NotImplemented
+        vm.foundation = vm.audio = None
+        vm.pipeline = SimpleNamespace(vm=vm)
+        vm.pipeline.send = PipelineABI.send.__get__(vm.pipeline)
+        return vm
+
+    def test_color_queries_refresh_after_setters_and_texture_switches(self):
+        fast, scalar = self.fixture(), self.fixture(False)
+        calls = (tuple((C, sel) for sel in range(550, 560))
+                 + ((C, 560, 2), (C, 550), (C, 556), (TEX, 510), (TEX, 511), (C, 560, 15)))
+        results = [send_attachments(g, calls, 10) for g in (scalar, fast)]
+        self.assertEqual(results, [10*(17+3+112+767)]*2)
+        self.assertEqual(fast.events, scalar.events)
+        self.assertEqual(fast.last_selectors, scalar.last_selectors)
+        self.assertEqual(fast.objects[C][1]['writeMask'], 15)
+        self.assertEqual(fast.native_gate.objc_calls, len(calls)*10)
+        self.assertEqual(fast.native_gate.color_queries, 100)
+        self.assertEqual(fast.native_gate.texture_calls, 10)
+
+    def test_mutable_selector_and_category_on_class_or_ancestor(self):
+        from native_gate import COLOR_CLASS
+        from objc_registry import ClassInfo, Method
+        g = self.fixture()
+        for op, expected in (('writeMask', 15), ('pixelFormat', 0)):
+            g.uc.mem_write(LEFT, op.encode()+bytes(1))
+            self.assertEqual(send_attachments(g, ((C, 550), (C, LEFT))), 1+expected)
+        g.objc.classes[COLOR_CLASS] = 11
+        for addr, name, parent in ((11, COLOR_CLASS, 12), (12, 'NSObject', 0)):
+            g.objc.records[addr] = ClassInfo(addr, name, 13, parent, 32, False, True)
+        for cls in (11, 12):
+            methods = g.objc.records[cls].methods
+            methods['isBlendingEnabled'] = Method('isBlendingEnabled', 559, '', CODE, False)
+            self.assertEqual(send_attachments(g, ((C, 550), (C, 556)), 8), 8*16)
+            methods.clear()
+        self.assertEqual(g.native_gate.color_queries, 0)
+
+
+class NilMessages(unittest.TestCase):
+    def test_nil_receivers_never_resolve_or_drain_a_pending_query(self):
+        vm, ref = TextureQueries.fixture(), TextureQueries.fixture(False)
+        gate = vm.native_gate
+        calls = ((TEX, 510), (0, 0), (0, 512), (0, 65535), (TEX, 511))
+        for count in (13, 88):
+            self.assertEqual(send_attachments(vm, calls, count), (112+767)*count)
+            self.assertEqual(send_attachments(ref, calls, count), (112+767)*count)
+            self.assertEqual((vm.events, vm.last_selectors), (ref.events, ref.last_selectors))
+            self.assertEqual(list(vm.recent), ['msg pixelFormat ' + hex(TEX), 'msg width ' + hex(TEX)]*9)
+            self.assertEqual(gate.state.nil_messages, gate.nil_messages)
+            self.assertEqual(gate.objc_calls, vm.events['objc_msgSend'])
+        self.assertEqual(gate.nil_messages, 3*(13+88))
+        self.assertGreater(gate.texture_calls, 162)
+        self.assertEqual(gate.state.inline_calls, int(gate.inline)*(gate.nil_messages+gate.texture_calls))
+
+
 class TextureQueries(unittest.TestCase):
     @staticmethod
     def fixture(native=True):
