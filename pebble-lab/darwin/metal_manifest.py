@@ -6,10 +6,10 @@ import re
 import struct
 
 from image import get, require, reserved_name, span
-from msl import TARGET, _MAX_METALLIB, _valid_library
+from msl import TARGET, TARGET_14, _MAX_METALLIB, _valid_library
 
 
-def check_library(data, version):
+def check_library(data, version, *, target=TARGET):
     """Check the function records and AIR triples produced by the Xcode builder."""
     require(_valid_library(data), 'invalid Metal library')
     position, size = get(data, 24, 'QQ')
@@ -25,10 +25,11 @@ def check_library(data, version):
                 and record.endswith(dialect + b'ENDT'), 'Metal language mismatch')
         offset += length
     require(offset == size, 'invalid Metal function table')
-    require(data.count((TARGET + '.0').encode()) == count, 'AIR target mismatch')
+    require(target == TARGET or (target == TARGET_14 and version == '3.1'), 'unsupported offline AIR target')
+    require(data.count((target + '.0').encode()) == count, 'AIR target mismatch')
 
 
-def load(path, expected, *, allow_archive=True):
+def load(path, expected, *, allow_archive=True, guest_macos=None):
     """Only the host selects the manifest and its digest.
 
     Source filenames in a manifest are informational and are never opened.
@@ -36,7 +37,10 @@ def load(path, expected, *, allow_archive=True):
     Version 3 identifies the portable slice of a macOS pipeline archive.
     It records the actual system compiler target, separate from offline builds.
     """
-    return _load(path, expected, allow_archive=allow_archive)[0]
+    cache, target = _load(path, expected, allow_archive=allow_archive)
+    if guest_macos is not None and target == TARGET_14:
+        require(guest_macos == '14.0', 'AIR target requires macOS 14')
+    return cache
 
 
 def load_archive(path, expected):
@@ -58,7 +62,8 @@ def _load(path, expected, *, allow_archive, archive_only=False):
         require(allow_archive and doc.get('kind') == 'metal-binary-archive'
                 and doc.keys() == {'schema', 'target', 'kind', 'libraries'}, 'unsupported Metal archive manifest')
     else:
-        require(doc['schema'] in (1, 2) and doc.get('target') == TARGET, 'unsupported Metal manifest')
+        require((doc['schema'] in (1, 2) and doc.get('target') == TARGET) or
+                (doc['schema'] == 2 and doc.get('target') == TARGET_14), 'unsupported Metal manifest')
     rows = doc.get('libraries')
     require(isinstance(rows, list) and 1 <= len(rows) <= 512, 'invalid Metal manifest entries')
     cache, total = {}, 0
@@ -93,6 +98,6 @@ def _load(path, expected, *, allow_archive, archive_only=False):
             target, _ = inspect_archive(data, version, fast)
             require(target == doc['target'], 'Metal archive AIR target mismatch')
         else:
-            check_library(data, version)
+            check_library(data, version, target=doc['target'])
         cache[key] = data
     return cache, doc['target']

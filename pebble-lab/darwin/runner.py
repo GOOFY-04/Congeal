@@ -540,7 +540,8 @@ class Launcher:
         self.replay_prefixes = None
         if options.metal_manifest is not None:
             from metal_manifest import load
-            self.manifest_cache = load(options.metal_manifest, options.manifest_sha256)
+            self.manifest_cache = load(options.metal_manifest, options.manifest_sha256,
+                                       guest_macos=options.guest_macos)
             self.report['metalManifestSha256'] = options.manifest_sha256.lower()
         if options.capture_msl is not None:
             from metal_requests import Capture

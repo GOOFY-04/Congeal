@@ -95,6 +95,30 @@ class CacheTest(unittest.TestCase):
         self.assertFalse(self.calls)
         self.assertFalse(self.cache.exists())
 
+    def test_target_14_requires_version_and_guest(self):
+        triple = (msl.TARGET_14 + '.0').encode()
+        flags = msl.compile_flags(self.source, '3.1', True, [], target=msl.TARGET_14)
+        self.assertEqual(flags[:3], ['-std=metal3.1', '-target', msl.TARGET_14])
+        with self.assertRaisesRegex(ValueError, 'offline AIR target'):
+            msl.compile_flags(self.source, '3.0', True, [], target=msl.TARGET_14)
+        fn = struct.pack('<I', 22) + b'VERS\x08\0' + struct.pack('<4H', 2, 0, 3, 1) + b'ENDT'
+        data = b'MTLB'+bytes(12)+struct.pack('<QQQI', 44+22+len(triple), 40, 22, 1)+fn+triple
+        source = msl.hashlib.sha256(self.source).hexdigest()
+        directory = self.bin.parent
+        (directory/'test.metallib').write_bytes(data)
+        row = dict(sha256=source, librarySha256=msl.hashlib.sha256(data).hexdigest(),
+                   version='3.1', fastMath=True, file='test.metallib')
+        file = directory/'manifest.json'
+        def load(target, guest, schema=2):
+            raw = json.dumps(dict(schema=schema, target=target, libraries=[row])).encode()
+            file.write_bytes(raw)
+            return metal_manifest.load(file, msl.hashlib.sha256(raw).hexdigest(), guest_macos=guest)
+        self.assertEqual(load(msl.TARGET_14, '14.0'), {(source, 0x30001, True, None): data})
+        for args in ((msl.TARGET, '14.0'), (msl.TARGET_14, '13.0'),
+                     (msl.TARGET_14, '14.0', 1), ('air64-apple-macosx15.0', '14.0')):
+            with self.assertRaises(ValueError):
+                load(*args)
+
     def test_manifest_validation(self):
         # Tiny container, with just the function/version table and target.
         directory = self.bin.parent

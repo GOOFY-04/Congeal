@@ -84,12 +84,14 @@ def main():
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from compile_requests import checked_directory, compile_one, publish
     from metal_requests import request_key
+    from msl import TARGET, TARGET_14
 
     out = checked_directory(opts.out)
     spec = dict(sha256=expected, version=opts.msl, fastMath=True, definitions=[])
     key = request_key(expected, opts.msl, True, [])
-    library = compile_one(spec, source)
-    result = publish(out, {key: (spec, source)}, [library])
+    target = TARGET_14 if opts.msl == '3.1' else TARGET
+    library = compile_one(spec, source, target=target)
+    result = publish(out, {key: (spec, source)}, [library], target=target)
     # Keep the license package and attribution with the generated library.
     shutil.copytree(cycles/'license', out/'Cycles-licenses')
     notices = sorted({s.strip() for s in source.decode('utf8').splitlines()

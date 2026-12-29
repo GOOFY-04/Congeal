@@ -25,8 +25,9 @@ def tool(name):
     return [directory/(name+'.exe')]
 
 
-def compile_one(request, source):
-    flags = compile_flags(source, request['version'], request['fastMath'], request['definitions'])
+def compile_one(request, source, *, target=TARGET):
+    flags = compile_flags(source, request['version'], request['fastMath'], request['definitions'],
+                          target=target)
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
         write_source(directory, source)
@@ -38,7 +39,7 @@ def compile_one(request, source):
         library = directory/'shader.metallib'
         require(0 < library.stat().st_size <= _MAX_METALLIB, 'oversized Metal library')
         data = library.read_bytes()
-        check_library(data, request['version'])
+        check_library(data, request['version'], target=target)
         return data
 
 
@@ -52,7 +53,7 @@ def build(index, expected, destination, reuse=None, reuse_digest=None):
     return publish(destination, requests, binaries, reused=len(requests.keys() & available.keys()))
 
 
-def publish(destination, requests, binaries, *, reused=0, archive_target=None):
+def publish(destination, requests, binaries, *, reused=0, archive_target=None, target=TARGET):
     total = 0
     rows, libraries = [], []
     # The system Python on the reference Mac can predate zip(strict=True).
@@ -77,7 +78,7 @@ def publish(destination, requests, binaries, *, reused=0, archive_target=None):
         with (out/filename).open('xb') as f:
             f.write(data)
     manifest = out/'manifest.json'
-    doc = dict(schema=2, target=TARGET, libraries=rows)
+    doc = dict(schema=2, target=target, libraries=rows)
     if archive_target:
         doc.update(schema=3, kind='metal-binary-archive', target=archive_target)
     raw = (json.dumps(doc, indent=2)+'\n').encode()

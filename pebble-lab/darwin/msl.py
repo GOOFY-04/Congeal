@@ -16,6 +16,7 @@ import tempfile
 from image import require
 
 TARGET = 'air64-apple-macosx13.0'
+TARGET_14 = 'air64-apple-macosx14.0'
 _CACHE_MAGIC = b'RMMLIB\x01\0'
 _MAX_METALLIB = 32 << 20
 
@@ -199,10 +200,13 @@ def preinclude(source):
     return 'online-stdlib-v1.h'
 
 
-def compile_flags(source, version, fast, definitions, optimization=None, *, invariant=False):
+def compile_flags(source, version, fast, definitions, optimization=None, *, invariant=False, target=None):
+    if target is None:
+        target = TARGET
+    require(target == TARGET or (target == TARGET_14 and version == '3.1'), 'unsupported offline AIR target')
     header = preinclude(source)
     standard = ('-std=macos-metal' if int(version.split('.')[0]) < 3 else '-std=metal') + version
-    return [standard, '-target', TARGET, *definitions, *(['-include', header] if header else []),
+    return [standard, '-target', target, *definitions, *(['-include', header] if header else []),
             *(optimization.split() if optimization else []), '-ffast-math' if fast else '-fno-fast-math',
             *(['-fpreserve-invariance'] if invariant else []), '-c', 'shader.metal', '-o', 'shader.air']
 
