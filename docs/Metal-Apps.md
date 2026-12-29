@@ -54,6 +54,28 @@ An actual retry with Qwen2.5 0.5B reused seven verified guest results covering 3
 
 ## Recorded runs
 
+### Full run on the current engine
+
+All 11 ARM64 processes passed on Windows x64 using the RTX 4060 Laptop GPU, the [updated ARM64 engine](https://github.com/GOOFY-04/Congeal/commit/b357ea5) and warm shader caches. This run used Qwen2.5 1.5B and included both Afterfall launches. No other Congeal benchmark or build ran alongside it. Nine guest programs exited with code zero and the two pointer tests closed their own windows. All 788 Metal library requests succeeded with zero shader version fallbacks, pipeline failures or outstanding command buffers. A separate offline verification reproduced the entire summary.
+
+| Stage | Processes | Seconds | Draws | Compute dispatches | Submissions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen | 4 | 71.73 | 0 | 71,280 | 660 |
+| Blender project and render | 2 | 106.38 | 15,174 | 1,887 | 267 |
+| Blender viewport | 1 | 41.83 | 3,467 | 110 | 267 |
+| SwarmECS input | 1 | 51.38 | 1,700 | 0 | 273 |
+| SwarmECS screenshot | 1 | 156.94 | 1,221 | 0 | 274 |
+| Afterfall new world | 1 | 478.11 | 61,697 | 0 | 338 |
+| Afterfall continue | 1 | 502.11 | 65,366 | 0 | 312 |
+| **Total** | **11** | **1,408.47** | **148,625** | **73,277** | **2,391** |
+
+The total sums unrounded guest process times. Time spent checking inputs between processes is excluded. Different models, cache state, concurrent work and random worlds make direct timing comparisons across runs unreliable.
+
+- **llama.cpp** produced the same distribution file as the earlier 1.5B run, with PPL 69.0000 under both memory policies. Mapped GPU memory measured 109.86 tokens/s for pp32 and 6.26 tokens/s for tg16. Cached memory measured 42.41 and 3.39 tokens/s respectively.
+- **Blender** saved the project in 60.22 seconds. A fresh process rendered the [same PNG](media/blender-orrery.png) in 46.16 seconds. The four viewport outline widths were 57, 20, 57 and 69 pixels.
+- **SwarmECS** changed 3,266, 0, 0 and 2,935 pixels in the four movement checks. Presentation 101 of 102 matched the player screenshot across all 518,400 RGB pixels.
+- **Afterfall** reached the world after 418.64 seconds on New Game and 478.13 seconds on Continue. Both saves had the same seed, player spawn, inventory, 31 structure placements and 1,084 node placements. The save count advanced from one to two and the world clock from 1.50 to 3.25 seconds. The host emulation thread used 471.11 and 490.98 CPU seconds. Timed Vulkan batches accounted for 0.60 and 0.96 GPU seconds. World loading remains slow.
+
 ### Nine processes with warm shader caches
 
 One complete execution with warm shader caches and Qwen2.5 1.5B on the RTX 4060 Laptop GPU produced the following results. The guest process times add up to 429.80 seconds, excluding time spent between processes such as checking the GGUF. All 624 Metal library requests were accepted with no shader version fallback. A separate verification pass reproduced the entire summary.
@@ -84,7 +106,7 @@ All 788 library requests succeeded. The run issued 2,073 submissions and had no 
 
 The [two Afterfall sessions](Unity-Metal.md#reopening-a-saved-world) used separate processes. The second process restored the same seed, player spawn, inventory and placements of 31 structures and 1,225 nodes. The world clock advanced from 1.75 to 3.50 seconds and the save counter rose from one to two. The number of resource nodes varies between newly generated worlds. Both players exited with code zero. Offline verification reproduced the complete summary.
 
-### Updated ARM64 engine
+### Nine processes on the updated ARM64 engine
 
 After the [checked import change](Launcher.md#arm64-dispatch-measurements), a separate nine-process run with Qwen2.5 1.5B and warm caches accepted all 624 requests. The Qwen distribution and Blender PNG were byte-identical to the previous 1.5B run. The viewport widths and SwarmECS movement counts matched, and the game's screenshot matched presentation 84 of 85. The run issued 21,444 draws and 73,277 dispatches. Its 479.02 process seconds included concurrent work on the same host.
 
