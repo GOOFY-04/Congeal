@@ -54,6 +54,36 @@ An actual retry with Qwen2.5 0.5B reused seven verified guest results covering 3
 
 ## Recorded runs
 
+### Preview 0.4
+
+The [0.4 source revision](https://github.com/GOOFY-04/Congeal/commit/dc1fd81ffb4b0e9e8ec5e28275c66bf6dbd77852)
+passed all seven scenarios on the RTX 4060 Laptop GPU with warm shader
+caches. The verifier from the unpacked source archive reproduced the
+summary, including the saved world and all image, distribution and binary
+digests checked by the suite. Timings are per guest process or a sum of
+process durations. Host load and guest scheduling can change the frame
+counts between runs.
+
+| Scenario | Processes | Seconds | Draws | Dispatches | Presents |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5 1.5B | 4 | 51.421 | 0 | 71,280 | 0 |
+| Blender orrery | 2 | 87.875 | 15,174 | 1,887 | 0 |
+| Blender viewport | 1 | 28.453 | 2,929 | 110 | 20 |
+| SwarmECS interaction | 1 | 51.906 | 1,671 | 0 | 122 |
+| SwarmECS exit | 1 | 105.937 | 1,227 | 0 | 124 |
+| Afterfall new game | 1 | 378.188 | 53,137 | 0 | 129 |
+| Afterfall continue | 1 | 370.719 | 53,278 | 0 | 130 |
+| Total | 11 | 1,074.499 | 127,416 | 73,277 | 525 |
+
+The 2,417 submissions used 788 accepted Metal library requests with no
+language fallback or pipeline failure. Both Qwen policies produced the
+same probability distribution and PPL 69.0000. The 16-token generation
+probe measured 31.33 tokens/s with local shared storage and 6.09 with
+cached storage. The 7B tests have a [separate protocol](Llama-Metal.md#sustained-7b-decode).
+Afterfall restored 31 structures and 1,221 nodes, then wrote a second
+save. Both Unity games ran without audio, and the logs included Mono
+shutdown warnings.
+
 ### Full run on the current engine
 
 The [private stack update](https://github.com/GOOFY-04/Congeal/commit/5f782e0)
