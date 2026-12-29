@@ -21,7 +21,10 @@ from window import (Window, user, checked, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUS
 import runner  # noqa: E402
 
 BLENDER = (5, 9, 14, 20)
-SWARM = (1, 4, 8, 9, 14, 15, 23, 24)
+# A tab click can reach the drawable three frames later. Compare two
+# settled frames before resuming. Retain exact verification of earlier runs.
+SWARM_OLD = (1, 4, 8, 9, 14, 15, 23, 24)
+SWARM = (1, 4, 8, 9, 16, 17, 23, 24)
 # Settings, invert vertical look, Back, Settings, Back, Controls and Close.
 MENU_CLICKS = ((480, 298), (170, 179), (480, 468), (480, 298), (480, 468), (480, 328), (480, 180))
 AFTERFALL = tuple(2 + 8*i for i in range(len(MENU_CLICKS)+1))
@@ -135,6 +138,15 @@ def exercise(opts):
                 vm.extension.drawable_preview.selected.update(selected)
                 vm.encoder.on_present = runner.frame_capture(opts.out/'frames', selected, metadata, started=start)
             n = frame-self.base
+            if opts.profile_blocks and (n == 0 or n in samples):
+                # The guest is stopped in the presentation service. Keep only
+                # counts for each interval, including the initial splash.
+                threads = vm.extension.threads
+                part = threads.block_profile.snapshot()
+                metadata.setdefault('profile', []).append(dict(
+                    offset=n, elapsedSeconds=round(time.monotonic()-start, 6),
+                    guestBlockVisits=threads.block_visits, samples=part['samples'],
+                    jitSamples=part['jitSamples'], unmapped=part['unmapped'], dropped=part['dropped']))
             inject(self, n)
             if n == samples[-1]:
                 post(self, WM_CLOSE)
@@ -170,7 +182,7 @@ def verify_blender(p, frames, log):
     return dict(outlineWidths=widths)
 
 
-def verify_swarm(frames):
+def verify_swarm(frames, samples):
     title = cases.swarm_title(frames[1])
 
     def active(n, x):
@@ -183,8 +195,8 @@ def verify_swarm(frames):
         return sum(max(px) > 20 for px in ImageChops.difference(*images).getdata())
 
     check(all(active(n, 34) and not active(n, 112) for n in (1, 9))
-          and all(active(n, 112) and not active(n, 34) for n in (14, 24)), 'tab change failed')
-    delta = [movement(a, b) for a, b in zip(SWARM[::2], SWARM[1::2])]
+          and all(active(n, 112) and not active(n, 34) for n in (samples[4], 24)), 'tab change failed')
+    delta = [movement(a, b) for a, b in zip(samples[::2], samples[1::2])]
     check(delta[0] > 500 and delta[1:3] == [0, 0] and delta[3] > 500, 'pause or resume failed')
     return dict(titlePixels=title, changedAgentPixels=delta)
 
@@ -265,7 +277,10 @@ def verify(opts, report, log):
           and capture['keyEvents'] == capture['modifierEvents'] == capture['unhandledEvents'] == 0,
           'unexpected frame, readback or input counts')
     rows = metadata['capturedFrames']
-    check([row['present']-base for row in rows] == list(samples), 'missing window samples')
+    offsets = tuple(row['present']-base for row in rows)
+    if opts.verify_only and opts.app_name == 'swarm' and offsets == SWARM_OLD:
+        samples = SWARM_OLD
+    check(offsets == samples, 'missing window samples')
     scheduler = p.get('mainThreadScheduling')
     check((scheduler is not None) == opts.prefer_main_thread, 'unexpected scheduling mode')
     if opts.prefer_main_thread:
@@ -284,7 +299,12 @@ def verify(opts, report, log):
     elif opts.app_name == 'afterfall':
         result = verify_afterfall(opts, p, frames, log)
     else:
-        result = verify_swarm(frames)
+        result = verify_swarm(frames, samples)
+    check(opts.profile_blocks == ('profile' in metadata) == ('blockProfile' in p), 'unexpected frame profiling')
+    if opts.profile_blocks:
+        from verify_cpu import check_frame_profile
+        result.update(cases.unity_profile(opts, report))
+        check_frame_profile(p, metadata['profile'], samples, timings)
     print(json.dumps(dict(test=opts.app_name, device=p['device'], elapsed=report['elapsedSeconds'],
                           draws=p['draws'], dispatches=p['dispatches'], submissions=p['submissions'],
                           firstSampleSeconds=timings[0], mainThreadScheduling=scheduler,
@@ -301,6 +321,7 @@ def main():
     parser.add_argument('--font', type=Path, action='append', default=[])
     parser.add_argument('--timeout', type=int, default=1200)
     parser.add_argument('--prefer-main-thread', action='store_true', help='prioritize the guest window thread')
+    parser.add_argument('--profile-blocks', action='store_true', help='count ARM64 JIT samples for Unity')
     parser.add_argument('--import-defaults', type=Path, help='reopen Afterfall with saved settings')
     parser.add_argument('--restore', type=Path, help='import an Afterfall world in interactive mode')
     parser.add_argument('--save-world', action='store_true',
@@ -315,6 +336,7 @@ def main():
     check(not (opts.restore or opts.save_world) or (opts.interactive and opts.app_name == 'afterfall'),
           'world snapshots require an interactive Afterfall session')
     blender = opts.app_name == 'blender'
+    check(not opts.profile_blocks or not blender, 'profiling requires a Unity test')
     opts.test = {'blender': 'viewport', 'swarm': 'swarm-exit-bc', 'afterfall': 'afterfall-menu-bc'}[opts.app_name]
     bundle = cases.AFTERFALL_FILES if opts.app_name == 'afterfall' else cases.SWARM_FILES
     if blender:

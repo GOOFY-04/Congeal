@@ -755,6 +755,12 @@ class LibSystem:
         require('%' not in re.sub(pat, '', fmt), 'unsupported printf format')
         return re.sub(pat, replace, fmt).encode()
 
+    def _before_jit_change(self):
+        profile = getattr(self.threads, 'block_profile', None)
+        if profile is not None:
+            profile.before_jit_change()
+        self.jit_spans = None
+
     def protect_jit(self, writable):
         # Only one ARM64 context executes at a time. Reapply its permissions
         # at a cooperative thread switch. No Windows executable mapping.
@@ -1349,8 +1355,8 @@ class LibSystem:
                 vm.page += length
             if jit:
                 c = 3 if self.threads.current.jit_write else 5
+                self._before_jit_change()
                 self.jit_ranges.add(base)
-                self.jit_spans = None
                 self.jit_maps += 1
             # Populate a large snapshot during the host call, then seal it
             # once. Reprotecting the arena on every 1 MiB write is expensive.
@@ -1396,8 +1402,8 @@ class LibSystem:
                 return self.fail(16)  # EBUSY
             jit = start in self.jit_ranges
             if jit:
+                self._before_jit_change()
                 self.jit_ranges.remove(start)
-                self.jit_spans = None
             for group in (self.anonymous_maps, self.large_file_maps):
                 if start in group:
                     group.remove(start)

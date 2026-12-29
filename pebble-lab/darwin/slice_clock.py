@@ -1,5 +1,6 @@
 """Synchronous ARM64 time slices on Windows x64 with Unicorn 2.1.4."""
 
+from bisect import bisect_right
 import ctypes as ct
 from collections import Counter
 from pathlib import Path
@@ -18,8 +19,8 @@ class BlockSamples(ct.Structure):
 
 
 class BlockProfile:
-    """Only export aligned offsets within executable guest images."""
-    def __init__(self, image, capacity=524288, *, classes=None):
+    """Export offsets for executable images and aggregate hits in JIT ranges."""
+    def __init__(self, image, capacity=524288, *, classes=None, jit=None):
         require(0 < capacity <= 524288, 'invalid profile capacity')
         images = getattr(image, 'images', [image])
         self.ranges = [(s.address, s.address+s.size, index, im.base)
@@ -33,6 +34,23 @@ class BlockProfile:
             self.class_totals = Counter()
         self.dropped = 0
         self.total = Counter()
+        self.jit = jit
+        self.classified = self.jit_count = self.jit_total = 0
+
+    def before_jit_change(self):
+        # A mapping can split, disappear or be reused before the next
+        # checkpoint. Classify samples while the original spans are live.
+        end = self.state.count
+        if self.jit is None or end == self.classified:
+            return
+        ranges, mapped = self.jit
+        if ranges:
+            starts = sorted(ranges)
+            for pc in self.storage[self.classified:end]:
+                i = bisect_right(starts, pc)-1
+                if i >= 0 and not pc % 4 and pc-starts[i] < mapped[starts[i]]:
+                    self.jit_count += 1
+        self.classified = end
 
     def snapshot(self, *, final=False):
         """Checkpoint rows are deltas. The final process row covers all checkpoints."""
@@ -44,6 +62,13 @@ class BlockProfile:
             entries[key] += 1
         self.total.update(entries)
         cpu = {}
+        if self.jit is not None:
+            self.before_jit_change()
+            self.jit_total += self.jit_count
+            # Keep unmapped as the historical count outside Mach-O images.
+            # Expose only a count for JIT mappings, never PCs or code bytes.
+            cpu['jitSamples'] = self.jit_total if final else self.jit_count
+            self.classified = self.jit_count = 0
         if self.classes is not None:
             counts = Counter(self.classes.get(key) for key in self.processors[:end])
             self.class_totals.update(counts)

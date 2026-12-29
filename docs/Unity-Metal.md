@@ -44,6 +44,25 @@ The [window test](../tests/pointer_apps.py) waits for the player's deterministic
 
 The Vulkan swapchain presented 63 frames and read back only eight. All nine pointer messages reached guest responders and no key events were sent. The player issued 1,559 draws and 169 submissions. The run took 100.72 seconds including startup. It ended when the harness posted a close message to its own window. The number of splash frames varies between runs.
 
+The pointer test now compares the paused Navigation region at offsets 16 and 17. In a run with empty shader caches the tab changed at offset 15, three presentations after the click. Comparing 14 and 15 included the transition. The checks still require the original tab before the click, the new tab afterward, zero changed pixels in both paused pairs and visible movement before and after the pause. Offline verification retains the old offsets and checks for earlier captures.
+
+### Sampling generated code
+
+Pass `--profile-blocks` to the Unity commands in [the application harness](../tests/arm64_apps.py) or [the pointer harness](../tests/pointer_apps.py). Use the same options with `--verify-only` to recheck a run. The pointer harness writes interval counts in `samples.json` at the first ready presentation and each captured frame. Frame offsets start at scene readiness. Time and block visits are cumulative, while sample counts cover the preceding interval. The verifier checks each class against the process report. It accepts a short final interval between the last capture and handling the close message.
+
+In two runs with `--prefer-main-thread` the pointer test observed the following. Another workload was running during sampling. The proportions describe sampled guest execution and are not a breakdown of wall time.
+
+| Player and interval | Block visits (millions) | Samples in live JIT mappings | All samples | JIT share |
+| --- | ---: | ---: | ---: | ---: |
+| SwarmECS, through scene readiness | 1,150.6 | 537 | 2,462 | 21.8% |
+| SwarmECS, active, after offset 1 through 4 | 1,872.1 | 1,411 | 1,433 | 98.5% |
+| SwarmECS, paused, after offset 8 through 17 | 10.0 | 17 | 72 | 23.6% |
+| SwarmECS, resumed, after offset 23 through 24 | 640.5 | 547 | 553 | 98.9% |
+| Afterfall, through the readiness marker | 970.3 | 44 | 3,509 | 1.3% |
+| Afterfall, first Settings visit, after offset 2 through 10 | 672.0 | 906 | 1,866 | 48.6% |
+
+SwarmECS changed 3,266, 0, 0 and 2,919 pixels in the four image comparisons. A separate run sampled 1,346 of 1,367 active observations in JIT mappings over the same three frames. The two players had no dropped samples. The [launcher notes](Launcher.md) describe the 10 ms sampler and its gaps. Neither test records JIT addresses or generated instructions.
+
 ### Compressed textures
 
 The optional `swarm-exit-bc` test selects the partial Mac 2 graphics profile. The same backend handled two BC3 sRGB textures and three block-padded mip copies without Unity's software decompression warning. The peak texture staging allocation fell from 15,376,032 bytes to 11,597,860 bytes (24.6%). This counter covers temporary texture uploads. Total GPU memory and frame rate are separate measurements.

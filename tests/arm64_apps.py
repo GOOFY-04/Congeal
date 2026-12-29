@@ -395,6 +395,8 @@ def bundle_digest(root):
 
 def unity_options(opts):
     cmd = options(opts) + ['--guest-jit']
+    if getattr(opts, 'profile_blocks', False):
+        cmd.append('--profile-blocks')
     if opts.test.endswith('-bc'):
         cmd.extend(['--experimental-family', '2002'])
     for lib in MONO:
@@ -421,6 +423,26 @@ def swarm(opts):
     for key in ('106-108:space', '110-112:2', '114-116:space'):
         cmd.extend(['--key-tap', key])
     return cmd + captures(opts, KEY_FRAMES[-1], KEY_FRAMES) + player(opts)
+
+
+def unity_profile(opts, report):
+    for folder in (ROOT/'tests', ROOT/'pebble-lab/darwin'):
+        if str(folder) not in sys.path:
+            sys.path.insert(0, str(folder))
+    from verify_cpu import check_placement, check_profile
+    from runner import CXX, Program
+    program = Program.open(opts.app)
+    image = program.image(program.entry)
+    libraries = program.libraries(program.entry, image, libcxx=CXX,
+                                  dylibs=['Frameworks/'+lib for lib in MONO])
+    proc, = report['processes']
+    check_placement(report)
+    check_profile(proc, [image, *(lib.image for lib in libraries)])
+    profile = proc['blockProfile']
+    check(profile['dropped'] == 0 and 0 < profile['jitSamples'] <= profile['unmapped'],
+          'incomplete Unity JIT samples')
+    return dict(samples=profile['samples'], jitSamples=profile['jitSamples'],
+                outsideImagesAndJit=profile['unmapped']-profile['jitSamples'])
 
 
 def unity_process(opts, report, log):
@@ -704,6 +726,7 @@ def main():
     parser.add_argument('--timeout', type=int, default=600)
     parser.add_argument('--gpu', required=True)
     parser.add_argument('--verify-only', action='store_true')
+    parser.add_argument('--profile-blocks', action='store_true', help='count ARM64 JIT samples for Unity')
     opts = parser.parse_args()
     unity = {'swarm': (SWARM_FILES, swarm, verify_swarm),
              'swarm-exit': (SWARM_FILES, swarm_exit, verify_swarm_exit),
@@ -712,6 +735,7 @@ def main():
              'afterfall-camp': (AFTERFALL_FILES, afterfall, verify_afterfall),
              'afterfall-play-bc': (AFTERFALL_FILES, afterfall, verify_afterfall),
              'afterfall-tour-bc': (AFTERFALL_FILES, afterfall, verify_afterfall)}
+    check(not opts.profile_blocks or opts.test in unity, 'profiling requires a Unity test')
     if opts.test in unity:
         manifest, launch, verify = unity[opts.test]
         check(bundle_digest(opts.app) == manifest, 'unexpected Unity release files')
@@ -735,6 +759,8 @@ def main():
     if opts.test in unity:
         check(bundle_digest(opts.app) == manifest, 'Unity release files changed')
         p, result = verify(opts, report, log)
+        if opts.profile_blocks:
+            result.update(unity_profile(opts, report))
     elif opts.test in GUI_FRAMES:
         p, result = verify_viewport(opts, report, log)
     else:

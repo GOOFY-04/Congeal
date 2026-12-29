@@ -21,7 +21,7 @@ from pipeline_abi import PipelineABI
 from verify_geekbench import check_compute_cache, check_linear_storage
 from runner import engine_digest, failure, diagnostic, record_lines
 from host_cpu import high_qos, topology, placement
-from verify_cpu import check_placement
+from verify_cpu import check_frame_profile, check_placement
 from swift_abi import SwiftABI
 import math_abi
 import indirect_compute as icb
@@ -2103,6 +2103,35 @@ class MathTests(unittest.TestCase):
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_frame_profile_checks_all_three_sample_classes(self):
+        rows = [dict(offset=n, samples=4, unmapped=3, jitSamples=2, dropped=0,
+                     elapsedSeconds=n+0.5, guestBlockVisits=(n+1)*4*4096) for n in (0, 1)]
+        proc = dict(blockProfile=dict(samples=8, unmapped=6, jitSamples=4, dropped=0), guestBlockVisits=8*4096)
+        check_frame_profile(proc, rows, (1,), [1.5])
+        for change in (dict(jitSamples=3), dict(jitSamples=1), dict(jitSamples=False),
+                       dict(unmapped=2), dict(samples=3), dict(dropped=1), dict(offset=2),
+                       dict(elapsedSeconds=1.6), dict(guestBlockVisits=4*4096), dict(address=0)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check_frame_profile(proc, [rows[0], dict(rows[1], **change)], (1,), [1.5])
+        with self.assertRaises(ValueError):
+            check_frame_profile(proc, rows[1:], (1,), [1.5])
+
+    def test_jit_samples_are_a_subset_of_non_image_observations(self):
+        def item(n, jit):
+            return dict(samples=n, unmapped=n, jitSamples=jit, dropped=0, hotspots=[], intervalMilliseconds=10)
+
+        mark = dict(guestBlockVisits=3*4096, blockProfile=item(3, 2))
+        doc = dict(guestBlockVisits=4*4096, guestJitMaps=1, checkpoints=[mark],
+                   blockProfile=dict(item(4, 3), checkpointCapacity=524288))
+        check_profile(doc, [])
+        with self.assertRaises(ValueError):
+            check_profile(dict(doc, guestJitMaps=0), [])
+        for count in (1, 4, 5, True, -1, 2.5):
+            with self.assertRaises(ValueError):
+                check_profile(dict(doc, blockProfile=dict(doc['blockProfile'], jitSamples=count)), [])
+        with self.assertRaises(ValueError):
+            check_profile(dict(doc, checkpoints=[dict(mark, blockProfile=item(3, 4))]), [])
+
     def test_bounded_executable_block_profiles(self):
         images = [SimpleNamespace(base=256, segments=[SimpleNamespace(address=260, size=8, prot=5),
                                                      SimpleNamespace(address=268, size=8, prot=3)])]

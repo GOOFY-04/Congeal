@@ -798,6 +798,37 @@ class GuestServices(unittest.TestCase):
         vm.alloc, vm.bytes = alloc, blob
         vm.image = SimpleNamespace(segments=[SimpleNamespace(address=LEFT, filesz=1024, prot=5)])
 
+    def test_jit_sample_counts_survive_split_holes_and_address_reuse(self):
+        from slice_clock import BlockProfile
+        system, call, unit = self.proc, self.invoke, 16384
+        system.guest_jit = True
+        image = SimpleNamespace(segments=[], base=0)
+        profile = system.threads.block_profile = BlockProfile(
+            image, capacity=12, jit=(system.jit_ranges, system.mapped))
+        start = call('mmap', 0, 3*unit, 7, 0x1802, -1)
+        mid = start+unit
+        profile.storage[:4] = [mid, mid+1, mid+unit-4, start+3*unit]
+        profile.state.count = 4
+        self.assertEqual(call('munmap', mid, unit), 0)
+        profile.storage[4:7] = [start, mid, mid+unit]
+        profile.state.count = 7
+        self.assertEqual(call('mmap', 0, unit, 7, 0x1802, -1), mid)
+        profile.storage[7] = mid
+        profile.state.count = 8
+        self.assertEqual(call('munmap', mid, unit), 0)
+        self.assertEqual(call('mmap', 0, unit, 3, 0x1002, -1), mid)
+        profile.storage[8] = mid
+        profile.state.count = 9
+        mark = profile.snapshot()
+        self.assertEqual((mark['unmapped'], mark['jitSamples'], mark['hotspots']), (9, 5, []))
+        profile.storage[:2] = [mid, start]
+        profile.state.count = 2
+        self.assertEqual(profile.snapshot()['jitSamples'], 1)
+        self.assertEqual(profile.snapshot()['jitSamples'], 0)
+        total = profile.snapshot(final=True)
+        self.assertEqual((total['samples'], total['jitSamples'], total['hotspots']), (11, 6, []))
+        self.assertEqual(total, profile.snapshot(final=True))
+
     def test_jit_range_cache_after_partial_unmap_and_adjacent_remap(self):
         from unicorn.unicorn_py3.unicorn import uclib
         vm, system, call = self.vm, self.proc, self.invoke

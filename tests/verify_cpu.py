@@ -36,6 +36,9 @@ def check_profile(proc, images):
               and proc['blockProfile']['checkpointCapacity'] == 524288, 'bad checkpoint sample capacity')
     if 'cpuSamples' in proc['blockProfile']:
         keys.add('cpuSamples')
+    if 'jitSamples' in proc['blockProfile']:
+        keys.add('jitSamples')
+        previous['jitSamples'] = 0
     for mark in [*proc.get('checkpoints', []), proc]:
         profile = mark['blockProfile']
         final = mark is proc
@@ -44,6 +47,13 @@ def check_profile(proc, images):
               and all(type(profile[k]) is int and profile[k] >= 0 for k in previous)
               and isinstance(profile['hotspots'], list) and len(profile['hotspots']) <= (32 if final else 16),
               'bad profile shape')
+        if 'jitSamples' in keys:
+            check(profile['jitSamples'] <= profile['unmapped'] and
+                  (not profile['jitSamples'] or proc.get('guestJitMaps', 0) > 0),
+                  'invalid MAP_JIT sample total')
+            if final:
+                check(previous['unmapped']-previous['jitSamples'] <= profile['unmapped']-profile['jitSamples'],
+                      'too many non-JIT samples at checkpoints')
         if 'cpuSamples' in keys:
             counts = profile['cpuSamples']
             check(isinstance(counts, dict) and counts.keys() == cpu.keys()
@@ -86,3 +96,31 @@ def check_profile(proc, images):
             check(previous['samples'] <= 524288 and (not previous['dropped'] or previous['samples'] == 524288),
                   'bad legacy sample total')
         check(previous['samples']+previous['dropped'] <= mark['guestBlockVisits']//4096, 'bad sample total')
+
+
+def check_frame_profile(proc, rows, samples, times):
+    """Check frame deltas against the final block totals of a closed window."""
+    fields = ('samples', 'unmapped', 'jitSamples', 'dropped')
+    counts = {k: 0 for k in fields}
+    keys = {*fields, 'offset', 'elapsedSeconds', 'guestBlockVisits'}
+    check(len(rows) == len(samples)+1 == len(times)+1, 'wrong number of profile intervals')
+    blocks = elapsed = 0
+    for row, n, limit in zip(rows, (0, *samples), (times[0], *times)):
+        check(type(row) is dict and set(row) == keys
+              and all(type(row[k]) is int and row[k] >= 0 for k in keys-{'elapsedSeconds'})
+              and row['offset'] == n and type(row['elapsedSeconds']) in (int, float)
+              and elapsed < row['elapsedSeconds'] <= limit
+              and row['jitSamples'] <= row['unmapped'] <= row['samples'] <= 524288
+              and row['dropped'] == 0, 'invalid frame sample interval')
+        for k in fields:
+            counts[k] += row[k]
+        elapsed = row['elapsedSeconds']
+        check(blocks <= row['guestBlockVisits'] <= proc['guestBlockVisits']
+              and row['samples'] <= row['guestBlockVisits']//4096-blocks//4096, 'invalid frame block counter')
+        blocks = row['guestBlockVisits']
+    # WM_CLOSE is posted at the last sample. Allow a final partial slice
+    # before the message is handled, in each of the three sample classes.
+    rest = {k: proc['blockProfile'][k]-v for k, v in counts.items()}
+    check(0 <= rest['jitSamples'] <= rest['unmapped'] <= rest['samples'] and not rest['dropped']
+          and rest['samples'] <= proc['guestBlockVisits']//4096-blocks//4096,
+          'frame samples exceed process profile')

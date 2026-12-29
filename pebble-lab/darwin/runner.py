@@ -640,7 +640,8 @@ class Launcher:
             vm.pipeline.cache_capacity = options.compute_cache_size
             if options.profile_blocks:
                 from slice_clock import BlockProfile
-                system.threads.block_profile = BlockProfile(vm.image, classes=self.cpu_classes)
+                jit = (system.jit_ranges, system.mapped) if system.guest_jit else None
+                system.threads.block_profile = BlockProfile(vm.image, classes=self.cpu_classes, jit=jit)
             if vm.native_gate:
                 with Path(vm.native_gate.dll._name).open('rb') as binary:
                     digest = hashlib.file_digest(binary, 'sha256').hexdigest()
@@ -1156,7 +1157,7 @@ def parser():
             c.add_argument('--checkpoints', action='store_true',
                            help='include stdout byte offsets and GPU counters in the report (no text)')
             c.add_argument('--profile-blocks', action='store_true',
-                           help='sample executable ARM64 image offsets at existing timer checks')
+                           help='sample ARM64 image offsets and count MAP_JIT hits at existing timer checks')
             c.add_argument('--compute-cache-size', type=int, default=0,
                            help='keep up to this many idle compute pipeline handles per process (0 to 256)')
             c.add_argument('--capture-readbacks', type=Path, metavar='NEW_DIR',
