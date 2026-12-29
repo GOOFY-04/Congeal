@@ -39,23 +39,40 @@ def exercise(vm, data):
     layer = vm.obj('CAMetalLayer', dict(device=device, drawableSize=(1920, 1080), pixelFormat=80))
     drawable = send(layer, 'nextDrawable')
     render_pass = send(vm.objc.cls('MTLRenderPassDescriptor'), 'new')
-    out = first(render_pass)
+    visibility = send(device, 'newBufferWithBytes:length:options:', vm.bytes(b'\xff'*32), 32, 0)
+    send(render_pass, 'setVisibilityResultBuffer:', visibility)
+    snapshot = send(render_pass, 'copy')
+    send(render_pass, 'setVisibilityResultBuffer:', 0)
+    require(send(snapshot, 'visibilityResultBuffer') == visibility and
+            not send(render_pass, 'visibilityResultBuffer'), 'visibility buffer snapshot')
+    out = first(snapshot)
     send(out, 'setTexture:', send(drawable, 'texture'))
     send(out, 'setLoadAction:', 2)
     send(out, 'setStoreAction:', 4)
     cmd = send(send(device, 'newCommandQueue'), 'commandBuffer')
-    parent = send(cmd, 'parallelRenderCommandEncoderWithDescriptor:', render_pass)
+    parent = send(cmd, 'parallelRenderCommandEncoderWithDescriptor:', snapshot)
+    vm.ref(snapshot, -1)
     a = send(parent, 'renderCommandEncoder')
     b = send(parent, 'renderCommandEncoder')
     draw = 'drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:'
     # Child A paints the first two pixels. Its scissor excludes pixels three and four.
     # Child B erases pixel two and paints pixel three. Finish B first.
     send(a, 'setScissorRect:', vm.bytes(struct.pack('<4Q', 460, 40, 2, 1)))
+    for mode, offset in [(1, 1), (2, 32), (3, 0)]:
+        try:
+            send(a, 'setVisibilityResultMode:offset:', mode, offset)
+        except ValueError:
+            continue
+        raise AssertionError('accepted invalid visibility query')
+    send(b, 'setVisibilityResultMode:offset:', 1, 8)
     send(b, 'setRenderPipelineState:', erase)
     send(b, draw, 3, 0, 3, 1, 1)
     send(b, 'setRenderPipelineState:', paint)
     send(b, draw, 3, 0, 3, 1, 2)
+    send(b, 'setVisibilityResultMode:offset:', 2, 16)
+    send(b, 'setVisibilityResultMode:offset:', 0, 0)
     send(b, 'endEncoding')
+    send(a, 'setVisibilityResultMode:offset:', 2, 0)
     send(a, 'setRenderPipelineState:', paint)
     send(a, draw, 3, 0, 3, 4, 0)
     send(a, 'endEncoding')
@@ -70,7 +87,10 @@ def exercise(vm, data):
     require(vm.encoder.frame == expected, 'parallel render clear, child order or raster state mismatch')
     require(vm.encoder.completed_draws == 3 and vm.encoder.parallel_passes == 1 and
             vm.encoder.parallel_children == vm.encoder.max_parallel_children == 2, 'parallel counters')
-    print('PASS one pass, two interleaved children, three draws, 2073600 BGRA pixels')
+    counters = struct.unpack('<4Q', vm.uc.mem_read(send(visibility, 'contents'), 32))
+    require(counters[0] == 2 and 0 < counters[1] < 2**64-1 and counters[2:] == (0, 2**64-1),
+            f'visibility counts, empty segment or untouched guard mismatch {counters}')
+    print('PASS one pass, two interleaved children, three draws, 2073600 BGRA pixels, three occlusion queries')
 
 
 if __name__ == '__main__':

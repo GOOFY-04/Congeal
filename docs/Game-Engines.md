@@ -52,6 +52,11 @@ Run it with the same engine and backend setup as the heap test. On an
 RTX 4060 Laptop GPU, two encoders completed in reverse order, three draws
 modified overlapping pixels, and all 2,073,600 BGRA pixels matched. This
 tests clear, scissor reset and ordering without relying on game content.
+The same pass writes a Metal visibility result buffer through Vulkan
+occlusion queries. It verifies two covered samples in counting mode, a
+nonzero boolean result, an empty query that returns zero, and one untouched
+64-bit guard. The pass descriptor snapshot retains its original result
+buffer. Enabling a query requires an eight-byte aligned in-bounds slot.
 
 ## Run the checks
 

@@ -176,6 +176,15 @@ fn record(
         Render => {
             active.idle()?;
             let mut pass = rt::RenderPassDescriptor::default();
+            for item in attachments
+                .iter()
+                .filter(|x| x.op == RenderVisibilityBuffer as u32)
+            {
+                if pass.visibility_result_buffer.is_some() {
+                    return Err("duplicate visibility buffer".into());
+                }
+                pass.visibility_result_buffer = Some(resource!(Buffer, item.a).clone());
+            }
             let mut extents = attachments
                 .iter()
                 .filter(|x| x.op == RenderExtent as u32 || x.op == RenderLayeredExtent as u32);
@@ -423,6 +432,15 @@ fn record(
         },
         Active::R(g) => match op {
             NextRenderChild => g.next_parallel_child(),
+            VisibilityMode => {
+                let mode = match i {
+                    0 => rt::VisibilityResultMode::Disabled,
+                    1 => rt::VisibilityResultMode::Boolean,
+                    2 => rt::VisibilityResultMode::Counting,
+                    _ => return Err("invalid visibility mode".into()),
+                };
+                g.set_visibility_result_mode(mode, a[0])
+            }
             WaitFence | SignalFence => {
                 // The runtime orders the entire pass. Accept the vertex and
                 // fragment stages supported by this front end.
@@ -720,24 +738,32 @@ unsafe fn record_impl(
                 let r = &records[i];
                 let ordinal = i + extra;
                 let repeated = runs.map_or(1, |ns| ns[i] as usize);
-                // Seven extra colors, ten resolves and one explicit render area.
+                // Seven extra colors, ten resolves, one area and one visibility buffer.
+                const MAX_PREFIX: usize = 19;
+                if r.op == Op::RenderVisibilityBuffer as u32 {
+                    active.idle()?;
+                    if i - begin >= MAX_PREFIX || r.a.is_null() {
+                        return Err(format!("command {ordinal}: invalid visibility buffer"));
+                    }
+                    continue;
+                }
                 if r.op == Op::RenderExtent as u32 || r.op == Op::RenderLayeredExtent as u32 {
                     active.idle()?;
-                    if i - begin >= 18 {
+                    if i - begin >= MAX_PREFIX {
                         return Err(format!("command {ordinal}: invalid render extent prefix"));
                     }
                     continue;
                 }
                 if r.op == Op::RenderResolve as u32 {
                     active.idle()?;
-                    if r.slot > 9 || r.a.is_null() || i - begin >= 18 {
+                    if r.slot > 9 || r.a.is_null() || i - begin >= MAX_PREFIX {
                         return Err(format!("command {ordinal}: invalid resolve attachment"));
                     }
                     continue;
                 }
                 if r.op == Op::RenderColor as u32 {
                     active.idle()?;
-                    if !(1..=7).contains(&r.slot) || r.a.is_null() || i - begin >= 18 {
+                    if !(1..=7).contains(&r.slot) || r.a.is_null() || i - begin >= MAX_PREFIX {
                         return Err(format!("command {ordinal}: invalid extra color attachment"));
                     }
                     continue;

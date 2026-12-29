@@ -473,6 +473,10 @@ class EncoderABI:
             vm.objc.owned_arrays[new] = held
         return new
 
+    def _pass_dependencies(self, p, value):
+        keys = ('colorAttachments', 'depthAttachment', 'stencilAttachment', 'visibilityResultBuffer')
+        self.vm.objc.owned_arrays[p] = tuple(value[k] for k in keys if value.get(k))
+
     def _pass(self, p, source=None):
         vm = self.vm
         source = source or {}
@@ -482,7 +486,10 @@ class EncoderABI:
         depth = self._attachment_copy(DEPTH, source.get('depthAttachment', 0))
         stencil = self._attachment_copy(STENCIL, source.get('stencilAttachment', 0))
         vm.objects[p][1] = dict(source, colorAttachments=colors, depthAttachment=depth, stencilAttachment=stencil)
-        vm.objc.owned_arrays[p] = (colors, depth, stencil)
+        visibility = source.get('visibilityResultBuffer', 0)
+        if visibility:
+            vm.ref(visibility, 1)
+        self._pass_dependencies(p, vm.objects[p][1])
         vm.objc.owned_arrays[colors] = tuple(copies)
         return p
 
@@ -574,9 +581,15 @@ class EncoderABI:
                 extent.args[2] = layers
             resolves.append(extent)
         require(len(samples)==1, 'attachment sample counts differ')
+        visibility = desc.get('visibilityResultBuffer', 0)
+        if visibility:
+            info = vm.handle(visibility, 'MTLBuffer')
+            require(info['device'] == state['device'], 'wrong visibility buffer device')
+            resolves.append(Record(op=66, a=vm.metal_abi.buffers[visibility]['handle']))
         # Complete validation first. A failed descriptor must not leave prefix
         # records or retained resources on a reusable command buffer.
-        for ptr in [*targets, z, *outputs, *(pair[1] for pair in deferred.values())]:
+        state['visibilityBuffer'] = visibility
+        for ptr in [*targets, z, visibility, *outputs, *(pair[1] for pair in deferred.values())]:
             if ptr:
                 self._hold(cmd, ptr)
         state['targets'].update(outputs)
@@ -635,6 +648,7 @@ class EncoderABI:
             require(len(children) < 256, 'too many parallel render encoders')
             p = self.make_encoder(ENC, cmd)
             child = dict(encoder=p, status=0, device=state['device'], pipeline=0,
+                         visibilityBuffer=state['visibilityBuffer'],
                          retainedReferences=state['retainedReferences'], data=state['data'],
                          records=[], draws=[], textures={}, samplers={}, uniforms={}, buffers={}, extraStages={})
             children.append(child)
@@ -938,6 +952,19 @@ class EncoderABI:
             self._hold(cmd, ptr)
             records.append(Record(op=22, a=vm.pipeline.native(ptr)))
             state['pipeline'] = ptr
+        elif op == 'setVisibilityResultMode:offset:':
+            mode, offset = args[:2]
+            require(mode in (0, 1, 2), 'invalid visibility result mode')
+            ptr = state.get('visibilityBuffer', 0)
+            if not ptr:
+                require(not mode, 'visibility result buffer required')
+                return 0
+            if mode:
+                require(0 <= offset <= vm.handle(ptr, 'MTLBuffer')['length']-8 and offset % 8 == 0,
+                        'invalid visibility result offset')
+            record = Record(op=67, slot=mode)
+            record.args[0] = offset if mode else 0
+            records.append(record)
         elif op == 'setDepthStencilState:':
             ptr = args[0]
             if ptr:
@@ -1776,7 +1803,18 @@ class EncoderABI:
             value[op[3].lower()+op[4:-1]] = args[0]
             return 0
         if kind == PASS and value and op in ('setVisibilityResultBuffer:', 'visibilityResultBuffer'):
-            require(op == 'visibilityResultBuffer' or not args[0], 'visibility queries unavailable')
+            old = value.get('visibilityResultBuffer', 0)
+            if op == 'visibilityResultBuffer':
+                return old
+            ptr = args[0]
+            if ptr != old:
+                if ptr:
+                    self.vm.handle(ptr, 'MTLBuffer')
+                    self.vm.ref(ptr, 1)
+                value['visibilityResultBuffer'] = ptr
+                self._pass_dependencies(p, value)
+                if old:
+                    self.vm.ref(old, -1)
             return 0
         if kind == PASS and value and op in ('copy', 'copyWithZone:'):
             return self._pass(self.vm.objc.alloc_instance(self.vm.objc.cls(PASS)), value)
@@ -1796,7 +1834,7 @@ class EncoderABI:
             key = 'depthAttachment' if op == 'setDepthAttachment:' else 'stencilAttachment'
             old = value[key]
             value[key] = self._attachment_copy(DEPTH if key == 'depthAttachment' else STENCIL, args[0])
-            self.vm.objc.owned_arrays[p] = tuple(value[k] for k in ('colorAttachments', 'depthAttachment', 'stencilAttachment'))
+            self._pass_dependencies(p, value)
             self.vm.ref(old, -1)
             return 0
         if kind == COLOR + 'Array' and op in ('objectAtIndexedSubscript:', 'setObject:atIndexedSubscript:'):
