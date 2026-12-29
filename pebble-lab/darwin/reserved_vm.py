@@ -15,11 +15,13 @@ class Span:
 
 
 class SparseVM:
-    def __init__(self, system, limit):
+    def __init__(self, system, limit, *, prepare_reuse=False):
         self.system = system
         self.limit = min(END-BASE, limit)
         self.spans = []
         self.reserved = self.peak = self.resident = self.live = 0
+        self.prepare_reuse = prepare_reuse
+        self.reuse_maps = self.reuse_bytes = self.reuse_skipped = 0
 
     def attach(self, uc):
         # Host service calls use Unicorn's API, which does not trigger its
@@ -106,6 +108,18 @@ class SparseVM:
             return self.system.fail(12)
         if advice in (5, 7):  # MADV_FREE, MADV_FREE_REUSABLE
             self._discard(address, end)
+        elif advice == 8 and self.prepare_reuse:  # MADV_FREE_REUSE
+            # The parent is stopped at an explicit reuse hint. Prepare the
+            # same backing a subsequent first write would have requested,
+            # before a worker can start a compound store into the range.
+            # This is advisory. Never change permissions, zero existing
+            # bytes or fail the caller if a hint cannot be satisfied.
+            before = self.live
+            if end-address > 16*CHUNK or not self.touch(address, end-address, 3):
+                self.reuse_skipped += 1
+            elif self.live > before:
+                self.reuse_maps += 1
+                self.reuse_bytes += self.live-before
         return 0
 
     def _discard(self, address, end):

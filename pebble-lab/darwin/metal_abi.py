@@ -432,6 +432,10 @@ def pack_records(records, uploads=()):
 
 
 class MetalABI:
+    # A monotonically increasing revision of exposed CPU views and all
+    # resource placements. The first mutation creates an instance value.
+    worker_epoch = 0
+
     def __init__(self, vm):
         self.vm = vm
         # Swift pendingAtlasUploads holds a strong MTLBuffer and a slice index.
@@ -700,6 +704,7 @@ class MetalABI:
     def _unplace(self,ptr):
         heap=self.placements.pop(ptr,0)
         if heap:
+            self.worker_epoch += 1
             self.vm.handle(heap,'MTLHeap')['ranges'].pop(ptr)
             self.vm.ref(heap,-1)
 
@@ -742,6 +747,7 @@ class MetalABI:
         vm.objects[ptr][1].update(heap=heap,heapOffset=off,allocatedSize=size)
         desc['ranges'][ptr]=(off,off+size)
         self.placements[ptr]=vm.ref(heap,1)
+        self.worker_epoch += 1
         return ptr
 
     def _buffer(self, device, length, options, source=0, placement=None):
@@ -986,6 +992,7 @@ class MetalABI:
                 return 0
             ptr = self._buffer(device, requested, options, source=addr)
             entry = self.buffers[ptr]
+            self.worker_epoch += 1
             entry.update(address=addr, borrowedLength=requested, borrowed=True, shadow=True)
             system.borrowed[addr] = requested
             self.shadow_buffers.add(ptr)
@@ -999,6 +1006,7 @@ class MetalABI:
         entry['borrowedLength'] = requested
         require(entry['size'] == size, 'unaligned borrowed buffer')
         native = vm.metal.checked(self.lib.rm_contents(entry.get('staging') or entry['handle']))
+        self.worker_epoch += 1
         entry['address'] = addr
         entry['guestProtection'] = protection
         vm.uc.mem_unmap(addr, size)
@@ -1041,14 +1049,19 @@ class MetalABI:
             storage = entry.get('staging') or entry['handle']
             native = vm.metal.checked(self.lib.rm_contents(storage))
             vm.uc.mem_map_ptr(address, entry['size'], UC_PROT_READ | UC_PROT_WRITE, native)
+            self.worker_epoch += 1
             entry['address'] = address
-            # Only standalone, cached host allocations may be shared while
-            # the scheduler owns an idle queue. Heap views may alias buffers.
+            # Remember the identity of this cached, host-visible allocation.
+            # Before sharing heap views the scheduler must also check every
+            # placement, including textures and buffers without a CPU view.
             location = getattr(self.lib, 'rm_buffer_device_local', None)
-            if (buffer not in self.placements and not entry.get('borrowed') and
-                    location and not location(storage)):
+            if not entry.get('borrowed') and location and not location(storage):
                 entry['_worker_mapping'] = (address, entry['size'], native)
                 entry['_worker_storage'] = (entry['handle'], entry.get('staging'))
+                if buffer in self.placements:
+                    heap = self.placements[buffer]
+                    desc = vm.handle(heap, 'MTLHeap')
+                    entry['_worker_heap'] = (heap, self.heaps[heap], desc['ranges'][buffer])
             self.mapping_top = end
         return entry['address']
 
@@ -1061,6 +1074,8 @@ class MetalABI:
 
     def _drop_buffer_storage(self, ptr):
         entry = self.buffers[ptr]
+        if entry.get('address'):
+            self.worker_epoch += 1
         if entry.get('shadow'):
             self.shadow_buffers.remove(ptr)
         elif entry['address']:

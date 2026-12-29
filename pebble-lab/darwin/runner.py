@@ -271,7 +271,9 @@ def counters(vm):
         mirroredDownloadBytes=metal.shadow_download,
         peakBufferHandles=metal.peak_buffer_handles,
         peakMappedBytes=system.map_peak, heapBytes=vm.heap_size,
-        **(dict(sparseReservedBytes=system.sparse.peak, sparseCommittedBytes=system.sparse.resident)
+        **(dict(sparseReservedBytes=system.sparse.peak, sparseCommittedBytes=system.sparse.resident,
+                sparseReuseMappings=system.sparse.reuse_maps, sparseReuseBytes=system.sparse.reuse_bytes,
+                sparseSkippedHints=system.sparse.reuse_skipped)
            if getattr(system, 'sparse', None) else {}),
         **(dict(largestReservation=system.reserved_peak) if getattr(system, 'reserved_peak', 0) else {}),
         **(dict(streamedMountBytes=system.large_read_bytes) if getattr(system, 'large_read_bytes', 0) else {}),
@@ -649,7 +651,8 @@ class Launcher:
             system.map_limit = getattr(options, 'map_mib', 3072) << 20
             if getattr(options, 'reserve_gib', 0):
                 from reserved_vm import SparseVM
-                system.sparse = SparseVM(system, options.reserve_gib << 30)
+                system.sparse = SparseVM(system, options.reserve_gib << 30,
+                                         prepare_reuse=getattr(options, 'shared_workers', False))
             if system.map_limit > 3 << 30:
                 system.map_end = 0x800000000
                 system.file_map_limit = min(system.map_limit, 4 << 30)

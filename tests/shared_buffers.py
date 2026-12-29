@@ -13,7 +13,7 @@ BLOCK = 16 << 20
 LENGTH = BLOCK + (64 << 10)
 
 
-def check_workers(lib, small, stage, blit, private=None):
+def check_workers(lib, small, stage, blit, private=None, heap=None):
     """Guest LDADDAL -> Vulkan copy -> guest-visible result on an idle buffer."""
     from types import SimpleNamespace
     from guest_shared import workers, join, X0
@@ -29,10 +29,12 @@ def check_workers(lib, small, stage, blit, private=None):
     entry = dict(handle=small, size=4096, address=0)
     if private:
         entry.update(staging=small, handle=private)
-    vm.handle = lambda ptr, kind: dict(storageMode=int(bool(private)))
+    desc = dict(storageMode=0, size=1 << 20, ranges={3: (65536, 65536+4096), 4: (0, 4096)})
+    vm.handle = lambda ptr, kind: desc if kind == 'MTLHeap' else dict(storageMode=int(bool(private)))
     vm.metal = SimpleNamespace(checked=lambda p: p)
     metal = vm.metal_abi = SimpleNamespace(buffers={3: entry}, vm=vm, lib=lib,
-                                          placements={}, mapping_top=start, page_size=1024)
+                                          placements={3: 7, 4: 7} if heap else {}, heaps={7: heap},
+                                          worker_epoch=0, mapping_top=start, page_size=1024)
     try:
         address = MetalABI._contents(metal, 3)
         check(address == start and MetalABI._contents(metal, 3) == start, 'changed mapping')
@@ -45,6 +47,9 @@ def check_workers(lib, small, stage, blit, private=None):
               and stats['mappedRounds'] == stats['sharedRounds'] == stats['nativeRounds']
               and stats['maxConcurrentEngines'] >= 2 and not stats['replayedSlices']
               and not stats['sharedFallbacks'], 'expected overlapping native CPU workers')
+        if heap:
+            check(stats['mappedHeapRounds'] == stats['nativeRounds'] and stats['peakHeapMappings'] == 1,
+                  'expected shared heap mapping')
         if private:
             blit(small, private, 0, 0, 8)
         blit(private or small, stage, 0, 0, 8)
@@ -56,7 +61,7 @@ def check_workers(lib, small, stage, blit, private=None):
             blit(private, small, 0, 0, 8)
         check(int.from_bytes(vm.uc.mem_read(address, 8), 'little') == 73, 'GPU write missing')
         print('PASS 400000 CPU increments and bidirectional Vulkan copies via',
-              'managed staging' if private else 'shared buffer')
+              'managed staging' if private else 'placed buffer' if heap else 'shared buffer')
     finally:
         vm.scheduler.parallel.close()
         if entry['address']:
@@ -109,6 +114,17 @@ def test(dll, gpu, local, workers=False):
         check(lib.rm_buffer_device_local(private) and not lib.rm_contents(private), 'private buffer changed')
         if workers:
             check_workers(lib, small, stage, blit, private)
+            lib.rm_shared_heap.argtypes, lib.rm_shared_heap.restype = [P, ct.c_uint64], P
+            lib.rm_heap_buffer.argtypes, lib.rm_heap_buffer.restype = [P, ct.c_uint64, ct.c_uint64], P
+            heap = keep(lib.rm_shared_heap(device, 1 << 20))
+            guard = keep(lib.rm_heap_buffer(heap, 0, 4096))
+            placed = keep(lib.rm_heap_buffer(heap, 65536, 4096))
+            check(not lib.rm_buffer_device_local(placed), 'requires cached shared heap')
+            ct.memset(checked(lib.rm_contents(guard)), 0xd3, 4096)
+            check_workers(lib, placed, stage, blit, heap=heap)
+            blit(guard, stage, 0, 0, 4096)
+            check(ct.string_at(lib.rm_contents(stage), 4096) == bytes([0xd3])*4096,
+                  'adjacent heap placement modified')
 
         initial = bytes(range(256))*(LENGTH//256)
         buf = keep(lib.rm_buffer(device, LENGTH, 0, initial))

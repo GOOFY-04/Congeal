@@ -971,7 +971,12 @@ class Threads:
                 self._reap(t)
             else:
                 t.pc = pc
-                t.context = uc.context_save()
+                # A suspended thread owns its context exclusively. Workers
+                # have already joined before the scheduler can get here.
+                if t.context is None:
+                    t.context = uc.context_save()
+                else:
+                    uc.context_update(t.context)
                 t.pools = self.vm.pools
                 if not t.wait:
                     self.ready.append(t)

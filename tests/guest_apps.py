@@ -1119,6 +1119,35 @@ class GuestServices(unittest.TestCase):
         self.assertEqual((s.sparse.live, s.sparse.reserved, s.map_live), (0, 0, 0))
         self.assertEqual(call('munmap', addr, PAGE), -1)
 
+    def test_sparse_reuse_hint_before_shared_work(self):
+        from reserved_vm import SparseVM, CHUNK, PAGE
+        s, call, uc = self.proc, self.invoke, self.vm.uc
+        s.map_limit = CHUNK
+        v = s.sparse = SparseVM(s, 256 << 20, prepare_reuse=True)
+        addr = call('mmap', 0, 128 << 20, 3, 0x1042)
+        self.assertEqual(call('madvise', addr, PAGE, 8), 0)
+        self.assertEqual((v.live, v.reuse_maps, v.reuse_bytes), (CHUNK, 1, CHUNK))
+        uc.mem_write(addr, b'live')
+        self.assertEqual(call('madvise', addr, PAGE, 8), 0)
+        self.assertEqual(uc.mem_read(addr, 4), b'live')
+        self.assertEqual(call('madvise', addr+CHUNK, PAGE, 8), 0)
+        self.assertEqual(call('madvise', addr, 128 << 20, 8), 0)
+        self.assertEqual(v.reuse_skipped, 2)
+        self.assertEqual(v.reuse_maps, 1)
+        self.assertEqual(call('madvise', addr, CHUNK, 7), 0)
+        self.assertEqual(s.map_live, 0)
+        self.assertEqual(call('mprotect', addr, PAGE, 1), 0)
+        self.assertEqual(call('madvise', addr, PAGE, 8), 0)
+        self.assertEqual(s.map_live, 0)
+        self.assertEqual(v.reuse_skipped, 3)
+        self.assertEqual(call('mprotect', addr, PAGE, 3), 0)
+        self.assertEqual(call('madvise', addr, PAGE, 8), 0)
+        self.assertEqual(uc.mem_read(addr, 4), bytes(4))
+        self.assertEqual((v.live, v.reuse_maps, v.reuse_bytes), (CHUNK, 2, 2*CHUNK))
+        self.assertEqual(call('munmap', addr, 128 << 20), 0)
+        self.assertEqual(call('madvise', addr, PAGE, 8), -1)
+        self.assertEqual((s.map_live, v.live), (0, 0))
+
     def test_sparse_vm_budget_and_protected_reservation(self):
         from reserved_vm import SparseVM, PAGE
         from unicorn import UcError

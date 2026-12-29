@@ -392,6 +392,63 @@ class SharedTests(unittest.TestCase):
                 self.assertFalse(parallel.shared.prepare(vm, parallel._imports(vm), 2))
                 self.assertEqual(parallel.shared.views, [])
 
+    @unittest.skipUnless(hasattr(uclib, 'congeal_sync_v2'), 'requires idle buffer views')
+    def test_disjoint_shared_heap_views(self):
+        vm = workers(2, INC, 30, same=False)
+        parallel = vm.scheduler.parallel
+        self.addCleanup(parallel.close)
+        shared, spec = parallel.shared, parallel._imports(vm)
+        addr = 0x90000
+        memory = (ct.c_ubyte*8208)()
+        ptr = (ct.addressof(memory)+15) & -16
+        vm.uc.mem_map_ptr(addr, 4096, 3, ptr)
+        entry = dict(address=addr, size=4096, handle=1, _worker_storage=(1, None),
+                     _worker_mapping=(addr, 4096, ptr))
+        desc = dict(storageMode=0, size=8192, ranges={2: (0, 4096), 3: (4096, 8192)})
+        heap = 77
+        vm.objects[heap] = ['MTLHeap', desc, 1]
+        vm.metal_abi = m = SimpleNamespace(buffers={2: entry}, page_size=4096,
+                                           heaps={heap: 55}, placements={2: heap, 3: heap})
+        vm.encoder = SimpleNamespace()
+        self.assertFalse(shared.prepare(vm, spec, 2))
+        entry['_worker_heap'] = (heap, 55, (0, 4096))
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        # No mappings change during these edits. A previous view cannot
+        # be reused after an alias appears, even on an unmapped texture.
+        for invalid in ((4095, 8192), (4096, 8193), (4096, 4096), (-1, 0)):
+            desc['ranges'][3] = invalid
+            self.assertFalse(shared.prepare(vm, spec, 2))
+        desc['ranges'][3] = (4096, 8192)
+        for invalid in ((0, 4095), (1, 4096), (0, 5120)):
+            desc['ranges'][2] = invalid
+            entry['_worker_heap'] = (heap, 55, invalid)
+            self.assertFalse(shared.prepare(vm, spec, 2))
+        desc['ranges'][2] = (0, 4096)
+        entry['_worker_heap'] = (heap, 55, (0, 4096))
+        m.heaps[heap] = 56
+        self.assertFalse(shared.prepare(vm, spec, 2))
+        m.heaps[heap] = 55
+        desc['storageMode'] = 2
+        self.assertFalse(shared.prepare(vm, spec, 2))
+        desc['storageMode'] = 0
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        m.worker_epoch = 1
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        self.assertGreater(shared.table_hits, 0)
+        vm.encoder._presenting = object()
+        self.assertFalse(shared.prepare(vm, spec, 2))
+        vm.encoder._presenting = None
+        desc['ranges'][4] = (1024, 4096)
+        m.worker_epoch += 1
+        self.assertFalse(shared.prepare(vm, spec, 2))
+        del desc['ranges'][4]
+        m.worker_epoch += 1
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        del m.placements[2]
+        m.worker_epoch += 1
+        self.assertFalse(shared.prepare(vm, spec, 2))
+
     def test_external_buffers_are_not_exposed(self):
         for mode in ('external', 'guestJIT', 'metal'):
             vm = workers(2, INC, 30, same=False)
@@ -406,6 +463,66 @@ class SharedTests(unittest.TestCase):
             self.assertEqual(values, [31, 32])
             self.assertEqual(report['sharedSlices'], 0)
             self.assertGreater(report['sharedFallbacks'], 0)
+
+    @unittest.skipUnless(hasattr(uclib, 'congeal_touch_v1'), 'requires precise shared data faults')
+    def test_sparse_access(self):
+        from reserved_vm import BASE, CHUNK, SparseVM
+
+        for native in (True, False):
+            for op, value in ((0xf9000261, 1), (0xf9400260, 0), (0xb9000261, 1), (0xb9400260, 0),
+                              (0xf8000261, 1), (0xf8400260, 0)):
+                with self.subTest(native=native, op=hex(op)):
+                    # Each lane increments an ordinary counter before the
+                    # fault. A replayed prefix would make the sum exceed 2.
+                    vm = workers(2, (0xd2800021, 0xf8e10002, op, 0xf9400260, 0xd65f03c0), native=native)
+                    sparse = vm.extension.sparse = SparseVM(vm.extension, 128 << 30)
+                    self.assertEqual(sparse.reserve(78 << 30, 3), BASE)
+                    vm.uc.reg_write(X0+19, BASE+CHUNK+128)
+                    values, _, report = join(vm)
+                    self.assertEqual(values, [value]*2)
+                    self.assertEqual(int.from_bytes(vm.uc.mem_read(DATA, 8), 'little'), 2)
+                    self.assertEqual(report['sparseTouches'], 2)
+                    self.assertEqual(report['sparseRounds'], report['sharedRounds'])
+                    self.assertEqual(report['sharedFallbacks'], 0)
+                    self.assertEqual(report['replayedSlices'], 0)
+                    self.assertEqual(sparse.live, CHUNK)
+
+    @unittest.skipUnless(hasattr(uclib, 'congeal_touch_v1'), 'requires precise shared data faults')
+    def test_sparse_rejects_unproven_access(self):
+        from reserved_vm import BASE, CHUNK, SparseVM
+        for op, delta, prot, limit in (
+                (0xf9000261, 0, 1, CHUNK),           # write to read-only
+                (0xf9400260, 0, 0, CHUNK),           # read from guard
+                (0xf9000261, 0, 3, CHUNK-1),         # backing limit
+                (0xf9000261, CHUNK, 3, CHUNK),       # no reservation
+                (0xf9000261, 3, 3, CHUNK),           # unaligned
+                (0xa9000a61, 0, 3, CHUNK),           # STP can have side effects
+                (0xf8e10262, 0, 3, CHUNK)):          # atomic
+            with self.subTest(op=hex(op), offset=delta, prot=prot, limit=limit):
+                vm = workers(2, (0xd2800021, 0xf8e10002, op, 0xd65f03c0))
+                sparse = vm.extension.sparse = SparseVM(vm.extension, 128 << 30)
+                vm.extension.map_limit = limit
+                self.assertEqual(sparse.reserve(CHUNK, prot), BASE)
+                vm.uc.reg_write(X0+19, BASE+delta)
+                with self.assertRaises(u.UcError):
+                    join(vm)
+                self.assertEqual(int.from_bytes(vm.uc.mem_read(DATA, 8), 'little'), 2)
+                self.assertEqual(sparse.live, 0)
+
+    @unittest.skipUnless(hasattr(uclib, 'congeal_touch_v1'), 'requires precise shared data faults')
+    def test_sparse_partial_pair_is_fatal(self):
+        from reserved_vm import BASE, CHUNK, SparseVM
+        # STP may store the first word before discovering the missing
+        # second page. Never reissue the instruction in a shared process.
+        vm = workers(2, (0xd2800021, 0xf8e10002, 0xa9000661, 0xd65f03c0))
+        sparse = vm.extension.sparse = SparseVM(vm.extension, 128 << 30)
+        self.assertEqual(sparse.reserve(2*CHUNK, 3), BASE)
+        self.assertTrue(sparse.touch(BASE, 8, 2))
+        vm.uc.reg_write(X0+19, BASE+CHUNK-8)
+        with self.assertRaises(u.UcError):
+            join(vm)
+        self.assertEqual(int.from_bytes(vm.uc.mem_read(DATA, 8), 'little'), 2)
+        self.assertEqual(sparse.live, CHUNK)
 
     def test_fault_does_not_replay_shared_write(self):
         for word in (0x90000, 0x90005, CODE):

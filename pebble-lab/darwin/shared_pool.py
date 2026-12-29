@@ -99,9 +99,18 @@ class NativePool:
         rows = []
         for i, (view, ctx, _, _, dispatch, _) in enumerate(requests):
             lane, trap = self.lanes[i], view.hook.lane.trap
+            fault = None
             if lane.status > 0:
-                raise u.UcError(lane.status)
-            require(not lane.status and not trap.armed and lane.end >= lane.begin,
+                from shared_workers import pending_access
+                fault = pending_access(view, lane.status)
+                # No interrupt can accompany a resumable data fault. Save
+                # the precise registers after all native lanes have joined.
+                require(not trap.trapped and not trap.status and not trap.armed and
+                        not view.clock.state.status and not view.clock.state.stopped_at,
+                        'inconsistent shared data fault')
+                view.uc.context_update(ctx)
+                lane.pc = ctx.reg_read(PC)
+            require(lane.status >= 0 and not trap.armed and lane.end >= lane.begin,
                     'invalid shared ARM64 worker status')
             pc = lane.pc
             if trap.trapped:
@@ -116,5 +125,5 @@ class NativePool:
                 self.traps += 1
             blocks, hints = previous[i]
             rows.append(outcome(ctx, pc, lane.begin*10**9//self.hz, lane.end*10**9//self.hz,
-                                lane.cpu_ns, view.clock.blocks-blocks, dispatch, view.clock.yields-hints))
+                                lane.cpu_ns, view.clock.blocks-blocks, dispatch, view.clock.yields-hints, fault))
         return rows

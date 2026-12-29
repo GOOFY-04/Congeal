@@ -20,6 +20,27 @@ overlap establishes concurrent execution in the games. It is too small
 to infer a frame rate benefit. The Pal3.Unity run ends before game data
 is loaded. This mode is opt-in.
 
+For Director's Cut add `--shared-workers` to either UE5 test. The
+[window replay](../tests/ue_scene.py) accepts `--worker-count 4` as well.
+The scheduler may start a smaller group when there are fewer ready threads.
+Both modes keep game input, Objective-C services and GPU submissions on
+the parent. The test checks for concurrent translated work, valid heap
+mappings, all six input events and all eight captures. The later capture
+at frame 47 allows for variation in the menu transition.
+
+| 49-frame replay, in run order | Process time | Shared rounds | With heap mappings | CPU overlap |
+| --- | ---: | ---: | ---: | ---: |
+| Two workers | 76.515 s | 2,006 | 1,896 | 4.81 ms |
+| Cooperative | 74.375 s | — | — | — |
+| Cooperative | 73.453 s | — | — | — |
+| Two workers | 76.032 s | 1,882 | 1,777 | 5.36 ms |
+
+Before handling memory reuse hints one earlier shared launch stopped on
+an unmapped write. In the two shared runs above the parent prepared the
+reused pages before the workers ran. Both reported zero worker faults,
+fallbacks, replayed slices and pipeline failures. These are short checks.
+Cooperative scheduling was faster on average and remains the default.
+
 ## Unity IL2CPP
 
 [Pal3.Unity v0.97](https://github.com/0x7c13/Pal3.Unity/releases/tag/v0.97) ships a universal Unity 6000.7.0f1 build. The selected slice loads UnityPlayer and the ARM64 GameAssembly library with its original IL2CPP metadata. Two space key presses advanced the notices and reached the localized data directory chooser at 800 × 600. This checks native compiled C# code, input, text and rendering. [The engine](https://github.com/0x7c13/Pal3.Unity) requires user-owned original game data. No such data was loaded. The test does not reach gameplay and FMOD reported no audio device.

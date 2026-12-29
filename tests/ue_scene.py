@@ -73,6 +73,20 @@ def verify(opts, report):
                                 'computePipelines', 'pipelineFailures', 'gpuNanoseconds', 'guestThreads')}
     summary.update(pointerEvents=w['pointerEvents'], readbacks=w['readbacks'],
                    elapsedSeconds=report['elapsedSeconds'], menuSeconds=records[1]['elapsedSeconds'])
+    if opts.shared_workers:
+        s = p['parallel']
+        check(s['nativeRounds'] == s['sharedRounds'] == s['sparseRounds'] >= s['mappedHeapRounds'] > 0
+              and s['peakHeapMappings'] >= 100 and s['workers'] == opts.parallel_workers
+              and 2*s['sharedRounds'] <= s['sharedSlices'] <= opts.parallel_workers*s['sharedRounds']
+              and 2 <= s['maxConcurrentEngines'] <= opts.parallel_workers and s['overlapSeconds'] > 0
+              and s['replayedSlices'] == 0 and s['sharedFallbacks'] == 0,
+              'UE shared ARM64 work did not run with idle heap views')
+        summary['parallel'] = {k: s[k] for k in (
+            'nativeRounds', 'sharedSlices', 'sparseTouches', 'mappedHeapRounds', 'peakHeapMappings',
+            'reusedBufferTables', 'sharedFallbacks', 'replayedSlices', 'maxConcurrentEngines',
+            'overlapSeconds', 'wallSeconds')}
+    else:
+        check('parallel' not in p, 'expected the cooperative guest scheduler')
     print(json.dumps(summary, sort_keys=True))
 
 
@@ -84,7 +98,11 @@ def main():
     parser.add_argument('--timeout', type=int, default=900)
     parser.add_argument('--child', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--verify-only', action='store_true')
+    parser.add_argument('--shared-workers', action='store_true', help='use native shared CPU workers')
+    parser.add_argument('--worker-count', type=int, choices=(2, 4), help='shared worker limit (default 2)')
     opts = parser.parse_args()
+    check(not opts.worker_count or opts.shared_workers, 'worker count requires --shared-workers')
+    opts.parallel_workers = (opts.worker_count or 2) if opts.shared_workers else 1
     opts.test = 'ue5'
     check(arm.bundle_digest(opts.app) == DIRECTORS[0], 'unexpected UE build')
     if opts.child:
@@ -104,7 +122,10 @@ STEPS = {
     26: (116, 271, WM_MOUSEMOVE), 28: (116, 271, WM_LBUTTONDOWN), 30: (116, 271, WM_LBUTTONUP),
     37: (559, 515, WM_MOUSEMOVE), 39: (559, 515, WM_LBUTTONDOWN), 41: (559, 515, WM_LBUTTONUP),
 }
-SAMPLES = (3, 24, 30, 35, 37, 42, 45, 49)
+# The first releases of the test sampled the panel at frame 45. The
+# opening animation can still be in flight then. Keep two fully settled
+# samples and the same visual assertions on both, including all prices.
+SAMPLES = (3, 24, 30, 35, 37, 42, 47, 49)
 
 
 def verify_interaction(frames):
@@ -124,7 +145,7 @@ def verify_interaction(frames):
               and count(n, (428, 309, 501, 338), lambda r, g, b: max(r, g, b) < 74) > 500
               and changed(24, n, (660, 197, 900, 305)) > 17000, 'missing live game scene')
     check(changed(35, 42, (619, 13, 655, 30)) >= 8, 'game clock did not advance')
-    for n in (45, 49):
+    for n in SAMPLES[-2:]:
         check(count(n, (440, 327, 938, 478), lambda r, g, b: max(r, g, b) < 50) > 69000,
               'no recruitment panel')
         for y in (179, 291):

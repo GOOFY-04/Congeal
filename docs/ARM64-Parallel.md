@@ -24,12 +24,12 @@ newer than the 0.2.0-preview.1 source archive.
 - A change to a mapping invalidates the old view before the next execution.
   Only a stopped scheduler may refresh it. New stacks and changed protections
   can reuse the code cache. A write to executable bytes requires rebuilding
-  the views. Uncommitted address reservations remain inaccessible. Sparse
-  reservations, guest JITs and arbitrary external RAM are excluded.
+  the views. Uncommitted reservations remain inaccessible until the
+  scheduler backs them. Guest JITs and arbitrary external RAM are excluded.
 - If the group is ineligible before execution, the scheduler can still
   use isolated slices or the original engine. Once a shared group starts,
-  writes are visible immediately. A fault ends the run. Replaying a slice
-  after a fault could duplicate a store. Import misses resume at the exact
+  writes are visible immediately. Unhandled faults end the run. Replaying
+  a slice could duplicate a store. Import misses resume at the exact
   service instruction on the original engine. Peers of a returning main
   thread may already have made progress.
 - During a full group, YIELD hints can wait for a running peer. When any
@@ -40,14 +40,50 @@ newer than the 0.2.0-preview.1 source archive.
   `sharedHints` and `sharedFallbacks` in the process report. A successful
   launch with zero shared slices does not demonstrate concurrent execution.
 
+### Sparse guest memory
+
+With `congeal_touch_v1`, workers stop at the exact instruction when they
+first encounter missing data in an anonymous `MAP_NORESERVE` span. The
+parent waits for the entire group before checking the fault. Only naturally
+aligned, single-access LDR/STR or LDUR/STUR operations with a simple
+immediate address are eligible. The stopped PC must point into immutable
+guest text. The scheduler decodes the size, direction and address again,
+compares the result with the failed access and checks the live reservation,
+permissions and backing budget. After a successful first touch it resumes
+at that PC. Earlier writes stay visible and the next group refreshes the
+shared memory view. Out-of-range addresses, protected pages, paired or
+split stores and atomic faults stay fatal. A missed worker service still
+runs on the parent. Engines without this extension cannot use shared
+workers with sparse reservations.
+
+In shared mode the parent also handles Darwin
+[`MADV_FREE_REUSE`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/mman.h)
+hints inside a reservation. For a writable range of at most 16 MiB it
+requests the same backing as a first write, before a worker might issue a
+compound store. The hint preserves existing contents and permissions.
+Large or unfulfillable requests remain advisory. `sparseReuseMappings`
+counts hints that grew the backing, `sparseReuseBytes` counts cumulative
+growth across discard cycles and `sparseSkippedHints` counts skips.
+`sparseCommittedBytes` still tracks the high-water mark.
+
+`sparseRounds` counts shared groups with sparse support enabled.
+`sparseTouches` counts resolved lane faults, so two workers hitting one
+missing page can count twice. The unit tests check both worker pools and
+a partially completed pair crossing a reservation chunk boundary.
+
 ### Idle Metal buffers
 
 A guest that has called `contents` can still run on shared workers. The
 scheduler checks the guest address, allocation length, host backing and
 live storage handles of every mapped buffer. The vector engine checks
 each complete external region in guest address order before installing
-a worker view. Only standalone, non-device-local shared storage and
-managed staging allocations are eligible. Heap aliases, borrowed memory,
+a worker view. Eligible storage includes standalone cached buffers,
+managed staging allocations and disjoint host-visible shared heap ranges.
+Each heap placement must identify its live heap and complete page-rounded
+extent. All live ranges on the heap, including unmapped textures, are
+checked for overlap. The cached identity table is invalidated on CPU
+view creation, release or placement changes. Queue activity is checked on
+every reuse. Heap aliases, borrowed memory,
 partial mappings and active graphics or readback work disqualify a group.
 A GPU command still runs on the parent. A change of backing retires the
 old view before any worker can execute. Older engines without
@@ -60,7 +96,8 @@ Run `tests/shared_buffers.py --workers --backend <DLL> --gpu <adapter>`
 with the current vector engine for a direct check. Four ARM64 workers
 increment a word 400,000 times in total, then the test checks Vulkan
 copies in both directions. Shared and managed storage passed on the
-RTX 4060 Laptop GPU. See the [Unity checks](Game-Engines.md#shared-workers)
+RTX 4060 Laptop GPU. The placed buffer variant also checks a separate
+guard allocation on the same heap. See the [Unity checks](Game-Engines.md#shared-workers)
 for two interactive examples.
 
 ### CPU checks

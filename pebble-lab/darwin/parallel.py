@@ -222,7 +222,7 @@ class Parallel:
         self.rounds = self.conflicts = self.retries = self.committed = self.blocks = 0
         self.runnable = self.main_rounds = self.busy_peers = self.main_returns = 0
         self.max_overlap = self.overlap_ns = self.cpu_ns = self.wall_ns = self.pages = 0
-        self.cooldown = 0
+        self.cooldown = self.tiny_groups = self.avoided_groups = 0
         self.gate_returns = self.gate_calls = self.gate_stops = 0
         self.imports = None
         self.import_calls = 0
@@ -247,6 +247,7 @@ class Parallel:
                     committedBlockVisits=self.blocks, committedPages=self.pages,
                     maxConcurrentEngines=self.max_overlap,
                     overlapSeconds=round(self.overlap_ns / 1e9, 6),
+                    shortGroupSkips=self.avoided_groups,
                     committedCPUSeconds=round(self.cpu_ns / 1e9, 6),
                     wallSeconds=round(self.wall_ns / 1e9, 6))
 
@@ -326,6 +327,13 @@ class Parallel:
         if not scheduler.main.wait and scheduler._interactive():
             self.skips['foreground'] += 1
             return False
+        # A streak of short service-bound groups spends longer waking
+        # workers than executing guest code. Give the original engine
+        # bounded turns, then sample the next eligible group again.
+        if self.tiny_groups >= 3 and self.cooldown:
+            self.cooldown -= 1
+            self.avoided_groups += 1
+            return False
         pc = self._start(scheduler, t, pc, stop)
         if pc is None:
             self.skips['gate'] += 1
@@ -361,7 +369,11 @@ class Parallel:
         for thread, start in group:
             if scheduler.publish_tsd:
                 scheduler.ensure_tsd(thread)
-            ctx = uc.context_save() if thread is t or thread.context is None else thread.context
+            ctx = thread.context
+            if ctx is None:
+                ctx = uc.context_save()
+            elif thread is t:
+                uc.context_update(ctx)
             if thread is not t and thread.context is None:
                 ctx.reg_write(X0, thread.arg)
                 for index, value in enumerate(getattr(thread, 'initial_args', ()), 1):
@@ -396,8 +408,15 @@ class Parallel:
                     if thread is scheduler.main and result.pc == stop:
                         self.main_returns += 1
                 self.wall_ns += time.perf_counter_ns()-begin
-                if sum(row.blocks for row in rows) < 4096 and not any(row.yields for row in rows):
-                    self.cooldown = min(4, len(rows))
+                if (self.shared.mappings and sum(row.blocks for row in rows) < 4096
+                        and any(row.imports.trapped for row in rows)
+                        and not any(row.fault for row in rows)):
+                    self.tiny_groups = min(6, self.tiny_groups+1)
+                    self.cooldown = 1 << self.tiny_groups
+                else:
+                    self.tiny_groups = 0
+                    if sum(row.blocks for row in rows) < 4096 and not any(row.yields for row in rows):
+                        self.cooldown = min(4, len(rows))
                 return True
             if any(thread is scheduler.main for thread, _ in group[1:]):
                 return False

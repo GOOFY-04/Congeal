@@ -31,10 +31,23 @@ def bind():
         require(function is not None, 'shared workers require an updated vector engine')
         function.restype = result
         function.argtypes = args
+    fault = getattr(uclib, 'congeal_touch_v1', None)
+    if fault:
+        fault.argtypes = [p, ct.POINTER(q)]
+        fault.restype = i
     sync = getattr(uclib, 'congeal_sync_v2', None)
     if sync is not None:
         sync.argtypes = [p, p, q, q, ct.POINTER(q), i]
         sync.restype = i
+
+
+def buffers_idle(vm, metal):
+    encoder = getattr(vm, 'encoder', None)
+    return (hasattr(uclib, 'congeal_sync_v2') and
+            getattr(vm, 'pending_graphics', None) is None and
+            getattr(metal, '_transfer', None) is None and
+            getattr(encoder, '_presenting', None) is None and
+            getattr(encoder, 'readback_executor', None) is None)
 
 
 def buffer_views(vm):
@@ -42,8 +55,9 @@ def buffer_views(vm):
     metal = getattr(vm, 'metal_abi', None)
     if not metal:
         return ()
-    rows = []
-    for entry in metal.buffers.values():
+    rows, heaps = [], {}
+    placements = getattr(metal, 'placements', {})
+    for ptr, entry in metal.buffers.items():
         if not entry.get('address'):
             continue
         row = entry.get('_worker_mapping')
@@ -52,15 +66,31 @@ def buffer_views(vm):
                 entry.get('_worker_storage') != (entry['handle'], entry.get('staging')) or
                 entry.get('localSharedDevice') or entry.get('borrowed')):
             return None
+        owner = placements.get(ptr)
+        record = entry.get('_worker_heap')
+        if owner is not None or record is not None:
+            if not owner or not record or entry.get('staging') or owner not in metal.heaps:
+                return None
+            if owner not in heaps:
+                desc = vm.handle(owner, 'MTLHeap')
+                if desc.get('storageMode') != 0:
+                    return None
+                # A heap can have aliases even when only one of them has
+                # called contents. Validate every live resource interval.
+                end = 0
+                for lo, hi in sorted(desc['ranges'].values()):
+                    if lo < end or hi <= lo or hi > desc['size']:
+                        return None
+                    end = hi
+                heaps[owner] = desc['ranges']
+            span = heaps[owner].get(ptr)
+            if (not span or span[0] % metal.page_size or row[1] % metal.page_size or
+                    span[1]-span[0] < row[1] or record != (owner, metal.heaps[owner], span)):
+                return None
         rows.append(row)
     if not rows:
         return ()
-    encoder = getattr(vm, 'encoder', None)
-    if (not hasattr(uclib, 'congeal_sync_v2') or len(rows) > 4096 or
-            getattr(vm, 'pending_graphics', None) is not None or
-            getattr(metal, '_transfer', None) is not None or
-            getattr(encoder, '_presenting', None) is not None or
-            getattr(encoder, 'readback_executor', None) is not None):
+    if len(rows) > 4096 or not buffers_idle(vm, metal):
         return None
     # Heap aliasing and duplicate host ranges would break the one-to-one
     # backing assumption. Adjacent suballocations are permitted.
@@ -82,6 +112,50 @@ class Outcome:
     blocks: int
     imports: object
     yields: int
+    fault: tuple | None = None
+
+
+def pending_access(view, error):
+    """Record a precise data abort. No mapping changes while peers run."""
+    read = getattr(uclib, 'congeal_touch_v1', None)
+    address = ct.c_uint64()
+    if read and error in (u.UC_ERR_READ_UNMAPPED, u.UC_ERR_WRITE_UNMAPPED):
+        tag = read(view.uc._uch, ct.byref(address))
+        mode = 1 if error == u.UC_ERR_READ_UNMAPPED else 2
+        if tag & 255 == mode and tag >> 8 in (1, 2, 4, 8):
+            return error, address.value, tag >> 8, mode
+    raise u.UcError(error)
+
+
+def resolve_access(vm, sparse, outcome):
+    """Only retry a complete, aligned, single-access ARM64 instruction.
+
+    An STP, a vector structure store or a split access might already have
+    written part of its destination. A simple load/store has no such prefix.
+    Check the encoded address against the stopped registers as well.
+    """
+    error, address, size, mode = outcome.fault
+    if sparse is None or address % size or not sparse.contains(address, size):
+        raise u.UcError(error)
+    ctx, pc = outcome.context, outcome.pc
+    if pc & 3 or not any(lo <= pc and hi >= pc+3 and prot == 5
+                         for lo, hi, prot in intersecting(vm.uc, pc, pc+4)):
+        raise u.UcError(error)
+    from unicorn.arm64_const import UC_ARM64_REG_FP, UC_ARM64_REG_LR, UC_ARM64_REG_SP
+    ins = int.from_bytes(vm.uc.mem_read(pc, 4), 'little')
+    rn = (ins >> 5) & 31
+    base = ctx.reg_read(X0+rn if rn < 29 else (UC_ARM64_REG_FP, UC_ARM64_REG_LR, UC_ARM64_REG_SP)[rn-29])
+    opc = (ins >> 22) & 3
+    if (ins >> 30) != size.bit_length()-1 or opc != (mode == 1):
+        raise u.UcError(error)
+    if ins & 0x3b000000 == 0x39000000:  # LDR / STR, unsigned immediate
+        base += ((ins >> 10) & 4095) * size
+    elif ins & 0x3b200c00 == 0x38000000:  # LDUR / STUR, signed immediate
+        base += (((ins >> 12) + 256) & 511) - 256
+    else:
+        raise u.UcError(error)
+    if address != base or not sparse.touch(address, size, mode):
+        raise u.UcError(error)
 
 
 class View:
@@ -146,12 +220,18 @@ class View:
             cpu = time.thread_time_ns()
             # A simultaneously running peer can satisfy a spin barrier
             # without a trip through the serial scheduler.
-            clock.run(uc, pc, stop, micros, hints=True)
+            fault = None
+            try:
+                clock.run(uc, pc, stop, micros, hints=True)
+            except u.UcError as exc:
+                if clock.state.status or clock.state.stopped_at or dispatch.trapped:
+                    raise
+                fault = pending_access(self, exc.errno)
             cpu = time.thread_time_ns()-cpu
             end = time.perf_counter_ns()
             require(not dispatch.failed, 'invalid shared ARM64 service trap')
             return Outcome(uc.context_save(), uc.reg_read(PC), start, end, cpu,
-                           clock.blocks-before, dispatch, clock.yields-y0)
+                           clock.blocks-before, dispatch, clock.yields-y0, fault)
         finally:
             dispatch.detach(self.hook)
 
@@ -173,6 +253,9 @@ class SharedWorkers:
         self.generation = None
         self.disabled = False
         self.mappings = ()
+        self.sparse_rounds = self.sparse_touches = 0
+        self.heap_rounds = self.heap_peak = self.heap_views = self.table_hits = 0
+        self.table_key = self.table = None
         self.buffer_rounds = self.buffer_slices = self.buffer_peak = 0
         self.rebuilds = self.refreshes = self.rounds = self.slices = self.yields = self.fallbacks = 0
         self.blocks = self.build_ns = 0
@@ -189,9 +272,13 @@ class SharedWorkers:
         for view in self.views:
             view.close()
         self.views.clear()
+        self.table_key = self.table = None
 
     def report(self):
         return dict(sharedRounds=self.rounds, sharedSlices=self.slices,
+                    sparseRounds=self.sparse_rounds, sparseTouches=self.sparse_touches,
+                    mappedHeapRounds=self.heap_rounds, peakHeapMappings=self.heap_peak,
+                    reusedBufferTables=self.table_hits,
                     mappedRounds=self.buffer_rounds, mappedSlices=self.buffer_slices,
                     peakSharedMappings=self.buffer_peak, nativeRounds=self.pool.rounds if self.pool else 0,
                     nativeTraps=self.pool.traps if self.pool else 0,
@@ -208,7 +295,8 @@ class SharedWorkers:
         if (getattr(vm, 'pending_graphics', None) is not None or
                 getattr(vm.extension, 'guest_jit', False) or
                 getattr(vm.extension, 'borrowed', None) or
-                getattr(vm.extension, 'sparse', None) is not None or
+                (getattr(vm.extension, 'sparse', None) is not None and
+                 not hasattr(uclib, 'congeal_touch_v1')) or
                 getattr(vm, 'stack_bounds_address', GATE+0xb000) not in (None, GATE+0xb000)):
             return False
         if getattr(vm, 'stack_bounds_address', None) and self.generation is None:
@@ -220,16 +308,32 @@ class SharedWorkers:
         generation = uclib.congeal_generation_v1(parent._uch)
         if not generation:
             return False
-        mappings = buffer_views(vm)
-        if mappings is None:
-            return False
+        # Only MetalABI maintains a revision covering every exposed view,
+        # including placement changes without an address-space edit. Always
+        # recheck asynchronous operations. Native sync independently checks
+        # the underlying host pointers on each CPU mapping generation.
+        metal = getattr(vm, 'metal_abi', None)
+        epoch = getattr(metal, 'worker_epoch', None)
+        reuse = (epoch is not None and self.table_key is not None and
+                 self.table_key[0] is metal and self.table_key[1] == epoch)
+        if reuse:
+            if self.mappings and not buffers_idle(vm, metal):
+                return False
+            mappings, buffers = self.mappings, self.table
+            self.table_hits += 1
+        else:
+            mappings = buffer_views(vm)
+            if mappings is None:
+                return False
+            if self.generation == generation and self.mappings != mappings:
+                return False
+            buffers = ((ct.c_uint64*(len(mappings)*3))(*(n for row in mappings for n in row))
+                       if mappings else None)
         if self.generation == generation:
             if self.mappings != mappings or (self.views and self.views[0].parent is not parent):
                 return False
-            if len(self.views) >= count:
+            if reuse and len(self.views) >= count:
                 return True
-        buffers = ((ct.c_uint64*(len(mappings)*3))(*(n for row in mappings for n in row))
-                   if mappings else None)
         begin = time.perf_counter_ns()
         try:
             if self.generation != generation:
@@ -258,6 +362,13 @@ class SharedWorkers:
             return False
         finally:
             self.build_ns += time.perf_counter_ns()-begin
+        if not reuse or self.table_key is None:
+            # Publish the cache key only after a full successful refresh.
+            self.table_key = (metal, epoch) if epoch is not None else None
+            self.table = buffers
+            self.heap_views = (sum('_worker_heap' in b and bool(b.get('address'))
+                                   for b in metal.buffers.values())
+                               if mappings and getattr(metal, 'placements', None) else 0)
         return True
 
     def run(self, scheduler, spec, group, jobs, stop, micros):
@@ -276,12 +387,24 @@ class SharedWorkers:
             outcomes = self.pool.run(requests, stop, micros, Outcome)
         else:
             outcomes = self._threaded(requests, stop, micros)
+        # Only here is every engine stopped. A successful first touch
+        # advances the mapping generation before the next group starts.
+        sparse = getattr(scheduler.vm.extension, 'sparse', None)
+        if sparse is not None:
+            self.sparse_rounds += 1
+        for outcome in outcomes:
+            if outcome.fault:
+                resolve_access(scheduler.vm, sparse, outcome)
+                self.sparse_touches += 1
         self.rounds += 1
         self.slices += len(outcomes)
         if self.mappings:
             self.buffer_rounds += 1
             self.buffer_slices += len(outcomes)
             self.buffer_peak = max(self.buffer_peak, len(self.mappings))
+            if self.heap_views:
+                self.heap_rounds += 1
+                self.heap_peak = max(self.heap_peak, self.heap_views)
         self.yields += sum(row.yields for row in outcomes)
         self.blocks += sum(row.blocks for row in outcomes)
         return outcomes

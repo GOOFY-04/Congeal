@@ -22,7 +22,7 @@ DIRECTORS = ('3b4f606646c710ea5d33b0f5f1813f2cd478985d76bdf680dbc589036d59f4f2',
 
 def command(opts, *, actions=None):
     family = '2002' if opts.test == 'il2cpp' else '7'
-    cmd = arm.options(opts) + ['--guest-cpus', '2', '--experimental-family', family,
+    cmd = arm.options(opts) + ['--guest-cpus', str(max(2, opts.parallel_workers)), '--experimental-family', family,
                                '--capture-frames', str(opts.out/'frames')]
     if opts.test == 'il2cpp':
         for path in opts.font:
@@ -129,7 +129,13 @@ def verify_ue(opts, report):
               and p.get('depthAttachmentCopies', 0) > 0 and p['dispatches'] > 0,
               'missing graphics work during UE loading')
         stage = 'first-frames'
-    return dict(stage=stage, status=report['status'], unwrittenDrawables=p.get('unwrittenDrawables', 0),
+    workers = worker_summary(opts, p) if stage == 'first-frames' else {}
+    if workers:
+        s = p['parallel']
+        check(s['sparseRounds'] == s['sharedRounds'] and s['mappedHeapRounds'] > 0 and
+              s['peakHeapMappings'] > 0, 'missing UE heap mappings')
+        workers.update((k, s[k]) for k in ('sparseTouches', 'mappedHeapRounds', 'peakHeapMappings'))
+    return dict(**workers, stage=stage, status=report['status'], unwrittenDrawables=p.get('unwrittenDrawables', 0),
                 renderPipelines=p.get('renderPipelines', 0), **{k:p.get(k, 0) for k in (
         'initialized', 'presents', 'draws', 'submissions', 'mslRequests', 'sparseReservedBytes',
         'sparseCommittedBytes', 'guestThreads', 'gpuNanoseconds', 'gpuTimedBatches',
@@ -146,10 +152,9 @@ def main():
     parser.add_argument('--gpu', required=True)
     parser.add_argument('--timeout', type=int, default=600)
     parser.add_argument('--font', type=Path, action='append', default=[])
-    parser.add_argument('--shared-workers', action='store_true', help='verify two native IL2CPP workers')
+    parser.add_argument('--shared-workers', action='store_true', help='verify two native shared workers')
     parser.add_argument('--verify-only', action='store_true')
     opts = parser.parse_args()
-    check(not opts.shared_workers or opts.test == 'il2cpp', 'UE5 uses sparse reservations')
     opts.parallel_workers = 2 if opts.shared_workers else 1
     check(arm.bundle_digest(opts.app) == (PAL if opts.test == 'il2cpp' else DIRECTORS)[0],
           'unexpected bundle contents')

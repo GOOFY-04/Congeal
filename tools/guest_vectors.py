@@ -642,6 +642,23 @@ if (handled) {{
     retaddr -= GETPC_ADJ;''')
     t = t.replace('!(section->mr->ram_block->flags & RAM_PREALLOC) &&',
                   '(uc->congeal_shared_cpu || !(section->mr->ram_block->flags & RAM_PREALLOC)) &&')
+    # A worker cannot invoke any memory service. Restore the precise
+    # instruction PC on a first access to absent data, including writes
+    # where stock Unicorn would let the rest of the block execute.
+    for mode, anchor, kind in ((1, '    // memory might be still unmapped while reading or fetching', 'READ'),
+                               (2, '    if (!uc->size_recur_mem) { // disabling write callback if in recursive call', 'WRITE')):
+        if t.count(anchor) != 1:
+            raise SystemExit('unexpected sparse data access path')
+        cond = '!code_read && ' if mode == 1 else ''
+        t = t.replace(anchor, f'''    if (unlikely(!mr && {cond}uc->congeal_shared_cpu && retaddr &&
+                       !uc->size_recur_mem && paddr == addr && uc->invalid_error == UC_ERR_OK)) {{
+        uc->invalid_addr = paddr;
+        uc->invalid_error = UC_ERR_{kind}_UNMAPPED;
+        uc->congeal_touch = (size << 8) | {mode};
+        cpu_exit(uc->cpu);
+        cpu_loop_exit_restore(uc->cpu, retaddr);
+    }}
+''' + anchor)
     if t.count('handled = mr && (mr->perms & UC_PROT_') != 2:
         raise SystemExit('missing memory permission retry')
     source.write_text(t, encoding='utf-8', newline='\n')
@@ -1091,6 +1108,7 @@ int congeal_import_routes_v1(uc_engine *uc, uc_hook hh,
     # to the serial code generator. A guest never receives a host address.
     h = h.replace('    uint32_t congeal_rx_count;', '''    uint32_t congeal_rx_count;
     bool congeal_shared_cpu, congeal_started;
+    uint32_t congeal_touch;
     uint32_t *congeal_group_end;
     struct uc_struct *congeal_parent;
     uint64_t congeal_map_generation, congeal_stack_cell;
@@ -1102,6 +1120,7 @@ int congeal_import_routes_v1(uc_engine *uc, uc_hook hh,
         return UC_ERR_ARG;
     }
     uc->congeal_started = true;
+    uc->congeal_touch = 0;
     uc->nested_level++;''', 1)
     c = c.replace('    uc->vm_start(uc);', '''    uc->vm_start(uc);
     if (uc->congeal_group_end)
@@ -1172,6 +1191,18 @@ uint64_t congeal_generation_v1(uc_engine *uc)
         uc->nested_level || uc->snapshot_level || uc->memory_region_update_pending)
         return 0;
     return uc->congeal_map_generation + 1;
+}
+
+/* Only transfer the access descriptor after a precise data abort. A
+ * worker cannot allocate, alter the shared view or resume its own PC. */
+UNICORN_EXPORT
+unsigned congeal_touch_v1(uc_engine *uc, uint64_t *address)
+{
+    if (!uc || !address || !uc->congeal_shared_cpu || uc->nested_level ||
+        !uc->congeal_touch)
+        return 0;
+    *address = uc->invalid_addr;
+    return uc->congeal_touch;
 }
 
 UNICORN_EXPORT
