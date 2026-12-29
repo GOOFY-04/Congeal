@@ -28,7 +28,7 @@ class DrawablePreview:
         self.window.interrupt_on_close = True
 
     def present_gpu(self, vm, desc, texture):
-        require(vm is self.vm and desc['pixelFormat'] in (80, 81, 115), 'expected a BGRA8 or RGBA16Float drawable')
+        require(vm is self.vm and desc['pixelFormat'] in (80, 81, 90, 94, 115), 'unsupported preview drawable')
         if self.window is None:
             self._attach()
         win = self.window

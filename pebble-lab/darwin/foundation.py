@@ -433,6 +433,38 @@ class Foundation:
         if hi>>62==1:abi.ref(hi&((1<<62)-1),-1)
         return 0
 
+    def _plist_object(self, value, depth=0, budget=None):
+        """Bridge a bounded property list to a +1 Foundation object graph."""
+        from datetime import datetime, timezone
+        if budget is None:
+            budget = [16384]
+        budget[0] -= 1
+        require(depth < 32 and budget[0] >= 0, 'oversized property list')
+        if isinstance(value, str):
+            return self._new('NSString', value)
+        if isinstance(value, (int, float)):
+            return self._new('NSNumber', value)
+        if isinstance(value, bytes):
+            return self._new('NSData', value)
+        if isinstance(value, datetime):
+            ref = datetime(2001, 1, 1, tzinfo=timezone.utc)
+            seconds = ((value if value.tzinfo else value.replace(tzinfo=timezone.utc)) - ref).total_seconds()
+            return self._new('NSDate', seconds)
+        require(isinstance(value, (dict, list, tuple)), 'unsupported property list value')
+        items = []
+        try:
+            for child in value.values() if isinstance(value, dict) else value:
+                items.append(self._plist_object(child, depth+1, budget))
+            if isinstance(value, dict):
+                require(all(isinstance(k, str) for k in value), 'invalid property list key')
+                return self.vm.kit._dictionary(dict(zip(value, items)), False)
+            result = self.vm.objc.array_taking_ownership(items)
+            items = []
+            return result
+        finally:
+            for item in items:
+                self.vm.ref(item, -1)
+
     def json_object(self,p,depth=0):
         require(depth<24,'nested JSON object')
         kind,value,_=self.vm.objects[p]
@@ -530,10 +562,20 @@ class Foundation:
             result = self._request(obj, op, a, b, c)
             if result is not NotImplemented:
                 return result
-        if obj[:2] == ['Class', 'NSString'] and op == 'stringWithFormat:' and vm.extension:
+        factory = obj[:2] == ['Class', 'NSString'] and op == 'stringWithFormat:'
+        if vm.extension and (factory or (obj[0] == 'NSString' and op in (
+                'initWithFormat:', 'initWithFormat:arguments:', 'initWithFormat:locale:',
+                'initWithFormat:locale:arguments:'))):
             from unicorn.arm64_const import UC_ARM64_REG_SP as SP
-            data = vm.extension.format(vm.handle(a, 'NSString'), vm.uc.reg_read(SP), objective_c=True)
-            return self._new('NSString', data.decode('utf-8'), True)
+            if 'locale:' in op:
+                require(not b, 'unsupported format locale')
+            args = (c if 'locale:' in op else b) if op.endswith('arguments:') else vm.uc.reg_read(SP)
+            data = vm.extension.format(vm.handle(a, 'NSString'), args, objective_c=True)
+            text = data.decode('utf-8')
+            if factory:
+                return self._new('NSString', text, True)
+            obj[1] = text
+            return p
         if obj[0] in ('NSData', 'NSMutableData') and op == 'initWithBytes:length:':
             require(obj[1] is None and b <= 64 << 20 and (a or not b), 'invalid data initializer')
             data = bytes(vm.uc.mem_read(a, b)) if b else b''
@@ -701,7 +743,7 @@ class Foundation:
                 if op in ('resourceURL', 'bundleURL', 'executableURL'):
                     return self._new('NSURL', paths[op[:-3] + 'Path'], True)
                 if op == 'infoDictionary' and not nested:
-                    return self._new('NSDictionary', dict(system.bundle_info), True)
+                    return vm.autorelease(self._plist_object(system.bundle_info))
                 if op == 'localizedStringForKey:value:table:':
                     # No matching localization in this bundle. AppKit uses
                     # the supplied default, falling back to the key.
@@ -709,7 +751,9 @@ class Foundation:
                 if op in ('bundleIdentifier', 'objectForInfoDictionaryKey:'):
                     key = 'CFBundleIdentifier' if op == 'bundleIdentifier' else vm.handle(a, 'NSString')
                     result = system.bundle_info.get(key)
-                    return self._new('NSString', result, True) if isinstance(result, str) else 0
+                    if result is None or (op == 'bundleIdentifier' and not isinstance(result, str)):
+                        return 0
+                    return vm.autorelease(self._plist_object(result))
                 if op in ('pathForResource:ofType:', 'pathForResource:ofType:inDirectory:',
                           'URLForResource:withExtension:', 'URLForResource:withExtension:subdirectory:'):
                     label = vm.handle(a, 'NSString') if a else ''

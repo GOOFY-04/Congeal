@@ -561,6 +561,135 @@ class AppLaunchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             advance(system, 0)
 
+    def test_info_dictionary_boxes_numbers_and_owns_nested_plist_values(self):
+        from appkit import AppKit
+        from datetime import datetime
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace, vm.metal_labels = {}, [], [], {}
+        vm.abi = vm.pipeline = vm.foundation = None
+        vm.native_resource_type = type(None)
+        vm.argv = ['/Guest']
+        kit = vm.kit = AppKit(vm)
+        fs = Foundation.__new__(Foundation)
+        fs.vm, fs.db = vm, None
+        kit.bundle = kit._new('NSBundle', {})
+        vm.extension = SimpleNamespace(bundle='/Guest.app', bundle_info={
+            'NSHighResolutionCapable': True, 'n': kit.bundle,
+            'items': ['sample', {'time': datetime(2001, 1, 1), 'data': b'bytes'}]})
+        high, items, n = map(kit.nsstring, ('NSHighResolutionCapable', 'items', 'n'))
+        root = fs.message(kit.bundle, 'infoDictionary')
+        flag = kit.message(root, 'objectForKey:', high)
+        self.assertIs(vm.handle(flag, 'NSNumber'), True)
+        self.assertEqual(kit.message(flag, 'boolValue'), 1)
+        self.assertEqual(vm.handle(kit.message(root, 'objectForKey:', n), 'NSNumber'), kit.bundle)
+        direct = fs.message(kit.bundle, 'objectForInfoDictionaryKey:', high)
+        self.assertIs(vm.handle(direct, 'NSNumber'), True)
+        children = kit.message(root, 'objectForKeyedSubscript:', items)
+        text, obj = vm.handle(children, 'NSArray')
+        self.assertEqual(kit.string(text), 'sample')
+        nested = vm.handle(obj, 'NSDictionary')
+        self.assertEqual(vm.handle(nested['time'], 'NSDate'), 0.)
+        self.assertEqual(vm.handle(nested['data'], 'NSData'), b'bytes')
+        vm.ref(root, -1)
+        for p in (children, text, obj, flag, *nested.values()):
+            self.assertNotIn(p, vm.objects)
+        with self.assertRaisesRegex(ValueError, 'oversized'):
+            fs._plist_object(['a', 1, 2], budget=[2])
+
+    def test_guest_menu_classes_keep_their_isa_and_release_their_items(self):
+        from appkit import AppKit
+        vm, obj = self.vm, self.vm.objc
+        vm.image.binds, vm.pools, vm.trace, vm.metal_labels = {}, [], [], {}
+        vm.abi = vm.pipeline = vm.foundation = vm.extension = None
+        vm.native_resource_type = type(None)
+        kit = vm.kit = AppKit(vm)
+        obj.registered = True
+        def subclass(base):
+            cls = obj.allocate_pair(obj.cls(base), 'Guest' + base, 0)
+            obj.register_pair(cls)
+            p = obj.alloc_instance(cls)
+            self.assertEqual(kit.message(p, 'init'), p)
+            self.assertEqual(obj.class_of(p), cls)
+            return p
+        menu, sub, item = subclass('NSMenu'), kit.alloc(obj.cls('NSMenu')), subclass('NSMenuItem')
+        kit.message(menu, 'addItem:', item)
+        kit.message(item, 'setSubmenu:', sub)
+        self.assertEqual(kit.message(menu, 'itemAtIndex:', 0), item)
+        self.assertEqual(kit.message(item, 'submenu'), sub)
+        vm.ref(item, -1)
+        vm.ref(sub, -1)
+        self.assertIn(item, vm.objects)
+        vm.ref(menu, -1)
+        self.assertNotIn(item, vm.objects)
+        self.assertNotIn(sub, vm.objects)
+        self.assertNotIn(item, kit._owners)
+
+    def test_string_initializer_reads_darwin_stack_arguments(self):
+        from appkit import AppKit
+        from libsystem import LibSystem
+        from unicorn.arm64_const import UC_ARM64_REG_SP as SP
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace = {}, [], []
+        kit = vm.kit = AppKit(vm)
+        fs = Foundation.__new__(Foundation)
+        fs.vm, fs.db = vm, None
+        system = vm.extension = LibSystem.__new__(LibSystem)
+        system.vm = vm
+        system.get = fs._read
+        ptr = vm.bytes(struct.pack('<QQq', kit.nsstring('GPU'), kit.nsstring('run'), -7))
+        fmt = kit.nsstring('%@ %@ %d %%')
+        vm.uc.reg_write(SP, ptr)
+        for op, args in [('initWithFormat:', ()), ('initWithFormat:arguments:', (ptr,)),
+                         ('initWithFormat:locale:arguments:', (0, ptr))]:
+            string = kit.alloc(vm.objc.cls('NSString'))
+            self.assertEqual(fs.message(string, op, fmt, *args), string)
+            self.assertEqual(kit.string(string), 'GPU run -7 %')
+        string = fs.message(vm.objc.cls('NSString'), 'stringWithFormat:', fmt)
+        self.assertEqual(kit.string(string), 'GPU run -7 %')
+
+    def test_media_time_globals_are_values(self):
+        from appkit import AppKit
+        vm = self.vm
+        vm.image.binds = {1: '_kCMTimeZero', 2: '_kCMTimePositiveInfinity'}
+        kit = AppKit(vm)
+        for name, scale, flags in (('Zero', 1, 1), ('PositiveInfinity', 0, 5)):
+            data = vm.uc.mem_read(kit.stubs['_kCMTime' + name], 24)
+            self.assertEqual(struct.unpack('<qiIq', data), (0, scale, flags, 0))
+        self.assertNotIn('_kCMTimeNegativeInfinity', kit.stubs)
+
+    def test_viewport_layer_geometry_and_window_state(self):
+        from appkit import AppKit
+        vm = self.vm
+        vm.image.binds, vm.pools, vm.trace, vm.metal_labels = {}, [], [], {}
+        vm.abi = vm.pipeline = None
+        vm.native_resource_type = type(None)
+        kit = vm.kit = AppKit(vm)
+        app, win, other, layer = (kit.alloc(vm.objc.cls(kind)) for kind in
+                                  ('NSApplication', 'NSWindow', 'NSWindow', 'CAMetalLayer'))
+        msg = kit.message
+        self.assertFalse(msg(app, 'isHidden'))
+        msg(app, 'hide:')
+        self.assertTrue(msg(app, 'isHidden'))
+        msg(app, 'unhideWithoutActivation')
+        self.assertFalse(msg(app, 'isHidden'))
+        self.assertFalse(msg(app, 'isActive'))
+        msg(win, 'makeKeyAndOrderFront:')
+        msg(other, 'orderFrontRegardless')
+        msg(other, 'makeMainWindow')
+        self.assertTrue(msg(other, 'isMainWindow'))
+        self.assertEqual(msg(app, 'mainWindow'), other)
+        self.assertEqual(msg(app, 'keyWindow'), win)
+        self.assertFalse(msg(layer, 'wantsExtendedDynamicRangeContent'))
+        kit._return_doubles = lambda *values: values
+        kit._doubles = lambda n: (10., 20., 960., 540.)
+        msg(layer, 'setFrame:')
+        self.assertEqual(msg(layer, 'position'), (490., 290.))
+        self.assertEqual(msg(layer, 'bounds'), (0., 0., 960., 540.))
+        kit._doubles = lambda n: (0., 1.)
+        msg(layer, 'setAnchorPoint:')
+        self.assertEqual(msg(layer, 'frame'), (490., -250., 960., 540.))
+        self.assertEqual(msg(layer, 'drawableSize'), (0., 0.))
+
     def test_ordered_windows_snapshot_survives_closing_and_changing_keys(self):
         from appkit import AppKit
         vm = self.vm
@@ -1918,6 +2047,7 @@ class GraphicsTests(unittest.TestCase):
             if p:
                 vm.objects[p][2] += delta
                 if not vm.objects[p][2]:
+                    self.pipe.release(p)
                     for child in vm.objc.owned_arrays.pop(p, ()):
                         ref(child, -1)
                     del vm.objects[p]
@@ -2004,6 +2134,40 @@ class GraphicsTests(unittest.TestCase):
         self.assertEqual(pipe._graphics(state)[0].layouts[0][0], 28)
         self.assertEqual(pipe.unused_layouts, 1)
 
+    def test_vertex_copy_owns_sparse_attributes_independently(self):
+        from pipeline_abi import VERTEX
+        m = self.pipe.send
+        for kind in (VERTEX, 'MTLStageInputOutputDescriptor'):
+            for op in ('copy', 'copyWithZone:'):
+                desc = self.make(kind, None)
+                m(desc, 'init', ())
+                items = m(desc, 'layouts', ())
+                layout = m(items, 'objectAtIndexedSubscript:', (25,))
+                m(layout, 'setStride:', (32,))
+                attrs = m(desc, 'attributes', ())
+                attr = m(attrs, 'objectAtIndexedSubscript:', (6,))
+                m(attr, 'setBufferIndex:', (25,))
+                clone = m(desc, op, (0,))
+                array = m(clone, 'layouts', ())
+                self.assertNotEqual(items, array)
+                cloned = m(array, 'objectAtIndexedSubscript:', (25,))
+                self.assertNotEqual(layout, cloned)
+                self.assertEqual(m(cloned, 'stride', ()), 32)
+                m(cloned, 'setStride:', (4,))
+                self.assertEqual(m(layout, 'stride', ()), 32)
+                copied = m(m(clone, 'attributes', ()), 'objectAtIndexedSubscript:', (6,))
+                self.assertEqual(m(copied, 'bufferIndex', ()), 25)
+                self.vm.ref(array, 1)
+                self.vm.ref(clone, -1)
+                self.assertNotIn(copied, self.vm.objects)
+                self.assertEqual(m(cloned, 'stride', ()), 4)
+                self.vm.ref(array, -1)
+                self.assertNotIn(cloned, self.vm.objects)
+                self.vm.ref(desc, -1)
+                self.assertNotIn(attr, self.vm.objects)
+                self.assertNotIn(layout, self.vm.objects)
+                self.assertFalse(self.pipe._arrays)
+
     def test_pipeline_reset_and_vertex_descriptor(self):
         from pipeline_abi import PIPELINE
         m = self.pipe.send
@@ -2017,6 +2181,16 @@ class GraphicsTests(unittest.TestCase):
         m(desc, 'reset', ())
         self.assertEqual(m(color, 'pixelFormat', ()), 0)
         self.assertNotEqual(m(desc, 'vertexDescriptor', ()), vertex)
+
+    def test_ten_bit_preview_converts_all_codes_and_alpha(self):
+        words = [x | (512 << 10) | ((1023-x) << 20) | ((x % 4) << 30) for x in range(1024)]
+        raw = struct.pack('<1024I', *words)
+        for pixel in (90, 94):
+            data = self.enc._packed_preview(raw, pixel)
+            for x in range(1024):
+                rgb = round(x*255/1023), 128, round((1023-x)*255/1023)
+                color = rgb[::-1] if pixel == 90 else rgb
+                self.assertEqual(data[4*x:4*x+4], bytes((*color, 85*(x % 4))))
 
     def test_fp16_preview_preserves_alpha_and_swaps_channels(self):
         raw = struct.pack('<8e', 1., .5, 0., 1., 2., -1., float('nan'), .5)

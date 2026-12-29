@@ -392,10 +392,6 @@ class Darwin:
                 self.ref(ob[1]['context'],-1)
             if kind=='CFURLEnumerator':
                 self.ref(ob[1][0],-1)
-            if kind=='NSMenu' and ob[1]:
-                self.kit.detach_items(p, ob[1].get('items', []))
-            if kind=='NSMenuItem' and ob[1]:
-                self.ref(ob[1].get('submenu',0),-1)
             if kind=='NSCursor' and ob[1]:
                 self.ref(ob[1].get('image',0),-1)
             if kind=='NSImage':
@@ -441,6 +437,8 @@ class Darwin:
         if obj is None or (obj[0]!=typ and (obj[0],typ) not in (
                 ('NSMutableArray','NSArray'), ('NSMutableDictionary','NSDictionary'),
                 ('MTLIntersectionFunctionDescriptor','MTLFunctionDescriptor'))):
+            if obj and typ in ('NSMenu', 'NSMenuItem') and self.objc and self.objc.inherits(obj[0], typ):
+                return obj[1]
             raise ValueError('wrong receiver, expected '+typ)
         return obj[1]
     def message(self,p,selector,a,b,c=0):
@@ -622,7 +620,7 @@ class Darwin:
             raise NotImplementedError('unresolved '+self.unresolved[p])
         kind=self.objects.get(p,(None,))[0]
         direct=(not super_call and kind in ENCODER_RECEIVERS and self.encoder
-                and op not in ('label','setLabel:', 'blitCommandEncoder'))
+                and op not in ('label','setLabel:', 'blitCommandEncoder', 'blitCommandEncoderWithDescriptor:'))
         blit=(not super_call and kind == 'MTLBlitCommandEncoder' and self.metal_abi
               and op not in ('label','setLabel:'))
         texture=(not super_call and kind == 'MTLTexture' and self.metal_abi and op in TEXTURE_QUERIES)

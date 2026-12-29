@@ -736,8 +736,29 @@ pub unsafe extern "C" fn rm_texture_requirements_with_samples(
     h: H, pixel: u32, width: u32, height: u32, usage: u32, storage: u32, levels: u32, layers: u32,
     kind: u32, samples: u32, out: *mut [u64; 2],
 ) -> bool {
+    rm_texture_requirements_with_depth(h, pixel, width, height, usage, storage, levels, layers, kind, samples, 1, out)
+}
+
+fn with_depth(mut desc: rt::TextureDescriptor, kind: u32, layers: u32, depth: u32) -> Result<rt::TextureDescriptor> {
+    if kind == 7 {
+        if layers != 1 || !(1..=2048).contains(&depth) {
+            return Err("invalid or unsupported volume texture".into());
+        }
+    } else if depth != 1 {
+        return Err("non-volume texture requires depth one".into());
+    }
+    desc.depth = depth;
+    Ok(desc)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rm_texture_requirements_with_depth(
+    h: H, pixel: u32, width: u32, height: u32, usage: u32, storage: u32, levels: u32, layers: u32,
+    kind: u32, samples: u32, depth: u32, out: *mut [u64; 2],
+) -> bool {
     ffi(false, || {
         let desc = texture_desc(pixel, width, height, usage, storage, levels, layers, kind, samples)?;
+        let desc = with_depth(desc, kind, layers, depth)?;
         let req = get(h)?.ctx.dev.heap_texture_size_and_align(&desc).map_err(describe)?;
         *out.as_mut().ok_or("missing size and alignment")? = [req.size, req.align];
         Ok(true)
@@ -770,18 +791,15 @@ unsafe fn make_heap(h: H, len: u64, class: MemoryClass) -> *mut Handle {
         Ok(pack(&h.ctx, Object::Heap(block, len, shared)))
     })
 }
-fn heap_range(h: &Handle, texture: bool) -> Result<(&rt::Block, rt::HeapRange)> {
+fn heap_range(h: &Handle) -> Result<(&rt::Block, rt::HeapRange, u32)> {
     let Object::Heap(block, len, shared) = &h.obj else { return Err("expected heap".into()) };
-    if texture && *shared {
-        return Err("texture requires private heap".into());
-    }
-    Ok((block, rt::HeapRange { block: block.id, offset: 0, len: *len }))
+    Ok((block, rt::HeapRange { block: block.id, offset: 0, len: *len }, if *shared { 0 } else { 2 }))
 }
 #[no_mangle]
 pub unsafe extern "C" fn rm_heap_buffer(h: H, offset: u64, len: u64) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
-        let (block, range) = heap_range(h, false)?;
+        let (block, range, _) = heap_range(h)?;
         let b = h.ctx.dev.new_heap_buffer(range, offset, len).map_err(describe)?;
         Ok(pack(&h.ctx, Object::Buffer(b, block.clone())))
     })
@@ -812,10 +830,18 @@ pub unsafe extern "C" fn rm_heap_texture_with_samples(
     h: H, offset: u64, pixel: u32, width: u32, height: u32, usage: u32, levels: u32, layers: u32,
     kind: u32, samples: u32,
 ) -> *mut Handle {
+    rm_heap_texture_with_depth(h, offset, pixel, width, height, usage, levels, layers, kind, samples, 1)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_heap_texture_with_depth(
+    h: H, offset: u64, pixel: u32, width: u32, height: u32, usage: u32, levels: u32, layers: u32,
+    kind: u32, samples: u32, depth: u32,
+) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
-        let (block, range) = heap_range(h, true)?;
-        let desc = texture_desc(pixel, width, height, usage, 2, levels, layers, kind, samples)?;
+        let (block, range, storage) = heap_range(h)?;
+        let desc = texture_desc(pixel, width, height, usage, storage, levels, layers, kind, samples)?;
+        let desc = with_depth(desc, kind, layers, depth)?;
         let lease = texture_lease(&h.ctx, desc.pixel_format, desc.usage)?;
         let index = lease.as_ref().map(|l| l.ids[0]);
         let t = h.ctx.dev.new_heap_texture(&desc, index, range, offset).map_err(describe)?;
@@ -866,15 +892,8 @@ pub unsafe extern "C" fn rm_texture_swizzle(
 ) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
-        let mut desc = texture_desc(pixel, width, height, usage, storage, levels, layers, kind, samples)?;
-        if kind == 7 {
-            if layers != 1 || !(1..=2048).contains(&depth) {
-                return Err("invalid or unsupported volume texture".into());
-            }
-        } else if depth != 1 {
-            return Err("non-volume texture requires depth one".into());
-        }
-        desc.depth = depth;
+        let desc = texture_desc(pixel, width, height, usage, storage, levels, layers, kind, samples)?;
+        let mut desc = with_depth(desc, kind, layers, depth)?;
         desc.swizzle = swizzle_channels(packed)?;
         let lease = texture_lease(&h.ctx, desc.pixel_format, desc.usage)?;
         let index = lease.as_ref().map(|l| l.ids[0]);
@@ -895,17 +914,33 @@ pub unsafe extern "C" fn rm_linear_texture_alignment(h: H, pixel: u32) -> u64 {
     })
 }
 #[no_mangle]
+pub unsafe extern "C" fn rm_texel_buffer_alignment(h: H, pixel: u32) -> u64 {
+    ffi(0, || {
+        get(h)?.ctx.dev.minimum_texture_buffer_alignment(pixel.try_into().map_err(describe)?)
+            .map_err(describe)
+    })
+}
+#[no_mangle]
 pub unsafe extern "C" fn rm_buffer_texture(
     h: H, pixel: u32, width: u32, height: u32, usage: u32, offset: u64, pitch: u64,
+) -> *mut Handle {
+    rm_buffer_texture_typed(h, pixel, width, height, usage, offset, pitch, 2)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rm_buffer_texture_typed(
+    h: H, pixel: u32, width: u32, height: u32, usage: u32, offset: u64, pitch: u64, kind: u32,
 ) -> *mut Handle {
     ffi(ptr::null_mut(), || {
         let h = get(h)?;
         let Object::Buffer(buffer, block) = &h.obj else {
-            return Err("a linear 2D texture requires a buffer".into());
+            return Err("expected texture backing buffer".into());
         };
+        if !matches!(kind, 2 | 9) || (kind == 9 && height != 1) {
+            return Err("invalid buffer-backed texture type or height".into());
+        }
         // The runtime derives the storage class from the actual buffer and
         // handles linear images or an ordered copy when the pitch differs.
-        let desc = texture_desc(pixel, width, height, usage, 0, 1, 1, 2, 1)?;
+        let desc = texture_desc(pixel, width, height, usage, 0, 1, 1, kind, 1)?;
         let lease = texture_lease(&h.ctx, desc.pixel_format, desc.usage)?;
         let index = lease.as_ref().map(|l| l.ids[0]);
         let t = buffer.new_texture(&desc, index, offset, pitch).map_err(describe)?;

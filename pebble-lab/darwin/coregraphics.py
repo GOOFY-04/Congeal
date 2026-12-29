@@ -33,6 +33,7 @@ class CoreGraphics:
                            'CGMainDisplayID', 'CGRequestScreenCaptureAccess', 'CGPreflightScreenCaptureAccess',
                            'CGImageSourceCreateWithData', 'CGImageSourceCreateImageAtIndex',
                            'CGImageGetWidth', 'CGImageGetHeight', 'CGColorSpaceCreateDeviceRGB',
+                           'CGColorCreate', 'CGColorRetain', 'CGColorRelease',
                            'CGColorSpaceCreateWithName', 'CGColorSpaceRelease', 'CGColorSpaceRetain',
                            'CGBitmapContextCreate', 'CGContextSetInterpolationQuality', DRAW))
     def __init__(self, vm):
@@ -194,6 +195,20 @@ class CoreGraphics:
             return vm.obj('CGImage', (w, h, pixels))
         if name in ('CGImageGetWidth', 'CGImageGetHeight'):
             return vm.handle(a, 'CGImage')[int(name.endswith('Height'))]
+        if name == 'CGColorCreate':
+            import math
+            space = vm.handle(a, 'CGColorSpace')
+            require(space in ('DeviceRGB', 'kCGColorSpaceSRGB', 'kCGColorSpaceExtendedSRGB'),
+                    'only RGB color spaces are supported')
+            rgba = struct.unpack('<4d', vm.uc.mem_read(b, 32))
+            require(all(map(math.isfinite, rgba)), 'invalid RGB color')
+            return vm.obj('NSColor', rgba)
+        if name in ('CGColorRetain', 'CGColorRelease'):
+            if not a:
+                return 0
+            vm.handle(a, 'NSColor')
+            vm.ref(a, 1 if name == 'CGColorRetain' else -1)
+            return a if name == 'CGColorRetain' else 0
         if name == 'CGColorSpaceCreateWithName':
             space = vm.handle(a, 'NSString')
             return vm.obj('CGColorSpace', space) if space in ('kCGColorSpaceSRGB', 'kCGColorSpaceExtendedSRGB') else 0

@@ -34,7 +34,7 @@ METHODS = {
         newBufferWithLength:options: newBufferWithBytes:length:options:
         newBufferWithBytesNoCopy:length:options:deallocator: newTextureWithDescriptor:
         heapTextureSizeAndAlignWithDescriptor: heapBufferSizeAndAlignWithLength:options:
-        minimumLinearTextureAlignmentForPixelFormat:
+        minimumLinearTextureAlignmentForPixelFormat: minimumTextureBufferAlignmentForPixelFormat:
         newIndirectCommandBufferWithDescriptor:maxCommandCount:options:
         newComputePipelineStateWithFunction:error:
         newComputePipelineStateWithDescriptor:options:reflection:error:
@@ -147,6 +147,8 @@ for descriptor, field in ARRAYS:
     METHODS[descriptor].add(field)
     METHODS.setdefault(ARRAYS[descriptor, field][0] + 'Array', set()).add('objectAtIndexedSubscript:')
 METHODS[PIPELINE].update(('sampleCount', 'setSampleCount:'))
+for descriptor in ('MTLVertexDescriptor', 'MTLStageInputOutputDescriptor'):
+    METHODS[descriptor].update(('copy', 'copyWithZone:'))
 
 
 def supports(vm, kind, value, name):

@@ -145,6 +145,7 @@ class EncoderABI:
         self.frame = None
         self.last_view = 0
         self.presented = 0
+        self.unwritten_drawables = 0
         self.last_present_times = {}
         self.submissions=0
         self.vulkan_submissions=0
@@ -327,7 +328,7 @@ class EncoderABI:
         if (op == 'multisampleColorTexture' and (samples == 1 or not pixel)
                 or op == 'depthStencilTexture' and not depth_format):
             return 0
-        require(pixel in (80, 81, 115), 'drawable requires BGRA8 or RGBA16Float')
+        require(pixel in (80, 81, 90, 94, 115), 'unsupported drawable format')
         require(depth_format in (0, 250, 252, 260), 'unsupported view depth/stencil format')
         key = info['device'], width, height, pixel, samples, depth_format, bool(info.get('framebufferOnly', 1))
         current = self.drawables.get(view)
@@ -1484,6 +1485,7 @@ class EncoderABI:
         queue = self.queues.queues.get(state.get('commandQueue'))
         for current in self.drawables.values():
             if current['texture'] in state['targets']:
+                current.pop('fresh', None)
                 current['writer'] = queue if not state.get('displayed') else None
 
     def _present(self,drawable,state):
@@ -1504,6 +1506,7 @@ class EncoderABI:
                 and not state.get('displayed'), 'drawable is not a completed target')
         if current and current['texture'] == target:
             current.pop('writer', None)
+            current.pop('fresh', None)
         deferred = self.overlap_present or self.readback_executor is not None
         queue = self.queues.queues.get(state.get('commandQueue')) if deferred else None
         if queue is not None and (not queue.handle or queue.limit < 2):
@@ -1576,6 +1579,17 @@ class EncoderABI:
         rgb[:] = np.where(rgb <= 0.0031308, 12.92*rgb, 1.055*rgb**(1./2.4)-0.055)
         return np.rint(values*255).astype(np.uint8)[:, [2, 1, 0, 3]].tobytes()
 
+    @staticmethod
+    def _packed_preview(raw, pixel):
+        # Match the UNORM-to-UNORM swapchain blit, including two-bit alpha.
+        import numpy as np
+        words = np.frombuffer(raw, dtype='<u4')
+        out = np.empty((len(words), 4), dtype=np.uint8)
+        for i, shift in enumerate((20, 10, 0) if pixel == 90 else (0, 10, 20)):
+            out[:, i] = (((words >> shift) & 1023) * 255 + 511) // 1023
+        out[:, 3] = (words >> 30) * 85
+        return out.tobytes()
+
     def _publish_present(self, frame, view, raw):
         vm = self.vm
         if frame.get('readback', True):
@@ -1583,6 +1597,10 @@ class EncoderABI:
                 require(len(raw) == frame['width'] * frame['height'] * 8, 'incomplete RGBA16Float drawable')
                 raw = self._sdr_preview(raw)
                 frame['previewFormat'] = 'BGRA8-sRGB'
+            elif frame.get('pixelFormat') in (90, 94):
+                require(len(raw) == frame['width'] * frame['height'] * 4, 'incomplete packed drawable')
+                raw = self._packed_preview(raw, frame['pixelFormat'])
+                frame['previewFormat'] = 'BGRA8'
             require(vm.metal_abi.blit_status == 4 and len(raw) == frame['width'] * frame['height'] * 4,
                     'incomplete drawable')
             frame['blitStatus'] = 4
@@ -1638,7 +1656,11 @@ class EncoderABI:
                 return reply
         if kind=='CAMetalLayer' and op=='nextDrawable':
             if 'drawableSize' not in value:return 0
-            return self._current(p,dict(value,colorPixelFormat=value.get('pixelFormat',80)),'currentDrawable')
+            previous = self.drawables.get(p)
+            ptr = self._current(p, dict(value, colorPixelFormat=value.get('pixelFormat', 80)), 'currentDrawable')
+            if ptr and self.drawables[p] is not previous:
+                self.drawables[p]['fresh'] = True
+            return ptr
         if (op in ('currentDrawable', 'currentRenderPassDescriptor', 'multisampleColorTexture',
                    'depthStencilTexture', 'releaseDrawables') and self.vm.objc.inherits(kind, 'MTKView')):
             if op == 'releaseDrawables':
@@ -1650,7 +1672,22 @@ class EncoderABI:
             return value['texture']
         if kind==DRAWABLE and op=='present' and self.vm.callbacks.metal_stack:
             _,cmd,_=self.vm.callbacks.metal_stack[-1]
-            return self._present(p,self.vm.handle(cmd,CMD))
+            state = self.vm.handle(cmd, CMD)
+            current = self.drawables.get(value.get('view'))
+            # A window may acquire a drawable and release it by presenting
+            # from an empty callback before its first write. Reading
+            # the texture handle alone produces no pixels. Never expose
+            # uninitialized memory or count this as a rendered frame.
+            if (current and current['drawable'] == p and current.get('fresh')
+                    and not self.vm.handle(value['texture'], 'MTLTexture').get('_cpuWritten')
+                    and current['texture'] == value['texture'] and not current.get('writer')
+                    and state['status'] == 4 and not state['targets'] and not len(state['records'])
+                    and not state.get('displayed') and self.queues.queues.get(state['commandQueue'])):
+                state['displayed'] = True
+                self.unwritten_drawables += 1
+                self._discard(value['view'])
+                return 0
+            return self._present(p, state)
         if kind == 'MTLCommandQueue':
             if op == 'device':
                 return value
@@ -1789,7 +1826,7 @@ class EncoderABI:
             if op in ('computeCommandEncoder', 'computeCommandEncoderWithDispatchType:',
                       'computeCommandEncoderWithDescriptor:'):
                 require(not value['status'] and not value['encoder'], 'active command encoder')
-                if op == 'computeCommandEncoderWithDescriptor:':
+                if op == 'computeCommandEncoderWithDescriptor:' and args[0]:
                     desc = self.vm.handle(args[0], 'MTLComputePassDescriptor')
                     require(desc is not None, 'uninitialized compute pass descriptor')
                     mode = desc['dispatchType']

@@ -471,7 +471,10 @@ class ObjCRegistry:
                                 'framebufferOnly', 'setFramebufferOnly:', 'drawableSize', 'setDrawableSize:',
                                 'displaySyncEnabled', 'setDisplaySyncEnabled:', 'presentsWithTransaction',
                                 'setPresentsWithTransaction:', 'nextDrawable', 'setMaximumDrawableCount:',
-                                'setOpaque:', 'setFrame:', 'setContentsScale:'))
+                                'setOpaque:', 'setFrame:', 'frame', 'setContentsScale:', 'contentsScale',
+                                'wantsExtendedDynamicRangeContent', 'setWantsExtendedDynamicRangeContent:',
+                                'allowsNextDrawableTimeout', 'setAllowsNextDrawableTimeout:', 'maximumDrawableCount',
+                                'setBounds:', 'bounds', 'setAnchorPoint:', 'anchorPoint', 'position', 'setPosition:'))
         if kind == 'CAMetalDrawable':
             return int(name in ('texture', 'present'))
         if kind == 'Class' and value == 'MTLSharedEventListener':
@@ -593,6 +596,10 @@ class ObjCRegistry:
         kind, values, _ = obj
         hierarchy = {r.name for r in self.hierarchy(self.cls(kind))} | {kind}
         keys = ()
+        if 'NSMenu' in hierarchy:
+            self.vm.kit.detach_items(receiver, values.pop('items', []))
+        if 'NSMenuItem' in hierarchy:
+            keys = ('submenu',)
         if 'NSView' in hierarchy:
             for area in values.pop('trackingAreas', ()):
                 self.vm.ref(area, -1)

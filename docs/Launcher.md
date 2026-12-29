@@ -9,7 +9,7 @@ For a windowed interface, see the [desktop launcher](Desktop.md). Its worker use
 Install a Vulkan driver, 64-bit Python 3.12, MinGW-w64 GCC, Git and the Rust GNU toolchain. Runtime MSL compilation uses [Apple Metal Developer Tools for Windows](https://developer.apple.com/metal/tools/). The validation machine used version 1.2. Set `RM_METAL_BIN` to the compiler directory if installed in a different location.
 
 ```powershell
-python.exe -m pip install --target pebble-lab/build/deps unicorn==2.1.4 Pillow
+python.exe -m pip install --target pebble-lab/build/deps unicorn==2.1.4 Pillow numpy
 rustup toolchain install stable-x86_64-pc-windows-gnu
 cargo +stable-x86_64-pc-windows-gnu build --release --locked
 .\congeal.cmd devices

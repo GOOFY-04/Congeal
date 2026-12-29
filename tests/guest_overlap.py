@@ -236,6 +236,33 @@ class Scheduled(unittest.TestCase):
             self.assertAlmostEqual(sleep.call_args[0][0], 0.015)
         self.assertEqual(enc.last_present_times, {80: 20.01, 81: 100})
 
+    def test_unwritten_layer_recycles_without_fabricating_a_frame(self):
+        vm, state, log = prepared(True)
+        enc = vm.encoder
+        state.update(targets=set(), status=4, records=[], draws=[], scheduled=[], completed=[])
+        vm.objects[201] = ['MTLTexture', {}, 1]
+        vm.objects[202] = ['CAMetalDrawable', dict(texture=201, view=80), 2]
+        vm.callbacks.metal_stack.append((0, COMMAND, 0))
+        enc.drawables[80] = dict(texture=201, drawable=202, fresh=True)
+        self.assertEqual(enc.send(202, 'texture', ()), 201)
+        self.assertEqual(enc.send(202, 'present', ()), 0)
+        self.assertTrue(state['displayed'])
+        self.assertEqual(enc.unwritten_drawables, 1)
+        self.assertNotIn(80, enc.drawables)
+        self.assertEqual(enc.presented, 0)
+        self.assertIsNone(enc.frame)
+        with self.assertRaisesRegex(ValueError, 'completed target'):
+            enc.send(202, 'present', ())
+        state.pop('displayed')
+        enc.drawables[80] = dict(texture=201, drawable=202, fresh=False)
+        with self.assertRaisesRegex(ValueError, 'completed target'):
+            enc.send(202, 'present', ())
+        enc.drawables[80]['fresh'] = True
+        vm.objects[201][1]['_cpuWritten'] = True
+        with self.assertRaisesRegex(ValueError, 'completed target'):
+            enc.send(202, 'present', ())
+        self.assertEqual(enc.unwritten_drawables, 1)
+
     def test_later_empty_handler_consumes_only_a_live_completed_writer(self):
         vm, state, log = prepared(True)
         enc = vm.encoder

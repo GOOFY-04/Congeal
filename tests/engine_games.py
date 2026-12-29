@@ -74,25 +74,36 @@ def verify_il2cpp(opts, report, log):
 
 
 def verify_ue(opts, report):
-    p, = report['processes']
-    check(p['architecture'] == 'arm64' and p['arm64Sha256'] == DIRECTORS[1]
-          and report['backend'] == 'Vulkan' and not report['guestNetwork']
-          and report['backendSha256'] == arm.digest(opts.backend)
-          and report['engineSha256'] == arm.digest(opts.engine/'unicorn.dll')
-          and p['enteredMain'] and p['initialized'] == p['initializers']+p['libraryInitializers'] == 12706
+    p = arm.process(opts, report, *DIRECTORS[1:])
+    check(report['experimentalFamily'] == 'Apple7' and p['initialized'] == 12706
           and p['sparseReservedBytes'] >= 77 << 30 and p['guestThreads'] > 1,
           'failed before game thread')
     stage = 'game-thread'
+    if p['deviceRequests'] and p.get('metalHeapCreates', 0) and p['peakMetalHeapBytes']:
+        stage = 'metal-heaps'
+    if p['submissions'] and p['gpuTimedBatches'] and p['gpuNanoseconds'] > 0:
+        stage = 'gpu-submissions'
+    if stage == 'gpu-submissions' and p['dataLibraries']:
+        stage = 'gpu-libraries'
+    if p.get('renderPipelines') and stage == 'gpu-libraries':
+        stage = 'gpu-pipelines'
+    if p['draws'] and stage in ('gpu-submissions', 'gpu-libraries', 'gpu-pipelines'):
+        stage = 'gpu-draws'
     if p['presents'] >= 3 and p['draws'] and p['gpuNanoseconds'] and not p['pipelineFailures']:
-        arm.process(opts, report, *DIRECTORS[1:])
         check(report['status'] == 'frame-limit', 'unexpected guest stop')
-        frame = arm.frame(opts, p['capturedFrames'][0])
+        record, = p['capturedFrames']
+        check(record['present'] == 3, 'unexpected UE capture')
+        frame = arm.frame(opts, record)
+        check(frame.size == (960, 540), 'unexpected UE dimensions')
         check(frame.convert('L').getextrema()[1] - frame.convert('L').getextrema()[0] > 16,
               'empty UE drawable')
         stage = 'first-frames'
-    return dict(stage=stage, status=report['status'], **{k:p[k] for k in (
+    return dict(stage=stage, status=report['status'], unwrittenDrawables=p.get('unwrittenDrawables', 0),
+                renderPipelines=p.get('renderPipelines', 0), **{k:p.get(k, 0) for k in (
         'initialized', 'presents', 'draws', 'submissions', 'mslRequests', 'sparseReservedBytes',
-        'sparseCommittedBytes', 'guestThreads')})
+        'sparseCommittedBytes', 'guestThreads', 'gpuNanoseconds', 'gpuTimedBatches',
+        'metalHeapCreates', 'sharedMetalHeapCreates', 'peakMetalHeapBytes', 'pipelineFailures',
+        'dataLibraries')})
 
 
 def main():
@@ -124,8 +135,8 @@ def main():
     else:
         summary = verify_ue(opts, report)
     print(json.dumps(summary, sort_keys=True))
-    if summary['stage'] == 'game-thread':
-        print('INCOMPLETE UE5 reached the game thread. No validated rendered scene.')
+    if opts.test == 'ue5' and summary['stage'] != 'first-frames':
+        print('INCOMPLETE UE5 reached %s. No validated rendered scene.' % summary['stage'])
         return 2
     print('PASS', summary['stage'])
     return 0

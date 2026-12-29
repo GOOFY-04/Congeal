@@ -29,6 +29,10 @@ def test(dll, gpu, *, hidden=False):
         stack.callback(metal.destroy, tex8)
         half = check(lib.rm_texture(device, 115, w, h, 5, 2, 1))
         stack.callback(metal.destroy, half)
+        textures = {80: tex8, 115: half}
+        for fmt in (90, 94):
+            textures[fmt] = check(lib.rm_texture(device, fmt, w, h, 5, 2, 1))
+            stack.callback(metal.destroy, textures[fmt])
         stack.callback(abi._release_readback)
         queue = check(lib.rm_object(device, 1, 16))
         stack.callback(metal.destroy, queue)
@@ -40,7 +44,9 @@ def test(dll, gpu, *, hidden=False):
             # Alternate format and extent changes. Test the half-float
             # conversion at native size before the first resize.
             pixel = 115 if 7 <= i < 32 or 48 <= i < 56 else 80
-            tex = half if pixel == 115 else tex8
+            if 32 <= i < 48:
+                pixel = 90 if i < 40 else 94
+            tex = textures[pixel]
             desc['pixelFormat'] = pixel
             abi.textures[2] = tex
             window.poll()
@@ -68,6 +74,10 @@ def test(dll, gpu, *, hidden=False):
                     raw, _ = abi.finish_download()
                     expected = (struct.pack('<4e', *rgb, 1) if pixel == 115 else
                                 bytes(v*255 for v in (*rgb[::-1], 1)))
+                    if pixel in (90, 94):
+                        channels = rgb if pixel == 90 else rgb[::-1]
+                        packed = sum((c*1023) << (10*j) for j,c in enumerate(channels))
+                        expected = struct.pack('<I', packed | (3 << 30))
                     if raw != expected * (w*h):
                         raise ValueError('drawable changed after present')
                 check(lib.rm_wait(cmd, False))

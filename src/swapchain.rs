@@ -332,6 +332,11 @@ impl Presenter {
 fn display_format(source: vk::Format) -> vk::Format {
     match source {
         vk::Format::R16G16B16A16_SFLOAT => vk::Format::B8G8R8A8_SRGB,
+        // Packed UNORM carries display values. Convert channel widths and
+        // ordering in the GPU blit without applying a second gamma curve.
+        vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32 => {
+            vk::Format::B8G8R8A8_UNORM
+        }
         other => other,
     }
 }
@@ -563,11 +568,40 @@ mod tests {
             assert!(display_format(format) == format);
         }
         assert!(display_format(F::R16G16B16A16_SFLOAT) == F::B8G8R8A8_SRGB);
+        for format in [F::A2B10G10R10_UNORM_PACK32, F::A2R10G10B10_UNORM_PACK32] {
+            assert!(display_format(format) == F::B8G8R8A8_UNORM);
+        }
     }
 
     #[test]
     #[ignore = "requires a local Vulkan device with linear filtering on RGBA16Float"]
     fn transfer_half_to_srgb() {
+        let floats = [
+            0x3800u16, 0x3400, 0x3000, 0x3800, 0xbc00, 0x4000, 0x3c00, 0x3c00,
+        ];
+        let data = floats
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        check_transfer(115, 81, data, [99, 137, 188, 128, 255, 255, 0, 255]);
+    }
+
+    #[test]
+    #[ignore = "requires a local Vulkan device with packed UNORM filtering"]
+    fn transfer_ten_to_eight() {
+        let words = [
+            1023u32 | (512 << 10) | (1 << 30),
+            (1023 << 20) | (256 << 10) | (2 << 30),
+        ];
+        let data = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        check_transfer(90, 80, data.clone(), [0, 128, 255, 85, 255, 64, 0, 170]);
+        check_transfer(94, 80, data, [255, 128, 0, 85, 0, 64, 255, 170]);
+    }
+
+    fn check_transfer(src_fmt: u32, dst_fmt: u32, mut data: Vec<u8>, expected: [u8; 8]) {
         // Use the exact presentation commands with a readable surrogate
         // destination. This catches a raw copy, a missing sRGB encode,
         // swapped channels, alpha conversion and damage to the source.
@@ -580,8 +614,8 @@ mod tests {
                 assert!(!p.is_null());
                 Box::from_raw(p)
             };
-            let src = tex(115);
-            let dst = tex(81);
+            let src = tex(src_fmt);
+            let dst = tex(dst_fmt);
             let source = |h: &crate::objects::Handle| {
                 let Object::Texture(t, _) = &h.obj else {
                     panic!()
@@ -591,19 +625,16 @@ mod tests {
             let (from, home, format) = source(&src);
             let (to, final_layout, target) = source(&dst);
             assert!(target == display_format(format));
-            let mut floats = [
-                0x3800u16, 0x3400, 0x3000, 0x3800, 0xbc00, 0x4000, 0x3c00, 0x3c00,
-            ];
-            let original = floats;
+            let original = data.clone();
             let region = |h: &crate::objects::Handle, write, ptr, bytes: usize| {
                 assert!(rm_region(h, write, 0, 0, 0, 2, 1, bytes as u64, ptr, bytes));
             };
-            region(&src, true, floats.as_mut_ptr().cast(), 16);
+            region(&src, true, data.as_mut_ptr(), data.len());
             // replace_region queues an upload. Flush both image initializations
             // before submitting a raw transfer outside the runtime scheduler.
-            floats.fill(0);
-            region(&src, false, floats.as_mut_ptr().cast(), 16);
-            assert_eq!(floats, original);
+            data.fill(0);
+            region(&src, false, data.as_mut_ptr(), data.len());
+            assert_eq!(data, original);
             let raw = device.ctx.dev.raw();
             let dev = raw.device;
             let info =
@@ -643,15 +674,15 @@ mod tests {
 
             let mut pixel = [0u8; 8];
             region(&dst, false, pixel.as_mut_ptr(), 8);
-            for (value, expected) in pixel.iter().zip([99, 137, 188, 128, 255, 255, 0, 255]) {
+            for (value, expected) in pixel.iter().zip(expected) {
                 assert!(
                     value.abs_diff(expected) <= 1,
                     "unexpected BGRA pixels {pixel:?}"
                 );
             }
-            floats.fill(0);
-            region(&src, false, floats.as_mut_ptr().cast(), 16);
-            assert_eq!(floats, original);
+            data.fill(0);
+            region(&src, false, data.as_mut_ptr(), data.len());
+            assert_eq!(data, original);
         }
     }
 }

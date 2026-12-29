@@ -183,6 +183,13 @@ class AppKit:
                     'NSURLVolumeURLKey', 'NSURLContentModificationDateKey'):
             string_globals['_' + key] = key
         imports = set(getattr(getattr(vm, 'image', None), 'binds', {}).values())
+        # CMTime constants are inline structures, not pointer-valued objects.
+        for name, scale, flags in (('Zero', 1, 1), ('Invalid', 0, 0),
+                                   ('PositiveInfinity', 0, 5), ('NegativeInfinity', 0, 9),
+                                   ('Indefinite', 0, 17)):
+            symbol = '_kCMTime' + name
+            if symbol in imports and symbol not in self.stubs:
+                self.stubs[symbol] = vm.bytes(struct.pack('<qiIq', 0, scale, flags, 0))
         for symbol in ('_NSZeroRect', '_CGRectZero', '_CGSizeZero', '_CGPointZero',
                        '_NSZeroPoint', '_NSZeroSize'):
             if symbol in imports and symbol not in self.stubs:
@@ -228,7 +235,10 @@ class AppKit:
             value = dict(timers={})
         elif kind == 'CAMetalLayer':
             value = dict(device=0, pixelFormat=80, drawableSize=(0., 0.), framebufferOnly=1,
-                         displaySyncEnabled=1, presentsWithTransaction=0)
+                         displaySyncEnabled=1, presentsWithTransaction=0, anchorPoint=(0.5, 0.5),
+                         wantsExtendedDynamicRangeContent=0, allowsNextDrawableTimeout=1,
+                         maximumDrawableCount=3, opaque=1, colorspace=0, EDRMetadata=0,
+                         position=(0., 0.), bounds=(0., 0., 0., 0.), contentsScale=(1.,))
         elif kind == 'AVAudioEngine':
             value = dict(running=False, attached=set())
         elif kind == 'NSWindow':
@@ -269,12 +279,12 @@ class AppKit:
         state = self.vm.objects[p][1]
         state['visible'] = visible
         if not visible:
-            state['keyWindow'] = False
+            state['keyWindow'] = state['mainWindow'] = False
             return
         if key:
             for other in order:
-                self.vm.objects[other][1]['keyWindow'] = False
-            state['keyWindow'] = True
+                self.vm.objects[other][1]['keyWindow'] = self.vm.objects[other][1]['mainWindow'] = False
+            state['keyWindow'] = state['mainWindow'] = True
         order.insert(0 if front else len(order), p)
 
     def _set_object(self, value, key, ptr, expected=None):
@@ -562,8 +572,12 @@ class AppKit:
             return v.get(op, 0)
         if op in ('isRunning', 'isActive'):
             return int(v['running' if op == 'isRunning' else 'active'])
-        if op == 'activateIgnoringOtherApps:':
-            v['active'] = True
+        if op == 'isHidden':
+            return int(v.get('hidden', False))
+        if op in ('hide:', 'unhide:', 'unhideWithoutActivation', 'activateIgnoringOtherApps:', 'activate'):
+            v['hidden'] = op == 'hide:'
+            if op != 'unhideWithoutActivation':
+                v['active'] = not v['hidden']
             return 0
         if op == 'run':
             require(not v['launchRequested'], 'duplicate application run')
@@ -692,7 +706,8 @@ class AppKit:
             for record in self.objc.hierarchy(self.objc.cls(kind)):
                 if record.is_host and record.name == 'MTKView':
                     return self._view(p, v, op, a)
-                if record.is_host and record.name in ('NSApplication','NSWindow','NSView','NSThread'):
+                if record.is_host and record.name in ('NSApplication', 'NSWindow', 'NSView', 'NSThread',
+                                                       'NSMenu', 'NSMenuItem'):
                     kind=record.name
                     break
         name = v if kind == 'Class' else kind
@@ -829,6 +844,16 @@ class AppKit:
                 self.vm.trace.append('NSAlert dismissed (headless)')
                 return (1 << 64) - 1001  # NSModalResponseAbort
         if kind == 'NSApplication':
+            if op in ('addWindowsItem:title:filename:', 'changeWindowsItem:title:filename:',
+                      'removeWindowsItem:'):
+                require(a in self.vm.objects and self.objc.inherits(self.vm.objects[a][0], 'NSWindow'),
+                        'expected a guest window')
+                state = self.vm.objects[a][1]
+                if op == 'removeWindowsItem:':
+                    state.pop('menuItem', None)
+                else:
+                    state['menuItem'] = (self.string(b) if b else '', bool(c))
+                return 0  # Keep guest menu metadata, no host menu is installed.
             if op == 'orderedWindows':
                 handles = [self.vm.ref(x, 1) for x in self.window_order
                            if x in self.vm.objects and self.vm.objects[x][1].get('visible')]
@@ -836,9 +861,9 @@ class AppKit:
             if op == 'windowWithWindowNumber:':
                 return next((w for w in self.window_order if w in self.vm.objects
                              and self.vm.objects[w][1]['windowNumber'] == a), 0)
-            if op == 'keyWindow':
+            if op in ('keyWindow', 'mainWindow'):
                 return next((ptr for ptr, (k, state, *_) in self.vm.objects.items()
-                             if isinstance(state, dict) and state.get('keyWindow') and
+                             if isinstance(state, dict) and state.get(op) and
                              k != 'Class' and self.objc.inherits(k, 'NSWindow')), 0)
             if (op=='nextEventMatchingMask:untilDate:inMode:dequeue:' and self.vm.extension
                     and (not b or self.vm.handle(b, 'NSDate') <= 0)):
@@ -1584,6 +1609,20 @@ class AppKit:
                 w, h = v['frame'][2:]
                 v['frame'] = (x, y-h if op == 'setFrameTopLeftPoint:' else y, w, h)
                 return 0
+            if op in ('setMinSize:', 'setMaxSize:', 'minSize', 'maxSize'):
+                # A guest window has no borders or non-client chrome.
+                op = {'setMinSize:': 'setContentMinSize:', 'setMaxSize:': 'setContentMaxSize:',
+                      'minSize': 'contentMinSize', 'maxSize': 'contentMaxSize'}[op]
+            if op in ('setAspectRatio:', 'setContentAspectRatio:', 'setResizeIncrements:',
+                      'setContentResizeIncrements:'):
+                size = tuple(self._doubles(2))
+                require(all(map(math.isfinite, size)) and min(size) >= 0, 'invalid window sizing')
+                v['aspectRatio' if 'AspectRatio' in op else 'resizeIncrements'] = size
+                return 0
+            if op in ('aspectRatio', 'contentAspectRatio'):
+                return self._return_doubles(*v.get('aspectRatio', (0., 0.)))
+            if op in ('resizeIncrements', 'contentResizeIncrements'):
+                return self._return_doubles(*v.get('resizeIncrements', (1., 1.)))
             if op in ('setContentMaxSize:', 'setContentMinSize:'):
                 size = tuple(self._doubles(2))
                 require(all(map(math.isfinite, size)) and min(size) >= 0, 'invalid content size limit')
@@ -1624,6 +1663,9 @@ class AppKit:
             if op in ('makeKeyAndOrderFront:','orderFront:','makeKeyWindow'):
                 self._order_window(p, True, key=op!='orderFront:')
                 if kind!=self.vm.objects[p][0] or self.vm.extension:return 0
+            if op == 'orderFrontRegardless':
+                self._order_window(p, True)
+                return 0
             if op=='orderBack:':
                 self._order_window(p, True, front=False)
                 return 0
@@ -1650,6 +1692,22 @@ class AppKit:
                 return 0  # No title bar buttons on an offscreen surface.
             if op in ('isOpaque', 'isReleasedWhenClosed', 'isRestorable'):
                 return v.get(op[2].lower()+op[3:], 1)
+            if op in ('disableSnapshotRestoration', 'enableSnapshotRestoration'):
+                v['snapshotRestoration'] = op.startswith('enable')
+                return 0
+            if op == 'isOnActiveSpace':
+                return 1  # The guest has one virtual desktop.
+            if op in ('canBecomeKeyWindow', 'canBecomeMainWindow'):
+                return int(bool(v.get('styleMask', 0) & 9))
+            if op == 'makeMainWindow':
+                for other in self.window_order:
+                    if other in self.vm.objects:
+                        self.vm.objects[other][1]['mainWindow'] = other == p
+                return 0
+            if op == 'isMainWindow':
+                return int(v.get('mainWindow', False))
+            if op == 'occlusionState':
+                return 2 if v.get('visible') and not v.get('miniaturized') else 0
             if op=='isZoomed':return int(v.get('zoomed', False))
             if op=='isMiniaturized':return int(v.get('miniaturized', False))
             if op=='isKeyWindow':return int(v.get('keyWindow',False))
@@ -1833,8 +1891,24 @@ class AppKit:
                       'setAllowsNextDrawableTimeout:', 'setWantsExtendedDynamicRangeContent:'):
                 v[op[3].lower()+op[4:-1]]=a
                 return 0
-            if op in ('setDrawableSize:','setFrame:','setContentsScale:'):
-                values = self._doubles(2 if op=='setDrawableSize:' else 4 if op=='setFrame:' else 1)
+            if op in ('setFrame:', 'setPosition:', 'setAnchorPoint:', 'setBounds:'):
+                values = tuple(self._doubles(2 if op in ('setAnchorPoint:', 'setPosition:') else 4))
+                require(all(math.isfinite(x) for x in values), 'invalid layer geometry')
+                if op == 'setFrame:':
+                    x, y, w, h = values
+                    ax, ay = v.get('anchorPoint', (0.5, 0.5))
+                    v['position'] = (x + ax*w, y + ay*h)
+                    v['bounds'] = (*v.get('bounds', (0., 0.))[:2], w, h)
+                else:
+                    v[op[3].lower()+op[4:-1]] = values
+                return 0
+            if op == 'frame':
+                x, y = v.get('position', (0., 0.))
+                ax, ay = v.get('anchorPoint', (0.5, 0.5))
+                _, _, w, h = v.get('bounds', (0., 0., 0., 0.))
+                return self._return_doubles(x - ax*w, y - ay*h, w, h)
+            if op in ('setDrawableSize:', 'setContentsScale:'):
+                values = self._doubles(2 if op == 'setDrawableSize:' else 1)
                 if op == 'setDrawableSize:':
                     require(all(math.isfinite(x) and x >= 0 for x in values), 'invalid drawable dimensions')
                 v[op[3].lower()+op[4:-1]] = values

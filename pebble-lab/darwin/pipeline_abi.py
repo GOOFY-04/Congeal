@@ -51,9 +51,11 @@ FACTORIES = {
     'functionDescriptor': 'MTLFunctionDescriptor',
     'argumentDescriptor': 'MTLArgumentDescriptor',
     'computePassDescriptor': 'MTLComputePassDescriptor',
+    'blitPassDescriptor': 'MTLBlitPassDescriptor',
 }
 DEFAULTS = {
     'MTLComputePassDescriptor': dict(dispatchType=0),
+    'MTLBlitPassDescriptor': {},
     'MTLArgumentDescriptor': dict(index=0, dataType=0, access=0, arrayLength=1, textureType=2,
                                   constantBlockAlignment=0),
     'MTLCommandBufferDescriptor': dict(retainedReferences=1, errorOptions=0),
@@ -143,6 +145,8 @@ class PipelineABI:
         self.samplers = {}
         self.unused_layouts = 0
         self._owned = {}
+        self._arrays = {}
+        self.render_creates = 0
 
     def _bind(self):
         if self.lib is not None:
@@ -224,6 +228,8 @@ class PipelineABI:
             handle = states.pop(ptr, None)
             if handle:
                 self.vm.metal.destroy(handle)
+        for child in self._arrays.pop(ptr, ()):
+            self.vm.ref(child, -1)
         for child in self._owned.pop(ptr, {}).values():
             self.vm.ref(child, -1)
 
@@ -240,27 +246,33 @@ class PipelineABI:
                 self.vm.metal.destroy(handle)
             states.clear()
         owned, self._owned = self._owned, {}
+        arrays, self._arrays = self._arrays, {}
         if getattr(self.vm, 'closing', False):
             # The final object sweep owns all remaining functions, libraries
             # and devices. Never walk back into a terminated guest's graph.
             return
+        for children in arrays.values():
+            for child in children:
+                self.vm.ref(child, -1)
         for slots in owned.values():
             for ptr in slots.values():
                 self.vm.ref(ptr, -1)
 
-    def _array(self, descriptor, kind, name):
+    def _array(self, owner, descriptor, kind, name):
         if name not in descriptor:
             element, count = ARRAYS[kind, name]
             descriptor[name] = self.vm.obj(element + 'Array',
                                            dict(element=element, count=count, entries={}))
+            self._arrays.setdefault(owner, []).append(descriptor[name])
         return descriptor[name]
 
-    def _entry(self, array, index):
+    def _entry(self, owner, array, index):
         require(index < array['count'], 'Metal descriptor index out of bounds')
         entries = array['entries']
         if index not in entries:
             kind = array['element']
             entries[index] = self.vm.obj(kind, DEFAULTS[kind].copy())
+            self._arrays.setdefault(owner, []).append(entries[index])
         return entries[index]
 
     def _entries(self, desc, name, element):
@@ -385,6 +397,7 @@ class PipelineABI:
         for key in ('device', 'vertexFunction', 'fragmentFunction', 'label'):
             self._retain(ptr, key, state[key])
         self.pipelines[ptr] = handle
+        self.render_creates += 1
         vm.trace.append('Metal render pipeline ready color=%d depth=%d blend=%d' %
                         (g.pixel, state['depthAttachmentPixelFormat'], g.blend))
         if error:
@@ -627,13 +640,13 @@ class PipelineABI:
             return value[op] if op in ('label', 'device') else NotImplemented
         if kind in (ATTR + 'Array', LAYOUT + 'Array', COLOR + 'Array', BUFFER_SLOT + 'Array'):
             if op in ('objectAtIndexedSubscript:', 'objectAtIndex:'):
-                return self._entry(value, args[0])
+                return self._entry(p, value, args[0])
             if op == 'setObject:atIndexedSubscript:':
                 child, index = args[:2]
                 element = value['element']
                 source = vm.handle(child, element) if child else DEFAULTS[element]
                 require(source is not None, 'uninitialized descriptor subscript')
-                entry = self._entry(value, index)
+                entry = self._entry(p, value, index)
                 vm.objects[entry][1] = source.copy()
                 return 0
             return NotImplemented
@@ -646,6 +659,25 @@ class PipelineABI:
         require(value is not None, 'uninitialized ' + kind)
         if kind in (ATTR, LAYOUT, COLOR, BUFFER_SLOT, 'MTLArgumentDescriptor') and op in ('copy', 'copyWithZone:'):
             return vm.obj(kind, value.copy())
+        if kind in (VERTEX, 'MTLStageInputOutputDescriptor') and op in ('copy', 'copyWithZone:'):
+            # Lazily populated descriptor arrays own their slots. Clone only
+            # populated indices and keep the two descriptor graphs disjoint.
+            data = {key: value[key] for key in DEFAULTS[kind]}
+            result = vm.obj(kind, data)
+            try:
+                for name in ('layouts', 'attributes'):
+                    if name not in value:
+                        continue
+                    element, _ = ARRAYS[kind, name]
+                    array = self._array(result, data, kind, name)
+                    target = vm.handle(array, element + 'Array')
+                    for index, slot in self._entries(value, name, element).items():
+                        entry = self._entry(array, target, index)
+                        vm.objects[entry][1] = slot.copy()
+                return result
+            except BaseException:
+                vm.ref(result, -1)
+                raise
         if kind in (PIPELINE, VERTEX, COMPUTE) and op == 'reset':
             for child in self._owned.pop(p, {}).values():
                 vm.ref(child, -1)
@@ -673,7 +705,7 @@ class PipelineABI:
             vm.ref(ptr, -1)
             value[op] = ptr
         if (kind, op) in ARRAYS:
-            return self._array(value, kind, op)
+            return self._array(p, value, kind, op)
         if op.startswith('is') and op[2:3].isupper():
             key = op[2].lower() + op[3:]
             if key in BOOL_FIELDS and key in value:
