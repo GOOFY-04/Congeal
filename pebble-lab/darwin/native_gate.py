@@ -22,6 +22,8 @@ MUTEX, UNFAIR, RESIZE, ZEROED = 4096, 8192, 16384, 32768
 TSD, FREAD, UPTIME = 65536, 131072, 262144
 RW_LOCK, THREAD_IDENTITY, VECTOR = 524288, 1048576, 2097152
 SHORT_FORMAT = 8388608
+TLV_SLOTS = 128  # Keep the mask in guest_gate.c in sync.
+TLVTable = Q * (TLV_SLOTS * 3)
 NIL_ONLY = 4194304  # Worker-only predicate, never a general service route.
 VECTOR_OPS = {'vDSP_vadd': 1, 'vDSP_maxv': 2, 'vDSP_vsmul': 3}
 NSEC_TIME, WALL_TIME, TIME_SPEC, ARC_UNSAFE_CLAIM = 67108864, 134217728, 268435456, 536870912
@@ -1030,8 +1032,8 @@ class NativeGate:
             return
         slots = getattr(thread, '_tlv_cache', None)
         if slots is None:
-            thread._tlv_cache = slots = (Q * (64 * 3))()
-        i = ((descriptor >> 3) & 63) * 3
+            thread._tlv_cache = slots = TLVTable()
+        i = ((descriptor >> 3) & (TLV_SLOTS - 1)) * 3
         slots[i:i+3] = descriptor, offset, address
         self.state.tlv = slots
 

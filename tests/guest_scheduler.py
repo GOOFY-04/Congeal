@@ -1285,6 +1285,23 @@ class SchedulerTests(unittest.TestCase):
                 fast = 2 if action in ('write', 'replace') else 1
                 self.assertEqual(gate.state.inline_tlv, fast if gate.inline_data else 0)
 
+    def test_native_tlv_collision_and_replacement(self):
+        vm = SchedulerGuest(native=True, resources=True)
+        vm.image = SimpleNamespace(sections={('__DATA', '__thread_vars'): (LEFT, 24*129),
+                                             ('__DATA', '__thread_bss'): (RIGHT, 64)})
+        vm.alloc = lambda n: RIGHT+128
+        vm.heap_size = 4096
+        first, second, alias = (LEFT + 24*i for i in (0, 64, 128))
+        for addr, offset in ((first, 4), (second, 8), (alias, 12)):
+            vm.uc.mem_write(addr+16, struct.pack('<Q', offset))
+        for addr, offset in ((first, 4), (second, 8), (first, 4), (second, 8),
+                             (alias, 12), (second, 8), (first, 4), (first, 4)):
+            vm.uc.reg_write_batch([(X0, addr), (LR, RETURN)])
+            vm.scheduler.run(vm.stubs['__tlv_bootstrap'], RETURN, 1_000_000)
+            self.assertEqual(vm.uc.reg_read(X0), RIGHT+128+offset)
+        self.assertEqual(vm.events['_tlv_bootstrap'], 8)
+        self.assertEqual(vm.native_gate.state.inline_tlv, 4*int(vm.native_gate.inline_data))
+
     def test_native_tlv_rechecks_offset_and_switches_threads(self):
         vm = SchedulerGuest(native=True, resources=True)
         vm.image = SimpleNamespace(sections={('__DATA', '__thread_vars'): (LEFT, 24),

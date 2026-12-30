@@ -14,7 +14,7 @@ from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_X0 as X0
 
 from native_gate import (Entry, Gate, DrawRun, MATH, LDEXP, SINCOS, THREAD_IDENTITY,
                          Ownership, TLV, TSD, VECTOR, P, Q, U, SERVICE, NIL_ARC, NIL_ONLY, MUTEX, RW_LOCK,
-                         CLOCK_KINDS, WALL_TIME, TIME_SPEC)
+                         CLOCK_KINDS, WALL_TIME, TIME_SPEC, TLV_SLOTS, TLVTable)
 
 # Distinct from the serial predicates. These operate on owner words with
 # Windows interlocked instructions while the scheduler is parked.
@@ -100,7 +100,7 @@ class ScalarImports:
                 dispatch.state.tsd_keys = (ct.c_ubyte*512).from_buffer_copy(scheduler.active_keys)
             slots = getattr(thread, '_tlv_cache', None)
             if slots is not None:
-                dispatch.state.tlv = (Q*(64*3)).from_buffer_copy(slots)
+                dispatch.state.tlv = TLVTable.from_buffer_copy(slots)
         return dispatch
 
 
@@ -178,7 +178,7 @@ class Dispatch:
             if not (state.tsd and 256 <= arg < 768 and state.tsd_keys[arg-256]):
                 return False
             address = state.tsd + arg*8
-        elif state.tlv and arg and state.tlv[3*((arg >> 3) & 63)] == arg:
+        elif state.tlv and arg and state.tlv[3*((arg >> 3) & (TLV_SLOTS-1))] == arg:
             address = arg + 16
         else:
             return False

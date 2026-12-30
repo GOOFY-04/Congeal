@@ -1042,3 +1042,19 @@ with scheduling. These are coverage counts.
 `inlineUnsafeClaims` tracks the separate LibSystem pass-through for
 `objc_unsafeClaimAutoreleasedReturnValue`. If a thread has an ARC
 handoff to consume, the parent processes the import as usual.
+
+### Thread-local descriptor collisions
+
+Each thread now keeps 128 checked descriptor, offset and result triples
+(3 KiB, previously 1.5 KiB). Every fast hit still re-reads the offset
+from current guest memory. Workers copy only their own thread's table.
+The scheduler tests cover a pair of descriptors that used to alias,
+a true collision in the new table and a replacement after changing
+the mapping or offset.
+
+Two instrumented UE5 runs counted 65,551 and 11 direct-map collisions
+respectively. The number of `_tlv_bootstrap` services entering Python
+fell from 76,497 to 11,012. The 49-frame scene passed with both sizes
+and in an additional uninstrumented run with 128 entries. Run times
+varied enough that this comparison establishes a reduction in host
+calls only.

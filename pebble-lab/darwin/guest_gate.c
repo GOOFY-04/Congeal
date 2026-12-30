@@ -1394,7 +1394,8 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
             return 0;
         // The checked slow path established the thread's block and bounds.
         // Never trust a changed offset, even inside a previously seen descriptor.
-        uint64_t *slot = gate->tlv + 3 * ((x[0] >> 3) & 63), offset;
+        // Seven word bits distinguish descriptors separated by 64 slots.
+        uint64_t *slot = gate->tlv + 3 * ((x[0] >> 3) & 127), offset;
         if (slot[0] != x[0] || !access(uc, x[0] + 16, &offset, 1, 0) || slot[1] != offset)
             return 0;
         x[0] = slot[2];
