@@ -121,6 +121,27 @@ The original baseline used the serial guest scheduler and no CPU profiler. GPU t
 
 The guest requests a 77 GiB anonymous reservation. The opt-in `--reserve-gib 128` address budget handles non-executable MAP_NORESERVE regions on first touch. Backing pages are charged to the separate mapping budget. Large NSThread stacks have their own address range and retain the total 512 MiB guest thread stack cap. File handles, pipes, local locks and notifications remain guest-local. The bridge cannot validate Apple code signing or run an external macOS utility.
 
+### Recruiting a crew member
+
+Add `--crew` for a 96-frame replay. From the settled Recruits image,
+the harness locates an enabled Hire button, clicks it, closes the panel
+and opens Crew. It checks for a removed card, changed cash and upkeep,
+a lasting HUD entry, a portrait and crew management controls. The game
+randomizes roles, prices and portrait colors. The verifier checks both
+a bright ring and detail inside it, without requiring a particular rank.
+The test sends 18 pointer events and reads back 20 completed frames.
+
+| Shared workers | Seconds including startup | Draws | Dispatches | Peak simultaneous CPUs | CPU overlap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 | 113.781 | 56,776 | 6,062 | 2 | 68 ms |
+| 4 | 118.500 | 56,596 | 6,065 | 4 | 235 ms |
+
+Both runs passed the image checks with zero pipeline failures, worker
+fallbacks or replays. They used different bridge builds during development.
+The short overlap and similar times show why additional workers alone
+cannot make this game interactive. This check ends on a frame boundary.
+It does not test audio, game saves or a full playthrough.
+
 ### Metal resource initialization
 
 The UE5 probe selects `--experimental-family 7`. The launcher checks BC formats, Mac graphics features, a SIMD width of 32, sample counts and workgroup limits before this shader-selection profile can return true. Full Apple GPU feature parity and conformance have not been established. A small guest-local IOKit registry provides the selected Vulkan device's vendor and product numbers and the same synthetic ID as the Metal bridge. No macOS kernel extensions or host system registry are visible.
@@ -188,4 +209,5 @@ python -I -B tests/engine_games.py il2cpp --app .\PAL3.app @common @fonts --out 
 python -I -B tests/bayshift.py --app .\BAYSHIFT.app @common @fonts --out target/bayshift-race
 python -I -B tests/engine_games.py ue5 --app .\DirectorsCut-Mac-Shipping.app @common --out target/ue5-check
 python -I -B tests/ue_scene.py --app .\DirectorsCut-Mac-Shipping.app @common --out target/ue5-window
+python -I -B tests/ue_scene.py --app .\DirectorsCut-Mac-Shipping.app @common --crew --shared-workers --worker-count 4 --out target/ue5-crew
 ```

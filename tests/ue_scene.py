@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 
-from PIL import ImageChops
+from PIL import Image, ImageChops, ImageStat
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import arm64_apps as arm
@@ -28,6 +28,11 @@ def verify_menu(frame):
 
 
 def exercise(opts):
+    steps, samples = dict(STEPS), SAMPLES
+    if opts.crew:
+        samples += CREW
+        steps.update(crew_steps())
+
     class HiddenWindow(Window):
         def __init__(self, vm, visible, *, vulkan):
             check(visible and vulkan, 'missing Vulkan presentation')
@@ -37,15 +42,20 @@ def exercise(opts):
             info = super().present_gpu(device, texture)
             check(not self.preview_visible() and (info['width'], info['height']) == (960, 540), 'unexpected host window')
             n = info['frame']
-            if n in STEPS:
-                x, y, msg = STEPS[n]
+            if opts.crew and n == 50:
+                # Read a completed capture from the preceding frame. The
+                # candidates and prices vary between runs of the shipping app.
+                with Image.open(opts.out/'frames/frame-000049.png') as frame:
+                    click(steps, 51, *hire_button(frame))
+            if n in steps:
+                x, y, msg = steps[n]
                 pointer(self, x, y, msg)
             return info
 
     cmd = command(opts)
     start = cmd.index('--stop-after-present')
-    cmd[start:cmd.index(str(opts.app))] = ['--swapchain', '--stop-after-present', str(SAMPLES[-1]),
-                                          *(s for n in SAMPLES for s in ('--capture-at', str(n)))]
+    cmd[start:cmd.index(str(opts.app))] = ['--swapchain', '--stop-after-present', str(samples[-1]),
+                                          *(s for n in samples for s in ('--capture-at', str(n)))]
     with patch('window.Window', HiddenWindow):
         return runner.main(cmd[cmd.index('run'):])
 
@@ -55,15 +65,17 @@ def verify(opts, report):
     check(report['experimentalFamily'] == 'Apple7' and p['initialized'] == 12706
           and p['guestThreads'] > 1 and report['status'] == 'frame-limit', 'UE did not reach the frame limit')
     w = p['swapchain']
-    check(w['frames'] == p['presents'] == SAMPLES[-1] and w['readbacks'] == len(SAMPLES)
-          and w['pointerEvents'] == len(STEPS) and (w['width'], w['height']) == (960, 540),
+    samples = SAMPLES + (CREW if opts.crew else ())
+    events = len(STEPS) + (len(crew_steps()) + 3 if opts.crew else 0)
+    check(w['frames'] == p['presents'] == samples[-1] and w['readbacks'] == len(samples)
+          and w['pointerEvents'] == events and (w['width'], w['height']) == (960, 540),
           'unexpected Vulkan presentations or input')
     check(not p['pipelineFailures'] and p['draws'] > 10000 and p['dispatches'] > 1000
           and p['gpuTimedBatches'] > 0 and p['gpuNanoseconds'] > 0
           and p['parallelRenderChildren'] > 0 and p['depthAttachmentCopies'] > 0,
           'missing GPU work or failed pipeline')
     records = p['capturedFrames']
-    check(tuple(row['present'] for row in records) == SAMPLES, 'missing scene sample')
+    check(tuple(row['present'] for row in records) == samples, 'missing scene sample')
     frames = {row['present']: arm.frame(opts, row) for row in records}
     check(all(f.size == (960, 540) for f in frames.values()), 'unexpected game resolution')
     verify_title(frames[3])
@@ -73,6 +85,9 @@ def verify(opts, report):
                                 'computePipelines', 'pipelineFailures', 'gpuNanoseconds', 'guestThreads')}
     summary.update(pointerEvents=w['pointerEvents'], readbacks=w['readbacks'],
                    elapsedSeconds=report['elapsedSeconds'], menuSeconds=records[1]['elapsedSeconds'])
+    if opts.crew:
+        verify_crew(frames)
+        summary['crew'] = 1
     if opts.shared_workers:
         s = p['parallel']
         check(s['nativeRounds'] == s['sharedRounds'] == s['sparseRounds'] >= s['mappedHeapRounds'] > 0
@@ -98,6 +113,7 @@ def main():
     parser.add_argument('--timeout', type=int, default=900)
     parser.add_argument('--child', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--verify-only', action='store_true')
+    parser.add_argument('--crew', action='store_true', help='hire an affordable recruit and inspect the crew panel')
     parser.add_argument('--shared-workers', action='store_true', help='use native shared CPU workers')
     parser.add_argument('--worker-count', type=int, choices=(2, 4), help='shared worker limit (default 2)')
     opts = parser.parse_args()
@@ -126,6 +142,64 @@ STEPS = {
 # opening animation can still be in flight then. Keep two fully settled
 # samples and the same visual assertions on both, including all prices.
 SAMPLES = (3, 24, 30, 35, 37, 42, 47, 49)
+
+
+CREW = (53, 57, 60, 64, 68, 72, 76, 80, 85, 88, 92, 96)
+
+
+def click(steps, first, x, y):
+    for delta, message in enumerate((WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP)):
+        steps[first+2*delta] = (x, y, message)
+
+
+def crew_steps():
+    steps = {}
+    click(steps, 62, 930, 61)  # Close Recruits
+    click(steps, 73, 532, 515)  # Crew
+    click(steps, 85, 458, 155)  # Inspect the first member
+    return steps
+
+
+def hire_button(frame):
+    for y in (179, 291):
+        for x in (585, 759):
+            pixels = frame.crop((x-24, y-14, x+24, y+14)).convert('RGB').getdata()
+            if 415 < sum(r > 208 and 115 < g < 198 and b < 96 for r, g, b in pixels) < 850:
+                return x, y
+    raise ValueError('no affordable recruit in this run')
+
+
+def verify_crew(frames):
+    def count(n, rect, predicate):
+        return sum(predicate(*c[:3]) for c in frames[n].crop(rect).getdata())
+
+    def changed(n, rect):
+        old, new = (frames[i].crop(rect).convert('RGB') for i in (49, n))
+        return sum(ImageChops.difference(old, new).convert('L').histogram()[20:])
+
+    hire_button(frames[49])
+    # Verify a changed balance and daily upkeep, the removal of the
+    # fourth card and a new character strip. No exact name or cost is fixed.
+    check(any(changed(n, (901, 102, 940, 113)) > 10
+              and changed(n, (895, 121, 940, 132)) > 35
+              and count(n, (738, 281, 780, 300), lambda r, g, b: max(r, g, b) < 56) > 720
+              and changed(n, (10, 474, 188, 528)) > 4200 for n in (60, 64)),
+          'recruitment did not update the roster and finances')
+    for n in (92, 96):
+        check(changed(n, (702, 16, 744, 28)) > 9 and changed(n, (840, 15, 858, 27)) > 12
+              and count(n, (13, 474, 179, 525), lambda r, g, b: g > 130 and g > 1.45*r and b > 57) > 30,
+              'cash or crew HUD did not persist')
+        # The rank changes the color of the portrait ring. Check its
+        # outline and textured interior independently of the hue.
+        face = frames[n].crop((845, 95, 871, 121)).convert('RGB')
+        # Crew view with a loaded portrait, stats, Gear and Dismiss.
+        check(count(n, (365, 165, 756, 463), lambda r, g, b: max(r, g, b) < 48) > 100000
+              and count(n, (833, 83, 887, 134), lambda r, g, b: max(r, g, b) > 150) > 200
+              and sum(ImageStat.Stat(face).stddev) > 30
+              and count(n, (777, 189, 897, 202), lambda r, g, b: min(r, g, b) > 150) > 36
+              and count(n, (776, 457, 856, 478), lambda r, g, b: min(r, g, b) > 130) > 25
+              and count(n, (862, 459, 938, 479), lambda r, g, b: r > 90 and r > 1.5*g and b < 145) > 80,
+              'crew details or management actions missing')
 
 
 def verify_interaction(frames):
