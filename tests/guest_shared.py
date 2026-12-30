@@ -20,6 +20,60 @@ def workers(n, words, value=0, *, same=True, native=True):
 
 @unittest.skipUnless(hasattr(uclib, 'congeal_group_v1'), 'requires shared ARM64 vector engine')
 class SharedTests(unittest.TestCase):
+    def test_shared_dispatch_data_subrange_and_unknown_loans(self):
+        from dispatch_data import DispatchData
+        # LDR x0,[x19] reads a value owned only by a subrange.
+        for native in (True, False):
+            with self.subTest(native=native):
+                vm = workers(2, (0xf9400260, 0xd65f03c0), native=native)
+                system = vm.extension
+                service = system.dispatch_data = DispatchData(system)
+                slots = iter(range(DATA+512, DATA+4096, 64))
+                vm.alloc = lambda n: next(slots)
+                vm.sizes, vm.allocation_limit = {}, 4096
+                vm.abi.immortal = vm.swift = vm.objc.records = {}
+                vm.objc.drop_refs = lambda p: None
+                vm.metal_labels, vm.pipeline = {}, None
+                parallel = vm.scheduler.parallel
+                self.addCleanup(parallel.close)
+                shared = parallel.shared
+                spec = parallel._imports(vm)
+                self.assertTrue(shared.prepare(vm, spec, 2))
+                p = system._malloc(32)
+                vm.uc.mem_write(p+8, struct.pack('<Q', 91))
+                owner = service._create(16, take=p)
+                copied = service.call('dispatch_data_create', p+8, 8, 0, 0)
+                self.assertEqual(service.bytes(copied), struct.pack('<Q', 91))
+                self.assertEqual(len(system.borrowed), 2)
+                self.assertTrue(shared.prepare(vm, spec, 2))
+                vm.ref(copied, -1)
+                sub = service.call('dispatch_data_create_subrange', owner, 8, 8, 0)
+                vm.ref(owner, -1)
+                self.assertEqual(service.region(sub).address, p+8)
+                self.assertTrue(shared.prepare(vm, spec, 2))
+                with self.assertRaises(ValueError):
+                    system._free(p)
+                for loans in ({p: 16, DATA: 8}, {p: 32}, {DATA: 16}):
+                    system.borrowed = loans
+                    self.assertFalse(shared.prepare(vm, spec, 2))
+                    self.assertEqual(shared.last_rejection, 'borrowed')
+                system.borrowed = {p: 16}
+                size = system.live.pop(p)
+                self.assertFalse(shared.prepare(vm, spec, 2))
+                system.live[p] = size
+                vm.sizes[p] = 15
+                self.assertFalse(shared.prepare(vm, spec, 2))
+                vm.sizes[p] = 32
+                vm.uc.reg_write(X0+19, p+8)
+                values, _, report = join(vm)
+                self.assertEqual(values, [91, 91])
+                self.assertGreater(report['dispatchDataRounds'], 0)
+                self.assertEqual(report['replayedSlices'], 0)
+                self.assertEqual(report['sharedFallbacks'], 0)
+                vm.ref(sub, -1)
+                self.assertEqual((system.borrowed, service.allocations, service.live), ({}, {}, 0))
+                self.assertNotIn(p, system.live)
+
     def test_fallback_reasons_are_preflight_only(self):
         vm = workers(2, INC)
         parallel = vm.scheduler.parallel

@@ -161,11 +161,18 @@ Each heap placement must identify its live heap and complete page-rounded
 extent. All live ranges on the heap, including unmapped textures, are
 checked for overlap. The cached identity table is invalidated on CPU
 view creation, release or placement changes. Queue activity is checked on
-every reuse. Heap aliases, borrowed memory,
-partial mappings and active graphics or readback work disqualify a group.
+every reuse. Heap aliases, Metal no-copy loans, unknown loans, partial
+mappings and active graphics or readback work disqualify a group.
 A GPU command still runs on the parent. A change of backing retires the
 old view before any worker can execute. Older engines without
 `congeal_sync_v2` keep the previous restrictions.
+
+Dispatch data roots hold ordinary guest allocations. A group may use them
+only while every loan matches the Dispatch owner's table and fits both the
+original allocation and its live backing. The parent remains parked until
+the workers stop. Subranges retain the root. A failed check rejects the
+group before execution, even on a cached mapping. `dispatchDataRounds`
+counts completed groups with at least one such loan outstanding.
 
 `mappedRounds` and `mappedSlices` count executions with one or more eligible
 mappings present. `peakSharedMappings` counts the most simultaneous mappings.

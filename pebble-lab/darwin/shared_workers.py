@@ -255,7 +255,7 @@ class SharedWorkers:
         self.generation = None
         self.disabled = False
         self.mappings = ()
-        self.sparse_rounds = self.sparse_touches = 0
+        self.sparse_rounds = self.sparse_touches = self.data_rounds = 0
         self.jit_key = None
         self.jit_rounds = self.jit_retires = self.jit_checks = 0
         self.heap_rounds = self.heap_peak = self.heap_views = self.table_hits = 0
@@ -287,6 +287,7 @@ class SharedWorkers:
     def report(self):
         return dict(sharedRounds=self.rounds, sharedSlices=self.slices, pendingArcSlices=self.arc_slices,
                     sparseRounds=self.sparse_rounds, sparseTouches=self.sparse_touches,
+                    dispatchDataRounds=self.data_rounds,
                     jitRounds=self.jit_rounds, jitRetirements=self.jit_retires, jitChecks=self.jit_checks,
                     mappedHeapRounds=self.heap_rounds, peakHeapMappings=self.heap_peak,
                     reusedBufferTables=self.table_hits,
@@ -335,7 +336,12 @@ class SharedWorkers:
         if getattr(vm, 'pending_graphics', None) is not None:
             return self._reject('graphics')
         if getattr(vm.extension, 'borrowed', None):
-            return self._reject('borrowed')
+            # Dispatch owns ordinary guest RAM. Only the parked parent can
+            # release it. Check all loans even on a cached mapping generation.
+            # A Metal no-copy loan or an unknown owner still excludes the group.
+            data = getattr(vm.extension, 'dispatch_data', None)
+            if data is None or not data.owns_loans(vm.extension):
+                return self._reject('borrowed')
         if getattr(vm.extension, 'sparse', None) is not None and not hasattr(uclib, 'congeal_touch_v1'):
             return self._reject('sparse')
         if getattr(vm, 'stack_bounds_address', GATE+0xb000) not in (None, GATE+0xb000):
@@ -450,6 +456,8 @@ class SharedWorkers:
                 resolve_access(scheduler.vm, sparse, outcome)
                 self.sparse_touches += 1
         self.rounds += 1
+        if getattr(scheduler.vm.extension, 'borrowed', None):
+            self.data_rounds += 1
         if self.jit_key is not None:
             self.jit_rounds += 1
         self.slices += len(outcomes)

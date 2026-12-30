@@ -26,6 +26,7 @@ class DispatchData:
         self.system = system
         self.vm = system.vm
         self.live = self.peak = 0
+        self.allocations = {}
         self.empty = self.free_token = 0
         self.queues = {}
         self.pressure_type = 0
@@ -97,16 +98,22 @@ class DispatchData:
             if not take:
                 system._free(addr)
             raise
-        system.borrowed[addr] = size
+        system.borrowed[addr] = self.allocations[addr] = size
         self.live += size
         self.peak = max(self.peak, self.live)
         return ptr
+
+    def owns_loans(self, system):
+        """All loans must still be our own, ordinary guest allocations."""
+        return (self.system is system and self.allocations == system.borrowed
+                and all(0 < n <= self.vm.sizes.get(p, 0) <= system.live.get(p, 0)
+                        for p, n in self.allocations.items()))
 
     def destroy(self, region):
         if region.root:
             self.vm.ref(region.root, -1)
         elif region.size:
-            del self.system.borrowed[region.address]
+            del self.system.borrowed[region.address], self.allocations[region.address]
             self.system._free(region.address)
             self.live -= region.size
 
