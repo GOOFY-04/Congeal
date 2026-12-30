@@ -47,12 +47,58 @@ A blocked guest is distinct from a closed window, a frame limit and a successful
 | Unity Mono | Enables guest JIT and preloads the bundle's Mono runtime. |
 | Unity IL2CPP | Loads the native GameAssembly library. No guest JIT. |
 | Godot | Mobile renderer with the Metal driver and dummy audio. |
-| Blender 4.5 | Factory scene with automatic script execution disabled. No project file is opened. |
+| Blender 4.5 | Factory scene or an optional [Cycles project render](#render-a-blender-project). Automatic scripts are disabled. |
 | GravityMark | Metal, 1920 × 1080, TAA, one million asteroids. Uses an MSL 2.3 ceiling. Use the benchmark harness for score validation. |
 | Unreal Engine 5 | Experimental Apple 7 selection and sparse address reservations. See [current limitations](Game-Engines.md). |
 | No window | Runs a guest without presenting a surface. Console text is suppressed. |
 
 The Unity presets make available only the selected Windows fonts (Arial, Arial Bold and Microsoft YaHei, when present) as read-only inputs.
+
+### Render a Blender project
+
+1. Open an unmodified ARM64 Blender 4.5 application. Keep its detected
+   profile and default executable. Select **Choose .blend** or drop one
+   trusted project onto the window. Pick 4, 16 or 64 samples.
+2. Select **Render PNG**. Blender opens the saved frame in the background.
+   Congeal requests the Cycles Metal GPU device and checks for Vulkan
+   compute work, a successful guest exit and a matching PNG digest.
+3. Select **View PNG** and **Save a copy**. The preview rechecks the hash
+   and saves the original bytes. The local image remains in
+   `target/desktop/renders`. **Remove** clears the project selection and
+   returns to normal interactive startup. The launcher does not remember
+   the project path or put it in the shareable summary.
+
+Use a self-contained project up to 512 MiB with a camera and packed
+assets. The guest gets only the selected input under `/Inputs`, read-only.
+The directory and adjacent files stay outside that mount. Automatic
+script execution and loading the saved UI are disabled. Only use trusted
+projects. This preview renders the saved camera view with three bounces,
+no compositor, sequencer, denoising or adaptive sampling. It keeps the
+scene's resolution percentage up to 1920 × 1080, or 1080 × 1920 in
+portrait. Some scenes require unsupported APIs or different shaders.
+
+Without a manifest, the desktop uses the local Windows compiler and a
+macOS 13 profile with the MSL 2.3 ceiling. For the tested Metal 3.1 path,
+install the complete [Cycles artifact](Cycles-Metal.md#exact-msl-31) for
+Blender 4.5.18 and MSL 3.1 under `target/desktop/cycles-3.1`. Keep its
+notices and licenses. The launcher pins `manifest.json` to
+`35da61b5d12b94a08313f3cb6de1cf15749e513325f26fc82b96fee18de5b466`
+and selects the macOS 14 profile. A mismatched library, source or options
+will fail. This single kernel covers the tested scenes only.
+
+The same worker can run from a checkout with an explicit GPU index.
+
+```powershell
+python -I -B tools/app_launch.py run .\Blender.app --gpu 0 --blend .\scene.blend --samples 16
+```
+
+On one RTX 4060 Laptop GPU the [orrery](Cycles-Metal.md) at 960 × 640 and
+16 samples used 63 pipelines and 160 dispatches in both modes. Compared
+with the earlier Metal 3.1 render, 54 pixels differed in Windows compiler
+mode and five in exact 3.1 mode. The latter differed by at most one
+channel level. A second project rendered at 1920 × 1080 with four shared
+workers, 53 dispatches and no worker fallbacks. A third used a Chinese
+file name with spaces. Its SHA-256 stayed unchanged.
 
 ### Choosing a scheduler
 
@@ -152,7 +198,7 @@ writes local preferences for the selected app.
 
 ## Verification
 
-`python -I -B tests/desktop.py` runs the offline importer and profile tests. The optional WPF self-test takes a trusted bundle or ZIP, records only the launcher's own UI under `target/desktop/smoke` and leaves normal history untouched. Without an explicit test option it only checks the selected app. Add `--run` for three frames or `--cancel` for a stop during loading. Add `--settings` to check saving, reopening and forgetting a profile in an isolated directory, `--shared` to select four shared workers, or `--isolated` for two isolated workers. Unity and Unreal tests also accept `--720p` or `--1080p`. For example, `--settings --run --720p` verifies preference handling and a three-frame launch.
+`python -I -B tests/desktop.py` runs the offline importer and profile tests. The optional WPF self-test takes a trusted bundle or ZIP, records only the launcher's own UI under `target/desktop/smoke` and leaves normal history untouched. Without an explicit test option it only checks the selected app. Add `--run` for three frames or `--cancel` for a stop during loading. With Blender, `--run --blend .\scene.blend` instead renders the selected camera at four samples and checks the image preview. Add `--settings` to check saving, reopening and forgetting a profile in an isolated directory, `--shared` to select four shared workers, or `--isolated` for two isolated workers. Unity and Unreal tests also accept `--720p` or `--1080p`. For example, `--settings --run --720p` verifies preference handling and a three-frame launch.
 
 ```powershell
 .\dist\Congeal\Congeal.exe --selftest .\Pebble.app --run

@@ -26,6 +26,11 @@ public partial class MainWindow : Window
     private bool busy, ready, running, stopping, ended, failed, compiler, cxx, hostChecked;
     private string bundle = "", name = "", version = "", report = "", detected = "", lastError = "";
     private int files;
+    private string defaultEntry = "", project = "", rendered = "", renderHash = "";
+    private bool CanRender => Selected == "blender" && detected == "blender" &&
+                              defaultEntry != "" && Entry.SelectedItem as string == defaultEntry;
+    private bool Rendering => CanRender && project != "";
+    private int SampleCount => Samples.SelectedIndex switch { 0 => 4, 2 => 64, _ => 16 };
     private long frames, draws, dispatches, threads, swapFrames;
     private long peakEngines, sharedSlices, sharedFallbacks, committedSlices;
     private bool sharedAvailable, sparseAvailable;
@@ -120,7 +125,15 @@ public partial class MainWindow : Window
         ProfileTitle.Text = T("Launch profile", "启动配置");
         AdapterTitle.Text = T("Vulkan device", "Vulkan 显卡");
         WorkersTitle.Text = T("ARM64 scheduling", "ARM64 调度方式");
-        Launch.Content = T("Launch", "启动应用");
+        OpenBlend.Content = T("Choose .blend", "选择 .blend");
+        OpenBlend.ToolTip = T("Load only this project as read-only input. Use a trusted file with packed assets.",
+            "仅读取所选的单个项目。请选择来源可信、资源已打包的文件。");
+        ClearBlend.Content = T("Remove", "移除");
+        ClearBlend.ToolTip = T("Return to Blender's window", "切换回 Blender 窗口模式");
+        ViewRender.Content = T("View PNG", "查看图片");
+        int index = Samples.SelectedIndex;
+        Samples.ItemsSource = new[] { 4, 16, 64 }.Select(n => T($"{n} samples", $"{n} 次采样"));
+        Samples.SelectedIndex = index < 0 ? 1 : index;
         Stop.Content = T("Stop", "停止");
         Report.Content = T("View report", "查看报告");
         Remember.Content = T("Remember setup", "记住启动配置");
@@ -213,6 +226,13 @@ public partial class MainWindow : Window
         Launch.IsEnabled = !busy && ready && loaded && SchedulerReady && Entry.SelectedIndex >= 0 &&
                            Adapter.SelectedIndex >= 0 && Profile.SelectedIndex >= 0;
         Settings.IsEnabled = !busy;
+        OpenBlend.Visibility = CanRender ? Visibility.Visible : Visibility.Collapsed;
+        ProjectPanel.Visibility = Rendering ? Visibility.Visible : Visibility.Collapsed;
+        OpenBlend.IsEnabled = ProjectPanel.IsEnabled = !busy;
+        ViewRender.Visibility = rendered != "" && CanRender ? Visibility.Visible : Visibility.Collapsed;
+        ViewRender.IsEnabled = !busy;
+        Launch.Content = Rendering ? T("Render PNG", "渲染 PNG") : T("Launch", "启动应用");
+        BundleIcon.Width = BundleIcon.Height = Rendering ? 44 : 64;
         Remember.IsEnabled = !busy && loaded;
         KeepPreferences.Visibility = loaded && CanKeepPreferences ? Visibility.Visible : Visibility.Collapsed;
         KeepPreferences.IsEnabled = !busy && loaded && CanKeepPreferences;
@@ -230,6 +250,8 @@ public partial class MainWindow : Window
             "unity-mono" => T("Enables guest JIT and selected Windows fonts. ", "启用客体 JIT 和指定的 Windows 字体。"),
             "unity-il2cpp" => T("Shares selected Windows fonts read-only. ", "向客体只读提供指定的 Windows 字体。"),
             "gravitymark" => T("One million asteroids with TAA. ", "100 万颗小行星，启用 TAA。"),
+            "blender" when Rendering => T("Cycles renders the saved frame. Auto-run scripts are off. ",
+                                          "Cycles 渲染项目当前帧，禁用自动脚本。"),
             "blender" => T("Factory scene, no automatic scripts. ", "使用出厂场景，禁用自动脚本。"),
             "metalkit" => T("Up to 10,000 frames. ", "最多显示 10,000 帧。"),
             _ => ""
@@ -371,6 +393,10 @@ public partial class MainWindow : Window
     {
         bool input = key is "invalid-app" or "choose-app" or "no-arm64" or "invalid-archive" or "missing-file";
         string message = key switch {
+            "invalid-project" => T("Choose a trusted .blend file up to 512 MiB and Blender's default entry.",
+                                     "请选择 512 MiB 以内的可信 .blend 项目，并使用 Blender 默认入口。"),
+            "render-failed" => T("Could not verify the Cycles image. Check the camera and packed assets.",
+                                   "无法验证 Cycles 渲染结果，请检查相机和打包资源。"),
             "preferences-busy" => T("Close the other session or turn off Keep app prefs.", "请先关闭该应用的另一个实例，或取消保留应用偏好。"),
             "preferences-invalid" => T("Could not verify app preferences. Turn off Keep app prefs to start fresh.", "无法验证应用偏好。可取消保留应用偏好后重新启动。"),
             "preferences-profile" => T("Use the detected Unity profile to keep app preferences.", "保留应用偏好时请使用检测到的 Unity 配置。"),
@@ -446,7 +472,8 @@ public partial class MainWindow : Window
                 SetIcon(Text(e, "icon"));
                 Profile.SelectedIndex = Array.IndexOf(Ids, detected);
                 Entry.ItemsSource = e.GetProperty("candidates").EnumerateArray().Select(item => item.GetString()).ToList();
-                Entry.SelectedItem = Text(e, "entry");
+                defaultEntry = Text(e, "entry");
+                Entry.SelectedItem = defaultEntry;
                 RestorePreference();
                 BundleDetails();
                 recent.RemoveAll(p => string.Equals(bundle, p, StringComparison.OrdinalIgnoreCase));
@@ -501,6 +528,15 @@ public partial class MainWindow : Window
                 if (failed)
                 {
                     Notice(T("App stopped", "应用已中止"), StopReason(e), "#CA513F");
+                }
+                else if (Rendering && Text(e, "rendered") is string image && image != "")
+                {
+                    rendered = image;
+                    renderHash = Text(e, "renderSha256");
+                    string size = $"{Number(e, "renderWidth")} × {Number(e, "renderHeight")}";
+                    string samples = T($"{Number(e, "samples")} samples", $"{Number(e, "samples")} 次采样");
+                    Notice(T("PNG saved", "已保存 PNG"), $"Cycles    ·    {size}    ·    {samples}    ·    MSL {Text(e, "renderMSL")}",
+                           "#129875");
                 }
                 else Notice(result switch {
                     "cancelled" => T("Stopped", "已停止"),
@@ -616,7 +652,10 @@ public partial class MainWindow : Window
     {
         if (busy) return;
         ended = false;
-        bundle = name = version = report = detected = safeSummary = "";
+        bundle = name = version = report = detected = safeSummary = defaultEntry = "";
+        project = rendered = ProjectName.Text = "";
+        ProjectName.ToolTip = null;
+        Samples.SelectedIndex = 1;
         Entry.ItemsSource = null;
         if (restoredAdapter != null && Adapter.SelectedItem == restoredAdapter)
             Adapter.SelectedIndex = defaultAdapter;
@@ -634,7 +673,7 @@ public partial class MainWindow : Window
     {
         if (!Launch.IsEnabled || Entry.SelectedItem is not string entry || Adapter.SelectedItem is not ComboBoxItem gpu) return;
         SavePreference();
-        result = report = safeSummary = "";
+        result = report = safeSummary = rendered = "";
         fps = null;
         ended = stopping = false;
         running = true;
@@ -649,6 +688,8 @@ public partial class MainWindow : Window
                 "--profile", Selected, "--control", "--workers", new[] { "1", "2", "4", "2", "4" }[Workers.SelectedIndex],
                 "--frames", limit.ToString(CultureInfo.InvariantCulture) };
             if (SharedSelected) args.Add("--shared-workers");
+            if (Rendering)
+                args.AddRange(new[] { "--blend", project, "--samples", SampleCount.ToString(CultureInfo.InvariantCulture) });
             if (limit == 0 && CanKeepPreferences && KeepPreferences.IsChecked == true) args.Add("--keep-preferences");
             if (CanRequestSize)
             {
@@ -699,6 +740,88 @@ public partial class MainWindow : Window
         if (picker.ShowDialog(this) == true) await Inspect(picker.FileName);
     }
 
+    private void ChooseProject(string path)
+    {
+        if (busy || !CanRender) return;
+        project = path;
+        rendered = report = safeSummary = "";
+        ProjectName.Text = Path.GetFileName(path);
+        ProjectName.ToolTip = path;
+        UpdateControls();
+        ReadyMessage();
+    }
+
+    private void PickBlend(object sender, RoutedEventArgs e)
+    {
+        var picker = new OpenFileDialog { Filter = "Blender (*.blend)|*.blend", CheckFileExists = true,
+            Title = T("Choose a trusted Blender project", "选择来源可信的 Blender 项目") };
+        if (picker.ShowDialog(this) == true) ChooseProject(picker.FileName);
+    }
+
+    private void CloseBlend(object sender, RoutedEventArgs e) => ChooseProject("");
+
+    private Window RenderPreview()
+    {
+        string folder = Path.GetFullPath(Path.Combine(Worker.Root, "target", "desktop", "renders"));
+        string file = Path.GetFullPath(rendered);
+        if (!String.Equals(Path.GetDirectoryName(file), folder, StringComparison.OrdinalIgnoreCase) ||
+            !String.Equals(Path.GetFileName(file), Path.GetFileNameWithoutExtension(report) + ".png", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException();
+        byte[] bytes;
+        using (var source = File.OpenRead(file))
+        {
+            if (source.Length is <= 0 or > 134217728) throw new InvalidDataException();
+            bytes = new byte[checked((int)source.Length)];
+            source.ReadExactly(bytes);
+        }
+        string digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+        if (!digest.Equals(renderHash, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException();
+        using var stream = new MemoryStream(bytes, writable: false);
+        var decoder = new PngBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+        var image = decoder.Frames[0];
+        image.Freeze();
+        var window = new Window { Owner = this, Title = $"Cycles  ·  {image.PixelWidth} × {image.PixelHeight}",
+            Width = Math.Min(1040, SystemParameters.WorkArea.Width * 0.9),
+            Height = Math.Min(770, SystemParameters.WorkArea.Height * 0.9),
+            Background = ColorOf("#171D30"), WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var content = new DockPanel();
+        var footer = new DockPanel { Margin = new Thickness(18, 12, 18, 12) };
+        var save = new Button { Content = T("Save a copy…", "另存为…"), Padding = new Thickness(18, 6, 18, 6) };
+        save.Click += (_, _) =>
+        {
+            var dialog = new SaveFileDialog { Filter = "PNG (*.png)|*.png", FileName = "Cycles.png", OverwritePrompt = true };
+            if (dialog.ShowDialog(window) != true) return;
+            try
+            {
+                using var copy = dialog.OpenFile();
+                copy.Write(bytes);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                MessageBox.Show(window, T("The image could not be saved.", "无法保存图片。"));
+            }
+        };
+        DockPanel.SetDock(save, Dock.Right);
+        footer.Children.Add(save);
+        footer.Children.Add(new TextBlock { Text = Path.GetFileName(file), ToolTip = file, VerticalAlignment = VerticalAlignment.Center,
+            Foreground = ColorOf("#C8CFE7"), TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0,0,12,0) });
+        DockPanel.SetDock(footer, Dock.Bottom);
+        content.Children.Add(footer);
+        content.Children.Add(new Image { Source = image, Stretch = Stretch.Uniform });
+        window.Content = content;
+        return window;
+    }
+
+    private void ShowRender(object sender, RoutedEventArgs e)
+    {
+        try { RenderPreview().ShowDialog(); }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException
+                                      or ArgumentException or NotSupportedException or FileFormatException)
+        {
+            Error("render-failed");
+        }
+    }
+
     private void DragFile(object sender, DragEventArgs e)
     {
         e.Effects = !busy && e.Data.GetDataPresent(DataFormats.FileDrop)
@@ -711,7 +834,11 @@ public partial class MainWindow : Window
     {
         e.Handled = true;
         if (!busy && e.Data.GetData(DataFormats.FileDrop) is string[] { Length: 1 } paths)
-            await Inspect(paths[0]);
+        {
+            if (CanRender && Path.GetExtension(paths[0]).Equals(".blend", StringComparison.OrdinalIgnoreCase))
+                ChooseProject(paths[0]);
+            else await Inspect(paths[0]);
+        }
     }
 
     private void EntryChanged(object sender, SelectionChangedEventArgs e)
@@ -774,7 +901,7 @@ public partial class MainWindow : Window
         if (status == "blocked" || Number(e, "exitCode") != 0) summary["reason"] = reason;
         foreach (string key in new[] { "frames", "swapchain", "draws", "dispatches", "submissions",
                                        "requestedWidth", "requestedHeight", "swapWidth", "swapHeight",
-                                       "drawableWidth", "drawableHeight",
+                                       "drawableWidth", "drawableHeight", "renderWidth", "renderHeight", "samples",
                                        "pipelineFailures", "versionFallbacks", "guestThreads",
                                        "maxConcurrentEngines", "nativeRounds", "committedSlices",
                                        "sharedSlices", "replayedSlices", "sharedFallbacks", "mappedRounds",
@@ -938,13 +1065,25 @@ public partial class MainWindow : Window
             bool keep = arguments.Contains("--keep-preferences");
             if (keep && (!CanKeepPreferences || !arguments.Contains("--cancel"))) return;
             KeepPreferences.IsChecked = keep;
+            int blendArg = Array.IndexOf(arguments, "--blend");
+            if (blendArg >= 0)
+            {
+                if (!CanRender || !OpenBlend.IsVisible || blendArg+1 >= arguments.Length || ProjectPanel.IsVisible) return;
+                ChooseProject(Path.GetFullPath(arguments[blendArg+1]));
+                if (!Rendering || !ProjectPanel.IsVisible || SampleCount != 16) return;
+                Samples.SelectedIndex = 0;
+                ClearBlend.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                if (Rendering || ProjectPanel.IsVisible) return;
+                ChooseProject(Path.GetFullPath(arguments[blendArg+1]));
+                if (!Rendering || SampleCount != 4 || Launch.Content.ToString() != T("Render PNG", "渲染 PNG")) return;
+            }
             Capture("loaded");
             bool canRun = Launch.IsEnabled;
             bool run = arguments.Contains("--run"), cancel = arguments.Contains("--cancel");
             if (canRun && (run || cancel))
             {
                 captureLoading = stage => Capture(stage);
-                Task execution = RunApp(cancel ? 0 : 3);
+                Task execution = RunApp(cancel || Rendering ? 0 : 3);
                 if (cancel)
                 {
                     if (keep)
@@ -970,6 +1109,26 @@ public partial class MainWindow : Window
                             safeSummary.Contains("Preferences") || safeSummary.Contains("Defaults")) return;
                     }
                     using var summary = JsonDocument.Parse(safeSummary);
+                    if (Rendering && !cancel)
+                    {
+                        if (!File.Exists(rendered) || !ViewRender.IsVisible || safeSummary.Contains(".blend") ||
+                            safeSummary.Contains(".png") || renderHash.Length != 64 || safeSummary.Contains(renderHash) ||
+                            Number(summary.RootElement, "samples") != 4 ||
+                            Number(summary.RootElement, "renderWidth") <= 0 || Number(summary.RootElement, "renderHeight") <= 0)
+                            return;
+                        string expected = renderHash;
+                        renderHash = "invalid";
+                        try { RenderPreview(); return; }
+                        catch (InvalidDataException) { }
+                        renderHash = expected;
+                        var preview = RenderPreview();
+                        preview.ShowActivated = false;
+                        preview.WindowStartupLocation = WindowStartupLocation.Manual;
+                        preview.Left = preview.Top = -16000;
+                        preview.Show();
+                        try { Capture("render", (DockPanel)preview.Content); }
+                        finally { preview.Close(); }
+                    }
                     if (CanRequestSize != summary.RootElement.TryGetProperty("requestedHeight", out var requested) ||
                         CanRequestSize && requested.GetInt32() != new[] { 540, 720, 1080 }[SizeChoice]) return;
                     if (swapFrames > 0 && (Number(summary.RootElement, "drawableWidth") <= 0 ||
@@ -1012,8 +1171,9 @@ public partial class MainWindow : Window
                 }
             }
             bool ok = canRun && (cancel ? ended && result == "cancelled" :
-                !run || ended && !failed && frames == 3 && draws > 0 &&
-                (Selected == "metalkit" || swapFrames == 3));
+                !run || ended && !failed && (Rendering
+                    ? result == "guest-exited" && frames == 0 && dispatches > 0 && rendered != ""
+                    : frames == 3 && draws > 0 && (Selected == "metalkit" || swapFrames == 3)));
             File.WriteAllText(Path.Combine(dir, "summary.json"), JsonSerializer.Serialize(
                 new { ok, ready, canRun, result, frames, swapFrames, draws, dispatches, profile = Selected,
                       icon = BundleIcon.Source != null, scheduler = Workers.SelectedIndex, sharedAvailable, peakEngines,

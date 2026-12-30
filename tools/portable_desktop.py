@@ -90,7 +90,7 @@ def inventory(out):
                 if name != INVENTORY:
                     files[name] = digest(path)
     require(all(path in files for path in ('Congeal.exe', 'runtime/python/python.exe',
-                                          'runtime/reverse_molten.dll', 'tools/app_launch.py')),
+                                          'runtime/reverse_molten.dll', 'tools/app_launch.py', 'tools/blend_render.py')),
             'incomplete installation')
     return files
 
@@ -110,7 +110,7 @@ def install(out, cache, backend, download=False):
     packages = [pinned(cache, name, download) for name in PACKAGES]
     bridge = DARWIN.parent/'build'
     engine = ROOT/'target/guest-engine/vectors'
-    standard = ['tools/app_launch.py', 'tools/app_archive.py', 'congeal.py',
+    standard = ['tools/app_launch.py', 'tools/app_archive.py', 'tools/blend_render.py', 'congeal.py',
                 'LICENSE', 'THIRD_PARTY.md', 'docs/Desktop.md', 'docs/ARM64-Parallel.md',
                 'docs/Launcher.md', 'docs/Game-Engines.md', 'docs/Unity-Metal.md']
     sources = [(ROOT/p, out/p) for p in standard]

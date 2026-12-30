@@ -160,6 +160,14 @@
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
                         <Button x:Name="OpenFolder" Click="PickFolder" Padding="17,7" Foreground="{StaticResource Accent}" BorderBrush="#C1BAFB"/>
                         <Button x:Name="OpenZip" Click="PickZip" Margin="10,0,0,0" Padding="17,7"/>
+                        <Button x:Name="OpenBlend" Click="PickBlend" Margin="10,0,0,0" Padding="17,7" Visibility="Collapsed"/>
+                    </StackPanel>
+                    <StackPanel x:Name="ProjectPanel" Visibility="Collapsed" Orientation="Horizontal"
+                                Margin="0,10,0,0" HorizontalAlignment="Center">
+                        <TextBlock x:Name="ProjectName" TextTrimming="CharacterEllipsis" MaxWidth="270"
+                                   FontSize="13" VerticalAlignment="Center" Foreground="{StaticResource Muted}"/>
+                        <ComboBox x:Name="Samples" SelectedIndex="1" Margin="14,0,0,0" Width="118" FontSize="13"/>
+                        <Button x:Name="ClearBlend" Click="CloseBlend" Margin="8,0,0,0" Padding="10,5"/>
                     </StackPanel>
                 </StackPanel>
             </Border>
@@ -221,6 +229,8 @@
                     <Button x:Name="Report" DockPanel.Dock="Left" Click="OpenReport" IsEnabled="False"/>
                     <CheckBox x:Name="Remember" DockPanel.Dock="Left" Margin="13,0,0,0" VerticalAlignment="Center"
                               VerticalContentAlignment="Center" FontSize="13" Click="RememberChanged"/>
+                    <Button x:Name="ViewRender" Visibility="Collapsed" Click="ShowRender" Margin="12,0,0,0"
+                            DockPanel.Dock="Left" Padding="12,5" Foreground="{StaticResource Accent}"/>
                     <CheckBox x:Name="KeepPreferences" DockPanel.Dock="Left" Margin="13,0,0,0" VerticalAlignment="Center"
                               VerticalContentAlignment="Center" FontSize="13" Visibility="Collapsed"/>
                 </DockPanel>

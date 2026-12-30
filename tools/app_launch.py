@@ -17,6 +17,7 @@ from app_archive import check, extract_app  # noqa: E402
 from bundle import Program, _regular  # noqa: E402
 from image import arm_executable, arm_slice  # noqa: E402
 import runner  # noqa: E402
+import blend_render  # noqa: E402
 
 STORE = ROOT/'target/desktop'
 ENGINE = ROOT/'target/guest-engine/vectors'
@@ -27,11 +28,6 @@ PROFILES = ('metal', 'metalkit', 'unity-mono', 'unity-il2cpp', 'godot', 'blender
             'gravitymark', 'unreal', 'headless')
 GAME_SIZES = {'540p': ('960', '540'), '720p': ('1280', '720'), '1080p': ('1920', '1080')}
 SIZED_PROFILES = ('unity-mono', 'unity-il2cpp', 'unreal')
-BLENDER_MODULES = """
-math _opcode _typing _random _sha512 _bisect _heapq _json _struct _datetime binascii zlib _csv
-_socket select array _posixsubprocess _bz2 _lzma _pickle _contextvars
-_md5 _sha1 _sha256 _sha3 _blake2 _scproxy
-""".split()
 
 
 def emit(event, **data):
@@ -204,10 +200,7 @@ def launch_args(app, entry, profile, *, windows, store, frames=0, resolution=Non
         guest = ['-windowed', f'-ResX={width}', f'-ResY={height}', '-NoSplash', '-NoSound', '-unattended', '-stdout']
     elif profile == 'blender':
         flags += ['--guest-cpus', '2', '--experimental-family', '2002']
-        for mod in BLENDER_MODULES:
-            path = 'Resources/4.5/python/lib/python3.11/lib-dynload/'+mod+'.cpython-311-darwin.so'
-            if (app/'Contents'/path).is_file():
-                flags += ['--preload-module', path]
+        flags += blend_render.modules(app)
         guest = ['--factory-startup', '-noaudio', '--disable-autoexec', '--gpu-backend', 'metal',
                  '--window-geometry', '10', '10', '640', '480',
                  '--python-expr', 'import bpy; bpy.context.preferences.view.show_splash=False']
@@ -391,8 +384,17 @@ def execute(opts, metadata):
         cache = ROOT/'target'/folder
         cache.mkdir(parents=True, exist_ok=True)
         os.environ.setdefault(env, str(cache))
-    flags = launch_args(app, entry, profile, windows=Path(os.environ['SystemRoot']),
-                        store=STORE, frames=opts.frames, resolution=opts.resolution)
+    render = None
+    if opts.blend is not None:
+        check(metadata['profile'] == profile == 'blender' and entry == metadata['entry'] and
+              not (opts.frames or opts.resolution or opts.keep_preferences), 'invalid-project')
+        render = STORE/'renders'/report.with_suffix('.png').name
+        flags = blend_render.arguments(app, entry, opts.blend, render, STORE, opts.samples or 16)
+        render.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        check(opts.samples is None, 'invalid-project')
+        flags = launch_args(app, entry, profile, windows=Path(os.environ['SystemRoot']),
+                            store=STORE, frames=opts.frames, resolution=opts.resolution)
     args = ['run', '--backend', str(opts.backend), '--engine', str(opts.engine), '--gpu', opts.gpu,
             '--high-qos', '--prefer-performance-cores', '--progress', '1', '--timeout', '7200',
             '--quiet', '--report', str(report)]
@@ -443,6 +445,12 @@ def execute(opts, metadata):
     if opts.keep_preferences and not code and 'exportedDefaults' in first:
         summary['savedPreferences'] = first['exportedDefaults']['keys']
         summary['loadedPreferences'] = first.get('importedDefaults', {}).get('keys', 0)
+    if render is not None and not code and data.get('status') != 'cancelled':
+        check(blend_render.verified(data, render), 'render-failed')
+        png = first['exportedPNG']
+        summary.update(rendered=str(render), renderSha256=png['sha256'], renderWidth=png['width'],
+                       renderHeight=png['height'],
+                       samples=opts.samples or 16, renderMSL=next(iter(first.get('mslVersions', {})), ''))
     swap = first.get('swapchain', {})
     summary['swapchain'] = swap.get('frames', 0)
     if summary['swapchain']:
@@ -474,8 +482,11 @@ def main(argv=None):
     p.add_argument('--frames', type=int, default=0)
     p.add_argument('--keep-preferences', action='store_true')
     p.add_argument('--control', action='store_true')
+    p.add_argument('--blend', type=Path, help='render the current frame of a trusted Blender project')
+    p.add_argument('--samples', type=int, choices=(4, 16, 64))
     opts = p.parse_args(argv)
     try:
+        check(opts.action == 'run' or (opts.blend is None and opts.samples is None), 'invalid-project')
         if opts.action == 'doctor':
             return probe(opts.backend, opts.engine)
         check(opts.app is not None, 'choose-app')
@@ -489,8 +500,9 @@ def main(argv=None):
             return 0
         return execute(opts, result)
     except Exception as error:
-        known = {'choose-app', 'no-arm64', 'too-many-entries', 'choose-entry', 'invalid-adapter',
-                 'invalid-frame-count', 'invalid-cache', 'unsupported-resolution', 'archive-size', 'insufficient space for app',
+        known = {'invalid-project', 'render-failed', 'choose-app', 'no-arm64', 'too-many-entries',
+                 'choose-entry', 'invalid-adapter', 'invalid-frame-count', 'invalid-cache',
+                 'unsupported-resolution', 'archive-size', 'insufficient space for app',
                  'shared-unavailable', 'shared-profile', 'invalid-workers',
                  'preferences-busy', 'preferences-profile', 'preferences-invalid',
                  'choose an archive containing one application', 'expanded bundle exceeds import budget'}

@@ -41,7 +41,7 @@ class Desktop(unittest.TestCase):
         return stream
 
     def test_portable_inventory(self):
-        for name in ('Congeal.exe', 'tools/app_launch.py', 'runtime/python/python.exe',
+        for name in ('Congeal.exe', 'tools/app_launch.py', 'tools/blend_render.py', 'runtime/python/python.exe',
                      'runtime/reverse_molten.dll', 'target/guest-engine/vectors/unicorn.dll'):
             path = self.root/name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -206,6 +206,80 @@ class Desktop(unittest.TestCase):
             self.assertEqual(opts.mtk_window, profile == 'metalkit')
             self.assertNotIn('--input', flags)
             self.assertNotIn('--export-data', flags)
+
+    def test_cycles_project_is_the_only_external_input(self):
+        app = extract_app(self.write(), self.root)
+        project = self.root/"--新 场景 'A'.blend"
+        project.write_bytes(b'BLENDER-v405test')
+        output = self.root/'out.png'
+        for pinned in (False, True):
+            with self.subTest(pinned=pinned):
+                manifest = self.root/'cycles-3.1/manifest.json'
+                if pinned:
+                    manifest.parent.mkdir()
+                    manifest.write_bytes(b'{}')
+                args = desk.blend_render.arguments(app, 'MacOS/Example', project, output, self.root, 16)
+                split = args.index('--')
+                opts = desk.runner.parser().parse_args(['run', *args[:split]])
+                self.assertEqual((opts.program, opts.entry), (app, 'MacOS/Example'))
+                self.assertEqual(opts.input, [project.resolve()])
+                self.assertEqual(opts.export_png, [['/tmp/render.png', str(output)]])
+                self.assertEqual(opts.guest_cpus, 4)
+                self.assertEqual(opts.experimental_family, 5001)
+                self.assertTrue(opts.experimental_unified_metal)
+                self.assertFalse(opts.swapchain or opts.guest_jit or opts.guest_loopback)
+                self.assertEqual(opts.guest_macos, '14.0' if pinned else '13.0')
+                self.assertEqual(opts.msl23, not pinned)
+                self.assertEqual(opts.metal_manifest, manifest if pinned else None)
+                self.assertEqual(opts.manifest_sha256, desk.blend_render.MSL31 if pinned else None)
+                guest = args[split+1:]
+                self.assertIn('--background', guest)
+                self.assertLess(guest.index('--disable-autoexec'), guest.index('--python-expr'))
+                self.assertEqual(guest[-3:], ['--', '/Inputs/'+project.name, '16'])
+                script = guest[guest.index('--python-expr')+1]
+                compile(script, '<Cycles>', 'exec')
+                self.assertNotIn(project.name, script)
+                self.assertIn('use_scripts=False', script)
+                self.assertIn("s.cycles.device='GPU'", script)
+                self.assertIn("d.use=(d.type=='METAL')", script)
+                self.assertFalse(output.exists())
+
+    def test_reject_bad_project_choices(self):
+        app = extract_app(self.write(), self.root)
+        for name, payload, samples in [('scene.txt', b'BLENDER-v405', 4), ('a.blend', b'', 4),
+                                       ('x.blend', b'something else', 16), ('z.blend', b'BLENDER-v405', 0),
+                                       ('bad.blend', b'BLENDER-v405', 17)]:
+            path = self.root/name
+            path.write_bytes(payload)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'invalid-project'):
+                desk.blend_render.arguments(app, 'MacOS/Example', path, self.root/'a.png', self.root, samples)
+        with self.assertRaisesRegex(ValueError, 'invalid-project'):
+            from types import SimpleNamespace
+            desk.execute(SimpleNamespace(profile='blender', entry='MacOS/Example', frames=0,
+                         gpu='', blend=self.root/'x.blend'), desk.identify(app))
+
+    def test_verify_cycles_checks_gpu_and_export_integrity(self):
+        import hashlib
+        png = self.root/'output.png'
+        png.write_bytes(b'PNG checked by runner')
+        info = dict(width=960, height=640, bytes=png.stat().st_size,
+                    sha256=hashlib.sha256(png.read_bytes()).hexdigest())
+        p = dict(exitCode=0, pipelineFailures=0, dispatches=80, computePipelines=8, submissions=42,
+                 directInvocations=100, exportedPNG=info)
+        data = dict(backend='Vulkan', status='guest-exited', exitCode=0,
+                    experimentalFamily='Metal3Compute', processes=[p])
+        verified = desk.blend_render.verified
+        self.assertTrue(verified(data, png))
+        for key, n in [('dispatches', 0), ('computePipelines', 0), ('submissions', 0),
+                       ('directInvocations', 0), ('pipelineFailures', 1), ('exitCode', 7)]:
+            self.assertFalse(verified(dict(data, processes=[dict(p, **{key: n})]), png))
+        self.assertFalse(verified(dict(data, status='cancelled'), png))
+        self.assertFalse(verified(dict(data, processes=[]), png))
+        self.assertFalse(verified(data, self.root/'missing.png'))
+        for key, value in [('width', 1921), ('height', 0), ('bytes', 0), ('sha256', '0'*64)]:
+            self.assertFalse(verified(dict(data, processes=[dict(p, exportedPNG=dict(info, **{key: value}))]), png))
+        png.write_bytes(b'_'*info['bytes'])
+        self.assertFalse(verified(data, png))
 
     def test_window_requests_are_bounded_and_profile_specific(self):
         app = extract_app(self.write(), self.root)
