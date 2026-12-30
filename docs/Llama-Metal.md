@@ -14,12 +14,25 @@ python -I -B tools/run_llama.py --prompt "The capital of France is" --cache
 - Type a message at the `>` prompt. Type `/exit` on its own line to quit. For a script, use `--stdin-file turns.txt` with UTF-8 lines and a final `/exit`. The input limit is 1 MiB.
 - Use `--model target/llama/qwen2.5-1.5b-instruct-q4_k_m.gguf` for the [1.5B model](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/blob/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf). The 1,117,320,736-byte file uses a bounded read-only guest snapshot. The runner disables optional CPU weight repacking in all 1.5B controls. That copy would require a 979,517,952-byte anonymous mapping, above the 512 MiB single-map limit.
 - Use `--model target/llama/SmolLM2-135M-Instruct-Q4_K_M.gguf` for the [smaller model](https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/blob/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q4_K_M.gguf). The [runner](../tools/run_llama.py) verifies the archive, model, executable and eleven bundled libraries on every launch. It stages the release once under `target/llama/console/bin`. It never downloads inputs.
-- The defaults are `--mode simd --context 256 --tokens 32 --timeout 900`. The limit includes waiting for input. Use `--mode shared` to disable the experimental SIMD32 profile or `--mode cpu` for the translated CPU control. The guest is single-threaded for inference. Flash Attention and BF16 are disabled.
+- The defaults are `--mode simd --context 256 --tokens 32 --timeout 900`. The limit includes waiting for input. Use `--mode shared` to disable the experimental SIMD32 profile or `--mode cpu` for the translated CPU control. The guest is single-threaded for inference. Flash Attention and BF16 are off by default.
 - Add `--local-shared` to try [mapped GPU memory](#mapped-gpu-memory) on discrete GPUs. This is opt-in. Look for `peakDeviceLocalSharedBytes` in a JSON report to check actual placement.
 - The optional `--cache` stores compiled libraries and Vulkan pipeline state under the trusted local output directory. Existing cache environment variables take priority. On this laptop the same single-turn Qwen prompt took 82.36 seconds inside the guest with empty caches and 22.45 seconds on the next launch. Both produced the same Paris answer with 5,004 dispatches and 45 submissions. Other applications ran concurrently. These timings include startup.
 - The host does not expose a network port. The guest CLI uses process-local loopback. No transcript or report is saved by default. Use `--report new-report.json` for counters. Command-line prompts can appear in command history and process listings. Use trusted inputs and keep session data private.
 
 An interactive test waited for the CLI prompt before each input. Qwen2.5 0.5B answered a question in Chinese about the capital of France, then interpreted a short follow-up about Italy in context. The answers named Paris and Rome respectively. The test sent `/exit` and observed exit code zero, three input lines, 8,896 dispatches and 80 submissions. The 1.5B model answered the same two live turns correctly, reported 2.6 and 2.4 tokens/s and exited with 10,368 dispatches and 96 submissions. A separate SmolLM2 file-input run completed two English turns with 10,872 dispatches and 108 submissions.
+
+### Chat with a Metal 3.1 profile
+
+Use both 7B shards and the [MSL 3.1 manifest](#xcode-msl-30-and-31-comparison) in `$msl`. For FP16 run the following command. For BF16 use the [matching build](#bf16-keys-and-values) in `$msl` and add `--bf16-kv`.
+
+```powershell
+$model = 'target/llama/qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf'
+python -I -B tools/run_llama.py --interactive --model $model --gpu 4060 --cache --local-shared --context 512 --tokens 320 --simd-matrix --flash-attention @msl
+```
+
+The runner checks the complete manifest against the pinned release and the requested precision before opening the guest. Matrix mode selects the experimental Apple 7 family. Flash Attention and BF16 require matrix mode and an exact Metal 3.1 manifest. Choose a context between 128 and 4096 and a per-turn limit of 1 to 1024 below the context size. The CLI accepts ordinary prompts, live input and UTF-8 turn files. Use `/exit` to end a session.
+
+With the [Chinese counting prompt](#chinese-decoding-and-end-of-generation-checks), ARM64 `llama-cli` returned the complete sequence at 23.4 tokens/s with FP16 and 23.5 with BF16. These are single runs of the chat client with tracing off. Both used 17 compute pipelines, 160,419 dispatches and 1,355 submissions. In a separate two-turn BF16 test, the first turn supplied a color and the second recalled it without repeating the color in the question. The guest exited normally after 5,302 dispatches. All three sessions used 39 manifest entries and had zero misses or pipeline failures.
 
 ## Reproduce the three controls
 

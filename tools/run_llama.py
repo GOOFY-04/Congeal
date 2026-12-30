@@ -8,7 +8,7 @@ import tarfile
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from llama_release import ROOT, QWEN15, QWEN7, check, options, prepare  # noqa: E402
+from llama_release import ROOT, QWEN15, QWEN7, check, metal_options, options, prepare  # noqa: E402
 
 INPUTS = ROOT/'target/llama'
 QWEN = 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
@@ -25,6 +25,12 @@ def parser():
     p.add_argument('--archive', type=Path, default=INPUTS/'llama-b13743-bin-macos-arm64.tar.gz')
     p.add_argument('--model', type=Path, default=INPUTS/QWEN, help='Qwen2.5 0.5B, 1.5B, 7B (first shard) or SmolLM2 135M Q4_K_M')
     p.add_argument('--mode', choices=('simd', 'shared', 'cpu'), default='simd')
+    p.add_argument('--msl-default', choices=('3.0', '3.1'), help='use an exact Xcode Metal manifest')
+    p.add_argument('--metal-manifest', type=Path, help='local manifest from build_llama_metal.py')
+    p.add_argument('--manifest-sha256', help='trusted SHA-256 of the Metal manifest')
+    p.add_argument('--simd-matrix', action='store_true', help='request SIMD-group matrices on the GPU')
+    p.add_argument('--flash-attention', action='store_true', help='use fused Metal 3.1 attention')
+    p.add_argument('--bf16-kv', action='store_true', help='request BF16 KV storage with a matching MSL 3.1 manifest')
     p.add_argument('--tokens', type=int, default=32, help='maximum generated tokens per turn (default 32)')
     p.add_argument('--context', type=int, default=256, help='context tokens (default 256)')
     p.add_argument('--timeout', type=int, default=900, help='session seconds including input (default 900)')
@@ -55,10 +61,18 @@ def stage(opts):
 def arguments(opts):
     check(opts.model.name in (QWEN, QWEN15, QWEN7, SMOL), 'choose a supported Qwen2.5 or SmolLM2 instruction model')
     check(1 <= opts.timeout <= 86400, 'timeout must be 1 to 86400 seconds')
-    check(128 <= opts.context <= 4096 and 1 <= opts.tokens <= 256 and opts.tokens < opts.context,
-          'use 128 to 4096 context tokens and 1 to 256 output tokens below the context size')
-    args = options(opts, opts.mode, CLI, trace=False, timeout=opts.timeout)
-    host = ['--guest-loopback']
+    check(128 <= opts.context <= 4096 and 1 <= opts.tokens <= 1024 and opts.tokens < opts.context,
+          'use 128 to 4096 context tokens and 1 to 1024 output tokens below the context size')
+    check(not (opts.simd_matrix or opts.msl_default) or opts.mode == 'simd',
+          'matrix and Xcode profiles require --mode simd')
+    check(not (opts.flash_attention or opts.bf16_kv) or (opts.simd_matrix and opts.msl_default == '3.1'),
+          'Flash Attention and BF16 KV require --simd-matrix and an MSL 3.1 manifest')
+    check(not (opts.msl_default or opts.simd_matrix) or opts.model.name in (QWEN, QWEN15, QWEN7),
+          'these Metal profiles require a supported Qwen2.5 model')
+    args = options(opts, opts.mode, CLI, trace=False, timeout=opts.timeout, bf16=opts.bf16_kv)
+    if opts.simd_matrix:
+        args[args.index('--experimental-family')+1] = '7'
+    host = ['--guest-loopback', *metal_options(opts)]
     if opts.report is not None:
         check(opts.report.suffix.lower() == '.json' and not opts.report.exists() and not opts.report.is_symlink(),
               'choose a new JSON report')
@@ -79,7 +93,10 @@ def arguments(opts):
         check(opts.prompt and opts.prompt.strip(), 'expected a nonempty message')
     args[1:1] = host
     args.extend(['-ngl', '0' if opts.mode == 'cpu' else '99', '--simple-io', '-t', '1', '--temp', '0',
-                 '--seed', '42', '-c', str(opts.context), '-fa', 'off', '-n', str(opts.tokens)])
+                 '--seed', '42', '-c', str(opts.context), '-fa', 'on' if opts.flash_attention else 'off',
+                 '-n', str(opts.tokens)])
+    if opts.bf16_kv:
+        args.extend(['--cache-type-k', 'bf16', '--cache-type-v', 'bf16'])
     if opts.prompt is not None:
         args.extend(['--single-turn', '--no-warmup', '-p', opts.prompt])
     return args

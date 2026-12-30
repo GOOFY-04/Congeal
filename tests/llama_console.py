@@ -41,6 +41,39 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn('-p', guest)
         self.assertEqual(guest[guest.index('-ngl')+1], '99')
 
+    def test_metal31_chat_controls_do_not_leak_into_guest_argv(self):
+        base = ['--prompt', '请写三种颜色', '--tokens', '320', '--context', '512',
+                '--model', str(self.root/app.QWEN7), '--simd-matrix', '--flash-attention']
+        manifest = ['--metal-manifest', 'pinned.json', '--manifest-sha256', 'a'*64, '--msl-default', '3.1']
+        with patch.object(app, 'metal_options', return_value=manifest):
+            for bf in (False, True):
+                host, guest = self.command(*base, *manifest, *(['--bf16-kv'] if bf else []))
+                self.assertEqual(host[host.index('--experimental-family')+1], '7')
+                self.assertEqual(guest[guest.index('-p')+1], base[1])
+                self.assertEqual(guest[guest.index('-n')+1], '320')
+                self.assertEqual(guest[guest.index('-c')+1], '512')
+                self.assertEqual(guest[guest.index('-fa')+1], 'on')
+                self.assertEqual('GGML_METAL_BF16_DISABLE=1' in host, not bf)
+                for key in ('--cache-type-k', '--cache-type-v'):
+                    self.assertEqual(key in guest, bf)
+                    if bf:
+                        self.assertEqual(guest[guest.index(key)+1], 'bf16')
+                for flag in manifest[::2]:
+                    self.assertIn(flag, host)
+                    self.assertNotIn(flag, guest)
+                self.assertNotIn('pinned.json', guest)
+                self.assertNotIn('a'*64, guest)
+
+    def test_reject_partial_or_mismatched_metal31_options(self):
+        for args in (['--flash-attention'], ['--bf16-kv'], ['--msl-default', '3.0'],
+                     ['--metal-manifest', 'untrusted'], ['--manifest-sha256', 'a'*64],
+                     ['--simd-matrix', '--mode', 'cpu'], ['--simd-matrix', '--mode', 'shared'],
+                     ['--simd-matrix', '--bf16-kv', '--msl-default', '3.0'],
+                     ['--simd-matrix', '--flash-attention', '--msl-default', '3.0'],
+                     ['--tokens', '1025', '--context', '4096']):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.command('--interactive', *args)
+
     def test_split_qwen_mount(self):
         host, guest = self.command('--prompt', 'test', '--model', str(self.root/app.QWEN7))
         self.assertEqual([host[i+1] for i, flag in enumerate(host) if flag == '--input'],

@@ -80,6 +80,23 @@ def prepare(archive, model, folder, verify, cli=CLI, *, also=()):
     return [*(files[name] for name in names), digest(ROOT/'pebble-lab/build/libc++.1.dylib')]
 
 
+def metal_options(opts):
+    check(bool(opts.metal_manifest) == bool(opts.manifest_sha256) == bool(opts.msl_default),
+          'supply --metal-manifest, --manifest-sha256 and --msl-default together')
+    if not opts.msl_default:
+        return []
+    from build_llama_metal import requests
+    from metal_manifest import load
+    manifest = opts.metal_manifest.resolve(strict=True)
+    entries, _ = requests(opts.archive, opts.msl_default, bf16=opts.bf16_kv)
+    cache = load(manifest, opts.manifest_sha256, allow_archive=False, guest_macos='14.0')
+    check(cache.keys() == entries.keys(), 'unexpected llama.cpp Metal library requests')
+    for key, (spec, _) in entries.items():
+        check((len(cache[key]) == 96) == spec.get('empty', False), 'unexpected empty Metal library')
+    return ['--metal-manifest', str(manifest), '--manifest-sha256', opts.manifest_sha256,
+            '--msl-default', opts.msl_default]
+
+
 def options(opts, mode, cli=CLI, *, trace=True, timeout=600, bf16=False):
     directory = getattr(opts, 'guest_bin', opts.out/'bin')
     command = ['run', '--gpu', opts.gpu,

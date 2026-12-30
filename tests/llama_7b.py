@@ -13,7 +13,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'tests'), str(ROOT/'tools')]
 import llama_windows as reference  # noqa: E402
-from llama_release import QWEN7, check, digest, options, prepare  # noqa: E402
+from llama_release import QWEN7, check, digest, metal_options, options, prepare  # noqa: E402
 
 CHINESE = '请从一数到一百，用中文数字书写，每个数字之间用顿号分隔。只输出数字和顿号。'
 PROMPTS = {16: 'Count from one to twenty in words, separated by commas.',
@@ -325,23 +325,6 @@ def verify_matrix(p, log, tokens, timing_only, version, bf16=False, flash=False)
         check(p.get('transferDigests') == [] and p.get('transferDigestsTruncated') is False,
               'unexpected transfers in matrix run')
         return verify_schedule(rows, tokens, bf16, flash)
-
-
-def metal_options(opts):
-    check(bool(opts.metal_manifest) == bool(opts.manifest_sha256) == bool(opts.msl_default),
-          'supply --metal-manifest, --manifest-sha256 and --msl-default together')
-    if not opts.msl_default:
-        return []
-    from build_llama_metal import requests
-    from metal_manifest import load
-    manifest = opts.metal_manifest.resolve(strict=True)
-    entries, _ = requests(opts.archive, opts.msl_default, bf16=opts.bf16_kv)
-    cache = load(manifest, opts.manifest_sha256, allow_archive=False, guest_macos='14.0')
-    check(cache.keys() == entries.keys(), 'unexpected llama.cpp Metal library requests')
-    for key, (spec, _) in entries.items():
-        check((len(cache[key]) == 96) == spec.get('empty', False), 'unexpected empty Metal library')
-    return ['--metal-manifest', str(manifest), '--manifest-sha256', opts.manifest_sha256,
-            '--msl-default', opts.msl_default]
 
 
 def verify(opts, hashes, report):
