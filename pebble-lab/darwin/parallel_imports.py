@@ -13,12 +13,13 @@ from unicorn.unicorn_py3.unicorn import uclib, uccallback
 from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_X0 as X0
 
 from native_gate import (Entry, Gate, DrawRun, MATH, LDEXP, SINCOS, THREAD_IDENTITY,
-                         Ownership, TLV, TSD, VECTOR, P, Q, U, SERVICE, NIL_ARC, NIL_ONLY, MUTEX, RW_LOCK,
+                         Ownership, TLV, TSD, VECTOR, PATTERN16, P, Q, U, SERVICE, NIL_ARC, NIL_ONLY,
+                         MUTEX, RW_LOCK, UNFAIR,
                          CLOCK_KINDS, WALL_TIME, TIME_SPEC, TLV_SLOTS, TLVTable)
 
 # Distinct from the serial predicates. These operate on owner words with
 # Windows interlocked instructions while the scheduler is parked.
-WORKER_MUTEX, WORKER_RW = 16777216, 33554432
+WORKER_MUTEX, WORKER_RW, WORKER_UNFAIR = 16777216, 33554432, 1 << 31
 
 
 class ScalarImports:
@@ -34,10 +35,13 @@ class ScalarImports:
         self.routes = (ct.c_uint8 * self.count)()
         self.allow_data = parent.inline_data
         self.vectors = set()
+        self.patterns = set()
+        self.pattern_calls = 0
         self.clocks = set()
         self.clock_calls = self.wall_calls = 0
         self.locks = set()
-        self.lock_calls = self.rw_calls = 0
+        self.unfair = set()
+        self.lock_calls = self.rw_calls = self.unfair_calls = 0
         self.nil_calls = 0
         for index, entry in enumerate(parent.state.entries[:self.count]):
             if entry.kind == NIL_ARC or (entry.kind == SERVICE and entry.reg == 1):
@@ -47,6 +51,12 @@ class ScalarImports:
                 table[index] = Entry(None, 0, NIL_ONLY, entry.kind)
                 self.entries[index] = parent.vm.imports[self.base+8*index][1:]
                 continue
+            if entry.kind == UNFAIR and self.allow_data and hasattr(uclib, 'congeal_import_lock_v1'):
+                self.routes[index] = 2
+                table[index] = Entry(None, 0, WORKER_UNFAIR, entry.reg)
+                self.entries[index] = parent.vm.imports[self.base+8*index][1:]
+                self.unfair.add(index)
+                continue
             if entry.kind in (MUTEX, RW_LOCK):
                 self.routes[index] = 1
                 worker = WORKER_MUTEX if entry.kind == MUTEX else WORKER_RW
@@ -54,6 +64,8 @@ class ScalarImports:
                 self.entries[index] = parent.vm.imports[self.base+8*index][1:]
                 self.locks.add(index)
                 continue
+            if entry.kind == PATTERN16 and self.allow_data:
+                self.patterns.add(index)
             if entry.kind == VECTOR and self.allow_data:
                 self.vectors.add(index)
             if entry.kind in CLOCK_KINDS:
@@ -61,13 +73,14 @@ class ScalarImports:
                     continue
                 self.clocks.add(index)
             if (entry.kind == THREAD_IDENTITY or entry.kind in CLOCK_KINDS or
-                    (entry.kind in (TSD, TLV, VECTOR) and parent.inline_data) or
+                    (entry.kind in (TSD, TLV, VECTOR, PATTERN16) and parent.inline_data) or
                     (entry.kind & (MATH | LDEXP | SINCOS) and parent.inline_fp)):
                 self.routes[index] = parent._route(entry.kind)
                 table[index] = Entry(entry.function, 0, entry.kind, entry.reg)
                 self.entries[index] = parent.vm.imports[self.base+8*index][1:]
-        self.shared_only = self.vectors | self.locks | self.clocks
-        self.writes = self.vectors | {i for i in self.clocks if table[i].kind in (WALL_TIME, TIME_SPEC)}
+        self.shared_only = self.unfair | self.patterns | self.vectors | self.locks | self.clocks
+        self.writes = self.unfair | self.patterns | self.vectors | {i for i in self.clocks if table[i].kind in (WALL_TIME, TIME_SPEC)}
+        self.counted = self.clocks | self.patterns
         self.prototype = bytes(table)
         self.cosine = parent.state.cosine
 
@@ -83,8 +96,13 @@ class ScalarImports:
             dispatch.state.enabled = 0
             return dispatch
         dispatch.transfers = bool(self.writes and shared)
-        if shared and self.locks:
+        if shared and (self.locks or self.unfair):
             from lock_owners import LockOwners, RWSlots
+            if self.unfair:
+                from audio_abi import AudioABI
+                audio = getattr(scheduler.vm, 'audio', None)
+                if type(audio) is AudioABI and isinstance(audio.locks, LockOwners):
+                    dispatch.state.unfair_slots = audio.locks.slots
             if isinstance(scheduler.mutex, LockOwners):
                 dispatch.state.mutex_slots = scheduler.mutex.slots
             if isinstance(scheduler.rw_slots, RWSlots):
@@ -203,7 +221,7 @@ class Dispatch:
         state = self.state
         return (state.inline_math + state.identity_calls + state.tsd_calls + state.inline_tlv +
                 state.vector_calls + state.inline_calls + state.lock_calls + state.rw_calls +
-                sum(self.entries[i].calls for i in self.spec.clocks))
+                sum(self.entries[i].calls for i in self.spec.counted))
 
     def publish(self, vm):
         state = self.state
@@ -215,6 +233,9 @@ class Dispatch:
             calls = self.entries[index].calls
             if calls:
                 vm.events[name] += calls
+                if index in self.spec.patterns:
+                    host.pattern_calls += calls
+                    self.spec.pattern_calls += calls
                 if index in self.spec.clocks:
                     host.clock_calls += calls
                     self.spec.clock_calls += calls
@@ -238,6 +259,8 @@ class Dispatch:
         host.state.vector_calls += state.vector_calls
         host.state.lock_calls += state.lock_calls
         host.state.rw_calls += state.rw_calls
-        self.spec.lock_calls += state.lock_calls
+        host.state.unfair_calls += state.unfair_calls
+        self.spec.unfair_calls += state.unfair_calls
+        self.spec.lock_calls += state.lock_calls - state.unfair_calls
         self.spec.rw_calls += state.rw_calls
         return total

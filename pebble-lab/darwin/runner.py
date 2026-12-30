@@ -200,6 +200,7 @@ def counters(vm):
         inlineMathCalls=vm.native_gate.state.inline_math if vm.native_gate else 0,
         inlineClockCalls=vm.native_gate.clock_calls if vm.native_gate else 0,
         inlineUnsafeClaims=vm.native_gate.unsafe_claims if vm.native_gate else 0,
+        inlinePatternCalls=vm.native_gate.pattern_calls if vm.native_gate else 0,
         inlineFormatCalls=vm.native_gate.format_calls if vm.native_gate else 0,
         inlinePthreadSpecificCalls=vm.native_gate.state.tsd_calls if vm.native_gate else 0,
         inlineFreadCalls=vm.native_gate.state.file_calls if vm.native_gate else 0,

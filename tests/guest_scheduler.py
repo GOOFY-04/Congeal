@@ -29,7 +29,7 @@ class SchedulerGuest(Guest):
         super().__init__(fast, timed=timed, native=native, resources=resources, cpu_model=cpu_model, symbols=(
             '_dyld_register_func_for_add_image', 'lab_image_added',
             'fgetc', 'flockfile', 'funlockfile', 'bsearch', 'lab_compare_done', 'qsort',
-            'vDSP_vadd', 'vDSP_maxv', 'vDSP_vsmul',
+            'vDSP_vadd', 'vDSP_maxv', 'vDSP_vsmul', 'memset_pattern16',
             'probe', 'snprintf', 'usleep', 'poll', 'recv', 'accept', 'fread', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
             'sin', 'sinf', 'pow', 'powf', 'ldexp', 'ldexpf', '__sincos_stret', '__sincosf_stret',
             'pthread_mutex_lock', 'pthread_mutex_unlock', 'pthread_mutex_trylock',

@@ -52,8 +52,12 @@ interlocked compare-exchange changes only its 64-bit owner word.
 Missing tags, hash collisions, recursive acquisitions, multiple readers,
 other owners and waiters go through the original service instruction.
 The guest can block there without blocking a Windows pool thread.
-Speculative snapshots cannot update lock words. Foundation locks and
-`os_unfair_lock` keep their own separate serial state.
+Speculative snapshots cannot update lock words. Foundation locks remain
+serial. With the lock-word extension, a shared CPU can reserve a published
+unfair-lock owner and atomically change its aligned guest word. A mismatch
+restores the old owner. Blocking and waiter handoff stay with the scheduler.
+`committedUnfairLockCalls` counts successful worker operations separately
+from the pthread mutex count.
 
 The report counts these transitions in `committedMutexCalls` and
 `committedRWLockCalls`, also included in `committedScalarImports`.
@@ -1144,3 +1148,20 @@ The UE5 runs all used 806 render pipelines, 64 compute pipelines and
 drawing conclusions. The tests check guest overrides on descriptors,
 linked textures and ownership calls, changes to returned objects, fallback
 selectors, weak slots and nested autorelease pools.
+
+### Shared mapping refresh and short pattern writes
+
+Workers merge the two sorted address lists when refreshing guest mappings.
+The scheduler continues to validate every borrowed buffer. It never maps
+guard pages into the workers. Use `tests/guest_dispatch.py` with
+`--cases sync-64 sync-768 sync-1536` to time a single changed region.
+
+For `memset_pattern16` up to 128 bytes, the bridge reads a complete
+pattern before issuing one checked write. A constant may reside in
+readable executable memory. The destination must be ordinary writable
+data. Isolated workers leave this call to the parent.
+
+A 49-frame Director's Cut smoke test recorded 22,830 short fills including
+705 on shared workers, plus 21,965 shared unfair-lock calls. All eight
+image checks and six pointer events passed with no shared fallback,
+replayed slice or pipeline failure. This is a functional check.

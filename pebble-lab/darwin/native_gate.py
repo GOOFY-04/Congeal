@@ -27,9 +27,10 @@ TLVTable = Q * (TLV_SLOTS * 3)
 NIL_ONLY = 4194304  # Worker-only predicate, never a general service route.
 VECTOR_OPS = {'vDSP_vadd': 1, 'vDSP_maxv': 2, 'vDSP_vsmul': 3}
 NSEC_TIME, WALL_TIME, TIME_SPEC, ARC_UNSAFE_CLAIM = 67108864, 134217728, 268435456, 536870912
+PATTERN16 = 1 << 30
 CLOCK_KINDS = (UPTIME, NSEC_TIME, WALL_TIME, TIME_SPEC)
 NON_MATH = (*CLOCK_KINDS, TLV, MUTEX, UNFAIR, RESIZE, ZEROED, TSD, FREAD, RW_LOCK, THREAD_IDENTITY,
-            VECTOR, SHORT_FORMAT, ARC_UNSAFE_CLAIM)
+            VECTOR, SHORT_FORMAT, ARC_UNSAFE_CLAIM, PATTERN16)
 LOCK_OPS = {'pthread_mutex_lock': (MUTEX, 1), 'pthread_mutex_unlock': (MUTEX, -1),
             'pthread_mutex_trylock': (MUTEX, 2),
             'os_unfair_lock_lock': (UNFAIR, 1), 'os_unfair_lock_unlock': (UNFAIR, -1),
@@ -300,7 +301,7 @@ class NativeGate:
         self.arena = install(vm, self.dll)
         self.crt = ct.CDLL('ucrtbase.dll')
         self.math_calls = self.unary_calls = self.objc_calls = self.swift_calls = 0
-        self.clock_calls = self.nil_messages = self.format_calls = self.unsafe_claims = 0
+        self.pattern_calls = self.clock_calls = self.nil_messages = self.format_calls = self.unsafe_claims = 0
         self.indexed_draws = self.inline_bytes = self.range_calls = self.range_records = 0
         self.render_calls = self.render_bindings = self.render_states = self.nil_arc_calls = 0
         self.ownership = Ownership() if getattr(vm.extension, 'native_resource_refs', False) else None
@@ -348,6 +349,11 @@ class NativeGate:
             elif (name == 'objc_unsafeClaimAutoreleasedReturnValue' and self.ownership is not None
                   and name in vm.extension.functions):
                 table[index].kind = ARC_UNSAFE_CLAIM
+            elif (name == 'memset_pattern16' and self.ownership is not None and vm.frameworks
+                  and name not in vm.extension.functions and hasattr(uclib, 'congeal_import_vector_v1')
+                  and hasattr(uclib, 'congeal_import_short_write_v1')):
+                table[index].kind = PATTERN16
+                table[index].reg = int(hasattr(uclib, 'congeal_import_pattern_v1'))
             elif (name in VECTOR_OPS and self.ownership is not None and name in vm.extension.functions
                   and hasattr(uclib, 'congeal_import_vector_v1')):
                 table[index].kind = VECTOR
@@ -491,7 +497,7 @@ class NativeGate:
         """Select predicates, never implementations. Misses keep the ordinary trap."""
         if kind == SERVICE:
             return 3 if self.inline_data else 1
-        if kind in (STORE, TLV, UNFAIR, RESIZE, ZEROED, TSD, FREAD, VECTOR, SHORT_FORMAT, WALL_TIME, TIME_SPEC):
+        if kind in (STORE, TLV, UNFAIR, RESIZE, ZEROED, TSD, FREAD, VECTOR, PATTERN16, SHORT_FORMAT, WALL_TIME, TIME_SPEC):
             return 2 if self.inline_data else 0
         if kind & (MATH | LDEXP | SINCOS):
             return 4 if self.inline_fp else 0
@@ -1230,6 +1236,8 @@ class NativeGate:
                     self.objc_calls += entry.calls
                 elif entry.kind == HASH:
                     self.swift_calls += entry.calls
+                elif entry.kind == PATTERN16:
+                    self.pattern_calls += entry.calls
                 elif entry.kind == SHORT_FORMAT:
                     self.format_calls += entry.calls
                 elif entry.kind in CLOCK_KINDS:

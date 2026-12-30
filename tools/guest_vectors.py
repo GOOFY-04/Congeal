@@ -1136,6 +1136,20 @@ unsigned congeal_import_vector_ro_v1(void)
     return 1;
 }
 
+/* Fixed-size constant input and atomic guest lock-word ownership.
+ * Both use distinct tags that an earlier bridge rejects. */
+UNICORN_EXPORT
+unsigned congeal_import_pattern_v1(void)
+{
+    return 16;
+}
+
+UNICORN_EXPORT
+unsigned congeal_import_lock_v1(void)
+{
+    return 4;
+}
+
 UNICORN_EXPORT
 int congeal_import_data_v1(uc_engine *uc, uc_hook hh,
     int (*attempt)(void *, uint32_t, uint64_t *, void *,
@@ -1468,11 +1482,18 @@ int congeal_sync_v2(uc_engine *dst, uc_engine *src, uint64_t generation,
     }
     if (used != n)
         return 0;
+    /* Both arrays are sorted by guest address. Unmap in descending
+     * order so removing a row cannot shift any unvisited row. A guard
+     * still participates in the merge but never contributes a mapping.
+     * Every accessible source range has already passed the checks above. */
+    unsigned cursor = src->mapped_block_count;
     for (unsigned i = dst->mapped_block_count; i-- > 0;) {
         MemoryRegion *old = dst->mapped_blocks[i];
         if (old == private_stubs)
             continue;
-        MemoryRegion *mr = src->memory_mapping(src, old->addr);
+        while (cursor && src->mapped_blocks[cursor - 1]->addr > old->addr)
+            --cursor;
+        MemoryRegion *mr = cursor ? src->mapped_blocks[cursor - 1] : NULL;
         if (mr && old->addr == mr->addr && old->end == mr->end &&
             old->perms == mr->perms && old->ram_block &&
             (old->ram_block->flags & 1) && old->ram_block->host == mr->ram_block->host)
@@ -1481,13 +1502,23 @@ int congeal_sync_v2(uc_engine *dst, uc_engine *src, uint64_t generation,
             uc_mem_unmap(dst, old->addr, old->end - old->addr) != UC_ERR_OK)
             return 0;
     }
+    /* Remaining rows are an exact subset. Insert in ascending order.
+     * uc_mem_map_ptr may replace mapped_blocks, so retain no iterator
+     * or pointer into that array across a call. */
+    cursor = 0;
     for (unsigned i = 0; i < src->mapped_block_count; ++i) {
         MemoryRegion *mr = src->mapped_blocks[i];
-        if (!mr->perms || dst->memory_mapping(dst, mr->addr))
+        if (!mr->perms)
             continue;
+        if (cursor < dst->mapped_block_count &&
+            dst->mapped_blocks[cursor]->addr == mr->addr) {
+            ++cursor;
+            continue;
+        }
         if (uc_mem_map_ptr(dst, mr->addr, mr->end - mr->addr,
                            mr->perms, mr->ram_block->host) != UC_ERR_OK)
             return 0;
+        ++cursor;
     }
     dst->congeal_parent = src;
     dst->congeal_parent_text_generation = src->congeal_text_generation;
@@ -1669,12 +1700,13 @@ void *HELPER(congeal_dynamic_target)(CPUARMState *env)
 MemoryRegion *congeal_direct_region_aarch64(struct uc_struct *, hwaddr, hwaddr, bool);
 
 static inline uint8_t *congeal_ram_span(struct uc_struct *uc, uint64_t addr,
-                                         hwaddr bytes, bool vector_read)
+                                         hwaddr bytes, bool vector_read, bool literal)
 {
     MemoryRegion *mr = congeal_direct_region_aarch64(uc, addr, bytes, vector_read);
     if (!mr || !mr->ram || !mr->enabled || mr->subpage ||
         mr->is_iommu || mr->container != uc->system_memory || addr < mr->addr ||
-        (mr->readonly ? (!vector_read || mr->perms != UC_PROT_READ)
+        (mr->readonly ? (!vector_read || (mr->perms != UC_PROT_READ &&
+                       !(literal && mr->perms == (UC_PROT_READ | UC_PROT_EXEC))))
                       : mr->perms != (UC_PROT_READ | UC_PROT_WRITE))) {
         return NULL;
     }
@@ -1690,7 +1722,7 @@ static inline uint8_t *congeal_ram_span(struct uc_struct *uc, uint64_t addr,
 
 static inline uint8_t *congeal_ram(struct uc_struct *uc, uint64_t addr, hwaddr bytes)
 {
-    return congeal_ram_span(uc, addr, bytes, false);
+    return congeal_ram_span(uc, addr, bytes, false, false);
 }
 
 static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
@@ -1723,6 +1755,27 @@ static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
         word->host = value;
         memcpy(words, value, 8);
         return 1;
+    }
+    /* A pattern may reside in a Mach-O text segment. Never treat this
+     * as a vector operation or allow an executable destination. */
+    if (!write && count == 0x60010u) {
+        uint8_t *src = congeal_ram_span(uc, addr, 16, true, true);
+        if (!src)
+            return 0;
+        memcpy(words, src, 16);
+        return 1;
+    }
+    /* One transition of the aligned Darwin lock word. The scheduler
+     * holds the parent parked. A stale value cannot change guest RAM. */
+    if (write && count == 0x70004u) {
+        if (!uc->congeal_shared_cpu || !addr || (addr & 3) || *words > 1)
+            return 0;
+        uint8_t *p = congeal_ram(uc, addr, 4);
+        if (!p || ((uintptr_t)p & 3))
+            return 0;
+        uint32_t expected = (uint32_t)*words;
+        return __atomic_compare_exchange_n((uint32_t *)p, &expected, expected ^ 1u,
+                                            false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     }
     /* Read only from an ordinary, live guest mapping. Immutable text and
      * constants can hold format strings, but never accept borrowed RAM,
@@ -1790,7 +1843,7 @@ static int congeal_access(void *opaque, uint64_t addr, uint64_t *words,
     }
     /* Read-only weights are legal vector inputs. Keep the short string,
      * scalar and write paths restricted to read/write mappings. */
-    uint8_t *p = congeal_ram_span(uc, addr, bytes, !write && raw && tag == 0x30000u);
+    uint8_t *p = congeal_ram_span(uc, addr, bytes, !write && raw && tag == 0x30000u, false);
     if (!p) {
         return 0;
     }

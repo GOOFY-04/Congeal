@@ -103,6 +103,92 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(report['sharedSlices'], 0)
 
     @unittest.skipUnless(hasattr(uclib, 'congeal_import_vector_v1'), 'vector transfer hook')
+    def test_short_pattern_exact_span_and_fallback(self):
+        from unittest.mock import patch
+        from guest_scheduler import SchedulerGuest
+        from unicorn.arm64_const import UC_ARM64_REG_LR as LR
+
+        vm = SchedulerGuest(native=True, resources=True)
+        vm.heap_size = 4096
+        a, b = DATA, DATA+4096
+        for pos in (a, b):
+            vm.uc.mem_map(pos, 4096, 3)
+        pattern = bytes(range(16))
+        guard = b'\xee'*256
+        count = 0
+
+        def fill(dest, src, size, *, fast=True, suppress=False):
+            nonlocal count
+            before = vm.native_gate.pattern_calls
+            vm.uc.reg_write_batch([(LR, RETURN), (X0, dest), (X0+1, src), (X0+2, size)])
+            with patch.object(vm, 'service', wraps=vm.service) as slow:
+                if suppress:
+                    slow.return_value = 0
+                vm.scheduler.run(vm.stubs['_memset_pattern16'], RETURN, 2_000_000)
+                self.assertEqual(slow.call_count, int(not fast))
+                if not fast:
+                    self.assertEqual(slow.call_args.args[:4], ('memset_pattern16', dest, src, size))
+            self.assertEqual(vm.uc.reg_read(X0), 0)
+            self.assertEqual(vm.native_gate.pattern_calls-before, int(fast))
+            count += 1
+            self.assertEqual(vm.events['memset_pattern16'], count)
+
+        fill(0, 0, 0)
+        for n in (1, 2, 4, 8, 12, 15, 16, 17, 31, 32, 63, 64, 127, 128, 129):
+            vm.uc.mem_write(a, guard)
+            vm.uc.mem_write(a+3, pattern)
+            expected = bytearray(vm.uc.mem_read(a, 256))
+            expected[7:7+n] = (pattern*9)[:n]
+            fill(a+7, a+3, n, fast=n <= 128)
+            self.assertEqual(vm.uc.mem_read(a, 256), expected)
+        vm.uc.mem_write(b, pattern)
+        vm.uc.mem_write(a, guard)
+        vm.uc.mem_protect(b, 4096, 1)
+        fill(a+1, b, 127, fast=hasattr(uclib, 'congeal_import_vector_ro_v1'))
+        self.assertEqual(vm.uc.mem_read(a, 256), guard[:1]+(pattern*8)[:127]+guard[128:])
+        if hasattr(uclib, 'congeal_import_pattern_v1'):
+            vm.uc.mem_protect(b, 4096, 5)
+            vm.uc.mem_write(b+3, pattern)
+            fill(a+7, b+3, 81)
+            self.assertEqual(vm.uc.mem_read(a+7, 81), pattern*5+pattern[:1])
+            fill(b+16, a, 12, fast=False, suppress=True)
+            vm.uc.mem_protect(b, 4096, 4)
+            fill(a, b, 10, fast=False, suppress=True)
+            vm.uc.mem_protect(b, 4096, 1)
+        before = vm.uc.mem_read(a, 8192)
+        for dst, src, size in ((b, a, 64), (b-8, a, 16), (a, b-8, 1), (a, b+4090, 3),
+                               (1, b, 1), (a, 0, 8), (a, b, 2**32+64),
+                               (2**64-2, b, 64), (a, 2**64-2, 4)):
+            fill(dst, src, size, fast=False, suppress=True)
+        self.assertEqual(vm.uc.mem_read(a, 8192), before)
+        self.assertEqual(vm.native_gate.state.vector_calls, 0)
+        self.assertEqual(vm.native_gate.math_calls, 0)
+
+    @unittest.skipUnless(hasattr(uclib, 'congeal_import_vector_ro_v1'), 'read-only vector input')
+    def test_short_pattern_shared_workers(self):
+        for native in (True, False):
+            vm = workers(2, (0xaa1e03f8, 0xd63f0260, 0xd65f0300), same=False, native=native)
+            self.addCleanup(vm.scheduler.parallel.close)
+            pattern = bytes(reversed(range(16)))
+            b = 0x90000
+            vm.uc.mem_map(b, 4096, 1)
+            vm.uc.mem_write(b, pattern)
+            vm.uc.reg_write(X0+19, vm.stubs['_memset_pattern16'])
+            for i in range(2):
+                vm.scheduler.threads[2+i].initial_args = (b, 64+i)
+                vm.uc.mem_write(DATA+i*4096, bytes(72))
+            values, _, stats = join(vm)
+            self.assertEqual(values, [0, 0])
+            self.assertEqual(stats['sharedSlices'], 2)
+            self.assertEqual(stats['nativeTraps'], 0)
+            self.assertEqual(stats['committedPatternCalls'], 2)
+            self.assertEqual(vm.native_gate.pattern_calls, 2)
+            self.assertEqual(vm.events['memset_pattern16'], 2)
+            self.assertEqual(vm.uc.mem_read(b, 16), pattern)
+            for i in range(2):
+                self.assertEqual(vm.uc.mem_read(DATA+i*4096, 72), (pattern*5)[:64+i]+bytes(8-i))
+
+    @unittest.skipUnless(hasattr(uclib, 'congeal_import_vector_v1'), 'vector transfer hook')
     def test_checked_vectors(self):
         import numpy as np
         from guest_scheduler import SchedulerGuest
@@ -319,6 +405,69 @@ class SharedTests(unittest.TestCase):
                             self.assertEqual(scheduler.call('pthread_rwlock_destroy', p, 0, 0, 0), 0)
                     self.assertEqual(vm.events['pthread_'+lock], 4)
                     self.assertEqual(vm.events['pthread_'+unlock], 4)
+
+    def unfair_guest(self, native, code, *, same=True, n=4, shared=True):
+        from audio_abi import AudioABI
+        from swift_abi import SwiftABI
+        vm = machine(1, n, code, 0, shared=same, native=True)
+        vm.scheduler.parallel = Parallel(n, shared=shared, native=native)
+        self.addCleanup(vm.scheduler.parallel.close)
+        vm.abi.get = SwiftABI.get.__get__(vm)
+        vm.audio = AudioABI.__new__(AudioABI)
+        vm.audio.vm, vm.audio.locks = vm, {}
+        vm.native_gate.begin_slice()
+        for p in range(DATA, DATA+4096*(1 if same else n), 4096):
+            vm.uc.mem_write(p, struct.pack('<IIQ', 0, 0xdeadbeef, 0))
+            vm.audio.call('os_unfair_lock_lock', p, 0, 0, 0)
+            vm.audio.call('os_unfair_lock_unlock', p, 0, 0, 0)
+        vm.uc.reg_write_batch([(X0+19, vm.stubs['_os_unfair_lock_lock']),
+                               (X0+20, vm.stubs['_os_unfair_lock_unlock']),
+                               (X0+23, vm.stubs['_usleep'])])
+        return vm
+
+    @unittest.skipUnless(hasattr(uclib, 'congeal_import_lock_v1'), 'shared lock words')
+    def test_shared_unfair_updates_and_parked_handoff(self):
+        for native in (True, False):
+            for shared, same in ((True, False), (True, True), (False, True)):
+                delay = (0xd2800000 | 1000 << 5, 0xd63f02e0) if same else ()
+                code = (0xaa1e03f8, 0xaa0003f5, 0xd63f0260, 0xf94006b6, *delay,
+                        0x910006d6, 0xf90006b6, 0xaa1503e0, 0xd63f0280, 0xaa1603e0, 0xd65f0300)
+                vm = self.unfair_guest(native, code, shared=shared, same=same)
+                values, _, stats = join(vm)
+                self.assertEqual(sorted(values), [1, 2, 3, 4] if same else [1]*4)
+                for i in range(1 if same else 4):
+                    ptr = DATA+i*4096
+                    self.assertEqual(vm.uc.mem_read(ptr, 16),
+                                     struct.pack('<IIQ', 0, 0xdeadbeef, 4 if same else 1))
+                    self.assertNotIn(ptr, vm.audio.locks)
+                self.assertEqual(stats['committedMutexCalls'], 0)
+                if not shared:
+                    self.assertEqual(stats['committedUnfairLockCalls'], 0)
+                elif not same:
+                    self.assertEqual(stats['committedUnfairLockCalls'], 8)
+                    self.assertEqual(stats['nativeTraps'], 0)
+                else:
+                    self.assertGreater(stats['committedUnfairLockCalls'], 0)
+                self.assertEqual(vm.events['os_unfair_lock_lock'], 4)
+                self.assertEqual(vm.events['os_unfair_lock_unlock'], 4)
+
+    @unittest.skipUnless(hasattr(uclib, 'congeal_import_lock_v1'), 'shared lock words')
+    def test_unfair_trylock_and_failed_word_rollback(self):
+        for native in (True, False):
+            code = (0xaa1e03f8, 0xd63f0260, 0xd65f0300)
+            vm = self.unfair_guest(native, code, n=2)
+            vm.uc.reg_write(X0+19, vm.stubs['_os_unfair_lock_trylock'])
+            values, _, stats = join(vm)
+            self.assertEqual(sorted(values), [0, 1])
+            self.assertEqual(vm.audio.locks[DATA], 2+values.index(1))
+            self.assertEqual(vm.uc.mem_read(DATA, 8), struct.pack('<II', 1, 0xdeadbeef))
+            self.assertEqual(stats['committedUnfairLockCalls'], 1)
+            vm = self.unfair_guest(native, code, n=2)
+            vm.uc.mem_write(DATA, struct.pack('<I', 2))
+            with self.assertRaisesRegex(ValueError, 'invalid os_unfair_lock'):
+                join(vm)
+            self.assertNotIn(DATA, vm.audio.locks)
+            self.assertEqual(vm.uc.mem_read(DATA, 8), struct.pack('<II', 2, 0xdeadbeef))
 
     def test_parked_owner_and_contenders(self):
         # Use a slow service while holding the cached lock. A peer can
@@ -669,6 +818,44 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(vm.events['pthread_self'], 4)
         self.assertEqual(result['committedScalarImports'], 4)
         self.assertEqual(result['sharedSlices'], 4)
+
+    def test_interleaved_mapping_refresh(self):
+        # Change the first, middle and last ranges at once. The middle
+        # ranges straddle the gate and repeatedly become non-readable.
+        vm = workers(2, INC, 11)
+        parallel = vm.scheduler.parallel
+        self.addCleanup(parallel.close)
+        imports = parallel._imports(vm)
+        shared = parallel.shared
+        gate = vm.native_gate.state.gate
+        addresses = [0x1000, 0x500000, gate-8192, gate+65536, gate+81920, gate+0x8000000]
+        self.assertTrue(shared.prepare(vm, imports, 2))
+        engines = [view.uc for view in shared.views]
+        previous = [None]*len(addresses)
+        for epoch, modes in enumerate(((3, 0, 1, 3, 0, 1), (0, 1, 3, None, 1, 3),
+                                        (1, None, 0, 3, 3, 0), (3, 1, 3, 0, 1, 3), (None,)*6)):
+            for i, (address, old, new) in enumerate(zip(addresses, previous, modes)):
+                if old is not None:
+                    vm.uc.mem_unmap(address, 4096)
+                if new is not None:
+                    vm.uc.mem_map(address, 4096, 3)
+                    vm.uc.mem_write(address, bytes([epoch+1, i]))
+                    if new != 3:
+                        vm.uc.mem_protect(address, 4096, new)
+            previous = modes
+            self.assertTrue(shared.prepare(vm, imports, 2))
+            self.assertEqual([v.uc for v in shared.views], engines)
+            expected = sorted(row for row in vm.uc.mem_regions() if row[2])
+            for engine in engines:
+                self.assertEqual(sorted(engine.mem_regions()), expected)
+                for i, (addr, mode) in enumerate(zip(addresses, modes)):
+                    if mode:
+                        self.assertEqual(engine.mem_read(addr, 2), bytes([epoch+1, i]))
+                    else:
+                        with self.assertRaises(u.UcError):
+                            engine.mem_read(addr, 1)
+        self.assertEqual(shared.rebuilds, 1)
+        self.assertEqual(shared.refreshes, 5)
 
     def test_remap_generation_and_code(self):
         vm = workers(2, INC, 11)

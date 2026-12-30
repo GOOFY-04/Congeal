@@ -19,7 +19,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CASES = ('loop', 'direct', 'blr', 'rotate-96', 'stride-64k', 'stub', 'release-nil')
-CASES = (*DEFAULT_CASES, 'rmw-32', 'rmw-64', 'rmw-exclusive', 'snprintf', 'pair-32', 'pair-64', 'pair-stack', 'frame-call',
+CASES = (*DEFAULT_CASES, 'sync-64', 'sync-768', 'sync-1536', 'rmw-32', 'rmw-64', 'rmw-exclusive', 'snprintf', 'pair-32', 'pair-64', 'pair-stack', 'frame-call',
          'sdot', 'sdot-index', 'udot', 'udot-index', 'text-call', 'text-branch',
          'text-blr', 'text-rotate', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf', 'message-nil', 'flags-32', 'flags-64',
          'maps-32', 'maps-160', 'maps-384', 'maps-768',
@@ -100,6 +100,49 @@ def mapping_trial(name, count, read):
     return cycles/calls
 
 
+def sync_trial(name, count, read):
+    """Refresh an existing shared view after one mapping change.
+
+    Time only congeal_sync_v2. The initial mapping, parent-side edits and
+    content checks are outside the measured interval.
+    """
+    from guest_shared import workers, INC
+    from unicorn.unicorn_py3.unicorn import uclib
+    from runtime import GATE
+    live = int(name.split('-')[-1])
+    vm = workers(2, INC, native=False)
+    parallel = vm.scheduler.parallel
+    try:
+        base = 0x2000000
+        for i in range(live):
+            vm.uc.mem_map(base + i*8192, 4096, 3)
+        shared = parallel.shared
+        if not shared.prepare(vm, parallel._imports(vm), 2):
+            raise RuntimeError('shared CPU unavailable')
+        child = shared.views[0].uc
+        if not hasattr(uclib, 'congeal_sync_v2'):
+            raise RuntimeError('shared CPU mapping refresh unavailable')
+        calls = max(32, count//4096)
+        cycles = 0
+        for i in range(calls):
+            addr = base + ((i*109) % live)*8192
+            vm.uc.mem_unmap(addr, 4096)
+            vm.uc.mem_map(addr, 4096, 1 if i % 2 else 3)
+            marker = struct.pack('<QQ', i, addr)
+            vm.uc.mem_write(addr, marker)
+            args = child._uch, vm.uc._uch, uclib.congeal_generation_v1(vm.uc._uch), GATE, None, 0
+            start = read()
+            ok = uclib.congeal_sync_v2(*args)
+            cycles += read()-start
+            if not ok or child.mem_read(addr, 16) != marker:
+                raise RuntimeError('shared CPU mapping refresh failed')
+        if cycles <= 0 or sorted(child.mem_regions()) != sorted(vm.uc.mem_regions()):
+            raise RuntimeError('unexpected worker memory layout')
+        return cycles/calls
+    finally:
+        parallel.close()
+
+
 def atomic_trial(name, count, read):
     """One actual shared CPU with private translation and a live RW parent view.
 
@@ -138,6 +181,8 @@ def trial(name, count, read):
 
     if name.startswith('rmw-'):
         return atomic_trial(name, count, read)
+    if name.startswith('sync-'):
+        return sync_trial(name, count, read), None, None
     if name.startswith('maps-'):
         return mapping_trial(name, count, read), None, None
     vm = SchedulerGuest(native=True, resources=name in ('tlv', 'snprintf'), cpu_model=UC_CPU_ARM64_MAX)
@@ -401,7 +446,7 @@ def measure(channels, options):
             for i in (first, 1-first):
                 channels[i].send((name, options.iterations))
                 row[i], clock, gate = receive(channels[i])
-                if clock is None and gate is None and name.startswith('maps-'):
+                if clock is None and gate is None and name.startswith(('maps-', 'sync-')):
                     continue
                 flags = dict(inlineClock=clock, inlineImports=gate)
                 if caps[i] is not None and caps[i] != flags:

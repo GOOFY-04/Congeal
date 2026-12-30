@@ -181,7 +181,8 @@ enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL
        NIL_ONLY = 4194304, SHORT_FORMAT = 8388608,
        WORKER_MUTEX = 16777216, WORKER_RW = 33554432,
        NSEC_TIME = 67108864, WALL_TIME = 134217728, TIME_SPEC = 268435456,
-       ARC_UNSAFE_CLAIM = 536870912 };
+       ARC_UNSAFE_CLAIM = 536870912, PATTERN16 = 1073741824 };
+#define WORKER_UNFAIR UINT32_C(0x80000000)
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -835,6 +836,39 @@ static int worker_lock(Gate *gate, Entry *entry, uint64_t *x)
     return 1;
 }
 
+// Reserve the owner while testing the guest's 32-bit state. A competing
+// lane can only miss and park at its original SVC. The scheduler cannot
+// observe the temporary tag until all lanes have joined. Atomically
+// restore the previous owner on a stale word or failed memory check.
+static int worker_unfair(void *uc, Gate *gate, Entry *entry, uint64_t *x, Transfer access)
+{
+    uint64_t key = x[0];
+    if (!gate->unfair_slots || !key || (key & 3) || !gate->thread || gate->thread > INT32_MAX ||
+        gate->pending || !gate->draws || gate->draws->limit || gate->bindings || gate->arc_return ||
+        (entry->reg != -1 && entry->reg != 1 && entry->reg != 2))
+        return 0;
+    uint64_t *slot = gate->unfair_slots + 2 * (((key >> 2) ^ (key >> 14)) & (LOCK_SLOTS - 1));
+    if (slot[0] != key)
+        return 0;
+    int unlock = entry->reg == -1;
+    LONG64 self = (LONG64)gate->thread;
+    LONG64 expected = unlock ? self : 0;
+    volatile LONG64 *owner = (volatile LONG64 *)(slot + 1);
+    if (InterlockedCompareExchange64(owner, -1, expected) != expected)
+        return 0;
+    uint64_t word = (uint32_t)unlock;
+    if (!access(uc, key, &word, 0x70004u, 1)) {
+        InterlockedExchange64(owner, expected);
+        return 0;
+    }
+    InterlockedExchange64(owner, unlock ? 0 : self);
+    x[0] = entry->reg == 2;
+    ++entry->calls;
+    ++gate->lock_calls;
+    ++gate->unfair_calls;
+    return 1;
+}
+
 static int host_send(Gate *gate, uint64_t *x)
 {
     HostSends *s = gate->host;
@@ -1321,6 +1355,34 @@ static int short_format(void *uc, Gate *gate, Entry *entry, uint64_t *x, Transfe
     return 1;
 }
 
+// Snapshot the pattern even if the output aliases its source. Publish a
+// single checked write, including a non-aligned or partial final repeat.
+// A failed transfer must leave both the destination and x0 untouched.
+static int fill_pattern16(void *uc, Gate *gate, Entry *entry, uint64_t *x, Transfer access)
+{
+    uint64_t data[16];
+    if (x[2] > sizeof(data) || gate->pending || !gate->draws || gate->draws->limit ||
+        (gate->bindings && gate->bindings->limit) || descriptor_active(gate))
+        return 0;
+    unsigned n = (unsigned)x[2];
+    if (n) {
+        if (!x[0] || !x[1] || x[1] > UINT64_MAX - 15 || x[0] > UINT64_MAX - (n - 1))
+            return 0;
+        // Modern engines allow a fixed 16-byte literal in readable text.
+        // Older ones still support aligned data or checked byte reads.
+        unsigned tag = entry->reg ? 0x60000u : (x[1] & 3) ? 0x10000u : 0x30000u;
+        if (!access(uc, x[1], data, tag + 16, 0))
+            return 0;
+        for (unsigned i = 16; i < n; i += 16)
+            memcpy((uint8_t *)data + i, data, 16);
+        if (!access(uc, x[0], data, 0x20000u + n, 1))
+            return 0;
+    }
+    x[0] = 0;
+    ++entry->calls;
+    return 1;
+}
+
 // A second, optional predicate may use checked copies only. The engine
 // retains control of the address space and all ordinary memory hooks.
 __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, void *uc, Transfer access)
@@ -1344,6 +1406,10 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
         ++entry->calls;
         return 1;
     }
+    if (entry->kind == WORKER_UNFAIR)
+        return worker_unfair(uc, gate, entry, x, access);
+    if (entry->kind == PATTERN16)
+        return fill_pattern16(uc, gate, entry, x, access);
     if (entry->kind == SHORT_FORMAT)
         return short_format(uc, gate, entry, x, access);
     if (entry->kind == VECTOR)
