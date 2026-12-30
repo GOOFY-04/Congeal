@@ -179,7 +179,9 @@ enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL
        MUTEX = 4096, UNFAIR = 8192, RESIZE = 16384, ZEROED = 32768, TSD = 65536, FREAD = 131072,
        UPTIME = 262144, RW_LOCK = 524288, THREAD_IDENTITY = 1048576, VECTOR = 2097152,
        NIL_ONLY = 4194304, SHORT_FORMAT = 8388608,
-       WORKER_MUTEX = 16777216, WORKER_RW = 33554432 };
+       WORKER_MUTEX = 16777216, WORKER_RW = 33554432,
+       NSEC_TIME = 67108864, WALL_TIME = 134217728, TIME_SPEC = 268435456,
+       ARC_UNSAFE_CLAIM = 536870912 };
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -969,6 +971,45 @@ static int pool_send(Gate *gate, const Entry *entry, uint64_t *x)
     return 1;
 }
 
+// Guest wall time uses a distinct epoch from QueryPerformanceCounter.
+// FILETIME is returned by value into private host storage only.
+static int precise_utc(uint64_t *ns)
+{
+    FILETIME stamp;
+    GetSystemTimePreciseAsFileTime(&stamp);
+    uint64_t ticks = ((uint64_t)stamp.dwHighDateTime << 32) | stamp.dwLowDateTime;
+    uint64_t epoch = UINT64_C(116444736000000000);
+    if (ticks < epoch || ticks - epoch > UINT64_MAX / 100)
+        return 0;
+    *ns = (ticks - epoch) * 100;
+    return 1;
+}
+
+static int clock_value(Gate *gate, Entry *entry, uint64_t id, uint64_t *ns)
+{
+    if (gate->pending || !gate->draws || gate->draws->limit ||
+        (gate->bindings && gate->bindings->limit) || descriptor_active(gate) ||
+        (gate->host && gate->host->used) || (gate->pools && gate->pools->count))
+        return 0;
+    if (entry->kind == WALL_TIME)
+        return precise_utc(ns);
+    if (entry->kind != UPTIME) {
+        // clock_gettime/clock_gettime_nsec_np take a 32-bit clockid_t.
+        // CPU time, unsupported IDs and errno changes stay with the parent.
+        switch ((uint32_t)id) {
+            case 0: return precise_utc(ns);
+            case 4: case 5: case 6: case 8: case 9: break;
+            default: return 0;
+        }
+    }
+    LARGE_INTEGER now;
+    if (entry->reg <= 0 || !QueryPerformanceCounter(&now) || now.QuadPart < 0 ||
+        now.QuadPart > INT64_MAX / entry->reg)
+        return 0;
+    *ns = (uint64_t)now.QuadPart * (unsigned)entry->reg;
+    return 1;
+}
+
 __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
 {
     Gate *gate = opaque;
@@ -1033,16 +1074,21 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
         ++entry->calls;
         return 1;
     }
-    if (entry->kind == UPTIME) {
-        // The host verified an exact integral nanosecond scale and epoch.
-        // A time query must not overtake deferred guest messages.
-        LARGE_INTEGER now;
-        if (entry->reg <= 0 || gate->pending || gate->draws->limit ||
-            (gate->bindings && gate->bindings->limit) || descriptor_active(gate) ||
-            !QueryPerformanceCounter(&now) || now.QuadPart < 0 ||
-            now.QuadPart > INT64_MAX / entry->reg)
+    if (entry->kind == UPTIME || entry->kind == NSEC_TIME) {
+        uint64_t ns;
+        if (!clock_value(gate, entry, x[0], &ns))
             return 0;
-        x[0] = (uint64_t)now.QuadPart * (unsigned)entry->reg;
+        x[0] = ns;
+        ++entry->calls;
+        return 1;
+    }
+    if (entry->kind == ARC_UNSAFE_CLAIM) {
+        // LibSystem returns the argument unchanged. A pending +1 offer
+        // must go through the canonical service to consume the ARC token.
+        if (gate->pending || gate->draws->limit ||
+            (gate->bindings && gate->bindings->limit) || descriptor_active(gate) ||
+            (gate->host && gate->host->used) || (gate->pools && gate->pools->count))
+            return 0;
         ++entry->calls;
         return 1;
     }
@@ -1277,6 +1323,20 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
         (gate->arc_return && *gate->arc_return))
         return 0;
     Entry *entry = gate->entries + index;
+    if (entry->kind == WALL_TIME || entry->kind == TIME_SPEC) {
+        const int timeval = entry->kind == WALL_TIME;
+        uint64_t ptr = x[timeval ? 0 : 1], ns;
+        if (!ptr || !clock_value(gate, entry, x[0], &ns))
+            return 0;
+        uint64_t words[2] = { ns / 1000000000, ns % 1000000000 };
+        if (timeval)
+            words[1] /= 1000; // signed 32-bit microseconds and four zero padding bytes
+        if (!access(uc, ptr, words, 0x20000u + 16, 1))
+            return 0;
+        x[0] = 0;
+        ++entry->calls;
+        return 1;
+    }
     if (entry->kind == SHORT_FORMAT)
         return short_format(uc, gate, entry, x, access);
     if (entry->kind == VECTOR)

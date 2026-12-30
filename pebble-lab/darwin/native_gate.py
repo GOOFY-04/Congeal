@@ -24,7 +24,10 @@ RW_LOCK, THREAD_IDENTITY, VECTOR = 524288, 1048576, 2097152
 SHORT_FORMAT = 8388608
 NIL_ONLY = 4194304  # Worker-only predicate, never a general service route.
 VECTOR_OPS = {'vDSP_vadd': 1, 'vDSP_maxv': 2, 'vDSP_vsmul': 3}
-NON_MATH = (TLV, MUTEX, UNFAIR, RESIZE, ZEROED, TSD, FREAD, UPTIME, RW_LOCK, THREAD_IDENTITY, VECTOR, SHORT_FORMAT)
+NSEC_TIME, WALL_TIME, TIME_SPEC, ARC_UNSAFE_CLAIM = 67108864, 134217728, 268435456, 536870912
+CLOCK_KINDS = (UPTIME, NSEC_TIME, WALL_TIME, TIME_SPEC)
+NON_MATH = (*CLOCK_KINDS, TLV, MUTEX, UNFAIR, RESIZE, ZEROED, TSD, FREAD, RW_LOCK, THREAD_IDENTITY,
+            VECTOR, SHORT_FORMAT, ARC_UNSAFE_CLAIM)
 LOCK_OPS = {'pthread_mutex_lock': (MUTEX, 1), 'pthread_mutex_unlock': (MUTEX, -1),
             'pthread_mutex_trylock': (MUTEX, 2),
             'os_unfair_lock_lock': (UNFAIR, 1), 'os_unfair_lock_unlock': (UNFAIR, -1),
@@ -295,7 +298,7 @@ class NativeGate:
         self.arena = install(vm, self.dll)
         self.crt = ct.CDLL('ucrtbase.dll')
         self.math_calls = self.unary_calls = self.objc_calls = self.swift_calls = 0
-        self.clock_calls = self.nil_messages = self.format_calls = 0
+        self.clock_calls = self.nil_messages = self.format_calls = self.unsafe_claims = 0
         self.indexed_draws = self.inline_bytes = self.range_calls = self.range_records = 0
         self.render_calls = self.render_bindings = self.render_states = self.nil_arc_calls = 0
         self.ownership = Ownership() if getattr(vm.extension, 'native_resource_refs', False) else None
@@ -329,13 +332,20 @@ class NativeGate:
                 continue
             if name in LOCK_OPS and self.ownership is not None:
                 table[index].kind, table[index].reg = LOCK_OPS[name]
-            elif (name in ('mach_absolute_time', 'mach_continuous_time')
-                  and self.ownership is not None and name in vm.extension.functions):
+            elif (name in ('mach_absolute_time', 'mach_continuous_time', 'clock_gettime_nsec_np',
+                           'clock_gettime', 'gettimeofday') and self.ownership is not None
+                  and (name in vm.extension.functions) == (name != 'gettimeofday')):
                 import clocks
+                kind = {'clock_gettime_nsec_np': NSEC_TIME, 'clock_gettime': TIME_SPEC,
+                        'gettimeofday': WALL_TIME}.get(name, UPTIME)
                 scale = clocks.counter_scale()
-                if not scale:
+                if (not scale or (kind != UPTIME and clocks.realtime_ns is not clocks.windows_utc)
+                        or (kind in (TIME_SPEC, WALL_TIME) and not hasattr(uclib, 'congeal_import_short_write_v1'))):
                     continue
-                table[index].kind, table[index].reg = UPTIME, scale
+                table[index].kind, table[index].reg = kind, scale
+            elif (name == 'objc_unsafeClaimAutoreleasedReturnValue' and self.ownership is not None
+                  and name in vm.extension.functions):
+                table[index].kind = ARC_UNSAFE_CLAIM
             elif (name in VECTOR_OPS and self.ownership is not None and name in vm.extension.functions
                   and hasattr(uclib, 'congeal_import_vector_v1')):
                 table[index].kind = VECTOR
@@ -479,11 +489,11 @@ class NativeGate:
         """Select predicates, never implementations. Misses keep the ordinary trap."""
         if kind == SERVICE:
             return 3 if self.inline_data else 1
-        if kind in (STORE, TLV, UNFAIR, RESIZE, ZEROED, TSD, FREAD, VECTOR, SHORT_FORMAT):
+        if kind in (STORE, TLV, UNFAIR, RESIZE, ZEROED, TSD, FREAD, VECTOR, SHORT_FORMAT, WALL_TIME, TIME_SPEC):
             return 2 if self.inline_data else 0
         if kind & (MATH | LDEXP | SINCOS):
             return 4 if self.inline_fp else 0
-        if kind in (NIL_ARC, ARC_OFFER, UNARY, MUTEX, UPTIME, RW_LOCK, THREAD_IDENTITY):
+        if kind in (NIL_ARC, ARC_OFFER, UNARY, MUTEX, UPTIME, NSEC_TIME, RW_LOCK, THREAD_IDENTITY, ARC_UNSAFE_CLAIM):
             return 1
         return 0
 
@@ -1220,8 +1230,12 @@ class NativeGate:
                     self.swift_calls += entry.calls
                 elif entry.kind == SHORT_FORMAT:
                     self.format_calls += entry.calls
-                elif entry.kind == UPTIME:
+                elif entry.kind in CLOCK_KINDS:
                     self.clock_calls += entry.calls
+                    if entry.kind == WALL_TIME:
+                        self.vm.events['sys.116'] += entry.calls
+                elif entry.kind == ARC_UNSAFE_CLAIM:
+                    self.unsafe_claims += entry.calls
                 elif entry.kind not in NON_MATH:
                     self.math_calls += entry.calls
                 entry.calls = 0

@@ -245,6 +245,8 @@ class Parallel:
                     conflictingSlices=self.conflicts, replayedSlices=self.retries,
                     committedScalarImports=self.import_calls,
                     committedNilImports=self.imports.nil_calls if self.imports else 0,
+                    committedClockCalls=self.imports.clock_calls if self.imports else 0,
+                    committedTimevalCalls=self.imports.wall_calls if self.imports else 0,
                     committedMutexCalls=self.imports.lock_calls if self.imports else 0,
                     committedRWLockCalls=self.imports.rw_calls if self.imports else 0,
                     committedBlockVisits=self.blocks, committedPages=self.pages,

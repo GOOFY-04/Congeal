@@ -13,7 +13,8 @@ from unicorn.unicorn_py3.unicorn import uclib, uccallback
 from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_X0 as X0
 
 from native_gate import (Entry, Gate, DrawRun, MATH, LDEXP, SINCOS, THREAD_IDENTITY,
-                         Ownership, TLV, TSD, VECTOR, P, Q, U, SERVICE, NIL_ARC, NIL_ONLY, MUTEX, RW_LOCK)
+                         Ownership, TLV, TSD, VECTOR, P, Q, U, SERVICE, NIL_ARC, NIL_ONLY, MUTEX, RW_LOCK,
+                         CLOCK_KINDS, WALL_TIME, TIME_SPEC)
 
 # Distinct from the serial predicates. These operate on owner words with
 # Windows interlocked instructions while the scheduler is parked.
@@ -33,6 +34,8 @@ class ScalarImports:
         self.routes = (ct.c_uint8 * self.count)()
         self.allow_data = parent.inline_data
         self.vectors = set()
+        self.clocks = set()
+        self.clock_calls = self.wall_calls = 0
         self.locks = set()
         self.lock_calls = self.rw_calls = 0
         self.nil_calls = 0
@@ -53,13 +56,18 @@ class ScalarImports:
                 continue
             if entry.kind == VECTOR and self.allow_data:
                 self.vectors.add(index)
-            if (entry.kind == THREAD_IDENTITY or
+            if entry.kind in CLOCK_KINDS:
+                if entry.kind in (WALL_TIME, TIME_SPEC) and not parent.short_writes:
+                    continue
+                self.clocks.add(index)
+            if (entry.kind == THREAD_IDENTITY or entry.kind in CLOCK_KINDS or
                     (entry.kind in (TSD, TLV, VECTOR) and parent.inline_data) or
                     (entry.kind & (MATH | LDEXP | SINCOS) and parent.inline_fp)):
                 self.routes[index] = parent._route(entry.kind)
                 table[index] = Entry(entry.function, 0, entry.kind, entry.reg)
                 self.entries[index] = parent.vm.imports[self.base+8*index][1:]
-        self.shared_only = self.vectors | self.locks
+        self.shared_only = self.vectors | self.locks | self.clocks
+        self.writes = self.vectors | {i for i in self.clocks if table[i].kind in (WALL_TIME, TIME_SPEC)}
         self.prototype = bytes(table)
         self.cosine = parent.state.cosine
 
@@ -74,7 +82,7 @@ class ScalarImports:
             # original pending token on the parent for the eventual claim.
             dispatch.state.enabled = 0
             return dispatch
-        dispatch.vector = bool(self.vectors and shared)
+        dispatch.transfers = bool(self.writes and shared)
         if shared and self.locks:
             from lock_owners import LockOwners, RWSlots
             if isinstance(scheduler.mutex, LockOwners):
@@ -83,7 +91,7 @@ class ScalarImports:
                 dispatch.state.rw_slots = scheduler.rw_slots.words
         if not shared:
             # Speculative slices may need replay. Never publish a lock
-            # update or a full vector from an isolated snapshot.
+            # update, elapsed time or a full vector from an isolated snapshot.
             for index in self.shared_only:
                 dispatch.entries[index].kind = 0
         if self.allow_data:
@@ -137,11 +145,11 @@ class Dispatch:
         self.state = Gate(entries=self.entries, count=spec.count, gate=spec.base, enabled=1,
                           cosine=spec.cosine, thread=ident, pthread=pthread,
                           draws=ct.pointer(DrawRun()))
-        self.failed = self.trapped = self.vector = False
+        self.failed = self.trapped = self.transfers = False
 
     def attach(self, hook, local, worker):
         self.worker = worker
-        if self.state.tsd or self.state.tlv or self.vector:
+        if self.state.tsd or self.state.tlv or self.transfers:
             # The data predicate requires an owner table. Never expose real
             # resource slots. No ownership operation exists in this table.
             if not hasattr(local, 'empty_ownership'):
@@ -162,7 +170,7 @@ class Dispatch:
         # miss, load only the page for a live key or an already initialized
         # TLV descriptor. Retry once on the worker. Changed offsets, invalid
         # keys, read-only mappings and missing pages keep the serial path.
-        if not self.state.enabled or self.spec.routes[index] != 2 or index in self.spec.vectors:
+        if not self.state.enabled or self.spec.routes[index] != 2 or index in self.spec.writes:
             return False
         arg = uc.reg_read(X0)
         state = self.state
@@ -194,7 +202,8 @@ class Dispatch:
     def calls(self):
         state = self.state
         return (state.inline_math + state.identity_calls + state.tsd_calls + state.inline_tlv +
-                state.vector_calls + state.inline_calls + state.lock_calls + state.rw_calls)
+                state.vector_calls + state.inline_calls + state.lock_calls + state.rw_calls +
+                sum(self.entries[i].calls for i in self.spec.clocks))
 
     def publish(self, vm):
         state = self.state
@@ -206,6 +215,12 @@ class Dispatch:
             calls = self.entries[index].calls
             if calls:
                 vm.events[name] += calls
+                if index in self.spec.clocks:
+                    host.clock_calls += calls
+                    self.spec.clock_calls += calls
+                    if self.entries[index].kind == WALL_TIME:
+                        vm.events['sys.116'] += calls
+                        self.spec.wall_calls += calls
         if state.inline_calls:
             # Only NIL_ONLY contributes to this counter in a worker. Events
             # were published above, so advance the parent's baseline too.

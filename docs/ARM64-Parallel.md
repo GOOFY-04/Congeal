@@ -1020,3 +1020,25 @@ and the median race rate rose from 17.35 to 18.88 FPS (+8.8%).
 The four optimized runs recorded a median of 117,333 inline pool
 function calls. All twelve game runs and their offline checks passed
 without shared fallback or replay.
+
+### Clocks on shared workers
+
+A committed worker can sample Mach uptime, Darwin nanosecond clock
+IDs, `clock_gettime` and `gettimeofday`. UTC uses the same 100 ns
+Windows clock as the interpreter. Uptime requires a verified epoch and
+an exact integral tick scale. The two output structures use the checked
+16-byte guest write. Unsupported clock IDs, CPU clocks, pending ARC
+returns, memory hooks and page-boundary misses keep the parent service.
+Isolated speculative workers never sample time.
+
+`committedClockCalls` counts the worker subset of `inlineClockCalls`.
+`committedTimevalCalls` counts only the timeval subset, including
+the corresponding syscall event exactly once. In a two-worker UE5
+test 1,172 clock calls completed on shared CPUs, including 683 timeval
+writes. A BAYSHIFT run completed 97,592 worker clock calls. Both passed
+the interaction, image and concurrency checks. Polling frequency varies
+with scheduling. These are coverage counts.
+
+`inlineUnsafeClaims` tracks the separate LibSystem pass-through for
+`objc_unsafeClaimAutoreleasedReturnValue`. If a thread has an ARC
+handoff to consume, the parent processes the import as usual.

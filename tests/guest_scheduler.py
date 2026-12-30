@@ -43,6 +43,7 @@ class SchedulerGuest(Guest):
             'swift_bridgeObjectRetain', 'swift_bridgeObjectRelease', 'swift_beginAccess', 'swift_endAccess',
             DATA_INDEX, STRING_COMPARE, *HASH_ARITY, '_tlv_bootstrap',
             'pthread_getspecific', 'pthread_setspecific', 'mach_absolute_time', 'mach_continuous_time',
+            'gettimeofday', 'clock_gettime', 'clock_gettime_nsec_np', 'objc_unsafeClaimAutoreleasedReturnValue',
             'pthread_join', 'pthread_exit', 'pthread_cond_timedwait', 'pthread_cond_timedwait_relative_np',
             'dispatch_time', 'dispatch_walltime', 'dispatch_semaphore_wait', 'dispatch_semaphore_signal',
         ))
@@ -633,6 +634,75 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(owners.slots[i:i+2], [0, 0])
         del owners[a]
         self.assertFalse(owners)
+
+    def test_checked_native_wall_time_and_clock_ids(self):
+        vm = SchedulerGuest(native=True, resources=True)
+        vm.scheduler.current.errno = RIGHT
+        vm.extension.put = vm.abi.put
+        vm.heap_size = 4096
+        gate = vm.native_gate
+        fast = int(gate.inline and bool(clocks.counter_scale()))
+        transfer = int(fast and gate.short_writes)
+
+        def invoke(name, a, b=0, hits=0):
+            before = gate.clock_calls
+            vm.uc.reg_write_batch([(X0, a), (X0+1, b), (LR, RETURN)])
+            vm.scheduler.run(vm.stubs['_'+name], RETURN, 1_000_000)
+            self.assertEqual(vm.uc.reg_read(X0+1), b)
+            self.assertEqual(gate.clock_calls-before, hits)
+            return vm.uc.reg_read(X0)
+
+        for clock_id in (0, 4, 5, 6, 8, 9, (1 << 63) + 4):
+            now = clocks.uptime_ns if clock_id else clocks.realtime_ns
+            start = now()
+            stamp = invoke('clock_gettime_nsec_np', clock_id, hits=fast)
+            self.assertTrue(start <= stamp <= now())
+            self.assertEqual(invoke('clock_gettime', clock_id, LEFT+16, transfer), 0)
+            sec, ns = struct.unpack('<qq', vm.uc.mem_read(LEFT+16, 16))
+            self.assertTrue(0 <= ns < 10**9 and stamp <= sec*10**9+ns <= now())
+        for clock_id in (12, 16):
+            invoke('clock_gettime_nsec_np', clock_id)
+        self.assertEqual(invoke('clock_gettime_nsec_np', 7), 0)
+        self.assertEqual(vm.uc.mem_read(RIGHT, 4), struct.pack('<I', 22))
+        vm.uc.mem_write(LEFT, b'?'*40)
+        start = clocks.realtime_ns()
+        self.assertEqual(invoke('gettimeofday', LEFT+8, 0, transfer), 0)
+        sec, us, pad = struct.unpack('<qiI', vm.uc.mem_read(LEFT+8, 16))
+        self.assertTrue(start-999 <= sec*10**9+us*1000 <= clocks.realtime_ns())
+        self.assertEqual(pad, 0)
+        self.assertEqual(vm.uc.mem_read(LEFT, 8) + vm.uc.mem_read(LEFT+24, 16), b'?'*24)
+        self.assertEqual(invoke('gettimeofday', 0), 0)
+        # The service handles a record straddling two mapped pages. Only a
+        # single-page writable non-executable span may use the inline store.
+        vm.uc.mem_map(LEFT+4096, 4096, 3)
+        self.assertEqual(invoke('gettimeofday', LEFT+4096-8), 0)
+        vm.uc.mem_protect(LEFT, 4096, 1)
+        self.assertEqual(invoke('gettimeofday', LEFT), 0)
+        self.assertEqual(vm.events['sys.116'], 4)
+        self.assertEqual(vm.events['gettimeofday'], 4)
+        self.assertEqual(gate.math_calls, 0)
+        with patch.object(clocks, 'realtime_ns', return_value=123456789):
+            vm = SchedulerGuest(native=True, resources=True)
+            vm.heap_size = 4096
+            gate = vm.native_gate
+            self.assertEqual(invoke('clock_gettime_nsec_np', 0), 123456789)
+            self.assertEqual(invoke('gettimeofday', LEFT), 0)
+            self.assertEqual(vm.uc.mem_read(LEFT, 16), struct.pack('<qq', 0, 123456))
+
+    def test_unsafe_claim_leaves_mismatched_arc_to_parent(self):
+        vm = SchedulerGuest(native=True, resources=True)
+        vm.heap_size = 4096
+        vm.extension.arc_returns = True
+        thread, gate = vm.scheduler.current, vm.native_gate
+        for pending in (0, LEFT, RIGHT):
+            thread.pending_return = pending
+            vm.uc.reg_write_batch([(X0, LEFT), (LR, RETURN)])
+            vm.scheduler.run(vm.stubs['_objc_unsafeClaimAutoreleasedReturnValue'], RETURN, 1_000_000)
+            self.assertEqual(vm.uc.reg_read(X0), LEFT)
+            self.assertEqual(thread.pending_return, 0)
+        self.assertEqual(vm.events['objc_unsafeClaimAutoreleasedReturnValue'], 3)
+        self.assertEqual(gate.unsafe_claims, int(gate.inline))
+        self.assertEqual(gate.math_calls, 0)
 
     def test_mach_uptime_matches_slow_clock_and_drains_pending_work(self):
         def setup():

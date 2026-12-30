@@ -369,6 +369,62 @@ class SharedTests(unittest.TestCase):
             else:
                 self.assertEqual(stats['committedMutexCalls'], 0)
 
+    def test_shared_clock_queries_and_timeval_publication(self):
+        import clocks
+        if not clocks.counter_scale():
+            self.skipTest('requires nanosecond QPC scale')
+        # Preserve the caller LR. The guest starts with its own DATA slot in x0.
+        for native in (True, False):
+            for name in ('mach_absolute_time', 'mach_continuous_time', 'clock_gettime_nsec_np',
+                         'gettimeofday', 'clock_gettime'):
+                with self.subTest(name=name, native=native):
+                    args = ()
+                    if name == 'clock_gettime':
+                        args = (0xaa0003e1, 0xd2800080)  # x1=slot, x0=CLOCK_MONOTONIC
+                    if name == 'clock_gettime_nsec_np':
+                        args = (0xd2800120,)  # CLOCK_UPTIME_RAW
+                    code = (0xaa1e03f8, *args, 0xd63f0260, 0xd65f0300)
+                    vm = workers(4, code, same=False, native=native)
+                    vm.uc.reg_write(X0+19, vm.stubs['_'+name])
+                    tv = name == 'gettimeofday'
+                    stores = tv or name == 'clock_gettime'
+                    fast = not stores or vm.native_gate.short_writes
+                    clock = clocks.realtime_ns if tv else clocks.uptime_ns
+                    start = clock()
+                    values, _, report = join(vm)
+                    stop = clock()
+                    if stores:
+                        self.assertEqual(values, [0]*4)
+                        values = []
+                        for i in range(4):
+                            sec, part, canary = struct.unpack('<3Q', vm.uc.mem_read(DATA + i*4096, 24))
+                            self.assertEqual(canary, 0)
+                            self.assertLess(part, 1_000_000 if tv else 1_000_000_000)
+                            values.append(sec*1_000_000_000 + part*(1000 if tv else 1))
+                    self.assertTrue(all(start-(999 if tv else 0) <= v <= stop for v in values))
+                    self.assertEqual(report['committedClockCalls'], 4*int(fast))
+                    self.assertEqual(report['committedTimevalCalls'], 4*int(tv and fast))
+                    self.assertEqual(report['committedScalarImports'], 4*int(fast))
+                    self.assertEqual(report['sharedFallbacks'], 0)
+                    if fast and native:
+                        self.assertEqual(report['nativeTraps'], 0)
+                    vm.native_gate.collect()
+                    self.assertEqual(vm.events[name], 4)
+                    self.assertEqual(vm.events['sys.116'], 4 if tv else 0)
+                    self.assertEqual(vm.native_gate.clock_calls, 4*int(fast))
+                    self.assertEqual(vm.native_gate.math_calls, 0)
+
+    def test_isolated_workers_never_sample_host_time(self):
+        vm = workers(2, INC)
+        parallel = vm.scheduler.parallel
+        self.addCleanup(parallel.close)
+        spec = parallel._imports(vm)
+        self.assertTrue(spec.clocks)
+        thread = vm.scheduler.threads[2]
+        worker = spec.worker(thread, vm.scheduler)
+        self.assertTrue(all(not worker.entries[i].kind for i in spec.clocks))
+        self.assertEqual(worker.calls(), 0)
+
     def test_worker_nil_messages_and_arc(self):
         # Preserve LR and supply an invalid selector. Sending to nil
         # must not inspect it or touch the parent's object table.

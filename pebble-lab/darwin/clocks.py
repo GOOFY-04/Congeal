@@ -22,6 +22,9 @@ if os.name == 'nt':
         return (stamp.value - 116444736000000000)*100
 
 
+windows_utc = realtime_ns if os.name == 'nt' else None
+
+
 def counter_scale():
     """Nanoseconds per Windows tick, only for an exact match to guest uptime."""
     if os.name != 'nt' or uptime_ns is not time.perf_counter_ns:
