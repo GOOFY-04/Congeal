@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from contextlib import ExitStack
 from functools import partial
 
+import unicorn as u
 from unicorn import UC_QUERY_PAGE_SIZE, UC_PROT_READ, UC_PROT_WRITE
 from unicorn.arm64_const import UC_ARM64_REG_SP as SP
 from guest_regions import intersecting
@@ -159,6 +160,30 @@ def commit_for_wait(lib, cmd):
     # on the launch thread after the explicit wait as before.
     commit = getattr(lib, 'rm_commit_unobserved', None)
     return commit(cmd) if commit is not None else lib.rm_commit(cmd, _completed, None)
+
+
+def _plain_memory(uc):
+    # Reserved VM, instrumentation and test doubles may override either
+    # accessor. Never bypass their bounds checks or lazy page commitment.
+    return (u.__version__ == '2.1.4' and isinstance(uc, u.Uc)
+            and getattr(uc.mem_read, '__func__', None) is u.Uc.mem_read
+            and getattr(uc.mem_write, '__func__', None) is u.Uc.mem_write)
+
+
+def _upload_bytes(uc, source, dst, length):
+    """Read checked guest addresses into an unpublished native buffer."""
+    if length >= 4096 and _plain_memory(uc):
+        from unicorn.unicorn_py3.unicorn import uclib
+        for off in range(0, length, 1 << 20):
+            n = min(1 << 20, length-off)
+            target = ct.cast(dst+off, ct.POINTER(ct.c_char))
+            status = uclib.uc_mem_read(uc._uch, source+off, target, n)
+            if status:
+                raise u.UcError(status, source+off, n)
+        return
+    for off in range(0, length, 256 << 10):
+        n = min(256 << 10, length-off)
+        ct.memmove(dst+off, bytes(uc.mem_read(source+off, n)), n)
 
 
 def _copy_download(metal, lib, cmd, dst, n, row, pitch):
@@ -779,10 +804,7 @@ class MetalABI:
             if source:
                 # Copy in bounded chunks. The source is always a guest VA.
                 dst = vm.metal.checked(self.lib.rm_contents(staging or handle))
-                chunk = 256 << 10
-                for off in range(0, length, chunk):
-                    n = min(chunk, length-off)
-                    ct.memmove(dst + off, bytes(vm.uc.mem_read(source + off, n)), n)
+                _upload_bytes(vm.uc, source, dst, length)
             ptr = vm.obj('MTLBuffer', dict(length=length, storageMode=storage,
                          resourceOptions=options, cpuCacheMode=options & 15, hazardTrackingMode=hazard, device=device))
             self.devices[ptr] = vm.ref(device, 1)
@@ -898,6 +920,38 @@ class MetalABI:
             vm.abi.put(error, 'Q', failure)
         return 0
 
+    def _restore_local(self, entry, device, addr, size):
+        """One synchronous staging allocation per released mapping."""
+        from unicorn.unicorn_py3.unicorn import uclib
+        vm, lib = self.vm, self.lib
+        capacity = 16 << 20
+        with ExitStack() as cleanup:
+            queue = vm.metal.checked(lib.rm_object(device, 1, 64))
+            cleanup.callback(vm.metal.destroy, queue)
+            dst = vm.metal.checked(lib.rm_buffer(device, capacity, 0, None))
+            cleanup.callback(vm.metal.destroy, dst)
+            rows = (Record * 3)()
+            rows[0].op, rows[2].op = 1, 4
+            rows[1].op, rows[1].a, rows[1].b = 5, entry['handle'], dst
+            for off in range(0, size, capacity):
+                n = min(capacity, size-off)
+                rows[1].args[:3] = (off, 0, n)
+                cmd = vm.metal.checked(lib.rm_record(queue, rows, len(rows)))
+                try:
+                    vm.metal.checked(commit_for_wait(lib, cmd))
+                    vm.metal.checked(lib.rm_wait(cmd, False))
+                    require(lib.rm_status(cmd) == 4, 'GPU download failed')
+                    # Only the destination returned by this device is a host
+                    # pointer. Unicorn still translates the complete guest VA.
+                    src = vm.metal.checked(lib.rm_contents(dst))
+                    data = ct.cast(src, ct.POINTER(ct.c_char))
+                    status = uclib.uc_mem_write(vm.uc._uch, addr+off, data, n)
+                    if status:
+                        raise u.UcError(status, addr+off, n)
+                    self.local_restore_bytes += n
+                finally:
+                    vm.metal.destroy(cmd)
+
     def _restore_pages(self, entry):
         vm = self.vm
         addr, size = entry['address'], entry['size']
@@ -909,6 +963,8 @@ class MetalABI:
         device = entry.get('localSharedDevice')
         unified = getattr(self.lib, 'rm_device_unified_memory', None)
         if device and size > 16 << 20 and self._transfer is None and unified and not unified(device):
+            if _plain_memory(vm.uc):
+                return self._restore_local(entry, device, addr, size)
             saved_status = self.blit_status
             try:
                 for offset in range(0, size, 16 << 20):

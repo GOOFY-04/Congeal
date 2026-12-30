@@ -748,3 +748,34 @@ Use the FP16 manifest in `$msl` from the earlier example. For BF16 select the ma
 python -I -B tests/llama_7b.py --gpu 4060 --tokens 128 --guest-bin target/qwen7-run/bin --simd-matrix --flash-attention @msl --out target/qwen7-zh-prefix
 python -I -B tests/llama_7b.py --gpu 4060 --tokens 320 --guest-bin target/qwen7-run/bin --simd-matrix --flash-attention @msl --out target/qwen7-zh-full
 ```
+
+### Moving large models between guest memory and Metal
+
+A buffer created from guest bytes now reads through Unicorn directly into
+the new host allocation in chunks of at most 1 MiB. Releasing a large
+device-local loan uses one cached 16 MiB staging buffer and one queue
+per mapping. Each Vulkan copy must finish successfully before the host
+restores those bytes through Unicorn. Original page protections and
+the rounded final page are preserved. Wrapped accessors, including
+sparse memory, keep the original path.
+
+On one RTX 4060 Laptop GPU, four instrumented ARM64 `llama-cli` runs
+used Qwen2.5-7B Q4_K_M, a 256-token context, the 128-token Chinese
+counting prefix, MSL 3.1, Flash Attention and FP16 KV. The order was
+original, updated, updated, original with separate processes. Each
+run restored 4,416,880,640 device-local bytes and returned the same
+171 characters with 39 manifest hits and 76,355 compute dispatches.
+
+| Mean of two runs, seconds | Original | Updated |
+| --- | ---: | ---: |
+| Five large buffer creations | 3.818 | 2.998 |
+| Five large mapping restorations | 2.613 | 1.192 |
+| Host thread CPU | 19.945 | 17.398 |
+| Timed GPU work | 4.316 | 4.345 |
+| Process wall time | 27.234 | 24.758 |
+
+The savings affect load and teardown. This comparison does not establish
+a change in steady-state generation rate. `tests/shared_buffers.py --workers`
+checks an additional 33,619,968-byte read-only mapping, including GPU writes
+across both staging boundaries and a partial final page, with and without
+`--local`.

@@ -3417,6 +3417,95 @@ class BufferTests(unittest.TestCase):
         self.assertFalse(api.buffer_bytes or api.managed_bytes or api.texture_bytes or api.live_texture_views
                          or api.heap_bytes or api.managed_texture_bytes)
 
+    def test_checked_upload_bytes_and_wrapped_memory(self):
+        import ctypes as ct
+        from metal_abi import _plain_memory, _upload_bytes
+        from runtime import u
+
+        uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+        base = 0x10000
+        length = (1 << 20) + 17
+        uc.mem_map(base, 1 << 20, 1)
+        uc.mem_map(base+(1 << 20), 65536, 3)
+        payload = bytes(range(256))*4096 + b'x'*17
+        uc.mem_write(base, payload)
+        dst = ct.create_string_buffer(length+2)
+
+        def check_copy():
+            ct.memset(dst, 0xab, length+2)
+            _upload_bytes(uc, base, ct.addressof(dst)+1, length)
+            self.assertEqual(dst.raw, b'\xab'+payload+b'\xab')
+
+        check_copy()
+        read = uc.mem_read
+        offsets = []
+
+        def observe(address, n):
+            offsets.append((address, n))
+            return read(address, n)
+
+        uc.mem_read = observe
+        self.assertFalse(_plain_memory(uc))
+        check_copy()
+        self.assertEqual(offsets[-1], (base+(1 << 20), 17))
+        uc.mem_read = read
+        uc.mem_unmap(base+(1 << 20), 65536)
+        with self.assertRaises(u.UcError):
+            _upload_bytes(uc, base, ct.addressof(dst)+1, length)
+
+    def test_local_restore_reuses_staging_and_checks_fences(self):
+        import ctypes as ct
+        from runtime import u
+
+        cap, tail, base = 16 << 20, 65536, 0x12340000
+        size = cap + tail
+        memory = ct.create_string_buffer(cap)
+        for fault in ('', 'wait', 'status', 'destination'):
+            with self.subTest(fault=fault):
+                uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+                uc.mem_map(base, cap if fault == 'destination' else size, 1)
+                calls, destroyed = [], []
+                api = MetalABI.__new__(MetalABI)
+                api.vm = SimpleNamespace(uc=uc, metal=SimpleNamespace(
+                    checked=lambda value: value or self.fail('unexpected null handle'), destroy=destroyed.append))
+
+                def record(queue, rows, count):
+                    self.assertEqual((queue, count, [r.op for r in rows]), (10, 3, [1, 5, 4]))
+                    off, dest, n = rows[1].args[:3]
+                    self.assertEqual((rows[1].a, rows[1].b, dest), (33, 20, 0))
+                    calls.append(('copy', off, n))
+                    return 100+off
+
+                def wait(cmd, scheduled):
+                    self.assertFalse(scheduled)
+                    calls.append(('wait', cmd))
+                    if fault == 'wait':
+                        raise RuntimeError('transfer rejected')
+                    ct.memset(memory, 0x12 if cmd == 100 else 0x34, cap if cmd == 100 else tail)
+                    return True
+
+                api.lib = SimpleNamespace(
+                    rm_object=lambda d, k, n: calls.append(('queue', d, k, n)) or 10,
+                    rm_buffer=lambda d, n, k, src: calls.append(('buffer', d, n, k, src)) or 20,
+                    rm_record=record, rm_commit_unobserved=lambda _: True, rm_wait=wait,
+                    rm_status=lambda _: 5 if fault == 'status' else 4,
+                    rm_contents=lambda _: ct.addressof(memory))
+                api.local_restore_bytes = 0
+                if fault:
+                    with self.assertRaises((RuntimeError, ValueError, u.UcError)):
+                        api._restore_local({'handle': 33}, 9, base, size)
+                else:
+                    api._restore_local({'handle': 33}, 9, base, size)
+                    self.assertEqual(uc.mem_read(base+cap-1, 2), b'\x12\x34')
+                    self.assertEqual(uc.mem_read(base+size-1, 1), b'\x34')
+                    self.assertEqual(calls, [('queue', 9, 1, 64), ('buffer', 9, cap, 0, None),
+                                             ('copy', 0, cap), ('wait', 100),
+                                             ('copy', cap, tail), ('wait', cap+100)])
+                complete = fault in ('', 'destination')
+                self.assertEqual(destroyed, [100, cap+100, 20, 10] if complete else [100, 20, 10])
+                self.assertEqual(uc.mem_read(base, 1), b'\x12' if complete else b'\0')
+                self.assertEqual(api.local_restore_bytes, size if not fault else cap if complete else 0)
+
     def test_local_borrow_restores_the_entire_protected_mapping_before_deallocation(self):
         # The GPU can write any byte of the final page even if the guest CPU
         # has read-only protection. Keep the public length for the callback.

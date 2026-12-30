@@ -68,6 +68,59 @@ def check_workers(lib, small, stage, blit, private=None, heap=None):
             vm.uc.mem_unmap(entry['address'], entry['size'])
 
 
+def check_restore(dll, device, checked, stage, staging, blit, local):
+    """Borrow a read-only tensor with a partial last page and GPU writes."""
+    from types import SimpleNamespace
+    import unicorn as u
+    from metal_abi import MetalABI, _plain_memory
+    from guest_regions import intersecting
+
+    base = 0x600000000
+    size = 2*BLOCK+(64 << 10)
+    length = size-35
+    uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+    check(_plain_memory(uc), 'expected normal guest memory accessors')
+    uc.mem_map(base, size, u.UC_PROT_READ)
+    original = bytes(range(256))*(size//256)
+    uc.mem_write(base, original)
+    handles = {1: device}
+
+    def create(kind, desc):
+        check(kind == 'MTLBuffer', 'unexpected resource')
+        handles[2] = desc
+        return 2
+
+    # Let MetalABI bind its own typed command record pointers.
+    native = ct.CDLL(str(dll.resolve()))
+    native.rm_destroy.argtypes, native.rm_destroy.restype = [P], None
+    vm = SimpleNamespace(uc=uc, trace=[], abi=SimpleNamespace(layout={}, ref_offsets={}),
+                         extension=SimpleNamespace(jit_ranges={}, mapped={base: size}, borrowed={}),
+                         metal=SimpleNamespace(lib=native, checked=checked, destroy=native.rm_destroy),
+                         handle=lambda ptr, kind: handles[ptr], obj=create, ref=lambda ptr, change: ptr)
+    api = MetalABI(vm)
+    buf = api._borrow(1, base, length, 0, 0)
+    check(buf == 2 and handles[buf]['length'] == length, 'incorrect borrowed length')
+    try:
+        entry = api.buffers[buf]
+        check(bool(entry.get('localSharedDevice')) == local, 'incorrect borrowed placement')
+        check(api._contents(buf) == base and vm.extension.borrowed == {base: size}, 'lost original range')
+        expected = bytearray(original)
+        for i, off in enumerate((BLOCK-4096, 2*BLOCK-4096, size-8192-64)):
+            ct.memset(staging, 0x51+i, 8192)
+            blit(stage, entry['handle'], 0, off, 8192)
+            expected[off:off+8192] = bytes([0x51+i])*8192
+    finally:
+        api.release_buffer(buf)
+    check(not vm.extension.borrowed and not api.buffer_bytes and not api.local_shared_bytes,
+          'outstanding borrowed allocation')
+    check(api.local_restore_bytes == (size if local else 0), 'unexpected restore byte count')
+    check(intersecting(uc, base, base+size) == [(base, base+size-1, u.UC_PROT_READ)],
+          'incorrect restored permissions')
+    check(uc.mem_read(base, size) == expected, 'restored data or final page differs')
+    uc.mem_unmap(base, size)
+    print('PASS', size, 'bytes restored with GPU writes and original guest permissions')
+
+
 def test(dll, gpu, local, workers=False):
     lib = api(dll)
     for name in ('rm_commit_unobserved', 'rm_buffer_device_local', 'rm_device_unified_memory'):
@@ -145,6 +198,8 @@ def test(dll, gpu, local, workers=False):
             blit(buf, stage, start, 0, size)
             check(ct.string_at(staging, size) == expected[start:start+size], 'readback mismatch')
         check(lib.rm_contents(buf) == mapped, 'host mapping changed')
+        if workers:
+            check_restore(dll, device, checked, stage, staging, blit, local)
         print('PASS', lib.rm_name(device).decode(), 'local' if local else 'cached', LENGTH, 'bytes')
 
 
