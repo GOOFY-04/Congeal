@@ -261,6 +261,7 @@ class SharedWorkers:
         self.heap_rounds = self.heap_peak = self.heap_views = self.table_hits = 0
         self.table_key = self.table = None
         self.buffer_rounds = self.buffer_slices = self.buffer_peak = 0
+        self.arc_slices = 0
         self.rebuilds = self.refreshes = self.rounds = self.slices = self.yields = self.fallbacks = 0
         self.blocks = self.build_ns = 0
         self.rejections = {}
@@ -284,7 +285,7 @@ class SharedWorkers:
         self.table_key = self.table = None
 
     def report(self):
-        return dict(sharedRounds=self.rounds, sharedSlices=self.slices,
+        return dict(sharedRounds=self.rounds, sharedSlices=self.slices, pendingArcSlices=self.arc_slices,
                     sparseRounds=self.sparse_rounds, sparseTouches=self.sparse_touches,
                     jitRounds=self.jit_rounds, jitRetirements=self.jit_retires, jitChecks=self.jit_checks,
                     mappedHeapRounds=self.heap_rounds, peakHeapMappings=self.heap_peak,
@@ -423,11 +424,9 @@ class SharedWorkers:
     def run(self, scheduler, spec, group, jobs, stop, micros):
         # Prepare the complete group first. No fallback or replay is safe
         # after even one CPU has entered shared guest memory.
-        pending = any(t.pending_return for t, _ in group)
         writer = any(getattr(t, 'jit_write', False) for t, _ in group)
-        if pending or writer or not self.prepare(scheduler.vm, spec, len(group)):
-            reason = ('pendingReturn' if pending else 'jitWriter' if writer
-                      else self.last_rejection or 'unknown')
+        if writer or not self.prepare(scheduler.vm, spec, len(group)):
+            reason = 'jitWriter' if writer else self.last_rejection or 'unknown'
             self.rejections[reason] = self.rejections.get(reason, 0) + 1
             self.fallbacks += 1
             return
@@ -454,6 +453,7 @@ class SharedWorkers:
         if self.jit_key is not None:
             self.jit_rounds += 1
         self.slices += len(outcomes)
+        self.arc_slices += sum(not row.imports.state.enabled for row in outcomes)
         if self.mappings:
             self.buffer_rounds += 1
             self.buffer_slices += len(outcomes)

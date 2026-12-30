@@ -64,10 +64,16 @@ class ScalarImports:
         self.cosine = parent.state.cosine
 
     def worker(self, thread, scheduler, *, shared=False):
-        if thread.pending_return:
+        if thread.pending_return and not shared:
             return None
         pthread = thread.pthread if scheduler.publish_tsd else thread.ident
         dispatch = Dispatch(self, thread.ident, pthread)
+        if thread.pending_return:
+            # The ARC handoff is thread-local. This CPU may execute ordinary
+            # instructions but must stop before its very next import. Keep the
+            # original pending token on the parent for the eventual claim.
+            dispatch.state.enabled = 0
+            return dispatch
         dispatch.vector = bool(self.vectors and shared)
         if shared and self.locks:
             from lock_owners import LockOwners, RWSlots
@@ -156,7 +162,7 @@ class Dispatch:
         # miss, load only the page for a live key or an already initialized
         # TLV descriptor. Retry once on the worker. Changed offsets, invalid
         # keys, read-only mappings and missing pages keep the serial path.
-        if self.spec.routes[index] != 2 or index in self.spec.vectors:
+        if not self.state.enabled or self.spec.routes[index] != 2 or index in self.spec.vectors:
             return False
         arg = uc.reg_read(X0)
         state = self.state

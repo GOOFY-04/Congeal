@@ -948,3 +948,32 @@ budget relative to the CPU environment improved frame calls by 1.40%
 but regressed nil messages by 2.28%, text calls by 2.16% and 32-bit
 atomic updates by 5.43%. Both experiments passed the correctness
 checks. The default engine retains the earlier translations.
+
+### Guest comparison calls and ARC handoff
+
+The fast LibSystem path now runs the bounded `bsearch` loop on ARM64.
+It calls the original comparator, uses the signed low 32 bits of its
+result and keeps one entry in the current thread's comparison stack.
+A short or misaligned guest stack, a wrapping range or a singleton
+keeps the individual host callbacks. Range and nesting limits are
+unchanged. `lab_compare_done` counts actual trips through the gate.
+The tests check visit order, duplicate keys, misses, saved registers,
+a nested search from a `qsort` comparator and invalid arguments.
+
+In a first eight-run BAYSHIFT experiment, one run failed the no-fallback
+check when a worker had an outstanding ARC return. Such a worker may
+now execute ordinary ARM64 code in shared RAM with **all** its import
+predicates disabled. Its first service traps before execution, leaving
+the pending object for the canonical CPU. Other lanes keep their own
+tables. `pendingArcSlices` tracks these restricted slices. Tests in
+both worker pools exercise independent claims and a nil call that
+consumes a pending return while the other three lanes stay inline.
+
+With the same scheduler on both sides, eight interleaved BAYSHIFT runs
+(ABBA BAAB, two workers, 160 presents each) passed including the
+offline checks. Each had zero shared fallback and zero replay. These
+runs did not themselves hit a pending ARC slice. Median whole-run time
+went from 15.696 to 14.407 s with guest-side search, down 8.2%.
+Median host thread CPU time went from 13.875 to 12.250 s, down 11.7%.
+Median race rate was 16.96 vs 16.53 FPS. The gain is in total work,
+with no demonstrated improvement to steady-state frame rate.

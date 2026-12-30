@@ -222,19 +222,33 @@ def _sort(vm, base, count, stride):
 
 
 def _compare(system, name, a, b, c, d, e):
-    from unicorn.arm64_const import UC_ARM64_REG_LR as LR
+    from unicorn.arm64_const import UC_ARM64_REG_LR as LR, UC_ARM64_REG_SP as SP
     vm = system.vm
-    stack = system.threads.current.comparisons
+    thread = system.threads.current
+    stack = thread.comparisons
     if name != 'lab_compare_done':
         count, size, cb = (c, d, e) if name == 'bsearch' else (b, c, d)
         require(size and count * size <= 128 << 20 and len(stack) < 32, 'comparison range')
         if name == 'qsort':
             require(count <= 1 << 20, 'sort element limit')
+        elif count:
+            require(cb and not cb % 4, 'invalid guest branch')
+        if (name == 'bsearch' and count > 1 and b + count * size <= 1 << 64
+                and (loop := getattr(system, 'bsearch_loop', 0))):
+            sp = vm.uc.reg_read(SP)
+            if not sp % 16 and thread.stack + 80 <= sp <= thread.stack + thread.size:
+                # Keep this thread's nesting limit across guest calls and preemption.
+                # The gate runs the original comparator and returns the final pointer.
+                stack.append((None, cb, vm.uc.reg_read(LR)))
+                return vm.branch(loop, a, b, c, d, e)
         gen = _search(a, b, c, d) if name == 'bsearch' else _sort(vm, a, b, c)
         stack.append((gen, cb, vm.uc.reg_read(LR)))
         result = None
     else:
         require(stack, 'missing comparison callback')
+        if stack[-1][0] is None:
+            vm.uc.reg_write(LR, stack.pop()[2])
+            return a
         result = (a & 0x7fffffff) - (a & 0x80000000)
     gen, cb, lr = stack[-1]
     try:

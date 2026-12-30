@@ -35,15 +35,15 @@ class SharedTests(unittest.TestCase):
             self.assertIsNone(shared.run(vm.scheduler, spec, threads, (), RETURN, 1_000_000))
 
         attempt(None)
-        threads[1][0].pending_return = 17
+        threads[1][0].jit_write = True
         attempt(None)
-        threads[1][0].pending_return = 0
+        threads[1][0].jit_write = False
         vm.pending_graphics = object()
         attempt(parallel._imports(vm))
         vm.pending_graphics = None
         attempt(None)
         report = shared.report()
-        self.assertEqual(report['sharedFallbackReasons'], {'imports': 2, 'pendingReturn': 1, 'graphics': 1})
+        self.assertEqual(report['sharedFallbackReasons'], {'imports': 2, 'jitWriter': 1, 'graphics': 1})
         self.assertEqual(report['sharedFallbacks'], 4)
         self.assertEqual(before['sharedFallbackReasons'], {})
         self.assertEqual(report['sharedSlices'], 0)
@@ -389,6 +389,41 @@ class SharedTests(unittest.TestCase):
                 self.assertEqual(gate.objc_calls, 4)
                 self.assertEqual(gate.nil_messages, 4 if symbol == 'objc_msgSend' else 0)
                 self.assertEqual(gate.nil_arc_calls, 0 if symbol == 'objc_msgSend' else 4)
+
+    def test_pending_return_only_traps_the_affected_worker(self):
+        # Lane 0 must route the first nil call to the parent to consume its
+        # pending ARC return. All three peers may complete it independently.
+        for native in (True, False):
+            vm = workers(4, (0xaa1e03f8, 0xd2800000, 0xd63f0260, 0xd65f0300), native=native)
+            vm.extension.arc_returns = True
+            vm.uc.reg_write(X0+19, vm.stubs['_objc_release'])
+            vm.scheduler.threads[2].pending_return = DATA
+            values, _, report = join(vm)
+            self.assertEqual(values, [0]*4)
+            self.assertEqual(vm.scheduler.threads[2].pending_return, 0)
+            self.assertEqual(report['pendingArcSlices'], 1)
+            self.assertEqual(report['committedNilImports'], 3)
+            self.assertEqual(report['sharedFallbacks'], 0)
+            self.assertEqual(report['replayedSlices'], 0)
+            self.assertEqual(vm.events['objc_release'], 4)
+            if native:
+                self.assertEqual(report['nativeTraps'], 1)
+
+    def test_pending_return_stays_with_its_owner_until_claim(self):
+        for native in (True, False):
+            vm = workers(2, (0xaa1e03f8, 0xd63f0260, 0xd65f0300), same=False, native=native)
+            vm.extension.arc_returns = True
+            vm.uc.reg_write(X0+19, vm.stubs['_objc_retainAutoreleasedReturnValue'])
+            for ident in (2, 3):
+                peer = vm.scheduler.threads[ident]
+                peer.pending_return = peer.arg
+            vm.ref = lambda *_: self.fail('claim retained twice')
+            values, _, report = join(vm)
+            self.assertEqual(values, [DATA, DATA+4096])
+            self.assertFalse(any(t.pending_return for t in vm.scheduler.threads.values()))
+            self.assertEqual(report['pendingArcSlices'], 2)
+            self.assertEqual(report['sharedFallbacks'], 0)
+            self.assertEqual(vm.events['objc_retainAutoreleasedReturnValue'], 2)
 
     def test_worker_objc_miss_traps_once(self):
         code = (0xaa1e03f8, 0xd63f0260, 0xd65f0300)

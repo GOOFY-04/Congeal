@@ -28,7 +28,7 @@ class SchedulerGuest(Guest):
     def __init__(self, timed=True, fast=True, native=False, resources=False, *, cpu_model=None):
         super().__init__(fast, timed=timed, native=native, resources=resources, cpu_model=cpu_model, symbols=(
             '_dyld_register_func_for_add_image', 'lab_image_added',
-            'fgetc', 'flockfile', 'funlockfile',
+            'fgetc', 'flockfile', 'funlockfile', 'bsearch', 'lab_compare_done', 'qsort',
             'vDSP_vadd', 'vDSP_maxv', 'vDSP_vsmul',
             'probe', 'snprintf', 'usleep', 'poll', 'recv', 'accept', 'fread', 'strncmp', '__chkstk_darwin', 'malloc', 'free', 'cos', 'cosf',
             'sin', 'sinf', 'pow', 'powf', 'ldexp', 'ldexpf', '__sincos_stret', '__sincosf_stret',
@@ -52,7 +52,7 @@ class SchedulerGuest(Guest):
         self.callbacks = SimpleNamespace(continuations=[], metal_stack=[], deallocators=[], functions=set())
         self.exit_status = None
         self.abi = SimpleNamespace(
-            put=lambda addr, fmt, n: self.uc.mem_write(addr, struct.pack('<' + fmt, n))
+            functions=set(), put=lambda addr, fmt, n: self.uc.mem_write(addr, struct.pack('<' + fmt, n))
         )
         self.scheduler = self.extension.threads = Threads(self, 0)
         self.results = defaultdict(list)
@@ -2570,6 +2570,93 @@ class SchedulerTests(unittest.TestCase):
         vm.scheduler.threads[2].wait = ('cond', 5, 8)
         with self.assertRaisesRegex(ValueError, 'timeout'):
             vm.scheduler.run(CODE + 192, RETURN, 100_000)
+
+    def test_bsearch_visits_and_preserves_guest_state(self):
+        import unicorn
+        from unicorn.arm64_const import UC_ARM64_REG_FP as FP
+        for timed, native in ((False, False), (True, False), (True, True)):
+            vm = SchedulerGuest(timed, native=native)
+            thread = vm.scheduler.current
+            thread.stack, thread.size = LEFT, 4096
+            # Load byte keys, return a signed int and poison the unused upper bits.
+            cb = CODE + 384
+            vm.code(384, 0x39400008, 0x39400029, 0x4B090100, 0xF2E00020, 0xD65F03C0)
+            saved = [(X19 + i, 0xABBA0022 + i) for i in range(10)]
+            saved += [(FP, 0x77007700), (LR, RETURN)]
+            visits = []
+            vm.uc.hook_add(unicorn.UC_HOOK_CODE,
+                           lambda uc, *_: visits.append(tuple(uc.reg_read_batch((X0, X0+1)))),
+                           begin=cb, end=cb)
+            values = [2, 4, 4, 4, 5, 8, 13, 21, 77, 95, 245]
+            vm.uc.mem_write(RIGHT, b''.join(bytes([x, 55, 75]) for x in values))
+            for count, key in product((0, 1, 8, len(values)), (0, 2, 4, 13, 14, 245, 255)):
+                expected = []
+                lo, hi, addr = 0, count, 0
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    expected.append((LEFT, RIGHT + mid * 3))
+                    if values[mid] == key:
+                        addr = expected[-1][1]
+                        break
+                    if values[mid] < key:
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                vm.uc.mem_write(LEFT, bytes([key]))
+                # Exercise both the ARM loop and the checked fallback on a short stack.
+                for sp in (LEFT + 4096, LEFT + 64, LEFT + 4095):
+                    visits.clear()
+                    before = vm.events['lab_compare_done']
+                    regs = [*saved, (SP, sp)]
+                    args = (LEFT, RIGHT, count, 3, cb)
+                    vm.uc.reg_write_batch(regs + [(X0+i, x) for i, x in enumerate(args)])
+                    vm.scheduler.run(vm.stubs['_bsearch'], RETURN, 1_000_000)
+                    self.assertEqual(vm.uc.reg_read(X0), addr)
+                    self.assertEqual(visits, expected)
+                    self.assertEqual(vm.events['lab_compare_done'] - before,
+                                     int(bool(expected)) if sp == LEFT + 4096 else len(expected))
+                    self.assertEqual([(r, vm.uc.reg_read(r)) for r, _ in regs], regs)
+                    self.assertEqual(thread.comparisons, [])
+
+    def test_qsort_can_nest_bsearch_in_guest_comparator(self):
+        vm = SchedulerGuest(native=True)
+        thread = vm.scheduler.current
+        thread.stack, thread.size = LEFT, 4096
+        # Save qsort arguments and call bsearch(key, sorted, 4, 1, byte_cmp).
+        # Trap if the inner call misses, otherwise compare the original pair.
+        vm.code(384, 0x39400008, 0x39400029, 0x4B090100, 0xD65F03C0)
+        vm.code(416, 0xA9BE07E0, 0xA9017BFD, 0xD2800082, 0xD2800023,
+                0xAA1303E4, 0xAA1403E1, 0xD63F02A0, 0xB5000040, 0xD4200000,
+                0xA9417BFD, 0xA8C207E0, 0xD61F0260)
+        vm.uc.mem_write(RIGHT, b'dcbaacad' + b'abcd')
+        vm.uc.reg_write_batch([(SP, LEFT + 4096), (X19, CODE + 384), (X19+1, RIGHT+8),
+                               (X19+2, vm.stubs['_bsearch']), (X0, RIGHT), (X0+1, 8),
+                               (X0+2, 1), (X0+3, CODE + 416)])
+        vm.scheduler.run(vm.stubs['_qsort'], RETURN, 1_000_000)
+        self.assertEqual(vm.uc.mem_read(RIGHT, 8), b'aaabccdd')
+        self.assertGreater(vm.events['bsearch'], 8)
+        self.assertEqual(vm.events['lab_compare_done'], 2 * vm.events['bsearch'])
+        self.assertEqual(thread.comparisons, [])
+        self.assertEqual(vm.uc.reg_read(SP), LEFT + 4096)
+        self.assertEqual(vm.uc.reg_read(LR), RETURN)
+
+    def test_bsearch_limits_apply_before_guest_loop(self):
+        from posix_abi import _compare
+        vm = SchedulerGuest(native=True)
+        s, thread = vm.extension, vm.scheduler.current
+        thread.stack, thread.size = LEFT, 4096
+        vm.uc.reg_write(SP, LEFT + 4096)
+        for count, stride in ((1, 0), ((128 << 20) + 1, 1), (2, 1 << 63)):
+            with self.assertRaisesRegex(ValueError, 'comparison range'):
+                _compare(s, 'bsearch', LEFT, RIGHT, count, stride, CODE)
+        for cb in (0, CODE+3):
+            with self.assertRaisesRegex(ValueError, 'invalid guest branch'):
+                _compare(s, 'bsearch', LEFT, RIGHT, 64, 1, cb)
+        self.assertEqual(thread.comparisons, [])
+        thread.comparisons.extend([(None, CODE, RETURN)] * 32)
+        with self.assertRaisesRegex(ValueError, 'comparison range'):
+            _compare(s, 'bsearch', LEFT, RIGHT, 2, 1, CODE)
+        self.assertEqual(len(thread.comparisons), 32)
 
     def test_imports_and_syscall(self):
         for timed, native in ((False, False), (True, False), (True, True)):

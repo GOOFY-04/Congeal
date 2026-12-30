@@ -236,12 +236,62 @@ def _install_scanners(vm, stubs):
         ])
 
 
+def _install_bsearch(vm, stubs):
+    """Keep a comparator loop inside the guest. The import owns bounds and nesting."""
+    vm.extension.bsearch_loop = 0
+    if '_bsearch' not in stubs or '_lab_compare_done' not in stubs:
+        return
+    pc, done = GATE + 0xC000, stubs['_lab_compare_done']
+    # x19..x23 hold key, base, high, stride and the original comparator.
+    # x24..x26 hold low, mid and the candidate across the guest call.
+    code = [
+        0xA9BB7BFD,  # stp x29,x30,[sp,#-80]!
+        0x910003FD,  # mov x29,sp
+        0xA90153F3,  # stp x19,x20,[sp,#16]
+        0xA9025BF5,  # stp x21,x22,[sp,#32]
+        0xA90363F7,  # stp x23,x24,[sp,#48]
+        0xA9046BF9,  # stp x25,x26,[sp,#64]
+        0xAA0003F3,  # mov x19,x0
+        0xAA0103F4,  # mov x20,x1
+        0xAA0203F5,  # mov x21,x2
+        0xAA0303F6,  # mov x22,x3
+        0xAA0403F7,  # mov x23,x4
+        0xAA1F03F8,  # mov x24,xzr
+        0x8B150319,  # loop: add x25,x24,x21
+        0xD341FF39,  # lsr x25,x25,#1
+        0x9B16533A,  # madd x26,x25,x22,x20
+        0xAA1303E0,  # mov x0,x19
+        0xAA1A03E1,  # mov x1,x26
+        0xD63F02E0,  # blr x23
+        0x7100001F,  # cmp w0,#0 (int, ignore upper bits)
+        0x540000E0,  # b.eq found
+        0x9A95B335,  # csel x21,x25,x21,lt
+        0x9A99D718,  # csinc x24,x24,x25,le
+        0xEB15031F,  # cmp x24,x21
+        0x54FFFEA3,  # b.lo loop
+        0xAA1F03E0,  # mov x0,xzr
+        0x14000002,  # b finish
+        0xAA1A03E0,  # found: mov x0,x26
+        0xA9446BF9,  # finish: ldp x25,x26,[sp,#64]
+        0xA94363F7,  # ldp x23,x24,[sp,#48]
+        0xA9425BF5,  # ldp x21,x22,[sp,#32]
+        0xA94153F3,  # ldp x19,x20,[sp,#16]
+        0xA8C57BFD,  # ldp x29,x30,[sp],#80
+    ]
+    require(GATE <= done < GATE + 0x8000 and pc + 4 * (len(code) + 1) < RETURN,
+            'bsearch helper collision')
+    code.append(0x14000000 | (((done - pc) // 4 - len(code)) & 0x3FFFFFF))
+    vm.uc.mem_write(pc, struct.pack('<%dI' % len(code), *code))
+    vm.extension.bsearch_loop = pc
+
+
 def install(vm, stubs):
     """Bind bounded byte loops outside the Python hook. Fast calls skip host event counters."""
     # Swift helper code and its write-tracking table end below offset 0x9000.
     entry = GATE + 0x9000
     require(max(vm.imports) < GATE + 0x8000, 'libc fast path import overlap')
     _install_stack_check(vm, stubs)
+    _install_bsearch(vm, stubs)
     if getattr(vm.extension, 'fast_memory', False):
         _install_memory(vm, stubs)
         _install_scanners(vm, stubs)
