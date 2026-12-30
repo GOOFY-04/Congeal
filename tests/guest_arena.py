@@ -13,7 +13,7 @@ from runner import host_counters
 from runtime import Darwin, GATE, HEAP, u
 
 
-def fixture(native, *, size=64 << 20, limit=128 << 20, alloc_limit=64 << 20, before=False):
+def fixture(native, *, size=64 << 20, limit=128 << 20, alloc_limit=64 << 20, before=False, pools=False):
     vm = Darwin.__new__(Darwin)
     vm.extension = system = GuestProcess('/', {}, run_child=None, pid=1, ppid=0, timed_slices=True)
     system.vm = vm
@@ -32,7 +32,8 @@ def fixture(native, *, size=64 << 20, limit=128 << 20, alloc_limit=64 << 20, bef
     vm.uc.mem_map(CODE, 4096, 5)
     vm.uc.mem_write(RETURN, struct.pack('<I', 0xD503201F))
     vm._argument_batch()
-    vm.stubs = vm._import_stubs((*system.unary_imports, 'calloc', 'realloc'))
+    extra = ('objc_msgSend', 'objc_autoreleasePoolPush', 'objc_autoreleasePoolPop') if pools else ()
+    vm.stubs = vm._import_stubs((*system.unary_imports, 'calloc', 'realloc', *extra))
     system.threads = Threads(vm, 0)
     if before:
         system._malloc(16)
@@ -55,6 +56,42 @@ def pairs(vm, n):
     t = time.perf_counter()
     vm.extension.threads.run(CODE, RETURN, 20_000_000)
     return time.perf_counter() - t
+
+
+def pool_fixture(native=True):
+    from objc_registry import ObjCRegistry
+    vm = fixture(native, pools=True)
+    vm.selectors, vm.classes, vm.metal_labels, vm.swift = {}, {}, {}, {}
+    vm.transitions, vm.unresolved = [], {}
+    vm.last_selectors = deque(maxlen=24)
+    vm.pipeline = vm.encoder = vm.metal_abi = None
+    vm.kit = SimpleNamespace(message=lambda *_: NotImplemented)
+    vm.cg = SimpleNamespace(functions=set())
+    vm.callbacks.functions = set()
+    vm.abi = SimpleNamespace(functions=set(), immortal=set())
+    vm.objc = ObjCRegistry(vm)
+    vm.objc.registered = True
+    for name in ('alloc', 'init', 'release', 'retain', 'autorelease'):
+        vm.objc._selector_names[vm.objc.sel(name)] = name
+    vm.pool_class = vm.objc.cls('NSAutoreleasePool')
+    return vm
+
+
+def pools(vm, count, *, steps=3, pushes=0, offset=0):
+    # Keep the class and stable selectors in x19..22. x0 flows from
+    # alloc to init to release, or directly from a push to its pop.
+    regs = (vm.pool_class, vm.selectors['alloc'], vm.selectors['init'], vm.selectors['release'],
+            count, RETURN, vm.stubs['_objc_msgSend'], vm.stubs['_objc_autoreleasePoolPush'],
+            vm.stubs['_objc_autoreleasePoolPop'])
+    vm.uc.reg_write_batch([(X0+19+i, x) for i, x in enumerate(regs)])
+    words = [0xAA1303E0, 0xAA1403E1, 0xD63F0320, 0xAA1503E1, 0xD63F0320,
+             0xAA1603E1, 0xD63F0320][:2*steps+1] if steps else []
+    words += [0xD63F0340, 0xD63F0360][:pushes]
+    words.append(0xF10006F7)
+    words.extend((0x54000001 | ((-len(words) & 0x7FFFF) << 5), 0xD65F0300))
+    vm.uc.mem_write(CODE+offset, struct.pack('<%dI' % len(words), *words))
+    vm.extension.threads.run(CODE+offset, RETURN, 5_000_000)
+    return vm.uc.reg_read(X0)
 
 
 class ArenaTests(unittest.TestCase):
@@ -306,6 +343,111 @@ class ArenaTests(unittest.TestCase):
         vm.uc.hook_del(hook)
         self.assertEqual(host_counters(vm)['inlineCallocCalls'], 0)
         self.assertEqual(host_counters(vm)['inlineReallocCalls'], 0)
+
+    def test_pool_runs_preserve_addresses_events_and_history(self):
+        refs = []
+        for native in (False, True):
+            vm = pool_fixture(native)
+            first = (vm.top + 15) & -16
+            count = 1026
+            self.assertEqual(pools(vm, count, pushes=2), 0)
+            self.assertEqual(vm.top, first + count*64 - 8)
+            self.assertFalse(vm.pools)
+            self.assertFalse(any(ob[0] == 'NSAutoreleasePool' for ob in vm.objects.values()))
+            self.assertEqual(vm.events['objc_msgSend'], 3*count)
+            self.assertEqual(vm.events['objc_autoreleasePoolPush'], count)
+            self.assertEqual(vm.events['objc_autoreleasePoolPop'], count)
+            refs.append((dict(vm.sizes), vm.events, vm.last_selectors,
+                         [i for i in vm.recent if isinstance(i, str)]))
+            if native and vm.native_gate.inline:
+                run = vm.native_gate.pools
+                self.assertGreater(run.messages, 2*count)
+                self.assertGreater(run.functions, count)
+                self.assertEqual(run.count, 0)
+                self.assertEqual(vm.native_gate.objc_calls, count*5)
+                vm.native_gate.collect()
+                self.assertEqual(vm.native_gate.objc_calls, count*5)
+        self.assertEqual(refs[0][:3], refs[1][:3])
+        # The native gate records resolved messages. The interrupt path
+        # interleaves diagnostic import tuples with each of these messages.
+        self.assertEqual(refs[0][3], refs[1][3][-len(refs[0][3]):])
+
+    def test_incomplete_pool_is_visible_on_slice_exit(self):
+        vm = pool_fixture()
+        pools(vm, 1)
+        p = pools(vm, 1, steps=1, offset=128)
+        self.assertEqual(vm.objects[p], ['NSAutoreleasePool', None, 1])
+        self.assertEqual(vm.sizes[p], 32)
+        self.assertFalse(vm.pools)
+        self.assertEqual(call(vm, 'objc_msgSend', p, vm.selectors['init']), p)
+        inner = pools(vm, 1, steps=2, offset=256)
+        self.assertEqual(vm.objects[inner], ['NSAutoreleasePool', inner+32, 1])
+        self.assertEqual(vm.sizes[inner+32], 8)
+        self.assertEqual(vm.pools, [(p+32, []), (inner+32, [])])
+        slot = vm.alloc(8)
+        vm.objc.store_weak(slot, inner)
+        child = vm.obj('NSObject', auto=True)
+        self.assertEqual(call(vm, 'objc_msgSend', inner, vm.selectors['release']), 0)
+        self.assertNotIn(child, vm.objects)
+        self.assertNotIn(inner, vm.objects)
+        self.assertEqual(vm.uc.mem_read(slot, 8), bytes(8))
+        self.assertEqual(vm.pools, [(p+32, [])])
+        self.assertEqual(call(vm, 'objc_msgSend', p, vm.selectors['release']), 0)
+        token = pools(vm, 1, steps=0, pushes=1, offset=384)
+        self.assertEqual(vm.pools, [(token, [])])
+        self.assertEqual(call(vm, 'objc_autoreleasePoolPop', token), 0)
+        self.assertFalse(vm.pools)
+
+    def test_pool_reservation_obeys_growth_and_live_selectors(self):
+        vm = pool_fixture()
+        gate = vm.native_gate
+        pools(vm, 1)
+        # A mapped object may need its pool token on the next heap page.
+        end = vm.top = HEAP + vm.heap_size - 32
+        self.assertEqual(pools(vm, 1), 0)
+        self.assertEqual(vm.sizes[end], 32)
+        self.assertEqual(vm.sizes[end+32], 8)
+        self.assertEqual(vm.heap_size, 128 << 20)
+        self.assertEqual(vm.top, end+40)
+        self.assertFalse(vm.pools)
+        self.assertNotIn(end, vm.objects)
+        # A selector in mutable guest memory must be checked on every send.
+        gate.invalidate_host_sends()
+        sel = vm.selectors['alloc']
+        del vm.objc._selector_names[sel]
+        before = gate.pools.messages
+        pools(vm, 8)
+        self.assertEqual(gate.pools.messages, before)
+        self.assertEqual(gate.pools.receiver, 0)
+
+    def test_pool_custom_method_and_intervening_retain(self):
+        from objc_registry import Method
+        vm = pool_fixture()
+        gate = vm.native_gate
+        cls = vm.objc.records[vm.pool_class]
+        # An overridden release returns 37 and does not drain its pool.
+        addr = CODE+1024
+        vm.uc.mem_write(addr, struct.pack('<2I', 0xD28004A0, 0xD65F03C0))
+        cls.methods['release'] = Method('release', vm.selectors['release'], 'Q@:', addr, False)
+        pools(vm, 1)
+        self.assertEqual(pools(vm, 1), 37)
+        self.assertEqual(vm.events['imp.release'], 2)
+        self.assertEqual(gate.pools.release, 0)
+        self.assertEqual(len(vm.pools), 2)
+        vm = pool_fixture()
+        pools(vm, 1)
+        # Replace the closing send with retain in a single uninterrupted run.
+        # A successful fallback publishes the initialized object first.
+        sel = vm.selectors['release']
+        vm.selectors['release'] = vm.selectors['retain']
+        p = pools(vm, 1, offset=128)
+        self.assertEqual(vm.objects[p], ['NSAutoreleasePool', p+32, 2])
+        self.assertEqual(call(vm, 'objc_msgSend', p, sel), 0)
+        self.assertEqual(vm.objects[p][2], 1)
+        self.assertEqual(vm.pools, [(p+32, [])])
+        self.assertEqual(call(vm, 'objc_msgSend', p, sel), 0)
+        self.assertFalse(vm.pools)
+        self.assertNotIn(p, vm.objects)
 
     def test_existing_pool_keeps_python_allocator(self):
         vm = fixture(True, before=True)

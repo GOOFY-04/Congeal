@@ -251,6 +251,16 @@ class HostSends(ct.Structure):
                 ('positions', ct.c_uint16 * MAX_BINDINGS), ('receivers', Q * MAX_BINDINGS)]
 
 
+POOL_ROWS = 128
+POOL_ALLOC, POOL_INIT, POOL_RELEASE, POOL_PUSH, POOL_POP = range(1, 6)
+
+
+class PoolRun(ct.Structure):
+    _fields_ = [(name, Q) for name in ('receiver', 'alloc', 'init', 'release', 'messages', 'functions')]
+    _fields_ += [('count', U), ('active', U), ('objects', Q * POOL_ROWS),
+                 ('tokens', Q * POOL_ROWS), ('stages', ct.c_ubyte * POOL_ROWS)]
+
+
 class Gate(ct.Structure):
     _fields_ = [('read', P), ('write', P), ('fallback', P), ('unary', P),
                 ('entries', ct.POINTER(Entry)), ('gate', Q), ('result', Q),
@@ -267,14 +277,14 @@ class Gate(ct.Structure):
                 ('file_data', ct.c_char_p), ('file_token', Q), ('file_calls', Q), ('file_bytes', Q),
                 ('file_size', U), ('file_used', U), ('rw_slots', ct.POINTER(Q)),
                 ('pthread', Q), ('rw_calls', Q), ('identity_calls', Q), ('nil_messages', Q),
-                ('vector_calls', Q), ('host', ct.POINTER(HostSends))]
+                ('vector_calls', Q), ('host', ct.POINTER(HostSends)), ('pools', ct.POINTER(PoolRun))]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 464
+                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 472 and ct.sizeof(PoolRun) == 2232
                 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208
                 and ct.sizeof(BindingRun) == 85120,
@@ -369,6 +379,10 @@ class NativeGate:
                     table[index].kind = SERVICE
                     if name == 'objc_msgSend' and vm.frameworks:
                         table[index].reg = 1
+                    elif name == 'objc_autoreleasePoolPush':
+                        table[index].reg = 2
+                    elif name == 'objc_autoreleasePoolPop':
+                        table[index].reg = 3
                     if self.ownership is not None and name == 'objc_autoreleaseReturnValue':
                         table[index].kind = ARC_OFFER
                     continue  # The checked service counts every slow call.
@@ -402,6 +416,7 @@ class NativeGate:
                           count, PC, X0, 0, ct.cast(uclib.uc_reg_read_batch, P), ct.cast(self.service, P))
         self._lock_tables = self.lock_cell = None
         self.host = HostSends()
+        self.pools = PoolRun()
         self.state.cosine = ct.cast(self.crt.cos, P)
         self.state.draws = ct.pointer(self.draws)
         if self.arena:
@@ -416,6 +431,11 @@ class NativeGate:
             self.state.attachment = ct.pointer(self.attachment)
             self.state.texture = ct.pointer(self.texture)
             self.state.host = ct.pointer(self.host)
+            if self.arena and vm.frameworks:
+                from runtime import Darwin
+                if (vm.service == Darwin.service.__get__(vm) and vm.dispatch == Darwin.dispatch.__get__(vm)
+                        and vm.obj == Darwin.obj.__get__(vm) and vm.ref == Darwin.ref.__get__(vm)):
+                    self.state.pools = ct.pointer(self.pools)
         hook = ct.c_size_t()
         err = uclib.uc_hook_add(vm.uc._uch, ct.byref(hook), u.UC_HOOK_INTR,
                                ct.cast(self.dll.import_trap, P), ct.byref(self.state), 1, 0)
@@ -471,6 +491,7 @@ class NativeGate:
         # Dynamic class registration may introduce a guest implementation
         # for an out-of-line resource. A new checked send must resolve it.
         self.host.selectors[:] = (0,) * len(HOST_OPS)
+        self.pools.receiver = self.pools.alloc = self.pools.init = self.pools.release = 0
         self.host.receiver = self.host.guard = 0
         self.lock_cell = None
 
@@ -501,6 +522,81 @@ class NativeGate:
         s = self.ownership
         return ((s.retains, s.releases, s.stores, s.autoreleased, s.offered, s.claimed)
                 if s is not None else (0, 0, 0, 0, 0, 0))
+
+    def _capture_pool(self, receiver, selector, result):
+        """Learn only stable selectors that have used the built-in implementation."""
+        vm, run = self.vm, self.pools
+        objc = vm.objc
+        if not result or not getattr(objc, 'registered', False) or not selector:
+            return
+        op = objc._selector_names.get(selector)
+        if op != 'alloc' or result not in vm.objects:
+            return
+        ob = vm.objects[result]
+        if type(ob) is not list or ob != ['NSAutoreleasePool', None, 1]:
+            return
+        cls = objc.records.get(receiver)
+        if (not cls or not cls.is_host or cls.is_meta or cls.name != 'NSAutoreleasePool'
+                or receiver != objc.cls(cls.name) or objc.resolve(receiver, 'alloc')
+                or vm.sizes.get(result) != 32 or not vm.frameworks):
+            return
+        run.receiver, run.alloc = receiver, selector
+        for name in ('init', 'release'):
+            address = objc.selectors.get(name)
+            if (address and objc._selector_names.get(address) == name
+                    and not objc.lookup(receiver, name)):
+                setattr(run, name, address)
+
+    def _flush_pools(self):
+        """Publish reservations before a service, a context switch or an error."""
+        run, vm = self.pools, self.vm
+        count, run.count, run.active = run.count, 0, 0
+        stages = bytes(run.stages)[:count]
+        objects, tokens = run.objects, run.tokens
+        sizes = vm.sizes.other
+        # A closed row could never have acquired a weak or strong reference.
+        # Its private storage still appears in the normal guest sizes table.
+        # The final row alone may be incomplete when the guest stops.
+        for i, stage in enumerate(stages):
+            if stage <= POOL_RELEASE:
+                sizes[objects[i]] = 32
+            if stage != POOL_ALLOC:
+                sizes[tokens[i]] = 8
+        if stages[-1] in (POOL_ALLOC, POOL_INIT):
+            vm.objects[objects[count-1]] = ['NSAutoreleasePool', tokens[count-1] or None, 1]
+        if stages[-1] in (POOL_INIT, POOL_PUSH):
+            vm.pools.append((tokens[count-1], []))
+        pushes, pops = stages.count(POOL_PUSH), stages.count(POOL_POP)
+        allocs = count - pushes - pops
+        released = stages.count(POOL_RELEASE)
+        messages = allocs + stages.count(POOL_INIT) + 2*released
+        self.objc_calls += messages + pushes + 2*pops
+        if pushes or pops:
+            vm.events['objc_autoreleasePoolPush'] += pushes + pops
+            vm.events['objc_autoreleasePoolPop'] += pops
+        if not allocs:
+            return
+        vm.events['objc_msgSend'] += messages
+        vm.events['msg.alloc'] += allocs
+        vm.events['msg.release'] += released
+        # Only construct the suffix that can remain in the diagnostic deques.
+        keep = max(vm.last_selectors.maxlen, vm.recent.maxlen)
+        start = count
+        while start and keep > 0:
+            start -= 1
+            if stages[start] <= POOL_RELEASE:
+                keep -= stages[start]
+        for i in range(start, count):
+            stage = stages[i]
+            if stage <= POOL_RELEASE:
+                vm.last_selectors.append('alloc')
+                vm.recent.append('msg alloc ' + hex(run.receiver))
+                if stage >= POOL_INIT:
+                    vm.last_selectors.append('init')
+                    vm.recent.append('msg init ' + hex(objects[i]))
+                if stage == POOL_RELEASE:
+                    vm.last_selectors.append('release')
+                    vm.recent.append('msg release ' + hex(objects[i]))
 
     def capture_host(self, ptr, op, kind, data):
         """Learn a single immutable selector only after its checked host service."""
@@ -994,6 +1090,8 @@ class NativeGate:
                                  and not getattr(self.vm.callbacks, 'deallocators', None))
 
     def _drain_messages(self):
+        if self.pools.count:
+            self._flush_pools()
         if self.draw_context:
             self._flush_draws()
         elif self.binding_context:
@@ -1049,6 +1147,8 @@ class NativeGate:
             self.message_index = index
         try:
             result = vm.service(name, *args)
+            if name == 'objc_msgSend' and not self.pools.receiver and self.state.pools:
+                self._capture_pool(args[0], args[1], result)
         except Exception:
             vm.recent.append((hex(uc.reg_read(LR)), name, *(hex(x) for x in args[:4])))
             raise

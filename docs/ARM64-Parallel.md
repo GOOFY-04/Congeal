@@ -977,3 +977,46 @@ went from 15.696 to 14.407 s with guest-side search, down 8.2%.
 Median host thread CPU time went from 13.875 to 12.250 s, down 11.7%.
 Median race rate was 16.96 vs 16.53 FPS. The gain is in total work,
 with no demonstrated improvement to steady-state frame rate.
+
+### Empty autorelease pools
+
+The import bridge can reserve a fresh autorelease pool entirely on the
+native side of the ARM64 engine. The Objective-C form learns the host
+class and constant selector addresses from a successful ordinary
+allocation. Method overrides, unresolved selectors, changes to the
+class registry, retained objects and unexpected messages keep their
+checked paths. The function form uses the full returned token as its
+key. A pop with a different token cannot close the current pool.
+
+The bridge never takes a guest pointer as a host address. It advances
+the existing allocation cursor only in mapped space and publishes
+every object and token size, even when a pool has already closed.
+An unfinished allocation or an open pool becomes a regular runtime
+object before the next host call, context switch or error. Each run
+holds at most 128 rows. `inlinePoolMessages` and `inlinePoolFunctions`
+are included in the ordinary Objective-C totals. See the
+[allocator and lifetime tests](../tests/guest_arena.py).
+
+With the same binaries, caches, two shared CPUs and guest search loop,
+an ABBA comparison toggled just this path in the native import table.
+All four Director's Cut runs verified 49 presentations, six pointer
+events, eight readbacks, the 3D menu and the Recruits panel. The
+optimization handled 496,277 and 499,227 Objective-C pool messages.
+
+| UE5 elapsed time | Original | With pool runs | Change |
+| --- | ---: | ---: | ---: |
+| Full test | 87.141 s | 76.680 s | −12.0% |
+| Host thread CPU | 77.266 s | 67.367 s | −12.8% |
+| Through the menu sample | 59.891 s | 53.508 s | −10.7% |
+| First to last present | 44.352 s | 36.414 s | −17.9% |
+
+These are two runs per configuration on one laptop. The last row spans
+48 frame intervals including loading and interaction, about 1.32 FPS
+with the optimization. The game remains well below real-time speed.
+
+Eight interleaved BAYSHIFT trials (ABBA BAAB, 160 presents) exercised
+the push and pop functions. Median time fell from 13.899 to 13.094 s
+and the median race rate rose from 17.35 to 18.88 FPS (+8.8%).
+The four optimized runs recorded a median of 117,333 inline pool
+function calls. All twelve game runs and their offline checks passed
+without shared fallback or replay.

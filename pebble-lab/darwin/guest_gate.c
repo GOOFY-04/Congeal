@@ -112,6 +112,18 @@ typedef struct {
 } HostSends;
 _Static_assert(sizeof(HostSends) == 2896, "host sends ABI mismatch");
 
+// Short, contiguous runs of fresh autorelease pools. The only allocator
+// operation is the same monotonic reservation as Darwin.alloc. The Python
+// side publishes sizes, objects, and any live pool before a host callback.
+enum { POOL_ROWS = 128, POOL_ALLOC = 1, POOL_INIT, POOL_RELEASE, POOL_PUSH, POOL_POP };
+typedef struct {
+    uint64_t receiver, alloc, init, release, messages, functions;
+    uint32_t count, active;
+    uint64_t objects[POOL_ROWS], tokens[POOL_ROWS];
+    uint8_t stages[POOL_ROWS];
+} PoolRun;
+_Static_assert(sizeof(PoolRun) == 2232, "autorelease pool ABI mismatch");
+
 typedef struct {
     int (*read)(void *, int, void *);
     int (*write)(void *, int, const void *);
@@ -151,6 +163,7 @@ typedef struct {
     uint64_t *rw_slots;
     uint64_t pthread, rw_calls, identity_calls, nil_messages, vector_calls;
     HostSends *host;
+    PoolRun *pools;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -159,7 +172,7 @@ _Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
-_Static_assert(sizeof(Gate) == 464 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 472 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
@@ -194,7 +207,8 @@ static int descriptor_active(const Gate *gate)
 static int arc_return(Gate *gate, Entry *entry, uint64_t value)
 {
     Ownership *state = gate->ownership;
-    if (!state || !gate->arc_return || !gate->draws || gate->draws->limit ||
+    if (!state || !gate->arc_return || (gate->pools && gate->pools->active) ||
+        !gate->draws || gate->draws->limit ||
         (gate->bindings && gate->bindings->limit) || descriptor_active(gate) ||
         !owner(state, value))
         return 0;
@@ -883,6 +897,78 @@ static int nil_message(Gate *gate, Entry *entry, uint64_t receiver)
     return 1;
 }
 
+// No guest address is dereferenced. A miss cannot change the allocation
+// cursor, receiver or pending pool. A different message materializes the
+// current row before it can retain, reference or autorelease any object.
+static int pool_send(Gate *gate, const Entry *entry, uint64_t *x)
+{
+    PoolRun *r = gate->pools;
+    Arena *a = gate->arena;
+    if (!r || !a || gate->pending || gate->draws->limit ||
+        (gate->bindings && gate->bindings->limit) || descriptor_active(gate) ||
+        (gate->host && gate->host->used))
+        return 0;
+    uint32_t i = r->count;
+    unsigned stage;
+    if (!r->active) {
+        if (i >= POOL_ROWS)
+            return 0;
+        if (entry->reg == 2) {
+            stage = POOL_PUSH;
+        } else if (entry->reg == 1 && r->receiver && x[0] == r->receiver &&
+                   x[1] && x[1] == r->alloc) {
+            stage = POOL_ALLOC;
+        } else {
+            return 0;
+        }
+    } else {
+        --i;
+        if (r->active == POOL_PUSH) {
+            if (entry->reg != 3 || x[0] != r->tokens[i])
+                return 0;
+            stage = POOL_POP;
+        } else {
+            if (entry->reg != 1 || x[0] != r->objects[i] || !x[1])
+                return 0;
+            if (r->active == POOL_ALLOC && x[1] == r->init)
+                stage = POOL_INIT;
+            else if (r->active == POOL_INIT && x[1] == r->release)
+                stage = POOL_RELEASE;
+            else
+                return 0;
+        }
+    }
+    if (stage == POOL_RELEASE || stage == POOL_POP) {
+        x[0] = 0;
+        r->active = 0;
+    } else {
+        uint64_t n = stage == POOL_ALLOC ? 32 : 8;
+        uint64_t addr = (a->top + 15) & ~UINT64_C(15);
+        if (n > a->limit || addr < a->top || addr > a->end || n > a->end - addr)
+            return 0;
+        a->top = addr + n;
+        if (stage == POOL_ALLOC) {
+            r->objects[i] = addr;
+            r->tokens[i] = 0;
+        } else {
+            if (stage == POOL_PUSH)
+                r->objects[i] = 0;
+            r->tokens[i] = addr;
+        }
+        if (stage != POOL_INIT) {
+            ++r->count;
+            x[0] = addr;
+        }
+        r->active = stage;
+    }
+    r->stages[i] = (uint8_t)stage;
+    if (entry->reg == 1)
+        ++r->messages;
+    else
+        ++r->functions;
+    return 1;
+}
+
 __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
 {
     Gate *gate = opaque;
@@ -967,6 +1053,14 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     if (nil_message(gate, entry, x[0])) {
         ++gate->inline_calls;
         return 1;
+    }
+    if (entry->kind == SERVICE && gate->pools) {
+        if (pool_send(gate, entry, x)) {
+            ++gate->inline_calls;
+            return 1;
+        }
+        if (gate->pools->count)
+            return 0;
     }
     if (entry->kind == SERVICE && (append_draw(gate->draws, index, x) || append_binding(NULL, gate, index, x, NULL))) {
         x[0] = 0;
@@ -1250,7 +1344,8 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
     }
     if (entry->kind == STORE && store_strong(uc, gate, x[0], x[1], access))
         ++gate->inline_stores;
-    else if (entry->kind != SERVICE || !append_binding(uc, gate, index, x, access))
+    else if (entry->kind != SERVICE || (gate->pools && gate->pools->count) ||
+             !append_binding(uc, gate, index, x, access))
         return 0;
     x[0] = 0;
     return 1;
@@ -1269,9 +1364,10 @@ static int service_import(void *uc, Gate *gate, uint32_t index)
     if (nil_message(gate, gate->entries + index, gate->args[0]))
         return 1;
     uint64_t output = 0;
-    if (append_draw(gate->draws, index, gate->args) || append_binding(uc, gate, index, gate->args, NULL) ||
-        append_attachment(gate->attachment, index, gate->args, &output) ||
-        append_texture(gate->texture, index, gate->args, &output)) {
+    if ((!gate->pools || !gate->pools->count) &&
+        (append_draw(gate->draws, index, gate->args) || append_binding(uc, gate, index, gate->args, NULL) ||
+         append_attachment(gate->attachment, index, gate->args, &output) ||
+         append_texture(gate->texture, index, gate->args, &output))) {
         if (gate->write(uc, gate->x0, &output))
             gate->fallback(uc, UINT32_MAX);
         return 1;

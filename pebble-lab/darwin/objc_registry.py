@@ -208,6 +208,8 @@ class ObjCRegistry:
             return 0
         rec.methods[name] = Method(name, selector, types, imp, False)
         self._implementations.clear()
+        if gate := getattr(self.vm, 'native_gate', None):
+            gate.invalidate_host_sends()
         return 1
 
     def bind(self, stubs):

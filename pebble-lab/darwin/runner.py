@@ -205,6 +205,8 @@ def counters(vm):
         inlineFreadBytes=vm.native_gate.state.file_bytes if vm.native_gate else 0,
         inlineLockCalls=vm.native_gate.state.lock_calls if vm.native_gate else 0,
         inlineFoundationLockCalls=vm.native_gate.host.locks if vm.native_gate else 0,
+        inlinePoolMessages=vm.native_gate.pools.messages if vm.native_gate else 0,
+        inlinePoolFunctions=vm.native_gate.pools.functions if vm.native_gate else 0,
         inlineComputeLimitQueries=vm.native_gate.host.queries if vm.native_gate else 0,
         inlineRWLockCalls=vm.native_gate.state.rw_calls if vm.native_gate else 0,
         inlineThreadIdentityCalls=vm.native_gate.state.identity_calls if vm.native_gate else 0,
