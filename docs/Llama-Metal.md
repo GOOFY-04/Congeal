@@ -715,3 +715,23 @@ steps. GPU time is the sum of device timestamps for the whole request,
 including prompt work. These two samples per configuration cover a
 short context and warm shader caches. Startup, long-context performance
 and text quality on other prompts require separate measurements.
+
+### Chinese decoding and end-of-generation checks
+
+The same two binaries and pinned Q4_K_M shards counted from one to one hundred in Chinese. The prompt, including the chat template, occupies 36 tokens. The first test stops at the 128-token cap after 五十一 and a separator. The second allows 320 samples and stops at the model's end token after 一百. The full answer contains 361 characters including 99 separators. [Independent tests](../tests/llama_native_controls.py) construct both expected strings from decimal digits. They check the answer digests separately from both applications.
+
+| KV | Context | Samples | Stop | Dispatches | Compute / total submissions | Metal tokens/s | Native Vulkan tokens/s |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| FP16 | 256 | 128 | Limit | 75,776 | 512 / 640 | 20.17 | 47.84 |
+| BF16 | 256 | 128 | Limit | 75,776 | 512 / 640 | 20.51 | 42.69 |
+| FP16 | 512 | 270 | End token | 159,840 | 1,080 / 1,350 | 20.22 | 50.56 |
+| BF16 | 512 | 270 | End token | 159,840 | 1,080 / 1,350 | 21.66 | 51.34 |
+
+Each row is one traced run on the same RTX 4060 Laptop GPU. Throughput covers 127 or 269 timed decode steps. The full run counts the sampled end token. The verifier checks the termination signal and strips the CLI's end marker before comparing UTF-8 answers. The 512-cell run places a 28 MiB KV cache on the selected device. All runs used 29/29 GPU layers, 15 compute pipelines and 39/39 Xcode MSL 3.1 requests. This is one deterministic counting task, with no measurement of open-ended answer quality.
+
+Use the FP16 manifest in `$msl` from the earlier example. For BF16 select the matching manifest and add `--bf16-kv`. Use a fresh output directory for each run. Repeat with the same arguments and `--verify-only` to check saved results.
+
+```powershell
+python -I -B tests/llama_7b.py --gpu 4060 --tokens 128 --guest-bin target/qwen7-run/bin --simd-matrix --flash-attention @msl --out target/qwen7-zh-prefix
+python -I -B tests/llama_7b.py --gpu 4060 --tokens 320 --guest-bin target/qwen7-run/bin --simd-matrix --flash-attention @msl --out target/qwen7-zh-full
+```

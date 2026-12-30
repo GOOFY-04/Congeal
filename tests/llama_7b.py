@@ -15,11 +15,18 @@ sys.path[:0] = [str(ROOT/'tests'), str(ROOT/'tools')]
 import llama_windows as reference  # noqa: E402
 from llama_release import QWEN7, check, digest, options, prepare  # noqa: E402
 
+CHINESE = '请从一数到一百，用中文数字书写，每个数字之间用顿号分隔。只输出数字和顿号。'
 PROMPTS = {16: 'Count from one to twenty in words, separated by commas.',
-           64: 'Count from one to one hundred in words, separated by commas.'}
-PROMPT_LENGTH = {16: 20, 64: 21}
+           64: 'Count from one to one hundred in words, separated by commas.',
+           128: CHINESE, 320: CHINESE}
+PROMPT_LENGTH = {16: 20, 64: 21, 128: 36, 320: 36}
+CONTEXT = {16: 128, 64: 128, 128: 256, 320: 512}
+# The full sequence finishes with a sampled end token before its cap.
+GENERATED = {16: 16, 64: 64, 128: 128, 320: 270}
 ANSWERS = {16: 'c9c1c1ecadd3acc15c99d2260e8dbaa2d3fc9c5d60d0fa0bb0e7a868d0d52bc2',
-           64: '6057dfc87ed6f243ffb17954c7c88fb92ae1e697ad19de7a373e08efd1cd60d7'}
+           64: '6057dfc87ed6f243ffb17954c7c88fb92ae1e697ad19de7a373e08efd1cd60d7',
+           128: 'a2d834ad7ea154fa0f2d0ea5ef61845d56a814de48093abdb11e8c6f6684e1a1',
+           320: 'e349226d6476662707caf6275a36f5c2e263b4fdbd90324e61b545e2fbbad432'}
 INVOCATIONS = {16: (1061301632, 504433024), 64: (2628889600, 2044012544)}
 MATRIX_TRACE = {
     16: ('4661ab161a94fbce56c0e8e4494b52982e5505053a6c0efffb273f9d3a6712e7',
@@ -72,10 +79,10 @@ BF16_SCHEDULE = {
 }
 
 
-# Exact MSL 3.1 attention controls, keyed by (BF16 KV, generated tokens).
+# Exact MSL 3.1 attention controls, keyed by (BF16 KV, token cap).
 # Ordered dispatch grids, specialized functions, source functions and
 # the rest of the full submission schedule are checked independently.
-FLASH_INVOCATIONS = {16: 427498880, 64: 1729720832}
+FLASH_INVOCATIONS = {16: 427498880, 64: 1729720832, 128: 3478930816, 320: 7329171072}
 FLASH_TRACE = {
     (False, 16): (
         'eac0c97bfef5acf83a84944fa61006d374db9eb09198d9ae6d81fdab9f504df4',
@@ -89,6 +96,18 @@ FLASH_TRACE = {
         'c6a830f00c25db92d33f2109f7902e350875bb433a5160b0dcae9bd7109a6a00',
         '4c42d820aba898b4d62f8117809c369c0e4b35fba8b290c136e679a848fc40c9',
     ),
+    (False, 128): (
+        '7a74a809fba46fdc389b3882b9b20fdc19ac50e4c5b696a68d522f7b3839d5c5',
+        'fc8b6476b340037a36cfc71f5b17dec40c4ae9125c4dbb9d49f651107c4a333e',
+        '8c0e71dc1ba34aa242de1b0a51ecd2fec40c062d356d0807c7b0dddd97ecf3e1',
+        '49a397ad575a5a47e02d98470ba3b4649b0373c150e7777b6abd5bb4c2564618',
+    ),
+    (False, 320): (
+        '9a5b67fc318678e65d00d38c2edcd72c8a5150988a0f182e6e13b32908f8d9eb',
+        '60a6d8aebba835a26d7628cc475abacd756a1680a48f8249900441ea39e11eda',
+        '7acf1fd83497c7cdb148609f340cb073452b2ba2c120f87110dfa3fddcc5453c',
+        '72161cc67f5dcd94c5785e5178069b12da9c5f53580675dae92e088a974a4dae',
+    ),
     (True, 16): (
         'eac0c97bfef5acf83a84944fa61006d374db9eb09198d9ae6d81fdab9f504df4',
         '1d974eb5bd434a893022fcf9cbac194b3e473edd22798111a84c64b3158ff068',
@@ -100,6 +119,18 @@ FLASH_TRACE = {
         '3bc0a991992f0580a32c93e95c523ffb2cb3eab07022b7cc37b77f643ffe6044',
         '48cf58081d816eb25ed20c7c73c1a992483edb2279a85cedc82e08de5bbee1b3',
         'e84e5ece98ae34eca70c085846361da672dbaad7c7e5ce7354b0def154f7f45a',
+    ),
+    (True, 128): (
+        '7a74a809fba46fdc389b3882b9b20fdc19ac50e4c5b696a68d522f7b3839d5c5',
+        'd60ee095a87eff7af57f477b1d9a4e10d18564d4ec913e766bce8698ad8f6aa0',
+        'ebe227b170290242aeadc34c6f97a2d7334246338359bd9f44450590de57ff02',
+        'a4f10a0de27418f4a80dbb096fd984e715f7e48a4dad87717754ae2a02006101',
+    ),
+    (True, 320): (
+        '9a5b67fc318678e65d00d38c2edcd72c8a5150988a0f182e6e13b32908f8d9eb',
+        'c38508365e68ac1ae8341f913fd136e7397c2f334a1deb760fd88dbfe33fd41e',
+        'b4bed7f60dc962ff8bb8aa57540aa338ee1106ff3cd0187ca63339802217c960',
+        'b23a403851165a43c5820e8f53b01bb569065d193f836999ad78a14a5557be3e',
     ),
 }
 
@@ -146,7 +177,8 @@ def check_trace_hashes(rows, checks):
 def params(tokens, bf16=False, flash=False):
     cache = ['--cache-type-k', 'bf16', '--cache-type-v', 'bf16'] if bf16 else []
     return [*cache, '-v', '-p', PROMPTS[tokens], '-n', str(tokens), '-ngl', '99', '-t', '1', '--temp', '0',
-            '--seed', '42', '--no-warmup', '-fa', 'on' if flash else 'off', '-c', '128', '--single-turn']
+            '--seed', '42', '--no-warmup', '-fa', 'on' if flash else 'off',
+            '-c', str(CONTEXT[tokens]), '--single-turn']
 
 
 def execute(command, folder, env, opts, name):
@@ -174,11 +206,13 @@ def windows(opts, env, device):
         execute(cmd, folder, env, opts, 'native')
 
 
-def check_cache(text, adapter, bf16):
+def check_cache(text, adapter, bf16, cells=256):
     fmt = 'bf16' if bf16 else 'f16'
-    formats = re.findall(r'llama_kv_cache: size =.*?K \((\w+)\):\s*7\.00 MiB, V \((\w+)\):\s*7\.00 MiB', text)
+    half = {256: '7.00', 512: '14.00'}[cells]
+    size = {256: '14.00', 512: '28.00'}[cells]
+    formats = re.findall(r'llama_kv_cache: size =.*?K \((\w+)\):\s*(\S+) MiB, V \((\w+)\):\s*(\S+) MiB', text)
     owners = re.findall(r'llama_kv_cache:\s+(\S+) KV buffer size =\s+(\S+) MiB', text)
-    check(set(formats) == {(fmt, fmt)} and owners and owners[-1] == (adapter, '14.00')
+    check(set(formats) == {(fmt, half, fmt, half)} and owners and owners[-1] == (adapter, size)
           and all(item == (adapter, '0.00') for item in owners[:-1]),
           f'expected {fmt.upper()} keys and values on selected GPU')
 
@@ -193,14 +227,14 @@ def flash_kernels(bf16=False):
     }
 
 
-def check_flash(text, metal, adapter, bf16=False):
+def check_flash(text, metal, adapter, bf16=False, cells=256):
     check(set(re.findall(r'llama_context: flash_attn\s*=\s*(\w+)', text)) == {'enabled'},
           'Flash Attention was disabled or unavailable')
     if metal:
         actual = re.findall(r'loaded (kernel_flash_attn_\S+)', text)
         check(len(actual) == 4 and set(actual) == flash_kernels(bf16),
               'wrong Flash Attention pipelines')
-    check_cache(text, adapter, bf16)
+    check_cache(text, adapter, bf16, cells)
     if metal:
         cache_type = 'bf16' if bf16 else 'f16'
         check(re.search(r'loaded kernel_set_rows_f32_i64_' + cache_type + r'\b', text)
@@ -228,7 +262,7 @@ def answer(log, device, metal, tokens, bf16=False, flash=False):
     check(reported == device and (adapter == 'MTL0' if metal else adapter.startswith('Vulkan')),
           'wrong accelerator')
     if flash:
-        check_flash(text, metal, adapter, bf16)
+        check_flash(text, metal, adapter, bf16, max(256, CONTEXT[tokens]))
     else:
         check(set(re.findall(r'llama_context: flash_attn\s*=\s*(\w+)', text)) == {'disabled'},
               'unexpected or unreported Flash Attention setting')
@@ -239,17 +273,31 @@ def answer(log, device, metal, tokens, bf16=False, flash=False):
     buffers = re.findall(r'\b(MTL\d+|Vulkan\d+) model buffer size =\s+(\d+\.\d+) MiB', text)
     check(buffers and buffers[-1] == (adapter, '4168.09'), 'wrong GPU model buffer')
     check(all(s not in text for s in ('VUID-', 'Validation Error', 'Congeal stopped')), 'execution error')
+    return decode_output(generated, text, tokens)
+
+
+def decode_output(generated, text, tokens):
     marker = 'user\n' + PROMPTS[tokens] + '\nassistant\n'
     prompt = PROMPT_LENGTH[tokens]
+    count = GENERATED[tokens]
     check(generated.startswith(marker) and generated.count(marker) == 1 and f'n_predict = {tokens},' in text
-          and re.search(rf'samplers time\s*=.*?/\s*{prompt+tokens} tokens', text)
+          and re.search(rf'samplers time\s*=.*?/\s*{prompt+count} tokens', text)
           and re.search(rf'prompt eval time\s*=.*?/\s*{prompt} tokens', text), 'unexpected chat format')
-    output, sep, extra = generated.split(marker)[1].partition('\n\n')
+    output, sep, extra = generated[len(marker):].partition('\n\n')
     check(not extra.strip(), 'unexpected text after answer')
-    speed = re.search(rf'common_perf_print:\s+eval time\s*=[^\n]*/\s*{tokens-1} runs\s*'
+    done = count < tokens
+    suffix = ' [end of text]'
+    check(text.count('found an EOG token') == int(done) and output.endswith(suffix) == done,
+          'unexpected stop reason')
+    if tokens >= 128:
+        context = CONTEXT[tokens]
+        check(re.findall(r'generate: n_ctx = (\d+),', text) == [str(context)]
+              and set(re.findall(r'llama_kv_cache: size = .*?\(\s*(\d+) cells', text)) == {str(context)},
+              'unexpected context or KV capacity')
+    speed = re.search(rf'common_perf_print:\s+eval time\s*=[^\n]*/\s*{count-1} runs\s*'
                       r'\(.*?,\s*([0-9.]+) tokens per second\)', text)
     check(output and sep and speed and float(speed[1]) > 0, 'incomplete decode')
-    return output, float(speed[1])
+    return output.removesuffix(suffix), float(speed[1])
 
 
 def verify_matrix(p, log, tokens, timing_only, version, bf16=False, flash=False):
@@ -264,7 +312,7 @@ def verify_matrix(p, log, tokens, timing_only, version, bf16=False, flash=False)
         return
     rows = p.get('dispatchDigests', [])
     order = [r['submission'] for r in rows]
-    expected_rows = (4 if flash else 5)*tokens
+    expected_rows = (4 if flash else 5)*GENERATED[tokens]
     check(len(rows) == expected_rows and not p.get('dispatchDigestsTruncated')
           and order == sorted(set(order)) and 0 < order[0] <= order[-1] <= p['submissions']
           and all(r['gridRuns'] and not r['unknownFunctions'] and not r['indirectGridDispatches']
@@ -303,7 +351,7 @@ def verify(opts, hashes, report):
     if flash:
         pipelines = 15
         invocations = FLASH_INVOCATIONS[tokens]
-        dispatches, submissions = 592*tokens, 5*tokens
+        dispatches, submissions = 592*GENERATED[tokens], 5*GENERATED[tokens]
     else:
         pipelines = 16 if opts.simd_matrix else 13
         invocations = INVOCATIONS[tokens][int(opts.simd_matrix)]
@@ -352,9 +400,12 @@ def verify(opts, hashes, report):
         extra.update(kvCache='bf16' if opts.bf16_kv else 'f16', weights='Q4_K_M')
     if flash:
         extra.update(flashAttention=True)
+    if tokens >= 128:
+        extra.update(tokenLimit=tokens, context=CONTEXT[tokens], language='zh',
+                     stopReason='eog' if GENERATED[tokens] < tokens else 'limit')
     if schedule is not None:
         extra.update(scheduleSha256=schedule, tracedSubmissions=len(p['dispatchDigests']))
-    return dict(schema=1, device=p['device'], simdMatrix=opts.simd_matrix, tokens=tokens, **extra,
+    return dict(schema=1, device=p['device'], simdMatrix=opts.simd_matrix, tokens=GENERATED[tokens], **extra,
                 promptTokens=PROMPT_LENGTH[tokens], traced='dispatchDigests' in p,
                 answerSha256=hashlib.sha256(arm.encode()).hexdigest(),
                 arm64TokensPerSecond=speed, nativeTokensPerSecond=control,
@@ -377,8 +428,8 @@ def main():
     parser.add_argument('--gpu', required=True)
     parser.add_argument('--timeout', type=int, default=1200)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--tokens', type=int, choices=(16, 64), default=16,
-                        help='select the short or sustained pinned greedy prompt')
+    parser.add_argument('--tokens', type=int, choices=tuple(PROMPTS), default=16,
+                        help='token cap, 128 and 320 select Chinese with MSL 3.1 Flash Attention')
     parser.add_argument('--timing-only', action='store_true',
                         help='disable matrix tracing for timing while still checking kernels, totals and both answers')
     parser.add_argument('--simd-matrix', action='store_true',
@@ -391,6 +442,7 @@ def main():
     parser.add_argument('--manifest-sha256')
     parser.add_argument('--verify-only', action='store_true')
     opts = parser.parse_args()
+    check(opts.tokens < 128 or opts.flash_attention, 'Chinese checks require --flash-attention')
     check(not opts.flash_attention or (opts.simd_matrix and opts.msl_default == '3.1'),
           'Flash Attention requires an MSL 3.1 manifest and --simd-matrix')
     check(not opts.bf16_kv or (opts.simd_matrix and opts.msl_default == '3.1'),

@@ -106,6 +106,65 @@ class NativeControlTests(unittest.TestCase):
                 self.assertEqual(args[args.index('-fa')+1], 'on' if flash else 'off')
                 self.assertEqual('--cache-type-k' in args, bf)
 
+    def test_chinese_completion_and_stop_evidence(self):
+        import hashlib
+        import llama_7b as app
+
+        digits = '零一二三四五六七八九'
+
+        def number(n):
+            if n == 100:
+                return '一百'
+            tens, units = divmod(n, 10)
+            return ((digits[tens] if tens > 1 else '') + ('十' if tens else '')
+                    + (digits[units] if units else ''))
+
+        for cap, cells, count, last in ((128, 256, 128, 51), (320, 512, 270, 100)):
+            with self.subTest(cap=cap):
+                arguments = app.params(cap, False, True)
+                self.assertEqual(arguments[arguments.index('-c')+1], str(cells))
+                self.assertEqual(arguments[arguments.index('-n')+1], str(cap))
+                self.assertEqual(arguments[arguments.index('-p')+1], app.CHINESE)
+                seq = '、'.join(number(i) for i in range(1, last+1))
+                if cap == count:
+                    seq += '、'
+                self.assertEqual(hashlib.sha256(seq.encode()).hexdigest(), app.ANSWERS[cap])
+                end = ' [end of text]' if last == 100 else ''
+                body = 'user\n' + app.CHINESE + '\nassistant\n' + seq
+                txt = body + end + '\n\n'
+                evidence = (f'generate: n_ctx = {cells}, n_predict = {cap},\n'
+                            f'llama_kv_cache: size = {cells*14//256}.00 MiB ( {cells} cells, 28 layers)\n'
+                            f'samplers time = 91 ms / {36+count} tokens\n'
+                            'prompt eval time = 88 ms / 36 tokens\n'
+                            f'common_perf_print: eval time = 43 ms / {count-1} runs '
+                            '(1 ms per token, 23.00 tokens per second)\n')
+                if end:
+                    evidence += 'found an EOG token\n'
+                self.assertEqual(app.decode_output(txt, evidence, cap), (seq, 23.0))
+                for key in (f'{cells} cells', f'= {cells},', f'{count-1} runs', f'{36+count} tokens'):
+                    with self.assertRaises(ValueError):
+                        app.decode_output(txt, evidence.replace(key, '0'), cap)
+                with self.assertRaises(ValueError):
+                    app.decode_output(txt, evidence+'found an EOG token\n', cap)
+                with self.assertRaises(ValueError):
+                    wrong = '' if end else ' [end of text]'
+                    app.decode_output(body + wrong + '\n\n', evidence, cap)
+                with self.assertRaises(ValueError):
+                    app.decode_output(txt.replace('数字', '字母'), evidence, cap)
+
+    def test_extended_kv_cache(self):
+        import llama_7b as app
+
+        for bf, fmt in ((False, 'f16'), (True, 'bf16')):
+            text = ('llama_kv_cache: Vulkan0 KV buffer size = 28.00 MiB\n'
+                    f'llama_kv_cache: size = 28.00 MiB, K ({fmt}): 14.00 MiB, V ({fmt}): 14.00 MiB')
+            app.check_cache(text, 'Vulkan0', bf, 512)
+            with self.assertRaises(ValueError):
+                app.check_cache(text, 'Vulkan0', bf, 256)
+            for part in ('28.00', '14.00', 'Vulkan0', f'K ({fmt})', f'V ({fmt})'):
+                with self.assertRaises(ValueError):
+                    app.check_cache(text.replace(part, 'unexpected'), 'Vulkan0', bf, 512)
+
     def test_flash_trace_and_schedule_pin_cache_precision(self):
         import hashlib
         from unittest.mock import patch
