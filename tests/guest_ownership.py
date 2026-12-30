@@ -91,9 +91,9 @@ class ResourceCases(unittest.TestCase):
             self.assertEqual(vm.drop, [(BUF, TEX)])
             self.assertEqual(vm.events['objc_storeStrong'], 10)
             if native:
-                self.assertEqual(vm.native_gate.ownership_counts(), (0, 1, 7))
+                self.assertEqual(vm.native_gate.ownership_counts(), (0, 1, 9))
                 gate = vm.native_gate
-                self.assertEqual(gate.state.inline_stores, 7 if gate.inline_data else 0)
+                self.assertEqual(gate.state.inline_stores, 9 if gate.inline_data else 0)
 
     def test_data_transfer_rechecks_page_and_instrumentation(self):
         vm = resources()
@@ -259,8 +259,60 @@ class ResourceCases(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unrecognized object'):
             invoke(vm, 'storeStrong', HEAP+256, 0xdead)
         self.assertEqual(vm.extension.get(HEAP+256), 0)
-        self.assertEqual(vm.native_gate.ownership_counts(), (0, 0, 0))
+        # LEFT is ordinary, private RW memory outside the heap and stack.
+        # The other write was unaligned and must still use the slow path.
+        hits = int(vm.native_gate.inline_data)
+        self.assertEqual(vm.native_gate.ownership_counts(), (0, 0, hits))
+        self.assertEqual(vm.native_gate.state.inline_stores, hits)
         self.assertEqual(vm.objects[BUF][2], 4)
+
+    def test_store_observes_pending_graphics(self):
+        vm = resources()
+        observed = []
+        vm.pending_graphics = SimpleNamespace(
+            interrupt=lambda name, *a, **k: observed.append((name, vm.extension.get(SLOT))) or False)
+        invoke(vm, 'storeStrong', SLOT, BUF)
+        invoke(vm, 'storeStrong', SLOT, 0)
+        self.assertEqual([row for row in observed if row[0]], [('objc_storeStrong', 0), ('objc_storeStrong', BUF)])
+        self.assertEqual(vm.native_gate.ownership_counts(), (0, 0, 0))
+        self.assertEqual(vm.objects[BUF][2], 1)
+
+    def test_store_external_mapping_and_clear(self):
+        vm = resources()
+        gate = vm.native_gate
+        hits = 0
+
+        def write(token, inline):
+            nonlocal hits
+            self.assertEqual(invoke(vm, 'storeStrong', LEFT, token), 0)
+            hits += int(gate.inline_data and inline)
+            self.assertEqual(gate.state.inline_stores, hits)
+            self.assertEqual(vm.extension.get(LEFT), token)
+
+        write(BUF, True)
+        self.assertEqual(vm.objects[BUF][2], 2)
+        write(BUF, True)
+        self.assertEqual(vm.objects[BUF][2], 2)
+        write(0, True)
+        self.assertEqual(vm.objects[BUF][2], 1)
+        write(0, True)
+        # A callback may have retained a pointer even though the VA did not
+        # change. The next attempt must classify the new backing again.
+        vm.uc.mem_unmap(LEFT, 4096)
+        external = (ct.c_ubyte * 4096)()
+        vm.uc.mem_map_ptr(LEFT, 4096, 3, ct.addressof(external))
+        write(TEX, False)
+        self.assertEqual(bytes(external[:8]), TEX.to_bytes(8, 'little'))
+        write(0, False)
+        vm.uc.mem_unmap(LEFT, 4096)
+        vm.uc.mem_map(LEFT, 4096, 3)
+        write(TEX, True)
+        invoke(vm, 'release', TEX)
+        # The final release must observe the already cleared reference.
+        vm.metal_abi.release_texture = lambda token: vm.drop.append((token, vm.extension.get(LEFT)))
+        write(0, False)
+        self.assertEqual(vm.drop, [(TEX, 0)])
+        self.assertEqual(vm.events['objc_storeStrong'], 8)
 
     def test_final_release_can_redirect(self):
         vm = resources()

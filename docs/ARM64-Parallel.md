@@ -1086,3 +1086,31 @@ A separate Objective-C texture getter experiment took 70.000 and 70.727 s
 in UE5, and 11.242 and 11.024 s in BAYSHIFT using the same order. All 16
 game runs passed. Neither change showed a consistent end-to-end benefit.
 Both experiments were dropped. The arithmetic checks remain in the suite.
+
+### Strong references in application allocations
+
+The native `objc_storeStrong` path can now clear a reference or update
+one aligned word in private, non-executable read/write memory outside
+the active stack and guest heap. The translated engine checks the current
+mapping before accessing the word. A new object is retained before the
+write, the old one is released afterwards and a failed write rolls back
+the retain. A final release, a pending GPU completion or an unknown object
+keeps the original service. The legacy interrupt handler retains its
+stack and heap restriction. Remapped external buffers, snapshots and
+memory hooks still exercise the fallback.
+
+Eight runs of the 160-frame BAYSHIFT race used two shared workers in
+B/A/A/B/A/B/B/A order. A is the previous bridge and B is the new one.
+Each build used the same vector engine and Vulkan DLL.
+
+| Median of four processes | A | B |
+| --- | ---: | ---: |
+| Inline strong stores | 6 | 28,209 |
+| Host thread CPU | 10.664 s | 10.172 s |
+| Process wall time | 12.133 s | 11.547 s |
+| Race interval | 20.50 FPS | 22.72 FPS |
+
+All eight runs passed the input and image checks, including offline
+verification. There were no shared fallbacks, replays or pipeline
+failures. The race frame rates varied from 20.37 to 21.79 on A and
+from 21.33 to 24.93 on B. Race time excludes loading.

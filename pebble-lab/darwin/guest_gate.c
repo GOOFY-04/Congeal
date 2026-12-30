@@ -278,18 +278,25 @@ static int store_strong(void *uc, Gate *gate, uint64_t address, uint64_t token, 
 {
     Ownership *s = gate->ownership;
     uint64_t old;
-    if (!gate->draws || gate->draws->limit || !data_range(s, address, 1))
+    // The translated accessor checks the current mapping and hooks for
+    // each half of the transaction. This also covers private RW pages
+    // created by the application's allocator. The legacy interrupt hook
+    // is restricted to the guest heap and the running thread's stack.
+    if (gate->pending || !gate->draws || gate->draws->limit || !s || !address || (address & 7) ||
+        (!access && !data_range(s, address, 1)))
         return 0;
     Owner *next = owner(s, token);
-    if (!next || next->refs >= UINT64_MAX - next->pending ||
+    if ((token && (!next || next->refs >= UINT64_MAX - next->pending)) ||
         (access ? !access(uc, address, &old, 1, 0) : s->load(uc, address, &old, 8)))
         return 0;
     Owner *prev = owner(s, old);
     if (old && (!prev || (prev != next && prev->refs == 1)))
         return 0;
-    ++next->refs;
+    if (next)
+        ++next->refs;
     if (access ? !access(uc, address, &token, 1, 1) : s->store(uc, address, &token, 8)) {
-        --next->refs;
+        if (next)
+            --next->refs;
         return 0;
     }
     if (prev)
