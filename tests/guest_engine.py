@@ -553,6 +553,63 @@ def dot_word(rd, rn, rm, width, unsigned, index=None):
     return opcode | (width == 16) << 30 | unsigned << 29 | rm << 16 | rn << 5 | rd
 
 
+def integer_flag_checks(u, a, digest):
+    """Check signed overflow, unsigned carry, comparisons and dependent reads."""
+    uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
+    uc.ctl_set_cpu_model(a.UC_CPU_ARM64_MAX)
+    uc.mem_map(0x10000, 65536, 5)
+    uc.mem_map(0x20000, 65536, 3)
+    rng = random.Random(417)
+    count = 0
+    pc = 0x10000
+    reg = a.UC_ARM64_REG_X0
+    for sf in (0, 1):
+        bits = 32 << sf
+        sign = 1 << (bits-1)
+        mask = 2*sign - 1
+        edge = (0, 1, 2, mask, mask-1, sign, sign-1, sign+1, 0xFFFFFFFF, 1 << 32, (1 << 64)-1)
+        data = [(i, j) for i in edge for j in edge]
+        data += [(rng.getrandbits(64), rng.getrandbits(64)) for _ in range(128)]
+        uc.mem_write(0x20000, b''.join(struct.pack('<QQ', *pair) for pair in data))
+        for sub in (0, 1):
+            prefix = (sf << 31) | (sub << 30)
+            forms = [(0x31000000 | imm << 10, lambda x, y, k=imm: k) for imm in (0, 1, 4095)]
+            forms.extend([(0x317FFC00, lambda x, y: 4095 << 12),
+                          (0x2B010000, lambda x, y: y), (0x2B000000, lambda x, y: x),
+                          (0x2B011400, lambda x, y: y << 5),
+                          (0x2B210000, lambda x, y: y & 255),
+                          (0x2B21C800, lambda x, y: (((y & 0xFFFFFFFF) ^ (1 << 31)) - (1 << 31)) << 2)])
+            for insn, rhs in forms:
+                for rd in (0, 1, 2, 31):
+                    # LDP x0,x1,[x12],#16 / ADDS or SUBS / MRS x3,NZCV
+                    # ADC x4,xzr,xzr and CSINC x5,xzr,xzr,vc consume C and V.
+                    # Store the result, flags and both consumers before looping.
+                    words = [0xA8C10580, prefix | insn | rd, 0xD53B4203, 0x9A1F03E4,
+                             0x9A9F77E5, 0xA8810DA0 | rd, 0xA88115A4, 0xF10005CE,
+                             0x54FFFF01, 0xD65F03C0]
+                    uc.mem_write(pc, struct.pack('<10I', *words))
+                    uc.reg_write_batch([(reg+12, 0x20000), (reg+13, 0x24000), (reg+14, len(data)),
+                                        (a.UC_ARM64_REG_LR, 0x1FFFC)])
+                    uc.emu_start(pc, 0x1FFFC, count=12*len(data))
+                    raw = uc.mem_read(0x24000, 32*len(data))
+                    digest.update(raw)
+                    for (x, y), row in zip(data, struct.iter_unpack('<4Q', raw), strict=True):
+                        lhs, arg = x & mask, rhs(x, y) & mask
+                        wide = lhs-arg if sub else lhs+arg
+                        total = wide & mask
+                        c = int(wide >= 0 if sub else wide > mask)
+                        right = (arg ^ sign)-sign
+                        value = (lhs ^ sign)-sign + (-right if sub else right)
+                        v = int(not -sign <= value < sign)
+                        flags = ((total >= sign) << 31) | ((total == 0) << 30) | (c << 29) | (v << 28)
+                        expected = (total if rd != 31 else 0, flags, c, v)
+                        if row != expected:
+                            raise AssertionError((hex(words[1]), hex(x), hex(y), row, expected))
+                        count += 1
+                    pc += 64
+    return count
+
+
 def dot_checks(u, a, digest):
     """Integer oracle, including wraparound, high indexed lanes and aliases."""
     uc = u.Uc(u.UC_ARCH_ARM64, u.UC_MODE_ARM)
@@ -845,6 +902,7 @@ def exercise():
     madd_boundaries(u, a, digest)
     madd_limits(u, a, digest)
     dot_rows = dot_checks(u, a, digest)
+    integer_rows = integer_flag_checks(u, a, digest)
     widen_rows = widen_checks(u, a, digest)
     row_boundaries(u, a, digest)
     half_edges(uc, a, digest)
@@ -1051,7 +1109,7 @@ def exercise():
     if inline != hasattr(uclib, 'congeal_slice_v1'):
         raise RuntimeError('clock registration failed')
     fallback = timed_branch(u, a, False)[1] if inline else branch
-    print(json.dumps(dict(samples=910+256+rows+dot_rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
+    print(json.dumps(dict(samples=910+256+rows+dot_rows+integer_rows, sha256=digest.hexdigest(), seconds=round(seconds, 4),
                           halfPairSeconds=round(half_pair_seconds, 4),
                           normSeconds=round(norm_seconds, 4),
                           maddSeconds=round(madd_seconds, 4),

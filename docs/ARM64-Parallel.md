@@ -1065,3 +1065,24 @@ fell from 76,497 to 11,012. The 49-frame scene passed with both sizes
 and in an additional uninstrumented run with 128 entries. Run times
 varied enough that this comparison establishes a reduction in host
 calls only.
+
+### Arithmetic and texture experiments
+
+`tests/guest_engine.py` checks 35,856 independent 32- and 64-bit addition
+and subtraction cases against Python integers. It reads NZCV, the destination
+and the results of subsequent carry and overflow consumers. The input matrix
+includes register aliases, discarded writes, sign extension and shifted
+immediates. `tests/guest_dispatch.py` also accepts `flags-32` and `flags-64`
+for paired measurements.
+
+A trial x86-64 lowering kept the result, carry and overflow together. Two
+synthetic loops used 4.99% and 10.24% fewer cycles per operation in the
+median of 24 pairs. The 49-frame UE5 replay took 76.195 s with the current
+engine and 74.157 s with the trial. BAYSHIFT went from 11.125 to 11.344 s
+and from 23.53 to 22.52 FPS during the race. These game figures are medians
+of two runs per build, ordered A/B/B/A with two shared workers.
+
+A separate Objective-C texture getter experiment took 70.000 and 70.727 s
+in UE5, and 11.242 and 11.024 s in BAYSHIFT using the same order. All 16
+game runs passed. Neither change showed a consistent end-to-end benefit.
+Both experiments were dropped. The arithmetic checks remain in the suite.

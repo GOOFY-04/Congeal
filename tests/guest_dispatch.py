@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CASES = ('loop', 'direct', 'blr', 'rotate-96', 'stride-64k', 'stub', 'release-nil')
 CASES = (*DEFAULT_CASES, 'rmw-32', 'rmw-64', 'rmw-exclusive', 'snprintf', 'pair-32', 'pair-64', 'pair-stack', 'frame-call',
          'sdot', 'sdot-index', 'udot', 'udot-index', 'text-call', 'text-branch',
-         'text-blr', 'text-rotate', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf', 'message-nil',
+         'text-blr', 'text-rotate', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf', 'message-nil', 'flags-32', 'flags-64',
          'maps-32', 'maps-160', 'maps-384', 'maps-768',
          'maps-1k-1022', 'maps-1k-1024', 'maps-1k-1280', 'maps-1k-1600')
 WARMUPS = 4
@@ -159,6 +159,16 @@ def trial(name, count, read):
         body = [dot_word(i, 4, 5, 16, unsigned, i if indexed else None) for i in range(4)]
         vm.code(640, *body, 0xF10006F7, 0x54FFFF61, 0xD65F0300)
         calls, expected = 4*count, 0
+    elif name in ('flags-32', 'flags-64'):
+        # Repeated carry and overflow consumers. A maximum positive
+        # signed integer plus one always sets V and a zero minus one
+        # always clears C. Include a dependent conditional increment.
+        w = 0x80000000 if name == 'flags-64' else 0
+        regs += [(X0+23, count), (X0+4, (1 << (63 if w else 31))-1), (X0+5, 0)]
+        # ADDS w/x6,w/x4,#1 / CINC x0,x0,vs / SUBS w/x7,w/x5,#1 / CINC x0,x0,cc
+        body = [w | 0x31000486, 0x9A807400, w | 0x710004A7, 0x9A802400]*3
+        vm.code(640, *body, 0xF10006F7, 0x54FFFE61, 0xD65F0300)
+        calls, expected = 6*count, 6*count
     elif name == 'snprintf':
         from guest_scheduler import SP, RIGHT
         vm.heap_size = 4096
