@@ -1114,3 +1114,33 @@ All eight runs passed the input and image checks, including offline
 verification. There were no shared fallbacks, replays or pipeline
 failures. The race frame rates varied from 20.37 to 21.79 on A and
 from 21.33 to 24.93 on B. Race time excludes loading.
+
+### Routing host Objective-C messages
+
+After guest method lookup, host instances send retain, release, autorelease
+and retainCount to the common ownership code. This keeps final release,
+pool teardown and weak references on their original paths. The runtime
+also asks the owning Metal implementation first for selected pipeline
+descriptors and texture links. Buffer and parent texture references are
+read on each send. They never enter the scalar texture cache. Other
+frameworks can still handle unknown selectors.
+
+On one Windows laptop, two shared workers ran each game in A/B/B/A order
+with warm caches. The candidate also enabled checked short pattern fills,
+which served zero calls in each UE5 run and two per BAYSHIFT run. These
+figures measure the two changes together. All eight runs and offline
+checks passed.
+
+| Median of two runs per version | Before | After |
+| --- | ---: | ---: |
+| Director's Cut, 49 frames with startup | 75.203 s | 68.649 s |
+| Director's Cut, parent thread CPU | 65.359 s | 59.711 s |
+| Director's Cut, menu milestone | 53.320 s | 47.500 s |
+| BAYSHIFT, 160 frames with startup | 11.625 s | 11.500 s |
+| BAYSHIFT, race segment | 22.31 FPS | 23.20 FPS |
+
+The UE5 runs all used 806 render pipelines, 64 compute pipelines and
+3,103 dispatches. The small BAYSHIFT difference needs more samples before
+drawing conclusions. The tests check guest overrides on descriptors,
+linked textures and ownership calls, changes to returned objects, fallback
+selectors, weak slots and nested autorelease pools.

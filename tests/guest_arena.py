@@ -420,6 +420,31 @@ class ArenaTests(unittest.TestCase):
         self.assertEqual(gate.pools.messages, before)
         self.assertEqual(gate.pools.receiver, 0)
 
+    def test_ownership_sends_bypass_framework_probes_after_method_lookup(self):
+        for native in (False, True):
+            vm = pool_fixture(native)
+            vm.kit.message = lambda *a: self.fail('unexpected AppKit ownership probe')
+            pool = vm.obj('NSAutoreleasePool')
+            vm.objects[pool][1] = vm.service('objc_autoreleasePoolPush', 0, 0, 0, 0)
+            obj = vm.obj('NSObject')
+            slot = vm.alloc(8)
+            vm.objc.store_weak(slot, obj)
+            def msg(p, name):
+                return call(vm, 'objc_msgSend', p, vm.objc.sel(name))
+            self.assertEqual(msg(obj, 'retain'), obj)
+            self.assertEqual(msg(obj, 'retainCount'), 2)
+            self.assertEqual(msg(obj, 'autorelease'), obj)
+            self.assertEqual(msg(obj, 'release'), 0)
+            self.assertEqual(msg(obj, 'retainCount'), 1)
+            self.assertEqual(vm.pools[-1][1], [obj])
+            self.assertEqual(msg(pool, 'release'), 0)
+            self.assertEqual(vm.events['msg.release'], 2)
+            self.assertEqual(vm.events['msg.retainCount'], 2)
+            self.assertEqual(vm.uc.mem_read(slot, 8), bytes(8))
+            self.assertNotIn(obj, vm.objects)
+            self.assertNotIn(pool, vm.objects)
+            self.assertFalse(vm.pools)
+
     def test_pool_custom_method_and_intervening_retain(self):
         from objc_registry import Method
         vm = pool_fixture()

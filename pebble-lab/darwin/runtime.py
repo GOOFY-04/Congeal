@@ -28,6 +28,16 @@ ENCODER_RECEIVERS = frozenset((
     'MTLRenderPassColorAttachmentDescriptorArray', 'MTLRenderPassDepthAttachmentDescriptor',
     'MTLRenderPassStencilAttachmentDescriptor', 'MTLCommandBuffer', 'MTLCommandQueue', 'CAMetalDrawable',
 ))
+# Keep labels and generic NSObject operations on the normal path. These
+# descriptor types have one owner for instance properties and subscripts.
+PIPELINE_DESCRIPTORS = frozenset((
+    'MTLVertexDescriptor', 'MTLRenderPipelineColorAttachmentDescriptor',
+    'MTLVertexBufferLayoutDescriptor', 'MTLVertexAttributeDescriptor', 'MTLPipelineBufferDescriptor',
+    'MTLVertexBufferLayoutDescriptorArray', 'MTLVertexAttributeDescriptorArray',
+    'MTLRenderPipelineColorAttachmentDescriptorArray', 'MTLPipelineBufferDescriptorArray',
+))
+TEXTURE_LINKS = ('buffer', 'bufferOffset', 'bufferBytesPerRow',
+                 'parentTexture', 'parentRelativeLevel', 'parentRelativeSlice')
 LIBM={name:getattr(math,name) for name in
       'acos acosh asin asinh atan atan2 atanh cbrt cos cosh exp exp2 fmod log log10 log2 pow sin sinh tan tanh'.split()}
 LIBM.update({name:getattr(math,name) for name in 'copysign erf erfc expm1 hypot log1p sqrt'.split()})
@@ -627,8 +637,11 @@ class Darwin:
                 and op not in ('label','setLabel:', 'blitCommandEncoder', 'blitCommandEncoderWithDescriptor:'))
         blit=(not super_call and kind == 'MTLBlitCommandEncoder' and self.metal_abi
               and op not in ('label','setLabel:'))
-        texture=(not super_call and kind == 'MTLTexture' and self.metal_abi and op in TEXTURE_QUERIES)
-        imp=(0 if (direct or blit or texture) and p not in self.objc.records and kind not in self.objc.classes
+        texture=(not super_call and kind == 'MTLTexture' and self.metal_abi
+                 and (op in TEXTURE_QUERIES or op in TEXTURE_LINKS))
+        descriptor=(not super_call and kind in PIPELINE_DESCRIPTORS and self.pipeline
+                    and op not in ('label','setLabel:'))
+        imp=(0 if (direct or blit or texture or descriptor) and p not in self.objc.records and kind not in self.objc.classes
              else self.objc.resolve(p,op,current))
         if imp:
             self.transitions.append([op,hex(imp)])
@@ -637,6 +650,12 @@ class Darwin:
             # in x0. An Objective-C implementation always needs self and _cmd.
             return self.branch(imp,p,self.objc.sel(op) if isinstance(sel,str) else sel)
         self.recent.append('msg '+op+' '+hex(p))
+        # Host instances share NSObject ownership semantics. Only after
+        # dynamic IMP lookup (including a super send) can we skip the
+        # framework probes. ref() still performs final release, weak
+        # clearing, pool drains and resource-specific teardown.
+        if kind and kind != 'Class' and op in ('retain', 'release', 'autorelease', 'retainCount'):
+            return self.message(p,op,0,0)
         if kind == 'MTLFunction' and op in ('patchType', 'patchControlPointCount'):
             # Only ordinary vertex functions are accepted by the raster path.
             return 0
@@ -690,8 +709,9 @@ class Darwin:
         if direct:res=self.encoder.send(p,op,args)
         elif blit or texture:
             res=self.metal_abi.send(p,op,args)
-            if texture and res is not NotImplemented and getattr(self,'native_gate',None):
+            if texture and op in TEXTURE_QUERIES and res is not NotImplemented and getattr(self,'native_gate',None):
                 self.native_gate.capture_texture(p,op)
+        elif descriptor:res=self.pipeline.send(p,op,args)
         if res is NotImplemented:res=self.kit.message(p,op,*args)
         if res is NotImplemented and kind=='NSError' and op in ('localizedDescription','domain','code'):
             info=self.handle(p,'NSError')
@@ -706,7 +726,7 @@ class Darwin:
             res=self.window.message(p,op,args)
         if res is NotImplemented and self.foundation:res=self.foundation.message(p,op,*args)
         if res is NotImplemented and self.metal_abi and not (blit or texture):res=self.metal_abi.send(p,op,args)
-        if res is NotImplemented and self.pipeline:res=self.pipeline.send(p,op,args)
+        if res is NotImplemented and self.pipeline and not descriptor:res=self.pipeline.send(p,op,args)
         if res is NotImplemented and self.encoder and not direct:res=self.encoder.send(p,op,args)
         if res is not NotImplemented:
             self.events['msg.'+op]+=1

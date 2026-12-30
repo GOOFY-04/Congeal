@@ -1334,6 +1334,32 @@ class ColorQueries(unittest.TestCase):
         vm.pipeline.send = PipelineABI.send.__get__(vm.pipeline)
         return vm
 
+    def test_host_property_routes_preserve_aliases_fallback_and_guest_imps(self):
+        from native_gate import COLOR_CLASS
+        for native in (False, True):
+            vm = self.fixture(native)
+            vm.objc._selector_names.update({570: 'buffer', 571: 'parentTexture',
+                                            572: 'writeMask', 573: 'label', 574: 'customValue'})
+            def fallback(p, op, *args):
+                if op == 'label':
+                    return 42
+                if op == 'customValue':
+                    return 43
+                self.fail('unexpected framework probe for '+op)
+            vm.kit.message = fallback
+            values = vm.objects[TEX][1]
+            for parent in (0, 5111, 73):
+                values.update(buffer=parent+1, parentTexture=parent)
+                self.assertEqual(send_attachments(vm, ((TEX, 570), (TEX, 571), (C, 572))),
+                                 2*parent+16)
+            self.assertEqual(send_attachments(vm, ((C, 573), (C, 574))), 85)
+            for cls, kind, ptr, op, sel in ((19, COLOR_CLASS, C, 'writeMask', 572),
+                                            (20, 'MTLTexture', TEX, 'buffer', 570)):
+                vm.objc.classes[kind] = cls
+                vm.objc._implementations[cls, op] = CODE+64
+                self.assertEqual(send_attachments(vm, ((ptr, sel),)), ptr+7)
+                self.assertEqual(vm.events['imp.'+op], 1)
+
     def test_color_queries_refresh_after_setters_and_texture_switches(self):
         fast, scalar = self.fixture(), self.fixture(False)
         calls = (tuple((C, sel) for sel in range(550, 560))
