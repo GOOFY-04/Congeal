@@ -1248,7 +1248,9 @@ int congeal_import_routes_v1(uc_engine *uc, uc_hook hh,
     # A shared CPU is private to one host thread and can never switch back
     # to the serial code generator. A guest never receives a host address.
     h = h.replace('    uint32_t congeal_rx_count;', '''    uint32_t congeal_rx_count;
-    bool congeal_shared_cpu, congeal_started;
+    bool congeal_shared_cpu, congeal_started, congeal_parallel_caller;
+    void (*congeal_drain)(void *);
+    void *congeal_window;
     uint64_t congeal_external_lo, congeal_external_hi;
     void (*congeal_before_external)(void *);
     void *congeal_external_cookie;
@@ -1268,7 +1270,9 @@ int congeal_import_routes_v1(uc_engine *uc, uc_hook hh,
     uint64_t congeal_map_generation, congeal_stack_cell;
     bool (*congeal_cell_translated)(struct uc_struct *, uint64_t);
     uint64_t congeal_text_generation, congeal_parent_text_generation, congeal_expected;''')
-    c = c.replace('    uc->nested_level++;', '''    if (uc->congeal_shared_cpu &&
+    c = c.replace('    uc->nested_level++;', '''    if (uc->congeal_drain && uc->nested_level)
+        uc->congeal_drain(uc->congeal_window);
+    if (uc->congeal_shared_cpu && !uc->congeal_window &&
         (!uc->congeal_parent || uc->congeal_parent->nested_level ||
          uc->congeal_expected != uc->congeal_parent->congeal_map_generation + 1)) {
         restore_jit_state(uc);
@@ -1446,6 +1450,64 @@ int congeal_worker_v1(uc_engine *uc)
     return 1;
 }
 
+
+/* The canonical CPU may opt in before its first translation. This is
+ * permanent: a private cache never mixes serial and MTTCG translations.
+ * It does not by itself give other CPUs permission to start. */
+UNICORN_EXPORT
+int congeal_caller_v1(uc_engine *uc)
+{
+    if (!congeal_generation_v1(uc) || uc->congeal_shared_cpu ||
+        uc->congeal_started || !uc->cpu)
+        return 0;
+    uc->congeal_parallel_caller = true;
+    return 1;
+}
+
+/* A synchronous, scheduler-owned execution window. Assign the permission
+ * only to the specific, already-synchronized private CPUs. All start before
+ * the caller can edit the map. The owner joins them before any map edit,
+ * nested emulation or host write to a protected range. No worker reads the
+ * caller's mutable nested_level, mappings or hook state inside this window. */
+UNICORN_EXPORT
+int congeal_window_v1(uc_engine *parent, uc_engine **views, unsigned count,
+                       void (*drain)(void *), void *cookie)
+{
+    if (!parent || !parent->congeal_parallel_caller || !views ||
+        !count || count > 7 || !cookie)
+        return 0;
+    if (drain) {
+        uint64_t generation = congeal_generation_v1(parent);
+        if (!generation || parent->congeal_drain || parent->congeal_window)
+            return 0;
+        for (unsigned i = 0; i < count; ++i) {
+            uc_engine *dst = views[i];
+            if (!congeal_generation_v1(dst) || !dst->congeal_shared_cpu ||
+                dst->congeal_parent != parent || dst->congeal_expected != generation ||
+                dst->congeal_before_external || dst->congeal_window)
+                return 0;
+            for (unsigned j = 0; j < i; ++j)
+                if (views[j] == dst)
+                    return 0;
+        }
+        parent->congeal_drain = drain;
+        parent->congeal_window = cookie;
+        for (unsigned i = 0; i < count; ++i)
+            views[i]->congeal_window = cookie;
+    } else {
+        if (parent->congeal_window != cookie || !parent->congeal_drain)
+            return 0;
+        for (unsigned i = 0; i < count; ++i)
+            if (!views[i] || views[i]->congeal_parent != parent ||
+                views[i]->congeal_window != cookie || views[i]->nested_level)
+                return 0;
+        parent->congeal_drain = NULL;
+        parent->congeal_window = NULL;
+        for (unsigned i = 0; i < count; ++i)
+            views[i]->congeal_window = NULL;
+    }
+    return 1;
+}
 
 // All CPUs share a scheduler-owned word. Only the scheduler clears it
 // between rounds, after joining every lane. While peers are running a
@@ -1640,6 +1702,17 @@ int congeal_sync_v1(uc_engine *dst, uc_engine *src,
     return congeal_sync_v2(dst, src, generation, gate, NULL, 0);
 }
 '''
+    # Never lend backing storage across changes to map membership,
+    # protection, or code. Ordinary RAM stores remain concurrent.
+    for name in ('uc_mem_map', 'uc_mem_map_ptr', 'uc_mmio_map', 'uc_mem_unmap', 'uc_mem_protect'):
+        pos = c.index('{', c.index('uc_err ' + name + '(')) + 1
+        c = c[:pos] + '''
+    if (uc->congeal_drain)
+        uc->congeal_drain(uc->congeal_window);''' + c[pos:]
+    pos = c.index('            uint32_t operms = mr->perms;', c.index('uc_err uc_mem_write('))
+    c = c[:pos] + '''            if (uc->congeal_drain && !(mr->perms & UC_PROT_WRITE))
+                uc->congeal_drain(uc->congeal_window);
+''' + c[pos:]
     # Every block on this fresh engine uses MTTCG atomics and barriers.
     # The translation cache key remains private to that engine. Preserve
     # standard flags on entry to lookup and publication.
@@ -1648,7 +1721,7 @@ int congeal_sync_v1(uc_engine *dst, uc_engine *src,
     anchor = '    gen_intermediate_code(cpu, tb, max_insns);'
     if src.count(anchor) != 1:
         raise SystemExit('unexpected shared CPU translation entry')
-    src = src.replace(anchor, '''    if (cpu->uc->congeal_shared_cpu) {
+    src = src.replace(anchor, '''    if (cpu->uc->congeal_shared_cpu || cpu->uc->congeal_parallel_caller) {
         tcg_ctx->tb_cflags |= CF_PARALLEL;
     }
     gen_intermediate_code(cpu, tb, max_insns);''')
@@ -2139,7 +2212,7 @@ void HELPER(congeal_yield)(CPUARMState *env, uint32_t parallel)
             }
 ''' + anchor)
     t = t.replace('} else if (tb_cflags(s->base.tb) & CF_PARALLEL) {',
-                  '} else if ((tb_cflags(s->base.tb) & CF_PARALLEL) || s->uc->congeal_shared_cpu) {')
+                  '} else if ((tb_cflags(s->base.tb) & CF_PARALLEL) || s->uc->congeal_shared_cpu || s->uc->congeal_parallel_caller) {')
     op_helper.write_text(op, encoding='utf-8', newline='\n')
 
     # LDR B/H writes a zero-extended value. Keep the memory operation,

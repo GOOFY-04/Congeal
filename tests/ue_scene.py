@@ -36,7 +36,10 @@ def checkpoint(vm, present):
                 workerCpuNs=sum(p.shared.pool.worker_times()) if p.shared.pool else 0,
                 blocks=vm.extension.threads.block_visits, longOverlapNs=p.busy_ns,
                 fullLongOverlapNs=p.large_width_ns[p.workers],
-                sharedBlocks=p.shared.blocks, waitNs=vm.encoder.wait_ns)
+                sharedBlocks=p.shared.blocks, waitNs=vm.encoder.wait_ns,
+                serviceWindowNs=p.window_ns, serviceWindowLongNs=p.window_long_ns,
+                serviceWindowFullNs=p.window_full_ns, serviceWindowBlocks=p.window_blocks,
+                serviceWindows=p.window_rounds, serviceWindowLongSlices=p.window_long)
 
 
 def scene_delta(points, count, p):
@@ -67,6 +70,9 @@ def gameplay(points, count):
                 averageCpuCores=round((total['workerCpuNs'] + total['hostCpuNs']) / total['elapsedNs'], 4),
                 sharedBlockPercent=round(100 * total['sharedBlocks'] / total['blocks'], 2),
                 longOverlapPercent=round(100 * total['longOverlapNs'] / total['elapsedNs'], 3),
+                serviceWindowPercent=round(100 * total.get('serviceWindowLongNs', 0) / total['elapsedNs'], 3),
+                framesWithWorkerOverlap=sum(row['longOverlapNs'] + row.get('serviceWindowLongNs', 0) > 0
+                                            for row in intervals),
                 framesWithLongOverlap=sum(row['longOverlapNs'] > 0 for row in intervals),
                 framesWithFullOverlap=sum(row['fullLongOverlapNs'] > 0 for row in intervals))
 
@@ -170,6 +176,12 @@ def verify(opts, report):
             'nativeRounds', 'sharedSlices', 'sparseTouches', 'mappedHeapRounds', 'peakHeapMappings',
             'reusedBufferTables', 'sharedFallbacks', 'replayedSlices', 'maxConcurrentEngines',
             'overlapSeconds', 'wallSeconds')}
+        if p.get('parallelCaller'):
+            check(0 <= s['serviceWindowLongSlices'] <= s['serviceWindowSlices']
+                  and s['serviceWindows'] <= s['serviceWindowSlices'] <= (s['workers'] - 1) * s['serviceWindows']
+                  and 0 <= s['serviceWindowFullOverlapNs'] <= s['serviceWindowLongOverlapNs']
+                  <= s['serviceWindowOverlapNs'], 'inconsistent ARM64 service window counters')
+            summary['parallel'].update((k, v) for k, v in s.items() if k.startswith('serviceWindow'))
         for key in ('largeOverlapSeconds', 'largeOverlapRounds', 'committedPoolImports', 'sharedBlocks',
                     'skippedSpinSlices', 'skippedShortStarts', 'selectedPastHead', 'nativeTraps',
                     'updatedBufferTables', 'committedHeapQueries', 'committedBulkCalls', 'committedEmptyNotifies',

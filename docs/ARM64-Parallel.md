@@ -16,8 +16,9 @@ newer than the 0.2.0-preview.1 source archive.
 
 - Each worker has its own ARM64 registers, translated code cache, clock,
   import table and stack bounds. Threads see the same ordinary RAM, stack
-  contents and immutable program text. The scheduler stays parked until
-  **all** workers stop. ARM64 loads, stores and barriers use QEMU's parallel
+  contents and immutable program text. Ordinary groups park the scheduler
+  until all workers stop. The [parallel caller](#parallel-caller) can also
+  run beside restricted workers. ARM64 memory operations use QEMU's parallel
   translation mode. Atomic updates require a checked, naturally aligned,
   writable span. This is an experimental user-mode model. It does not
   establish full ARM weak-memory or exclusive-monitor equivalence.
@@ -47,6 +48,33 @@ newer than the 0.2.0-preview.1 source archive.
   contributes once. `largeEngineWidthNanoseconds` excludes slices with
   fewer than 4,096 translated blocks or a YIELD exit before counting the
   active engines. Both measures can include OS preemption or spin waits.
+
+### Parallel caller
+
+On the current vector build the native shared pool enables MTTCG on the
+original ARM64 CPU before its first translation. The caller can keep
+running its own guest and selected host-side Metal operations while
+private CPUs execute runnable threads already in compute. Each side CPU
+has an isolated import table. It can execute arithmetic, memory operations
+and thread-local queries. It cannot access the caller's object, allocator,
+lock, waiter or resource journals. A miss still stops at the original SVC.
+A thread that ran early keeps its FIFO entry and publishes its exact PC
+once. There is no replay.
+
+The scheduler validates the entire group before entry. A native barrier
+joins all side CPUs before a mapping edit, protected host write or nested
+entry. Other host calls, including submission, drain the group first.
+Only the caller can change the permission or release a view. A failed
+preflight leaves the normal parent turn intact. Older builds without
+`congeal_caller_v1` and `congeal_window_v1` keep ordinary shared groups.
+
+`parallelCaller` indicates engine support in this run. Check
+`parallel.serviceWindows` for actual use. `serviceWindowLongOverlapNs`
+counts elapsed time when the caller and at least one side CPU with 4,096
+or more block visits and no hint exit were in flight. It excludes setup,
+join tails, and ordinary parked-parent groups. It does not prove that the
+caller spent the entire interval executing guest code. Use aggregate CPU
+time to measure consumed cores.
 
 ### Published pthread owner words
 

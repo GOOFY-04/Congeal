@@ -196,6 +196,7 @@ def counters(vm):
                                           handoffs=system.threads.handoffs))
            if getattr(system.threads, 'prefer_main', False) else {}),
         inlineSliceClock=bool(system.threads.clock and system.threads.clock.inline),
+        parallelCaller=bool(getattr(vm, 'parallel_caller', False)),
         **(dict(blockProfile=system.threads.block_profile.snapshot(final=True))
            if system.threads.block_profile else {}),
         clockCalls=sum(vm.events[n] for n in ('clock', 'clock_gettime', 'clock_gettime_nsec_np', 'mach_absolute_time', 'mach_continuous_time',
@@ -636,6 +637,8 @@ class Launcher:
             system.bundle, system.bundle_info = program.bundle, program.info
             system.thread_start_ns = time.thread_time_ns()
             system.native_imports = options.native_imports
+            system.parallel_caller = (getattr(options, 'shared_workers', False)
+                                      and not getattr(options, 'python_worker_pool', False))
             system.guest_jit = getattr(options, 'guest_jit', False)
             if getattr(options, 'guest_loopback', False):
                 from local_streams import Loopback

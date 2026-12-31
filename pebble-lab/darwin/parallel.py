@@ -1,7 +1,8 @@
 """Opt-in parallel slices for CPU-bound Darwin pthreads.
 
-Only the scheduler owns the canonical machine. While it is parked, private
-ARM64 engines run a group of runnable contexts. Isolated slices use a
+Only the scheduler owns the canonical machine. Ordinary shared groups park
+it, while service windows let a parallel-capable caller execute alongside
+private compute-only CPUs under a map barrier. Isolated slices use a
 serialized page reader and commit in FIFO order, discarding conflicting
 reads. Shared slices see live RAM and published lock owner words. Once a
 shared round starts it must never be replayed.
@@ -253,6 +254,9 @@ class Parallel:
         self.gate_returns = self.gate_calls = self.gate_stops = 0
         self.imports = None
         self.import_calls = 0
+        self.window_rounds = self.window_slices = self.window_blocks = self.window_long = 0
+        self.window_ns = self.window_long_ns = self.window_full_ns = self.window_traps = 0
+        self.window_map_stops = self.window_service_stops = 0
         self.skips = {name: 0 for name in (
             'shortBudget', 'state', 'foreground', 'gate', 'cooldown', 'peerMain', 'peerGate',
             'peerResume', 'peerBusy')}
@@ -270,6 +274,12 @@ class Parallel:
                     skippedPeer=self.busy_peers, mainReturns=self.main_returns,
                     conflictingSlices=self.conflicts, replayedSlices=self.retries,
                     committedScalarImports=self.import_calls,
+                    serviceWindows=self.window_rounds, serviceWindowSlices=self.window_slices,
+                    serviceWindowBlocks=self.window_blocks, serviceWindowLongSlices=self.window_long,
+                    serviceWindowTraps=self.window_traps, serviceWindowMapStops=self.window_map_stops,
+                    serviceWindowHostStops=self.window_service_stops,
+                    serviceWindowOverlapNs=self.window_ns, serviceWindowLongOverlapNs=self.window_long_ns,
+                    serviceWindowFullOverlapNs=self.window_full_ns,
                     committedNilImports=self.imports.nil_calls if self.imports else 0,
                     committedPoolImports=self.imports.pool_calls if self.imports else 0,
                     committedEmptyPools=self.imports.empty_pools if self.imports else 0,
@@ -585,6 +595,9 @@ class Parallel:
     def wait_group(self, scheduler, stop, stats=None):
         # Preflight a bounded queue prefix while still in the commit SVC.
         # No worker can start, or mutate its context, until the SVC returns.
+        if getattr(getattr(scheduler.vm, 'native_gate', None), 'window', None) is not None:
+            # These FIFO entries have yet to publish their exact stopped PCs.
+            return []
         group = []
         warm = None
         for thread in islice(scheduler.ready, 8):
@@ -630,6 +643,93 @@ class Parallel:
         if rows is not None:
             self._publish_shared(scheduler, group, rows, stop)
             submission.record(rows)
+
+    def can_pair_service(self, scheduler, pc):
+        # Don't consume quiet work on a wake path, or replace a full
+        # shared group with a shorter compute-only round. In particular
+        # avoid paying for map reconciliation for a speculative pairing.
+        vm, t = scheduler.vm, scheduler.current
+        if (not getattr(vm, 'parallel_caller', False) or not scheduler.ready
+                or t.parallel_spin or t.probe_after_wait or scheduler.reslice
+                or vm.imports.get(pc) != '_objc_msgSend'
+                or not self.shared.warm_lanes(vm)):
+            return False
+        if sum(x.compute_ready and not x.parallel_done for x in islice(scheduler.ready, 8)) != 1:
+            return False
+        receiver, selector = vm.uc.reg_read_batch((X0, X0+1))
+        return vm.native_gate.can_overlap_send(receiver, selector)
+
+    def run_with_peers(self, scheduler, pc, stop, micros):
+        """Lend an otherwise serial parent turn to ready compute threads.
+
+        Normal shared groups have first choice. On a service-heavy turn the
+        caller keeps its own context and all host state. The side CPUs can
+        only run instructions and self-contained imports. They give up
+        their normal FIFO turn, just as for a parked-parent group.
+        """
+        t, vm = scheduler.current, scheduler.vm
+        if (not self.shared.pool or not self.shared.mappings or not scheduler.ready
+                or not getattr(vm, 'parallel_caller', False) or micros < 2000 or pc == stop
+                or scheduler.block_profile or vm.pending_graphics is not None
+                or t.jit_write or t.finishing or t.pending_return or t.parallel_spin
+                or t.suspensions or t.releasing or t.copy_stack or t.metal_stack
+                or not scheduler.main.wait and scheduler._interactive()):
+            return False
+        # A stopped wait or an immediate unlock is unlikely to repay a
+        # publication. Never race the host with the state of an in-flight
+        # callback or let an execution window straddle a pending submission.
+        name = vm.imports.get(pc)
+        if name and name != '_objc_msgSend':
+            return False
+        group = []
+        for peer in islice(scheduler.ready, 8):
+            if (peer is t or not peer.compute_ready or peer.parallel_done
+                    or peer.wait or peer.exited or peer.finishing or peer.jit_write or peer.suspensions
+                    or peer.resume_object or peer.resume_build or peer.pending_return
+                    or peer.parallel_service or peer.parallel_spin or peer.releasing or peer.copy_stack
+                    or peer.metal_stack or peer.context is None):
+                continue
+            start = self._start(scheduler, peer, peer.pc, stop)
+            if start is None or start == stop or self._short_start(start):
+                continue
+            group.append((peer, start))
+            if len(group) == self.workers - 1:
+                break
+        if not group or not (spec := self._imports(vm)):
+            return False
+        from shared_pool import ServiceWindow
+        jobs = self._contexts(scheduler, group, stop)
+        caller = ServiceWindow(scheduler, pc, stop, micros)
+        rows = self.shared.run(scheduler, spec, group, jobs, stop, min(micros, 5000), caller=caller)
+        if rows is None:
+            return False
+        self._publish_shared(scheduler, group, rows, stop)
+        self.window_rounds += 1
+        self.window_slices += len(rows)
+        self.window_map_stops += caller.barrier == 1
+        self.window_service_stops += caller.barrier == 2
+        # Measure only the intersection with the live caller. Never count
+        # a tail while it waits in join_lanes or post-service bookkeeping.
+        events, long = [], []
+        for row in rows:
+            self.window_blocks += row.blocks
+            self.window_traps += row.imports.trapped
+            a, b = max(row.start, caller.start_ns), min(row.end, caller.end_ns)
+            if a >= b:
+                continue
+            events.extend(((a, 1), (b, -1)))
+            if row.blocks >= 4096 and not row.yields:
+                self.window_long += 1
+                long.extend(((a, 1), (b, -1)))
+        widths = [0] * self.workers
+        self._overlap(events, widths)
+        self.window_ns += sum(widths)
+        if long:
+            widths = [0] * self.workers
+            self._overlap(long, widths)
+            self.window_long_ns += sum(widths)
+            self.window_full_ns += widths[-1]
+        return True
 
     def step(self, scheduler, pc, stop, micros):
         t = scheduler.current

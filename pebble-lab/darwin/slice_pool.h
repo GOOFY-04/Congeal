@@ -240,6 +240,102 @@ static int join_lanes(LanePool *pool, unsigned first, unsigned next) {
     return ok;
 }
 
+// A service window lends only the subsidiary engines to the pool. The
+// caller uses its own parallel-capable CPU and keeps its normal exception,
+// Python service and timing paths. Drain is synchronous on the calling
+// thread. The window stays alive until finish, including on a Python error.
+typedef int (*SetWindow)(void *, void **, unsigned, void (*)(void *), void *);
+typedef struct {
+    SetWindow set;
+    void *parent, *views[LANE_CAP];
+    LanePool *pool;
+    unsigned count, next;
+    volatile LONG stop;
+    int live, success, barrier;
+    int64_t begin, end;
+} ServiceWindow;
+
+static void drain_window(void *opaque) {
+    ServiceWindow *w = opaque;
+    if (!w || !w->live)
+        return;
+    LARGE_INTEGER end;
+    QueryPerformanceCounter(&end);
+    w->end = end.QuadPart;
+    InterlockedExchange(&w->stop, 1);
+    w->success = join_lanes(w->pool, 1, w->next);
+    if (!w->set(w->parent, w->views, w->count, NULL, w))
+        w->success = 0;
+    w->live = 0;
+}
+
+static void map_barrier(void *opaque) {
+    ServiceWindow *w = opaque;
+    w->barrier = 1;
+    drain_window(w);
+}
+
+__declspec(dllexport) int congeal_window_start(LanePool *pool, Lane *lanes, unsigned count,
+                                                ServiceWindow *w, size_t size) {
+    if (!pool || !lanes || !count || count >= pool->count || !w || size != sizeof(*w) ||
+        w->live || !w->parent || !w->set)
+        return 0;
+    for (unsigned i = 0; i < count; ++i) {
+        Lane *p = lanes + i;
+        if (!p->engine || !p->context || !p->clock || !p->trap ||
+            p->trap->engine != p->engine || !p->trap->stop || p->trap->armed ||
+            p->clock->joined || !p->micros || p->micros > UINT32_MAX)
+            return 0;
+        for (unsigned j = 0; j < i; ++j)
+            if (p->context == lanes[j].context || p->clock == lanes[j].clock ||
+                p->engine == lanes[j].engine || p->trap == lanes[j].trap)
+                return 0;
+        w->views[i] = p->engine;
+    }
+    if (!w->set(w->parent, w->views, count, map_barrier, w))
+        return 0;
+    w->pool = pool;
+    w->count = count;
+    w->stop = 0;
+    w->live = 1;
+    w->success = w->barrier = 0;
+    w->next = 1;
+    for (unsigned i = 0; i < count; ++i) {
+        LaneThread *slot = &pool->slots[i + 1];
+        lanes[i].clock->joined = &w->stop;
+        slot->job = &lanes[i];
+        if (!SetEvent(slot->ready)) {
+            slot->job = NULL;
+            drain_window(w);
+            for (unsigned j = 0; j <= i; ++j)
+                lanes[j].clock->joined = NULL;
+            // Some lanes may already have committed guest instructions.
+            return -1;
+        }
+        ++w->next;
+    }
+    LARGE_INTEGER begin;
+    QueryPerformanceCounter(&begin);
+    w->begin = begin.QuadPart;
+    return 1;
+}
+
+__declspec(dllexport) void congeal_window_drain(ServiceWindow *w) {
+    if (w && w->live) {
+        w->barrier = 2;
+        drain_window(w);
+    }
+}
+
+__declspec(dllexport) int congeal_window_finish(ServiceWindow *w, Lane *lanes) {
+    if (!w || !w->pool || !lanes)
+        return 0;
+    drain_window(w);
+    for (unsigned i = 0; i < w->count; ++i)
+        lanes[i].clock->joined = NULL;
+    return w->success;
+}
+
 // Refresh only already registered private engines. No emulation and no
 // host callbacks until every view has joined, including after a rejection.
 __declspec(dllexport) int congeal_lanes_refresh(LanePool *pool, Refresh *r,

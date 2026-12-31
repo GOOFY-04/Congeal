@@ -103,6 +103,11 @@ class Darwin:
         self.allocation_limit=allocation_limit
         self.event_timeout=None
         self.uc.mem_map(HEAP,self.heap_size,3)
+        # The first mapping initializes the CPU. Arm MTTCG before any TB.
+        self.parallel_caller = False
+        if getattr(extension, 'parallel_caller', False):
+            from shared_pool import enable_caller
+            self.parallel_caller = enable_caller(self.uc)
         self.top=HEAP
         self.sizes={}
         self.uc.mem_map(STACK,0x200000,3)

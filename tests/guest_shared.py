@@ -3003,6 +3003,110 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(stats['replayedSlices'], 0)
         self.assertFalse(s.clock.state.interrupts)
 
+    def live_parent(self, words):
+        from shared_pool import enable_caller
+        from slice_clock import SliceClock
+        from guest_scheduler import LR
+        vm = workers(2, words)
+        s = vm.scheduler
+        self.addCleanup(s.parallel.close)
+        vm.parallel_caller = enable_caller(vm.uc)
+        self.assertTrue(vm.parallel_caller)
+        s.clock = SliceClock(vm.uc)
+        addr = 0x90000
+        vm.storage = (ct.c_ubyte*4112)()
+        ptr = (ct.addressof(vm.storage)+15) & -16
+        vm.uc.mem_map_ptr(addr, 4096, 3, ptr)
+        vm.metal_abi = SimpleNamespace(worker_epoch=1, buffers={2: dict(address=addr, size=4096, handle=1,
+            _worker_storage=(1, None), _worker_mapping=(addr, 4096, ptr))})
+        vm.encoder = SimpleNamespace()
+        self.assertTrue(s.parallel.shared.prepare(vm, s.parallel._imports(vm), 2))
+        peer = s.threads[2]
+        peer.context = vm.uc.context_save()
+        peer.context.reg_write_batch([(X0, DATA), (LR, RETURN)])
+        peer.compute_ready = True
+        vm.uc.reg_write_batch([(X0, DATA), (LR, RETURN)])
+        return vm, s, peer
+
+    @unittest.skipUnless(hasattr(uclib, 'congeal_window_v1'), 'requires parallel caller support')
+    def test_live_parent_prefers_warm_metal_turn_to_wakes_or_publication(self):
+        vm, s, peer = self.live_parent(INC)
+        p = s.parallel
+        vm.objc = SimpleNamespace(records={}, classes={}, _selector_names={1: 'endEncoding', 2: 'commit'})
+        vm.objects[123] = ['MTLRenderCommandEncoder', 1, 1]
+        vm.uc.reg_write_batch([(X0, 123), (X0+1, 1)])
+        svc = vm.stubs['_objc_msgSend']
+        self.assertTrue(p.can_pair_service(s, svc))
+        vm.uc.reg_write(X0+1, 2)
+        self.assertFalse(p.can_pair_service(s, svc))
+        vm.uc.reg_write(X0+1, 1)
+        s.current.probe_after_wait = True
+        self.assertFalse(p.can_pair_service(s, svc))
+        s.current.probe_after_wait = False
+        s.threads[3].compute_ready = True
+        self.assertFalse(p.can_pair_service(s, svc))
+        s.threads[3].compute_ready = False
+        vm.metal_abi.worker_epoch += 1
+        self.assertFalse(p.can_pair_service(s, svc))
+
+    @unittest.skipUnless(hasattr(uclib, 'congeal_window_v1'), 'requires parallel caller support')
+    def test_live_parent_atomic_join_and_exact_stopped_pc(self):
+        # Both the canonical CPU and a private CPU atomically increment
+        # one shared word, in separate translations. No lost update, no
+        # spin, and complete the remainder from the exact stopped PC.
+        from shared_pool import enable_caller
+        from unicorn.arm64_const import UC_ARM64_REG_PC as PC
+        words = (0xd2800021, 0xd2a00083, 0xf8e10002, 0xf1000463, 0x54ffffc1, 0xd65f03c0)
+        vm, s, peer = self.live_parent(words)
+        p = s.parallel
+        vm.native_gate.begin_slice()
+        try:
+            self.assertTrue(p.run_with_peers(s, CODE+512, RETURN, 500000))
+        finally:
+            vm.native_gate.collect()
+        self.assertFalse(enable_caller(vm.uc))
+        self.assertEqual(vm.uc.reg_read(PC), RETURN)
+        self.assertTrue(peer.parallel_done)
+        self.assertGreater(p.window_long_ns, 0)
+        self.assertEqual(p.window_slices, 1)
+        self.assertEqual(p.window_traps, 0)
+        self.assertEqual(p.window_service_stops + p.window_map_stops, 0)
+        self.assertLessEqual(p.window_long_ns, p.window_ns)
+        vm.uc.context_restore(peer.context)
+        self.assertEqual(vm.uc.reg_read(PC), peer.pc)
+        if peer.pc != RETURN:
+            s.clock.run(vm.uc, peer.pc, RETURN, 500000)
+        self.assertEqual(int.from_bytes(vm.uc.mem_read(DATA, 8), 'little'), 2 * (4 << 16))
+
+    @unittest.skipUnless(hasattr(uclib, 'congeal_window_v1'), 'requires parallel caller support')
+    def test_live_parent_drains_before_unmap_and_on_exception(self):
+        # A mapping edit inside a synchronous host callback must complete
+        # the worker before dropping the backing, even with a hot TLB.
+        vm, s, peer = self.live_parent((0xf9400001, 0x17ffffff))
+        p = s.parallel
+        original = s.clock.run
+        def edit(*args, **kwargs):
+            self.assertTrue(vm.native_gate.window.live)
+            vm.uc.mem_unmap(DATA, 4096)
+            self.assertFalse(vm.native_gate.window.live)
+            self.assertTrue(vm.native_gate.window.success)
+            self.assertEqual(vm.native_gate.window.barrier, 1)
+            raise ValueError('after drain')
+        s.clock.run = edit
+        try:
+            with self.assertRaisesRegex(ValueError, 'after drain'):
+                p.run_with_peers(s, CODE+512, RETURN, 500000)
+        finally:
+            s.clock.run = original
+        self.assertIsNone(vm.native_gate.window)
+        view = p.shared.views[1]
+        self.assertIsNone(view.hook.current)
+        self.assertFalse(view.clock.state.joined)
+        # The old worker cannot restart on a stale view after the drain.
+        with self.assertRaises(u.UcError) as caught:
+            view.uc.emu_start(CODE+512, RETURN, count=1)
+        self.assertEqual(caught.exception.errno, u.UC_ERR_ARG)
+
     def test_idle_map_identity_and_retirement(self):
         vm = workers(2, INC, same=False)
         parallel = vm.scheduler.parallel

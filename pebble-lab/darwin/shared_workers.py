@@ -1,7 +1,8 @@
 """Experimental resident ARM64 workers with a common native RAM view.
 
 Only the scheduler can construct or refresh a view. The parent is parked
-while register contexts execute. Services, mapping changes, Objective-C,
+for ordinary groups. An MTTCG caller can also run beside compute-only
+views with synchronous map and service barriers. Services, mapping changes, Objective-C,
 Metal and wait queues stay on the parent. Shared CPUs may transition
 published pthread owner words atomically. A worker never owns RAM.
 """
@@ -629,11 +630,11 @@ class SharedWorkers:
                     free &= free - 1
         return slots
 
-    def run(self, scheduler, spec, group, jobs, stop, micros, *, submission=None):
+    def run(self, scheduler, spec, group, jobs, stop, micros, *, submission=None, caller=None):
         # Prepare the complete group first. No fallback or replay is safe
         # after even one CPU has entered shared guest memory.
         writer = any(getattr(t, 'jit_write', False) for t, _ in group)
-        base = int(submission is not None)
+        base = int(submission is not None or caller is not None)
         if writer or not self.prepare(scheduler.vm, spec, len(group)+base):
             if base:
                 # Failed preflight leaves the command on the ordinary wait.
@@ -646,7 +647,7 @@ class SharedWorkers:
         # Keep an engine and its code cache on the same native lane.
         # Reserve previous placements before filling gaps in queue order.
         if base:
-            if not self.pool or not self.pool.guarded:
+            if not self.pool or (submission is not None and not self.pool.guarded):
                 return
             # The submitter needs the original thread for backend TLS.
             # Skip the parent's lane and retain each private engine's cache.
@@ -654,15 +655,16 @@ class SharedWorkers:
         else:
             slots = self._placement(group)
         requests = [None] * len(group)
-        waiting = spec.waiting_conditions(scheduler)
-        byrefs = spec.byref_snapshot(scheduler.vm)
+        waiting = spec.waiting_conditions(scheduler) if caller is None else None
+        byrefs = spec.byref_snapshot(scheduler.vm) if caller is None else None
         # Submission-wait groups may still have GPU work in flight.
         # Ordinary groups share a single, bounded reservation budget.
         budget = scheduler.vm.native_gate.placement_budget() if not base and spec.allow_pools else None
         for (thread, _), (ctx, pc, resume), lane in zip(group, jobs, slots, strict=True):
             view = self.views[lane+base]
             limits = (thread.stack, thread.stack+thread.size) if bounds else None
-            dispatch = spec.worker(thread, scheduler, shared=True, waiting=waiting)
+            dispatch = (spec.compute_worker(thread, scheduler) if caller is not None
+                        else spec.worker(thread, scheduler, shared=True, waiting=waiting))
             if budget is not None:
                 dispatch.allow_placements(budget)
             if waiting is not None and waiting[0]:
@@ -670,8 +672,10 @@ class SharedWorkers:
             if byrefs is not None:
                 dispatch.state.byrefs = byrefs
             requests[lane] = (view, ctx, pc, resume, dispatch, limits)
-        self.group_end.value = int(len(group) < len(scheduler.ready)+1)
-        if base:
+        self.group_end.value = int(caller is not None or len(group) < len(scheduler.ready)+1)
+        if caller is not None:
+            outcomes = self.pool.run(requests, stop, micros, Outcome, caller=caller)
+        elif base:
             outcomes = self.pool.run(requests, stop, micros, Outcome, submission)
         elif self.pool:
             outcomes = self.pool.run(requests, stop, micros, Outcome)
@@ -702,7 +706,7 @@ class SharedWorkers:
                 resolve_access(scheduler.vm, sparse, outcome)
                 self.sparse_touches += 1
         if base:
-            # Single-peer waits do not count as multi-engine rounds.
+            # Service windows and single-peer waits have their own accounting.
             return outcomes
         self.rounds += 1
         if getattr(scheduler.vm.extension, 'borrowed', None):

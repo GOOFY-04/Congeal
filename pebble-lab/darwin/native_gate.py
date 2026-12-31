@@ -408,7 +408,21 @@ class Gate(ct.Structure):
                 ('interrupts', Q), ('vertex', ct.POINTER(VertexRun))]
 
 
+# Only commands that manipulate host-side state or record commands. A new
+# mapping (including a first contents access), a protected write and a
+# nested entry have their own mandatory native drain in the engine.
+_WINDOW_MESSAGES = frozenset((*ENCODER_OPS, *ATTACHMENT_OPS, *RESOURCE_METHODS, HEAP_QUERY,
+                              'newBufferWithLength:options:offset:', 'renderCommandEncoderWithDescriptor:',
+                              'parallelRenderCommandEncoderWithDescriptor:', 'renderCommandEncoder',
+                              'computeCommandEncoderWithDescriptor:', 'computeCommandEncoder',
+                              'setColorStoreAction:atIndex:', 'setDepthStoreAction:', 'setStencilStoreAction:',
+                              'setClearColor:', 'setClearDepth:', 'setDepthAttachment:', 'setStencilAttachment:',
+                              'sampleCount', 'bufferBytesPerRow', 'bufferOffset', 'endEncoding', 'init'))
+
+
 class NativeGate:
+    window = None
+
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
@@ -1805,7 +1819,18 @@ class NativeGate:
             self._flush_host()
         self.pools.outer = 0
 
+    def can_overlap_send(self, receiver, selector):
+        vm = self.vm
+        if not vm.objc or vm.objc._selector_names.get(selector) not in _WINDOW_MESSAGES:
+            return False
+        obj = vm.objects.get(receiver)
+        if not obj or receiver in vm.objc.records or obj[0] in vm.objc.classes:
+            return False
+        return isinstance(obj[0], str) and (obj[0].startswith('MTL') or obj[0] == 'NSAutoreleasePool')
+
     def _fallback(self, uc, number):
+        if self.window is not None and self.window.live:
+            self.window.drain()
         self._drain_messages()
         if number == 0xffffffff:
             raise RuntimeError('failed to write an ARM64 import result')
@@ -1814,6 +1839,8 @@ class NativeGate:
         self.refresh()
 
     def _unary(self, uc, index, value):
+        if self.window is not None and self.window.live:
+            self.window.drain()
         self.state.enabled = 0
         self._drain_messages()
         try:
@@ -1834,6 +1861,11 @@ class NativeGate:
         state.enabled = 0
         self._drain_messages()
         name, swift = self.services[index]
+        if self.window is not None and self.window.live:
+            # Side CPUs have no object, command, lock or allocator tables.
+            # Stop for unrecognized sends, publication, callbacks and waits.
+            if name != 'objc_msgSend' or not self.can_overlap_send(state.args[0], state.args[1]):
+                self.window.drain()
         pending = vm.pending_graphics
         if pending is not None and pending.interrupt(name, args=state.args):
             # No part of this import (including event accounting) has run.

@@ -163,6 +163,7 @@ class Threads:
         self.parallel = None
         self.metal_jobs = None
         self.submission = self.slice_stop = None
+        self.reslice = False
         self.block_profile = None
         self.yielded = False
         self.progress = None
@@ -1019,7 +1020,9 @@ class Threads:
                                 t.pair_probe = t.spin_compute = False
                             self.clock.hint_budget = self.parallel.spin_budget(self, t, budget)
                         self.slice_stop = stop
-                        self.clock.run(uc, pc, stop, budget, hints=bool(self.ready))
+                        if not (track and gate and not short and self.parallel.can_pair_service(self, pc)
+                                and self.parallel.run_with_peers(self, pc, stop, budget)):
+                            self.clock.run(uc, pc, stop, budget, hints=bool(self.ready))
                         hints = self.clock.yields
                         if track:
                             blocks = self.clock.blocks - before

@@ -112,6 +112,11 @@ class ScalarImports:
         self.writes = transfers | {i for i in self.clocks if table[i].kind in (WALL_TIME, TIME_SPEC)}
         self.counted = self.clocks | self.patterns | self.bulk | self.notify | self.dispose
         self.prototype = bytes(table)
+        # A live caller may change locks, object slots, active keys, and
+        # byref tables. A side CPU must not read or publish any of them.
+        for index in self.locks | self.unfair | self.notify | self.dispose:
+            table[index].kind = 0
+        self.compute_prototype = bytes(table)
         self.cosine = parent.state.cosine
 
     def byref_snapshot(self, vm):
@@ -156,6 +161,19 @@ class ScalarImports:
             word = waiting[tail+i]
             scheduler._notify_condition(word & ~1, word & 1)
         self.queued_notifications += n
+
+    def compute_worker(self, thread, scheduler):
+        pthread = thread.pthread if scheduler.publish_tsd else thread.ident
+        dispatch = Dispatch(self, thread.ident, pthread, compute=True)
+        dispatch.transfers = bool(self.writes)
+        if self.allow_data:
+            if scheduler.publish_tsd and thread.tsd:
+                dispatch.state.tsd = thread.tsd
+                dispatch.state.tsd_keys = (ct.c_ubyte*512).from_buffer_copy(scheduler.active_keys)
+            slots = getattr(thread, '_tlv_cache', None)
+            if slots is not None:
+                dispatch.state.tlv = TLVTable.from_buffer_copy(slots)
+        return dispatch
 
     def worker(self, thread, scheduler, *, shared=False, waiting=None):
         if thread.pending_return and not shared:
@@ -270,10 +288,10 @@ class WorkerHook:
 
 
 class Dispatch:
-    def __init__(self, spec, ident, pthread):
+    def __init__(self, spec, ident, pthread, *, compute=False):
         self.spec = spec
         self.pools = self.render = self.passes = self.placements = None
-        self.entries = (Entry*spec.count).from_buffer_copy(spec.prototype)
+        self.entries = (Entry*spec.count).from_buffer_copy(spec.compute_prototype if compute else spec.prototype)
         self.state = Gate(entries=self.entries, count=spec.count, gate=spec.base, enabled=1,
                           cosine=spec.cosine, thread=ident, pthread=pthread)
         self.failed = self.trapped = self.transfers = False
