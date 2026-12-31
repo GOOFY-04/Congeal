@@ -474,7 +474,15 @@ Isolated workers still require a consecutive queue prefix.
 
 With live Metal mappings, a service return in fewer than 512 blocks can
 defer that starting PC for 128 scheduling opportunities. The table holds
-at most 256 entries. Two previously long slices can pass a group cooldown.
+at most 256 entries. If the same return PC repeatedly reaches the same
+condition, semaphore or sleep call in fewer than 512 blocks, its delay
+doubles up to 2,048 opportunities. Another wait target restarts the delay.
+A sample of at least 512 blocks clears the prediction. These delays only
+apply to worker selection. Normal serial turns and wait deadlines continue.
+Two previously long slices can pass a group cooldown. When a long slice
+has more eligible peers than slots the scheduler checks up to eight peers,
+preferring long work over a previously short peer. Unmeasured threads
+keep their place, and the runnable queue is unchanged.
 A short YIELD loop gets its ordinary turn when other producers are queued.
 When all runnable threads join the pool they can wake each other directly.
 If selection leaves a queued thread out, `skippedPartialSpins` counts the

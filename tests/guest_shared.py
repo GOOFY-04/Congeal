@@ -891,6 +891,51 @@ class SharedTests(unittest.TestCase):
         p._sample_start(CODE+512, row)
         self.assertFalse(p._short_start(CODE+512))
 
+    def test_repeated_wait_backoff_resamples_and_clears_after_work(self):
+        vm = workers(2, INC, same=False)
+        p = vm.scheduler.parallel
+        self.addCleanup(p.close)
+        start, wait = CODE+512, vm.stubs['_probe']
+        row = SimpleNamespace(blocks=7, imports=SimpleNamespace(trapped=True), fault=None, pc=wait)
+        names = {wait: '_pthread_cond_timedwait', wait+8: '_usleep'}
+        for delay in (128, 256, 512, 1024, 2048, 2048):
+            p._sample_start(start, row, names)
+            self.assertTrue(p._short_start(start))
+            p.runnable += delay-1
+            self.assertTrue(p._short_start(start))
+            p.runnable += 1
+            self.assertFalse(p._short_start(start))
+        self.assertEqual(p.report()['repeatedWaitBackoffs'], 5)
+        row.pc += 8
+        p._sample_start(start, row, names)
+        self.assertEqual(p.short_starts[start], p.runnable + 128)
+        p._sample_start(wait, row, names)
+        self.assertNotIn(wait, p.wait_samples)
+        row.blocks = 8192
+        p._sample_start(start, row, names)
+        self.assertFalse(p._short_start(start))
+        self.assertNotIn(start, p.wait_samples)
+
+    def test_long_pair_selection_preserves_fifo_and_new_peers(self):
+        vm = workers(4, INC, 4, same=False)
+        q = vm.scheduler
+        q.parallel.close()
+        p = q.parallel = Parallel(3, shared=True)
+        self.addCleanup(p.close)
+        p.shared.mappings = ((0, 0, 0),)
+        first, second, third, fourth = q.ready
+        q.main.parallel_blocks = third.parallel_blocks = fourth.parallel_blocks = 8192
+        second.parallel_blocks = 40
+        # A peer without a prior sample still gets its first opportunity.
+        self.assertEqual(first.parallel_blocks, -1)
+        vm.uc.reg_write(X0, DATA)
+        self.assertTrue(p.step(q, CODE+512, RETURN, 100_000))
+        self.assertEqual(list(q.ready), [first, second, third, fourth])
+        self.assertEqual([t.parallel_done for t in q.ready], [True, False, True, False])
+        self.assertEqual(p.report()['preferredLongPeers'], 1)
+        self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA+4096, 8))[0], 5)
+        self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA+8192, 8))[0], 7)
+
     def test_spinners_run_together_only_when_others_can_progress(self):
         vm = workers(2, INC, 3, same=False)
         s = vm.scheduler

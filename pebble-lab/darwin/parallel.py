@@ -207,6 +207,13 @@ class Slice:
                       start, end, cpu, clock.blocks - before, self.imports)
 
 
+# Parent-only wait calls. A trap here remains pending until the ordinary
+# scheduler turn. Never infer a timeout, a wake or a lock release from it.
+_WAIT_IMPORTS = frozenset(('_pthread_cond_wait', '_pthread_cond_timedwait',
+                           '_pthread_cond_timedwait_relative_np', '_semaphore_wait',
+                           '_semaphore_timedwait', '_usleep', '_nanosleep'))
+
+
 class Parallel:
     def __init__(self, workers, *, page_limit=256, shared=False, native=True):
         from runtime import GATE
@@ -230,6 +237,8 @@ class Parallel:
         self.large_width_ns = [0] * 9
         self.short_starts = {}
         self.short_skips = 0
+        self.wait_samples = {}
+        self.wait_backoffs = self.long_selections = 0
         self.gate_returns = self.gate_calls = self.gate_stops = 0
         self.imports = None
         self.import_calls = 0
@@ -274,6 +283,7 @@ class Parallel:
                     largeEngineWidthNanoseconds=self.large_width_ns[1:self.workers+1],
                     shortGroupSkips=self.avoided_groups, skippedSpinSlices=self.spin_skips,
                     selectedPastHead=self.bypasses, skippedShortStarts=self.short_skips,
+                    repeatedWaitBackoffs=self.wait_backoffs, preferredLongPeers=self.long_selections,
                     shortServiceTurns=self.service_turns, skippedPartialSpins=self.partial_spins,
                     largeOverlapRounds=self.busy_rounds,
                     largeOverlapSeconds=round(self.busy_ns / 1e9, 6),
@@ -372,13 +382,28 @@ class Parallel:
         self.short_skips += 1
         return True
 
-    def _sample_start(self, pc, result):
+    def _sample_start(self, pc, result, imports=None):
         if result.blocks >= 512:
             self.short_starts.pop(pc, None)
+            self.wait_samples.pop(pc, None)
         elif result.imports.trapped and not result.fault:
-            if len(self.short_starts) >= 256:
+            if pc not in self.short_starts and len(self.short_starts) >= 256:
                 self.short_starts.clear()
-            self.short_starts[pc] = self.runnable + 128
+                self.wait_samples.clear()
+            delay = 128
+            # A resolved return PC that repeatedly leads straight to the
+            # same wait is a poor candidate for a worker. Never train on a
+            # common import stub, which serves many unrelated callers.
+            if (imports and not self.gate <= pc < self.gate + 65536
+                    and imports.get(result.pc) in _WAIT_IMPORTS):
+                prev, span = self.wait_samples.get(pc, (None, 0))
+                if prev == result.pc:
+                    delay = min(2048, 2 * span)
+                    self.wait_backoffs += 1
+                self.wait_samples[pc] = (result.pc, delay)
+            else:
+                self.wait_samples.pop(pc, None)
+            self.short_starts[pc] = self.runnable + delay
 
     def service_turn(self, scheduler, pc, micros):
         """Stop after servicing a proven compute pair's unfinished import."""
@@ -452,6 +477,11 @@ class Parallel:
         width = max(8, self.workers - 1) if shared else self.workers - 1
         reason = 'peerBusy'
         skipped = False
+        # Keep short peers as alternatives until we know whether a long
+        # current slice can be paired with other compute work. Inspect the
+        # same bounded FIFO window, without moving any queue entries.
+        prefer_long = mapped and not probe and t.parallel_blocks >= 4096
+        short_slots = []
         for nxt in islice(scheduler.ready, width):
             if nxt is scheduler.main and not shared:
                 reason = 'peerMain'
@@ -462,13 +492,23 @@ class Parallel:
                 reason = 'peerResume'
             elif mapped and not probe and (nxt.parallel_spin or self.cooldown and nxt.parallel_blocks < 4096):
                 reason = 'cooldown' if self.cooldown else 'peerBusy'
+            elif len(group) == self.workers and nxt.parallel_blocks < 4096:
+                continue
             elif (start := self._start(scheduler, nxt, nxt.pc, stop)) is None:
                 reason = 'peerGate'
             elif mapped and not (probe and nxt.parallel_spin) and self._short_start(start):
                 reason = 'peerBusy'
             else:
-                group.append((nxt, start))
                 if len(group) == self.workers:
+                    # Only short slots keep the scan open. Drop the last
+                    # such peer so the selected jobs remain in FIFO order.
+                    group.pop(short_slots.pop())
+                    self.long_selections += 1
+                    skipped = True
+                if prefer_long and 0 <= nxt.parallel_blocks < 4096:
+                    short_slots.append(len(group))
+                group.append((nxt, start))
+                if len(group) == self.workers and not short_slots:
                     break
                 continue
             if not shared:
@@ -523,7 +563,7 @@ class Parallel:
                 self._record(rows)
                 for (thread, start), result in zip(group, rows, strict=True):
                     if self.shared.mappings:
-                        self._sample_start(start, result)
+                        self._sample_start(start, result, scheduler.vm.imports)
                     if thread is t:
                         uc.context_restore(result.context)
                     else:
