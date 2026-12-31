@@ -778,6 +778,12 @@ class Launcher:
                         workers = getattr(system.threads, 'parallel', None)
                         if not self.on_progress(dict(threads=live, frames=enc.presented,
                                                      parallel=workers.report() if workers else {},
+                                                     guestCPUs=system.guest_cpus,
+                                                     guestBlockVisits=system.threads.block_visits,
+                                                     hostThreadNanoseconds=time.thread_time_ns()-system.thread_start_ns,
+                                                     gpuNanoseconds=enc.gpu_nanoseconds,
+                                                     gpuTimedBatches=enc.gpu_timed_batches,
+                                                     backendBatches=enc.vulkan_submissions, waitNanoseconds=enc.wait_ns,
                                                      **presentation_stats(enc),
                                                      draws=enc.completed_draws, dispatches=enc.completed_dispatches,
                                                      mappedMiB=system.map_live >> 20, libraries=loaded,

@@ -355,6 +355,20 @@ class Desktop(unittest.TestCase):
         self.assertEqual((stats['nativeRounds'], stats['mappedHeapRounds'], stats['overlapSeconds'],
                           stats['sparseTouches']), (7, 2, .5, 5))
 
+    def test_desktop_worker_times_are_bounded_and_separate(self):
+        lanes = {'largeEngineWidthNanoseconds': [900, 30, 12, 7], 'largeOverlapSeconds': 49e-9,
+                 'privateWorkerCPUNanoseconds': [101, 202, 303], 'sharedBlocks': 42}
+        stats = desk.scheduler_stats(dict(parallel=lanes, guestThreads=31, hostThreadNanoseconds=999))
+        self.assertEqual(stats['largeOverlapSeconds'], 49e-9)
+        self.assertEqual(stats['workerCPUNanoseconds'], 606)
+        self.assertEqual(stats['sharedBlocks'], 42)
+        self.assertEqual([stats[f'largeWidth{n}Nanoseconds'] for n in range(1, 5)], [900, 30, 12, 7])
+        for bad in ([-1], [True], 'private', [1] * 5, [1, 'private']):
+            stats = desk.scheduler_stats(dict(parallel=dict(largeEngineWidthNanoseconds=bad,
+                                                           privateWorkerCPUNanoseconds=bad)))
+            self.assertNotIn('workerCPUNanoseconds', stats)
+            self.assertNotIn('largeWidth1Nanoseconds', stats)
+
     def test_rates_exclude_startup_and_missing_frames(self):
         import runner
         from types import SimpleNamespace

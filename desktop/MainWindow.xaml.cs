@@ -24,7 +24,7 @@ public partial class MainWindow : Window
     private bool busy, ready, running, stopping, ended, failed, compiler, cxx, hostChecked;
     private string bundle = "", name = "", version = "", report = "", detected = "", lastError = "";
     private int files;
-    private string defaultEntry = "", project = "", rendered = "", renderHash = "";
+    private string defaultEntry = "", project = "", rendered = "", renderHash = "", bundlePixels = "";
     private bool CanRender => Selected == "blender" && detected == "blender" &&
                               defaultEntry != "" && Entry.SelectedItem as string == defaultEntry;
     private bool Rendering => CanRender && project != "";
@@ -75,6 +75,7 @@ public partial class MainWindow : Window
             Left = -16000;
             Top = -16000;
         }
+        LoadLanguage();
         LoadHistory();
         LoadPreferences();
         timer.Tick += (_, _) => {
@@ -83,6 +84,7 @@ public partial class MainWindow : Window
                 elapsed.Elapsed.TotalSeconds - progressTime > 3)
             {
                 fps = null;
+                LiveStats.ClearRate();
                 Notice(T("Waiting for the app", "正在等待应用响应"), LiveCounters(), "#6457DD");
             }
             if (stopping && elapsed.Elapsed.TotalSeconds - stopTime >= 8)
@@ -164,6 +166,7 @@ public partial class MainWindow : Window
     private void SetIcon(string pixels)
     {
         BundleIcon.Source = DecodeIcon(pixels);
+        bundlePixels = BundleIcon.Source == null ? "" : pixels;
         BundleIcon.Visibility = BundleIcon.Source == null ? Visibility.Collapsed : Visibility.Visible;
         Placeholder.Visibility = BundleIcon.Source == null ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -214,6 +217,9 @@ public partial class MainWindow : Window
     {
         bool loaded = bundle != "";
         UpdatePin();
+        LivePanel.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
+        Settings.Visibility = DropArea.Visibility = running || home ? Visibility.Collapsed : Visibility.Visible;
+        TitleText.Text = running ? T("Run monitor", "运行监视器") : home ? T("App library", "应用库") : T("Launch settings", "启动设置");
         Launch.IsEnabled = !busy && ready && loaded && SchedulerReady && Entry.SelectedIndex >= 0 &&
                            Adapter.SelectedIndex >= 0 && Profile.SelectedIndex >= 0;
         Settings.IsEnabled = LibraryNav.IsEnabled = SetupNav.IsEnabled = LibraryView.IsEnabled = !busy;
@@ -229,7 +235,8 @@ public partial class MainWindow : Window
         KeepPreferences.IsEnabled = !busy && loaded && CanKeepPreferences;
         Entry.IsEnabled = Profile.IsEnabled = loaded;
         WindowSizePanel.Visibility = loaded && CanRequestSize ? Visibility.Visible : Visibility.Collapsed;
-        OpenFolder.IsEnabled = OpenZip.IsEnabled = Clear.IsEnabled = Refresh.IsEnabled =
+        Clear.IsEnabled = !busy && recent.Any(path => !Pinned(path));
+        OpenFolder.IsEnabled = OpenZip.IsEnabled = Refresh.IsEnabled =
             Recent.IsEnabled = LanguageButton.IsEnabled = !busy;
         Stop.IsEnabled = running && !stopping;
         Report.IsEnabled = !busy && (safeSummary != "" || File.Exists(report));
@@ -317,7 +324,8 @@ public partial class MainWindow : Window
 
     private void RememberChanged(object sender, RoutedEventArgs e)
     {
-        if (Remember.IsChecked != true && preferences.Remove(bundle)) WritePreferences();
+        if (Remember.IsChecked == true && bundle.Length > 0 && !library.ContainsKey(bundle)) TrackBundle();
+        else if (Remember.IsChecked != true && preferences.Remove(bundle)) WritePreferences();
     }
 
     private void History()
@@ -341,7 +349,7 @@ public partial class MainWindow : Window
     private void SaveHistory()
     {
         History();
-        UpdatePin();
+        UpdateControls();
         if (StorePath("recent.json") is not string history) return;
         try
         {
@@ -462,7 +470,7 @@ public partial class MainWindow : Window
                 RestorePreference();
                 BundleDetails();
                 ReadyMessage();
-                TrackBundle(Text(e, "icon"));
+                TrackBundle();
                 break;
             case "import":
                 Progress.IsIndeterminate = false;
@@ -475,6 +483,7 @@ public partial class MainWindow : Window
                 break;
             case "progress":
                 progressTime = elapsed.Elapsed.TotalSeconds;
+                LiveStats.UpdateStats(e, name, zh, true);
                 threads = Number(e, "threads");
                 ReadCounters(e);
                 if (!stopping)
@@ -525,6 +534,7 @@ public partial class MainWindow : Window
                 } + (e.TryGetProperty("savedPreferences", out _) ?
                     T($"  ·  {Number(e, "savedPreferences")} prefs saved", $"  ·  已保存 {Number(e, "savedPreferences")} 项偏好") : ""),
                     Counters() + SchedulingResult() + DisplaySizes(e), "#129875");
+                RecordSummary();
                 break;
             case "error":
                 failed = true;
@@ -666,6 +676,7 @@ public partial class MainWindow : Window
         fps = null;
         ended = stopping = false;
         running = true;
+        LiveStats.UpdateStats(default, name, zh, true);
         frames = draws = dispatches = swapFrames = threads = 0;
         Notice(T("Starting app", "正在启动应用"), T("Shader compilation can take a few minutes.", "首次编译着色器可能需要几分钟。"));
         elapsed.Restart();
@@ -862,35 +873,45 @@ public partial class MainWindow : Window
         zh = !zh;
         Translate();
         if (!ended) ReadyMessage();
+        if (StorePath("language.json") is not string file) return;
+        try { SaveLocal(file, zh ? "zh" : "en", false); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Notice(T("Language changed for this session", "已切换界面语言"),
+                   T("Could not save the language on this PC.", "无法保存语言设置，本次启动仍可使用。"), "#CE752B");
+        }
     }
 
-    private static string BuildSummary(JsonElement e, string profile, int schedule)
+    private static readonly string[] Modes = { "cooperative", "isolated-2", "isolated-4", "shared-2", "shared-4" };
+
+    private static string BuildSummary(JsonElement e, string profile, int schedule, bool cached = false)
     {
         // Only numeric counters and known enum literals cross this boundary.
         // Never add guest strings, device names, file names or paths here.
-        string status = Text(e, "status") switch {
+        string status = Text(e, cached ? "result" : "status") switch {
             "guest-exited" => "guest-exited", "cancelled" => "cancelled",
             "window-closed" => "window-closed", "frame-limit" => "frame-limit",
             "png-limit" => "png-limit", "blocked" => "blocked", _ => "unknown"
         };
         string reason = Text(e, "reason") switch {
-            "UnresolvedImport" => "unresolved-import", "GuestTimeout" => "timeout",
-            "AppKitEventLoop" => "event-loop", "MemoryError" => "host-memory",
+            "UnresolvedImport" or "unresolved-import" => "unresolved-import", "GuestTimeout" or "timeout" => "timeout",
+            "AppKitEventLoop" or "event-loop" => "event-loop", "MemoryError" or "host-memory" => "host-memory",
             "gpu-memory" => "gpu-memory", "gpu-lost" => "gpu-lost", "text-runtime" => "text-runtime",
             "metal" => "metal", "shader" => "shader", "missing-api" => "missing-api", _ => "unknown"
         };
         var summary = new Dictionary<string, object> {
             ["schema"] = "congeal-desktop-1",
             ["profile"] = Ids.Contains(profile) ? profile : "unknown",
-            ["scheduler"] = schedule switch { 0 => "cooperative", 1 => "isolated-2", 2 => "isolated-4",
-                                              3 => "shared-2", 4 => "shared-4", _ => "unknown" },
+            ["scheduler"] = schedule >= 0 && schedule < Modes.Length ? Modes[schedule] : "unknown",
             ["result"] = status,
         };
-        if (status == "blocked" || Number(e, "exitCode") != 0) summary["reason"] = reason;
+        if (status == "blocked" || Number(e, "exitCode") != 0 || cached && e.TryGetProperty("reason", out _))
+            summary["reason"] = reason;
         foreach (string key in new[] { "frames", "swapchain", "draws", "dispatches", "submissions",
                                        "requestedWidth", "requestedHeight", "swapWidth", "swapHeight",
                                        "drawableWidth", "drawableHeight", "renderWidth", "renderHeight", "samples",
-                                       "pipelineFailures", "versionFallbacks", "guestThreads",
+                                       "pipelineFailures", "versionFallbacks", "guestThreads", "guestCPUs",
+                                       "guestBlockVisits", "sharedBlocks", "gpuTimedBatches", "backendBatches",
                                        "maxConcurrentEngines", "nativeRounds", "committedSlices",
                                        "sharedSlices", "replayedSlices", "sharedFallbacks", "mappedRounds",
                                        "mappedHeapRounds", "peakHeapMappings", "sparseTouches",
@@ -899,15 +920,33 @@ public partial class MainWindow : Window
                 item.TryGetInt64(out var n) && n >= 0)
                 summary[key] = n;
         foreach (string key in new[] { "elapsedSeconds", "presentationSeconds", "fps", "overlapSeconds",
-                                       "sharedBuildSeconds" })
+                                       "largeOverlapSeconds", "sharedBuildSeconds" })
             if (Metric(e, key) is double n) summary[key] = n;
-        if (Metric(e, "gpuNanoseconds") is double time)
-            summary["gpuMilliseconds"] = Math.Round(time / 1e6, 3);
+        foreach (string key in new[] { "gpu", "wait", "workerCPU", "hostThread", "largeWidth1",
+                                       "largeWidth2", "largeWidth3", "largeWidth4" })
+            if (Metric(e, key + (cached ? "Milliseconds" : "Nanoseconds")) is double time)
+                summary[key + "Milliseconds"] = cached ? time : Math.Round(time / 1e6, 3);
         return JsonSerializer.Serialize(summary, new JsonSerializerOptions { WriteIndented = true });
     }
 
-    private Window ReportWindow()
+    // A library file can be edited outside Congeal. Rebuild the summary from
+    // the same allowlist instead of trusting cached JSON or reading a stored path.
+    private static string ReadSummary(string? json)
     {
+        if (string.IsNullOrEmpty(json) || json.Length > 16000) return "";
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var data = doc.RootElement;
+            if (data.ValueKind != JsonValueKind.Object || Text(data, "schema") != "congeal-desktop-1") return "";
+            return BuildSummary(data, Text(data, "profile"), Array.IndexOf(Modes, Text(data, "scheduler")), true);
+        }
+        catch (JsonException) { return ""; }
+    }
+
+    private Window ReportWindow(string? previous = null)
+    {
+        string contents = previous ?? safeSummary;
         TextBox Viewer(string text) => new() {
             Text = text, IsReadOnly = true, IsUndoEnabled = false, FontFamily = new FontFamily("Consolas"),
             FontSize = 14, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -915,7 +954,7 @@ public partial class MainWindow : Window
             BorderThickness = new Thickness(0)
         };
         var tabs = new TabControl { FontSize = 14 };
-        var summaryText = Viewer(safeSummary);
+        var summaryText = Viewer(contents);
         var fullText = Viewer("");
         var safe = new TabItem { Header = T("Shareable summary", "可分享摘要"), Content = summaryText,
                                  Padding = new Thickness(18, 8, 18, 8) };
@@ -943,18 +982,25 @@ public partial class MainWindow : Window
         panel.Children.Add(row);
         panel.Children.Add(tabs);
         var viewer = new Window {
-            Title = T("Run report", "本次运行报告") + " · Congeal", Owner = this,
+            Title = (previous == null ? T("Run report", "本次运行报告") : T("Last run", "上次运行")) + " · Congeal", Owner = this,
             Width = 720, Height = 610, MinWidth = 480, MinHeight = 360, ShowInTaskbar = false,
             WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = ColorOf("#F5F6FA"),
             Content = panel, FontFamily = FontFamily
         };
-        select.Click += (_, _) => { summaryText.Focus(); summaryText.SelectAll(); };
+        select.Click += (_, _) => { tabs.SelectedItem = safe; summaryText.Focus(); summaryText.SelectAll(); };
         tabs.SelectionChanged += (_, _) => {
             if (tabs.SelectedItem == safe)
             {
                 note.Foreground = ColorOf("#166D58");
                 note.Text = T("Only the profile and run statistics appear here. Select the summary and press Ctrl+C to copy it. Nothing is uploaded.",
                               "摘要只含配置类型和运行统计。选中后按 Ctrl+C 复制，不会自动上传。");
+                select.Visibility = Visibility.Visible;
+            }
+            else if (tabs.SelectedItem is TabItem { Content: PerformanceView })
+            {
+                note.Foreground = ColorOf("#495578");
+                note.Text = T("Totals cover this run including startup. Average FPS uses the interval between presentations. A dash means no sample.",
+                              "累计时间包含启动阶段。平均帧率仅使用实际呈现帧之间的间隔。横线表示暂无采样。");
                 select.Visibility = Visibility.Visible;
             }
             else if (tabs.SelectedItem == local)
@@ -971,8 +1017,20 @@ public partial class MainWindow : Window
                 }
             }
         };
-        if (safeSummary != "") tabs.Items.Add(safe);
-        tabs.Items.Add(local);
+        if (contents != "")
+        {
+            using var summary = JsonDocument.Parse(contents);
+            var view = new PerformanceView();
+            var data = summary.RootElement;
+            int profile = Array.IndexOf(Ids, Text(data, "profile")), mode = Array.IndexOf(Modes, Text(data, "scheduler"));
+            string profileName = profile < 0 ? "—" : (string)Profile.Items[profile];
+            string modeName = mode < 0 ? "—" : (string)Workers.Items[mode];
+            view.UpdateStats(data, profileName + "   ·   " + modeName, zh, false);
+            tabs.Items.Add(new TabItem { Header = T("Performance", "性能概览"), Content = view,
+                                         Padding = new Thickness(18, 8, 18, 8) });
+            tabs.Items.Add(safe);
+        }
+        if (previous == null) tabs.Items.Add(local);
         tabs.SelectedIndex = 0;
         return viewer;
     }
@@ -1174,7 +1232,8 @@ public partial class MainWindow : Window
                                            Number(summary.RootElement, "swapHeight") <= 0)) return;
                     using var hostile = JsonDocument.Parse("""
                         {"status":"private","reason":"private","report":"private","name":"private",
-                         "frames":"private","gpuNanoseconds":-1,"draws":3,"exitCode":1,"fps":null}
+                         "frames":"private","gpuNanoseconds":-1,"draws":3,"exitCode":1,"fps":null,
+                         "entryDigest":"private","workerCPUNanoseconds":"private","largeWidth1Nanoseconds":-1}
                         """);
                     string redacted = BuildSummary(hostile.RootElement, "private", -1);
                     if (redacted.Contains("private") || redacted.Contains("gpuMilliseconds") ||
@@ -1191,16 +1250,18 @@ public partial class MainWindow : Window
                         viewer.UpdateLayout();
                         var content = (DockPanel)viewer.Content;
                         var tabs = (TabControl)content.Children[2];
-                        if (tabs.Items.Count != 2 || tabs.SelectedIndex != 0 ||
-                            ((TextBox)((TabItem)tabs.Items[0]).Content).Text != safeSummary ||
-                            ((TextBox)((TabItem)tabs.Items[1]).Content).Text.Length != 0) return;
+                        if (tabs.Items.Count != 3 || tabs.SelectedIndex != 0 ||
+                            ((TabItem)tabs.Items[0]).Content is not PerformanceView ||
+                            ((TextBox)((TabItem)tabs.Items[1]).Content).Text != safeSummary ||
+                            ((TextBox)((TabItem)tabs.Items[2]).Content).Text.Length != 0 ||
+                            safeSummary.Contains("Digest") || safeSummary.Contains("entryDigest")) return;
                         Capture("report", content);
                         var select = (Button)((DockPanel)content.Children[1]).Children[1];
                         select.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                        if (((TextBox)((TabItem)tabs.Items[0]).Content).SelectedText != safeSummary) return;
-                        tabs.SelectedIndex = 1;
+                        if (tabs.SelectedIndex != 1 || ((TextBox)((TabItem)tabs.Items[1]).Content).SelectedText != safeSummary) return;
+                        tabs.SelectedIndex = 2;
                         if (select.Visibility != Visibility.Collapsed ||
-                            ((TextBox)((TabItem)tabs.Items[1]).Content).Text != File.ReadAllText(report)) return;
+                            ((TextBox)((TabItem)tabs.Items[2]).Content).Text != File.ReadAllText(report)) return;
                         tabs.SelectedIndex = 0;
                         if (select.Visibility != Visibility.Visible) return;
                     }
@@ -1216,6 +1277,41 @@ public partial class MainWindow : Window
                 LoadHistory();
                 LoadPreferences();
                 if (run && preferences[bundle].Digest is not { Length: 64 }) return;
+                int previous = Array.IndexOf(arguments, "--previous");
+                if (previous >= 0)
+                {
+                    if (run || cancel || previous + 1 >= arguments.Length) return;
+                    var file = new FileInfo(arguments[previous + 1]);
+                    if (!file.Exists || file.Length > 16000) return;
+                    safeSummary = ReadSummary(File.ReadAllText(file.FullName));
+                    if (safeSummary == "" || ReadSummary("""{"schema":"congeal-desktop-1","result":"private","profile":"private","report":"private","scheduler":"private","frames":"private"}""").Contains("private"))
+                        return;
+                    RecordSummary();
+                    LoadHistory();
+                    LoadPreferences();
+                    if (library[bundle].Summary != safeSummary) return;
+                    var history = ReportWindow(library[bundle].Summary);
+                    history.ShowActivated = false;
+                    history.WindowStartupLocation = WindowStartupLocation.Manual;
+                    history.Left = history.Top = -16000;
+                    history.Show();
+                    try
+                    {
+                        var panel = (DockPanel)history.Content;
+                        var tabs = (TabControl)panel.Children[2];
+                        if (tabs.Items.Count != 2 || ((TabItem)tabs.Items[0]).Content is not PerformanceView ||
+                            ((TextBox)((TabItem)tabs.Items[1]).Content).Text != safeSummary) return;
+                        Capture("previous", panel);
+                    }
+                    finally { history.Close(); }
+                    using var sample = JsonDocument.Parse(safeSummary);
+                    LiveStats.UpdateStats(sample.RootElement, name, zh, false);
+                    running = true;
+                    UpdateControls();
+                    Capture("layout");
+                    running = false;
+                    UpdateControls();
+                }
                 LibraryNav.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 Capture("library");
                 Forget(bundle);
@@ -1223,6 +1319,21 @@ public partial class MainWindow : Window
                 LoadPreferences();
                 if (recent.Count != 0 || preferences.Count != 0 || library.Count != 0 ||
                     !Directory.Exists(bundle) || File.Exists(PreferenceFile)) return;
+                SetupNav.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Remember.IsChecked = true;
+                RememberChanged(Remember, new RoutedEventArgs());
+                SavePreference();
+                if (!preferences.ContainsKey(bundle) || !library.ContainsKey(bundle)) return;
+                var before = (zh, Entry.SelectedIndex, Selected, Workers.SelectedIndex, Adapter.SelectedIndex, SizeChoice);
+                LanguageButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                if (zh == before.zh) return;
+                zh = before.zh;
+                LoadLanguage();
+                if (zh == before.zh) return;
+                LanguageButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                if ((zh, Entry.SelectedIndex, Selected, Workers.SelectedIndex, Adapter.SelectedIndex, SizeChoice) != before) return;
+                Clear.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                if (recent.Count != 0 || preferences.Count != 0 || library.Count != 0 || File.Exists(PreferenceFile)) return;
             }
             File.WriteAllText(Path.Combine(dir, "summary.json"), JsonSerializer.Serialize(
                 new { ok, ready, canRun, checkLibrary, result, frames, swapFrames, draws, dispatches, profile = Selected,

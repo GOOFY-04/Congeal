@@ -269,11 +269,24 @@ def scheduler_args(flags, workers, shared, native):
 
 def scheduler_stats(data):
     stats = data.get('parallel', {})
-    return {key: stats.get(key, 0) for key in
-            ('maxConcurrentEngines', 'sharedSlices', 'sharedFallbacks', 'committedSlices',
-             'replayedSlices', 'mappedRounds', 'mappedHeapRounds', 'peakHeapMappings',
-             'nativeRounds', 'sparseTouches', 'overlapSeconds', 'jitRounds', 'jitChecks',
-             'jitRetirements', 'sharedBuildSeconds')}
+    fields = ('maxConcurrentEngines', 'sharedSlices', 'sharedFallbacks', 'committedSlices',
+              'replayedSlices', 'mappedRounds', 'mappedHeapRounds', 'peakHeapMappings',
+              'nativeRounds', 'sparseTouches', 'overlapSeconds', 'jitRounds', 'jitChecks',
+              'jitRetirements', 'sharedBuildSeconds', 'sharedBlocks', 'largeOverlapSeconds')
+    result = {key: stats.get(key, 0) for key in fields}
+    # The desktop scheduler has at most four engines. Only forward numeric
+    # buckets and totals, never arbitrary report objects or thread metadata.
+    for key in ('largeEngineWidthNanoseconds', 'privateWorkerCPUNanoseconds'):
+        numbers = stats.get(key)
+        if not isinstance(numbers, list) or len(numbers) > 4 or not all(
+                type(n) is int and 0 <= n <= 2**63-1 for n in numbers):
+            continue
+        if key == 'privateWorkerCPUNanoseconds':
+            result['workerCPUNanoseconds'] = sum(numbers)
+        else:
+            for width, value in enumerate(numbers, 1):
+                result[f'largeWidth{width}Nanoseconds'] = value
+    return result
 
 
 def average_fps(data):
@@ -471,7 +484,11 @@ def execute(opts, metadata):
     if profile in SIZED_PROFILES:
         w, h = GAME_SIZES[opts.resolution or '540p']
         summary.update(requestedWidth=int(w), requestedHeight=int(h))
+    for key in ('guestBlockVisits', 'gpuTimedBatches', 'backendBatches', 'waitNanoseconds', 'hostThreadNanoseconds'):
+        if key in first:
+            summary[key] = first[key]
     emit('finished', **summary, **scheduler_stats(first), status=data.get('status', 'unknown'), exitCode=code,
+         guestCPUs=data.get('guestCPUs', 1),
          fps=average_fps(first), reason=stop_reason(data), report=str(report),
          elapsedSeconds=data.get('elapsedSeconds', 0), gpuNanoseconds=first.get('gpuNanoseconds', 0),
          presentationSeconds=first.get('presentationSeconds', 0), guestThreads=first.get('guestThreads', 0),

@@ -11,12 +11,23 @@ public partial class MainWindow
 {
     private const int RecentLimit = 6, PinLimit = 32, LibraryLimit = RecentLimit + PinLimit;
     private sealed record LibraryItem(string Name, string Version, string Profile, string Icon,
-                                      bool Pinned = false);
+                                      bool Pinned = false, string Summary = "");
     private readonly Dictionary<string, LibraryItem> library = new(StringComparer.OrdinalIgnoreCase);
     private bool home = true;
     private string? testStore;
     private string? StorePath(string file) => testing ? testStore == null ? null : Path.Combine(testStore, file)
         : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Congeal", file);
+
+    private void LoadLanguage()
+    {
+        if (StorePath("language.json") is not string file || !File.Exists(file)) return;
+        try
+        {
+            if (new FileInfo(file).Length > 32) return;
+            zh = JsonSerializer.Deserialize<string>(File.ReadAllText(file)) switch { "zh" => true, "en" => false, _ => zh };
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { }
+    }
 
     // All state is local. No app (including a network path) is opened when enumerating the library.
     private void LoadHistory()
@@ -41,7 +52,7 @@ public partial class MainWindow
                     if (items == null || !items.TryGetValue(path, out var item) || item == null ||
                         item.Name is not { Length: <= 1200 } || item.Version is not { Length: <= 1200 } ||
                         item.Icon is not { Length: 0 or 21848 } || !Ids.Contains(item.Profile)) continue;
-                    library[path] = item with { Pinned = item.Pinned && Pins < PinLimit };
+                    library[path] = item with { Pinned = item.Pinned && Pins < PinLimit, Summary = ReadSummary(item.Summary) };
                 }
             }
         }
@@ -67,12 +78,21 @@ public partial class MainWindow
     private string AppName(string path) => library.GetValueOrDefault(path)?.Name is { Length: > 0 } title
         ? title : Path.GetFileNameWithoutExtension(path);
 
-    private void TrackBundle(string icon)
+    private void TrackBundle(bool pin = false)
     {
         recent.RemoveAll(p => string.Equals(bundle, p, StringComparison.OrdinalIgnoreCase));
         recent.Insert(0, bundle);
-        library[bundle] = new(name, version, detected, BundleIcon.Source != null ? icon : "", Pinned(bundle));
+        var prior = library.GetValueOrDefault(bundle);
+        string summary = prior != null && prior.Version == version && prior.Profile == detected ? prior.Summary : "";
+        library[bundle] = new(name, version, detected, bundlePixels, pin || Pinned(bundle), summary);
         TrimHistory();
+        SaveHistory();
+    }
+
+    private void RecordSummary()
+    {
+        if (!library.TryGetValue(bundle, out var item)) return;
+        library[bundle] = item with { Summary = safeSummary };
         SaveHistory();
     }
 
@@ -101,7 +121,7 @@ public partial class MainWindow
 
     private void UpdatePin()
     {
-        PinButton.Visibility = home || !library.ContainsKey(bundle) ? Visibility.Collapsed : Visibility.Visible;
+        PinButton.Visibility = home || bundle == "" ? Visibility.Collapsed : Visibility.Visible;
         PinButton.IsEnabled = !busy;
         PinButton.Content = Pinned(bundle) ? T("★  Unpin", "★  取消固定") : T("☆  Pin", "☆  固定");
         PinButton.ToolTip = T("Keep the app and its launch settings in the library.", "在应用库中保留此应用和启动配置。");
@@ -111,11 +131,16 @@ public partial class MainWindow
 
     private void TogglePin(string path)
     {
-        if (busy || !library.TryGetValue(path, out var item)) return;
-        if (!item.Pinned && Pins >= PinLimit)
+        if (busy) return;
+        if (!Pinned(path) && Pins >= PinLimit)
         {
             Notice(T("Pin limit reached", "已达固定上限"),
                    T($"Unpin one of the {PinLimit} pinned apps first.", $"请先取消固定一个应用，最多可固定 {PinLimit} 个。"), "#CE752B");
+            return;
+        }
+        if (!library.TryGetValue(path, out var item))
+        {
+            if (path == bundle && bundle != "") TrackBundle(true);
             return;
         }
         library[path] = item with { Pinned = !item.Pinned };
@@ -140,6 +165,7 @@ public partial class MainWindow
     {
         if (busy) return;
         ShowPage(false);
+        if (!ended && !failed) ReadyMessage();
         History();
     }
 
@@ -147,10 +173,9 @@ public partial class MainWindow
     {
         home = libraryPage;
         LibraryView.Visibility = home ? Visibility.Visible : Visibility.Collapsed;
-        Settings.Visibility = DropArea.Visibility = RunActions.Visibility = home ? Visibility.Collapsed : Visibility.Visible;
+        RunActions.Visibility = home ? Visibility.Collapsed : Visibility.Visible;
         LibraryNav.Background = home ? ColorOf("#393D62") : Brushes.Transparent;
         SetupNav.Background = !home ? ColorOf("#393D62") : Brushes.Transparent;
-        TitleText.Text = home ? T("App library", "应用库") : T("Launch settings", "启动设置");
         UpdateControls();
     }
 
@@ -247,6 +272,11 @@ public partial class MainWindow
             var launch = ActionButton(T("Launch", "启动"), T("Launch with saved setup", "用已保存的配置启动"), true);
             launch.Click += async (_, _) => await QuickLaunch(path);
             launch.IsEnabled = ready;
+        }
+        if (item?.Summary is { Length: > 0 } savedReport)
+        {
+            var previous = ActionButton(T("Report", "报告"), T("View last run", "查看上次运行摘要"));
+            previous.Click += (_, _) => ReportWindow(savedReport).ShowDialog();
         }
         var open = ActionButton(quick ? T("Settings", "设置") : T("Open", "打开"),
                                 T("Inspect and review settings", "检查应用并查看启动设置"));

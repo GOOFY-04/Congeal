@@ -1,5 +1,5 @@
 <Window x:Class="Congeal.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Congeal"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:Congeal" Title="Congeal"
         Width="976" Height="704" MinWidth="902" MinHeight="662"
         Background="#F5F6FA" Foreground="#1E2438" FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="14"
         WindowStartupLocation="CenterScreen" UseLayoutRounding="True" AllowDrop="True"
@@ -288,6 +288,10 @@
                     <ComboBox x:Name="Workers" SelectionChanged="ProfileChanged"/>
                 </StackPanel>
             </Grid>
+            <Border x:Name="LivePanel" Grid.Row="1" Grid.RowSpan="2" Background="White" Visibility="Collapsed"
+                    CornerRadius="12" BorderBrush="#D9DDEC" BorderThickness="1" Margin="0,0,0,14">
+                <local:PerformanceView x:Name="LiveStats"/>
+            </Border>
             <Border Grid.Row="3" Background="#E9ECF5" CornerRadius="9" Padding="15,10">
                 <StackPanel>
                     <DockPanel>
