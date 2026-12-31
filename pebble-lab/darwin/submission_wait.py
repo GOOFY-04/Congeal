@@ -11,7 +11,7 @@ from image import require
 from unicorn.arm64_const import UC_ARM64_REG_X0 as X0
 
 
-def eligible(enc, cmd, state):
+def eligible(enc, cmd, state, cb):
     vm = enc.vm
     threads = getattr(getattr(vm, 'extension', None), 'threads', None)
     if not threads or not getattr(threads, 'metal_jobs', None) or not threads.ready:
@@ -38,17 +38,23 @@ def eligible(enc, cmd, state):
     group = threads.parallel.wait_group(threads, threads.slice_stop, enc.worker_waits)
     if not group:
         enc.worker_waits.skipped += 1
+    elif vm.metal_abi.lib.rm_status(cb) in (4, 5):
+        # Terminal status is only a scheduling hint. The original caller
+        # still performs rm_wait once, including its error check and TLS.
+        enc.worker_waits.skipped_done += 1
+        return False
     return group
 
 
 class WaitStats:
     def __init__(self):
         self.attempts = self.rounds = self.slices = self.blocks = self.guards = self.traps = 0
-        self.skipped = self.skipped_short = 0
+        self.skipped = self.skipped_short = self.skipped_cold = self.skipped_done = 0
         self.wait_ns = self.active_ns = self.large_ns = self.cpu_ns = self.transfer_ns = 0
 
     def report(self):
-        return dict(attempts=self.attempts, skippedEmpty=self.skipped, skippedShortPeers=self.skipped_short,
+        return dict(attempts=self.attempts, skippedEmpty=self.skipped,
+                    skippedColdPeers=self.skipped_cold, skippedTerminal=self.skipped_done, skippedShortPeers=self.skipped_short,
                     rounds=self.rounds,
                     slices=self.slices, blocks=self.blocks,
                     touchedExternal=self.guards, trappedServices=self.traps, waitNanoseconds=self.wait_ns,

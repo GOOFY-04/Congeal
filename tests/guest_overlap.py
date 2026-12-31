@@ -263,7 +263,7 @@ class GuardedWait(unittest.TestCase):
         from unicorn.unicorn_py3.unicorn import uclib
         if not hasattr(uclib, 'congeal_wait_guard_v1'):
             self.skipTest('requires guarded wait support')
-        for success, suppressed in ((True, False), (False, False), (True, True)):
+        for success, suppressed in ((True, False), (False, False), (True, True), (True, 'done')):
             vm, state, log = prepared(True)
             s = vm.scheduler
             s.parallel = Parallel(2, shared=True)
@@ -274,7 +274,9 @@ class GuardedWait(unittest.TestCase):
             state['retainedReferences'] = 0
             vm.heap_size = 4096
             peer = s.start(CODE+64, 31)
-            if suppressed:
+            if suppressed == 'done':
+                vm.metal_abi.lib.rm_status = lambda cb: 4
+            elif suppressed:
                 # This peer would immediately trap. Do not stop the submitter
                 # solely to discover an empty group when it reaches commit.
                 s.parallel.short_starts[peer.pc] = 128
@@ -305,7 +307,8 @@ class GuardedWait(unittest.TestCase):
                     self.assertEqual(peer.result, 38)
                     self.assertTrue(peer.exited)
                 self.assertEqual(vm.encoder.worker_waits.slices, int(not suppressed))
-                self.assertEqual(vm.encoder.worker_waits.skipped, int(suppressed))
+                self.assertEqual(vm.encoder.worker_waits.skipped, int(suppressed is True))
+                self.assertEqual(vm.encoder.worker_waits.skipped_done, int(suppressed == 'done'))
                 self.assertEqual(vm.encoder.worker_waits.attempts, int(not suppressed))
                 self.assertEqual(log[3:], [('notify', 4), ('release', CALLBACK), ('release', COMPLETE)])
                 self.assertEqual(vm.encoder.queues.queues[QUEUE].active, 0)

@@ -1532,7 +1532,7 @@ class EncoderABI:
                         return vm.callbacks.handlers(cmd, state.pop('scheduled', []))
                     if (batch is records and records is state['records'] and records and not uploads
                             and not shadows and not indirect_count
-                            and (peers := submission_wait.eligible(self, cmd, state))):
+                            and (peers := submission_wait.eligible(self, cmd, state, cb))):
                         handoff = submission_wait.Wait(self, cmd, state, cb, batch, started, committed,
                                                        saved, grouped, event_values, peers)
                         return 0

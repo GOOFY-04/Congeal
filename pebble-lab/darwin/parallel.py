@@ -547,6 +547,7 @@ class Parallel:
         # Preflight a bounded queue prefix while still in the commit SVC.
         # No worker can start, or mutate its context, until the SVC returns.
         group = []
+        warm = None
         for thread in islice(scheduler.ready, 8):
             if (thread is scheduler.current or thread.exited or thread.jit_write or thread.wait
                     or thread.finishing or thread.suspensions or thread.parallel_done
@@ -561,8 +562,19 @@ class Parallel:
                     stats.skipped_short += 1
                 continue
             pc = self._start(scheduler, thread, thread.pc, stop)
-            if pc is not None and pc != stop and not self._short_start(pc):
-                group.append((thread, pc))
+            if pc is None or pc == stop or self._short_start(pc):
+                continue
+            if self.shared.mappings and not thread.compute_ready and thread.parallel_blocks >= 0:
+                # A recent CPU burst can end at a resource import or spin.
+                # Don't pay for a view refresh on this prediction alone.
+                # Unseen work and threads stopped *in* compute remain eligible.
+                if warm is None:
+                    warm = self.shared.warm_lanes(scheduler.vm)
+                if len(group) >= warm:
+                    if stats is not None:
+                        stats.skipped_cold += 1
+                    continue
+            group.append((thread, pc))
             if len(group) == self.workers - 1:
                 break
         return group

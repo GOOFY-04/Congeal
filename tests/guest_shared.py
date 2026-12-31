@@ -1025,6 +1025,32 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(list(s.ready), [a, b, c])
         self.assertIsNone(a.context)
 
+    def test_submission_uses_warm_views_without_relying_on_them_for_safety(self):
+        from submission_wait import WaitStats
+        vm = workers(3, INC, 3, same=False)
+        s = vm.scheduler
+        p = s.parallel
+        self.addCleanup(p.close)
+        a, b, c = s.ready
+        a.parallel_blocks, b.parallel_blocks = 8192, 8192
+        b.compute_ready = True
+        vm.metal_abi = SimpleNamespace(worker_epoch=3)
+        shared = p.shared
+        shared.mappings = ((0, 0, 0),)
+        shared.generation = uclib.congeal_generation_v1(vm.uc._uch)
+        shared.table_key = (vm.metal_abi, 3)
+        shared.fresh = 2
+        stats = WaitStats()
+        self.assertEqual(p.wait_group(s, RETURN, stats), [(a, a.pc), (b, b.pc)])
+        vm.metal_abi.worker_epoch += 1
+        self.assertEqual(p.wait_group(s, RETURN, stats), [(b, b.pc), (c, c.pc)])
+        shared.table_key = (vm.metal_abi, 4)
+        vm.uc.mem_map(0x8000000, 4096, 3)
+        self.assertEqual(p.wait_group(s, RETURN, stats), [(b, b.pc), (c, c.pc)])
+        self.assertEqual(stats.report()['skippedColdPeers'], 2)
+        self.assertEqual(list(s.ready), [a, b, c])
+        self.assertTrue(all(peer.context is None for peer in s.ready))
+
     def test_only_computing_peers_join_a_probed_slice(self):
         vm = workers(3, INC, 3, same=False)
         q = vm.scheduler

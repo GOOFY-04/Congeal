@@ -465,6 +465,16 @@ class SharedWorkers:
                 return False
         return key
 
+    def warm_lanes(self, vm):
+        """Cheap scheduling hint only. prepare() still validates every view."""
+        if (self.fresh < 2 or self.generation is None or self.table_key is None
+                or self.table_key[0] is not getattr(vm, 'metal_abi', None)
+                or self.table_key[1] != getattr(vm.metal_abi, 'worker_epoch', None)
+                or self.generation != uclib.congeal_generation_v1(vm.uc._uch)):
+            return 0
+        # Lane zero is reserved for the Vulkan wait.
+        return self.fresh - 1
+
     def _refresh(self, generation, buffers, count):
         limit = min(count, len(self.views))
         if self.pool and self.pool.refresh_api and limit - self.fresh >= 2:
