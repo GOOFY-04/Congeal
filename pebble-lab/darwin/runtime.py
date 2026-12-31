@@ -734,6 +734,10 @@ class Darwin:
             if texture and op in TEXTURE_QUERIES and res is not NotImplemented and getattr(self,'native_gate',None):
                 self.native_gate.capture_texture(p,op)
         elif descriptor:res=self.pipeline.send(p,op,args)
+        elif (not super_call and kind == 'MTLDevice' and self.pipeline and op in (
+                'newRenderPipelineStateWithDescriptor:error:',
+                'newRenderPipelineStateWithDescriptor:options:reflection:error:')):
+            res = self.pipeline.send(p, op, args, suspend=True)
         if res is NotImplemented:res=self.kit.message(p,op,*args)
         if res is NotImplemented and kind=='NSError' and op in ('localizedDescription','domain','code'):
             info=self.handle(p,'NSError')
@@ -1137,6 +1141,9 @@ class Darwin:
         return self.call(self.image.entry,len(strings),a,env,apple)&0xffffffff
     def close(self):
         self.closing=True
+        jobs = getattr(getattr(self.extension, 'threads', None), 'metal_jobs', None)
+        if jobs:
+            jobs.close()
         if self.extension:self.extension.close()
         if self.window:self.window.close()
         if self.audio:self.audio.close()

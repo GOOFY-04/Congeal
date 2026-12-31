@@ -182,6 +182,7 @@ def counters(vm):
         backendSeconds=round(enc.backend_seconds, 6), longestBatchSeconds=round(enc.longest_batch_seconds, 6),
         sleepSeconds=round(system.threads.sleep_seconds, 6),
         guestThreads=len(system.threads.threads), contextSwitches=system.threads.switches,
+        **(dict(metalBuilds=system.threads.metal_jobs.report()) if getattr(system.threads, 'metal_jobs', None) else {}),
         createdThreads=system.threads.created, recycledStacks=system.threads.recycled,
         scheduledYields=system.threads.hint_yields,
         guestBlockVisits=system.threads.block_visits,
@@ -290,7 +291,7 @@ def counters(vm):
         mirroredBuffers=metal.shadow_count, mirroredUploadBytes=metal.shadow_upload,
         mirroredDownloadBytes=metal.shadow_download,
         peakBufferHandles=metal.peak_buffer_handles,
-        reusedPlacementRequirements=metal.reused_requirements,
+        reusedPlacementRequirements=getattr(metal, 'reused_requirements', 0),
         peakMappedBytes=system.map_peak, heapBytes=vm.heap_size,
         **(dict(sparseReservedBytes=system.sparse.peak, sparseCommittedBytes=system.sparse.resident,
                 sparseReuseMappings=system.sparse.reuse_maps, sparseReuseBytes=system.sparse.reuse_bytes,
@@ -723,6 +724,9 @@ class Launcher:
                         'parallel execution is incompatible with block or instruction tracing')
                 system.threads.parallel = Parallel(options.parallel_workers, shared=shared,
                                                    native=not python_pool)
+                if shared and not python_pool:
+                    from metal_jobs import MetalJobs
+                    system.threads.metal_jobs = MetalJobs(system.threads)
             if options.profile_blocks:
                 from slice_clock import BlockProfile
                 jit = (system.jit_ranges, system.mapped) if system.guest_jit else None

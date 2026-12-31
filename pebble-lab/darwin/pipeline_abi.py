@@ -325,7 +325,7 @@ class PipelineABI:
                                    layout['stepFunction'], layout['stepRate'])
         return g, first[-1], mrt
 
-    def _compile(self, state):
+    def _render_request(self, state):
         vm = self.vm
         d = vm.handle(state['device'], 'MTLDevice')
         vs = vm.handle(state['vertexFunction'], 'MTLFunction')
@@ -335,22 +335,24 @@ class PipelineABI:
                 state['stencilAttachmentPixelFormat'])
         if state['mrtColors'] is not None:
             require(hasattr(lib, 'rm_pipeline_mrt'), 'rebuild reverse_molten.dll for multiple color attachments')
-            return lib.rm_pipeline_mrt(*args, state['rasterSampleCount'], state['rasterFlags'],
-                                       state['mrtColors'])
+            return lib.rm_pipeline_mrt, (*args, state['rasterSampleCount'], state['rasterFlags'], state['mrtColors'])
         if state['writeMask'] != 15:
             require(hasattr(lib, 'rm_pipeline_color_mask'), 'rebuild reverse_molten.dll for color masks')
-            return lib.rm_pipeline_color_mask(*args, state['rasterSampleCount'], state['rasterFlags'],
-                                              state['writeMask'])
+            return lib.rm_pipeline_color_mask, (*args, state['rasterSampleCount'], state['rasterFlags'], state['writeMask'])
         if state['rasterFlags'] or state['rasterSampleCount'] != 1:
             require(hasattr(lib, 'rm_pipeline_raster'), 'rebuild reverse_molten.dll for raster pipeline options')
-            return lib.rm_pipeline_raster(*args, state['rasterSampleCount'], state['rasterFlags'])
-        return lib.rm_pipeline_attachments(*args)
+            return lib.rm_pipeline_raster, (*args, state['rasterSampleCount'], state['rasterFlags'])
+        return lib.rm_pipeline_attachments, args
+
+    def _compile(self, state):
+        fn, args = self._render_request(state)
+        return fn(*args)
 
     def _error(self):
         raw = self.vm.metal.last_error()
         return raw.decode('utf-8', 'replace') if raw else 'unknown ReverseMolten error'
 
-    def _pipeline(self, device, descriptor, error):
+    def _pipeline(self, device, descriptor, error, *, suspend=False):
         vm = self.vm
         desc = vm.handle(descriptor, PIPELINE)
         samples = desc.get('rasterSampleCount', 1)
@@ -373,9 +375,27 @@ class PipelineABI:
                      depthAttachmentPixelFormat=desc['depthAttachmentPixelFormat'])
         require(g.pixel or mrt is not None or state['depthAttachmentPixelFormat'] or flags & 1
                 or state['fragmentFunction'], 'pipeline has neither attachments nor a fragment function')
-        handle = self._compile(state)
+        if suspend and (jobs := getattr(getattr(getattr(vm, 'extension', None), 'threads', None), 'metal_jobs', None)):
+            # _graphics made private copies of the mutable descriptor arrays.
+            # The submitter retains the four objects referenced by the result.
+            fn, args = self._render_request(state)
+            refs = (device, state['vertexFunction'], state['fragmentFunction'], state['label'])
+            selectors = ('newRenderPipelineStateWithDescriptor:error:',
+                         'newRenderPipelineStateWithDescriptor:options:reflection:error:')
+            if jobs.submit(device, selectors, fn, args, refs,
+                           lambda h, reason: self._finish_render(state, error, h, reason)):
+                return 0
+            handle = fn(*args)
+        else:
+            handle = self._compile(state)
+        return self._finish_render(state, error, handle, vm.metal.last_error() if not handle else None)
+
+    def _finish_render(self, state, error, handle, message):
+        vm = self.vm
+        g, mrt = state['graphics'], state['mrtColors']
+        flags, mask, samples = state['rasterFlags'], state['writeMask'], state['rasterSampleCount']
         if not handle:
-            reason = self._error()
+            reason = message.decode('utf-8', 'replace') if message else 'unknown ReverseMolten error'
             if not g.pixel and mrt is None and not state['fragmentFunction'] and 'MTLPixelFormat' in reason:
                 raise RuntimeError('reverse_molten.dll lacks depth-only render pipelines. '
                                    'Rebuild the backend with shadow-pass support. ' + reason)
@@ -393,16 +413,20 @@ class PipelineABI:
                                              localizedDescription=reason), True)
                 vm.uc.mem_write(error, struct.pack('<Q', obj))
             return 0
-        if getattr(vm, 'msl_capture', None) is not None:
-            try:
+        try:
+            if getattr(vm, 'msl_capture', None) is not None:
                 vm.msl_capture.link(vm, state)
-            except Exception:
-                vm.metal.destroy(handle)
-                raise
-        ptr = vm.obj('MTLRenderPipelineState', state)
-        for key in ('device', 'vertexFunction', 'fragmentFunction', 'label'):
-            self._retain(ptr, key, state[key])
+            ptr = vm.obj('MTLRenderPipelineState', state)
+        except BaseException:
+            vm.metal.destroy(handle)
+            raise
         self.pipelines[ptr] = handle
+        try:
+            for key in ('device', 'vertexFunction', 'fragmentFunction', 'label'):
+                self._retain(ptr, key, state[key])
+        except BaseException:
+            vm.ref(ptr, -1)
+            raise
         self.render_creates += 1
         vm.trace.append('Metal render pipeline ready color=%d depth=%d blend=%d' %
                         (g.pixel, state['depthAttachmentPixelFormat'], g.blend))
@@ -410,7 +434,7 @@ class PipelineABI:
             vm.uc.mem_write(error, bytes(8))
         return ptr
 
-    def _with_options(self, device, op, args):
+    def _with_options(self, device, op, args, *, suspend=False):
         from reflection import pipeline_info
         vm = self.vm
         desc, options, reflection, error = args[:4]
@@ -428,7 +452,7 @@ class PipelineABI:
         if options & ~3:
             return fail('Unsupported pipeline options')
         if render:
-            result = self._pipeline(device, desc, error)
+            result = self._pipeline(device, desc, error, suspend=suspend and not (reflection and options))
             fn = None
         else:
             config = (vm.handle(desc, COMPUTE) if op.startswith('newComputePipelineStateWithDescriptor:')
@@ -570,7 +594,7 @@ class PipelineABI:
         state = self.vm.handle(ptr, 'MTLDepthStencilState')
         return state['depthCompareFunction'], state['depthWriteEnabled']
 
-    def send(self, p, op, args):
+    def send(self, p, op, args, *, suspend=False):
         vm = self.vm
         obj = vm.objects.get(p)
         if not obj:
@@ -627,11 +651,11 @@ class PipelineABI:
             if op in ('newComputePipelineStateWithDescriptor:options:reflection:error:',
                       'newComputePipelineStateWithFunction:options:reflection:error:',
                       'newRenderPipelineStateWithDescriptor:options:reflection:error:'):
-                return self._with_options(p, op, args)
+                return self._with_options(p, op, args, suspend=suspend)
             if op=='newComputePipelineStateWithFunction:error:':
                 return self._compute(p,dict(computeFunction=args[0]),args[1])
             if op == 'newRenderPipelineStateWithDescriptor:error:':
-                return self._pipeline(p, *args[:2])
+                return self._pipeline(p, *args[:2], suspend=suspend)
             if op == 'newSamplerStateWithDescriptor:':
                 return self._sampler(p, args[0])
             if op == 'newDepthStencilStateWithDescriptor:':

@@ -44,6 +44,7 @@ class Thread:
     joined: bool = False
     resume_value: int | None = None
     resume_object: int = 0
+    resume_build: bool = False
     cancelstate: int = 0
     canceltype: int = 0
     specific: dict = field(default_factory=dict)
@@ -153,6 +154,7 @@ class Threads:
         self.slice_end = float('inf')
         self.clock = None
         self.parallel = None
+        self.metal_jobs = None
         self.block_profile = None
         self.yielded = False
         self.progress = None
@@ -183,6 +185,9 @@ class Threads:
             if self.main.wait[0] in ('lock', 'nslock'):
                 self.short_slices += 1
                 return .001
+        # Bound publication latency while synchronous Metal callers wait.
+        if self.metal_jobs and self.metal_jobs.jobs:
+            return .003
         return .025
 
     def _next_thread(self):
@@ -1065,7 +1070,12 @@ class Threads:
                     if not item.wait:
                         continue
                     kind = item.wait[0]
-                    if kind == 'shared_event':
+                    if kind == 'metal_build':
+                        if self.metal_jobs.ready(item):
+                            item.wait = ()
+                            item.resume_build = True
+                            self.ready.appendleft(item)
+                    elif kind == 'shared_event':
                         remaining_ns = item.wait[3] - clocks.uptime_ns()
                         if remaining_ns <= 0:
                             self._event_done(item, False)
@@ -1108,6 +1118,10 @@ class Threads:
                             break
                 if self.ready and not self.ready[0].suspensions:
                     break
+                if self.metal_jobs and self.metal_jobs.waiting():
+                    wake = self._window_tick(min(deadline, min(sleeps, default=deadline)))
+                    self.metal_jobs.wait(wake - time.monotonic())
+                    continue
                 require(sleeps, 'no runnable guest thread')
                 wake = self._window_tick(min(min(sleeps), deadline))
                 before_sleep = time.monotonic()
@@ -1134,6 +1148,11 @@ class Threads:
             if nxt.resume_value is not None:
                 uc.reg_write(X0, nxt.resume_value)
                 nxt.resume_value = None
+            if nxt.resume_build:
+                # The SVC already executed. Apply its return only after
+                # restoring the caller's pool, context and guest stack.
+                nxt.resume_build = False
+                uc.reg_write(X0, self.metal_jobs.resume(nxt))
             if nxt.resume_object:
                 # Return into the requester's autorelease pool and ARC context.
                 uc.reg_write(X0, self.vm.autorelease(nxt.resume_object))

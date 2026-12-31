@@ -436,7 +436,7 @@ class Parallel:
         for other in islice(scheduler.ready, 8):
             if (other.parallel_blocks >= 4096 and not other.parallel_spin
                     and not (other.exited or other.wait or other.finishing or other.jit_write
-                             or other.suspensions or other.resume_object or other.pending_return)
+                             or other.suspensions or other.resume_object or other.resume_build or other.pending_return)
                     and (not other.parallel_done or other.parallel_service)):
                 self.service_turns += 1
                 self.joined_turns += int(joined)
@@ -506,7 +506,7 @@ class Parallel:
                 break
             if nxt.wait or nxt.exited or nxt.jit_write or nxt.finishing or nxt.suspensions or nxt.parallel_done:
                 reason = 'peerBusy'
-            elif nxt.resume_object:
+            elif nxt.resume_object or nxt.resume_build:
                 reason = 'peerResume'
             elif mapped and not probe and (nxt.parallel_spin or self.cooldown and nxt.parallel_blocks < 4096):
                 reason = 'cooldown' if self.cooldown else 'peerBusy'

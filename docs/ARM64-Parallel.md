@@ -1420,3 +1420,25 @@ A 49-frame Director's Cut smoke test recorded 22,830 short fills including
 705 on shared workers, plus 21,965 shared unfair-lock calls. All eight
 image checks and six pointer events passed with no shared fallback,
 replayed slice or pipeline failure. This is a functional check.
+
+### Synchronous Metal builds on a shared scheduler
+
+When a guest worker directly requests a render pipeline and another guest
+can run, Congeal can park the caller at its Objective-C import. A bounded
+host pool receives the native device and function handles plus a private
+copy of the descriptor fields. The owner retains the inputs. A worker
+copies any thread-local backend error before returning. Only the original
+guest pthread can publish the result, write the error slot, touch ARC or
+continue past the call. Shutdown destroys abandoned results. Main-thread
+requests, nested sends, reflection that needs a synchronous result and
+calls during a scheduled graphics handler use the original path.
+
+The optional `metalBuilds` report separates outstanding requests, actual
+overlap between backend calls, CPU time on build workers and idle time
+waiting for a result when no guest can run. A resumption after peer work
+can include time in the ready queue. `parallel.privateWorkerCPUNanoseconds`
+lists the Windows CPU times of the private ARM64 threads including their
+dispatch overhead. Lane zero already contributes to `hostThreadNanoseconds`.
+Do not add `committedCPUSeconds` to those counters. It samples the same
+threads during translated slices. Short intervals can be below the
+resolution of the Windows CPU clock.

@@ -326,6 +326,7 @@ class SharedWorkers:
                     peakSharedMappings=self.buffer_peak, nativeRounds=self.pool.rounds if self.pool else 0,
                     nativeTraps=self.pool.traps if self.pool else 0,
                     nativeWorkerPreferences=self.pool.placed if self.pool else 0,
+                    privateWorkerCPUNanoseconds=self.pool.worker_times() if self.pool else [],
                     workerTextRegions=self.linked_text.copy(),
                     sameEngineSlices=self.reused_engines, reassignedSlices=self.moved_jobs,
                     sharedRebuilds=self.rebuilds, sharedRefreshes=self.refreshes, sharedHints=self.yields,

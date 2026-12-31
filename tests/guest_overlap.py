@@ -167,6 +167,95 @@ def prepared(native):
     return vm, state, log
 
 
+class PipelineJobs(unittest.TestCase):
+    def test_close_retires_unpublished_build_once(self):
+        from concurrent.futures import Future
+        from metal_jobs import Build, MetalJobs
+        dropped = []
+        vm = SimpleNamespace(metal=SimpleNamespace(destroy=dropped.append))
+        jobs = MetalJobs(SimpleNamespace(vm=vm))
+        for index, result in enumerate((123, 0)):
+            f = Future()
+            f.set_result((result, None))
+            jobs.jobs[index] = Build(f, (), self.fail, 0)
+        jobs.close()
+        jobs.close()
+        self.assertEqual(dropped, [123])
+        self.assertEqual(jobs.completed, 0)
+
+    def test_background_render_build_returns_only_on_its_originating_pthread(self):
+        from guest_arena import pool_fixture, call
+        from metal_jobs import MetalJobs
+        from parallel import Parallel
+        from pipeline_abi import PipelineABI, DEFAULTS, PIPELINE as DESC
+        import threading
+        for success in (True, False):
+            vm = pool_fixture()
+            vm.trace, vm.pipeline_failures = [], []
+            s = vm.extension.threads
+            s.parallel = Parallel(2, shared=True)
+            self.addCleanup(s.parallel.close)
+            s.metal_jobs = jobs = MetalJobs(s)
+            vm.pipeline = abi = PipelineABI(vm)
+            fn = vm.obj('MTLFunction', 12)
+            device = vm.obj('MTLDevice', 11)
+            data = dict(DEFAULTS[DESC], vertexFunction=fn, rasterizationEnabled=0)
+            desc = vm.obj(DESC, data)
+            error = vm.bytes(b'X'*8)
+            started, release, storage = Event(), Event(), threading.local()
+            caller = get_ident()
+            def compile(dev, shader, frag, graphics, depth, stencil, samples, flags):
+                self.assertNotEqual(get_ident(), caller)
+                started.set()
+                self.assertTrue(release.wait(3))
+                self.assertEqual((dev, shader, frag, depth, samples, flags), (11, 12, None, 0, 1, 1))
+                storage.reason = b'compile failed'
+                return 123 if success else 0
+            abi.lib = SimpleNamespace(rm_pipeline_raster=compile)
+            vm.metal = SimpleNamespace(last_error=lambda: storage.reason)
+            op = 'newRenderPipelineStateWithDescriptor:error:'
+            selector = vm.objc.sel(op)
+            vm.objc._selector_names[selector] = op
+            stub = vm.stubs['_objc_msgSend']
+            request = s.start(stub, device)
+            request.initial_args = (selector, desc, error)
+            other = s.start(stub, 1)
+            # These three sends have reached the parent service boundary.
+            s.main.parallel_service = request.parallel_service = other.parallel_service = stub
+            original = vm.service
+            def service(name, *args):
+                if name == 'objc_msgSend':
+                    if s.current is s.main:
+                        s.pause('join', request.ident, 0)
+                        return 0
+                    if s.current is other:
+                        self.assertTrue(started.wait(3))
+                        self.assertEqual(bytes(vm.uc.mem_read(error, 8)), b'X'*8)
+                        self.assertEqual(vm.objects[fn][2], 2)
+                        data['vertexFunction'] = 0
+                        release.set()
+                        return 0
+                return original(name, *args)
+            vm.service = service
+            try:
+                call(vm, 'objc_msgSend', 1, 0)
+            finally:
+                release.set()
+            self.assertEqual((jobs.started, jobs.completed, len(jobs.jobs)), (1, 1, 0))
+            self.assertEqual(jobs.with_peers, 1)
+            self.assertTrue(request.exited and other.exited)
+            err, = struct.unpack('<Q', vm.uc.mem_read(error, 8))
+            if success:
+                self.assertFalse(err)
+                self.assertEqual(abi.pipelines[request.result], 123)
+                self.assertEqual(vm.objects[request.result][1]['vertexFunction'], fn)
+                self.assertEqual(vm.objects[fn][2], 2)
+            else:
+                self.assertEqual(request.result, 0)
+                self.assertEqual(vm.handle(err, 'NSError')['localizedDescription'], 'compile failed')
+                self.assertEqual(vm.objects[fn][2], 1)
+
+
 class Scheduled(unittest.TestCase):
     def test_present_uses_the_producer_queue_until_publication(self):
         # Exercise the real command state machine, including retirement of

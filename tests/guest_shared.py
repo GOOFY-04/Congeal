@@ -1693,7 +1693,10 @@ class SharedTests(unittest.TestCase):
             self.assertFalse(thread(pool.handle, 4))
             self.assertFalse(thread(None, 1))
             self.assertEqual(handles, [thread(pool.handle, i) for i in range(1, 4)])
+            before = pool.worker_times()
+            self.assertEqual(len(before), 3)
             pool.close()
+            self.assertTrue(all(a <= b for a, b in zip(before, pool.worker_times(), strict=True)))
         with patch('shared_pool.worker_sets', return_value=()), patch('shared_pool.place_worker') as unexpected:
             pool = shared_pool.NativePool(2)
             self.addCleanup(pool.close)

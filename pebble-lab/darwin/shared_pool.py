@@ -62,19 +62,35 @@ class NativePool:
                                              ct.sizeof(Trap), ct.sizeof(State), ct.byref(hz))
         self.hz = hz.value
         self.placed = 0
+        self.private_cpu_ns = [0] * (count - 1)
         if self.handle:
             self._release = weakref.finalize(self, lib.congeal_lanes_close, self.handle)
+            thread = lib.congeal_lane_thread
+            thread.argtypes, thread.restype = [P, U], P
             plan = worker_sets()
             if plan:
-                thread = lib.congeal_lane_thread
-                thread.argtypes, thread.restype = [P, U], P
                 for index in range(1, count):
                     handle = thread(self.handle, index)
                     if handle and place_worker(plan, handle):
                         self.placed += 1
 
+    def worker_times(self):
+        # Lane zero runs on the reporting thread. Sum the other threads'
+        # whole lifetimes, including dispatch, instead of sampling short
+        # slices individually at Windows' coarse CPU accounting resolution.
+        if self.handle:
+            times = ct.WinDLL('kernel32').GetThreadTimes
+            times.argtypes, times.restype = [P] + [ct.POINTER(Q)] * 4, I
+            fields = [Q() for _ in range(4)]
+            for i in range(len(self.private_cpu_ns)):
+                handle = self.dll.congeal_lane_thread(self.handle, i + 1)
+                if handle and times(handle, *fields):
+                    self.private_cpu_ns[i] = 100 * (fields[2].value + fields[3].value)
+        return self.private_cpu_ns.copy()
+
     def close(self):
         if self.handle:
+            self.worker_times()
             self._release()
             self.handle = None
 
