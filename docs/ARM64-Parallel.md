@@ -436,6 +436,16 @@ condition wait, semaphore wait or sleep, even during compute backoff.
 The original service validates arguments and owns all blocking, deadline
 and mutex state. No service runs before its thread's turn.
 
+During a graphics workload a long parent continuation can become ready
+after several short host calls. When another ready thread recently did
+substantial work, the parent checks its interrupt counter at the existing
+4,096-block timer ticks. Two uninterrupted intervals allow a single yield
+at a translated block entry. The thread retains its PC and register state,
+including flags. It takes an ordinary turn if no pair is available. Pending
+ARC, UI priority, JIT writes, profiling and short service turns disable the
+probe. `computeStops` counts yields. `computeSlices`, `computeLongSlices`
+and `computeBlocks` describe work actually resumed on a shared engine.
+
 ### Condition variables on shared workers
 
 Before starting a group the scheduler freezes the addresses of sleeping

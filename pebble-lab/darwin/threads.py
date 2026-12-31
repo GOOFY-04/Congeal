@@ -70,6 +70,7 @@ class Thread:
     parallel_service: int = 0
     parallel_blocks: int = -1
     parallel_spin: bool = False
+    compute_ready: bool = False
     suspensions: int = 0
     policy_hints: dict = field(default_factory=dict)
     signal_mask: int = 0
@@ -995,6 +996,9 @@ class Threads:
                         track = self.parallel and self.parallel.shared
                         if track:
                             before = self.clock.blocks
+                            if (not short and gate and self.parallel.probe_compute(self, t, budget)):
+                                self.clock.state.interrupts = gate.interrupt_count
+                            t.compute_ready = False
                         self.slice_stop = stop
                         self.clock.run(uc, pc, stop, budget, hints=bool(self.ready))
                         hints = self.clock.yields
@@ -1005,9 +1009,14 @@ class Threads:
                             if not short or self.yielded or hints != self.hint_yields or blocks >= 512:
                                 t.parallel_blocks = blocks
                             t.parallel_spin = hints != self.hint_yields and blocks < 256
+                            if self.clock.state.compute_stop and not (self.yielded or self.reslice):
+                                t.compute_ready = True
+                                self.parallel.compute_stops += 1
                         self.hint_yields = hints
                     finally:
                         self.slice_stop = None
+                        if track:
+                            self.clock.state.interrupts = None
                         if gate:
                             gate.collect()
             else:

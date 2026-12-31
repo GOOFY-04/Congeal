@@ -199,7 +199,7 @@ typedef struct {
     uint64_t *byrefs;
     const ResourceMethods *resources;
     uint64_t resource_count, resource_sends[32];
-    uint64_t joined_readers;
+    uint64_t joined_readers, interrupts;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -208,7 +208,7 @@ _Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 1310816, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 408, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
-_Static_assert(sizeof(Gate) == 792 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 800 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
@@ -1978,6 +1978,9 @@ done:
 
 __declspec(dllexport) void import_trap(void *uc, uint32_t number, Gate *gate)
 {
+    // A miss leaves the translated import path. The scheduler uses this
+    // sequence only on the owning CPU, never as shared synchronization.
+    ++gate->interrupts;
     uint64_t pc, arg;
     if (number == 2 && gate->enabled && !gate->read(uc, gate->pc, &pc)) {
         // The exception PC is the RET following the 4-byte SVC.

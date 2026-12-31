@@ -317,14 +317,15 @@ class Gate(ct.Structure):
                 ('vector_calls', Q), ('host', ct.POINTER(HostSends)), ('pools', ct.POINTER(PoolRun)),
                 ('heap', ct.POINTER(HeapQueries)), ('heap_hits', Q),
                 ('waiting_conditions', ct.POINTER(Q)), ('wake_group', P), ('byrefs', ct.POINTER(Q)),
-                ('resources', ct.POINTER(ResourceMethods)), ('resource_count', Q), ('resource_sends', Q*32), ('joined_readers', Q)]
+                ('resources', ct.POINTER(ResourceMethods)), ('resource_count', Q), ('resource_sends', Q*32), ('joined_readers', Q),
+                ('interrupts', Q)]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 792 and ct.sizeof(PoolRun) == 3160
+                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 800 and ct.sizeof(PoolRun) == 3160
                 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 32784
                 and ct.sizeof(ResourceMethods) == 80
                 and ct.sizeof(AttachmentRun) == 408 and ct.sizeof(TextureRun) == 208
@@ -476,6 +477,7 @@ class NativeGate:
         self.state = Gate(ct.cast(uclib.uc_reg_read, P), ct.cast(uclib.uc_reg_write, P),
                           ct.cast(self.fallback, P), ct.cast(self.unary, P), table, base, 0,
                           count, PC, X0, 0, ct.cast(uclib.uc_reg_read_batch, P), ct.cast(self.service, P))
+        self.interrupt_count = ct.addressof(self.state) + Gate.interrupts.offset
         self._lock_tables = self.lock_cell = None
         self.host = HostSends()
         self.pools = PoolRun()

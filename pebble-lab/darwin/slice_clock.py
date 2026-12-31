@@ -94,7 +94,9 @@ class BlockProfile:
 class State(ct.Structure):
     _fields_ = [('stop', ct.c_void_p), ('deadline', ct.c_int64), ('stopped_at', ct.c_uint64),
                 ('blocks', ct.c_uint32), ('status', ct.c_int), ('full_blocks', ct.c_uint64),
-                ('samples', ct.POINTER(BlockSamples)), ('joined', ct.c_void_p)]
+                ('samples', ct.POINTER(BlockSamples)), ('joined', ct.c_void_p),
+                ('interrupts', ct.c_void_p), ('previous', ct.c_uint64),
+                ('quiet', ct.c_uint32), ('compute_stop', ct.c_uint32)]
 
 
 def build(source=None):

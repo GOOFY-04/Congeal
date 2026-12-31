@@ -2069,6 +2069,37 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(report['committedScalarImports'], 0)
 
     @unittest.skipUnless(hasattr(uclib, 'congeal_sync_v2'), 'requires idle buffer support')
+    def test_serial_import_bursts_leave_long_continuations_for_native_workers(self):
+        # Force a short-start prediction for two guest callbacks. Verify
+        # the host call happens once each and that the compute loop continues
+        # from its actual PC, including NZCV and nonvolatile registers.
+        words = (0xaa1e03f8, 0xd2800020, 0xd63f02c0, 0xd2a00097, 0x91000400,
+                 0xf10006f7, 0x54ffffc1, 0xd65f0300)
+        vm = workers(2, words)
+        vm.n = 1
+        s = vm.scheduler
+        addr = 0x90000
+        memory = (ct.c_ubyte*4112)()
+        ptr = (ct.addressof(memory)+15) & -16
+        vm.uc.mem_map_ptr(addr, 4096, 3, ptr)
+        entry = dict(address=addr, size=4096, handle=1, _worker_storage=(1, None),
+                     _worker_mapping=(addr, 4096, ptr))
+        vm.metal_abi = SimpleNamespace(buffers={2: entry})
+        vm.encoder = SimpleNamespace()
+        p = s.parallel
+        self.assertTrue(p.shared.prepare(vm, p._imports(vm), 2))
+        for t in s.ready:
+            t.parallel_blocks = 32768
+            p.short_starts[t.pc] = 128
+        results, _, stats = join(vm)
+        self.assertEqual(results, [101 + 4*65536]*2)
+        self.assertEqual(vm.events['probe'], 2)
+        self.assertEqual(stats['computeStops'], 2)
+        self.assertEqual(stats['computeLongSlices'], 2)
+        self.assertGreater(stats['computeBlocks'], 400000)
+        self.assertEqual(stats['replayedSlices'], 0)
+        self.assertFalse(s.clock.state.interrupts)
+
     def test_idle_map_identity_and_retirement(self):
         vm = workers(2, INC, same=False)
         parallel = vm.scheduler.parallel

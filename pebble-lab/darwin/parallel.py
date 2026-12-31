@@ -238,6 +238,7 @@ class Parallel:
         self.bypasses = self.spin_skips = self.busy_rounds = self.busy_ns = 0
         self.service_turns = self.partial_spins = 0
         self.joined_turns = self.joined_waits = 0
+        self.compute_stops = self.compute_slices = self.compute_long = self.compute_blocks = 0
         self.width_ns = [0] * 9
         self.large_width_ns = [0] * 9
         self.short_starts = {}
@@ -293,6 +294,8 @@ class Parallel:
                     preferredLongPeers=self.long_selections,
                     shortServiceTurns=self.service_turns, skippedPartialSpins=self.partial_spins,
                     joinedServiceTurns=self.joined_turns, joinedWaitTurns=self.joined_waits,
+                    computeStops=self.compute_stops, computeSlices=self.compute_slices,
+                    computeLongSlices=self.compute_long, computeBlocks=self.compute_blocks,
                     largeOverlapRounds=self.busy_rounds,
                     largeOverlapSeconds=round(self.busy_ns / 1e9, 6),
                     committedCPUSeconds=round(self.cpu_ns / 1e9, 6),
@@ -415,6 +418,23 @@ class Parallel:
                 self.wait_samples.pop(pc, None)
             self.short_starts[pc] = self.runnable + delay
 
+    def probe_compute(self, scheduler, thread, micros):
+        """Let a long parent continuation meet other CPU-bound Metal workers."""
+        if (not self.shared.mappings or not scheduler.ready or micros < 2000
+                or thread.compute_ready or thread.parallel_spin or thread.jit_write
+                or thread.finishing or thread.pending_return or thread.suspensions
+                or thread.metal_stack or thread.releasing or thread.copy_stack
+                or scheduler.block_profile or scheduler.vm.pending_graphics is not None
+                or not scheduler.main.wait and scheduler._interactive()):
+            return False
+        # A queued continuation may still need its next service. Give it
+        # its FIFO turn before pairing. No peer is moved or run twice.
+        return any((peer.compute_ready or peer.parallel_blocks >= 8192)
+                   and not (peer.parallel_spin or peer.parallel_done or peer.wait or peer.exited
+                            or peer.finishing or peer.jit_write or peer.suspensions or peer.resume_object
+                            or peer.resume_build or peer.pending_return)
+                   for peer in islice(scheduler.ready, 8))
+
     def service_turn(self, scheduler, pc, micros, *, joined=False):
         """Finish an unexecuted SVC on its owning guest's parent context."""
         t = scheduler.current
@@ -471,6 +491,11 @@ class Parallel:
         for (thread, start), result in zip(group, rows, strict=True):
             if self.shared.mappings:
                 self._sample_start(start, result, scheduler.vm.imports)
+            if thread.compute_ready:
+                thread.compute_ready = False
+                self.compute_slices += 1
+                self.compute_long += result.blocks >= 4096 and not result.yields
+                self.compute_blocks += result.blocks
             if thread is t:
                 uc.context_restore(result.context)
             else:

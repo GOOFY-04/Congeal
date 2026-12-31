@@ -24,6 +24,9 @@ typedef struct {
     uint64_t full_blocks;
     BlockSamples *samples;
     volatile LONG *joined;
+    const uint64_t *interrupts;
+    uint64_t previous;
+    uint32_t quiet, compute_stop;
 } SliceClock;
 
 __declspec(dllexport) void arm_slice(SliceClock *clock, uint64_t microseconds) {
@@ -37,6 +40,9 @@ __declspec(dllexport) void arm_slice(SliceClock *clock, uint64_t microseconds) {
     clock->deadline = now.QuadPart + frequency.QuadPart * microseconds / 1000000;
     clock->stopped_at = 0;
     clock->status = 0;
+    clock->quiet = clock->compute_stop = 0;
+    if (clock->interrupts)
+        clock->previous = *clock->interrupts;
     if (clock->blocks)
         clock->full_blocks += 4096 - clock->blocks;
     clock->blocks = 4096;
@@ -68,7 +74,17 @@ __declspec(dllexport) void check_slice(void *engine, uint64_t pc, uint32_t size,
         }
         samples->next = now.QuadPart + samples->interval;
     }
-    if (now.QuadPart >= clock->deadline ||
+    // Parent only. Two complete intervals without an import trap are
+    // evidence of compute work after a burst of serial object services.
+    // Stop at the real block entry. A timer, external wait or pending
+    // service always owns its own stop, never a synthetic return.
+    if (clock->interrupts && now.QuadPart < clock->deadline) {
+        uint64_t count = *clock->interrupts;
+        clock->quiet = count == clock->previous ? clock->quiet + 1 : 0;
+        clock->previous = count;
+        clock->compute_stop = clock->quiet >= 2;
+    }
+    if (clock->compute_stop || now.QuadPart >= clock->deadline ||
         (clock->joined && InterlockedCompareExchange(clock->joined, 0, 0))) {
         clock->stopped_at = pc;
         clock->status = clock->stop(engine);
