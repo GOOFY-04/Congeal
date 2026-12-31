@@ -305,6 +305,8 @@ class ObjCRegistry:
         meta.methods.update(class_methods)
         record.protocols = tuple(dict.fromkeys(record.protocols + adopted))
         self._implementations.clear()
+        if gate := getattr(self.vm, 'native_gate', None):
+            gate.invalidate_host_sends()
 
     def _protocols(self, protocols):
         count = self._ptr(protocols)
@@ -550,10 +552,14 @@ class ObjCRegistry:
         require(cls in self.records and not self.records[cls].is_meta, 'not an allocatable class')
         record = self.records[cls]
         addr = self.vm.alloc(max(16, record.instance_size))
-        self.vm.uc.mem_write(addr, bytes(record.instance_size))
-        self._pack(addr, 'Q', cls)
+        # Host classes have only an ISA word. Guest ivars still begin
+        # zeroed. A single write also avoids publishing a transient nil ISA.
+        self.vm.uc.mem_write(addr, struct.pack('<Q', cls) + bytes(max(0, record.instance_size-8)))
         gate = getattr(self.vm, 'native_gate', None)
-        if gate and record.is_host and record.name == 'MTLRenderPassDescriptor':
+        if gate and record.is_host and record.name in (
+                'MTLRenderPassDescriptor', 'MTLRenderPassColorAttachmentDescriptor',
+                'MTLRenderPassDepthAttachmentDescriptor', 'MTLRenderPassStencilAttachmentDescriptor',
+                'MTLVertexDescriptor', 'MTLFunctionDescriptor', 'MTLCommandBufferDescriptor'):
             # The ISA and instance storage remain in the guest. Only the
             # host-side reference count moves to the checked object table.
             self.vm.objects[addr] = gate.object(addr, record.name, None)
@@ -626,6 +632,12 @@ class ObjCRegistry:
         if not obj or not isinstance(obj[1], dict):
             return
         kind, values, _ = obj
+        if kind.startswith('MTL'):
+            cls = self.classes.get(kind)
+            if not cls or (cls in self.records and self.records[cls].is_host):
+                # Host Metal classes have no AppKit ownership. Weak slots
+                # and explicitly owned children were already cleared above.
+                return
         hierarchy = {r.name for r in self.hierarchy(self.cls(kind))} | {kind}
         keys = ()
         if 'NSMenu' in hierarchy:

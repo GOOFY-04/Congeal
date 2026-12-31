@@ -521,6 +521,27 @@ class ArenaTests(unittest.TestCase):
             self.assertNotIn(p, vm.objects)
             self.assertIsNone(obj.slot)
 
+    def test_registered_descriptor_retains_only_until_final_release(self):
+        vm = pool_fixture()
+        slot = vm.alloc(8)
+        for kind in ('MTLVertexDescriptor', 'MTLFunctionDescriptor', 'MTLCommandBufferDescriptor',
+                     'MTLRenderPassColorAttachmentDescriptor'):
+            ptr = vm.objc.alloc_instance(vm.objc.cls(kind))
+            ob = vm.objects[ptr]
+            self.assertEqual(ob.slot.refs, 1)
+            vm.objc.store_weak(slot, ptr)
+            for _ in range(2):
+                self.assertEqual(call(vm, 'objc_msgSend', ptr, vm.selectors['retain']), ptr)
+            self.assertEqual(ob.slot.refs, 3)
+            for _ in range(2):
+                call(vm, 'objc_msgSend', ptr, vm.selectors['release'])
+            self.assertEqual(ob.slot.refs, 1)
+            self.assertEqual(vm.objc.weak_slots[slot], ptr)
+            call(vm, 'objc_msgSend', ptr, vm.selectors['release'])
+            self.assertIsNone(ob.slot)
+            self.assertNotIn(ptr, vm.objects)
+            self.assertEqual(vm.uc.mem_read(slot, 8), bytes(8))
+
     def test_resource_selectors_invalidate_on_class_and_address_reuse(self):
         from objc_registry import Method
         vm = pool_fixture()

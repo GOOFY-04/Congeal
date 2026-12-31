@@ -182,6 +182,9 @@ def counters(vm):
         backendSeconds=round(enc.backend_seconds, 6), longestBatchSeconds=round(enc.longest_batch_seconds, 6),
         **(dict(submissionWorkers=enc.worker_waits.report()) if getattr(enc, 'worker_waits', None)
            and enc.worker_waits.attempts else {}),
+        deferredColorDefaults=getattr(enc, 'lazy_color_slots', 0),
+        materializedColorDefaults=getattr(enc, 'color_materializations', 0),
+        unchangedAttachmentTextures=getattr(enc, 'unchanged_textures', 0),
         sleepSeconds=round(system.threads.sleep_seconds, 6),
         guestThreads=len(system.threads.threads), contextSwitches=system.threads.switches,
         **(dict(metalBuilds=system.threads.metal_jobs.report()) if getattr(system.threads, 'metal_jobs', None) else {}),

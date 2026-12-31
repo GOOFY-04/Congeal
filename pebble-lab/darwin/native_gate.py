@@ -152,12 +152,17 @@ RESOURCE_KINDS = {'MTLBuffer': BUFFER, 'MTLTexture': TEXTURE, 'MTLSamplerState':
                   'MTLRenderPipelineState': ENCODER_INDEX[RASTER_OPS[0]],
                   'MTLDepthStencilState': ENCODER_INDEX[RASTER_OPS[1]],
                   # Reserved outside the encoder opcode range. Ownership only.
+                  'MTLRenderCommandEncoder': 55, 'MTLComputeCommandEncoder': 56,
+                  'MTLParallelRenderCommandEncoder': 57, 'MTLVertexDescriptor': 58,
+                  'MTLCommandBuffer': 59, 'MTLFunctionDescriptor': 60, 'MTLCommandBufferDescriptor': 61,
                   'MTLHeap': 62, 'MTLSharedEvent': 63}
 RESOURCE_METHODS = ('retain', 'release', 'buffer', 'parentTexture', 'heap', 'storageMode', 'size')
 # Out-of-line host objects only. The final decrement still runs the normal
 # lifetime code, including release of command and attachment dependencies.
 ARC_OBJECTS = {
     'MTLRenderCommandEncoder': int, 'MTLComputeCommandEncoder': int, 'MTLBlitCommandEncoder': int,
+    'MTLParallelRenderCommandEncoder': int, 'MTLVertexDescriptor': type(None),
+    'MTLFunctionDescriptor': type(None), 'MTLCommandBufferDescriptor': type(None),
     'MTLCommandBuffer': dict, 'MTLRenderPassDescriptor': type(None),
     'MTLRenderPassColorAttachmentDescriptor': dict, 'MTLRenderPassColorAttachmentDescriptorArray': list,
     'MTLRenderPassDepthAttachmentDescriptor': dict, 'MTLRenderPassStencilAttachmentDescriptor': dict,
@@ -234,6 +239,8 @@ class NativeResource:
 
 ATTACH_SETTERS = ('setLevel:', 'setSlice:', 'setLoadAction:', 'setStoreAction:', 'setClearStencil:')
 ATTACH_FIELDS = ('level', 'slice', 'loadAction', 'storeAction', 'clearStencil')
+ATTACH_LINKS = ('texture', 'resolveTexture', 'setTexture:', 'setResolveTexture:')
+ATTACH_OPS = ATTACH_SETTERS + ATTACH_LINKS
 ATTACH_KINDS = ('MTLRenderPassColorAttachmentDescriptor', 'MTLRenderPassDepthAttachmentDescriptor',
                 'MTLRenderPassStencilAttachmentDescriptor')
 ATTACH_SLOTS = 32
@@ -244,7 +251,7 @@ COLOR_CLASS = 'MTLRenderPipelineColorAttachmentDescriptor'
 
 
 class AttachmentRun(ct.Structure):
-    _fields_ = [('parent', Q), ('getter', Q), ('child', Q), ('setters', Q * len(ATTACH_SETTERS)),
+    _fields_ = [('parent', Q), ('getter', Q), ('child', Q), ('selectors', Q * len(ATTACH_OPS)), ('links', Q * 2),
                 ('values', Q * ATTACH_SLOTS), ('index', U), ('used', U), ('codes', ct.c_ubyte * ATTACH_SLOTS)]
 
 
@@ -320,7 +327,7 @@ class NativeGate:
                 and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 792 and ct.sizeof(PoolRun) == 3160
                 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 32784
                 and ct.sizeof(ResourceMethods) == 80
-                and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208
+                and ct.sizeof(AttachmentRun) == 408 and ct.sizeof(TextureRun) == 208
                 and ct.sizeof(BindingRun) == 85120,
                 'native import ABI mismatch')
         self.vm = vm
@@ -342,6 +349,8 @@ class NativeGate:
         self.attachment_calls = 0
         self.attachment_context = None
         self.attachment_selectors = None
+        self.attachment_names = -1
+        self.host_methods = {}
         self.texture = TextureRun()
         self.texture_calls = self.texture_names = self.color_queries = 0
         self.query_ops = TEXTURE_QUERIES
@@ -545,6 +554,7 @@ class NativeGate:
     def invalidate_host_sends(self):
         # Dynamic class registration may introduce a guest implementation
         # for an out-of-line resource. A new checked send must resolve it.
+        self.host_methods.clear()
         self.host.selectors[:] = (0,) * len(HOST_OPS)
         self.forget_device()
         self.state.resources = self.resource_methods = None
@@ -580,12 +590,27 @@ class NativeGate:
                 # 16-byte aligned guest token. A zero word means unpublished.
                 obj.slot.storage_info = heap | (mode + 1)
 
+    def _builtin_methods(self, kind, names):
+        registry = self.vm.objc
+        cls = registry.classes.get(kind)
+        if not cls:
+            return True
+        key = cls, names
+        if key not in self.host_methods:
+            # A category or superclass may override just one of these
+            # methods. Class registration and additions clear this cache.
+            self.host_methods[key] = (cls in registry.records and registry.records[cls].name == kind
+                                      and all(c.is_host and not c.is_meta and c.methods.keys().isdisjoint(names)
+                                              for c in registry.hierarchy(cls)))
+        return self.host_methods[key]
+
     def capture_resource_method(self, ptr, op, obj):
         vm, a = self.vm, self.state.args
         if (self.message_index is None or not self.state.pools or not ptr or ptr & 15
                 or a[0] != ptr or not a[1] or not vm.objc.registered or vm.pending_graphics
                 or vm.callbacks.deallocators or vm.objc._selector_names.get(a[1]) != op
-                or obj.slot is None or obj.kind not in RESOURCE_KINDS or obj.kind in vm.objc.classes):
+                or obj.slot is None or obj.kind not in RESOURCE_KINDS
+                or not self._builtin_methods(obj.kind, (op,))):
             return
         methods = self.resource_methods
         if methods is None:
@@ -675,7 +700,8 @@ class NativeGate:
 
     def object(self, ptr, kind, data):
         if (self.ownership is not None and ptr and
-                ((kind in RESOURCE_KINDS and isinstance(data, dict)) or ARC_OBJECTS.get(kind) is type(data))
+                ((kind in RESOURCE_KINDS and kind not in ARC_OBJECTS and isinstance(data, dict))
+                     or ARC_OBJECTS.get(kind) is type(data) or (data is None and kind in ATTACH_KINDS))
                 and ptr not in self.vm.swift and ptr not in self.vm.abi.immortal
                 and ptr not in self.vm.objc.records):
             return self.ownership.bind(ptr, kind, data)
@@ -1137,11 +1163,11 @@ class NativeGate:
         """A checked host send can start a bounded run on just one attachment."""
         vm, index = self.vm, self.message_index
         if (index is None or not self.ownership or vm.callbacks.deallocators or not vm.objc.registered
-                or not child or receiver != self.state.args[0] or child in vm.objc.records):
+                or vm.pending_graphics or not child or receiver != self.state.args[0] or child in vm.objc.records):
             return
         obj = vm.objects.get(child)
         if (type(obj) is not NativeResource or obj.slot is None or obj.kind not in ATTACH_KINDS
-                or obj.kind in vm.objc.classes or type(obj.data) is not dict):
+                or type(obj.data) is not dict or not self._builtin_methods(obj.kind, ATTACH_OPS)):
             return
         # Method tables and the canonical, read-only selector names are
         # frozen at ObjC registration. Never cache a writable selector.
@@ -1150,11 +1176,14 @@ class NativeGate:
         if frozen.get(selector) != op:
             return
         run = self.attachment
-        if self.attachment_selectors is None:
-            names = {name: ptr for ptr, name in frozen.items() if name in ATTACH_SETTERS}
-            self.attachment_selectors = tuple(names.get(name, 0) for name in ATTACH_SETTERS)
-            run.setters[:] = self.attachment_selectors
-        run.setters[-1] = self.attachment_selectors[-1] if obj.kind == ATTACH_KINDS[-1] else 0
+        if self.attachment_names != len(frozen):
+            names = {name: ptr for ptr, name in frozen.items() if name in ATTACH_OPS}
+            self.attachment_selectors = tuple(names.get(name, 0) for name in ATTACH_OPS)
+            run.selectors[:] = self.attachment_selectors
+            self.attachment_names = len(frozen)
+        run.selectors[4] = self.attachment_selectors[4] if obj.kind == ATTACH_KINDS[-1] else 0
+        run.links[0] = obj.data.get('texture', 0)
+        run.links[1] = obj.data.get('resolveTexture', 0)
         # A repeated getter returns the exact value of this checked send.
         # Do not infer a parent from a setter or a previous descriptor.
         parent = receiver if receiver != child else 0
@@ -1175,8 +1204,11 @@ class NativeGate:
         vm.events['objc_msgSend'] += count
         for code, value in zip(run.codes[:count], run.values[:count]):
             if code:
-                values[ATTACH_FIELDS[code-1]] = value
-                receiver, name = child, ATTACH_SETTERS[code-1]
+                if code <= len(ATTACH_FIELDS):
+                    values[ATTACH_FIELDS[code-1]] = value
+                elif code > len(ATTACH_FIELDS) + 2:
+                    vm.encoder.unchanged_textures += 1
+                receiver, name = child, ATTACH_OPS[code-1]
             else:
                 receiver, name = parent, getter
             vm.events['msg.'+name] += 1

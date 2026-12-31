@@ -2221,6 +2221,33 @@ class GraphicsTests(unittest.TestCase):
         self.vm.objects[self.counter] = [kind, value, 1]
         return self.counter
 
+    def test_unobserved_color_slots_are_lazy_and_copies_remain_independent(self):
+        from encoder_abi import PASS, COLOR
+        m, vm = self.enc.send, self.vm
+        desc = self.enc._pass(self.make(PASS, None))
+        colors = m(desc, 'colorAttachments', ())
+        mark = self.counter
+        m(colors, 'setObject:atIndexedSubscript:', (0, 7))
+        self.assertEqual(self.counter, mark)
+        self.assertFalse(vm.objc.owned_arrays[colors])
+        slot = m(colors, 'objectAtIndexedSubscript:', (6,))
+        self.assertEqual(self.counter, mark+1)
+        self.assertEqual(m(colors, 'objectAtIndexedSubscript:', (6,)), slot)
+        vm.ref(slot, 1)
+        tex = self.make('MTLTexture', {})
+        m(slot, 'setTexture:', (tex,))
+        m(colors, 'setObject:atIndexedSubscript:', (slot, 6))
+        copy = m(colors, 'objectAtIndexedSubscript:', (6,))
+        self.assertNotEqual(copy, slot)
+        m(slot, 'setTexture:', (0,))
+        self.assertEqual(vm.handle(copy, COLOR)['texture'], tex)
+        self.assertEqual(vm.objects[tex][2], 2)
+        vm.ref(desc, -1)
+        self.assertNotIn(copy, vm.objects)
+        self.assertEqual(vm.objects[tex][2], 1)
+        self.assertEqual(vm.handle(slot, COLOR)['texture'], 0)
+        vm.ref(slot, -1)
+
     def test_copied_attachments_keep_resources_until_replaced(self):
         from encoder_abi import PASS, COLOR
         m, vm = self.enc.send, self.vm

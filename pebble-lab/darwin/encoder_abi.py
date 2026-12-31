@@ -27,6 +27,11 @@ PASS = 'MTLRenderPassDescriptor'
 COLOR = 'MTLRenderPassColorAttachmentDescriptor'
 DEPTH = 'MTLRenderPassDepthAttachmentDescriptor'
 STENCIL = 'MTLRenderPassStencilAttachmentDescriptor'
+ATTACHMENT_DEFAULTS = {
+    COLOR: dict(texture=0, loadAction=0, storeAction=0, clearColor=(0., 0., 0., 0.)),
+    DEPTH: dict(texture=0, loadAction=0, storeAction=0, clearDepth=1.),
+    STENCIL: dict(texture=0, loadAction=0, storeAction=0, clearStencil=0),
+}
 INDEXED = 'drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:'
 INDIRECT = 'drawPrimitives:indirectBuffer:indirectBufferOffset:'
 INDEXED_INDIRECT = 'drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:'
@@ -152,6 +157,7 @@ class EncoderABI:
         self.unwritten_drawables = 0
         self.parallel_passes = self.parallel_children = self.max_parallel_children = 0
         self.depth_snapshots = 0
+        self.lazy_color_slots = self.color_materializations = self.unchanged_textures = 0
         self.last_present_times = {}
         self.submissions=0
         self.vulkan_submissions=0
@@ -377,7 +383,7 @@ class EncoderABI:
         # A retained descriptor or child from a previous access must remain
         # independent of later clears, target changes and drawable resizing.
         previous = current['rpd']
-        current['rpd'] = self._pass(vm.obj(PASS))
+        current['rpd'] = self._pass(vm.obj(PASS), view=True)
         if previous:
             vm.ref(previous, -1)
         desc = vm.handle(current['rpd'], PASS)
@@ -469,27 +475,28 @@ class EncoderABI:
 
     @staticmethod
     def _attachment_defaults(kind):
-        clear = {COLOR: dict(clearColor=(0., 0., 0., 0.)), DEPTH: dict(clearDepth=1.), STENCIL: dict(clearStencil=0)}
-        return dict(texture=0, loadAction=0, storeAction=0, **clear[kind])
+        return ATTACHMENT_DEFAULTS[kind].copy()
 
     def _attachment_copy(self, kind, source):
         vm = self.vm
         body = dict(vm.handle(source, kind)) if source else self._attachment_defaults(kind)
         new = vm.obj(kind, body)
-        held = tuple(vm.ref(body[k], 1) for k in ('texture', 'resolveTexture') if body.get(k))
-        if held:
-            vm.objc.owned_arrays[new] = held
+        if body.get('texture') or body.get('resolveTexture'):
+            vm.objc.owned_arrays[new] = tuple(vm.ref(body[k], 1) for k in ('texture', 'resolveTexture') if body.get(k))
         return new
 
     def _pass_dependencies(self, p, value):
         keys = ('colorAttachments', 'depthAttachment', 'stencilAttachment', 'visibilityResultBuffer')
         self.vm.objc.owned_arrays[p] = tuple(value[k] for k in keys if value.get(k))
 
-    def _pass(self, p, source=None):
+    def _pass(self, p, source=None, *, view=False):
         vm = self.vm
         source = source or {}
+        # A nil slot has the default values until an indexed getter needs
+        # a distinct, mutable object. Never recycle a previously exposed child.
         items = vm.handle(source['colorAttachments'], COLOR+'Array') if source else [0]
-        copies = [self._attachment_copy(COLOR, item) for item in items]
+        copies = [self._attachment_copy(COLOR, item) if item or view else 0 for item in items]
+        self.lazy_color_slots += copies.count(0)
         colors = vm.obj(COLOR+'Array', copies)
         depth = self._attachment_copy(DEPTH, source.get('depthAttachment', 0))
         stencil = self._attachment_copy(STENCIL, source.get('stencilAttachment', 0))
@@ -498,7 +505,7 @@ class EncoderABI:
         if visibility:
             vm.ref(visibility, 1)
         self._pass_dependencies(p, vm.objects[p][1])
-        vm.objc.owned_arrays[colors] = tuple(copies)
+        vm.objc.owned_arrays[colors] = tuple(child for child in copies if child)
         return p
 
     def _begin(self, cmd, state, rpd, *, parallel=False):
@@ -506,7 +513,8 @@ class EncoderABI:
         require(not state['status'] and not state['encoder'], 'render encoder already active')
         desc = vm.handle(rpd, PASS)
         array = desc['colorAttachments']
-        colors = [vm.handle(p, COLOR) for p in vm.handle(array, COLOR + 'Array')]
+        colors = [vm.handle(p, COLOR) if p else ATTACHMENT_DEFAULTS[COLOR]
+                  for p in vm.handle(array, COLOR + 'Array')]
         targets = [color['texture'] for color in colors]
         depth = vm.handle(desc['depthAttachment'], DEPTH) if 'depthAttachment' in desc else {}
         z = depth.get('texture', 0)
@@ -1923,16 +1931,25 @@ class EncoderABI:
             assign = op.startswith('set')
             index = args[1] if assign else args[0]
             require(0 <= index < 8, 'invalid render attachment')
-            while len(value) <= index:
-                value.append(self._attachment_copy(COLOR, 0))
-                self.vm.objc.owned_arrays[p] = tuple(value)
-            if assign:
-                old = value[index]
-                value[index] = self._attachment_copy(COLOR, args[0])
-                self.vm.objc.owned_arrays[p] = tuple(value)
+            old = value[index] if index < len(value) else 0
+            if not assign and old:
+                return old
+            # Copy before replacement, even on self-assignment. A nil
+            # assignment resets the slot without materializing its defaults.
+            source = args[0] if assign else 0
+            child = 0 if assign and not source else self._attachment_copy(COLOR, source)
+            if index >= len(value):
+                gaps = index + 1 - len(value)
+                value.extend([0] * gaps)
+                self.lazy_color_slots += gaps - int(bool(child))
+            elif old and not child:
+                self.lazy_color_slots += 1
+            value[index] = child
+            self.vm.objc.owned_arrays[p] = tuple(item for item in value if item)
+            if old:
                 self.vm.ref(old, -1)
-                return 0
-            return value[index]
+            self.color_materializations += not assign
+            return 0 if assign else child
         if kind in (COLOR,DEPTH,STENCIL):
             if op in ('copy', 'copyWithZone:'):
                 return self._attachment_copy(kind, p)
@@ -1968,13 +1985,23 @@ class EncoderABI:
                 vm = self.vm
                 if args[0]:
                     vm.handle(args[0], 'MTLTexture')
-                old = vm.objc.owned_arrays.pop(p, ())
-                value['texture' if op == 'setTexture:' else 'resolveTexture'] = args[0]
-                held = tuple(vm.ref(value[k], 1) for k in ('texture', 'resolveTexture') if value.get(k))
-                if held:
-                    vm.objc.owned_arrays[p] = held
-                for child in old:
-                    vm.ref(child, -1)
+                key = 'texture' if op == 'setTexture:' else 'resolveTexture'
+                old = value.get(key, 0)
+                if old == args[0]:
+                    self.unchanged_textures += 1
+                else:
+                    # The other texture stays held, including two references
+                    # to one texture when the color and resolve targets agree.
+                    if args[0]:
+                        vm.ref(args[0], 1)
+                    value[key] = args[0]
+                    first, second = value.get('texture', 0), value.get('resolveTexture', 0)
+                    if first or second:
+                        vm.objc.owned_arrays[p] = (first, second) if first and second else (first or second,)
+                    else:
+                        vm.objc.owned_arrays.pop(p, None)
+                    if old:
+                        vm.ref(old, -1)
                 if gate := getattr(vm, 'native_gate', None):
                     gate.capture_attachment(p, op, p)
                 return 0
@@ -1992,6 +2019,8 @@ class EncoderABI:
                     gate.capture_attachment(p, op, p)
                 return 0
             if op in ('texture', 'loadAction', 'storeAction'):
+                if op == 'texture' and (gate := getattr(self.vm, 'native_gate', None)):
+                    gate.capture_attachment(p, op, p)
                 return value[op]
         if kind == CMD and 'records' in value:
             if op in DEBUG_GROUPS:

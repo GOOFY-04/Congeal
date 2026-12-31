@@ -32,6 +32,7 @@ ENCODER_RECEIVERS = frozenset((
 # descriptor types have one owner for instance properties and subscripts.
 PIPELINE_DESCRIPTORS = frozenset((
     'MTLVertexDescriptor', 'MTLRenderPipelineColorAttachmentDescriptor',
+    'MTLFunctionDescriptor', 'MTLCommandBufferDescriptor', 'MTLRenderPipelineDescriptor',
     'MTLVertexBufferLayoutDescriptor', 'MTLVertexAttributeDescriptor', 'MTLPipelineBufferDescriptor',
     'MTLVertexBufferLayoutDescriptorArray', 'MTLVertexAttributeDescriptorArray',
     'MTLRenderPipelineColorAttachmentDescriptorArray', 'MTLPipelineBufferDescriptorArray',
@@ -447,7 +448,7 @@ class Darwin:
             if kind=='MTLCommandQueue' and self.encoder:self.encoder.queues.release(p)
             if kind=='OS_dispatch_data' and ob[1]:self.extension.dispatch_data.destroy(ob[1])
             if kind=='OS_dispatch_source':self.extension.dispatch_data.release_source(p,ob[1])
-            if self.pipeline and kind.startswith('MTL'):
+            if self.pipeline and kind.startswith('MTL') and kind not in ENCODER_RECEIVERS:
                 self.pipeline.release(p)
             if kind=='MTLLibrary':self.library_sources.pop(p,None)
             if kind=='MTLFunction':self.function_sources.pop(p,None)

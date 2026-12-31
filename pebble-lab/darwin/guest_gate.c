@@ -80,10 +80,10 @@ typedef struct {
 } BindingRun;
 
 // Only immutable selector identities and host-checked attachment tokens.
-// An ordinary send handles texture ownership and all floating-point state.
-enum { ATTACH_SETTERS = 5, MAX_ATTACHMENT = 32 };
+// A change of texture ownership or floating-point state drains the run.
+enum { ATTACH_SETTERS = 5, ATTACH_OPS = 9, MAX_ATTACHMENT = 32 };
 typedef struct {
-    uint64_t parent, getter, child, setters[ATTACH_SETTERS], values[MAX_ATTACHMENT];
+    uint64_t parent, getter, child, selectors[ATTACH_OPS], links[2], values[MAX_ATTACHMENT];
     uint32_t index, used;
     uint8_t codes[MAX_ATTACHMENT];
 } AttachmentRun;
@@ -203,10 +203,10 @@ typedef struct {
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
-_Static_assert(OPS <= 62, "binding code overlaps ownership-only kinds");
+_Static_assert(OPS <= 55, "binding code overlaps ownership-only kinds");
 _Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 1310816, "Metal ownership ABI mismatch");
-_Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
+_Static_assert(sizeof(AttachmentRun) == 408, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
 _Static_assert(sizeof(Gate) == 792 && sizeof(Entry) == 24, "native import ABI mismatch");
 
@@ -388,13 +388,23 @@ static int append_attachment(AttachmentRun *run, uint32_t index, const uint64_t 
     uint32_t n = run->used;
     if (args[0] == run->child) {
         unsigned i = 0;
-        while (i < ATTACH_SETTERS && args[1] != run->setters[i])
+        while (i < ATTACH_OPS && args[1] != run->selectors[i])
             ++i;
-        if (i == ATTACH_SETTERS)
+        if (i == ATTACH_OPS)
             return 0;
-        run->values[n] = i == 4 ? args[2] & 255 : args[2];
+        if (i < ATTACH_SETTERS) {
+            run->values[n] = i == 4 ? args[2] & 255 : args[2];
+            *result = 0;
+        } else {
+            // The two links remain held by the checked descriptor. A
+            // different token requires a real retain and release on host.
+            unsigned link = i - ATTACH_SETTERS;
+            uint64_t ptr = run->links[link & 1];
+            if (link >= 2 && args[2] != ptr)
+                return 0;
+            *result = link < 2 ? ptr : 0;
+        }
         run->codes[n] = (uint8_t)(1 + i);
-        *result = 0;
     } else if (run->parent && args[0] == run->parent && args[1] == run->getter) {
         run->codes[n] = 0;
         *result = run->child;

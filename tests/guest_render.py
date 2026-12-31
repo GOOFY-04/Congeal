@@ -1531,6 +1531,31 @@ class RenderPassImports(unittest.TestCase):
         self.assertEqual(vm.objects[S][1]['clearStencil'], 2)
         self.assertNotIn('clearStencil', vm.objects[C][1])
 
+    def test_registered_attachment_honors_overrides_and_texture_lifetime(self):
+        from encoder_abi import COLOR
+        from objc_registry import ClassInfo, Method
+        vm, _ = attachment_fixture()
+        vm.objc.classes[COLOR] = 11
+        for addr, name, parent in ((11, COLOR, 12), (12, 'NSObject', 0)):
+            vm.objc.records[addr] = ClassInfo(addr, name, 13, parent, 8, False, True)
+        vm.objc._selector_names.update({513: 'setTexture:', 514: 'texture', 515: 'setResolveTexture:',
+                                        516: 'resolveTexture'})
+        vm.objects[TEX] = ['MTLTexture', {}, 1]
+        calls = ((C, 513, TEX), (C, 514), (C, 515, 0), (C, STORE, 1),
+                 (C, 515, TEX), (C, 516), (C, 513, TEX), (C, LOAD, 2))
+        self.assertEqual(send_attachments(vm, calls), TEX*2)
+        self.assertEqual(vm.native_gate.attachment_calls, 6)
+        self.assertEqual(vm.objects[TEX][2], 3)
+        self.assertEqual(vm.objc.owned_arrays[C], (TEX, TEX))
+        self.assertEqual(send_attachments(vm, ((C, 513, 0), (C, 516), (C, 515, 0))), TEX)
+        self.assertEqual(vm.objects[TEX][2], 1)
+        self.assertNotIn(C, vm.objc.owned_arrays)
+        vm.objc.records[12].methods['setStoreAction:'] = Method('setStoreAction:', STORE, '', CODE+64, False)
+        vm.native_gate.invalidate_host_sends()
+        self.assertEqual(send_attachments(vm, ((C, 514), (C, STORE, 2))), C+7)
+        self.assertEqual(vm.objects[C][1]['storeAction'], 1)
+        self.assertEqual(vm.events['imp.setStoreAction:'], 1)
+
     def test_standard_pass_and_attachment_selectors(self):
         from encoder_abi import PASS, COLOR, DEPTH, STENCIL
         for native in (False, True):
