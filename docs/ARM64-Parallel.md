@@ -1502,6 +1502,10 @@ workers are enabled, a direct guest command-buffer commit can park at the
 service boundary after submitting a single batch. The scheduler first checks
 for eligible continuations in a bounded prefix of the run queue. If there
 are none, the submitter waits in place and increments `skippedEmpty`.
+A new peer or a verified compute continuation can qualify immediately.
+Other peers whose most recent turn visited fewer than 4,096 blocks stay
+in the FIFO until normal execution refreshes their estimate.
+`skippedShortPeers` counts candidates, including multiple per commit.
 For a guarded group, lane zero waits on the
 original thread. Up to three peers on a four-lane pool can run ordinary
 ARM64 code during the wait. They keep their positions in the ready queue.

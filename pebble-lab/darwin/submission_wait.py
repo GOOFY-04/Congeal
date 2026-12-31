@@ -35,7 +35,7 @@ def eligible(enc, cmd, state):
         return False
     if threads.slice_stop is None:
         return False
-    group = threads.parallel.wait_group(threads, threads.slice_stop)
+    group = threads.parallel.wait_group(threads, threads.slice_stop, enc.worker_waits)
     if not group:
         enc.worker_waits.skipped += 1
     return group
@@ -44,11 +44,12 @@ def eligible(enc, cmd, state):
 class WaitStats:
     def __init__(self):
         self.attempts = self.rounds = self.slices = self.blocks = self.guards = self.traps = 0
-        self.skipped = 0
+        self.skipped = self.skipped_short = 0
         self.wait_ns = self.active_ns = self.large_ns = self.cpu_ns = self.transfer_ns = 0
 
     def report(self):
-        return dict(attempts=self.attempts, skippedEmpty=self.skipped, rounds=self.rounds,
+        return dict(attempts=self.attempts, skippedEmpty=self.skipped, skippedShortPeers=self.skipped_short,
+                    rounds=self.rounds,
                     slices=self.slices, blocks=self.blocks,
                     touchedExternal=self.guards, trappedServices=self.traps, waitNanoseconds=self.wait_ns,
                     overlapNanoseconds=self.active_ns, largeOverlapNanoseconds=self.large_ns,

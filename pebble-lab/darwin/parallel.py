@@ -543,7 +543,7 @@ class Parallel:
             if thread is scheduler.main and result.pc == stop:
                 self.main_returns += 1
 
-    def wait_group(self, scheduler, stop):
+    def wait_group(self, scheduler, stop, stats=None):
         # Preflight a bounded queue prefix while still in the commit SVC.
         # No worker can start, or mutate its context, until the SVC returns.
         group = []
@@ -552,6 +552,13 @@ class Parallel:
                     or thread.finishing or thread.suspensions or thread.parallel_done
                     or thread.resume_object or thread.resume_build or thread.parallel_spin
                     or thread.parallel_service or thread.pending_return):
+                continue
+            # A bounded wait can end before a service-heavy continuation
+            # repays the cost of publishing a private CPU. Keep a first
+            # sample for new threads. The normal FIFO refreshes the estimate.
+            if not thread.compute_ready and 0 <= thread.parallel_blocks < 4096:
+                if stats is not None:
+                    stats.skipped_short += 1
                 continue
             pc = self._start(scheduler, thread, thread.pc, stop)
             if pc is not None and pc != stop and not self._short_start(pc):

@@ -1008,6 +1008,23 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA+4096, 8))[0], 5)
         self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA+8192, 8))[0], 7)
 
+    def test_submission_avoids_short_peers_without_starving_new_or_ready_work(self):
+        from submission_wait import WaitStats
+        vm = workers(3, INC, 3, same=False)
+        s = vm.scheduler
+        p = s.parallel
+        self.addCleanup(p.close)
+        a, b, c = s.ready
+        a.parallel_blocks, b.parallel_blocks = 4095, 4096
+        stats = WaitStats()
+        self.assertEqual(p.wait_group(s, RETURN, stats), [(b, b.pc), (c, c.pc)])
+        self.assertEqual(stats.report()['skippedShortPeers'], 1)
+        a.parallel_blocks = 8192
+        b.parallel_done = True
+        self.assertEqual(p.wait_group(s, RETURN, stats), [(a, a.pc), (c, c.pc)])
+        self.assertEqual(list(s.ready), [a, b, c])
+        self.assertIsNone(a.context)
+
     def test_only_computing_peers_join_a_probed_slice(self):
         vm = workers(3, INC, 3, same=False)
         q = vm.scheduler
