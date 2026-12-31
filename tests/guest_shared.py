@@ -452,6 +452,45 @@ class SharedTests(unittest.TestCase):
                 self.assertEqual(vm.events['os_unfair_lock_unlock'], 4)
 
     @unittest.skipUnless(hasattr(uclib, 'congeal_import_lock_v1'), 'shared lock words')
+    def test_unfair_handoff_publishes_only_the_last_owner(self):
+        # Two waiters on one address, a single waiter on the second. A
+        # returning guest must see a locked word throughout both handoffs.
+        code = (0xaa1e03f8, 0xd63f0280, 0xd65f0300)
+        vm = self.unfair_guest(True, code, same=False, n=3)
+        s, locks = vm.scheduler, vm.audio.locks
+        s.ready.clear()
+        first, last, other = (s.threads[i] for i in (2, 3, 4))
+        self.addCleanup(s.parallel.close)
+        for p in (DATA, DATA+8192):
+            vm.audio.call('os_unfair_lock_lock', p, 0, 0, 0)
+        first.wait = last.wait = ('unfair', DATA)
+        other.wait = ('unfair', DATA+8192)
+        vm.audio.call('os_unfair_lock_unlock', DATA, 0, 0, 0)
+        self.assertEqual(locks.slow[DATA], first.ident)
+        self.assertNotEqual(locks.slots[locks.index(DATA)], DATA)
+        self.assertEqual(last.wait, ('unfair', DATA))
+        self.assertEqual(vm.abi.get(DATA, 'I'), 1)
+        s.current = s.ready.popleft()
+        self.assertIs(s.current, first)
+        vm.audio.call('os_unfair_lock_unlock', DATA, 0, 0, 0)
+        s.current = s.main
+        vm.audio.call('os_unfair_lock_unlock', DATA+8192, 0, 0, 0)
+        self.assertEqual(list(s.ready), [last, other])
+        for p, owner in ((DATA, last.ident), (DATA+8192, other.ident)):
+            i = locks.index(p)
+            self.assertEqual(locks.slots[i:i+2], [p, owner])
+            self.assertEqual(vm.uc.mem_read(p, 8), struct.pack('<II', 1, 0xdeadbeef))
+        # Resume both new owners directly on the native worker pool.
+        last.arg, other.arg = DATA, DATA+8192
+        s.current = s.ready.popleft()
+        vm.uc.reg_write(X0, DATA)
+        self.assertTrue(s.parallel.step(s, CODE+512, RETURN, 200_000))
+        self.assertEqual(s.parallel.report()['committedUnfairLockCalls'], 2)
+        self.assertFalse(locks)
+        for p in (DATA, DATA+8192):
+            self.assertEqual(vm.uc.mem_read(p, 8), struct.pack('<II', 0, 0xdeadbeef))
+
+    @unittest.skipUnless(hasattr(uclib, 'congeal_import_lock_v1'), 'shared lock words')
     def test_unfair_trylock_and_failed_word_rollback(self):
         for native in (True, False):
             code = (0xaa1e03f8, 0xd63f0260, 0xd65f0300)

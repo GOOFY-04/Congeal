@@ -6,6 +6,7 @@ their copy/dispose helpers execute on the guest CPU between top-level calls.
 import math
 import struct
 from image import require
+from lock_owners import LockOwners
 from unicorn.arm64_const import (
     UC_ARM64_REG_X20 as SELF, UC_ARM64_REG_X8 as RESULT,
     UC_ARM64_REG_X2 as X2, UC_ARM64_REG_D0 as D0, UC_ARM64_REG_D1 as D1,
@@ -119,12 +120,20 @@ class AudioABI:
                 # A blocked SVC resumes at RET. Hand off ownership before
                 # making that thread runnable, without an unlocked interval.
                 if threads:
-                    for waiter in threads.threads.values():
-                        if waiter.wait == ('unfair', a):
+                    waiting = (t for t in threads.threads.values() if t.wait == ('unfair', a))
+                    waiter = next(waiting, None)
+                    if waiter is not None:
+                        # The guest word stays locked. Only the last waiter
+                        # can safely release it without revisiting this queue.
+                        # All native lanes are parked during the transfer.
+                        if isinstance(self.locks, LockOwners) and next(waiting, None) is None:
+                            del self.locks[a]
+                            self.locks.assign_uncontested(a, waiter.ident)
+                        else:
                             self.locks[a] = waiter.ident
-                            waiter.wait = ()
-                            threads.ready.append(waiter)
-                            return 0
+                        waiter.wait = ()
+                        threads.ready.append(waiter)
+                        return 0
                 del self.locks[a]
                 abi.put(a, 'I', 0)
                 return 0

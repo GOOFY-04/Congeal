@@ -69,7 +69,9 @@ in the scheduler. A later contender removes the tag before it can queue.
 Speculative snapshots cannot update lock words. Foundation locks remain
 serial. With the lock-word extension, a shared CPU can reserve a published
 unfair-lock owner and atomically change its aligned guest word. A mismatch
-restores the old owner. Blocking and waiter handoff stay with the scheduler.
+restores the old owner. The scheduler hands off a contended unfair lock
+while the guest word stays locked. Only the last waiter can resume with a
+published owner. Earlier owners must trap on release to wake the next waiter.
 `committedUnfairLockCalls` counts successful worker operations separately
 from the pthread mutex count.
 
