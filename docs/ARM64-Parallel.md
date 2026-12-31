@@ -1553,8 +1553,12 @@ Other peers whose most recent turn visited fewer than 4,096 blocks stay
 in the FIFO until normal execution refreshes their estimate.
 `skippedShortPeers` counts candidates, including multiple per commit.
 After Metal memory has been mapped, an estimate alone can only use a
-worker with a current memory generation and buffer table. This is a
-scheduling hint. The usual checks still run before launch. The report
+worker with a current memory generation and buffer table.
+`congeal_generation_hint_v1` reads the map revision during the original
+commit import. It cannot authorize a refresh. The authoritative generation
+stays unavailable until the parent has stopped, and a map change between
+the two checks requires revalidation. Older engines conservatively skip
+predicted work during the import. The report
 counts bypassed candidates in `skippedColdPeers`. A command that has
 already completed or failed increments `skippedTerminal` and follows the
 ordinary checked wait on the caller. For a guarded group, lane zero waits

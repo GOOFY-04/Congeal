@@ -1051,6 +1051,30 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(list(s.ready), [a, b, c])
         self.assertTrue(all(peer.context is None for peer in s.ready))
 
+    @unittest.skipUnless(hasattr(uclib, 'congeal_generation_hint_v1'), 'requires live map hints')
+    def test_live_parent_can_only_predict_warm_lanes(self):
+        vm = workers(2, INC, 5)
+        p = vm.scheduler.parallel
+        self.addCleanup(p.close)
+        shared, spec = p.shared, p._imports(vm)
+        vm.metal_abi = SimpleNamespace(worker_epoch=4, buffers={})
+        # Read from a running parent like the commit import does. Even
+        # matching versions cannot authorize an actual shared group here.
+        seen = []
+        def observe(cpu, pc, size, _):
+            seen.append((shared.warm_lanes(vm), shared.prepare(vm, spec, 2), shared.last_rejection))
+        hook = vm.uc.hook_add(u.UC_HOOK_CODE, observe, begin=CODE+64, end=CODE+64)
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        self.assertEqual(uclib.congeal_generation_hint_v1(shared.views[1].uc._uch), 0)
+        for _ in range(2):
+            vm.uc.emu_start(CODE+64, CODE+68)
+            if len(seen) == 1:
+                vm.uc.mem_map(0x91000, 4096, 3)
+        vm.uc.hook_del(hook)
+        self.assertEqual(seen, [(1, False, 'generation'), (0, False, 'generation')])
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        self.assertEqual(shared.warm_lanes(vm), 1)
+
     def test_compute_probe_uses_one_interval_only_for_an_available_partner(self):
         from slice_clock import SliceClock
         from unicorn.arm64_const import UC_ARM64_REG_PC as PC

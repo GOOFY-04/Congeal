@@ -36,6 +36,10 @@ def bind():
         require(function is not None, 'shared workers require an updated vector engine')
         function.restype = result
         function.argtypes = args
+    hint = getattr(uclib, 'congeal_generation_hint_v1', None)
+    if hint:
+        hint.argtypes = [p]
+        hint.restype = q
     text = getattr(uclib, 'congeal_worker_text_v1', None)
     if text:
         text.argtypes = [p]
@@ -467,10 +471,13 @@ class SharedWorkers:
 
     def warm_lanes(self, vm):
         """Cheap scheduling hint only. prepare() still validates every view."""
+        # The commit SVC is still active here. The authoritative API
+        # intentionally returns zero until the parent has stopped.
+        hint = getattr(uclib, 'congeal_generation_hint_v1', uclib.congeal_generation_v1)
         if (self.fresh < 2 or self.generation is None or self.table_key is None
                 or self.table_key[0] is not getattr(vm, 'metal_abi', None)
                 or self.table_key[1] != getattr(vm.metal_abi, 'worker_epoch', None)
-                or self.generation != uclib.congeal_generation_v1(vm.uc._uch)):
+                or self.generation != hint(vm.uc._uch)):
             return 0
         # Lane zero is reserved for the Vulkan wait.
         return self.fresh - 1

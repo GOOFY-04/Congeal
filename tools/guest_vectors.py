@@ -1361,6 +1361,20 @@ uint64_t congeal_generation_v1(uc_engine *uc)
     return uc->congeal_map_generation + 1;
 }
 
+/* A scheduler can predict whether its private views are warm while the
+ * parent is still in a synchronous import. This is a hint only. Never use
+ * it for synchronization, entering a worker or authorizing guest memory.
+ * congeal_generation_v1 and uc_emu_start still require a parked parent. */
+UNICORN_EXPORT
+uint64_t congeal_generation_hint_v1(uc_engine *uc)
+{
+    if (!uc || !uc->init_done || uc->arch != UC_ARCH_ARM64 ||
+        uc->nested_level > 1 || uc->congeal_shared_cpu ||
+        uc->snapshot_level || uc->memory_region_update_pending)
+        return 0;
+    return uc->congeal_map_generation + 1;
+}
+
 /* Only transfer the access descriptor after a precise data abort. A
  * worker cannot allocate, alter the shared view or resume its own PC. */
 UNICORN_EXPORT

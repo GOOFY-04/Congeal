@@ -1191,6 +1191,8 @@ def private_stack_updates(record):
     fn.restype = ct.c_int
     generation = uclib.congeal_generation_v1
     generation.argtypes, generation.restype = [ct.c_void_p], ct.c_uint64
+    hint = uclib.congeal_generation_hint_v1
+    hint.argtypes, hint.restype = [ct.c_void_p], ct.c_uint64
     gate = 0x400000000
     cell = gate+0xb000
     for page in (1024, 4096, 16384):
@@ -1206,6 +1208,13 @@ def private_stack_updates(record):
         update(DATA, DATA+page, False)
         uc.mem_map(gate, 65536, 5)
         current = generation(uc._uch)
+        seen = []
+        def observe(vm, addr, size, _):
+            seen.append((generation(vm._uch), hint(vm._uch)))
+        hook = uc.hook_add(u.UC_HOOK_CODE, observe, begin=CODE, end=CODE)
+        if not current or run(uc, CODE) or seen != [(0, current)]:
+            raise RuntimeError('generation hint admitted a live parent or missed a warm generation')
+        uc.hook_del(hook)
         update(DATA, DATA, False)
         update(DATA+page, DATA, False)
         update(DATA+1, DATA+page, False)
