@@ -102,10 +102,15 @@ RASTER_OPS = ('setRenderPipelineState:', 'setDepthStencilState:', 'setTriangleFi
 INDEXED_DRAW = ('drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:'
                 'instanceCount:baseVertex:baseInstance:')
 PAYLOAD_OPS = ('setVertexBytes:length:atIndex:', 'setFragmentBytes:length:atIndex:', INDEXED_DRAW)
+INDIRECT_INDEXED = ('drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:'
+                    'indirectBuffer:indirectBufferOffset:')
+RENDER_OFFSETS = ('setVertexBufferOffset:atIndex:', 'setFragmentBufferOffset:atIndex:')
+RENDER_BUFFER_SLOTS = RENDER_OPS[:2] + RENDER_OFFSETS
 RANGE_OPS = tuple('set' + stage + suffix
                   for suffix in ('Buffers:offsets:withRange:', 'Textures:withRange:', 'SamplerStates:withRange:')
                   for stage in ('Vertex', 'Fragment'))
-ENCODER_OPS = COMPUTE_OPS + RENDER_OPS + RASTER_OPS + PAYLOAD_OPS + RANGE_OPS
+ENCODER_OPS = (COMPUTE_OPS + RENDER_OPS + RASTER_OPS + PAYLOAD_OPS +
+               RENDER_OFFSETS + (INDIRECT_INDEXED,) + RANGE_OPS)
 ENCODER_EVENTS = tuple('msg.'+name for name in ENCODER_OPS)
 RECENT_MESSAGES = tuple('msg '+name+' ' for name in ENCODER_OPS)
 ENCODER_INDEX = {name: i for i, name in enumerate(ENCODER_OPS)}
@@ -135,7 +140,7 @@ def _render_layout(codes):
 
 
 class BindingRun(ct.Structure):
-    _fields_ = [('receiver', Q), ('epoch', Q), ('selectors', Q * len(ENCODER_OPS)), ('buffers', Q * 31),
+    _fields_ = [('receiver', Q), ('epoch', Q), ('selectors', Q * len(ENCODER_OPS)), ('buffers', Q * 62),
                 ('codes', ct.c_ubyte * MAX_BINDINGS), ('tokens', Q * MAX_BINDINGS),
                 ('used', U), ('limit', U), ('index', U),
                 ('pipeline', U), ('valid_slots', U), ('render', U),
@@ -357,7 +362,7 @@ class NativeGate:
                 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 32784
                 and ct.sizeof(ResourceMethods) == 96
                 and ct.sizeof(AttachmentRun) == 408 and ct.sizeof(TextureRun) == 208 and ct.sizeof(VertexRun) == 120
-                and ct.sizeof(BindingRun) == 85120,
+                and ct.sizeof(BindingRun) == 85392,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
@@ -1021,10 +1026,12 @@ class NativeGate:
                 return
             self.binding_epoch += 1
             state['_bindingEpoch'] = epoch = self.binding_epoch
-        bindings = None if render else state['computeBindings']
+        bindings = state['buffers'] if render else state['computeBindings']
         if self.slot_owner is not bindings or run.epoch != epoch or run.receiver != receiver:
             self.slot_owner = bindings
             run.valid_slots = 0
+            if render:
+                ct.memset(ct.addressof(run.buffers), 0, ct.sizeof(run.buffers))
         for token in (token,) if token else resources:
             if not token:
                 continue
@@ -1037,7 +1044,9 @@ class NativeGate:
                     if code in (BUFFER, OFFSET) and slot < 31:
                         run.buffers[slot] = token
                         run.valid_slots |= 1 << slot
-        # Slot identity belongs to this compute encoder, independent of
+                    elif render and op in RENDER_BUFFER_SLOTS and slot < 31:
+                        run.buffers[slot + (31 if op.startswith('setFragment') else 0)] = token
+        # Slot identity belongs to this encoder, independent of
         # command-wide holds. Any replacement invalidates its individual bit.
         run.device = state['device']
         run.selectors[code] = selector
@@ -1095,7 +1104,9 @@ class NativeGate:
             self.inline_bytes += inline_bytes
             self.range_calls += ranges
             self.range_records += count - sends + ranges
-            self.render_bindings += sends - states - indexed
+            indirect = events['msg.'+INDIRECT_INDEXED]
+            self.render_bindings += sends - states - indexed - indirect
+            self.render_calls += indirect
             self.render_states += states
         else:
             selectors, events, dispatches, barriers = _binding_layout(codes)

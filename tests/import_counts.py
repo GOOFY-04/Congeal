@@ -70,7 +70,7 @@ def check_fast_imports(row, *, draws=None):
             or ('batchedComputeDispatches' in row) != ('batchedComputeBarriers' in row)
             or not all(type(v) is int and v >= 0 for v in
                        (*messages, stores, inline, total, reuse))
-            or reuse > (bindings + render + states + dispatches + indexed
+            or reuse > (bindings + render + states + dispatches + indexed + 2 * draws
                         + row.get('batchedRangeRecords', 0) - row.get('batchedRenderRanges', 0))
             or stores > refs or sum(messages) > total
             or inline > (sum(messages) - stores - dispatches

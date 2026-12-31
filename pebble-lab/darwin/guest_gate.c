@@ -60,7 +60,8 @@ enum {
     VERTEX_TEXTURE, FRAGMENT_TEXTURE, VERTEX_SAMPLER, FRAGMENT_SAMPLER,
     OBJECT_TEXTURE, MESH_TEXTURE, OBJECT_SAMPLER, MESH_SAMPLER,
     RENDER_PIPELINE, DEPTH_STENCIL, TRIANGLE_FILL, CULL, WINDING, DEPTH_CLIP, STENCIL_REF, STENCIL_REFS,
-    VERTEX_BYTES, FRAGMENT_BYTES, INDEXED_DRAW, VERTEX_BUFFERS, FRAGMENT_BUFFERS,
+    VERTEX_BYTES, FRAGMENT_BYTES, INDEXED_DRAW,
+    VERTEX_OFFSET, FRAGMENT_OFFSET, INDEXED_ARGS, VERTEX_BUFFERS, FRAGMENT_BUFFERS,
     VERTEX_TEXTURES, FRAGMENT_TEXTURES, VERTEX_SAMPLERS, FRAGMENT_SAMPLERS, OPS
 };
 // Fixed-width scalar part of RMRecord. No pointer-valued field is ever
@@ -72,7 +73,7 @@ typedef struct {
 _Static_assert(sizeof(BindingRecord) == 184, "command record ABI mismatch");
 
 typedef struct {
-    uint64_t receiver, epoch, selectors[OPS], buffers[SLOTS];
+    uint64_t receiver, epoch, selectors[OPS], buffers[2 * SLOTS];
     uint8_t codes[MAX_BINDINGS];
     uint64_t tokens[MAX_BINDINGS];
     uint32_t used, limit, index, pipeline, valid_slots, render;
@@ -221,7 +222,7 @@ typedef struct {
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
 _Static_assert(OPS <= 55, "binding code overlaps ownership-only kinds");
-_Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
+_Static_assert(sizeof(BindingRun) == 85392, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 1310816, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 408, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
@@ -494,12 +495,18 @@ static void binding_record(BindingRecord *r, unsigned op, uint64_t a, uint64_t b
     // Object and mesh bindings on a vertex pipeline affect state only.
     static const uint32_t codes[OPS] = {12, 14, 11, 15, 16, 19, 18, 20, 21, 21, 13, 17,
                                         23, 28, 0, 0, 26, 31, 27, 32, 0, 0, 0, 0,
-                                        22, 43, 51, 35, 36, 52, 54, 54, 24, 29, 38};
+                                        22, 43, 51, 35, 36, 52, 54, 54, 24, 29, 38, 25, 30, 46};
     memset(r, 0, sizeof(*r));
     r->op = codes[op];
     if (op == COMPUTE_BYTES || op == VERTEX_BYTES || op == FRAGMENT_BYTES) {
         r->slot = (uint32_t)c;
         r->length = b;  // The data pointer is fixed up after the copy
+    } else if (op == INDEXED_ARGS) {
+        r->slot = (uint32_t)a;
+        r->args[0] = b;
+        r->args[1] = grid[0];
+        r->args[2] = grid[1];
+        r->args[3] = grid[2];  // second guest token, cleared before publication
     } else if (op == INDEXED_DRAW) {
         r->slot = (uint32_t)a;
         memcpy(r->args, grid, 6 * sizeof(uint64_t));
@@ -511,7 +518,7 @@ static void binding_record(BindingRecord *r, unsigned op, uint64_t a, uint64_t b
     } else if (op == BUFFER || (op >= VERTEX_BUFFER && op <= MESH_BUFFER)) {
         r->slot = (uint32_t)c;
         r->args[0] = b;
-    } else if (op == OFFSET || op == THREADGROUP_MEMORY) {
+    } else if (op == OFFSET || op == VERTEX_OFFSET || op == FRAGMENT_OFFSET || op == THREADGROUP_MEMORY) {
         r->slot = (uint32_t)b;
         r->args[0] = a;
     } else if (op == TEXTURE || op == SAMPLER || (op >= VERTEX_TEXTURE && op <= MESH_SAMPLER)) {
@@ -558,6 +565,8 @@ static int append_range(void *uc, Gate *gate, const uint64_t *x, unsigned op, Tr
             slot->pending = 1;
             run->pending[run->pending_count++] = slot->token;
         }
+        if (kind == BUFFER)
+            run->buffers[(single == FRAGMENT_BUFFER ? SLOTS : 0) + start + i] = tokens[i];
         uint32_t row = run->used++;
         run->tokens[row] = tokens[i];
         run->codes[row] = (uint8_t)single;
@@ -603,13 +612,15 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     unsigned end = run->render ? OPS : VERTEX_BUFFER;
     while (op < end && args[1] != run->selectors[op])
         ++op;
-    if (op == end || (access && op < VERTEX_BYTES &&
-                      op != GROUPS && op != THREADS && op != INDIRECT && op != BARRIER && op != COMPUTE_BYTES))
+    // Register-only operations never require a data callback on a miss.
+    if (op == end || (access && op >= VERTEX_OFFSET && op <= INDEXED_ARGS) ||
+        (access && op < VERTEX_BYTES && op != GROUPS && op != THREADS &&
+         op != INDIRECT && op != BARRIER && op != COMPUTE_BYTES))
         return 0;
     if (op >= VERTEX_BUFFERS)
         return append_range(uc, gate, args, op, access);
     uint64_t grid[6], a = args[2], b = args[3], c = args[4];
-    Owner *buf, *binding = NULL;
+    Owner *buf, *binding = NULL, *second = NULL;
     if (run->pending_count >= MAX_BINDINGS)
         return 0;
     switch (op) {
@@ -629,12 +640,28 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
             return 0;
         if (op == COMPUTE_BYTES)
             run->valid_slots &= ~(1u << c);
+        else
+            run->buffers[(op == FRAGMENT_BYTES ? SLOTS : 0) + c] = 0;
         run->byte_count += ((uint32_t)b + 7) & ~7u;
         break;
     }
     case THREADGROUP_MEMORY:
         if (b >= SLOTS)
             return 0;
+        break;
+    case INDEXED_ARGS:
+        // The GPU consumes the argument bytes. Validate both live buffer
+        // identities and the complete argument range before acquiring either.
+        binding = known(gate, c, BUFFER);
+        second = known(gate, args[6], BUFFER);
+        if (!run->pipeline || a > 4 || b > 1 || !binding || !second ||
+            (args[5] & ((2u << b) - 1)) || args[5] >= binding->length ||
+            (args[7] & 3) || second->length < 20 || args[7] > second->length - 20 ||
+            run->pending_count > MAX_BINDINGS - 2)
+            return 0;
+        grid[0] = args[5];
+        grid[1] = args[7];
+        grid[2] = args[6];
         break;
     case INDEXED_DRAW:
         if (!access)
@@ -688,6 +715,14 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         }
         break;
     }
+    case VERTEX_OFFSET:
+    case FRAGMENT_OFFSET:
+        if (b >= SLOTS)
+            return 0;
+        buf = held(gate, run->buffers[(op == FRAGMENT_OFFSET ? SLOTS : 0) + b], BUFFER);
+        if (!buf || a >= buf->length)
+            return 0;
+        break;
     case VERTEX_BUFFER:
     case FRAGMENT_BUFFER:
     case OBJECT_BUFFER:
@@ -695,6 +730,8 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         buf = binding = known(gate, a, BUFFER);
         if (!buf || c >= SLOTS || b >= buf->length)
             return 0;
+        if (op == VERTEX_BUFFER || op == FRAGMENT_BUFFER)
+            run->buffers[(op == FRAGMENT_BUFFER ? SLOTS : 0) + c] = a;
         break;
     case VERTEX_TEXTURE:
     case FRAGMENT_TEXTURE:
@@ -736,6 +773,11 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         return 0;
     }
     // No changes to resource lifetime or epoch on a failed attempt.
+    if (second && second->binding_epoch != run->epoch) {
+        second->binding_epoch = run->epoch;
+        second->pending = 1;
+        run->pending[run->pending_count++] = second->token;
+    }
     if (binding && binding->binding_epoch != run->epoch) {
         binding->binding_epoch = run->epoch;
         binding->pending = 1;

@@ -1131,6 +1131,70 @@ class RasterBindings(unittest.TestCase):
 
 
 class RenderBindings(unittest.TestCase):
+    @staticmethod
+    def offsets(native=True, retained=False):
+        from native_gate import RENDER_OFFSETS
+        vm, state = RenderPayloads.fixture(native, retained)
+        vm.objc._selector_names.update(dict(enumerate(RENDER_OFFSETS, 700)))
+        return vm, state
+
+    def test_stage_offsets_across_mixed_indirect_draws(self):
+        vm, state = self.offsets()
+        ref, control = self.offsets(False)
+        calls = ((VBUF, BUF_A, 8, 0), (FBUF, BUF_B, 0, 0),
+                 (700, None, 0), (701, 32, 0),
+                 (INDEXED, 3, 1, BUF_B, 4, BUF_C, None),
+                 (INDEXED, 3, 0, BUF_A, 2, BUF_B, 4076))
+        for n in (1, 48):
+            self.assertEqual(invoke(vm, calls, n, 20), invoke(ref, calls, n, 20))
+            self.assertEqual(snapshot(vm, state), snapshot(ref, control))
+            self.assertEqual(list(vm.recent), ['msg '+op+' '+hex(RECEIVER)
+                                                for op in list(ref.last_selectors)[-vm.recent.maxlen:]])
+        self.assertGreater(vm.native_gate.render_calls, 90)
+        self.assertGreater(vm.native_gate.render_bindings, 175)
+        for ptr in (BUF_A, BUF_B, BUF_C):
+            self.assertIs(vm.encoder.borrowed[COMMAND][ptr], vm.objects[ptr])
+            self.assertEqual(vm.objects[ptr][2], 1)
+
+    def test_offsets_forget_replaced_slots(self):
+        for replacement in ((VBUF, 0, 0, 1), (380, GRID, 24, 1),
+                            (383, 0x1880, 0x1898, 0, 3)):
+            vm, state = self.offsets(retained=True)
+            bind = (VBUF, BUF_A, 0, 1)
+            offset = (700, 48, 1)
+            invoke(vm, (bind, offset, replacement, bind, offset))
+            with self.subTest(replacement=replacement), self.assertRaisesRegex(ValueError, 'invalid buffer offset'):
+                invoke(vm, (bind, offset, replacement, offset, bind))
+            self.assertGreater(vm.native_gate.render_bindings, 0)
+            self.assertFalse(state['buffers'].get((23, 1)))
+            self.assertFalse(vm.native_gate.binding_context)
+
+    def test_indirect_pair_registered_together_or_not_at_all(self):
+        draw = (INDEXED, 3, 1, BUF_B, 4, BUF_C, 16)
+        for last, error in ((draw, ''), ((*draw[:4], 2, BUF_C, 0), 'index buffer'),
+                            ((*draw[:-1], 4077), 'arguments'), ((*draw[:-1], (1 << 64)-4), 'arguments')):
+            vm, state = self.offsets()
+            bind = (VBUF, BUF_A, 0, 0)
+            invoke(vm, (bind, draw))
+            vm.encoder._cancel(COMMAND)
+            state = dict(state, status=0, records=[], buffers={}, data=[], draws=[])
+            state.pop('_bindingEpoch', None)
+            vm.objects[COMMAND][1] = state
+            vm.encoder.active[COMMAND] = set()
+            vm.encoder.borrowed[COMMAND] = {}
+            if error:
+                with self.subTest(last=last), self.assertRaisesRegex(ValueError, error):
+                    invoke(vm, (bind, last))
+                self.assertEqual(len(state['records']), 1)
+                self.assertEqual(vm.native_gate.reused_bindings, 0)
+                self.assertEqual(set(vm.encoder.borrowed[COMMAND]), {BUF_A})
+            else:
+                invoke(vm, (bind, last))
+                self.assertEqual(vm.native_gate.reused_bindings, 2)
+                self.assertEqual(set(vm.encoder.borrowed[COMMAND]), {BUF_A, BUF_B, BUF_C})
+                self.assertEqual(vm.native_gate.render_calls, 1)
+            self.assertEqual(vm.native_gate.bindings.pending_count, 0)
+
     def test_borrowed_render_binding_final_release_and_reuse(self):
         for native in (False, True):
             vm, state = stage_fixture(native, False)
