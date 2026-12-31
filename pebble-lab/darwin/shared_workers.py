@@ -351,6 +351,8 @@ class SharedWorkers:
         if not spec or self.disabled:
             return self._reject('disabled' if self.disabled else 'imports')
         parent = vm.uc
+        if self.views and self.views[0].parent is not parent:
+            return self._reject('identity')
         # External mappings require an exact proof of origin on every
         # refresh. Do not enter shared memory during asynchronous work.
         if getattr(vm, 'pending_graphics', None) is not None:
@@ -409,7 +411,7 @@ class SharedWorkers:
                 return self._reject('changedMappings')
             buffers = self.table if self.table_key and mappings == self.mappings else _pack(mappings)
         if self.generation == generation:
-            if self.mappings != mappings or (self.views and self.views[0].parent is not parent):
+            if self.mappings != mappings:
                 return self._reject('identity')
             if reuse and self.fresh >= count:
                 return True
@@ -477,6 +479,8 @@ class SharedWorkers:
         for (thread, _), (ctx, pc, resume), view in zip(group, jobs, self.views):
             limits = (thread.stack, thread.stack+thread.size) if bounds else None
             dispatch = spec.worker(thread, scheduler, shared=True, waiting=waiting)
+            if waiting is not None and waiting[0]:
+                dispatch.state.wake_group = ct.addressof(self.group_end)
             if byrefs is not None:
                 dispatch.state.byrefs = byrefs
             requests.append((view, ctx, pc, resume, dispatch, limits))
@@ -485,6 +489,7 @@ class SharedWorkers:
             outcomes = self.pool.run(requests, stop, micros, Outcome)
         else:
             outcomes = self._threaded(requests, stop, micros)
+        spec.deliver_notifications(scheduler, waiting)
         if byrefs is not None:
             # The real wait queues and block table stayed frozen throughout.
             cells = scheduler.vm.callbacks.byrefs

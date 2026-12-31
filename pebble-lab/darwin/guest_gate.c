@@ -190,7 +190,8 @@ typedef struct {
     PoolRun *pools;
     const HeapQueries *heap;
     uint64_t heap_hits;
-    const uint64_t *waiting_conditions;
+    uint64_t *waiting_conditions;
+    volatile LONG *wake_group;
     uint64_t *byrefs;
     const ResourceMethods *resources;
     uint64_t resource_count, resource_sends[32];
@@ -203,7 +204,7 @@ _Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
-_Static_assert(sizeof(Gate) == 784 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 792 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
@@ -1235,12 +1236,32 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     if (entry->kind == WORKER_NOTIFY) {
         // Only the parked parent can enqueue a condition waiter and
         // release its mutex. A pending wait SVC still owns that mutex.
-        const uint64_t *waiting = gate->waiting_conditions;
+        uint64_t *waiting = gate->waiting_conditions;
         if (!waiting || !x[0] || (x[0] & 3) || waiting[0] > 128 || gate->pending)
             return 0;
-        for (unsigned i = 1; i <= waiting[0]; ++i)
-            if (waiting[i] == x[0])
+        for (unsigned i = 1; i <= waiting[0]; ++i) {
+            if ((waiting[i] & ~UINT64_C(1)) != x[0])
+                continue;
+            // A timed waiter needs the parent's deadline check. Otherwise
+            // reserve one ordered notification. The parent reads records
+            // only after joining all lanes, before processing new waits.
+            if ((waiting[i] & 1) || !gate->wake_group)
                 return 0;
+            volatile LONG64 *tail = (volatile LONG64 *)(waiting + 1 + waiting[0]);
+            LONG64 pos = InterlockedCompareExchange64(tail, 0, 0);
+            for (;;) {
+                if (pos < 0 || pos >= 128)
+                    return 0;
+                LONG64 seen = InterlockedCompareExchange64(tail, pos + 1, pos);
+                if (seen == pos)
+                    break;
+                pos = seen;
+            }
+            waiting[2 + waiting[0] + pos] = x[0] | (entry->reg != 0);
+            // The signalled pthread cannot run until this group returns.
+            InterlockedExchange(gate->wake_group, 1);
+            break;
+        }
         ++entry->calls;
         x[0] = 0;
         return 1;

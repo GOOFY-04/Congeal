@@ -337,6 +337,13 @@ class Threads:
                     self.reschedule()
                 break
 
+    def _notify_condition(self, key, broadcast):
+        for waiter in self.threads.values():
+            if waiter.wait[:2] == ('cond', key):
+                self._wake_condition(waiter, 0)
+                if not broadcast:
+                    break
+
     def _wake_condition(self, waiter, result):
         # A timed-out waiter must own the mutex again before returning.
         mutex = waiter.wait[2]
@@ -833,11 +840,7 @@ class Threads:
             self.unlock(b)
             self.pause('cond', a, b, expires)
         elif name in ('pthread_cond_signal', 'pthread_cond_broadcast'):
-            for waiter in self.threads.values():
-                if waiter.wait[:2] == ('cond', a):
-                    self._wake_condition(waiter, 0)
-                    if name == 'pthread_cond_signal':
-                        break
+            self._notify_condition(a, name == 'pthread_cond_broadcast')
         elif name == 'nanosleep':
             sec, ns = struct.unpack('<qq', self.vm.uc.mem_read(a, 16))
             if sec < 0 or not 0 <= ns < 1_000_000_000:

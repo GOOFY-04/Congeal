@@ -255,7 +255,9 @@ class Parallel:
                     committedHeapQueries=self.imports.heap_calls if self.imports else 0,
                     committedResourceSends=self.imports.resource_calls if self.imports else 0,
                     committedBulkCalls=self.imports.bulk_calls if self.imports else 0,
-                    committedEmptyNotifies=self.imports.notify_calls if self.imports else 0,
+                    committedEmptyNotifies=(self.imports.notify_calls - self.imports.queued_notifications
+                                            if self.imports else 0),
+                    committedQueuedNotifies=self.imports.queued_notifications if self.imports else 0,
                     committedBlockDisposals=self.imports.dispose_calls if self.imports else 0,
                     committedPatternCalls=self.imports.pattern_calls if self.imports else 0,
                     committedClockCalls=self.imports.clock_calls if self.imports else 0,

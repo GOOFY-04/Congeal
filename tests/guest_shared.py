@@ -501,14 +501,14 @@ class SharedTests(unittest.TestCase):
                     if lock != 'mutex_lock':
                         self.assertEqual(q.call('pthread_rwlock_destroy', DATA, 0, 0, 0), 0)
 
-    def test_empty_notification_snapshot_is_per_group_and_excludes_waiters(self):
+    def test_empty_notification_snapshot_is_per_group_and_excludes_timed_waiters(self):
         for symbol in ('pthread_cond_signal', 'pthread_cond_broadcast'):
             vm = workers(2, (0xaa1e03f8, 0xd63f0260, 0xd65f0300), same=False)
             self.addCleanup(vm.scheduler.parallel.close)
             q = vm.scheduler
             vm.uc.reg_write(X0+19, vm.stubs['_'+symbol])
             waiting = q.ready.pop()
-            waiting.wait = ('cond', DATA, DATA+64, None)
+            waiting.wait = ('cond', DATA, DATA+64, float('inf'))
             q.ready[0].arg = DATA+16
             vm.uc.reg_write(X0, DATA)
             # One lane must wake the waiter on the parent. An unrelated
@@ -526,6 +526,64 @@ class SharedTests(unittest.TestCase):
             self.assertEqual(list(q.parallel.imports.waiting_conditions(q)), [0])
             self.assertTrue(all(not q.parallel.imports.worker(q.main, q).entries[i].kind
                                 for i in q.parallel.imports.notify))
+
+    def test_frozen_condition_wakes_waiters_after_join_and_preserves_mutex_ownership(self):
+        for native in (False, True):
+            for broadcast in (False, True):
+                vm = workers(4, (0xd63f0260, 0xd65f0300), native=native)
+                q = vm.scheduler
+                self.addCleanup(q.parallel.close)
+                vm.native_gate.begin_slice()
+                # Two runnable guests each send one notification. Three
+                # sleepers must reacquire the same currently held mutex.
+                waiters = list(q.ready)[1:]
+                mutex = DATA+64
+                q.mutex[mutex] = q.main.ident
+                for t in waiters:
+                    t.wait = ('cond', DATA, mutex, None)
+                    q.ready.remove(t)
+                symbol = 'pthread_cond_broadcast' if broadcast else 'pthread_cond_signal'
+                vm.uc.reg_write_batch([(X0, DATA), (X0+19, vm.stubs['_'+symbol]), (X0+24, RETURN)])
+                self.assertTrue(q.parallel.step(q, CODE+512, RETURN, 100_000))
+                stats = q.parallel.report()
+                self.assertEqual((stats['nativeTraps'], stats['committedEmptyNotifies'],
+                                  stats['committedQueuedNotifies']), (0, 0, 2))
+                self.assertEqual(vm.events[symbol], 2)
+                self.assertEqual(q.mutex[mutex], q.main.ident)
+                self.assertEqual(len(q.ready), 1)
+                self.assertEqual([t.wait[0] for t in waiters],
+                                 ['lock', 'lock', 'lock' if broadcast else 'cond'])
+                for t in waiters[:3 if broadcast else 2]:
+                    q.unlock(mutex)
+                    self.assertIs(q.ready.pop(), t)
+                    self.assertEqual(q.mutex[mutex], t.ident)
+                    self.assertEqual(t.resume_value, 0)
+                    q.current = t
+                q.unlock(mutex)
+                self.assertNotIn(mutex, q.mutex)
+
+    def test_condition_log_full_traps_before_unrecorded_notification(self):
+        # Both lanes run the same loop. At most 128 calls can commit before
+        # the parent delivers the journal. The next SVC must be intact.
+        code = (0xaa0003f5, 0xd2801036, 0xaa1503e0, 0xd63f0260,
+                0xf10006d6, 0x54ffffa1, 0xd65f0300)
+        vm = workers(2, code)
+        q = vm.scheduler
+        self.addCleanup(q.parallel.close)
+        sleeper = q.ready.pop()
+        sleeper.wait = ('cond', DATA, DATA+64, None)
+        stub = vm.stubs['_pthread_cond_signal']
+        vm.uc.reg_write_batch([(X0, DATA), (X0+19, stub), (X0+24, RETURN)])
+        self.assertTrue(q.parallel.step(q, CODE+512, RETURN, 100_000))
+        self.assertEqual(q.parallel.report()['committedQueuedNotifies'], 128)
+        self.assertEqual(vm.events['pthread_cond_signal'], 128)
+        self.assertEqual(q.parallel.report()['nativeTraps'], 2)
+        self.assertEqual(q.main.parallel_service, stub)
+        self.assertEqual(vm.uc.reg_read(X0), DATA)
+        self.assertEqual(q.ready[0].context.reg_read(X0), DATA)
+        self.assertEqual(q.ready[0].parallel_service, stub)
+        self.assertIs(q.ready[-1], sleeper)
+        self.assertEqual(q.mutex[DATA+64], sleeper.ident)
 
     def test_empty_notifications_never_swallow_wait_calls(self):
         code = (0xaa1e03f8, 0xd63f0260, 0xd65f0300)
@@ -1330,6 +1388,10 @@ class SharedTests(unittest.TestCase):
         address = 0x91000
         vm.uc.mem_map(address, 4096, 3)
         self.assertTrue(shared.prepare(vm, spec, 4))
+        other = workers(2, INC)
+        self.addCleanup(other.scheduler.parallel.close)
+        self.assertFalse(shared.prepare(other, spec, 2))
+        self.assertEqual(shared.last_rejection, 'identity')
         old = shared.generation
         for value in (3, 4):
             vm.uc.mem_unmap(address, 4096)

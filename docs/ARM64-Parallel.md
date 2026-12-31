@@ -407,13 +407,18 @@ and a group cooldown keep the ordinary parent quantum.
 
 ### Condition variables on shared workers
 
-The parked scheduler snapshots the addresses of all sleeping condition
-waiters before a group starts. A worker can finish a signal or broadcast
-only if its condition has no waiter. A wait stops before it can release the
-mutex or change the queue, so a new waiter cannot appear during the group.
-Any possible wake stays on the parent, including timeout handling and mutex
-reacquisition. `committedEmptyNotifies` counts only the empty notifications.
-Isolated execution receives no such snapshot.
+Before starting a group the scheduler freezes the addresses of sleeping
+condition waiters and marks every address with a timed waiter. A wait
+stops before releasing its mutex, so no new waiter can join the group.
+Signals and broadcasts for untimed waiters reserve an ordered slot in a
+128-entry log. A notification also arms the group's YIELD limit so a
+spinner cannot assume the sleeping thread is already running. Once all
+lanes have stopped the scheduler delivers those records in order through
+the usual wake and mutex reacquisition path, before any new wait.
+A full log, a timed waiter or an unsupported address keeps the original
+service. Isolated execution receives no snapshot. `committedEmptyNotifies`
+counts addresses with no waiters at entry. `committedQueuedNotifies`
+counts logged notifications, including broadcasts to the same queue.
 
 ### Bulk LibSystem transfers
 

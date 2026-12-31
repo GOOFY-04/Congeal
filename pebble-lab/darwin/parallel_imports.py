@@ -44,7 +44,7 @@ class ScalarImports:
         self.clock_calls = self.wall_calls = 0
         self.locks = set()
         self.notify = set()
-        self.notify_calls = self.dispose_calls = 0
+        self.notify_calls = self.queued_notifications = self.dispose_calls = 0
         self.dispose = set()
         self.unfair = set()
         self.lock_calls = self.rw_calls = self.unfair_calls = self.joined_readers = 0
@@ -63,7 +63,7 @@ class ScalarImports:
                 name = parent.vm.imports[self.base+8*index][1:]
                 if name in ('pthread_cond_signal', 'pthread_cond_broadcast') and name in parent.vm.extension.functions:
                     self.routes[index] = 1
-                    table[index] = Entry(None, 0, WORKER_NOTIFY, 0)
+                    table[index] = Entry(None, 0, WORKER_NOTIFY, int(name == 'pthread_cond_broadcast'))
                     self.entries[index] = name
                     self.notify.add(index)
                 elif name == '_Block_object_dispose' and self.allow_data and name not in parent.vm.extension.functions:
@@ -127,11 +127,33 @@ class ScalarImports:
 
     def waiting_conditions(self, scheduler):
         if self.notify:
-            # Freeze once per group. While workers run, any wait or a
-            # potentially effective notification stops before its SVC.
-            waiting = [t.wait[1] for t in scheduler.threads.values() if t.wait and t.wait[0] == 'cond']
-            if len(waiting) <= 128:
-                return (Q*(len(waiting)+1))(len(waiting), *waiting)
+            # Waiting always traps before unlocking. Membership and timeout
+            # flags therefore stay frozen while the shared CPUs execute.
+            waiting = {}
+            for t in scheduler.threads.values():
+                w = t.wait
+                if w and w[0] == 'cond':
+                    key = w[1]
+                    if key & 3 or not 0 < key < 1 << 64:
+                        return
+                    timed = len(w) > 3 and w[3] is not None
+                    waiting[key] = waiting.get(key, key) | int(timed)
+            n = len(waiting)
+            if not n:
+                return (Q*1)(0)
+            if n <= 128:
+                # Read-only keys, then an atomic tail and 128 ordered records.
+                return (Q*(n+130))(n, *waiting.values())
+
+    def deliver_notifications(self, scheduler, waiting):
+        if waiting is None or not waiting[0]:
+            return
+        tail = 1 + waiting[0]
+        n = waiting[tail]
+        for i in range(1, n+1):
+            word = waiting[tail+i]
+            scheduler._notify_condition(word & ~1, word & 1)
+        self.queued_notifications += n
 
     def worker(self, thread, scheduler, *, shared=False, waiting=None):
         if thread.pending_return and not shared:

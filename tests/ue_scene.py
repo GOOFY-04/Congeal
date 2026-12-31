@@ -119,6 +119,7 @@ def verify(opts, report):
         for key in ('largeOverlapSeconds', 'largeOverlapRounds', 'committedPoolImports', 'sharedBlocks',
                     'skippedSpinSlices', 'skippedShortStarts', 'selectedPastHead', 'nativeTraps',
                     'updatedBufferTables', 'committedHeapQueries', 'committedBulkCalls', 'committedEmptyNotifies',
+                    'committedQueuedNotifies',
                     'shortServiceTurns', 'committedBlockDisposals', 'skippedPartialSpins', 'committedResourceSends',
                     'deferredViewSyncs', 'committedReaderJoins', 'engineWidthNanoseconds',
                     'largeEngineWidthNanoseconds'):
