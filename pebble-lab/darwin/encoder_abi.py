@@ -1914,12 +1914,16 @@ class EncoderABI:
         if kind == PASS and value and op == 'setDefaultRasterSampleCount:':
             require(0 <= args[0] < 1 << 32, 'invalid default raster sample count')
             value['defaultRasterSampleCount'] = args[0]
+            if gate := getattr(self.vm, 'native_gate', None):
+                gate.capture_pass(p, op)
             return 0
         if kind == PASS and value and op in ('renderTargetWidth', 'renderTargetHeight', 'defaultRasterSampleCount'):
             return value.get(op, 0)
         if kind == PASS and value and op in ('setRenderTargetWidth:', 'setRenderTargetHeight:'):
             require(0 <= args[0] <= 8192, 'invalid render target extent')
             value[op[3].lower()+op[4:-1]] = args[0]
+            if gate := getattr(self.vm, 'native_gate', None):
+                gate.capture_pass(p, op)
             return 0
         if kind == PASS and value and op in ('setVisibilityResultBuffer:', 'visibilityResultBuffer'):
             old = value.get('visibilityResultBuffer', 0)
@@ -1930,10 +1934,14 @@ class EncoderABI:
                 if ptr:
                     self.vm.handle(ptr, 'MTLBuffer')
                     self.vm.ref(ptr, 1)
+                if gate := getattr(self.vm, 'native_gate', None):
+                    gate.invalidate_pass(p)
                 value['visibilityResultBuffer'] = ptr
                 self._pass_dependencies(p, value)
                 if old:
                     self.vm.ref(old, -1)
+            if gate := getattr(self.vm, 'native_gate', None):
+                gate.capture_pass(p, op)
             return 0
         if kind == PASS and value and op in ('copy', 'copyWithZone:'):
             return self._pass(self.vm.objc.alloc_instance(self.vm.objc.cls(PASS)), value)
@@ -1944,6 +1952,8 @@ class EncoderABI:
         if kind == PASS and value and op == 'setRenderTargetArrayLength:':
             require(0 <= args[0] < 1 << 32, 'invalid render target array length')
             value['renderTargetArrayLength'] = args[0]
+            if gate := getattr(self.vm, 'native_gate', None):
+                gate.capture_pass(p, op)
             return 0
         if kind == PASS and value and op in ('colorAttachments','depthAttachment','stencilAttachment') and op in value:
             if gate := getattr(self.vm, 'native_gate', None):

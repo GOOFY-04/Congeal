@@ -178,6 +178,7 @@ def verify(opts, report):
                     'deferredViewSyncs', 'committedReaderJoins', 'committedTextureLinks', 'engineWidthNanoseconds',
                     'largeEngineWidthNanoseconds', 'repeatedWaitBackoffs', 'preferredLongPeers',
                     'joinedServiceTurns', 'joinedWaitTurns', 'workerTextRegions',
+                    'wakeProbeTurns', 'wakeProbePeers', 'wakeProbeStops',
                     'sameEngineSlices', 'reassignedSlices', 'committedStorageQueries', 'repeatedUnlockBackoffs',
                     'privateWorkerCPUNanoseconds', 'sharedCloseNanoseconds', 'parallelRefreshViews',
                     'refreshOverlapNanoseconds', 'computeStops', 'computeSlices', 'computeLongSlices',

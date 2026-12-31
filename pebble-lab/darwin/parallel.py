@@ -237,6 +237,7 @@ class Parallel:
         self.cooldown = self.tiny_groups = self.avoided_groups = 0
         self.bypasses = self.spin_skips = self.busy_rounds = self.busy_ns = 0
         self.service_turns = self.partial_spins = 0
+        self.wake_turns = self.wake_peers = self.wake_compute = 0
         self.joined_turns = self.joined_waits = 0
         self.compute_stops = self.compute_slices = self.compute_long = self.compute_blocks = 0
         self.unpaired_compute = self.compute_services = self.spin_extensions = 0
@@ -302,6 +303,8 @@ class Parallel:
                     selectedPastHead=self.bypasses, skippedShortStarts=self.short_skips,
                     repeatedWaitBackoffs=self.wait_backoffs, repeatedUnlockBackoffs=self.unlock_backoffs,
                     preferredLongPeers=self.long_selections,
+                    wakeProbeTurns=self.wake_turns, wakeProbePeers=self.wake_peers,
+                    wakeProbeStops=self.wake_compute,
                     shortServiceTurns=self.service_turns, skippedPartialSpins=self.partial_spins,
                     joinedServiceTurns=self.joined_turns, joinedWaitTurns=self.joined_waits,
                     unpairedCompute=self.unpaired_compute, computeServices=self.compute_services,
@@ -459,7 +462,7 @@ class Parallel:
             # Several idle threads may receive work in one burst. A previous
             # YIELD exit does not describe the code after the queue wakes.
             # Observe the parent only. No spinner runs early on a worker.
-            if (peer.parallel_blocks >= 8192 or
+            if (peer.parallel_blocks >= 8192 or (peer.probe_after_wait and not peer.parallel_spin) or
                     (thread.spin_streak >= 2 and peer.spin_streak >= 2 and scheduler.clock.hints)):
                 target = 2
         return target
@@ -568,6 +571,7 @@ class Parallel:
             # import while another lane keeps the group busy. Run it
             # once on the parent before selecting this thread again.
             thread.parallel_blocks = result.blocks
+            thread.probe_after_wait = bool(result.yields)
             thread.parallel_spin = bool(result.yields and result.blocks < 256)
             thread.spin_streak = min(6, thread.spin_streak + 1) if thread.parallel_spin else 0
             if result.imports.trapped:
@@ -651,6 +655,13 @@ class Parallel:
         if mapped and t.parallel_spin and (not probe or t.spin_streak >= 2):
             self.spin_skips += 1
             return False
+        # Do not pay for a fresh group on the strength of work completed
+        # *before* a wait. Use this guest's ordinary FIFO turn to run the
+        # wake path, including locks and any fresh services, until it has
+        # either found more compute or stopped again.
+        if mapped and t.probe_after_wait and not t.compute_ready:
+            self.wake_turns += 1
+            return False
         # A service-heavy pair should not throttle unrelated CPU jobs. In
         # a graphics workload, sample two long-running contexts even during
         # backoff. Every serial turn refreshes the estimate in either direction.
@@ -692,6 +703,9 @@ class Parallel:
                 reason = 'peerBusy'
             elif nxt.resume_object or nxt.resume_build:
                 reason = 'peerResume'
+            elif mapped and nxt.probe_after_wait and not nxt.compute_ready:
+                self.wake_peers += 1
+                reason = 'peerBusy'
             elif mapped and t.compute_ready != nxt.compute_ready:
                 # Prefer confirmed work. Keep one long, ordinary continuation
                 # as a last resort before a confirmed slice runs alone. No

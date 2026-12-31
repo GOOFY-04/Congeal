@@ -318,9 +318,11 @@ class HostSends(ct.Structure):
 POOL_ROWS = 128
 PASS_KINDS = ('MTLRenderPassDescriptor', ATTACH_KINDS[0] + 'Array', *ATTACH_KINDS)
 PASS_GETTERS = ('colorAttachments', 'depthAttachment', 'stencilAttachment')
-ATTACHMENT_OPS = (*PASS_GETTERS, 'objectAtIndexedSubscript:', *ATTACH_OPS, 'loadAction', 'storeAction')
-PASS_NAMES = (PASS_GETTERS, ATTACHMENT_OPS[3:4], *(ATTACHMENT_OPS[4:],)*3)
-PASS_SLOTS, PASS_LOG = 512, 128
+PASS_DIMENSIONS = ('renderTargetWidth', 'renderTargetHeight', 'renderTargetArrayLength', 'defaultRasterSampleCount')
+PASS_SETTERS = tuple('set'+key[0].upper()+key[1:]+':' for key in PASS_DIMENSIONS) + ('setVisibilityResultBuffer:',)
+ATTACHMENT_OPS = (*PASS_GETTERS, 'objectAtIndexedSubscript:', *ATTACH_OPS, 'loadAction', 'storeAction', *PASS_SETTERS)
+PASS_NAMES = (PASS_GETTERS + PASS_SETTERS, ATTACHMENT_OPS[3:4], *(ATTACHMENT_OPS[4:15],)*3)
+PASS_SLOTS, PASS_LOG = 1024, 128
 
 
 class PassSlot(ct.Structure):
@@ -333,7 +335,7 @@ class PassTable(ct.Structure):
 
 class PassRun(ct.Structure):
     _fields_ = [('table', ct.POINTER(PassTable)), ('tokens', Q * PASS_LOG),
-                ('values', Q * PASS_LOG), ('used', U)]
+                ('values', Q * PASS_LOG), ('ops', ct.c_ubyte * PASS_LOG), ('used', U)]
 
 
 LOG_PASS, LOG_EMPTY_POOL = 0x400, 0x800
@@ -397,7 +399,7 @@ class NativeGate:
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
                 and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 808 and ct.sizeof(PoolRun) == 3264
-                and ct.sizeof(PassSlot) == 88 and ct.sizeof(PassRun) == 2064 and ct.sizeof(PassTable) == 45176
+                and ct.sizeof(PassSlot) == 88 and ct.sizeof(PassRun) == 2192 and ct.sizeof(PassTable) == 90272
                 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 32784
                 and ct.sizeof(ResourceMethods) == 120
                 and ct.sizeof(AttachmentRun) == 408 and ct.sizeof(TextureRun) == 208 and ct.sizeof(VertexRun) == 120
@@ -973,8 +975,8 @@ class NativeGate:
                 ptr = run.descriptor if code & 3 else run.command_class
                 name = COMMAND_OPS[code & 3]
             elif code & LOG_PASS:
-                token = run.passes.contents.tokens[code & ~LOG_PASS]
-                ptr, name = token & ~15, ATTACHMENT_OPS[token & 15]
+                passes, n = run.passes.contents, code & ~LOG_PASS
+                ptr, name = passes.tokens[n], ATTACHMENT_OPS[passes.ops[n]]
             elif code & LOG_RENDER:
                 ptr, name = run.render.contents.receiver, ENCODER_OPS[code & ~LOG_RENDER]
             else:
@@ -1526,7 +1528,7 @@ class NativeGate:
         elif type(data) is not dict:
             return False
         elif not kind:
-            fields = [data.get(key, 0) for key in PASS_GETTERS]
+            fields = [data.get(key, 0) for key in (*PASS_GETTERS, 'visibilityResultBuffer')]
         else:
             fields = [data.get(key, 0) for key in ('texture', 'resolveTexture', 'loadAction', 'storeAction')]
         if self.pass_table is None:
@@ -1553,14 +1555,15 @@ class NativeGate:
         self.state.inline_calls += count
         vm = self.vm
         vm.events['objc_msgSend'] += count
-        for token, value in zip(run.tokens[:count], run.values[:count]):
-            ptr, op = token & ~15, token & 15
+        for ptr, op, value in zip(run.tokens[:count], run.ops[:count], run.values[:count]):
             if worker and op >= 4:
                 self.pass_table.slots[(ptr >> 4) & (PASS_SLOTS-1)].lane = 0
             if 4 <= op <= 8:
                 vm.objects[ptr].data[ATTACH_FIELDS[op-4]] = value
             elif op in (11, 12):
                 vm.encoder.unchanged_textures += 1
+            elif 15 <= op < 19:
+                vm.objects[ptr].data[PASS_DIMENSIONS[op-15]] = value
             vm.events['msg.'+ATTACHMENT_OPS[op]] += 1
 
     def capture_attachment(self, receiver, op, child):
@@ -1724,7 +1727,6 @@ class NativeGate:
         elif self.binding_context:
             self._flush_bindings()
             self.pools.render = None
-            self.pools.outer = 0
         elif self.attachment_context:
             self._flush_attachments()
         elif self.texture.receiver:
@@ -1733,6 +1735,7 @@ class NativeGate:
             self._flush_vertex()
         if self.host.used:
             self._flush_host()
+        self.pools.outer = 0
 
     def _fallback(self, uc, number):
         self._drain_messages()
@@ -1801,6 +1804,12 @@ class NativeGate:
             state.result = result
             state.write_result = 1
         self.refresh()
+        # A host send may have flushed a partially built pool, removed
+        # an inner one, or added objects. Recheck the actual top *after*
+        # the service. A fallback, context switch or next send disarms it.
+        if (name == 'objc_msgSend' and self.state.pools and vm.pools
+                and not self.binding_context and not self.state.pending):
+            self.pools.outer = self.empty_pool(vm.pools)
         if time.monotonic() >= vm.extension.threads.slice_end:
             uc.emu_stop()
 

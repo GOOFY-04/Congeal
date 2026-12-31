@@ -138,11 +138,12 @@ _Static_assert(sizeof(HostSends) == 2896, "host sends ABI mismatch");
 enum { POOL_ROWS = 128, POOL_ALLOC = 1, POOL_INIT, POOL_RELEASE, POOL_PUSH, POOL_POP };
 // Checked render pass objects. A row contains only tokens and scalar
 // values. The parent is the sole publisher of links and of new identities.
-enum { PASS_SLOTS = 512, PASS_OPS = 15, PASS_LOG = 128 };
+enum { PASS_SLOTS = 1024, PASS_OPS = 20, PASS_LOG = 128 };
 enum { PASS_ROOT = 1, PASS_ARRAY, PASS_COLOR, PASS_DEPTH, PASS_STENCIL };
 enum { PASS_COLORS, PASS_Z, PASS_S, PASS_INDEX, PASS_LEVEL, PASS_SLICE,
        PASS_LOAD, PASS_STORE, PASS_CLEAR, PASS_TEXTURE, PASS_RESOLVE,
-       PASS_SET_TEXTURE, PASS_SET_RESOLVE, PASS_GET_LOAD, PASS_GET_STORE };
+       PASS_SET_TEXTURE, PASS_SET_RESOLVE, PASS_GET_LOAD, PASS_GET_STORE,
+       PASS_WIDTH, PASS_HEIGHT, PASS_LAYERS, PASS_SAMPLES, PASS_VISIBILITY };
 typedef struct {
     uint64_t token, kind, fields[8];
     volatile LONG64 lane;
@@ -154,9 +155,10 @@ typedef struct {
 typedef struct {
     PassTable *table;
     uint64_t tokens[PASS_LOG], values[PASS_LOG];
+    uint8_t ops[PASS_LOG];
     uint32_t used;
 } PassRun;
-_Static_assert(sizeof(PassSlot) == 88 && sizeof(PassRun) == 2064, "pass ABI mismatch");
+_Static_assert(sizeof(PassSlot) == 88 && sizeof(PassRun) == 2192, "pass ABI mismatch");
 
 enum { POOL_ORDER = POOL_ROWS * 3, LOG_PASS = 0x400, LOG_EMPTY_POOL = 0x800, LOG_RENDER = 0x1000, LOG_DESCRIPTOR = 0x2000, LOG_RESOURCE = 0x4000, LOG_HEAP = 0x8000 };
 typedef struct {
@@ -1244,13 +1246,30 @@ static int pass_send(Gate *gate, uint64_t *x, PoolRun *order)
         ++op;
     uint64_t result = 0, arg = x[2];
     if (slot->kind == PASS_ROOT) {
-        if (op > PASS_S || !(result = slot->fields[op]))
-            return 0;
+        if (op <= PASS_S) {
+            if (!(result = slot->fields[op]))
+                return 0;
+        } else {
+            // Width and height use the host's extent cap. Layer/sample
+            // counts fit in uint32_t. A visibility change needs real
+            // ownership updates and cannot be deferred to the join.
+            if (op < PASS_WIDTH || op >= PASS_OPS ||
+                (op <= PASS_HEIGHT && arg > 8192) ||
+                (op >= PASS_LAYERS && op < PASS_VISIBILITY && arg > UINT32_MAX) ||
+                (op == PASS_VISIBILITY && arg != slot->fields[3]))
+                return 0;
+            if (order) {
+                LONG64 lane = (LONG64)(uintptr_t)run;
+                LONG64 owner = InterlockedCompareExchange64(&slot->lane, lane, 0);
+                if (owner && owner != lane)
+                    return 0;
+            }
+        }
     } else if (slot->kind == PASS_ARRAY) {
         if (op != PASS_INDEX || arg >= 8 || !(result = slot->fields[arg]))
             return 0;
     } else {
-        if (op < PASS_LEVEL || op >= PASS_OPS ||
+        if (op < PASS_LEVEL || op > PASS_GET_STORE ||
             (op == PASS_CLEAR && slot->kind != PASS_STENCIL))
             return 0;
         // Only the host can change fields 0 and 1, including across
@@ -1274,7 +1293,8 @@ static int pass_send(Gate *gate, uint64_t *x, PoolRun *order)
             arg &= 255;
     }
     uint32_t n = run->used++;
-    run->tokens[n] = key | op;
+    run->tokens[n] = key;
+    run->ops[n] = (uint8_t)op;
     run->values[n] = arg;
     pool->order[pool->used++] = (uint16_t)(LOG_PASS | n);
     x[0] = result;

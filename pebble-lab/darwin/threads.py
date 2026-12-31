@@ -70,6 +70,7 @@ class Thread:
     parallel_service: int = 0
     parallel_blocks: int = -1
     parallel_spin: bool = False
+    probe_after_wait: bool = False
     spin_streak: int = 0
     compute_ready: bool = False
     spin_compute: bool = False
@@ -1026,6 +1027,11 @@ class Threads:
                             # about the length of the following guest work.
                             if not short or self.yielded or hints != self.hint_yields or blocks >= 512:
                                 t.parallel_blocks = blocks
+                            # A long slice can finish at a wait or spend its
+                            # final instructions in a YIELD loop. Its total
+                            # length does not predict the code after a wake.
+                            after_wait = t.probe_after_wait
+                            t.probe_after_wait = bool(self.yielded or hints != self.hint_yields)
                             was_spinning = t.parallel_spin
                             t.parallel_spin = (hints != self.hint_yields
                                                and blocks < 192 + 2 * self.clock.hint_budget)
@@ -1035,6 +1041,7 @@ class Threads:
                                 t.pair_probe = self.clock.state.period == 2048
                                 self.parallel.pair_stops += t.pair_probe
                                 t.spin_compute = was_spinning
+                                self.parallel.wake_compute += after_wait
                                 self.parallel.spin_compute_stops += was_spinning
                                 self.parallel.compute_stops += 1
                                 self.parallel.early_stops += self.clock.state.quiet_target == 1

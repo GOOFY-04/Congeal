@@ -1234,6 +1234,33 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(stats['computeServices'], 2)
         self.assertEqual(stats['replayedSlices'], 0)
 
+    def test_wake_continuation_needs_fresh_work_before_group_selection(self):
+        vm = workers(3, INC, 3, same=False)
+        q = vm.scheduler
+        p = q.parallel
+        self.addCleanup(p.close)
+        p.shared.mappings = ((0, 0, 0),)
+        a, b, c = q.ready
+        for t in (q.main, a, b, c):
+            t.parallel_blocks = 32000
+            t.probe_after_wait = True
+        vm.uc.reg_write(X0, DATA+4096)
+        self.assertFalse(p.step(q, CODE+512, RETURN, 100_000))
+        self.assertEqual(p.wake_turns, 1)
+        self.assertEqual(p.probe_compute(q, q.main, 100_000), 2)
+        q.main.probe_after_wait = False
+        self.assertFalse(p.step(q, CODE+512, RETURN, 100_000))
+        self.assertEqual(p.wake_peers, 3)
+        self.assertEqual(list(q.ready), [a, b, c])
+        self.assertFalse(any(t.parallel_done for t in q.ready))
+        a.compute_ready = q.main.compute_ready = True
+        a.probe_after_wait = False
+        self.assertTrue(p.step(q, CODE+512, RETURN, 100_000))
+        self.assertEqual(bytes(vm.uc.mem_read(DATA, 8)), struct.pack('<Q', 4))
+        self.assertEqual(bytes(vm.uc.mem_read(DATA+4096, 8)), struct.pack('<Q', 5))
+        self.assertEqual([t.parallel_done for t in q.ready], [True, False, False])
+        self.assertEqual(list(q.ready), [a, b, c])
+
     def test_spinners_run_together_only_when_others_can_progress(self):
         vm = workers(2, INC, 3, same=False)
         s = vm.scheduler
@@ -1748,6 +1775,57 @@ class SharedTests(unittest.TestCase):
         self.assertNotIn(child, vm.objects)
         self.assertNotEqual(vm.encoder.send(colors, 'objectAtIndexedSubscript:', (3,)), child)
         self.assertFalse(vm.native_gate.pass_table.slots[(colors >> 4) & (PASS_SLOTS-1)].token)
+
+    def test_worker_pass_extents_serialize_mutations_and_keep_attachment_ownership(self):
+        from encoder_abi import EncoderABI, PASS
+        from guest_arena import pool_fixture, call
+        from native_gate import PASS_SETTERS
+
+        vm = pool_fixture()
+        vm.encoder = EncoderABI(vm)
+        s = vm.extension.threads
+        sels = [vm.objc.sel(k) for k in PASS_SETTERS]
+        vm.objc._selector_names.update(zip(sels, PASS_SETTERS))
+        root = vm.encoder._pass(vm.obj(PASS))
+        data = vm.objects[root][1]
+        def send(i, value):
+            vm.uc.reg_write(X0+2, value)
+            self.assertEqual(call(vm, 'objc_msgSend', root, sels[i]), 0)
+
+        send(0, 960)
+        send(1, 540)
+        send(2, 7)
+        send(3, 4)
+        send(4, 0)
+        self.assertEqual(vm.native_gate.pass_calls, 4)
+        self.assertEqual([data[k] for k in ('renderTargetWidth', 'renderTargetHeight',
+                                            'renderTargetArrayLength', 'defaultRasterSampleCount')],
+                         [960, 540, 7, 4])
+        buf = vm.obj('MTLBuffer', {})
+        send(4, buf)
+        self.assertEqual(vm.objects[buf][2], 2)
+        send(4, buf)
+        self.assertEqual(vm.native_gate.pass_calls, 5)
+        send(4, 0)
+        self.assertEqual((vm.objects[buf][2], data['visibilityResultBuffer']), (1, 0))
+        self.assertEqual(vm.native_gate.pass_calls, 5)
+        self.assertEqual(list(vm.last_selectors)[-4:], [PASS_SETTERS[-1]]*4)
+
+        # Both lanes update the same pass width. The winner must stop
+        # before a following out-of-range height. Both SVCs stay intact.
+        vm.uc.reg_write_batch([(X0+19+i, v) for i, v in enumerate((
+            root, sels[0], sels[1], 123, 8193, RETURN, vm.stubs['_objc_msgSend']))])
+        words = (0xaa1303e0, 0xaa1403e1, 0xaa1603e2, 0xd63f0320,
+                 0xaa1303e0, 0xaa1503e1, 0xaa1703e2, 0xd63f0320, 0xd65f0300)
+        vm.uc.mem_write(CODE+512, struct.pack('<9I', *words))
+        s.parallel = Parallel(2, shared=True)
+        self.addCleanup(s.parallel.close)
+        peer = s.start(CODE+512, 0)
+        self.assertTrue(s.parallel.step(s, CODE+512, RETURN, 1_000_000))
+        self.assertEqual(sorted(cpu.reg_read(X0+2) for cpu in (peer.context, vm.uc)), [123, 8193])
+        self.assertEqual(s.parallel.report()['committedPassSends'], 1)
+        self.assertEqual((data['renderTargetWidth'], data['renderTargetHeight']), (123, 540))
+        self.assertEqual(vm.objects[root].pass_slot.lane, 0)
 
     def test_worker_keeps_metal_messages_in_pool_order(self):
         from guest_arena import pool_fixture, call, pools
