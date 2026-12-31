@@ -241,6 +241,8 @@ def counters(vm):
         batchedRenderStates=vm.native_gate.render_states if vm.native_gate else 0,
         batchedAttachmentCalls=vm.native_gate.attachment_calls if vm.native_gate else 0,
         batchedPassSends=vm.native_gate.pass_calls if vm.native_gate else 0,
+        batchedDirectDraws=vm.native_gate.direct_draws if vm.native_gate else 0,
+        batchedFloatStates=vm.native_gate.float_sends if vm.native_gate else 0,
         batchedRenderPoolSends=vm.native_gate.render_pool_sends if vm.native_gate else 0,
         batchedEmptyPoolCloses=vm.native_gate.parent_pool_closes if vm.native_gate else 0,
         batchedTextureQueries=vm.native_gate.texture_calls if vm.native_gate else 0,

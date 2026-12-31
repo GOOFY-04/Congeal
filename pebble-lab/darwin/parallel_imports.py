@@ -14,7 +14,7 @@ from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_X0 as X0
 
 from native_gate import (Entry, Gate, DrawRun, MATH, LDEXP, SINCOS, THREAD_IDENTITY,
                          Ownership, TLV, TSD, VECTOR, PATTERN16, BULK_MEMORY, P, Q, U, SERVICE, NIL_ARC, WORKER_OBJC, PoolRun, PassRun,
-                         MUTEX, RW_LOCK, UNFAIR,
+                         MUTEX, RW_LOCK, UNFAIR, PlacementRun,
                          CLOCK_KINDS, WALL_TIME, TIME_SPEC, TLV_SLOTS, TLVTable)
 
 # Distinct from the serial predicates. These operate on owner words with
@@ -51,7 +51,7 @@ class ScalarImports:
         self.texture_queries = self.render_sends = self.empty_pools = self.pass_sends = 0
         self.nil_calls = self.pool_calls = self.heap_calls = self.resource_calls = self.texture_links = self.storage_queries = 0
         self.allow_pools = bool(parent.state.pools)
-        self.descriptor_calls = self.descriptors = 0
+        self.descriptor_calls = self.descriptors = self.placement_calls = 0
         for index, entry in enumerate(parent.state.entries[:self.count]):
             if (entry.kind == NIL_ARC or (entry.kind == SERVICE and
                     (entry.reg == 1 or self.allow_pools and entry.reg in (2, 3)))):
@@ -272,11 +272,16 @@ class WorkerHook:
 class Dispatch:
     def __init__(self, spec, ident, pthread):
         self.spec = spec
-        self.pools = self.render = self.passes = None
+        self.pools = self.render = self.passes = self.placements = None
         self.entries = (Entry*spec.count).from_buffer_copy(spec.prototype)
         self.state = Gate(entries=self.entries, count=spec.count, gate=spec.base, enabled=1,
                           cosine=spec.cosine, thread=ident, pthread=pthread)
         self.failed = self.trapped = self.transfers = False
+
+    def allow_placements(self, budget):
+        if self.pools and self.state.heap and self.state.resources:
+            self.placements = PlacementRun(budget=ct.pointer(budget))
+            self.pools.placements = ct.pointer(self.placements)
 
     def attach(self, hook, local, worker):
         self.worker = worker
@@ -341,6 +346,8 @@ class Dispatch:
         pools = self.pools.messages + self.pools.functions + self.pools.sends if self.pools else 0
         if self.passes:
             pools += self.passes.used
+        if self.placements:
+            pools += self.placements.used
         if self.render:
             pools += self.render[0].message_count
         return (pools + state.heap_hits + state.resource_count + state.inline_math + state.identity_calls + state.tsd_calls + state.inline_tlv +
@@ -384,6 +391,9 @@ class Dispatch:
         if state.heap_hits:
             host.publish_heap_queries(state.heap_hits, ordered=ordered)
             self.spec.heap_calls += state.heap_hits
+        if self.placements and self.placements.used:
+            host.publish_placements(self.placements)
+            self.spec.placement_calls += self.placements.used
         if self.render and self.render[0].used:
             self.spec.render_sends += self.render[0].message_count
             host.publish_bindings(*self.render)

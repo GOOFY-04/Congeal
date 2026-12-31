@@ -1138,6 +1138,30 @@ class RenderBindings(unittest.TestCase):
         vm.objc._selector_names.update(dict(enumerate(RENDER_OFFSETS, 700)))
         return vm, state
 
+    def test_float_raster_states_and_direct_draws_share_checked_bindings(self):
+        from native_gate import FLOAT_OPS, DIRECT_DRAWS
+        from unicorn.arm64_const import UC_ARM64_REG_S0 as S0
+        vm, state = self.offsets()
+        ref, control = self.offsets(False)
+        calls = ((RASTER_PIPE, RPIPE), (716,), (717,), (718, 3, 5, 9),
+                 (719, 3, 7, 10, 2), (720, 4, 2, 15, 4, 18))
+        for host in (vm, ref):
+            host.objc._selector_names.update(dict(enumerate(FLOAT_OPS + DIRECT_DRAWS, 716)))
+            for i, bits in enumerate((0x3f100000, 0x80000000, 1, 0xc04ccccd)):
+                host.uc.reg_write(S0+i, bits)
+            invoke(host, calls, 4)
+        self.assertEqual(snapshot(vm, state), snapshot(ref, control))
+        self.assertEqual(state['draws'], control['draws'])
+        self.assertEqual(state['records'][-1].args[:4], [2, 15, 4, 18])
+        self.assertEqual(vm.native_gate.direct_draws, 9)
+        self.assertEqual(vm.native_gate.float_sends, 6)
+        for bad, reason in (((718, 2, 0, 3), 'topology'), ((719, 3, 0, 3, (1 << 64)-4), 'draw size'),
+                            ((720, 3, (1 << 64)-4, 5, 2, 0), 'draw size')):
+            n = len(state['records'])
+            with self.assertRaisesRegex(ValueError, reason):
+                invoke(vm, (calls[0], calls[1], bad))
+            self.assertEqual(len(state['records']), n+2)
+
     def test_pass_state_and_topology_stay_in_render_run(self):
         import struct
         from native_gate import PASS_OPS

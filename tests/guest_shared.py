@@ -1727,6 +1727,100 @@ class SharedTests(unittest.TestCase):
         self.assertFalse(gate.state.heap)
         self.assertFalse(spec.worker(peer, s, shared=True).state.heap)
 
+    def test_heap_reservations_share_limits_and_publish_after_join(self):
+        from guest_arena import pool_fixture, call
+        from metal_abi import MetalABI
+        from native_gate import HEAP_QUERY, PLACE_BUFFER
+        from unicorn.arm64_const import UC_ARM64_REG_PC as PC
+        import threading
+
+        for case in ('valid', 'address', 'properties', 'bytes', 'handles', 'unaligned', 'invalidate'):
+            with self.subTest(case=case):
+                vm = pool_fixture()
+                vm.abi.layout, vm.abi.ref_offsets, vm.trace = {}, {}, []
+                s, gate = vm.extension.threads, vm.native_gate
+                vm.metal = SimpleNamespace(checked=lambda p: p, destroy=lambda p: None)
+                metal = vm.metal_abi = MetalABI(vm)
+                device = vm.obj('MTLDevice', 12)
+                cpu = case == 'address'
+                mode = 0 if cpu else 2
+                opts = (mode << 4) | 512
+                page = metal.page_size
+                desc = dict(device=device, size=page*8, type=1, storageMode=mode, cpuCacheMode=0, ranges={})
+                heap = vm.obj('MTLHeap', desc)
+                metal.heaps[heap] = 23
+                gate.publish_storage(heap)
+                handles = []
+                def requirements(handle, n, options, out):
+                    out[:] = n, 128
+                    return 1
+                def allocate(handle, off, n):
+                    handles.append((threading.get_ident(), handle, off, n))
+                    return len(handles)+30
+                metal.lib = SimpleNamespace(rm_buffer_requirements=requirements, rm_heap_buffer=allocate)
+                q, place, contents = (vm.objc.sel(k) for k in (HEAP_QUERY, PLACE_BUFFER, 'contents'))
+                vm.objc._selector_names.update({q: HEAP_QUERY, place: PLACE_BUFFER, contents: 'contents'})
+                vm.uc.reg_write_batch([(X0+2, 128), (X0+3, opts), (X0+4, 0)])
+                call(vm, 'objc_msgSend', device, q)
+                seed = call(vm, 'objc_msgSend', heap, place)
+                self.assertEqual(gate.placement_selector, place)
+                if case == 'properties':
+                    selectors = []
+                    for name, expected in (('heap', heap), ('storageMode', mode), ('length', 128)):
+                        selector = vm.objc.sel(name)
+                        vm.objc._selector_names[selector] = name
+                        self.assertEqual(call(vm, 'objc_msgSend', seed, selector), expected)
+                        selectors.append(selector)
+                    vm.uc.reg_write_batch([(X0+12+i, x) for i, x in enumerate(selectors)])
+                vm.ref(seed, -1)
+                if case == 'bytes':
+                    metal.buffer_limit = page
+                if case == 'handles':
+                    metal.buffer_handle_limit = 1
+                if case == 'invalidate':
+                    gate.invalidate_host_sends()
+                # Both engines send newBuffer at the offset in X0.
+                # A shared buffer still traps at its first contents request.
+                words = [0xaa0003e4, 0xaa1303e0, 0xaa1403e1, 0xaa1503e2, 0xaa1603e3, 0xd63f0320]
+                if cpu:
+                    words.extend((0xaa1703e1, 0xd63f0320))
+                if case == 'properties':
+                    words.append(0xaa0003ef)  # preserve the new buffer
+                    for i in range(3):
+                        words.extend((0xaa0f03e0, 0xaa0c03e1 + (i << 16), 0xd63f0320, 0xaa0003e8+i))
+                    words.append(0xaa0f03e0)
+                words.append(0xd65f0300)
+                vm.uc.mem_write(CODE, struct.pack('<%dI' % len(words), *words))
+                vm.uc.reg_write_batch([(X0+19+i, x) for i, x in enumerate((
+                    heap, place, 128, opts, contents, RETURN, vm.stubs['_objc_msgSend']))])
+                vm.uc.reg_write(X0, page)
+                s.parallel = Parallel(2, shared=True)
+                self.addCleanup(s.parallel.close)
+                peer = s.start(CODE, page*2 + int(case == 'unaligned'))
+                self.assertTrue(s.parallel.step(s, CODE, RETURN, 1_000_000))
+                count = 0 if case == 'invalidate' else 2 if case in ('valid', 'address', 'properties') else 1
+                self.assertEqual(s.parallel.report()['committedHeapPlacements'], count)
+                self.assertEqual(vm.events['msg.'+PLACE_BUFFER], count + 1)
+                self.assertEqual(len(handles), count+1)
+                self.assertTrue(all(h[0] == threading.get_ident() for h in handles))
+                self.assertEqual(metal.buffer_bytes, page*count)
+                self.assertEqual(vm.objects[heap][2], 1+count)
+                self.assertEqual(len(desc['ranges']), count)
+                for ctx in (vm.uc, peer.context):
+                    p = ctx.reg_read(X0)
+                    if case == 'properties':
+                        self.assertEqual([ctx.reg_read(X0+i) for i in (8, 9, 10)], [heap, mode, 128])
+                        self.assertEqual(list(vm.last_selectors)[-4:], [PLACE_BUFFER, 'heap', 'storageMode', 'length'])
+                    if p == heap or cpu:
+                        self.assertEqual(ctx.reg_read(PC), vm.stubs['_objc_msgSend'])
+                        self.assertEqual(ctx.reg_read(X0+1), contents if cpu else place)
+                    if p != heap:
+                        self.assertEqual(vm.sizes[p], 32)
+                        self.assertEqual(vm.handle(p, 'MTLBuffer')['length'], 128)
+                        self.assertEqual(metal.buffers[p]['address'], 0)
+                        vm.ref(p, -1)
+                self.assertFalse(desc['ranges'] or metal.buffers or metal.buffer_bytes)
+
     def test_render_pass_workers_claim_attachments_and_invalidate_replacements(self):
         from encoder_abi import EncoderABI, PASS
         from guest_arena import pool_fixture, call
@@ -2019,6 +2113,46 @@ class SharedTests(unittest.TestCase):
         tail = [ops[0]] + [ops[1], ops[0]]*4 + [ops[2], ops[3]]
         self.assertEqual(list(vm.last_selectors)[-len(tail):], tail)
         self.assertEqual(gate.host.used, 0)
+
+    def test_parallel_blend_constants_use_the_owning_cpu_registers(self):
+        from guest_arena import pool_fixture, call
+        from encoder_abi import EncoderABI, ENC, CMD
+        from native_gate import FLOAT_OPS
+        from unicorn.arm64_const import UC_ARM64_REG_S0 as S0
+        vm = pool_fixture()
+        vm.encoder = enc = EncoderABI(vm)
+        gate, q = vm.native_gate, vm.extension.threads
+        name = FLOAT_OPS[1]
+        op = vm.objc.sel(name)
+        vm.objc._selector_names[op] = name
+        items = []
+        for _ in range(2):
+            state = dict(device=1, pipeline=0, status=0, retainedReferences=0, data=[], records=[],
+                         draws=[], buffers={}, textures={}, samplers={}, uniforms={})
+            cmd = vm.obj(CMD, state)
+            receiver = state['encoder'] = vm.obj(ENC, cmd)
+            enc.active[cmd], enc.borrowed[cmd] = set(), {}
+            self.assertEqual(call(vm, 'objc_msgSend', receiver, op), 0)
+            items.append((q.main.render_target, state))
+        # fmov s0, w0. Each context starts with different bits in w0.
+        # Keep the receivers in x19 and x20 and choose one using cbnz.
+        words = (0x1e270000, 0x35000060, 0xaa1303e0, 0x14000002, 0xaa1403e0,
+                 0xaa1503e1, 0xd63f02c0, 0xd65f0300)
+        vm.uc.mem_write(CODE, struct.pack('<8I', *words))
+        (left, a), (right, b) = items
+        vm.uc.reg_write_batch([(X0, 0), (X0+19, left[0]), (X0+20, right[0]), (X0+21, op),
+                               (X0+22, vm.stubs['_objc_msgSend']), (X0+24, RETURN), (S0+3, 0x3f000000)])
+        q.main.render_target = left
+        peer = q.start(CODE, 0x3f800000)
+        peer.render_target = right
+        b['_bindingOwner'] = peer.ident
+        q.parallel = p = Parallel(2, shared=True)
+        self.addCleanup(p.close)
+        self.assertTrue(p.step(q, CODE, RETURN, 1_000_000))
+        self.assertEqual((p.report()['committedRenderSends'], p.report()['nativeTraps']), (2, 0))
+        self.assertEqual(gate.float_sends, 2)
+        self.assertEqual(a['records'][-1].floats[:4], [0., 0., 0., .5])
+        self.assertEqual(b['records'][-1].floats[:4], [1., 0., 0., .5])
 
     def test_borrowed_render_workers_isolate_slots_and_publish_bytes_after_join(self):
         from guest_arena import pool_fixture, call

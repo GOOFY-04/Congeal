@@ -63,7 +63,8 @@ enum {
     VERTEX_BYTES, FRAGMENT_BYTES, INDEXED_DRAW,
     VERTEX_OFFSET, FRAGMENT_OFFSET, INDEXED_ARGS, VISIBILITY, VIEWPORT, SCISSOR,
     VERTEX_BUFFERS, FRAGMENT_BUFFERS,
-    VERTEX_TEXTURES, FRAGMENT_TEXTURES, VERTEX_SAMPLERS, FRAGMENT_SAMPLERS, OPS
+    VERTEX_TEXTURES, FRAGMENT_TEXTURES, VERTEX_SAMPLERS, FRAGMENT_SAMPLERS,
+    DEPTH_BIAS, BLEND_COLOR, DIRECT, DIRECT_INSTANCED, DIRECT_BASE, OPS
 };
 // Fixed-width scalar part of RMRecord. No pointer-valued field is ever
 // populated here. The host resolves handles after draining pending holds.
@@ -87,6 +88,8 @@ typedef struct {
     // write the shared slots or resolve a resource to a backend handle.
     const Owner *sources;
     uint64_t visibility;
+    int (*read)(void *, int, void *);
+    int s0;
 } BindingRun;
 
 // Only immutable selector identities and host-checked attachment tokens.
@@ -160,7 +163,24 @@ typedef struct {
 } PassRun;
 _Static_assert(sizeof(PassSlot) == 88 && sizeof(PassRun) == 2192, "pass ABI mismatch");
 
-enum { POOL_ORDER = POOL_ROWS * 3, LOG_PASS = 0x400, LOG_EMPTY_POOL = 0x800, LOG_RENDER = 0x1000, LOG_DESCRIPTOR = 0x2000, LOG_RESOURCE = 0x4000, LOG_HEAP = 0x8000 };
+// Only host-known, explicitly positioned buffers may reserve an object
+// on a shared lane. Drivers and address-space edits stay on the parent.
+enum { PLACEMENTS = 16 };
+typedef struct {
+    uint64_t selector, maximum, page;
+    volatile LONG64 bytes, handles;
+} PlacementBudget;
+typedef struct {
+    uint64_t token, heap, length, options, offset;
+} Placement;
+typedef struct {
+    PlacementBudget *budget;
+    uint64_t used;
+    Placement rows[PLACEMENTS];
+} PlacementRun;
+_Static_assert(sizeof(PlacementRun) == 656 && sizeof(PlacementBudget) == 40, "placement ABI mismatch");
+
+enum { POOL_ORDER = POOL_ROWS * 3, LOG_PLACEMENT = 0x200, LOG_PASS = 0x400, LOG_EMPTY_POOL = 0x800, LOG_RENDER = 0x1000, LOG_DESCRIPTOR = 0x2000, LOG_RESOURCE = 0x4000, LOG_HEAP = 0x8000 };
 typedef struct {
     uint64_t receiver, alloc, init, release, messages, functions;
     uint32_t count, active;
@@ -177,8 +197,9 @@ typedef struct {
     BindingRun *render;
     uint64_t outer, closed;
     PassRun *passes;
+    PlacementRun *placements;
 } PoolRun;
-_Static_assert(sizeof(PoolRun) == 3264, "autorelease pool ABI mismatch");
+_Static_assert(sizeof(PoolRun) == 3272, "autorelease pool ABI mismatch");
 
 // Learned selector identities are scoped to a concrete host resource kind.
 // Workers may inspect stable tags and atomically change live counts only.
@@ -197,9 +218,9 @@ _Static_assert(sizeof(ResourceMethods) == 120, "resource methods ABI mismatch");
 typedef struct { uint64_t length, options, size, alignment; } HeapRow;
 typedef struct {
     uint64_t receiver, selector;
-    HeapRow rows[1024];
+    HeapRow rows[4096];
 } HeapQueries;
-_Static_assert(sizeof(HeapQueries) == 32784, "heap queries ABI mismatch");
+_Static_assert(sizeof(HeapQueries) == 131088, "heap queries ABI mismatch");
 
 typedef struct {
     int (*read)(void *, int, void *);
@@ -254,7 +275,7 @@ typedef struct {
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
 _Static_assert(OPS <= 55, "binding code overlaps ownership-only kinds");
-_Static_assert(sizeof(BindingRun) == 85432, "binding run ABI mismatch");
+_Static_assert(sizeof(BindingRun) == 85488, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 1310816, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 408, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
@@ -568,6 +589,18 @@ static void binding_record(BindingRecord *r, unsigned op, uint64_t a, uint64_t b
     if (op == COMPUTE_BYTES || op == VERTEX_BYTES || op == FRAGMENT_BYTES) {
         r->slot = (uint32_t)c;
         r->length = b;  // The data pointer is fixed up after the copy
+    } else if (op == DEPTH_BIAS || op == BLEND_COLOR) {
+        // Preserve the raw single-precision bits until publication. The
+        // translated CPU's FP environment must not round or flush them.
+        r->op = op == DEPTH_BIAS ? 44 : 50;
+        memcpy(r->floats, grid, op == DEPTH_BIAS ? 12 : 16);
+    } else if (op >= DIRECT && op <= DIRECT_BASE) {
+        r->op = 37;
+        r->slot = (uint32_t)a;
+        r->args[0] = b;
+        r->args[1] = c;
+        r->args[2] = grid[0];
+        r->args[3] = grid[1];
     } else if (op == VISIBILITY) {
         r->slot = (uint32_t)a;
         r->args[0] = a ? b : 0;
@@ -685,7 +718,7 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         (access && op < VERTEX_BYTES && op != GROUPS && op != THREADS &&
          op != INDIRECT && op != BARRIER && op != COMPUTE_BYTES))
         return 0;
-    if (op >= VERTEX_BUFFERS)
+    if (op >= VERTEX_BUFFERS && op <= FRAGMENT_SAMPLERS)
         return append_range(uc, gate, args, op, access);
     uint64_t grid[6], a = args[2], b = args[3], c = args[4];
     const Owner *buf, *binding = NULL, *second = NULL;
@@ -718,9 +751,32 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         if (b >= SLOTS)
             return 0;
         break;
+    case DEPTH_BIAS:
+    case BLEND_COLOR: {
+        if (!uc || !run->read || !run->s0)
+            return 0;
+        uint32_t bits[4] = {0};
+        for (int i = 0; i < (op == DEPTH_BIAS ? 3 : 4); ++i)
+            if (run->read(uc, run->s0 + i, &bits[i]))
+                return 0;
+        memcpy(grid, bits, sizeof(bits));
+        break;
+    }
+    case DIRECT:
+    case DIRECT_INSTANCED:
+    case DIRECT_BASE:
+        if (access || a > 4 || (run->pipeline != 1 && run->pipeline != (a + 1) / 2 + 2) ||
+            b > (1u << 24) || c > (1u << 24) - b ||
+            (op != DIRECT && args[5] > (1u << 20)))
+            return 0;
+        grid[0] = op == DIRECT ? 1 : args[5];
+        grid[1] = op == DIRECT_BASE ? args[6] : 0;
+        break;
     case VISIBILITY:
-        // The pass already holds this buffer. A missing target can make
-        // the disabled mode a no-op, so leave it to the original service.
+        // Disabling visibility with no target is a message but emits no
+        // GPU record. An unverified worker target remains a hard miss.
+        if (!run->visibility && !a)
+            break;
         buf = known(gate, run->visibility, BUFFER);
         if (!buf || a > 2 || (a && ((b & 7) || buf->length < 8 || b > buf->length - 8)))
             return 0;
@@ -865,6 +921,8 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     run->codes[run->used] = (uint8_t)op;
     run->tokens[run->used] = binding ? binding->token : 0;
     binding_record(run->records + run->used, op, a, b, c, grid);
+    if (op == VISIBILITY && !run->visibility)
+        run->records[run->used].op = 0;
     ++run->used;
     if (access) {
         if (run->render || op == COMPUTE_BYTES)
@@ -1400,7 +1458,30 @@ static int resource_send(Gate *gate, uint64_t *x, PoolRun *order)
             x[0] = 0;
         return 1;
     }
+    // A just-reserved object has no published owner slot yet. Only
+    // the allocating lane can observe these immutable fields. Use the
+    // same frozen selectors and ordered resource log as for live buffers.
+    PlacementRun *reserved = order ? order->placements : NULL;
+    if (reserved && (op == RES_HEAP || op == RES_STORAGE || op == RES_LENGTH)) {
+        for (unsigned i = (unsigned)reserved->used; i; --i) {
+            const Placement *row = &reserved->rows[i-1];
+            if (key == row->token) {
+                x[0] = op == RES_HEAP ? row->heap :
+                       op == RES_STORAGE ? (row->options >> 4) & 15 : row->length;
+                gate->resource_sends[gate->resource_count++] = key | op;
+                return 1;
+            }
+        }
+    }
     return 0;
+}
+
+static const HeapRow *requirements(const HeapQueries *h, uint64_t n, uint64_t options)
+{
+    // Page- and 64 KiB-aligned sizes used to compete for the same rows.
+    uint64_t mix = (n ^ (options << 32)) * UINT64_C(0x9e3779b97f4a7c15);
+    const HeapRow *row = &h->rows[mix >> 52];
+    return row->alignment && row->length == n && row->options == options ? row : NULL;
 }
 
 static int heap_query(Gate *gate, uint64_t *x, PoolRun *order)
@@ -1412,12 +1493,68 @@ static int heap_query(Gate *gate, uint64_t *x, PoolRun *order)
         (!order && (gate->resource_count || (gate->pools && gate->pools->count))))
         return 0;
     const uint64_t n = x[2], options = x[3];
-    const HeapRow *row = &h->rows[(n ^ (n >> 6) ^ (n >> 12) ^ (n >> 18) ^ options) & 1023];
-    if (!row->alignment || n != row->length || options != row->options)
+    const HeapRow *row = requirements(h, n, options);
+    if (!row)
         return 0;
     x[0] = row->size;
     x[1] = row->alignment;
     ++gate->heap_hits;
+    return 1;
+}
+
+// Reserve only the checked 32-byte guest identity. Unknown identities
+// (including a sibling's new token) cannot be dereferenced by a service
+// until after the whole group joins. The first contents request still
+// leaves its SVC intact. No driver pointer ever reaches a worker.
+static int reserve_placement(Gate *gate, PoolRun *order, uint64_t *x)
+{
+    PlacementRun *run = order->placements;
+    if (!run || run->used >= PLACEMENTS || !gate->heap || !gate->resources ||
+        !x[0] || (x[0] & 15) || !x[1] || x[1] != run->budget->selector ||
+        gate->pending || gate->draws->limit || order->limit < 32)
+        return 0;
+    PlacementBudget *b = run->budget;
+    const uint64_t n = x[2], opts = x[3], off = x[4];
+    if (!n || n > b->maximum || (opts & ~UINT64_C(0x331)) || (opts >> 8) > 2 ||
+        n > (uint64_t)INT64_MAX - b->page)
+        return 0;
+    const HeapRow *req = requirements(gate->heap, n, opts);
+    if (!req || req->size < n || (req->alignment & (req->alignment - 1)) ||
+        (off & (req->alignment - 1)))
+        return 0;
+    const Owner *heap = NULL;
+    for (unsigned i = 0; i < ARC_PROBES; i++) {
+        const Owner *s = gate->resources->slots + (((x[0] >> 4) + i) & (ARC_SLOTS - 1));
+        if (s->token == x[0]) {
+            heap = s;
+            break;
+        }
+    }
+    if (!heap || heap->binding_kind != HEAP_KIND || heap->device != gate->heap->receiver ||
+        heap->length != (opts & 255) + 1 || off > heap->storage_info ||
+        req->size > heap->storage_info - off)
+        return 0;
+    // The byte/handle limits belong to this group. A failed cursor CAS
+    // gives both credits back before falling through to the original SVC.
+    uint64_t prior = (uint64_t)InterlockedCompareExchange64(order->cursor, 0, 0);
+    uint64_t token = (prior + 15) & ~UINT64_C(15);
+    if (token < prior || token > order->end || order->end - token < 32)
+        return 0;
+    LONG64 size = (LONG64)((n + b->page - 1) & ~(b->page - 1));
+    if (InterlockedDecrement64(&b->handles) < 0) {
+        InterlockedIncrement64(&b->handles);
+        return 0;
+    }
+    if (InterlockedExchangeAdd64(&b->bytes, -size) < size ||
+        (uint64_t)InterlockedCompareExchange64(order->cursor, (LONG64)(token + 32),
+                                               (LONG64)prior) != prior) {
+        InterlockedExchangeAdd64(&b->bytes, size);
+        InterlockedIncrement64(&b->handles);
+        return 0;
+    }
+    run->rows[run->used] = (Placement){token, x[0], n, opts, off};
+    order->order[order->used++] = (uint16_t)(LOG_PLACEMENT | run->used++);
+    x[0] = token;
     return 1;
 }
 
@@ -1575,6 +1712,8 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
             // Reserve space before changing a reference count or a register.
             if (order && order->used >= POOL_ORDER)
                 return 0;
+            if (worker && reserve_placement(gate, worker, x))
+                return 1;
             if (pass_send(gate, x, worker))
                 return 1;
             if (resource_send(gate, x, order)) {

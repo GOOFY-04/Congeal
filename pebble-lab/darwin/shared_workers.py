@@ -656,10 +656,15 @@ class SharedWorkers:
         requests = [None] * len(group)
         waiting = spec.waiting_conditions(scheduler)
         byrefs = spec.byref_snapshot(scheduler.vm)
+        # Submission-wait groups may still have GPU work in flight.
+        # Ordinary groups share a single, bounded reservation budget.
+        budget = scheduler.vm.native_gate.placement_budget() if not base and spec.allow_pools else None
         for (thread, _), (ctx, pc, resume), lane in zip(group, jobs, slots, strict=True):
             view = self.views[lane+base]
             limits = (thread.stack, thread.stack+thread.size) if bounds else None
             dispatch = spec.worker(thread, scheduler, shared=True, waiting=waiting)
+            if budget is not None:
+                dispatch.allow_placements(budget)
             if waiting is not None and waiting[0]:
                 dispatch.state.wake_group = ct.addressof(self.group_end)
             if byrefs is not None:

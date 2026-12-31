@@ -761,7 +761,7 @@ class MetalABI:
             self.vm.handle(heap,'MTLHeap')['ranges'].pop(ptr)
             self.vm.ref(heap,-1)
 
-    def _place(self,heap,desc,op,args):
+    def _place(self,heap,desc,op,args,*,reserved=0):
         vm=self.vm
         dev=desc['device']
         texture=op.startswith('newTexture')
@@ -803,16 +803,18 @@ class MetalABI:
         if off+size>desc['size']:return 0
         loc=(self.heaps[heap],off)
         ptr=(self._texture(dev,args[0],placement=loc) if texture else
-             self._buffer(dev,*args[:2],placement=loc))
+             self._buffer(dev,*args[:2],placement=loc,reserved=reserved))
         vm.objects[ptr][1].update(heap=heap,heapOffset=off,allocatedSize=size)
         desc['ranges'][ptr]=(off,off+size)
         self.placements[ptr]=vm.ref(heap,1)
         if not texture and type(self) is MetalABI and (gate := getattr(vm, 'native_gate', None)):
             gate.publish_storage(ptr, heap)
+            if placement and not reserved and not gate.placement_selector:
+                gate.capture_placement(heap)
         _worker_change(self, ptr)
         return ptr
 
-    def _buffer(self, device, length, options, source=0, placement=None):
+    def _buffer(self, device, length, options, source=0, placement=None, *, reserved=0):
         """Use device-local backing and separate staging for managed buffers."""
         # Hazard tracking is independent of storage and CPU cache policy.
         # Untracked buffers still benefit from conservative Vulkan barriers.
@@ -842,8 +844,21 @@ class MetalABI:
                 # Copy in bounded chunks. The source is always a guest VA.
                 dst = vm.metal.checked(self.lib.rm_contents(staging or handle))
                 _upload_bytes(vm.uc, source, dst, length)
-            ptr = vm.obj('MTLBuffer', dict(length=length, storageMode=storage,
-                         resourceOptions=options, cpuCacheMode=options & 15, hazardTrackingMode=hazard, device=device))
+            info = dict(length=length, storageMode=storage, resourceOptions=options,
+                        cpuCacheMode=options & 15, hazardTrackingMode=hazard, device=device)
+            if reserved:
+                # The worker only advanced the arena cursor. Materialize
+                # the same 32-byte identity that Darwin.obj would allocate.
+                arena = vm.native_gate.arena.state
+                require(placement and not source and not reserved & 15 and
+                        arena.base <= reserved <= arena.top - 32 and
+                        reserved not in vm.objects and reserved not in vm.sizes,
+                        'bad worker buffer reservation')
+                ptr = reserved
+                vm.sizes[ptr] = 32
+                vm.objects[ptr] = vm.native_gate.object(ptr, 'MTLBuffer', info)
+            else:
+                ptr = vm.obj('MTLBuffer', info)
             self.devices[ptr] = vm.ref(device, 1)
             entry = dict(handle=handle, size=size, address=0)
             if staging:

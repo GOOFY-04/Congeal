@@ -185,12 +185,12 @@ def verify(opts, report):
                     'computeBlocks', 'spinComputeStops', 'spinComputeSlices', 'spinComputeLongSlices',
                     'spinComputeBlocks', 'pairedProbeStops', 'pairedProbeSlices', 'pairedProbeLongSlices',
                     'pairedProbeBlocks', 'commandDescriptorSends', 'committedTextureQueries',
-                    'committedRenderSends', 'committedPassSends', 'committedEmptyPools'):
+                    'committedHeapPlacements', 'committedRenderSends', 'committedPassSends', 'committedEmptyPools'):
             if key in s:  # Also accept archived reports from older engines.
                 summary['parallel'][key] = s[key]
         for key in ('guestBlockVisits', 'hostThreadNanoseconds', 'waitNanoseconds', 'reusedPlacementRequirements',
                     'unchangedAttachmentTextures', 'batchedPassSends', 'deferredVertexDefaults', 'interleavedResourceQueries',
-                    'batchedEmptyPoolCloses', 'batchedRenderPoolSends',
+                    'batchedEmptyPoolCloses', 'batchedRenderPoolSends', 'batchedDirectDraws', 'batchedFloatStates',
                     'metalBuilds', 'submissionWorkers'):
             if key in p:
                 summary[key] = p[key]

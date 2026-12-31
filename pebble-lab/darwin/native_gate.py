@@ -107,11 +107,14 @@ INDIRECT_INDEXED = ('drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffs
 RENDER_OFFSETS = ('setVertexBufferOffset:atIndex:', 'setFragmentBufferOffset:atIndex:')
 RENDER_BUFFER_SLOTS = RENDER_OPS[:2] + RENDER_OFFSETS
 PASS_OPS = ('setVisibilityResultMode:offset:', 'setViewport:', 'setScissorRect:')
+FLOAT_OPS = ('setDepthBias:slopeScale:clamp:', 'setBlendColorRed:green:blue:alpha:')
+DIRECT_DRAWS = tuple('drawPrimitives:vertexStart:vertexCount:'+suffix
+                     for suffix in ('', 'instanceCount:', 'instanceCount:baseInstance:'))
 RANGE_OPS = tuple('set' + stage + suffix
                   for suffix in ('Buffers:offsets:withRange:', 'Textures:withRange:', 'SamplerStates:withRange:')
                   for stage in ('Vertex', 'Fragment'))
 ENCODER_OPS = (COMPUTE_OPS + RENDER_OPS + RASTER_OPS + PAYLOAD_OPS +
-               RENDER_OFFSETS + (INDIRECT_INDEXED,) + PASS_OPS + RANGE_OPS)
+               RENDER_OFFSETS + (INDIRECT_INDEXED,) + PASS_OPS + RANGE_OPS + FLOAT_OPS + DIRECT_DRAWS)
 ENCODER_EVENTS = tuple('msg.'+name for name in ENCODER_OPS)
 RECENT_MESSAGES = tuple('msg '+name+' ' for name in ENCODER_OPS)
 ENCODER_INDEX = {name: i for i, name in enumerate(ENCODER_OPS)}
@@ -137,7 +140,8 @@ def _render_layout(codes):
     indexed = events['msg.'+INDEXED_DRAW]
     inline_bytes = sum(events['msg.'+op] for op in PAYLOAD_OPS[:2])
     ranges = sum(events['msg.'+op] for op in RANGE_OPS)
-    return selectors, events, indexed, inline_bytes, ranges
+    direct = sum(events['msg.'+op] for op in DIRECT_DRAWS)
+    return selectors, events, indexed, inline_bytes, ranges, direct
 
 
 class BindingRun(ct.Structure):
@@ -148,7 +152,7 @@ class BindingRun(ct.Structure):
                 ('device', Q), ('pending_count', Q), ('pending', Q * MAX_BINDINGS),
                 ('records', ct.c_ubyte * (184 * MAX_BINDINGS)),
                 ('message_count', U), ('byte_count', U), ('messages', ct.c_ubyte * MAX_BINDINGS),
-                ('payload', Q * (16 * MAX_BINDINGS)), ('sources', P), ('visibility', Q)]
+                ('payload', Q * (16 * MAX_BINDINGS)), ('sources', P), ('visibility', Q), ('read', P), ('s0', I)]
 
 
 ARC_SLOTS = 16384
@@ -338,11 +342,19 @@ class PassRun(ct.Structure):
                 ('values', Q * PASS_LOG), ('ops', ct.c_ubyte * PASS_LOG), ('used', U)]
 
 
-LOG_PASS, LOG_EMPTY_POOL = 0x400, 0x800
+LOG_PLACEMENT, LOG_PASS, LOG_EMPTY_POOL = 0x200, 0x400, 0x800
 LOG_RENDER, LOG_DESCRIPTOR, LOG_RESOURCE, LOG_HEAP = 0x1000, 0x2000, 0x4000, 0x8000
 COMMAND_CLASS = 'MTLCommandBufferDescriptor'
 COMMAND_OPS = ('alloc', 'init', 'setRetainedReferences:', 'setErrorOptions:')
 POOL_ALLOC, POOL_INIT, POOL_RELEASE, POOL_PUSH, POOL_POP = range(1, 6)
+
+
+class PlacementBudget(ct.Structure):
+    _fields_ = [('selector', Q), ('maximum', Q), ('page', Q), ('bytes', Q), ('handles', Q)]
+
+
+class PlacementRun(ct.Structure):
+    _fields_ = [('budget', ct.POINTER(PlacementBudget)), ('used', Q), ('rows', (Q*5)*16)]
 
 
 class PoolRun(ct.Structure):
@@ -354,10 +366,11 @@ class PoolRun(ct.Structure):
                  ('command_class', Q), ('command_ops', Q*4), ('descriptor', Q),
                  ('retained', Q), ('errors', Q), ('initialized', U), ('sends', U),
                  ('render', ct.POINTER(BindingRun)), ('outer', Q), ('closed', Q),
-                 ('passes', ct.POINTER(PassRun))]
+                 ('passes', ct.POINTER(PassRun)), ('placements', ct.POINTER(PlacementRun))]
 
 
 HEAP_QUERY = 'heapBufferSizeAndAlignWithLength:options:'
+PLACE_BUFFER = 'newBufferWithLength:options:offset:'
 
 
 class ResourceMethods(ct.Structure):
@@ -365,10 +378,11 @@ class ResourceMethods(ct.Structure):
 
 
 class HeapQueries(ct.Structure):
-    _fields_ = [('receiver', Q), ('selector', Q), ('rows', (Q*4)*1024)]
+    _fields_ = [('receiver', Q), ('selector', Q), ('rows', (Q*4)*4096)]
 
     def row(self, length, options):
-        return self.rows[(length ^ (length >> 6) ^ (length >> 12) ^ (length >> 18) ^ options) & 1023]
+        mix = (length ^ (options << 32)) * 0x9e3779b97f4a7c15
+        return self.rows[(mix >> 52) & 4095]
 
 
 class Gate(ct.Structure):
@@ -398,12 +412,13 @@ class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 808 and ct.sizeof(PoolRun) == 3264
+                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 808 and ct.sizeof(PoolRun) == 3272
+                and ct.sizeof(PlacementBudget) == 40 and ct.sizeof(PlacementRun) == 656
                 and ct.sizeof(PassSlot) == 88 and ct.sizeof(PassRun) == 2192 and ct.sizeof(PassTable) == 90272
-                and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 32784
+                and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 131088
                 and ct.sizeof(ResourceMethods) == 120
                 and ct.sizeof(AttachmentRun) == 408 and ct.sizeof(TextureRun) == 208 and ct.sizeof(VertexRun) == 120
-                and ct.sizeof(BindingRun) == 85432,
+                and ct.sizeof(BindingRun) == 85488,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
@@ -419,7 +434,8 @@ class NativeGate:
         self._return_cell = None
         self.draw_context = self.message_index = None
         self.draws = DrawRun()
-        self.bindings = BindingRun()
+        self.bindings = BindingRun(read=ct.cast(uclib.uc_reg_read, P), s0=S0)
+        self.direct_draws = self.float_sends = 0
         self.attachment = AttachmentRun()
         self.attachment_calls = 0
         self.attachment_context = None
@@ -564,6 +580,7 @@ class NativeGate:
         self.pool_owners = {}
         self.command_template = None
         self.heap_queries = None
+        self.placement_selector = 0
         self.heap_hits = self.bulk_calls = self.resource_calls = self.texture_links = self.storage_queries = 0
         self.interleaved_queries = 0
         self.resource_methods = None
@@ -647,6 +664,7 @@ class NativeGate:
         self.command_template = None
         self.host.selectors[:] = (0,) * len(HOST_OPS)
         self.forget_device()
+        self.placement_selector = 0
         self.state.resources = self.resource_methods = None
         self.pools.receiver = self.pools.alloc = self.pools.init = self.pools.release = 0
         self.host.receiver = self.host.guard = 0
@@ -682,6 +700,11 @@ class NativeGate:
             size = obj.data.get('size')
             if type(size) is int and 0 < size < 1 << 64:
                 obj.slot.storage_info = size
+                if obj.data.get('type') == 1 and obj.data.get('storageMode') in (0, 2):
+                    # Only explicitly placed heaps have a stable offset.
+                    # Zero denotes an unpublished or automatic heap.
+                    obj.slot.device = obj.data['device']
+                    obj.slot.length = 1 + (obj.data['storageMode'] << 4) + obj.data['cpuCacheMode']
         elif obj.kind == 'MTLBuffer' and not heap & 15 and obj.data.get('heap', 0) == heap:
             mode = obj.data.get('storageMode')
             if type(mode) is int and 0 <= mode <= 2:
@@ -772,6 +795,47 @@ class NativeGate:
             self.heap_queries = h = HeapQueries(ptr, a[1])
             self.state.heap = ct.pointer(h)
         h.row(length, options)[:] = length, options, size, alignment
+
+    def capture_placement(self, heap):
+        vm, a = self.vm, self.state.args
+        if (self.placement_selector or self.message_index is None or not self.state.pools
+                or a[0] != heap or not a[1] or vm.pending_graphics or vm.callbacks.deallocators
+                or not vm.objc.registered or heap in vm.objc.records or heap in vm.swift
+                or vm.objc._selector_names.get(a[1]) != PLACE_BUFFER
+                or not self._builtin_methods('MTLHeap', (PLACE_BUFFER,))):
+            return
+        obj = vm.objects.get(heap)
+        if type(obj) is NativeResource and obj.slot is not None and obj.slot.length:
+            self.placement_selector = a[1]
+            if self.resource_methods is None:
+                self.resource_methods = ResourceMethods(self.ownership.slots)
+                self.state.resources = ct.pointer(self.resource_methods)
+
+    def placement_budget(self):
+        if (not self.placement_selector or self.heap_queries is None or not self.state.pools
+                or self.vm.pending_graphics or self.vm.callbacks.deallocators):
+            return
+        from metal_abi import MetalABI
+        m = self.vm.metal_abi
+        if type(m) is not MetalABI or m.vm is not self.vm:
+            return
+        page, handles = m.page_size, m.buffer_handle_limit - len(m.buffers)
+        available = m.buffer_limit - m.buffer_bytes
+        if (0 < page <= 65536 and not page & (page-1) and page <= available < 1 << 63
+                and 0 < handles < 1 << 63 and 0 < m.max_buffer <= 1 << 40):
+            return PlacementBudget(self.placement_selector, m.max_buffer, page, available, handles)
+
+    def publish_placements(self, run):
+        vm = self.vm
+        for i in range(run.used):
+            token, heap, n, options, offset = run.rows[i]
+            desc = vm.handle(heap, 'MTLHeap')
+            ptr = vm.metal_abi._place(heap, desc, PLACE_BUFFER, (n, options, offset), reserved=token)
+            require(ptr == token, 'inconsistent worker heap placement')
+        vm.events['objc_msgSend'] += run.used
+        vm.events['msg.'+PLACE_BUFFER] += run.used
+        self.objc_calls += run.used
+        self.state.inline_calls += run.used
 
     def placement_requirements(self, device, length, options):
         # Exactly the result returned to this guest. A shared result is
@@ -974,6 +1038,8 @@ class NativeGate:
             elif code & LOG_DESCRIPTOR:
                 ptr = run.descriptor if code & 3 else run.command_class
                 name = COMMAND_OPS[code & 3]
+            elif code & LOG_PLACEMENT:
+                ptr, name = run.placements.contents.rows[code & ~LOG_PLACEMENT][1], PLACE_BUFFER
             elif code & LOG_PASS:
                 passes, n = run.passes.contents, code & ~LOG_PASS
                 ptr, name = passes.tokens[n], ATTACHMENT_OPS[passes.ops[n]]
@@ -1220,9 +1286,9 @@ class NativeGate:
             return
         visibility = state.get('visibilityBuffer', 0)
         if visibility and (visibility not in borrowed or borrowed[visibility] is not vm.objects.get(visibility)):
-            visibility = 0
+            visibility = (1 << 64) - 1  # Never treat a stale target as nil.
         run = BindingRun(receiver=receiver, epoch=epoch, index=index, device=state['device'], render=1,
-                         visibility=visibility,
+                         visibility=visibility, read=self.bindings.read, s0=S0,
                          limit=min(MAX_BINDINGS, 65536-len(state['records'])),
                          sources=ct.addressof(self.ownership.slots))
         ct.memmove(run.selectors, self.bindings.selectors, ct.sizeof(run.selectors))
@@ -1276,7 +1342,7 @@ class NativeGate:
             payload = (ct.c_ubyte * size).from_buffer_copy(run.payload)
             state['data'].append(payload)
         if run.render:
-            selectors, events, indexed, inline_bytes, ranges = _render_layout(codes)
+            selectors, events, indexed, inline_bytes, ranges, direct = _render_layout(codes)
             # Range messages expand to scalar rows but remain one event.
             row_ops = bytes(run.codes)[:count]
             row_selectors = selectors if row_ops == codes else _binding_layout(row_ops)[0]
@@ -1286,7 +1352,9 @@ class NativeGate:
             self.range_calls += ranges
             self.range_records += count - sends + ranges
             indirect = events['msg.'+INDIRECT_INDEXED]
-            self.render_bindings += sends - states - indexed - indirect
+            self.render_bindings += sends - states - indexed - indirect - direct
+            self.direct_draws += direct
+            self.float_sends += events['msg.'+FLOAT_OPS[0]] + events['msg.'+FLOAT_OPS[1]]
             self.render_calls += indirect
             self.render_states += states
         else:

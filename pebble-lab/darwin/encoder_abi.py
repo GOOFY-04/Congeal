@@ -90,6 +90,7 @@ RASTER_SCALARS = frozenset((
     'setTriangleFillMode:', 'setCullMode:', 'setFrontFacingWinding:', 'setDepthClipMode:',
     'setStencilReferenceValue:', 'setStencilFrontReferenceValue:backReferenceValue:',
     'setVisibilityResultMode:offset:', 'setViewport:', 'setScissorRect:',
+    'setDepthBias:slopeScale:clamp:', 'setBlendColorRed:green:blue:alpha:',
 ))
 
 
@@ -1022,6 +1023,15 @@ class EncoderABI:
                 states += 1
             elif op in RASTER_SCALARS:
                 states += 1
+                if record.op == 0:  # Disabled visibility without a target.
+                    continue
+                if record.op in (44, 50):
+                    n = 3 if record.op == 44 else 4
+                    packed = ct.string_at(ct.addressof(record.floats), 4*n)
+                    record.floats[:n] = struct.unpack(f'<{n}f', packed)
+            elif record.op == 37:
+                pipeline = vm.objects[state['pipeline']][1]
+                self._record_draw(state, pipeline, False, record.slot, *record.args[:3])
             else:
                 stage, kind = EXTRA_STAGES[op]
                 state.setdefault('extraStages', {})[stage, kind, record.slot] = (ptr, record.args[0])
@@ -1054,6 +1064,8 @@ class EncoderABI:
             ptr = state.get('visibilityBuffer', 0)
             if not ptr:
                 require(not mode, 'visibility result buffer required')
+                if (gate := getattr(vm, 'native_gate', None)) and gate.message_index is not None:
+                    gate.capture_encoder(cmd, state, op, render=True)
                 return 0
             if mode:
                 require(0 <= offset <= vm.handle(ptr, 'MTLBuffer')['length']-8 and offset % 8 == 0,
@@ -1295,7 +1307,7 @@ class EncoderABI:
                 gate.capture_encoder(cmd, state, op, ptr, slot, render=True)
             elif op in BINDINGS or op in EXTRA_STAGES or op in RASTER_RESOURCES:
                 gate.capture_encoder(cmd, state, op, args[0], render=True)
-            elif op in RASTER_SCALARS or op in BYTES:
+            elif op in RASTER_SCALARS or op in BYTES or op.startswith('drawPrimitives:vertexStart:'):
                 gate.capture_encoder(cmd, state, op, render=True)
             elif op == INDEXED + 'instanceCount:baseVertex:baseInstance:':
                 gate.capture_encoder(cmd, state, op, args[3], render=True)
