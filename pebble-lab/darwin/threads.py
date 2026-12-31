@@ -10,6 +10,7 @@ import ctypes
 import struct
 import time
 import clocks
+from lock_owners import LockOwners
 from guest_regions import intersecting
 from image import require
 from unicorn.arm64_const import (
@@ -308,6 +309,16 @@ class Threads:
         self.pause('nslock', ptr, state)
         return 0
 
+    def _assign_mutex(self, p, thread):
+        # Both handoff and condition reacquisition run with all CPUs stopped.
+        # A native unlock cannot wake another waiter. Keep the tag private
+        # until the last waiter owns the lock and the recursion depth is zero.
+        if (isinstance(self.mutex, LockOwners) and p > 0 and not self.mutex_depth.get(p)
+                and not any(t.wait == ('lock', p) for t in self.threads.values())):
+            self.mutex.assign_uncontested(p, thread.ident)
+        else:
+            self.mutex[p] = thread.ident
+
     def unlock(self, p):
         require(self.mutex.get(p) == self.current.ident, 'mutex not owned by caller')
         if self.mutex_depth.get(p, 0):
@@ -316,8 +327,8 @@ class Threads:
         del self.mutex[p]
         for t in self.threads.values():
             if t.wait == ('lock', p):
-                self.mutex[p] = t.ident
                 t.wait = ()
+                self._assign_mutex(p, t)
                 self.ready.append(t)
                 if t is self.main and self._interactive():
                     self.main_handoff = True
@@ -331,8 +342,8 @@ class Threads:
         if mutex in self.mutex:
             waiter.wait = ('lock', mutex)
         else:
-            self.mutex[mutex] = waiter.ident
             waiter.wait = ()
+            self._assign_mutex(mutex, waiter)
             self.ready.append(waiter)
 
     def _join(self, worker, out):

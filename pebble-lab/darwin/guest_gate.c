@@ -757,7 +757,7 @@ static int arena_move(Gate *gate, Entry *entry, uint64_t *x, void *uc, Transfer 
 
 // A slot contains a checked address and an owner, or zero for unlocked.
 // LockOwners handles the same slots on every Python access. Only an
-// uncontended release installs a slot. A waiter always invalidates it.
+// uncontended release or last-waiter handoff can publish an owner slot.
 enum { LOCK_SLOTS = 4096 };
 static int simple_lock(Gate *gate, Entry *entry, uint64_t *x, void *uc, Transfer access)
 {

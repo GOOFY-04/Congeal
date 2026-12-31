@@ -501,6 +501,27 @@ class SharedTests(unittest.TestCase):
                     if lock != 'mutex_lock':
                         self.assertEqual(q.call('pthread_rwlock_destroy', DATA, 0, 0, 0), 0)
 
+    def test_shared_unlock_after_handoff_and_condition_reacquire(self):
+        # Preserve LR, get the thread ID, select its mutex and unlock.
+        vm = workers(2, (0xaa1e03f8, 0xd63f0280, 0x8b003260, 0xd63f02a0, 0xd65f0300), same=False)
+        q = vm.scheduler
+        vm.native_gate.begin_slice()
+        q.ready.clear()
+        q.threads[2].wait = ('lock', DATA)
+        q.mutex[DATA] = 1
+        q.unlock(DATA)
+        second = q.threads[3]
+        second.wait = ('cond', 11, DATA+4096)
+        q._wake_condition(second, 0)
+        vm.uc.reg_write_batch([(X0+19, DATA-8192), (X0+20, vm.stubs['_pthread_self']),
+                               (X0+21, vm.stubs['_pthread_mutex_unlock'])])
+        values, _, stats = join(vm)
+        self.assertEqual(values, [0, 0])
+        self.assertFalse(q.mutex)
+        self.assertEqual(stats['committedMutexCalls'], 2)
+        self.assertEqual(stats['nativeTraps'], 0)
+        self.assertEqual(vm.events['pthread_mutex_unlock'], 2)
+
     def test_shared_lock_contention_and_hash_collisions(self):
         from lock_owners import LockOwners, RWSlots
 

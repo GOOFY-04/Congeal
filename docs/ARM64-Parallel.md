@@ -52,6 +52,10 @@ interlocked compare-exchange changes only its 64-bit owner word.
 Missing tags, hash collisions, recursive acquisitions, multiple readers,
 other owners and waiters go through the original service instruction.
 The guest can block there without blocking a Windows pool thread.
+After a handoff or condition variable wakeup, the parked scheduler can
+publish the new mutex owner if the recursion depth is zero and no other
+lock waiter remains. A collision with a live owner keeps the new mutex
+in the scheduler. A later contender removes the tag before it can queue.
 Speculative snapshots cannot update lock words. Foundation locks remain
 serial. With the lock-word extension, a shared CPU can reserve a published
 unfair-lock owner and atomically change its aligned guest word. A mismatch

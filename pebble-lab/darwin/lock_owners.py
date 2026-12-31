@@ -5,7 +5,7 @@ import ctypes as ct
 # Keep in sync with LOCK_SLOTS. The scheduler parks all workers before
 # changing tags or checking the Python maps. Only the matching owner
 # word can change atomically within a shared-memory round.
-# A cache slot is only installed after a checked release. Every slow access
+# A tag is installed on a checked release or exclusive handoff. Every slow access
 # takes the address out of the cache *before* managing contention, handoffs,
 # recursion, destruction or a condition variable. A collision can cost a hit
 # but must never lose a live owner.
@@ -47,6 +47,14 @@ class LockOwners(MutableMapping):
         del self.slow[p]
         if 0 < p < 1 << 64 and not self.slots[i+1]:
             self.slots[i] = p
+
+    def assign_uncontested(self, p, owner):
+        """Transfer a free mutex to its only runnable owner while all lanes are parked."""
+        i = self.index(p)
+        if 0 < p < 1 << 64 and not p & 3 and not self.slots[i+1] and p not in self.slow:
+            self.slots[i], self.slots[i+1] = p, owner
+        else:
+            self[p] = owner
 
     def _active(self):
         return (self.slots[i] for i in range(0, len(self.slots), 2) if self.slots[i+1])

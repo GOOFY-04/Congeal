@@ -1045,7 +1045,7 @@ class NativeGate:
 
     def _bind_locks(self, threads):
         # The original mapping remains in charge of every cold or contested
-        # address. Publish only after a checked init or final release.
+        # address. Publish only after a checked init, release or handoff.
         from lock_owners import LockOwners, RWSlots
         from threads import Threads
         from audio_abi import AudioABI

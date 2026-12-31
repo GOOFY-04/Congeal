@@ -875,9 +875,10 @@ class SchedulerTests(unittest.TestCase):
             self.assertFalse(two.wait)
             self.assertIs(scheduler.ready.pop(), two)
             self.assertEqual(invoke(two, 'unlock'), 0)
-            self.assertEqual(gate.state.lock_calls, 3 * active)
+            handoff = int(prefix.startswith('pthread'))
+            self.assertEqual(gate.state.lock_calls, (3 + handoff) * active)
             self.assertEqual(invoke(two, 'lock'), 0)
-            self.assertEqual(gate.state.lock_calls, 4 * active)
+            self.assertEqual(gate.state.lock_calls, (4 + handoff) * active)
             self.assertEqual(invoke(two, 'unlock'), 0)
             self.assertEqual(vm.uc.mem_read(LEFT, 12), struct.pack('<III', 0x11111111, 0, 0x77777777))
             self.assertEqual(gate.math_calls, 0)
@@ -1905,6 +1906,33 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(RIGHT,8))[0], 13)
             self.assertEqual(vm.scheduler.call('pthread_join', 2, 0, 0, 0), 3)
             self.assertEqual(vm.scheduler.call('pthread_join', 1, 0, 0, 0), 11)
+
+    def test_only_final_waiter_can_unlock_without_scheduler(self):
+        from lock_owners import LockOwners
+        vm = SchedulerGuest(native=True, resources=True)
+        q = vm.scheduler
+        vm.heap_size = 4096
+        vm.native_gate.begin_slice()
+        owners = q.mutex
+        i = LockOwners.index(LEFT)
+        one = q.main
+        two = q.threads[2] = Thread(2, 0, 0, 0, wait=('cond', 99, LEFT))
+        three = q.threads[3] = Thread(3, 0, 0, 0, wait=('lock', LEFT))
+        owners[LEFT] = one.ident
+        q._wake_condition(two, 60)
+        self.assertEqual(two.wait, ('lock', LEFT))
+        q.unlock(LEFT)
+        self.assertEqual(two.resume_value, 60)
+        self.assertEqual(owners.slots[i:i+2], [0, 0])
+        self.assertEqual(owners.slow[LEFT], two.ident)
+        self.assertEqual(three.wait, ('lock', LEFT))
+        q.current = two
+        q.unlock(LEFT)
+        self.assertEqual(list(q.ready), [two, three])
+        self.assertEqual(owners.slots[i:i+2], [LEFT, three.ident])
+        # A slow access promotes that live owner before another wait.
+        self.assertEqual(owners[LEFT], three.ident)
+        self.assertEqual(owners.slots[i:i+2], [0, 0])
 
     def test_timed_wait_relocks_mutex(self):
         for timed, native in ((False, False), (True, False), (True, True)):
