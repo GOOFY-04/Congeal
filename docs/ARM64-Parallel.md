@@ -1214,6 +1214,13 @@ selectors, weak slots and nested autorelease pools.
 ### Shared mapping refresh and short pattern writes
 
 Workers merge the two sorted address lists when refreshing guest mappings.
+When the parent exposes, retires or places a Metal resource it records the
+changed handle in a host-only journal. A complete sequence since the last
+successful refresh allows the scheduler to recheck just those identities.
+It still checks all live heap intervals, including unmapped textures, all
+host ranges and current GPU activity. A gap, ownership change or more than
+4,096 edits forces full validation. `updatedBufferTables` counts successful
+incremental checks. `reusedBufferTables` counts unchanged revisions.
 The scheduler continues to validate every borrowed buffer. It never maps
 guard pages into the workers. Use `tests/guest_dispatch.py` with
 `--cases sync-64 sync-768 sync-1536` to time a single changed region.

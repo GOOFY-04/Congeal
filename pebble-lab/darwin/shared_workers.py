@@ -5,9 +5,12 @@ while register contexts execute. Services, mapping changes, Objective-C,
 Metal and wait queues stay on the parent. Shared CPUs may transition
 published pthread owner words atomically. A worker never owns RAM.
 """
+from array import array
 from concurrent.futures import ThreadPoolExecutor, wait
 import ctypes as ct
 from dataclasses import dataclass
+from itertools import chain
+from operator import itemgetter
 import time
 
 import unicorn as u
@@ -52,56 +55,70 @@ def buffers_idle(vm, metal):
             getattr(encoder, 'readback_executor', None) is None)
 
 
-def buffer_views(vm):
-    """Return a sorted, host-only identity table or reject the entire view."""
+def _buffer_index(vm, previous=None, edits=None):
+    """Validate storage identities, every visible heap and all host ranges."""
     metal = getattr(vm, 'metal_abi', None)
+    rows, owners = ({}, {}) if previous is None else (previous[0].copy(), previous[1].copy())
     if not metal:
-        return ()
-    rows, heaps = [], {}
+        return (), ({}, {})
     placements = getattr(metal, 'placements', {})
-    for ptr, entry in metal.buffers.items():
-        if not entry.get('address'):
+    targets = metal.buffers if previous is None else set(edits)
+    for ptr in targets:
+        entry = metal.buffers.get(ptr)
+        owners.pop(ptr, None)
+        if not entry or not entry.get('address'):
+            rows.pop(ptr, None)
             continue
         row = entry.get('_worker_mapping')
         if (not row or row[:2] != (entry['address'], entry['size']) or
                 not entry.get('handle') or
                 entry.get('_worker_storage') != (entry['handle'], entry.get('staging')) or
                 entry.get('localSharedDevice') or entry.get('borrowed')):
-            return None
+            return None, None
         owner = placements.get(ptr)
         record = entry.get('_worker_heap')
         if owner is not None or record is not None:
             if not owner or not record or entry.get('staging') or owner not in metal.heaps:
-                return None
-            if owner not in heaps:
-                desc = vm.handle(owner, 'MTLHeap')
-                if desc.get('storageMode') != 0:
-                    return None
-                # A heap can have aliases even when only one of them has
-                # called contents. Validate every live resource interval.
-                end = 0
-                for lo, hi in sorted(desc['ranges'].values()):
-                    if lo < end or hi <= lo or hi > desc['size']:
-                        return None
-                    end = hi
-                heaps[owner] = desc['ranges']
-            span = heaps[owner].get(ptr)
+                return None, None
+            span = vm.handle(owner, 'MTLHeap')['ranges'].get(ptr)
             if (not span or span[0] % metal.page_size or row[1] % metal.page_size or
                     span[1]-span[0] < row[1] or record != (owner, metal.heaps[owner], span)):
-                return None
-        rows.append(row)
+                return None, None
+            owners[ptr] = owner
+        rows[ptr] = row
     if not rows:
-        return ()
+        return (), (rows, owners)
     if len(rows) > 4096 or not buffers_idle(vm, metal):
-        return None
-    # Heap aliasing and duplicate host ranges would break the one-to-one
-    # backing assumption. Adjacent suballocations are permitted.
+        return None, None
+    for owner in set(owners.values()):
+        desc = vm.handle(owner, 'MTLHeap')
+        if desc.get('storageMode') != 0:
+            return None, None
+        # A new placement can alias a previous view even when the new
+        # texture or buffer has never exposed its own CPU address.
+        end = 0
+        for lo, hi in sorted(desc['ranges'].values()):
+            if lo < end or hi <= lo or hi > desc['size']:
+                return None, None
+            end = hi
     end = 0
-    for _, length, host in sorted(rows, key=lambda row: row[2]):
+    for _, length, host in sorted(rows.values(), key=itemgetter(2)):
         if host < end or not length or not host or host & 15 or host+length >= 1 << 64:
-            return None
+            return None, None
         end = host+length
-    return tuple(sorted(rows))
+    return tuple(sorted(rows.values())), (rows, owners)
+
+
+def buffer_views(vm):
+    """Validate a complete view without consulting the worker cache."""
+    return _buffer_index(vm)[0]
+
+
+def _pack(mappings):
+    if mappings:
+        # ctypes keeps the writable array alive for native sync.
+        words = array('Q', chain.from_iterable(mappings))
+        return (ct.c_uint64*len(words)).from_buffer(words)
 
 
 @dataclass
@@ -258,8 +275,8 @@ class SharedWorkers:
         self.sparse_rounds = self.sparse_touches = self.data_rounds = 0
         self.jit_key = None
         self.jit_rounds = self.jit_retires = self.jit_checks = 0
-        self.heap_rounds = self.heap_peak = self.heap_views = self.table_hits = 0
-        self.table_key = self.table = None
+        self.heap_rounds = self.heap_peak = self.heap_views = self.table_hits = self.table_updates = 0
+        self.table_key = self.table = self.index = self.edits = None
         self.buffer_rounds = self.buffer_slices = self.buffer_peak = 0
         self.arc_slices = 0
         self.rebuilds = self.refreshes = self.rounds = self.slices = self.yields = self.fallbacks = 0
@@ -282,7 +299,7 @@ class SharedWorkers:
             view.close()
         self.views.clear()
         self.generation = self.jit_key = None
-        self.table_key = self.table = None
+        self.table_key = self.table = self.index = self.edits = None
 
     def report(self):
         return dict(sharedRounds=self.rounds, sharedSlices=self.slices, pendingArcSlices=self.arc_slices,
@@ -290,7 +307,7 @@ class SharedWorkers:
                     dispatchDataRounds=self.data_rounds,
                     jitRounds=self.jit_rounds, jitRetirements=self.jit_retires, jitChecks=self.jit_checks,
                     mappedHeapRounds=self.heap_rounds, peakHeapMappings=self.heap_peak,
-                    reusedBufferTables=self.table_hits,
+                    reusedBufferTables=self.table_hits, updatedBufferTables=self.table_updates,
                     mappedRounds=self.buffer_rounds, mappedSlices=self.buffer_slices,
                     peakSharedMappings=self.buffer_peak, nativeRounds=self.pool.rounds if self.pool else 0,
                     nativeTraps=self.pool.traps if self.pool else 0,
@@ -374,16 +391,20 @@ class SharedWorkers:
         if reuse:
             if self.mappings and not buffers_idle(vm, metal):
                 return self._reject('busyBuffers')
-            mappings, buffers = self.mappings, self.table
+            mappings, buffers, index = self.mappings, self.table, self.index
             self.table_hits += 1
         else:
-            mappings = buffer_views(vm)
+            # Consume only an unbroken sequence from this exact MetalABI
+            # instance. Never mutate a published index on a rejected refresh.
+            incremental = (self.edits is not None and self.table_key is not None and
+                           self.table_key[0] is metal and self.edits is metal._worker_edits and
+                           epoch == self.table_key[1] + len(self.edits))
+            mappings, index = _buffer_index(vm, self.index if incremental else None, self.edits)
             if mappings is None:
                 return self._reject('bufferViews' if buffers_idle(vm, metal) else 'busyBuffers')
             if self.generation == generation and self.mappings != mappings:
                 return self._reject('changedMappings')
-            buffers = ((ct.c_uint64*(len(mappings)*3))(*(n for row in mappings for n in row))
-                       if mappings else None)
+            buffers = self.table if self.table_key and mappings == self.mappings else _pack(mappings)
         if self.generation == generation:
             if self.mappings != mappings or (self.views and self.views[0].parent is not parent):
                 return self._reject('identity')
@@ -422,9 +443,12 @@ class SharedWorkers:
             # Publish the cache key only after a full successful refresh.
             self.table_key = (metal, epoch) if epoch is not None else None
             self.table = buffers
-            self.heap_views = (sum('_worker_heap' in b and bool(b.get('address'))
-                                   for b in metal.buffers.values())
-                               if mappings and getattr(metal, 'placements', None) else 0)
+            self.index = index
+            self.heap_views = len(index[1])
+            self.table_updates += int(not reuse and incremental)
+            self.edits = None
+            if epoch is not None and hasattr(metal, '_worker_edits'):
+                metal._worker_edits = self.edits = []
         return True
 
     def run(self, scheduler, spec, group, jobs, stop, micros):

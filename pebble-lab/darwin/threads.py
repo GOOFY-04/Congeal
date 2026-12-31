@@ -1038,28 +1038,31 @@ class Threads:
                 require(now < deadline, 'guest execution timeout')
                 sleeps = []
                 for item in self.threads.values():
-                    if item.wait[:1] == ('shared_event',):
+                    if not item.wait:
+                        continue
+                    kind = item.wait[0]
+                    if kind == 'shared_event':
                         remaining_ns = item.wait[3] - clocks.uptime_ns()
                         if remaining_ns <= 0:
                             self._event_done(item, False)
                         else:
                             sleeps.append(now + remaining_ns / 1e9)
-                    if item.wait[:1] == ('semaphore',) and item.wait[2] is not None:
+                    elif kind == 'semaphore' and item.wait[2] is not None:
                         remaining_ns = item.wait[2] - clocks.uptime_ns()
                         if remaining_ns <= 0:
                             self._semaphore_done(item, 49)
                         else:
                             sleeps.append(now + remaining_ns / 1e9)
-                    if item.wait[:1] == ('cond',) and len(item.wait) == 4 and item.wait[3] is not None:
+                    elif kind == 'cond' and len(item.wait) == 4 and item.wait[3] is not None:
                         if now >= item.wait[3]:
                             self._wake_condition(item, 60)  # Darwin ETIMEDOUT
                         else:
                             sleeps.append(item.wait[3])
-                    if item.wait[:1] == ('stream',):
+                    elif kind == 'stream':
                         expiry = self.vm.extension.loopback.resume(item, now)
                         if expiry is not None:
                             sleeps.append(expiry)
-                    if item.wait[:1] == ('poll',):
+                    elif kind == 'poll':
                         _, address, count, expiry = item.wait
                         ready = self.vm.extension.call('poll', address, count, 0, 0, 0, 0, 0, 0)
                         if ready or (expiry is not None and now >= expiry):
@@ -1068,16 +1071,17 @@ class Threads:
                             self.ready.append(item)
                         elif expiry is not None:
                             sleeps.append(expiry)
-                    if item.wait[:1] == ('sleep',):
+                    elif kind == 'sleep':
                         if now >= item.wait[1]:
                             item.wait = ()
                             self.ready.append(item)
                         else:
                             sleeps.append(item.wait[1])
-                for _ in range(len(self.ready)):
-                    if not self.ready[0].suspensions:
-                        break
-                    self.ready.rotate(-1)
+                if self.ready and self.ready[0].suspensions:
+                    for _ in range(len(self.ready)):
+                        self.ready.rotate(-1)
+                        if not self.ready[0].suspensions:
+                            break
                 if self.ready and not self.ready[0].suspensions:
                     break
                 require(sleeps, 'no runnable guest thread')

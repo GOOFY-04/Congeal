@@ -456,7 +456,21 @@ def pack_records(records, uploads=()):
     return packed
 
 
+def _worker_change(metal, ptr):
+    """Invalidate one CPU view or heap placement on the parked parent."""
+    metal.worker_epoch += 1
+    edits = getattr(metal, '_worker_edits', None)
+    if edits is not None:
+        # Only a resident shared pool subscribes. Losing the journal is safe
+        # and forces a full validation after a long gap between launches.
+        if len(edits) < 4096:
+            edits.append(ptr)
+        else:
+            metal._worker_edits = None
+
+
 class MetalABI:
+    _worker_edits = None
     # A monotonically increasing revision of exposed CPU views and all
     # resource placements. The first mutation creates an instance value.
     worker_epoch = 0
@@ -729,7 +743,7 @@ class MetalABI:
     def _unplace(self,ptr):
         heap=self.placements.pop(ptr,0)
         if heap:
-            self.worker_epoch += 1
+            _worker_change(self, ptr)
             self.vm.handle(heap,'MTLHeap')['ranges'].pop(ptr)
             self.vm.ref(heap,-1)
 
@@ -772,7 +786,7 @@ class MetalABI:
         vm.objects[ptr][1].update(heap=heap,heapOffset=off,allocatedSize=size)
         desc['ranges'][ptr]=(off,off+size)
         self.placements[ptr]=vm.ref(heap,1)
-        self.worker_epoch += 1
+        _worker_change(self, ptr)
         return ptr
 
     def _buffer(self, device, length, options, source=0, placement=None):
@@ -1048,7 +1062,7 @@ class MetalABI:
                 return 0
             ptr = self._buffer(device, requested, options, source=addr)
             entry = self.buffers[ptr]
-            self.worker_epoch += 1
+            _worker_change(self, ptr)
             entry.update(address=addr, borrowedLength=requested, borrowed=True, shadow=True)
             system.borrowed[addr] = requested
             self.shadow_buffers.add(ptr)
@@ -1062,7 +1076,7 @@ class MetalABI:
         entry['borrowedLength'] = requested
         require(entry['size'] == size, 'unaligned borrowed buffer')
         native = vm.metal.checked(self.lib.rm_contents(entry.get('staging') or entry['handle']))
-        self.worker_epoch += 1
+        _worker_change(self, ptr)
         entry['address'] = addr
         entry['guestProtection'] = protection
         vm.uc.mem_unmap(addr, size)
@@ -1105,7 +1119,7 @@ class MetalABI:
             storage = entry.get('staging') or entry['handle']
             native = vm.metal.checked(self.lib.rm_contents(storage))
             vm.uc.mem_map_ptr(address, entry['size'], UC_PROT_READ | UC_PROT_WRITE, native)
-            self.worker_epoch += 1
+            _worker_change(self, buffer)
             entry['address'] = address
             # Remember the identity of this cached, host-visible allocation.
             # Before sharing heap views the scheduler must also check every
@@ -1131,7 +1145,7 @@ class MetalABI:
     def _drop_buffer_storage(self, ptr):
         entry = self.buffers[ptr]
         if entry.get('address'):
-            self.worker_epoch += 1
+            _worker_change(self, ptr)
         if entry.get('shadow'):
             self.shadow_buffers.remove(ptr)
         elif entry['address']:

@@ -1185,6 +1185,78 @@ class SharedTests(unittest.TestCase):
                 self.assertEqual(parallel.shared.views, [])
 
     @unittest.skipUnless(hasattr(uclib, 'congeal_sync_v2'), 'requires idle buffer views')
+    def test_incremental_views_validate_edits_and_unmapped_aliases(self):
+        from metal_abi import MetalABI, _worker_change
+        from shared_workers import buffer_views
+
+        vm = workers(2, INC, 30, same=False)
+        parallel = vm.scheduler.parallel
+        self.addCleanup(parallel.close)
+        shared, spec = parallel.shared, parallel._imports(vm)
+        vm.metal_abi = metal = MetalABI.__new__(MetalABI)
+        metal.page_size = 4096
+        metal.buffers, metal.placements, metal.heaps = {}, {}, {77: 55}
+        desc = dict(storageMode=0, size=12288, ranges={})
+        vm.objects[77] = ['MTLHeap', desc, 1]
+        backing = (ct.c_ubyte*12304)()
+        data = (ct.addressof(backing)+15) & -16
+        vm.encoder = SimpleNamespace()
+
+        def add(i):
+            addr, host = 0x90000 + 8192*i, data + 4096*i
+            vm.uc.mem_map_ptr(addr, 4096, 3, host)
+            span = desc['ranges'][i] = (4096*i, 4096*(i+1))
+            metal.placements[i] = 77
+            metal.buffers[i] = dict(address=addr, size=4096, handle=1+i,
+                                    _worker_storage=(1+i, None), _worker_heap=(77, 55, span),
+                                    _worker_mapping=(addr, 4096, host))
+            _worker_change(metal, i)
+
+        def check(accepted=True):
+            self.assertEqual(shared.prepare(vm, spec, 2), accepted)
+            if accepted:
+                self.assertEqual(shared.mappings, buffer_views(vm))
+                self.assertEqual(list(shared.table), [x for row in shared.mappings for x in row])
+                self.assertEqual(shared.heap_views, len(metal.buffers))
+            else:
+                self.assertIsNone(buffer_views(vm))
+
+        add(0)
+        check()
+        add(1)
+        check()
+        self.assertEqual(shared.table_updates, 1)
+        # Never publish partial changes on failure. A texture without a
+        # CPU mapping can alias a previously mapped buffer in the same heap.
+        prior = shared.table
+        desc['ranges'][3] = (256, 1024)
+        _worker_change(metal, 3)
+        check(False)
+        self.assertIs(shared.table, prior)
+        del desc['ranges'][3]
+        _worker_change(metal, 3)
+        check()
+        self.assertIs(shared.table, prior)
+        metal.buffers[0]['handle'] = 99
+        _worker_change(metal, 0)
+        check(False)
+        vm.uc.mem_unmap(0x90000, 4096)
+        del metal.buffers[0], desc['ranges'][0], metal.placements[0]
+        _worker_change(metal, 0)
+        check()
+        updates = shared.table_updates
+        # A missing revision and an overflowing journal force full scans.
+        add(2)
+        metal.worker_epoch += 1
+        check()
+        for _ in range(4097):
+            _worker_change(metal, 2)
+        self.assertIsNone(metal._worker_edits)
+        check()
+        self.assertEqual(shared.table_updates, updates)
+        vm.encoder.readback_executor = object()
+        check(False)
+
     def test_disjoint_shared_heap_views(self):
         vm = workers(2, INC, 30, same=False)
         parallel = vm.scheduler.parallel
