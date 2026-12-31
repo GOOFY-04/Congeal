@@ -4,7 +4,7 @@ Congeal is an experimental **Metal-to-Vulkan compatibility layer for Windows x64
 
 The ARM64 path runs inside a Windows process without a macOS VM or a remote Mac. The [desktop launcher](docs/Desktop.md) opens trusted ARM64 `.app` folders and ZIP archives. The [command line](docs/Launcher.md) also accepts individual Mach-O executables. Both default to cooperative scheduling. [Parallel ARM64 workers](docs/ARM64-Parallel.md) are opt-in. Framework coverage is partial and large games can run well below real time.
 
-[Source preview and results](https://github.com/GOOFY-04/Congeal/releases/tag/v0.5.0-preview.1) · [Windows desktop launcher](docs/Desktop.md) · [Try the SDK](#run-the-studio-example) · [Execution path](#how-it-works) · [Progress](#compatibility-progress) · [ARM64 application tests](docs/Metal-Apps.md) · [Native Metal comparison](docs/Differential.md) · [SDK reference](docs/SDK.md)
+[0.6.0 Preview 1 · Source and results](https://github.com/GOOFY-04/Congeal/releases/tag/v0.6.0-preview.1) · [Windows desktop launcher](docs/Desktop.md) · [Try the SDK](#run-the-studio-example) · [Execution path](#how-it-works) · [Progress](#compatibility-progress) · [ARM64 application tests](docs/Metal-Apps.md) · [Native Metal comparison](docs/Differential.md) · [SDK reference](docs/SDK.md)
 
 ## Demo · Pebble on Windows
 
@@ -47,9 +47,21 @@ macOS ARM64 .app                         Windows C++17 application
 
 ## Compatibility progress
 
+### 0.6.0 Preview 1
+
+[Download the source ZIP](https://github.com/GOOFY-04/Congeal/releases/download/v0.6.0-preview.1/Congeal-0.6.0-preview.1-source.zip) and follow the [Windows setup guide](docs/Launcher.md#setup). This preview requires a local build. Only run trusted software. The guest runtime has no security sandbox.
+
+- **ARM64 and Objective-C** · Shared workers can handle [short memory fills and uncontested locks](docs/ARM64-Parallel.md#shared-mapping-refresh-and-short-pattern-writes). The runtime [routes common ownership and Metal messages](docs/ARM64-Parallel.md#routing-host-objective-c-messages) directly after guest method lookup.
+- **Desktop launcher** · [Open a Blender project](docs/Desktop.md#render-a-blender-project), choose a Cycles sample count and preview the verified PNG. Unity players can [keep app preferences](docs/Desktop.md#keep-unity-preferences) between launches.
+- **Games and compute** · A longer [UE5 interaction test](docs/Game-Engines.md#recruiting-a-crew-member) checks hiring and the updated roster. The ARM64 llama.cpp console supports MSL 3.1 Flash Attention with FP16 or BF16 caches. Both produced the expected [Chinese counting sequence](docs/Llama-Metal.md#chinese-decoding-and-end-of-generation-checks) with Qwen2.5 7B.
+
+The [preview validation report](https://github.com/GOOFY-04/Congeal/releases/download/v0.6.0-preview.1/Congeal-0.6.0-preview.1-validation.json) summarizes existing checks on the release code. All 677 tests in 18 groups passed. A 49-frame Director's Cut smoke test on an RTX 4060 Laptop GPU passed eight image checks and six pointer events with no pipeline failures or shared-worker fallbacks. It took 73.23 seconds including startup. The last full Unity, llama.cpp and Blender regression was on [0.5](docs/Metal-Apps.md#preview-05).
+
+### Workload coverage
+
 The ARM64 and GPU validation runs used Windows x64 and an RTX 4060 Laptop GPU. Studio also ran on Intel integrated graphics. Comparing Studio's MinGW build on Intel with its MSVC build on NVIDIA showed a maximum difference of one level per 8-bit RGB channel. Support varies with the binary, shader and driver.
 
-[Test Unity, llama.cpp and Blender](docs/Metal-Apps.md) with one command. The nine standard processes use the same ARM64 engine, native import bridge, Vulkan DLL and device. With Afterfall save and reload enabled, the [0.5 preview regression](docs/Metal-Apps.md#preview-05) ran 11 ARM64 processes, accepted 788 of 788 Metal library requests and recorded 160,166 draws and 73,277 compute dispatches on an RTX 4060 Laptop GPU. [Resume an interrupted run](docs/Metal-Apps.md#resuming-an-interrupted-run) without losing earlier results.
+[Test Unity, llama.cpp and Blender](docs/Metal-Apps.md) with one command. The nine standard processes share the ARM64 engine, native import bridge, Vulkan DLL and device. The optional Afterfall save and reload checks add two processes. [Resume an interrupted run](docs/Metal-Apps.md#resuming-an-interrupted-run) without losing earlier results.
 
 | Workload | Verified | Current limit |
 | --- | --- | --- |
