@@ -43,19 +43,47 @@ def eligible(enc, cmd, state, cb):
         # still performs rm_wait once, including its error check and TLS.
         enc.worker_waits.skipped_done += 1
         return False
+    elif enc.worker_waits.defer(enc.queues.queues[state['commandQueue']], group):
+        return False
     return group
+
+
+def predicted(group):
+    # A new thread still gets a sample. Never suppress a continuation
+    # stopped inside a compute interval on account of an older estimate.
+    return all(not t.compute_ready and t.parallel_blocks >= 0 for t, _ in group)
 
 
 class WaitStats:
     def __init__(self):
         self.attempts = self.rounds = self.slices = self.blocks = self.guards = self.traps = 0
         self.skipped = self.skipped_short = self.skipped_cold = self.skipped_done = 0
+        self.skipped_cost = self.backoffs = 0
         self.wait_ns = self.active_ns = self.large_ns = self.cpu_ns = self.transfer_ns = 0
+
+    def defer(self, queue, group):
+        if not queue.wait_cooldown or not predicted(group):
+            return False
+        queue.wait_cooldown -= 1
+        self.skipped_cost += 1
+        return True
+
+    def feedback(self, queue, estimate, overlap, transfer):
+        # Compare time intervals on the same clock. A union prevents
+        # concurrent lanes from inflating the apparent return on a handoff.
+        # Consume the cooldown only on eligible, predicted-only commits.
+        if overlap > 0 and overlap >= transfer:
+            queue.wait_misses = queue.wait_cooldown = 0
+        elif estimate:
+            queue.wait_misses = min(5, queue.wait_misses + 1)
+            if queue.wait_misses >= 2:
+                queue.wait_cooldown = 1 << (queue.wait_misses - 2)
+                self.backoffs += 1
 
     def report(self):
         return dict(attempts=self.attempts, skippedEmpty=self.skipped,
                     skippedColdPeers=self.skipped_cold, skippedTerminal=self.skipped_done, skippedShortPeers=self.skipped_short,
-                    rounds=self.rounds,
+                    costBackoffs=self.backoffs, skippedCost=self.skipped_cost, rounds=self.rounds,
                     slices=self.slices, blocks=self.blocks,
                     touchedExternal=self.guards, trappedServices=self.traps, waitNanoseconds=self.wait_ns,
                     overlapNanoseconds=self.active_ns, largeOverlapNanoseconds=self.large_ns,
@@ -72,6 +100,8 @@ class Wait:
         vm = enc.vm
         s = vm.extension.threads
         self.thread, self.group = s.current, group
+        self.queue = enc.queues.queues[state['commandQueue']]
+        self.estimate = predicted(group)
         self.stats = enc.worker_waits
         self.intervals = []
         self.guard = CommandWait(ct.cast(vm.metal_abi.lib.rm_wait, ct.c_void_p), cb,
@@ -126,6 +156,7 @@ class Wait:
         vm = enc.vm
         try:
             require(s.current is self.thread and not s.yielded, 'command wait changed owner')
+            prior = self.stats.active_ns
             s.parallel.wait_peers(s, stop, self)
             if not self.guard.called:
                 # Only possible before any guest code ran.
@@ -133,7 +164,9 @@ class Wait:
                 start = time.perf_counter_ns()
                 vm.metal.checked(vm.metal_abi.lib.rm_wait(self.cb, False))
                 self.wait_ns = time.perf_counter_ns() - start
-            self.stats.transfer_ns += max(0, time.perf_counter_ns() - self.committed - self.wait_ns)
+            transfer = max(0, time.perf_counter_ns() - self.committed - self.wait_ns)
+            self.stats.transfer_ns += transfer
+            self.stats.feedback(self.queue, self.estimate, self.stats.active_ns - prior, transfer)
             enc._batch_times(self.cb, samples)
         finally:
             self.abandon()

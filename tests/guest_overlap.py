@@ -257,13 +257,38 @@ class PipelineJobs(unittest.TestCase):
 
 
 class GuardedWait(unittest.TestCase):
+    def test_guarded_wait_backoff_is_per_queue_and_only_for_estimates(self):
+        from submission_wait import WaitStats
+        stats = WaitStats()
+        a, b = Queue(64), Queue(64)
+        t = SimpleNamespace(compute_ready=False, parallel_blocks=8192)
+        group = [(t, 64)]
+        stats.feedback(a, True, 1, 2)
+        self.assertFalse(stats.defer(a, group))
+        for delay in (1, 2, 4, 8, 8):
+            stats.feedback(a, True, 0, 2)
+            self.assertFalse(stats.defer(b, group))
+            t.compute_ready = True
+            self.assertFalse(stats.defer(a, group))
+            t.compute_ready, t.parallel_blocks = False, -1
+            self.assertFalse(stats.defer(a, group))
+            t.parallel_blocks = 8192
+            self.assertEqual(sum(stats.defer(a, group) for _ in range(9)), delay)
+        self.assertEqual(stats.report()['skippedCost'], 23)
+        stats.feedback(a, True, 1, 2)
+        stats.feedback(a, False, 0, 2)
+        self.assertEqual(a.wait_cooldown, 8)
+        stats.feedback(a, False, 2, 2)
+        self.assertEqual((a.wait_misses, a.wait_cooldown), (0, 0))
+        self.assertFalse(stats.defer(a, group))
+
     def test_commit_keeps_callbacks_on_submitter_and_never_waits_twice(self):
         from metal_jobs import MetalJobs
         from parallel import Parallel
         from unicorn.unicorn_py3.unicorn import uclib
         if not hasattr(uclib, 'congeal_wait_guard_v1'):
             self.skipTest('requires guarded wait support')
-        for success, suppressed in ((True, False), (False, False), (True, True), (True, 'done')):
+        for success, suppressed in ((True, False), (False, False), (True, True), (True, 'done'), (True, 'cost')):
             vm, state, log = prepared(True)
             s = vm.scheduler
             s.parallel = Parallel(2, shared=True)
@@ -276,6 +301,9 @@ class GuardedWait(unittest.TestCase):
             peer = s.start(CODE+64, 31)
             if suppressed == 'done':
                 vm.metal_abi.lib.rm_status = lambda cb: 4
+            elif suppressed == 'cost':
+                peer.parallel_blocks = 8192
+                vm.encoder.queues.queues[QUEUE].wait_cooldown = 1
             elif suppressed:
                 # This peer would immediately trap. Do not stop the submitter
                 # solely to discover an empty group when it reaches commit.
@@ -310,6 +338,7 @@ class GuardedWait(unittest.TestCase):
                 self.assertEqual(vm.encoder.worker_waits.skipped, int(suppressed is True))
                 self.assertEqual(vm.encoder.worker_waits.skipped_done, int(suppressed == 'done'))
                 self.assertEqual(vm.encoder.worker_waits.attempts, int(not suppressed))
+                self.assertEqual(vm.encoder.worker_waits.skipped_cost, int(suppressed == 'cost'))
                 self.assertEqual(log[3:], [('notify', 4), ('release', CALLBACK), ('release', COMPLETE)])
                 self.assertEqual(vm.encoder.queues.queues[QUEUE].active, 0)
                 self.assertEqual(vm.objects[PIPELINE][2], 2)

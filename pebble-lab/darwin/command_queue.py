@@ -19,6 +19,8 @@ class Queue:
     active: int = 0
     waiting: deque = field(default_factory=deque)
     enqueued: deque = field(default_factory=deque)
+    wait_misses: int = 0
+    wait_cooldown: int = 0
 
 
 class CommandQueues:
