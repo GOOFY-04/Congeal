@@ -118,7 +118,7 @@ typedef struct {
 
 // Only the parent runs these checked objc_msgSend operations. A
 // Foundation lock shares the scheduler's out-of-line ownership cell.
-// Positions keep the event history interleaved with compute records.
+// Positions preserve message order across bindings and immutable queries.
 typedef struct { uint64_t owner, waiters; } FoundationLock;
 enum { NS_LOCK, NS_UNLOCK, NS_TRY, PIPELINE_MAX, PIPELINE_WIDTH, HOST_OPS };
 typedef struct {
@@ -1201,15 +1201,19 @@ static int resource_send(Gate *gate, uint64_t *x, PoolRun *order)
 {
     const ResourceMethods *m = gate->resources;
     uint64_t key = x[0], sel = x[1];
+    const BindingRun *run = gate->bindings;
+    int mixed = !order && run && run->limit;
     if (!m || !key || (key & 15) || !sel || gate->resource_count >= 32 ||
-        gate->pending || gate->draws->limit || (gate->bindings && gate->bindings->limit) ||
-        descriptor_active(gate) || (gate->host && gate->host->used) ||
+        gate->pending || gate->draws->limit || descriptor_active(gate) ||
+        (mixed ? !gate->host || gate->host->used >= MAX_BINDINGS : gate->host && gate->host->used) ||
         (!order && (gate->heap_hits || (gate->pools && gate->pools->count))))
         return 0;
     unsigned op = 0;
     while (op < RES_METHODS && sel != m->selectors[op])
         ++op;
-    if (op == RES_METHODS)
+    // Only immutable getters can commute with an earlier command. In
+    // particular, never apply a retain or release ahead of a pending hold.
+    if (op == RES_METHODS || (mixed && op < RES_BUFFER))
         return 0;
     for (unsigned i = 0; i < ARC_PROBES; ++i) {
         Owner *slot = m->slots + (((key >> 4) + i) & (ARC_SLOTS - 1));
@@ -1247,7 +1251,15 @@ static int resource_send(Gate *gate, uint64_t *x, PoolRun *order)
                 } else
                     x[0] = op == RES_HEAP ? slot->storage_info & ~UINT64_C(15) : mode - 1;
             }
-            gate->resource_sends[gate->resource_count++] = key | op;
+            if (mixed) {
+                HostSends *s = gate->host;
+                s->positions[s->used] = (uint16_t)run->message_count;
+                s->receivers[s->used] = key;
+                s->codes[s->used++] = (uint8_t)(HOST_OPS + op);
+                ++gate->inline_calls;
+            } else {
+                gate->resource_sends[gate->resource_count++] = key | op;
+            }
             return 1;
         }
         const unsigned release = op;
@@ -1500,8 +1512,10 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     if (entry->kind == MUTEX)
         return simple_lock(gate, entry, x, NULL, NULL);
     if (entry->kind == RW_LOCK || entry->kind == THREAD_IDENTITY) {
+        // A current-thread lookup observes neither an encoder nor its
+        // pending holds. Non-local handles still need scheduler lookup.
         if (!gate->thread || gate->pending || gate->draws->limit ||
-            (gate->bindings && gate->bindings->limit) || descriptor_active(gate))
+            (entry->kind == RW_LOCK && gate->bindings && gate->bindings->limit) || descriptor_active(gate))
             return 0;
         if (entry->kind == THREAD_IDENTITY) {
             // The current thread is the only identity we cache. Other handles
@@ -1999,8 +2013,7 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
     }
     if (entry->kind == TLV) {
         if (!gate->tlv || !x[0] || x[0] > UINT64_MAX - 23 ||
-            gate->draws->limit || (gate->bindings && gate->bindings->limit) ||
-            descriptor_active(gate))
+            gate->draws->limit || descriptor_active(gate))
             return 0;
         // The checked slow path established the thread's block and bounds.
         // Never trust a changed offset, even inside a previously seen descriptor.

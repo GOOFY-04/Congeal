@@ -293,7 +293,10 @@ class TextureRun(ct.Structure):
 
 
 HOST_OPS = ('lock', 'unlock', 'tryLock', 'maxTotalThreadsPerThreadgroup', 'threadExecutionWidth')
-HOST_EVENTS = tuple('msg.' + op for op in HOST_OPS)
+# In a binding run the parent interleaves immutable resource getters
+# using their existing method indices, after the five host operations.
+INTERLEAVED_OPS = HOST_OPS + RESOURCE_METHODS
+HOST_EVENTS = tuple('msg.' + op for op in INTERLEAVED_OPS)
 
 
 class HostSends(ct.Structure):
@@ -523,6 +526,7 @@ class NativeGate:
         self.command_template = None
         self.heap_queries = None
         self.heap_hits = self.bulk_calls = self.resource_calls = self.texture_links = self.storage_queries = 0
+        self.interleaved_queries = 0
         self.resource_methods = None
         self.state.cosine = ct.cast(self.crt.cos, P)
         self.state.draws = ct.pointer(self.draws)
@@ -948,14 +952,24 @@ class NativeGate:
         self.objc_calls += count
         vm.events['objc_msgSend'] += count
         for code in set(ops):
-            vm.events[HOST_EVENTS[code]] += ops.count(code)
+            n = ops.count(code)
+            vm.events[HOST_EVENTS[code]] += n
+            if code >= len(HOST_OPS):
+                index = code - len(HOST_OPS)
+                self.interleaved_queries += n
+                if index < 4:
+                    self.texture_links += n
+                elif index < 9:
+                    self.storage_queries += n
+                else:
+                    self.texture_calls += n
         # Walk backwards from the last encoder message. Each service stores
         # the number of encoder messages that had completed at that point.
         tail, recent, i, j = [], [], len(codes), count
         while (i or j) and len(tail) < max(vm.last_selectors.maxlen, vm.recent.maxlen):
             if j and h.positions[j-1] == i:
                 j -= 1
-                name, token = HOST_OPS[ops[j]], h.receivers[j]
+                name, token = INTERLEAVED_OPS[ops[j]], h.receivers[j]
             else:
                 i -= 1
                 name, token = ENCODER_OPS[codes[i]], receiver

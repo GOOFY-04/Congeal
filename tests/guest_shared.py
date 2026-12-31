@@ -1725,6 +1725,49 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(vm.events['mach_absolute_time'], 2)
         self.assertFalse(vm.pools or peer.pools)
 
+    def test_checked_getters_keep_render_batch_and_order(self):
+        from guest_arena import pool_fixture, call
+        from encoder_abi import EncoderABI, ENC, CMD
+        from metal_abi import MetalABI
+        vm = pool_fixture()
+        vm.encoder = enc = EncoderABI(vm)
+        vm.abi.layout, vm.abi.ref_offsets = {}, {}
+        gate = vm.native_gate
+        metal = vm.metal_abi = MetalABI(vm)
+        buf = vm.obj('MTLBuffer', dict(device=1, length=113, storageMode=0))
+        metal.buffers[buf] = dict(handle=42)
+        gate.publish_storage(buf)
+        ops = ('setVertexBuffer:offset:atIndex:', 'length', 'retain', 'release')
+        bind, length, retain, release = sels = [vm.objc.sel(name) for name in ops]
+        vm.objc._selector_names.update(zip(sels, ops))
+        self.assertEqual(call(vm, 'objc_msgSend', buf, length), 113)
+        self.assertEqual(call(vm, 'objc_msgSend', buf, retain), buf)
+        self.assertEqual(call(vm, 'objc_msgSend', buf, release), 0)
+        state = dict(device=1, pipeline=0, status=0, retainedReferences=0, data=[], records=[],
+                     draws=[], buffers={}, textures={}, samplers={}, uniforms={})
+        cmd = vm.obj(CMD, state)
+        receiver = state['encoder'] = vm.obj(ENC, cmd)
+        enc.active[cmd], enc.borrowed[cmd] = set(), {}
+        # Interleaved reads must keep the next bind on the fast path. A
+        # later reference change must drain the journal in order.
+        send = 0xd63f0200
+        bind_code = [0xaa1303e0, 0xaa1403e1, 0xaa1503e2, 0xd2800023, 0xd2800044, send]
+        get = [0xaa1503e0, 0xaa1603e1, send, 0x8b000339]  # add x25,x25,x0
+        code = bind_code + (get + bind_code)*4 + [0xaa1503e0, 0xaa1703e1, send, 0xaa1803e1, send, 0xd65f0360]
+        vm.uc.mem_write(CODE, struct.pack('<%dI' % len(code), *code))
+        vm.uc.reg_write_batch([(X0+16, vm.stubs['_objc_msgSend']), (X0+19, receiver), (X0+20, bind),
+                               (X0+21, buf), (X0+22, length), (X0+23, retain), (X0+24, release),
+                               (X0+25, 0), (X0+27, RETURN)])
+        vm.extension.threads.run(CODE, RETURN, 2_000_000)
+        self.assertEqual(vm.uc.reg_read(X0+25), 4*113)
+        self.assertEqual(gate.interleaved_queries, 4)
+        self.assertEqual(gate.render_bindings, 4)
+        self.assertEqual(len(state['records']), 5)
+        self.assertEqual(vm.objects[buf][2], 1)
+        tail = [ops[0]] + [ops[1], ops[0]]*4 + [ops[2], ops[3]]
+        self.assertEqual(list(vm.last_selectors)[-len(tail):], tail)
+        self.assertEqual(gate.host.used, 0)
+
     def test_borrowed_render_workers_isolate_slots_and_publish_bytes_after_join(self):
         from guest_arena import pool_fixture, call
         from encoder_abi import EncoderABI, ENC, CMD
