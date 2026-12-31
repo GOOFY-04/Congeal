@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CASES = ('loop', 'direct', 'blr', 'rotate-96', 'stride-64k', 'stub', 'release-nil')
 CASES = (*DEFAULT_CASES, 'sync-64', 'sync-768', 'sync-1536', 'rmw-32', 'rmw-64', 'rmw-exclusive', 'snprintf', 'pair-32', 'pair-64', 'pair-stack', 'frame-call',
          'sdot', 'sdot-index', 'udot', 'udot-index', 'text-call', 'text-branch',
-         'text-blr', 'text-rotate', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf', 'message-nil', 'flags-32', 'flags-64',
+         'worker-call', 'worker-branch', 'text-blr', 'text-rotate', 'pages-32', 'pages-512', 'pages-2048', 'tlv', 'cosf', 'message-nil', 'flags-32', 'flags-64',
          'maps-32', 'maps-160', 'maps-384', 'maps-768',
          'maps-1k-1022', 'maps-1k-1024', 'maps-1k-1280', 'maps-1k-1600')
 WARMUPS = 4
@@ -175,10 +175,47 @@ def atomic_trial(name, count, read):
         parallel.close()
 
 
+def worker_text_trial(name, count, read):
+    """Run a cross-page loop on one resident shared ARM64 engine."""
+    from guest_shared import INC, RETURN, X0, workers
+    from slice_clock import link_text
+    from unicorn.arm64_const import UC_ARM64_REG_PC
+    from unicorn.unicorn_py3.unicorn import uclib
+    vm = workers(2, INC, native=False)
+    parallel = vm.scheduler.parallel
+    try:
+        base = 0x2000000
+        vm.uc.mem_map(base, 65536, 5)
+        call = name == 'worker-call'
+        forward, back = (0x94001000, 0xd65f03c0) if call else (0x14001000, 0x17fff000)
+        vm.uc.mem_write(base, struct.pack('<4I', forward, 0xf10006f7, 0x54ffffc1, 0xd65f0300))
+        vm.uc.mem_write(base+16384, struct.pack('<2I', 0x91000400, back))
+        if link_text(vm.uc, [(base, 65536)]) != 1:
+            raise RuntimeError('parent text registration unavailable')
+        if not parallel.shared.prepare(vm, parallel._imports(vm), 2):
+            raise RuntimeError('shared CPU unavailable')
+        lane = parallel.shared.views[0]
+        if hasattr(uclib, 'congeal_worker_text_v1') and lane.linked_text != 1:
+            raise RuntimeError('shared text registration failed')
+        uc = lane.uc
+        uc.reg_write_batch([(X0, 0), (X0+23, count), (X0+24, RETURN)])
+        start = read()
+        lane.clock.run(uc, base, RETURN, 30_000_000)
+        cycles = read()-start
+        if (cycles <= 0 or uc.reg_read(UC_ARM64_REG_PC) != RETURN or
+                uc.reg_read(X0) != count or uc.reg_read(X0+23)):
+            raise RuntimeError('unexpected shared branch result')
+        return cycles/count, lane.clock.inline, vm.native_gate.inline
+    finally:
+        parallel.close()
+
+
 def trial(name, count, read):
     from guest_scheduler import CODE, LEFT, RETURN, X0, SchedulerGuest
     from unicorn.arm64_const import UC_CPU_ARM64_MAX, UC_ARM64_REG_PC
 
+    if name.startswith('worker-'):
+        return worker_text_trial(name, count, read)
     if name.startswith('rmw-'):
         return atomic_trial(name, count, read)
     if name.startswith('sync-'):

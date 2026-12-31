@@ -1291,6 +1291,13 @@ int congeal_import_routes_v1(uc_engine *uc, uc_hook hh,
     congeal_revoke_text(uc, address, size);''')
     c = c.replace('                    congeal_revoke_text(uc, address, size - count);',
                   '''                {
+                    /* A borrowed RX mapping is immutable on every worker.
+                     * Only a write through the parent can retire all views. */
+                    if (uc->congeal_shared_cpu && mr->ram_block &&
+                        (mr->ram_block->flags & 1)) {
+                        restore_jit_state(uc);
+                        return UC_ERR_WRITE_PROT;
+                    }
                     /* The scheduler owns one private copy of the 16-byte
                      * stack bounds cell in every worker. Only this exact
                      * update can skip whole-view invalidation. */
@@ -1526,6 +1533,37 @@ int congeal_sync_v2(uc_engine *dst, uc_engine *src, uint64_t generation,
     return dst->mapped_block_count == mapped;
 }
 
+/* A fresh private CPU can use the same tracked direct edges as its
+ * parent. Register guest ranges only. Never copy a TB or host code
+ * pointer. Any subsequent edit to executable memory changes the parent's
+ * generation and forces the scheduler to discard the entire view. */
+UNICORN_EXPORT
+unsigned congeal_worker_text_v1(uc_engine *dst)
+{
+    if (!congeal_generation_v1(dst) || !dst->congeal_shared_cpu ||
+        dst->congeal_started || dst->congeal_rx_count)
+        return 0;
+    uc_engine *src = dst->congeal_parent;
+    if (!src || !dst->congeal_expected ||
+        dst->congeal_expected != congeal_generation_v1(src) ||
+        dst->congeal_parent_text_generation != src->congeal_text_generation ||
+        dst->target_page_align != src->target_page_align)
+        return 0;
+    for (unsigned i = 0; i < src->congeal_rx_count; ++i) {
+        uint64_t base = src->congeal_rx[i].begin, end = src->congeal_rx[i].end;
+        MemoryRegion *mr = src->memory_mapping(src, base);
+        MemoryRegion *view = dst->memory_mapping(dst, base);
+        if (!mr || !view || mr->addr != base || mr->end != end ||
+            view->addr != base || view->end != end || !mr->readonly || !view->readonly ||
+            mr->perms != (UC_PROT_READ | UC_PROT_EXEC) || view->perms != mr->perms ||
+            !mr->ram_block || !view->ram_block || (mr->ram_block->flags & 1) ||
+            !(view->ram_block->flags & 1) || mr->ram_block->host != view->ram_block->host)
+            continue;
+        dst->congeal_rx[dst->congeal_rx_count++] = src->congeal_rx[i];
+    }
+    return dst->congeal_rx_count;
+}
+
 UNICORN_EXPORT
 int congeal_sync_v1(uc_engine *dst, uc_engine *src,
                     uint64_t generation, uint64_t gate)
@@ -1590,7 +1628,7 @@ def patch(root):
     if ctx.count('congeal_end') != 1:
         raise SystemExit('unexpected translation context layout')
 
-    # The SVC and RET remain separate translated blocks. On a miss the
+    # A canonical timed import can fuse SVC with RET. On a miss the
     # original exception machinery observes the same next PC and syndrome.
     op_helper = root/'op_helper.c'
     op = read(op_helper, '7034de6c7f50181b33604e91dbbb42b07a5de3169c70bc585c3250a34dc3219c')

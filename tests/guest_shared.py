@@ -1714,6 +1714,61 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(shared.rebuilds, 1)
         self.assertEqual(shared.refreshes, 5)
 
+    @unittest.skipUnless(hasattr(uclib, 'congeal_worker_text_v1'), 'requires shared direct edges')
+    def test_worker_direct_edges_follow_only_validated_parent_text(self):
+        from slice_clock import link_text
+
+        vm = workers(2, INC)
+        p = vm.scheduler.parallel
+        self.addCleanup(p.close)
+        shared, spec = p.shared, p._imports(vm)
+        base, size = 0x94000, 16384
+        target = base + 8192
+
+        def load(n):
+            vm.uc.mem_map(base, size, 5)
+            # B target / ADD x0,#1 / B end. The second edge returns
+            # directly to the ADD on the first page.
+            vm.uc.mem_write(base, struct.pack('<3I', 0x14000800, 0x91000400, 0x14000001))
+            vm.uc.mem_write(target, struct.pack('<2I', 0x91000000 | n << 10, 0x17fff800))
+            self.assertEqual(link_text(vm.uc, [(base, size), (DATA, 8192)]), 1)
+
+        def execute(value, regions):
+            self.assertTrue(shared.prepare(vm, spec, 2))
+            self.assertEqual(p.report()['workerTextRegions'], [regions]*2)
+            for v in shared.views:
+                for _ in range(3):
+                    v.uc.reg_write(X0, 30)
+                    v.clock.run(v.uc, base, base+12, 100_000)
+                    self.assertEqual(v.uc.reg_read(X0), 31 + value)
+                self.assertFalse(uclib.congeal_worker_text_v1(v.uc._uch))
+
+        load(7)
+        execute(7, 1)
+        first = shared.views[0].uc
+        # A caller with a worker handle must not silently rewrite the
+        # parent's registered code or bypass another engine's invalidation.
+        with self.assertRaises(u.UcError) as exc:
+            first.mem_write(target, bytes(4))
+        self.assertEqual(exc.exception.errno, u.UC_ERR_WRITE_PROT)
+        vm.uc.mem_protect(DATA, 8192, 1)
+        execute(7, 1)
+        self.assertIs(shared.views[0].uc, first)
+        vm.uc.mem_write(target, struct.pack('<I', 0x91003400))
+        with self.assertRaises(u.UcError):
+            first.emu_start(base, base+12)
+        execute(13, 0)
+        self.assertIsNot(shared.views[0].uc, first)
+        vm.uc.mem_unmap(base, size)
+        load(16)
+        execute(16, 1)
+        vm.uc.mem_protect(base, size, 1)
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        self.assertEqual(p.report()['workerTextRegions'], [0, 0])
+        with self.assertRaises(u.UcError) as exc:
+            shared.views[0].uc.emu_start(base, base+12)
+        self.assertEqual(exc.exception.errno, u.UC_ERR_FETCH_PROT)
+
     def test_remap_generation_and_code(self):
         vm = workers(2, INC, 11)
         p = vm.scheduler.parallel

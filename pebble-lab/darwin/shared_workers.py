@@ -36,6 +36,10 @@ def bind():
         require(function is not None, 'shared workers require an updated vector engine')
         function.restype = result
         function.argtypes = args
+    text = getattr(uclib, 'congeal_worker_text_v1', None)
+    if text:
+        text.argtypes = [p]
+        text.restype = i
     fault = getattr(uclib, 'congeal_touch_v1', None)
     if fault:
         fault.argtypes = [p, ct.POINTER(q)]
@@ -202,6 +206,10 @@ class View:
         if not self.sync(generation, buffers):
             self.close()
             raise UnsupportedView
+        # Register only on a fresh CPU, after validating every mapping.
+        # A changed executable generation retires the view and its TBs.
+        register = getattr(uclib, 'congeal_worker_text_v1', None)
+        self.linked_text = register(uc._uch) if register else 0
 
     def sync(self, generation, buffers=None):
         if generation != self.generation:
@@ -268,6 +276,7 @@ class SharedWorkers:
         self.pool = None
         self.count = count
         self.views = []
+        self.linked_text = []
         self.fresh = self.deferred_syncs = 0
         self.group_end = ct.c_uint32(1)
         self.generation = None
@@ -314,6 +323,7 @@ class SharedWorkers:
                     peakSharedMappings=self.buffer_peak, nativeRounds=self.pool.rounds if self.pool else 0,
                     nativeTraps=self.pool.traps if self.pool else 0,
                     nativeWorkerPreferences=self.pool.placed if self.pool else 0,
+                    workerTextRegions=self.linked_text.copy(),
                     sharedRebuilds=self.rebuilds, sharedRefreshes=self.refreshes, sharedHints=self.yields,
                     deferredViewSyncs=self.deferred_syncs,
                     sharedFallbacks=self.fallbacks, sharedFallbackReasons=dict(self.rejections),
@@ -422,9 +432,6 @@ class SharedWorkers:
                            for start, end, mode in intersecting(parent, GATE, GATE+65536)):
                     return self._reject('gate')
                 self.fresh = 0
-                if self.views:
-                    self.refreshes += 1
-                    self.deferred_syncs += max(0, len(self.views)-count)
             # Every submission uses a prefix of the pool. The engine also
             # rejects stale views at emu_start. Refresh a parked lane only
             # when it re-enters the prefix, even on an unchanged generation.
@@ -432,6 +439,11 @@ class SharedWorkers:
                                          for view in self.views[self.fresh:count]):
                 self.clear()
                 self.rebuilds += 1
+            elif self.generation != generation:
+                # Only a successful in-place sync is a refresh. Replacing
+                # every view after an executable edit defers no stale CPUs.
+                self.refreshes += 1
+                self.deferred_syncs += max(0, len(self.views)-count)
             self.generation = generation
             self.mappings = mappings
             if self.native and self.pool is None:
@@ -442,7 +454,11 @@ class SharedWorkers:
                 else:
                     self.native = False
             while len(self.views) < count:
+                if not self.views:
+                    # Final counters are read after close() releases the CPUs.
+                    self.linked_text.clear()
                 self.views.append(View(parent, spec, generation, self.group_end, self.pool, buffers))
+                self.linked_text.append(self.views[-1].linked_text)
             self.fresh = max(self.fresh, count)
         except UnsupportedView:
             self.clear()

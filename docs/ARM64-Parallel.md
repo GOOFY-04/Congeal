@@ -626,10 +626,25 @@ incoming edges before a host write, permission change or unmap. Dynamic
 destinations, non-registered mappings and guests with instruction tracing
 keep the existing lookup. Engines lacking the registration API still work.
 
+Fresh shared CPUs also register the parent's verified text after mapping
+synchronization. The engine checks permissions, extents and the backing
+address independently for every range. The private import page and
+external buffers are excluded. Only the parent can change borrowed RX
+bytes, which retires all affected workers. Every CPU keeps separate
+translation blocks. `workerTextRegions` reports counts per engine in the
+last pool, including after shutdown. Older builds report zeros.
+
+A pinned worker microbenchmark compared the two versions with 1,048,576
+iterations in four alternating pairs. The paired median change was −31.2%
+for a direct cross-page call and −49.9% for a direct branch. Both were
+faster in all four pairs. These measurements exclude startup and worker
+submission. They measure the branch loops only.
+
 With a separate trusted previous engine directory in `$previous`, run
 
 ```powershell
 python -I -B tests/guest_dispatch.py target/guest-engine/vectors --reference $previous --cases text-call text-branch loop direct blr --pairs 12 --iterations 1750000
+python -I -B tests/guest_dispatch.py target/guest-engine/vectors --reference $previous --cases worker-call worker-branch --pairs 4 --iterations 1048576
 python -I -B tests/guest_memory.py target/guest-engine/vectors
 ```
 
