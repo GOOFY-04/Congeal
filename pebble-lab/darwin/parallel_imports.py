@@ -20,6 +20,7 @@ from native_gate import (Entry, Gate, DrawRun, MATH, LDEXP, SINCOS, THREAD_IDENT
 # Distinct from the serial predicates. These operate on owner words with
 # Windows interlocked instructions while the scheduler is parked.
 WORKER_MUTEX, WORKER_RW, WORKER_UNFAIR = 16777216, 33554432, 1 << 31
+WORKER_NOTIFY = WORKER_MUTEX | WORKER_RW
 
 
 class ScalarImports:
@@ -41,6 +42,8 @@ class ScalarImports:
         self.clocks = set()
         self.clock_calls = self.wall_calls = 0
         self.locks = set()
+        self.notify = set()
+        self.notify_calls = 0
         self.unfair = set()
         self.lock_calls = self.rw_calls = self.unfair_calls = 0
         self.nil_calls = self.pool_calls = self.heap_calls = 0
@@ -53,6 +56,14 @@ class ScalarImports:
                 self.routes[index] = 1
                 table[index] = Entry(None, 0, WORKER_OBJC, 0 if entry.kind == NIL_ARC else entry.reg)
                 self.entries[index] = parent.vm.imports[self.base+8*index][1:]
+                continue
+            if not entry.kind:
+                name = parent.vm.imports[self.base+8*index][1:]
+                if name in ('pthread_cond_signal', 'pthread_cond_broadcast') and name in parent.vm.extension.functions:
+                    self.routes[index] = 1
+                    table[index] = Entry(None, 0, WORKER_NOTIFY, 0)
+                    self.entries[index] = name
+                    self.notify.add(index)
                 continue
             if entry.kind == UNFAIR and self.allow_data and hasattr(uclib, 'congeal_import_lock_v1'):
                 self.routes[index] = 2
@@ -84,13 +95,21 @@ class ScalarImports:
                 table[index] = Entry(entry.function, 0, entry.kind, entry.reg)
                 self.entries[index] = parent.vm.imports[self.base+8*index][1:]
         transfers = self.unfair | self.patterns | self.vectors | self.bulk
-        self.shared_only = transfers | self.locks | self.clocks
+        self.shared_only = transfers | self.locks | self.clocks | self.notify
         self.writes = transfers | {i for i in self.clocks if table[i].kind in (WALL_TIME, TIME_SPEC)}
-        self.counted = self.clocks | self.patterns | self.bulk
+        self.counted = self.clocks | self.patterns | self.bulk | self.notify
         self.prototype = bytes(table)
         self.cosine = parent.state.cosine
 
-    def worker(self, thread, scheduler, *, shared=False):
+    def waiting_conditions(self, scheduler):
+        if self.notify:
+            # Freeze once per group. While workers run, any wait or a
+            # potentially effective notification stops before its SVC.
+            waiting = [t.wait[1] for t in scheduler.threads.values() if t.wait and t.wait[0] == 'cond']
+            if len(waiting) <= 128:
+                return (Q*(len(waiting)+1))(len(waiting), *waiting)
+
+    def worker(self, thread, scheduler, *, shared=False, waiting=None):
         if thread.pending_return and not shared:
             return None
         pthread = thread.pthread if scheduler.publish_tsd else thread.ident
@@ -101,6 +120,8 @@ class ScalarImports:
             # original pending token on the parent for the eventual claim.
             dispatch.state.enabled = 0
             return dispatch
+        if shared and waiting is not None:
+            dispatch.state.waiting_conditions = waiting
         if shared and self.allow_pools:
             # Read the current guards on every submission. New class methods
             # invalidate them before another group can run. Only the cursor is
@@ -258,6 +279,8 @@ class Dispatch:
             calls = self.entries[index].calls
             if calls:
                 vm.events[name] += calls
+                if index in self.spec.notify:
+                    self.spec.notify_calls += calls
                 if index in self.spec.bulk:
                     host.bulk_calls += calls
                     self.spec.bulk_calls += calls

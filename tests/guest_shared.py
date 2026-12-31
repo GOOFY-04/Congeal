@@ -501,6 +501,43 @@ class SharedTests(unittest.TestCase):
                     if lock != 'mutex_lock':
                         self.assertEqual(q.call('pthread_rwlock_destroy', DATA, 0, 0, 0), 0)
 
+    def test_empty_notification_snapshot_is_per_group_and_excludes_waiters(self):
+        for symbol in ('pthread_cond_signal', 'pthread_cond_broadcast'):
+            vm = workers(2, (0xaa1e03f8, 0xd63f0260, 0xd65f0300), same=False)
+            self.addCleanup(vm.scheduler.parallel.close)
+            q = vm.scheduler
+            vm.uc.reg_write(X0+19, vm.stubs['_'+symbol])
+            waiting = q.ready.pop()
+            waiting.wait = ('cond', DATA, DATA+64, None)
+            q.ready[0].arg = DATA+16
+            vm.uc.reg_write(X0, DATA)
+            # One lane must wake the waiter on the parent. An unrelated
+            # condition can complete without touching the guest queue.
+            self.assertTrue(q.parallel.step(q, CODE+512, RETURN, 100_000))
+            self.assertEqual(q.main.parallel_service, vm.stubs['_'+symbol])
+            self.assertEqual(vm.uc.reg_read(X0), DATA)
+            self.assertEqual(waiting.wait[0], 'cond')
+            self.assertEqual(q.ready[0].context.reg_read(X0), 0)
+            self.assertEqual(q.parallel.report()['committedEmptyNotifies'], 1)
+            self.assertEqual(vm.events[symbol], 1)
+            self.assertEqual(q.call(symbol, DATA, 0, 0, 0), 0)
+            self.assertFalse(waiting.wait)
+            self.assertEqual(q.mutex[DATA+64], waiting.ident)
+            self.assertEqual(list(q.parallel.imports.waiting_conditions(q)), [0])
+            self.assertTrue(all(not q.parallel.imports.worker(q.main, q).entries[i].kind
+                                for i in q.parallel.imports.notify))
+
+    def test_empty_notifications_never_swallow_wait_calls(self):
+        code = (0xaa1e03f8, 0xd63f0260, 0xd65f0300)
+        vm = workers(2, code)
+        vm.uc.reg_write(X0+19, vm.stubs['_pthread_cond_signal'])
+        values, _, stats = join(vm)
+        self.assertEqual(values, [0, 0])
+        self.assertEqual(stats['committedEmptyNotifies'], 2)
+        self.assertEqual(stats['nativeTraps'], 0)
+        self.assertEqual(vm.events['pthread_cond_signal'], 2)
+        self.assertNotIn('pthread_cond_wait', vm.scheduler.parallel.imports.entries.values())
+
     def test_shared_unlock_after_handoff_and_condition_reacquire(self):
         # Preserve LR, get the thread ID, select its mutex and unlock.
         vm = workers(2, (0xaa1e03f8, 0xd63f0280, 0x8b003260, 0xd63f02a0, 0xd65f0300), same=False)

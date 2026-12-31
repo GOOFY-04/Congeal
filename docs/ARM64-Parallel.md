@@ -360,6 +360,16 @@ including attempts that did not result in committed parallel work.
 `committedScalarImports` excludes every discarded call, including a later
 thread reading a page changed by a preceding thread in the same group.
 
+### Condition variables on shared workers
+
+The parked scheduler snapshots the addresses of all sleeping condition
+waiters before a group starts. A worker can finish a signal or broadcast
+only if its condition has no waiter. A wait stops before it can release the
+mutex or change the queue, so a new waiter cannot appear during the group.
+Any possible wake stays on the parent, including timeout handling and mutex
+reacquisition. `committedEmptyNotifies` counts only the empty notifications.
+Isolated execution receives no such snapshot.
+
 ### Bulk LibSystem transfers
 
 The translated short-copy loop still handles requests through 4 KiB.

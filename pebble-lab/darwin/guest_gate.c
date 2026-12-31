@@ -181,6 +181,7 @@ typedef struct {
     PoolRun *pools;
     const HeapQueries *heap;
     uint64_t heap_hits;
+    const uint64_t *waiting_conditions;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -189,7 +190,7 @@ _Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
-_Static_assert(sizeof(Gate) == 488 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 496 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
@@ -201,6 +202,7 @@ enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL
        ARC_UNSAFE_CLAIM = 536870912, PATTERN16 = 1073741824 };
 #define WORKER_UNFAIR UINT32_C(0x80000000)
 #define BULK_MEMORY (RESIZE | ZEROED)
+#define WORKER_NOTIFY (WORKER_MUTEX | WORKER_RW)
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -1125,6 +1127,19 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
         if (!arc_return(gate, entry, x[0]))
             return 0;
         ++gate->inline_calls;
+        return 1;
+    }
+    if (entry->kind == WORKER_NOTIFY) {
+        // Only the parked parent can enqueue a condition waiter and
+        // release its mutex. A pending wait SVC still owns that mutex.
+        const uint64_t *waiting = gate->waiting_conditions;
+        if (!waiting || !x[0] || (x[0] & 3) || waiting[0] > 128 || gate->pending)
+            return 0;
+        for (unsigned i = 1; i <= waiting[0]; ++i)
+            if (waiting[i] == x[0])
+                return 0;
+        ++entry->calls;
+        x[0] = 0;
         return 1;
     }
     if (entry->kind == WORKER_MUTEX || entry->kind == WORKER_RW)

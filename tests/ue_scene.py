@@ -118,7 +118,7 @@ def verify(opts, report):
             'overlapSeconds', 'wallSeconds')}
         for key in ('largeOverlapSeconds', 'largeOverlapRounds', 'committedPoolImports', 'sharedBlocks',
                     'skippedSpinSlices', 'skippedShortStarts', 'selectedPastHead', 'nativeTraps',
-                    'updatedBufferTables', 'committedHeapQueries', 'committedBulkCalls'):
+                    'updatedBufferTables', 'committedHeapQueries', 'committedBulkCalls', 'committedEmptyNotifies'):
             if key in s:  # Also accept archived reports from older engines.
                 summary['parallel'][key] = s[key]
     else:

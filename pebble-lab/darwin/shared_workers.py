@@ -462,9 +462,11 @@ class SharedWorkers:
             return
         bounds = getattr(scheduler.vm, 'stack_bounds_address', None)
         requests = []
+        waiting = spec.waiting_conditions(scheduler)
         for (thread, _), (ctx, pc, resume), view in zip(group, jobs, self.views):
             limits = (thread.stack, thread.stack+thread.size) if bounds else None
-            requests.append((view, ctx, pc, resume, spec.worker(thread, scheduler, shared=True), limits))
+            dispatch = spec.worker(thread, scheduler, shared=True, waiting=waiting)
+            requests.append((view, ctx, pc, resume, dispatch, limits))
         self.group_end.value = int(len(group) < len(scheduler.ready)+1)
         if self.pool:
             outcomes = self.pool.run(requests, stop, micros, Outcome)
