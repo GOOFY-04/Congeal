@@ -443,6 +443,79 @@ class Parallel:
                 return True
         return False
 
+    def _contexts(self, scheduler, group, stop):
+        t = scheduler.current
+        uc = scheduler.vm.uc
+        jobs = []
+        for thread, start in group:
+            if scheduler.publish_tsd:
+                scheduler.ensure_tsd(thread)
+            ctx = thread.context
+            if ctx is None:
+                ctx = uc.context_save()
+            elif thread is t:
+                uc.context_update(ctx)
+            if thread is not t and thread.context is None:
+                ctx.reg_write(X0, thread.arg)
+                for index, value in enumerate(getattr(thread, 'initial_args', ()), 1):
+                    ctx.reg_write(X0+index, value)
+                ctx.reg_write(SP, thread.stack + thread.size - 256)
+                ctx.reg_write(LR, stop)
+            if scheduler.publish_tsd:
+                ctx.reg_write(TPIDRRO, thread.tsd)
+            jobs.append((ctx, start, thread.resume_value if thread is not t else None))
+        return jobs
+
+    def _publish_shared(self, scheduler, group, rows, stop):
+        t, uc = scheduler.current, scheduler.vm.uc
+        for (thread, start), result in zip(group, rows, strict=True):
+            if self.shared.mappings:
+                self._sample_start(start, result, scheduler.vm.imports)
+            if thread is t:
+                uc.context_restore(result.context)
+            else:
+                thread.pc = result.pc
+                thread.context = result.context
+                thread.resume_value = None
+                thread.parallel_done = True
+            # A predicate miss may return to the same allowlisted
+            # import while another lane keeps the group busy. Run it
+            # once on the parent before selecting this thread again.
+            thread.parallel_blocks = result.blocks
+            thread.parallel_spin = bool(result.yields and result.blocks < 256)
+            if result.imports.trapped:
+                thread.parallel_service = result.pc
+            self.import_calls += result.imports.publish(scheduler.vm)
+            self.blocks += result.blocks
+            if thread is scheduler.main and result.pc == stop:
+                self.main_returns += 1
+
+    def wait_peers(self, scheduler, stop, submission):
+        # One bounded, non-speculative group. Keep every queue entry in
+        # place and never invoke a host service inside the device wait.
+        spec = self._imports(scheduler.vm)
+        if not spec:
+            return
+        group = []
+        for thread in islice(scheduler.ready, 8):
+            if (thread is scheduler.current or thread.exited or thread.jit_write or thread.wait
+                    or thread.finishing or thread.suspensions or thread.parallel_done
+                    or thread.resume_object or thread.resume_build or thread.parallel_spin
+                    or thread.parallel_service or thread.pending_return):
+                continue
+            pc = self._start(scheduler, thread, thread.pc, stop)
+            if pc is not None and not self._short_start(pc):
+                group.append((thread, pc))
+            if len(group) == self.workers - 1:
+                break
+        if not group:
+            return
+        jobs = self._contexts(scheduler, group, stop)
+        rows = self.shared.run(scheduler, spec, group, jobs, stop, 2200, submission=submission)
+        if rows is not None:
+            self._publish_shared(scheduler, group, rows, stop)
+            submission.record(rows)
+
     def step(self, scheduler, pc, stop, micros):
         t = scheduler.current
         if not scheduler.ready:
@@ -553,24 +626,7 @@ class Parallel:
         self.main_rounds += int(t is scheduler.main)
         begin = time.perf_counter_ns()
         uc = scheduler.vm.uc
-        jobs = []
-        for thread, start in group:
-            if scheduler.publish_tsd:
-                scheduler.ensure_tsd(thread)
-            ctx = thread.context
-            if ctx is None:
-                ctx = uc.context_save()
-            elif thread is t:
-                uc.context_update(ctx)
-            if thread is not t and thread.context is None:
-                ctx.reg_write(X0, thread.arg)
-                for index, value in enumerate(getattr(thread, 'initial_args', ()), 1):
-                    ctx.reg_write(X0+index, value)
-                ctx.reg_write(SP, thread.stack + thread.size - 256)
-                ctx.reg_write(LR, stop)
-            if scheduler.publish_tsd:
-                ctx.reg_write(TPIDRRO, thread.tsd)
-            jobs.append((ctx, start, thread.resume_value if thread is not t else None))
+        jobs = self._contexts(scheduler, group, stop)
         imports = self._imports(scheduler.vm)
         if self.shared:
             rows = self.shared.run(scheduler, imports, group, jobs, stop, micros)
@@ -579,27 +635,7 @@ class Parallel:
                 self.committed += len(rows)
                 self.bypasses += int(skipped and group[1][0] is not scheduler.ready[0])
                 self._record(rows)
-                for (thread, start), result in zip(group, rows, strict=True):
-                    if self.shared.mappings:
-                        self._sample_start(start, result, scheduler.vm.imports)
-                    if thread is t:
-                        uc.context_restore(result.context)
-                    else:
-                        thread.pc = result.pc
-                        thread.context = result.context
-                        thread.resume_value = None
-                        thread.parallel_done = True
-                    # A predicate miss may return to the same allowlisted
-                    # import while another lane keeps the group busy. Run it
-                    # once on the parent before selecting this thread again.
-                    thread.parallel_blocks = result.blocks
-                    thread.parallel_spin = bool(result.yields and result.blocks < 256)
-                    if result.imports.trapped:
-                        thread.parallel_service = result.pc
-                    self.import_calls += result.imports.publish(scheduler.vm)
-                    self.blocks += result.blocks
-                    if thread is scheduler.main and result.pc == stop:
-                        self.main_returns += 1
+                self._publish_shared(scheduler, group, rows, stop)
                 self.wall_ns += time.perf_counter_ns()-begin
                 if (self.shared.mappings and sum(row.blocks for row in rows) < 4096
                         and any(row.imports.trapped for row in rows)

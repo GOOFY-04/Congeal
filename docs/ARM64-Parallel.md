@@ -1442,3 +1442,35 @@ dispatch overhead. Lane zero already contributes to `hostThreadNanoseconds`.
 Do not add `committedCPUSeconds` to those counters. It samples the same
 threads during translated slices. Short intervals can be below the
 resolution of the Windows CPU clock.
+
+### Guest execution during a Vulkan wait
+
+An updated vector engine exports `congeal_wait_guard_v1`. When native shared
+workers are enabled, a direct guest command-buffer commit can park at the
+service boundary after submitting a single batch. Lane zero waits on the
+original thread. Up to three peers on a four-lane pool can run ordinary
+ARM64 code during the wait. They keep their positions in the ready queue.
+Unsupported services still trap before execution. Their machine state and
+import journals are committed once, after the join. The submitting thread
+then checks status, advances event values and runs its own Metal handlers.
+This works with unretained references because authorizing the group does
+not permit a final release, an allocator service or another GPU submit.
+
+The pool revalidates its memory views before launching. Each private CPU
+flushes its TLB and installs a one-shot barrier covering the full address
+range of all external mappings, including any holes between them. A TLB
+fill, native atomic operation or inline data import that touches this range
+must observe completion before obtaining a usable address. Sparse memory
+and Objective-C services still require the parked parent. The completion
+event also shortens a running slice at the next normal block-clock check.
+The original synchronous path handles older engines, failed preflight,
+split commands, copies requiring additional host synchronization and
+reentrant calls.
+
+`submissionWorkers` records these groups separately from ordinary shared
+rounds, which require at least two guest engines. Its overlap is the union
+of worker intervals within the host's native wait, clipped at each lane's
+first external access. It excludes hint exits. The large variant also
+requires 4,096 block visits per slice. Neither interval estimates GPU
+occupancy or time saved. Handoff time includes preparation and joining.
+Worker CPU samples are a subset of the private thread totals.

@@ -3,6 +3,7 @@
 // until the whole group returns. The calling thread participates as lane 0.
 #include <process.h>
 #include <stdlib.h>
+#include <stdbool.h>
 
 typedef struct {
     void *engine;
@@ -160,14 +161,46 @@ __declspec(dllexport) LanePool *congeal_lanes_open(unsigned count, const LaneAPI
     return pool;
 }
 
-// Borrow only during setup, before the first group. The pool retains
+// Borrow only while parked, including the final CPU sample. The pool retains
 // ownership. Lane zero uses the launch thread and has no private handle.
 __declspec(dllexport) HANDLE congeal_lane_thread(LanePool *pool, unsigned index) {
     return pool && index && index < pool->count ? pool->slots[index].thread : NULL;
 }
 
-__declspec(dllexport) int congeal_lanes_run(LanePool *pool, Lane *lanes, unsigned count) {
-    if (!pool || count < 2 || count > pool->count || !lanes)
+// In a GPU round lane zero waits on the original thread. Only private
+// threads execute guest code. A reusable view can have cached translations
+// for mapped Metal memory, so every such lane needs its own access guard.
+typedef int (*ArmGuard)(void *, void (*)(void *), void *);
+typedef struct {
+    bool (*wait)(void *, bool);
+    void *command;
+    ArmGuard guard;
+    int64_t begin, end, first_access[LANE_CAP];
+    int called, success;
+} CommandWait;
+
+typedef struct {
+    HANDLE event;
+    volatile LONG joined;
+} Fence;
+
+typedef struct {
+    Fence *fence;
+    int64_t *first;
+} Access;
+
+static void before_external(void *opaque) {
+    Access *access = opaque;
+    LARGE_INTEGER stamp;
+    QueryPerformanceCounter(&stamp);
+    *access->first = stamp.QuadPart;
+    WaitForSingleObject(access->fence->event, INFINITE);
+}
+
+static int run_group(LanePool *pool, Lane *lanes, unsigned count, CommandWait *wait) {
+    unsigned base = wait ? 1 : 0;
+    if (!pool || count < 2 - base || count > pool->count - base || !lanes ||
+        (wait && (!wait->guard || !wait->wait || !wait->command || wait->called)))
         return 0;
     for (unsigned i = 0; i < count; i++) {
         Lane *lane = &lanes[i];
@@ -181,20 +214,52 @@ __declspec(dllexport) int congeal_lanes_run(LanePool *pool, Lane *lanes, unsigne
                 return 0;
     }
 
+    Fence fence = {0};
+    Access access[LANE_CAP];
+    if (wait) {
+        fence.event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!fence.event)
+            return 0;
+        for (unsigned i = 0; i < count; i++) {
+            access[i] = (Access){&fence, &wait->first_access[i]};
+            if (!wait->guard(lanes[i].engine, before_external, &access[i])) {
+                for (unsigned k = 0; k < i; k++) {
+                    wait->guard(lanes[k].engine, NULL, NULL);
+                    lanes[k].clock->joined = NULL;
+                }
+                CloseHandle(fence.event);
+                return 0;
+            }
+            lanes[i].clock->joined = &fence.joined;
+        }
+    }
     // Once a lane starts, no replay or early return is permitted. Wait for
     // each completion even on guest faults or a partial submission failure.
     unsigned next;
-    for (next = 1; next < count; next++) {
+    for (next = 1; next < count + base; next++) {
         LaneThread *slot = &pool->slots[next];
-        slot->job = &lanes[next];
+        slot->job = &lanes[next - base];
         if (!SetEvent(slot->ready)) {
             slot->job = NULL;
             break;
         }
     }
-    int ok = next == count;
-    if (ok)
+    int ok = next == count + base;
+    if (wait) {
+        // Keep the backend error on the caller's thread. Even if only
+        // part of the group started, unblock it and join every lane.
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        wait->begin = now.QuadPart;
+        wait->called = 1;
+        wait->success = wait->wait(wait->command, false);
+        QueryPerformanceCounter(&now);
+        wait->end = now.QuadPart;
+        InterlockedExchange(&fence.joined, 1);
+        SetEvent(fence.event);
+    } else if (ok) {
         run_lane(&pool->slots[0].api, &lanes[0]);
+    }
     for (unsigned i = 1; i < next; i++) {
         LaneThread *slot = &pool->slots[i];
         HANDLE events[2] = { slot->done, slot->thread };
@@ -206,5 +271,24 @@ __declspec(dllexport) int congeal_lanes_run(LanePool *pool, Lane *lanes, unsigne
         }
         slot->job = NULL;
     }
+    if (wait) {
+        for (unsigned i = 0; i < count; i++) {
+            lanes[i].clock->joined = NULL;
+            if (!wait->guard(lanes[i].engine, NULL, NULL))
+                ok = 0;
+        }
+        CloseHandle(fence.event);
+    }
     return ok;
+}
+
+__declspec(dllexport) int congeal_lanes_run(LanePool *pool, Lane *lanes, unsigned count) {
+    return run_group(pool, lanes, count, NULL);
+}
+
+__declspec(dllexport) int congeal_lanes_wait(LanePool *pool, Lane *lanes, unsigned count,
+                                            CommandWait *wait, size_t size) {
+    if (!wait || size != sizeof(*wait))
+        return 0;
+    return run_group(pool, lanes, count, wait);
 }

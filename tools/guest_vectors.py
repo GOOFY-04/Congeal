@@ -749,6 +749,7 @@ if (handled) {{
             cpu_exit(env_cpu(env));
             cpu_loop_exit_restore(env_cpu(env), retaddr);
         }
+        congeal_wait_external(uc, addr);
         hit->generation = uc->congeal_map_generation;
         hit->base = mr->addr;
         hit->bytes = MIN(mr->end - mr->addr, rb->used_length);
@@ -775,6 +776,10 @@ if (handled) {{
         cpu_loop_exit_restore(uc->cpu, retaddr);
     }}
 ''' + anchor)
+    anchor = '    address = vaddr_page;'
+    if t.count(anchor) != 1:
+        raise SystemExit('unexpected TLB fill path')
+    t = t.replace(anchor, '    congeal_wait_external(uc, paddr_page);\n' + anchor)
     if t.count('handled = mr && (mr->perms & UC_PROT_') != 2:
         raise SystemExit('missing memory permission retry')
     source.write_text(t, encoding='utf-8', newline='\n')
@@ -1244,6 +1249,9 @@ int congeal_import_routes_v1(uc_engine *uc, uc_hook hh,
     # to the serial code generator. A guest never receives a host address.
     h = h.replace('    uint32_t congeal_rx_count;', '''    uint32_t congeal_rx_count;
     bool congeal_shared_cpu, congeal_started;
+    uint64_t congeal_external_lo, congeal_external_hi;
+    void (*congeal_before_external)(void *);
+    void *congeal_external_cookie;
     uint32_t congeal_touch;
     struct congeal_rmw_span {
         uint64_t generation, base, bytes;
@@ -1529,8 +1537,32 @@ int congeal_sync_v2(uc_engine *dst, uc_engine *src, uint64_t generation,
     }
     dst->congeal_parent = src;
     dst->congeal_parent_text_generation = src->congeal_text_generation;
+    /* Only the parent has the authoritative RAM ownership tags. Keep a
+     * conservative envelope of the validated external rows, including any
+     * holes. A stale view cannot execute after a parent mapping edit. */
+    dst->congeal_external_lo = n ? buffers[0] : UINT64_MAX;
+    dst->congeal_external_hi = n ? buffers[3*n-3] + buffers[3*n-2] : 0;
     dst->congeal_expected = generation;
     return dst->mapped_block_count == mapped;
+}
+
+/* Install a one-shot barrier on a parked worker only. The scheduler owns
+ * the cookie until all lanes have joined. Drop any previously authorized
+ * TLB entries, including vector pair fast paths, before execution. */
+UNICORN_EXPORT
+int congeal_wait_guard_v1(uc_engine *uc, void (*before)(void *), void *cookie)
+{
+    if (!congeal_generation_v1(uc) || !uc->congeal_shared_cpu ||
+        !uc->congeal_parent || (!!before != !!cookie))
+        return 0;
+    if (before && (uc->congeal_before_external ||
+                   uc->congeal_expected != congeal_generation_v1(uc->congeal_parent)))
+        return 0;
+    if (before && uc->congeal_external_hi)
+        uc->tcg_flush_tlb(uc);
+    uc->congeal_before_external = before;
+    uc->congeal_external_cookie = cookie;
+    return 1;
 }
 
 /* A fresh private CPU can use the same tracked direct edges as its
@@ -1585,6 +1617,21 @@ int congeal_sync_v1(uc_engine *dst, uc_engine *src,
     gen_intermediate_code(cpu, tb, max_insns);''')
     src = mark_jump_publication(src, 2)
     code.write_text(src, encoding='utf-8', newline='\n')
+    h += '''
+#ifndef CONGEAL_EXTERNAL_BARRIER
+#define CONGEAL_EXTERNAL_BARRIER
+/* Called before caching a physical page, an atomic span, or borrowing
+ * RAM in the native import bridge. Host callback only, no guest code. */
+static inline void congeal_wait_external(struct uc_struct *uc, uint64_t address)
+{
+    if (uc->congeal_before_external && address >= uc->congeal_external_lo &&
+        address < uc->congeal_external_hi) {
+        uc->congeal_before_external(uc->congeal_external_cookie);
+        uc->congeal_before_external = NULL;
+    }
+}
+#endif
+'''
     for path, content in ((header, h), (api, c), (loop, t)):
         path.write_text(content, encoding='utf-8', newline='\n')
 
@@ -1755,6 +1802,7 @@ static inline uint8_t *congeal_ram_span(struct uc_struct *uc, uint64_t addr,
         offset >= ram->used_length || bytes > ram->used_length - offset) {
         return NULL;
     }
+    congeal_wait_external(uc, addr);
     return (uint8_t *)ram->host + offset;
 }
 

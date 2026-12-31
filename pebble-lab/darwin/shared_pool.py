@@ -39,12 +39,18 @@ class Lane(ct.Structure):
                 ('cpu_ns', Q), ('status', I)]
 
 
+class CommandWait(ct.Structure):
+    _fields_ = [('wait', P), ('command', P), ('guard', P), ('begin', ct.c_int64),
+                ('end', ct.c_int64), ('first_access', ct.c_int64*8), ('called', I), ('success', I)]
+
+
 class NativePool:
     """One private Windows pool, reused until the guest scheduler closes."""
 
     def __init__(self, count):
         self.handle = None
         self.rounds = self.traps = 0
+        self.guarded = getattr(uclib, 'congeal_wait_guard_v1', None)
         self.lanes = (Lane*count)()
         self.dll = lib = ct.CDLL(str(build()))
         lib.congeal_lanes_open.restype = P
@@ -52,6 +58,8 @@ class NativePool:
                                            ct.c_size_t, ct.POINTER(ct.c_int64)]
         lib.congeal_lanes_run.restype = I
         lib.congeal_lanes_run.argtypes = [P, ct.POINTER(Lane), U]
+        lib.congeal_lanes_wait.restype = I
+        lib.congeal_lanes_wait.argtypes = [P, ct.POINTER(Lane), U, ct.POINTER(CommandWait), ct.c_size_t]
         lib.congeal_lanes_close.restype = None
         lib.congeal_lanes_close.argtypes = [P]
         require(Cookie.gate.offset == ct.sizeof(Trap), 'unexpected shared worker cookie alignment')
@@ -99,8 +107,9 @@ class NativePool:
         data.callback = self.dll.congeal_lane_intr
         return data
 
-    def run(self, requests, stop, micros, outcome):
-        require(self.handle and 2 <= len(requests) <= len(self.lanes), 'invalid shared worker pool')
+    def run(self, requests, stop, micros, outcome, submission=None):
+        base = int(submission is not None)
+        require(self.handle and 2 <= len(requests)+base <= len(self.lanes), 'invalid shared worker pool')
         previous = []
         try:
             for i, (view, ctx, pc, resume, dispatch, limits) in enumerate(requests):
@@ -114,14 +123,22 @@ class NativePool:
                                      ct.addressof(hook.lane.trap), pc, stop, micros)
                 dispatch.attach(hook, view, view)
                 previous.append((clock.blocks, clock.yields))
-            require(self.dll.congeal_lanes_run(self.handle, self.lanes, len(requests)),
-                    'failed to submit shared ARM64 worker group')
+            if submission is None:
+                ok = self.dll.congeal_lanes_run(self.handle, self.lanes, len(requests))
+            else:
+                guard = submission.guard
+                ok = self.dll.congeal_lanes_wait(self.handle, self.lanes, len(requests),
+                                                   ct.byref(guard), ct.sizeof(guard))
+                if guard.called:
+                    submission.checked(self.hz)
+            require(ok, 'failed to submit shared ARM64 worker group')
         finally:
             for view, _, _, _, dispatch, _ in requests:
                 if view.hook.current is dispatch:
                     dispatch.detach(view.hook)
 
-        self.rounds += 1
+        if not base:
+            self.rounds += 1
         rows = []
         for i, (view, ctx, _, _, dispatch, _) in enumerate(requests):
             lane, trap = self.lanes[i], view.hook.lane.trap
@@ -148,7 +165,10 @@ class NativePool:
                         0 <= offset < len(dispatch.spec.code), 'invalid shared ARM64 service trap')
                 ctx.reg_write(PC, pc)
                 dispatch.trapped = True
-                self.traps += 1
+                if not base:
+                    self.traps += 1
+            if submission is not None:
+                submission.sample(i, lane, self.hz)
             blocks, hints = previous[i]
             rows.append(outcome(ctx, pc, lane.begin*10**9//self.hz, lane.end*10**9//self.hz,
                                 lane.cpu_ns, view.clock.blocks-blocks, dispatch, view.clock.yields-hints, fault))

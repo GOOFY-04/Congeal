@@ -256,6 +256,61 @@ class PipelineJobs(unittest.TestCase):
                 self.assertEqual(vm.objects[fn][2], 1)
 
 
+class GuardedWait(unittest.TestCase):
+    def test_commit_keeps_callbacks_on_submitter_and_never_waits_twice(self):
+        from metal_jobs import MetalJobs
+        from parallel import Parallel
+        from unicorn.unicorn_py3.unicorn import uclib
+        if not hasattr(uclib, 'congeal_wait_guard_v1'):
+            self.skipTest('requires guarded wait support')
+        for success in (True, False):
+            vm, state, log = prepared(True)
+            s = vm.scheduler
+            s.parallel = Parallel(2, shared=True)
+            self.addCleanup(s.parallel.close)
+            s.metal_jobs = MetalJobs(s)
+            vm.encoder.overlap_present = False
+            vm.encoder.borrowed[COMMAND] = {PIPELINE: vm.objects[PIPELINE]}
+            state['retainedReferences'] = 0
+            vm.heap_size = 4096
+            peer = s.start(CODE+64, 31)
+            self.assertTrue(s.parallel.shared.prepare(vm, s.parallel._imports(vm), 2))
+            # The initial commit must reach the original SVC first.
+            s.parallel.tiny_groups = 3
+            s.parallel.cooldown = 1
+            owner = get_ident()
+            def wait(cb, scheduled):
+                log.append(('completed', cb))
+                log.append(('thread', get_ident(), scheduled))
+                return success
+            def checked(result):
+                if not result:
+                    raise RuntimeError('wait error')
+                return result
+            vm.metal.checked = checked
+            vm.metal_abi.lib.rm_wait = ct.CFUNCTYPE(ct.c_bool, ct.c_void_p, ct.c_bool)(wait)
+            def commit():
+                return invoke(vm, ((COMMIT,), (STATUS,)), receivers=(COMMAND, COMMAND))
+            if success:
+                self.assertEqual(commit(), 4)
+                self.assertEqual(peer.result, 38)
+                self.assertTrue(peer.exited)
+                self.assertEqual(vm.encoder.worker_waits.slices, 1)
+                self.assertEqual(log[3:], [('notify', 4), ('release', CALLBACK), ('release', COMPLETE)])
+                self.assertEqual(vm.encoder.queues.queues[QUEUE].active, 0)
+                self.assertEqual(vm.objects[PIPELINE][2], 2)
+                self.assertEqual(vm.events['objc_msgSend'], 2)
+            else:
+                with self.assertRaisesRegex(RuntimeError, 'wait error'):
+                    commit()
+                self.assertEqual(vm.encoder.submissions, 0)
+                self.assertNotEqual(state['status'], 4)
+                self.assertEqual(len(log), 3)
+            self.assertIsNone(s.submission)
+            self.assertFalse(vm.callbacks.metal_stack)
+            self.assertEqual(log[:3], [('completed', 17), ('thread', owner, False), ('drop', 17)])
+
+
 class Scheduled(unittest.TestCase):
     def test_present_uses_the_producer_queue_until_publication(self):
         # Exercise the real command state machine, including retirement of

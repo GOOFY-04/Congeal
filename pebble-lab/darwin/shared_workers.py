@@ -502,11 +502,15 @@ class SharedWorkers:
                     free &= free - 1
         return slots
 
-    def run(self, scheduler, spec, group, jobs, stop, micros):
+    def run(self, scheduler, spec, group, jobs, stop, micros, *, submission=None):
         # Prepare the complete group first. No fallback or replay is safe
         # after even one CPU has entered shared guest memory.
         writer = any(getattr(t, 'jit_write', False) for t, _ in group)
-        if writer or not self.prepare(scheduler.vm, spec, len(group)):
+        base = int(submission is not None)
+        if writer or not self.prepare(scheduler.vm, spec, len(group)+base):
+            if base:
+                # Failed preflight leaves the command on the ordinary wait.
+                return
             reason = 'jitWriter' if writer else self.last_rejection or 'unknown'
             self.rejections[reason] = self.rejections.get(reason, 0) + 1
             self.fallbacks += 1
@@ -514,12 +518,19 @@ class SharedWorkers:
         bounds = getattr(scheduler.vm, 'stack_bounds_address', None)
         # Keep an engine and its code cache on the same native lane.
         # Reserve previous placements before filling gaps in queue order.
-        slots = self._placement(group)
+        if base:
+            if not self.pool or not self.pool.guarded:
+                return
+            # The submitter needs the original thread for backend TLS.
+            # Skip the parent's lane and retain each private engine's cache.
+            slots = list(range(len(group)))
+        else:
+            slots = self._placement(group)
         requests = [None] * len(group)
         waiting = spec.waiting_conditions(scheduler)
         byrefs = spec.byref_snapshot(scheduler.vm)
         for (thread, _), (ctx, pc, resume), lane in zip(group, jobs, slots, strict=True):
-            view = self.views[lane]
+            view = self.views[lane+base]
             limits = (thread.stack, thread.stack+thread.size) if bounds else None
             dispatch = spec.worker(thread, scheduler, shared=True, waiting=waiting)
             if waiting is not None and waiting[0]:
@@ -528,7 +539,9 @@ class SharedWorkers:
                 dispatch.state.byrefs = byrefs
             requests[lane] = (view, ctx, pc, resume, dispatch, limits)
         self.group_end.value = int(len(group) < len(scheduler.ready)+1)
-        if self.pool:
+        if base:
+            outcomes = self.pool.run(requests, stop, micros, Outcome, submission)
+        elif self.pool:
             outcomes = self.pool.run(requests, stop, micros, Outcome)
         else:
             outcomes = self._threaded(requests, stop, micros)
@@ -536,8 +549,9 @@ class SharedWorkers:
         # original scheduler order, including a trapped SVC on a moved job.
         outcomes = [outcomes[lane] for lane in slots]
         for i, ((thread, _), lane) in enumerate(zip(group, slots)):
-            self.locations[thread.ident] = lane
-            self.moved_jobs += lane != i
+            self.locations[thread.ident] = lane+base
+            if not base:
+                self.moved_jobs += lane != i
         if len(self.locations) > 128:
             self.locations = {tid: lane for tid, lane in self.locations.items() if tid in scheduler.threads}
         spec.deliver_notifications(scheduler, waiting)
@@ -549,12 +563,15 @@ class SharedWorkers:
         # Only here is every engine stopped. A successful first touch
         # advances the mapping generation before the next group starts.
         sparse = getattr(scheduler.vm.extension, 'sparse', None)
-        if sparse is not None:
+        if sparse is not None and not base:
             self.sparse_rounds += 1
         for outcome in outcomes:
             if outcome.fault:
                 resolve_access(scheduler.vm, sparse, outcome)
                 self.sparse_touches += 1
+        if base:
+            # Single-peer waits do not count as multi-engine rounds.
+            return outcomes
         self.rounds += 1
         if getattr(scheduler.vm.extension, 'borrowed', None):
             self.data_rounds += 1

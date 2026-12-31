@@ -155,6 +155,7 @@ class Threads:
         self.clock = None
         self.parallel = None
         self.metal_jobs = None
+        self.submission = None
         self.block_profile = None
         self.yielded = False
         self.progress = None
@@ -1009,6 +1010,11 @@ class Threads:
                             gate.collect()
             else:
                 uc.emu_start(pc, stop, timeout=remaining, count=2_000_000 if quantum else 0)
+            if self.submission is not None:
+                # The SVC is complete and its original context is still
+                # current. The native call must join before another service.
+                submission, self.submission = self.submission, None
+                submission.finish(self, stop)
             if getattr(self, 'present_limit_reached', False):
                 from guest_errors import PresentLimit
                 raise PresentLimit

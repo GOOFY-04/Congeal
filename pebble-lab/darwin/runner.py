@@ -180,6 +180,8 @@ def counters(vm):
            if enc.relaxed_debug_groups else {}),
         gpuNanoseconds=enc.gpu_nanoseconds, gpuTimedBatches=enc.gpu_timed_batches,
         backendSeconds=round(enc.backend_seconds, 6), longestBatchSeconds=round(enc.longest_batch_seconds, 6),
+        **(dict(submissionWorkers=enc.worker_waits.report()) if getattr(enc, 'worker_waits', None)
+           and enc.worker_waits.attempts else {}),
         sleepSeconds=round(system.threads.sleep_seconds, 6),
         guestThreads=len(system.threads.threads), contextSwitches=system.threads.switches,
         **(dict(metalBuilds=system.threads.metal_jobs.report()) if getattr(system.threads, 'metal_jobs', None) else {}),

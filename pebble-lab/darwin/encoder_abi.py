@@ -18,6 +18,7 @@ from readback import GRID_RUN_LIMIT, record_digests, record_widths
 import indirect_compute
 import command_queue
 import pending_graphics
+import submission_wait
 import shared_event
 
 RENDERER = '_$s6Pebble13WorldRendererC'
@@ -163,6 +164,7 @@ class EncoderABI:
         self._present_queue = None
         self.overlap_present = False
         self.deferred_commands = self.deferred_ns = self.deferred_wait_ns = 0
+        self.worker_waits = submission_wait.WaitStats()
         self.pack_ns = self.record_ns = self.commit_ns = self.wait_ns = 0
         self.multi_draws = self.multi_calls = 0
         self.packed_draw_savings = 0
@@ -204,6 +206,10 @@ class EncoderABI:
                 self._present_queue = None
                 if frame.get('readback', True):
                     cleanup.callback(self.vm.metal_abi.finish_download)
+            threads = getattr(getattr(self.vm, 'extension', None), 'threads', None)
+            if getattr(threads, 'submission', None) is not None:
+                cleanup.callback(threads.submission.abandon)
+                threads.submission = None
             pending = getattr(self.vm, 'pending_graphics', None)
             if pending is not None:
                 cleanup.callback(pending.abandon)
@@ -1491,6 +1497,11 @@ class EncoderABI:
                         if state['present']:
                             self._present(state['present'], state)
                         return vm.callbacks.handlers(cmd, state.pop('scheduled', []))
+                    if (batch is records and records is state['records'] and records and not uploads
+                            and not shadows and not indirect_count and submission_wait.eligible(self, cmd, state)):
+                        handoff = submission_wait.Wait(self, cmd, state, cb, batch, started, committed,
+                                                       saved, grouped, event_values)
+                        return 0
                     waiting = committed
                     if self._presenting is not None and self.overlap_present:
                         # This command is in flight. Copy the previous drawable
@@ -1533,9 +1544,14 @@ class EncoderABI:
         self._completed_batch(batch)
 
     def _wait_batch(self, cb, samples):
-        vm, lib = self.vm, self.vm.metal_abi.lib
-        vm.metal.checked(lib.rm_wait(cb, False))
+        vm = self.vm
+        vm.metal.checked(vm.metal_abi.lib.rm_wait(cb, False))
         completed = time.perf_counter_ns()
+        self._batch_times(cb, samples)
+        return completed
+
+    def _batch_times(self, cb, samples):
+        vm, lib = self.vm, self.vm.metal_abi.lib
         require(lib.rm_status(cb) == 4, 'GPU command did not complete')
         if vm.metal_abi.command_times is not None:
             times = (ct.c_uint64 * 4)()
@@ -1544,7 +1560,6 @@ class EncoderABI:
             if 0 < times[2] <= times[3]:
                 self.gpu_nanoseconds += times[3] - times[2]
                 self.gpu_timed_batches += 1
-        return completed
 
     def _complete(self, cmd, state, samples, event_values, records, indirect_count, *, resume=None):
         vm, lib = self.vm, self.vm.metal_abi.lib

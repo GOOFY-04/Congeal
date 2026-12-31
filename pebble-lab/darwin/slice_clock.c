@@ -23,6 +23,7 @@ typedef struct {
     int status;
     uint64_t full_blocks;
     BlockSamples *samples;
+    volatile LONG *joined;
 } SliceClock;
 
 __declspec(dllexport) void arm_slice(SliceClock *clock, uint64_t microseconds) {
@@ -67,7 +68,8 @@ __declspec(dllexport) void check_slice(void *engine, uint64_t pc, uint32_t size,
         }
         samples->next = now.QuadPart + samples->interval;
     }
-    if (now.QuadPart >= clock->deadline) {
+    if (now.QuadPart >= clock->deadline ||
+        (clock->joined && InterlockedCompareExchange(clock->joined, 0, 0))) {
         clock->stopped_at = pc;
         clock->status = clock->stop(engine);
     }

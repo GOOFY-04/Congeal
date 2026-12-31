@@ -2433,6 +2433,76 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(int.from_bytes(vm.uc.mem_read(DATA, 8), 'little'), 2)
         self.assertEqual(sparse.live, CHUNK)
 
+    @unittest.skipUnless(hasattr(uclib, 'congeal_wait_guard_v1'), 'requires guarded wait support')
+    def test_guarded_wait_serializes_warm_load_store_atomic_and_import(self):
+        from guest_scheduler import LR
+        from shared_pool import CommandWait
+        from submission_wait import Wait, WaitStats
+        import time
+        # LDR, STR, LDADDAL and an aligned pattern fill after an ordinary RAM store.
+        for name, words in [('load', (0xf9400000,)), ('store', (0xf9000001,)),
+                            ('atomic', (0xf8e10002,)), ('fill', (0xd61f0060,))]:
+            with self.subTest(operation=name):
+                vm = workers(2, (0xf9000081, *words, 0xd65f03c0))
+                s = vm.scheduler
+                self.addCleanup(s.parallel.close)
+                shared, spec = s.parallel.shared, s.parallel._imports(vm)
+                addr = 0x90000
+                memory = (ct.c_ubyte*4112)()
+                ptr = (ct.addressof(memory)+15) & -16
+                value = ct.c_uint64.from_address(ptr)
+                vm.uc.mem_map_ptr(addr, 4096, 3, ptr)
+                vm.metal_abi = SimpleNamespace(buffers={2: dict(address=addr, size=4096, handle=1,
+                    _worker_storage=(1, None), _worker_mapping=(addr, 4096, ptr))})
+                vm.encoder = SimpleNamespace()
+                vm.uc.mem_write(DATA+128, b'X'*16)
+                self.assertTrue(shared.prepare(vm, spec, 2))
+                peer = s.threads[2]
+                ctx = vm.uc.context_save()
+                marker = DATA+256
+                def reset():
+                    ctx.reg_write_batch([(X0, addr), (X0+1, DATA+128 if name == 'fill' else 5),
+                                         (X0+2, 64), (X0+3, vm.stubs['_memset_pattern16']),
+                                         (X0+4, marker), (LR, RETURN)])
+                def run(wait):
+                    reset()
+                    return shared.run(s, spec, [(peer, CODE+512)], [(ctx, CODE+512, None)],
+                                      RETURN, 200000, submission=wait)[0]
+                # Warm the same worker's TB and TLB before installing a guard.
+                reset()
+                lane = shared.views[1]
+                lane.uc.context_restore(ctx)
+                if name != 'fill':
+                    lane.clock.run(lane.uc, CODE+512, RETURN, 100000)
+                value.value = 13
+                vm.uc.mem_write(marker, bytes(8))
+                log = []
+                def backend(cb, scheduled):
+                    time.sleep(.012)
+                    log.append((cb, scheduled, value.value))
+                    value.value = 41
+                    return True
+                wait = ct.CFUNCTYPE(ct.c_bool, ct.c_void_p, ct.c_bool)(backend)
+                work = Wait.__new__(Wait)
+                work.enc = SimpleNamespace(vm=SimpleNamespace(metal=SimpleNamespace(checked=self.assertTrue)))
+                work.guard = CommandWait(ct.cast(wait, ct.c_void_p), 17, ct.cast(shared.pool.guarded, ct.c_void_p))
+                work.stats, work.intervals = WaitStats(), []
+                row = run(work)
+                self.assertEqual(log, [(17, False, 13)])
+                self.assertEqual(row.pc, RETURN)
+                self.assertFalse(row.imports.trapped)
+                self.assertEqual(work.stats.guards, 1)
+                self.assertTrue(int.from_bytes(vm.uc.mem_read(marker, 8), 'little'))
+                if name == 'load':
+                    self.assertEqual(row.context.reg_read(X0), 41)
+                elif name == 'atomic':
+                    self.assertEqual(row.context.reg_read(X0+2), 41)
+                    self.assertEqual(value.value, 46)
+                elif name == 'store':
+                    self.assertEqual(value.value, 5)
+                else:
+                    self.assertEqual(bytes(vm.uc.mem_read(addr, 64)), b'X'*64)
+
     def test_atomic_cache_rechecks_alignment_bounds_and_new_mappings(self):
         from guest_scheduler import LR
         # Use one non-native lane directly to control every resume. The
