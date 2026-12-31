@@ -1005,7 +1005,8 @@ class Threads:
                         track = self.parallel and self.parallel.shared
                         if track:
                             before = self.clock.blocks
-                            if (not short and gate and self.parallel.probe_compute(self, t, budget)):
+                            if not short and gate and (target := self.parallel.probe_compute(self, t, budget)):
+                                self.clock.state.quiet_target = target
                                 self.clock.state.interrupts = gate.interrupt_count
                             if t.compute_ready:
                                 self.parallel.unpaired_compute += 1
@@ -1026,6 +1027,7 @@ class Threads:
                             if self.clock.state.compute_stop and not (self.yielded or self.reslice):
                                 t.compute_ready = True
                                 self.parallel.compute_stops += 1
+                                self.parallel.early_stops += self.clock.state.quiet_target == 1
                         self.hint_yields = hints
                     finally:
                         self.slice_stop = None

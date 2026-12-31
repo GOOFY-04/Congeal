@@ -26,7 +26,7 @@ typedef struct {
     volatile LONG *joined;
     const uint64_t *interrupts;
     uint64_t previous;
-    uint32_t quiet, compute_stop;
+    uint32_t quiet, compute_stop, quiet_target;
 } SliceClock;
 
 __declspec(dllexport) void arm_slice(SliceClock *clock, uint64_t microseconds) {
@@ -74,15 +74,15 @@ __declspec(dllexport) void check_slice(void *engine, uint64_t pc, uint32_t size,
         }
         samples->next = now.QuadPart + samples->interval;
     }
-    // Parent only. Two complete intervals without an import trap are
-    // evidence of compute work after a burst of serial object services.
+    // Parent only. Require two complete intervals without an import
+    // unless a peer has already stopped in compute and is ready to pair.
     // Stop at the real block entry. A timer, external wait or pending
     // service always owns its own stop, never a synthetic return.
     if (clock->interrupts && now.QuadPart < clock->deadline) {
         uint64_t count = *clock->interrupts;
         clock->quiet = count == clock->previous ? clock->quiet + 1 : 0;
         clock->previous = count;
-        clock->compute_stop = clock->quiet >= 2;
+        clock->compute_stop = clock->quiet >= (clock->quiet_target == 1 ? 1u : 2u);
     }
     if (clock->compute_stop || now.QuadPart >= clock->deadline ||
         (clock->joined && InterlockedCompareExchange(clock->joined, 0, 0))) {

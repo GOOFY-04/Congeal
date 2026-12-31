@@ -1051,7 +1051,52 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(list(s.ready), [a, b, c])
         self.assertTrue(all(peer.context is None for peer in s.ready))
 
-    def test_only_computing_peers_join_a_probed_slice(self):
+    def test_compute_probe_uses_one_interval_only_for_an_available_partner(self):
+        from slice_clock import SliceClock
+        from unicorn.arm64_const import UC_ARM64_REG_PC as PC
+        vm = workers(2, (0xf1000400, 0x54ffffe1, 0xd65f03c0))
+        q = vm.scheduler
+        p = q.parallel
+        self.addCleanup(p.close)
+        p.shared.mappings = ((0, 0, 0),)
+        first, second = q.ready
+        first.parallel_blocks = 8192
+        second.compute_ready = True
+        clock = q.clock or SliceClock(vm.uc)
+        entry = CODE + 512
+        for waiting, intervals in ((False, 1), (True, 2)):
+            second.parallel_done = waiting
+            clock.state.quiet_target = p.probe_compute(q, q.main, 10_000)
+            self.assertEqual(clock.state.quiet_target, intervals)
+            read = vm.uc.reg_read
+            vm.uc.reg_write(X0, 10000)
+            before = clock.blocks
+            clock.state.interrupts = vm.native_gate.interrupt_count
+            clock.run(vm.uc, entry, RETURN, 1_000_000)
+            self.assertEqual((clock.blocks-before, read(X0), read(PC)),
+                             (4096*intervals, 10001-4096*intervals, entry))
+            self.assertTrue(clock.state.compute_stop)
+            clock.state.interrupts = None
+            clock.run(vm.uc, entry, RETURN, 1_000_000)
+            self.assertEqual((read(X0), read(PC)), (0, RETURN))
+
+    def test_probed_slice_uses_one_long_fallback_after_excluding_pending_services(self):
+        vm = workers(3, INC, 3, same=False)
+        q = vm.scheduler
+        p = q.parallel
+        self.addCleanup(p.close)
+        p.shared.mappings = ((0, 0, 0),)
+        a, b, c = q.ready
+        q.main.compute_ready = True
+        a.parallel_blocks = b.parallel_blocks = c.parallel_blocks = 16384
+        a.parallel_service, b.pending_return = a.pc, DATA
+        vm.uc.reg_write(X0, DATA)
+        self.assertTrue(p.step(q, CODE+512, RETURN, 100_000))
+        self.assertEqual(list(q.ready), [a, b, c])
+        self.assertEqual([peer.parallel_done for peer in q.ready], [False, False, True])
+        self.assertEqual((p.long_partners, p.long_matches), (1, 0))
+
+    def test_probed_slices_prefer_confirmed_work_over_shorter_peers(self):
         vm = workers(3, INC, 3, same=False)
         q = vm.scheduler
         p = q.parallel

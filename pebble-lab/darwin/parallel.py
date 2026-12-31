@@ -240,6 +240,7 @@ class Parallel:
         self.joined_turns = self.joined_waits = 0
         self.compute_stops = self.compute_slices = self.compute_long = self.compute_blocks = 0
         self.unpaired_compute = self.compute_services = self.spin_extensions = 0
+        self.early_stops = self.long_partners = self.long_matches = 0
         self.width_ns = [0] * 9
         self.large_width_ns = [0] * 9
         self.short_starts = {}
@@ -298,7 +299,8 @@ class Parallel:
                     shortServiceTurns=self.service_turns, skippedPartialSpins=self.partial_spins,
                     joinedServiceTurns=self.joined_turns, joinedWaitTurns=self.joined_waits,
                     unpairedCompute=self.unpaired_compute, computeServices=self.compute_services,
-                    extendedSpinTurns=self.spin_extensions,
+                    extendedSpinTurns=self.spin_extensions, earlyComputeStops=self.early_stops,
+                    predictedPartners=self.long_partners, confirmedPartners=self.long_matches,
                     computeStops=self.compute_stops, computeSlices=self.compute_slices,
                     computeLongSlices=self.compute_long, computeBlocks=self.compute_blocks,
                     largeOverlapRounds=self.busy_rounds,
@@ -426,7 +428,7 @@ class Parallel:
     def probe_compute(self, scheduler, thread, micros):
         """Let a long parent continuation meet other CPU-bound Metal workers."""
         if (not self.shared.mappings or not scheduler.ready or micros < 2000
-                or thread.compute_ready or thread.parallel_spin or thread.jit_write
+                or thread.compute_ready or thread.jit_write
                 or thread.finishing or thread.pending_return or thread.suspensions
                 or thread.metal_stack or thread.releasing or thread.copy_stack
                 or scheduler.block_profile or scheduler.vm.pending_graphics is not None
@@ -434,11 +436,19 @@ class Parallel:
             return False
         # A queued continuation may still need its next service. Give it
         # its FIFO turn before pairing. No peer is moved or run twice.
-        return any((peer.compute_ready or peer.parallel_blocks >= 8192)
-                   and not (peer.parallel_spin or peer.parallel_done or peer.wait or peer.exited
-                            or peer.finishing or peer.jit_write or peer.suspensions or peer.resume_object
-                            or peer.resume_build or peer.pending_return)
-                   for peer in islice(scheduler.ready, 8))
+        target = 0
+        for peer in islice(scheduler.ready, 8):
+            if (peer.parallel_spin or peer.parallel_done or peer.wait or peer.exited
+                    or peer.finishing or peer.jit_write or peer.suspensions or peer.resume_object
+                    or peer.resume_build or peer.pending_return):
+                continue
+            if peer.compute_ready:
+                # One complete 4096-block interval suffices for the second
+                # member. A spinner still has its independent hint quota.
+                return 1
+            if not thread.parallel_spin and peer.parallel_blocks >= 8192:
+                target = 2
+        return target
 
     def spin_budget(self, scheduler, t, micros):
         # A hint never substitutes for an instruction. Keep the normal
@@ -649,6 +659,7 @@ class Parallel:
         # same bounded FIFO window, without moving any queue entries.
         prefer_long = mapped and not probe and t.parallel_blocks >= 4096
         short_slots = []
+        partner = None
         for nxt in islice(scheduler.ready, width):
             if nxt is scheduler.main and not shared:
                 reason = 'peerMain'
@@ -658,8 +669,15 @@ class Parallel:
             elif nxt.resume_object or nxt.resume_build:
                 reason = 'peerResume'
             elif mapped and t.compute_ready != nxt.compute_ready:
-                # Do not use a service continuation as filler for a known
-                # compute slice. It gets its own chance to reach the probe.
+                # Prefer confirmed work. Keep one long, ordinary continuation
+                # as a last resort before a confirmed slice runs alone. No
+                # pending SVC, ARC handoff or backoff is bypassed.
+                if (partner is None and t.compute_ready and len(group) == 1
+                        and nxt.parallel_blocks >= 16384 and not nxt.parallel_spin
+                        and not nxt.parallel_service and not nxt.pending_return
+                        and (start := self._start(scheduler, nxt, nxt.pc, stop)) is not None
+                        and start != stop and not self._short_start(start)):
+                    partner = (nxt, start)
                 reason = 'peerBusy'
             elif mapped and nxt.parallel_spin and nxt.spin_streak >= 2:
                 reason = 'peerBusy'
@@ -687,6 +705,9 @@ class Parallel:
             if not shared:
                 break
             skipped = True
+        predicted = partner is not None and len(group) == 1
+        if predicted:
+            group.append(partner)
         if probe and len(group) < len(scheduler.ready)+1:
             # Capacity alone is insufficient. A suspended, service-bound
             # or already committed peer left out of the group forces native
@@ -715,6 +736,9 @@ class Parallel:
             if rows is not None:
                 self.rounds += 1
                 self.committed += len(rows)
+                if predicted:
+                    self.long_partners += 1
+                    self.long_matches += rows[1].blocks >= 4096 and not rows[1].yields
                 self.bypasses += int(skipped and group[1][0] is not scheduler.ready[0])
                 self._record(rows)
                 self._publish_shared(scheduler, group, rows, stop)

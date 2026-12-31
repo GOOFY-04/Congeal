@@ -96,7 +96,7 @@ class State(ct.Structure):
                 ('blocks', ct.c_uint32), ('status', ct.c_int), ('full_blocks', ct.c_uint64),
                 ('samples', ct.POINTER(BlockSamples)), ('joined', ct.c_void_p),
                 ('interrupts', ct.c_void_p), ('previous', ct.c_uint64),
-                ('quiet', ct.c_uint32), ('compute_stop', ct.c_uint32)]
+                ('quiet', ct.c_uint32), ('compute_stop', ct.c_uint32), ('quiet_target', ct.c_uint32)]
 
 
 def build(source=None):
