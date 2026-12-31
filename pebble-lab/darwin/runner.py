@@ -613,7 +613,7 @@ class Launcher:
         require(time.monotonic() < self.deadline, 'guest execution timeout')
         record = dict(pid=pid, parent=parent.pid if parent else None)
         self.report['processes'].append(record)
-        vm = shader_cache = None
+        vm = shader_cache = captures = None
         start = time.monotonic()
         try:
             image = program.image(path)
@@ -824,8 +824,11 @@ class Launcher:
                     vm.encoder.on_present, finish_capture = tail_capture(
                         options.capture_frames, options.capture_last, record, started=start)
                 else:
+                    if getattr(options, 'shared_workers', False) and getattr(options, 'swapchain', False):
+                        captures = CaptureWriter()
+                        finish_capture = system.finish_capture = captures.finish
                     vm.encoder.on_present = frame_capture(options.capture_frames, options.capture_at, record,
-                                                          started=start)
+                                                          started=start, writer=captures)
             limit = 0 if parent else getattr(options, 'stop_after_present', 0)
             images = () if parent else getattr(options, 'stop_after_png', ())
             if limit or images:
@@ -911,6 +914,8 @@ class Launcher:
                 record['stop'] = dict(kind='ChildStopped')
             raise
         finally:
+            if captures:
+                captures.close()
             if vm is not None:
                 if getattr(system.threads, 'parallel', None):
                     system.threads.parallel.close()
@@ -1117,7 +1122,28 @@ def tail_capture(folder, count, info, *, started=None):
     return remember, finish
 
 
-def frame_capture(folder, numbers, info, *, started=None):
+class CaptureWriter:
+    """Compress at most one immutable frame while the guest continues."""
+
+    def __init__(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.pool = ThreadPoolExecutor(1, thread_name_prefix='capture')
+        self.job = None
+
+    def submit(self, write, pixels, rows):
+        self.finish()
+        self.job = self.pool.submit(write, bytes(pixels)), rows
+
+    def finish(self):
+        if self.job is not None:
+            (future, rows), self.job = self.job, None
+            rows.append(future.result())
+
+    def close(self):
+        self.pool.shutdown(wait=True)
+
+
+def frame_capture(folder, numbers, info, *, started=None, writer=None):
     """Capture completed drawables only. Filenames never depend on guest data."""
     from capture_directory import new_directory
     from PIL import Image
@@ -1139,9 +1165,15 @@ def frame_capture(folder, numbers, info, *, started=None):
                 'frame capture needs BGRA8 pixels')
         total += len(raw)
         require(total <= 256 << 20, 'frame capture budget exceeded')
-        with (root/f'frame-{n:06d}.png').open('xb') as f:
-            Image.frombytes('RGBA', (w, h), raw, 'raw', 'BGRA').save(f, format='PNG')
-        rows.append(dict(present=n, width=w, height=h, sha256=hashlib.sha256(raw).hexdigest(), **stamp))
+        def write(pixels):
+            with (root/f'frame-{n:06d}.png').open('xb') as f:
+                Image.frombytes('RGBA', (w, h), pixels, 'raw', 'BGRA').save(f, format='PNG')
+            return dict(present=n, width=w, height=h, sha256=hashlib.sha256(pixels).hexdigest(), **stamp)
+
+        if writer is None:
+            rows.append(write(raw))
+        else:
+            writer.submit(write, raw, rows)
         selected.remove(n)
 
     return save

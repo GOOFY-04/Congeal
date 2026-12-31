@@ -105,6 +105,8 @@ def exercise(opts):
             if opts.crew and n == 50:
                 # Read a completed capture from the preceding frame. The
                 # candidates and prices vary between runs of the shipping app.
+                if finish := getattr(self.vm.extension, 'finish_capture', None):
+                    finish()
                 with Image.open(opts.out/'frames/frame-000049.png') as frame:
                     click(steps, 51, *hire_button(frame))
             if n in steps:

@@ -415,6 +415,34 @@ class FrameCaptureTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 frame_capture(folder, [1], {})
 
+    def test_shared_capture_owns_pixels_and_joins_before_publication(self):
+        from runner import CaptureWriter, frame_capture
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            folder, info = Path(tmp)/'frames', {}
+            writer = CaptureWriter()
+            try:
+                save = frame_capture(folder, [2, 3, 4], info, started=10., writer=writer)
+                pixels = bytearray(4)
+                for n in (2, 3):
+                    pixels[0] = n
+                    with patch('runner.time.monotonic', return_value=10.+n):
+                        save(dict(presented=n, width=1, height=1), pixels)
+                    self.assertEqual(len(info['capturedFrames']), n-2)
+                pixels[0] = 0
+                writer.finish()
+                writer.finish()
+                self.assertEqual([r['elapsedSeconds'] for r in info['capturedFrames']], [2., 3.])
+                self.assertEqual([r['sha256'] for r in info['capturedFrames']],
+                                 [hashlib.sha256(bytes([n, 0, 0, 0])).hexdigest() for n in (2, 3)])
+                (folder/'frame-000004.png').touch()
+                save(dict(presented=4, width=1, height=1), pixels)
+                with self.assertRaises(FileExistsError):
+                    writer.finish()
+                self.assertEqual(len(info['capturedFrames']), 2)
+            finally:
+                writer.close()
+
     def test_capture_tail_keeps_only_final_completed_pixels_and_original_times(self):
         from runner import tail_capture
         from unittest.mock import patch

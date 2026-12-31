@@ -1699,12 +1699,12 @@ class SharedTests(unittest.TestCase):
     def test_render_pass_workers_claim_attachments_and_invalidate_replacements(self):
         from encoder_abi import EncoderABI, PASS
         from guest_arena import pool_fixture, call
-        from native_gate import PASS_OPS, PASS_SLOTS
+        from native_gate import ATTACHMENT_OPS, PASS_SLOTS
 
         vm = pool_fixture()
         vm.encoder = EncoderABI(vm)
         s = vm.extension.threads
-        selectors = {name: vm.objc.sel(name) for name in PASS_OPS + ('setObject:atIndexedSubscript:',)}
+        selectors = {name: vm.objc.sel(name) for name in ATTACHMENT_OPS + ('setObject:atIndexedSubscript:',)}
         vm.objc._selector_names.update({p: name for name, p in selectors.items()})
 
         def send(ptr, name, a=0, b=0):

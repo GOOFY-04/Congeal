@@ -318,8 +318,8 @@ class HostSends(ct.Structure):
 POOL_ROWS = 128
 PASS_KINDS = ('MTLRenderPassDescriptor', ATTACH_KINDS[0] + 'Array', *ATTACH_KINDS)
 PASS_GETTERS = ('colorAttachments', 'depthAttachment', 'stencilAttachment')
-PASS_OPS = (*PASS_GETTERS, 'objectAtIndexedSubscript:', *ATTACH_OPS, 'loadAction', 'storeAction')
-PASS_NAMES = (PASS_GETTERS, PASS_OPS[3:4], *(PASS_OPS[4:],)*3)
+ATTACHMENT_OPS = (*PASS_GETTERS, 'objectAtIndexedSubscript:', *ATTACH_OPS, 'loadAction', 'storeAction')
+PASS_NAMES = (PASS_GETTERS, ATTACHMENT_OPS[3:4], *(ATTACHMENT_OPS[4:],)*3)
 PASS_SLOTS, PASS_LOG = 512, 128
 
 
@@ -328,7 +328,7 @@ class PassSlot(ct.Structure):
 
 
 class PassTable(ct.Structure):
-    _fields_ = [('selectors', Q * len(PASS_OPS)), ('slots', PassSlot * PASS_SLOTS)]
+    _fields_ = [('selectors', Q * len(ATTACHMENT_OPS)), ('slots', PassSlot * PASS_SLOTS)]
 
 
 class PassRun(ct.Structure):
@@ -972,7 +972,7 @@ class NativeGate:
                 name = COMMAND_OPS[code & 3]
             elif code & LOG_PASS:
                 token = run.passes.contents.tokens[code & ~LOG_PASS]
-                ptr, name = token & ~15, PASS_OPS[token & 15]
+                ptr, name = token & ~15, ATTACHMENT_OPS[token & 15]
             elif code & LOG_RENDER:
                 ptr, name = run.render.contents.receiver, ENCODER_OPS[code & ~LOG_RENDER]
             else:
@@ -1525,8 +1525,8 @@ class NativeGate:
             self.pools.passes = ct.pointer(self.passes)
         frozen = vm.objc._selector_names
         if self.pass_names != len(frozen):
-            names = {name: p for p, name in frozen.items() if name in PASS_OPS}
-            self.pass_table.selectors[:] = [names.get(name, 0) for name in PASS_OPS]
+            names = {name: p for p, name in frozen.items() if name in ATTACHMENT_OPS}
+            self.pass_table.selectors[:] = [names.get(name, 0) for name in ATTACHMENT_OPS]
             self.pass_names = len(frozen)
         slot = self.pass_table.slots[(ptr >> 4) & (PASS_SLOTS-1)]
         slot.fields[:len(fields)] = fields
@@ -1551,7 +1551,7 @@ class NativeGate:
                 vm.objects[ptr].data[ATTACH_FIELDS[op-4]] = value
             elif op in (11, 12):
                 vm.encoder.unchanged_textures += 1
-            vm.events['msg.'+PASS_OPS[op]] += 1
+            vm.events['msg.'+ATTACHMENT_OPS[op]] += 1
 
     def capture_attachment(self, receiver, op, child):
         """A checked host send can start a bounded run on just one attachment."""
