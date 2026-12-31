@@ -48,7 +48,7 @@ class ScalarImports:
         self.dispose = set()
         self.unfair = set()
         self.lock_calls = self.rw_calls = self.unfair_calls = 0
-        self.nil_calls = self.pool_calls = self.heap_calls = 0
+        self.nil_calls = self.pool_calls = self.heap_calls = self.resource_calls = 0
         self.allow_pools = bool(parent.state.pools)
         for index, entry in enumerate(parent.state.entries[:self.count]):
             if (entry.kind == NIL_ARC or (entry.kind == SERVICE and
@@ -151,6 +151,8 @@ class ScalarImports:
             # invalidate them before another group can run. Only the cursor is
             # mutable across lanes. All other heap metadata stays private.
             gate = scheduler.vm.native_gate
+            if gate.resource_methods is not None:
+                dispatch.state.resources = gate.state.resources
             if gate.heap_queries is not None:
                 # Frozen until every worker has stopped. Counts stay private.
                 dispatch.state.heap = gate.state.heap
@@ -289,7 +291,7 @@ class Dispatch:
     def calls(self):
         state = self.state
         pools = self.pools.messages + self.pools.functions if self.pools else 0
-        return (pools + state.heap_hits + state.inline_math + state.identity_calls + state.tsd_calls + state.inline_tlv +
+        return (pools + state.heap_hits + state.resource_count + state.inline_math + state.identity_calls + state.tsd_calls + state.inline_tlv +
                 state.vector_calls + state.inline_calls + state.lock_calls + state.rw_calls +
                 sum(self.entries[i].calls for i in self.spec.counted))
 
@@ -319,6 +321,9 @@ class Dispatch:
                     if self.entries[index].kind == WALL_TIME:
                         vm.events['sys.116'] += calls
                         self.spec.wall_calls += calls
+        if state.resource_count:
+            self.spec.resource_calls += state.resource_count
+            host.publish_resource_sends(state)
         if state.heap_hits:
             host.publish_heap_queries(state.heap_hits)
             self.spec.heap_calls += state.heap_hits

@@ -71,6 +71,8 @@ class Arena:
         # key check of GuestProcess._free. Replace on changed keys even
         # when the total number of outstanding loans is unchanged.
         borrowed = system.borrowed
+        if not borrowed and not self.protected and not system.zone_allocations and self.state.can_free:
+            return
         if system.zone_allocations or len(borrowed) > BORROW_LIMIT:
             self.state.can_free = 0
             return

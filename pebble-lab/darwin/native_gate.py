@@ -273,6 +273,10 @@ class PoolRun(ct.Structure):
 HEAP_QUERY = 'heapBufferSizeAndAlignWithLength:options:'
 
 
+class ResourceMethods(ct.Structure):
+    _fields_ = [('slots', ct.POINTER(Owner)), ('selectors', Q*2), ('masks', Q*2)]
+
+
 class HeapQueries(ct.Structure):
     _fields_ = [('receiver', Q), ('selector', Q), ('rows', (Q*4)*64)]
 
@@ -295,15 +299,17 @@ class Gate(ct.Structure):
                 ('pthread', Q), ('rw_calls', Q), ('identity_calls', Q), ('nil_messages', Q),
                 ('vector_calls', Q), ('host', ct.POINTER(HostSends)), ('pools', ct.POINTER(PoolRun)),
                 ('heap', ct.POINTER(HeapQueries)), ('heap_hits', Q),
-                ('waiting_conditions', ct.POINTER(Q)), ('byrefs', ct.POINTER(Q))]
+                ('waiting_conditions', ct.POINTER(Q)), ('byrefs', ct.POINTER(Q)),
+                ('resources', ct.POINTER(ResourceMethods)), ('resource_count', Q), ('resource_sends', Q*32)]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 504 and ct.sizeof(PoolRun) == 3160
+                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 776 and ct.sizeof(PoolRun) == 3160
                 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600 and ct.sizeof(HeapQueries) == 2064
+                and ct.sizeof(ResourceMethods) == 40
                 and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208
                 and ct.sizeof(BindingRun) == 85120,
                 'native import ABI mismatch')
@@ -455,7 +461,8 @@ class NativeGate:
         self.host = HostSends()
         self.pools = PoolRun()
         self.heap_queries = None
-        self.heap_hits = self.bulk_calls = 0
+        self.heap_hits = self.bulk_calls = self.resource_calls = 0
+        self.resource_methods = None
         self.state.cosine = ct.cast(self.crt.cos, P)
         self.state.draws = ct.pointer(self.draws)
         if self.arena:
@@ -530,9 +537,41 @@ class NativeGate:
         # for an out-of-line resource. A new checked send must resolve it.
         self.host.selectors[:] = (0,) * len(HOST_OPS)
         self.forget_device()
+        self.state.resources = self.resource_methods = None
         self.pools.receiver = self.pools.alloc = self.pools.init = self.pools.release = 0
         self.host.receiver = self.host.guard = 0
         self.lock_cell = None
+
+    def capture_resource_method(self, ptr, op, obj):
+        vm, a = self.vm, self.state.args
+        if (self.message_index is None or not self.state.pools or not ptr or ptr & 15
+                or a[0] != ptr or not a[1] or not vm.objc.registered or vm.pending_graphics
+                or vm.callbacks.deallocators or vm.objc._selector_names.get(a[1]) != op
+                or obj.slot is None or obj.kind not in RESOURCE_KINDS or obj.kind in vm.objc.classes):
+            return
+        methods = self.resource_methods
+        if methods is None:
+            self.resource_methods = methods = ResourceMethods(self.ownership.slots)
+            self.state.resources = ct.pointer(methods)
+        index = int(op == 'release')
+        if methods.selectors[index] in (0, a[1]):
+            methods.selectors[index] = a[1]
+            methods.masks[index] |= 1 << RESOURCE_KINDS[obj.kind]
+
+    def publish_resource_sends(self, state):
+        count = state.resource_count
+        sends = state.resource_sends[:count]
+        state.resource_count = 0
+        self.objc_calls += count
+        self.resource_calls += count
+        self.state.inline_calls += count
+        vm = self.vm
+        vm.events['objc_msgSend'] += count
+        for token in sends:
+            op = 'release' if token & 1 else 'retain'
+            vm.events['msg.'+op] += 1
+            vm.last_selectors.append(op)
+            vm.recent.append('msg '+op+' '+hex(token & ~1))
 
     def forget_device(self, ptr=None):
         if self.heap_queries is not None and (ptr is None or self.heap_queries.receiver == ptr):
@@ -1156,6 +1195,8 @@ class NativeGate:
                                  and not getattr(self.vm.callbacks, 'deallocators', None))
 
     def _drain_messages(self):
+        if self.state.resource_count:
+            self.publish_resource_sends(self.state)
         if self.state.heap_hits:
             self.publish_heap_queries(self.state.heap_hits)
             self.state.heap_hits = 0

@@ -360,6 +360,17 @@ including attempts that did not result in committed parallel work.
 `committedScalarImports` excludes every discarded call, including a later
 thread reading a page changed by a preceding thread in the same group.
 
+### Native Metal ownership messages
+
+The checked dispatch can learn an immutable retain or release selector
+for a concrete Metal resource kind with a live native ownership slot.
+Only that kind can use the selector. A class change clears both learned
+masks. Shared lanes use atomic compare-and-exchange on the same count and
+stop on pending encoder holds, overflow or the last reference. Weak
+clearing, cleanup and guest overrides remain on the parent. Each lane
+records at most 32 messages before draining its diagnostic history.
+`inlineResourceSends` includes the shared subset `committedResourceSends`.
+
 ### Block capture lifetimes
 
 Shared workers can dispose a non-final reference to a forwarded
@@ -427,7 +438,9 @@ With live Metal mappings, a service return in fewer than 512 blocks can
 defer that starting PC for 128 scheduling opportunities. The table holds
 at most 256 entries. Two previously long slices can pass a group cooldown.
 A short YIELD loop gets its ordinary turn when other producers are queued.
-When all runnable threads fit in the pool they can wake each other directly.
+When all runnable threads join the pool they can wake each other directly.
+If selection leaves a queued thread out, `skippedPartialSpins` counts the
+short spinners removed from the proposed group.
 These choices only affect which engine takes the next turn.
 
 `selectedPastHead` counts committed groups that passed the first queued peer.
@@ -1269,6 +1282,11 @@ selectors, weak slots and nested autorelease pools.
 ### Shared mapping refresh and short pattern writes
 
 Workers merge the two sorted address lists when refreshing guest mappings.
+A smaller group refreshes only the engines that will execute. Each idle
+engine must synchronize with the latest parent generation before rejoining,
+even when the parent address space has not changed since the previous
+group. The native entry guard independently rejects stale generations.
+`deferredViewSyncs` counts each unneeded lane refresh at a generation change.
 When the parent exposes, retires or places a Metal resource it records the
 changed handle in a host-only journal. A complete sequence since the last
 successful refresh allows the scheduler to recheck just those identities.

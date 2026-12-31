@@ -64,6 +64,27 @@ threshold. These are instrumented snapshots with different scheduling
 and translation boundaries. The intervals can include spinning. The
 timings do not establish a steady frame rate or sustained multicore use.
 
+Changing `--worker-count` to four also exposes four guest CPUs to the
+engine. The following two runs use that setting throughout. The latter
+includes narrower scheduling of short spinners, deferred synchronization
+of parked CPUs and checked Metal reference-count messages.
+
+| Four-worker window replay | Before | After |
+| --- | ---: | ---: |
+| Process time | 80.454 s | 76.578 s |
+| Menu to final capture | 20.500 s | 19.657 s |
+| Native groups | 5,514 | 3,024 |
+| Native YIELD exits | 8,180 | 2,532 |
+| Overlapping engine intervals | 362.7 ms | 367.0 ms |
+| Long-slice overlap | 148.1 ms | 143.7 ms |
+| Peak simultaneous engines | 4 | 4 |
+
+Both passed the 49 visible presents and six-event check. The later run
+deferred 1,649 parked engine refreshes. It handled 6,994 resource ownership
+messages inline, including 45 on shared workers. Four engines showed
+little sustained overlap and took longer than the two-worker run. Keep
+shared scheduling opt-in and measure the intended workload.
+
 ## Unity IL2CPP
 
 [Pal3.Unity v0.97](https://github.com/0x7c13/Pal3.Unity/releases/tag/v0.97) ships a universal Unity 6000.7.0f1 build. The selected slice loads UnityPlayer and the ARM64 GameAssembly library with its original IL2CPP metadata. Two space key presses advanced the notices and reached the localized data directory chooser at 800 × 600. This checks native compiled C# code, input, text and rendering. [The engine](https://github.com/0x7c13/Pal3.Unity) requires user-owned original game data. No such data was loaded. The test does not reach gameplay and FMOD reported no audio device.

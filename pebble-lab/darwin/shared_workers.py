@@ -268,6 +268,7 @@ class SharedWorkers:
         self.pool = None
         self.count = count
         self.views = []
+        self.fresh = self.deferred_syncs = 0
         self.group_end = ct.c_uint32(1)
         self.generation = None
         self.disabled = False
@@ -298,6 +299,7 @@ class SharedWorkers:
         for view in self.views:
             view.close()
         self.views.clear()
+        self.fresh = 0
         self.generation = self.jit_key = None
         self.table_key = self.table = self.index = self.edits = None
 
@@ -313,6 +315,7 @@ class SharedWorkers:
                     nativeTraps=self.pool.traps if self.pool else 0,
                     nativeWorkerPreferences=self.pool.placed if self.pool else 0,
                     sharedRebuilds=self.rebuilds, sharedRefreshes=self.refreshes, sharedHints=self.yields,
+                    deferredViewSyncs=self.deferred_syncs,
                     sharedFallbacks=self.fallbacks, sharedFallbackReasons=dict(self.rejections),
                     sharedBlocks=self.blocks,
                     sharedBuildSeconds=round(self.build_ns/1e9, 6))
@@ -408,7 +411,7 @@ class SharedWorkers:
         if self.generation == generation:
             if self.mappings != mappings or (self.views and self.views[0].parent is not parent):
                 return self._reject('identity')
-            if reuse and len(self.views) >= count:
+            if reuse and self.fresh >= count:
                 return True
         begin = time.perf_counter_ns()
         try:
@@ -416,13 +419,19 @@ class SharedWorkers:
                 if not any(start == GATE and end == GATE+65535 and mode == 5
                            for start, end, mode in intersecting(parent, GATE, GATE+65536)):
                     return self._reject('gate')
-                if self.views and all(view.sync(generation, buffers) for view in self.views):
+                self.fresh = 0
+                if self.views:
                     self.refreshes += 1
-                else:
-                    self.clear()
-                    self.rebuilds += 1
-                self.generation = generation
-                self.mappings = mappings
+                    self.deferred_syncs += max(0, len(self.views)-count)
+            # Every submission uses a prefix of the pool. The engine also
+            # rejects stale views at emu_start. Refresh a parked lane only
+            # when it re-enters the prefix, even on an unchanged generation.
+            if not self.views or not all(view.sync(generation, buffers)
+                                         for view in self.views[self.fresh:count]):
+                self.clear()
+                self.rebuilds += 1
+            self.generation = generation
+            self.mappings = mappings
             if self.native and self.pool is None:
                 from shared_pool import NativePool
                 pool = NativePool(self.count)
@@ -432,6 +441,7 @@ class SharedWorkers:
                     self.native = False
             while len(self.views) < count:
                 self.views.append(View(parent, spec, generation, self.group_end, self.pool, buffers))
+            self.fresh = max(self.fresh, count)
         except UnsupportedView:
             self.clear()
             self.disabled = True

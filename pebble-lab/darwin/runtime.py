@@ -393,8 +393,12 @@ class Darwin:
         ob[2] = count
         if not count:
             kind=ob[0]
-            if kind=='NSAutoreleasePool' and ob[1]:
-                self.service('objc_autoreleasePoolPop',ob[1],0,0,0)
+            if kind=='NSAutoreleasePool':
+                if ob[1]:
+                    self.service('objc_autoreleasePoolPop',ob[1],0,0,0)
+                self._drop_associations(p)
+                del self.objects[p]
+                return p
             if kind=='NSTimer' and ob[1]:
                 self.ref(ob[1]['target'],-1)
                 self.ref(ob[1]['info'],-1)
@@ -441,13 +445,15 @@ class Darwin:
             if kind=='MTLLibrary':self.library_records.pop(p,None)
             if kind=='MTLFunction':self.function_records.pop(p,None)
             if kind=='MTLFunction':self.metal_functions.pop(p,None)
-            if p in self.metal_labels:self.ref(self.metal_labels.pop(p),-1)
-            if self.objc:self.objc.drop_refs(p)
+            self._drop_associations(p)
             if kind=='MTLDevice' and (gate:=getattr(self,'native_gate',None)):
                 gate.forget_device(p)
             if kind in ('MTLDevice','MTLLibrary','MTLFunction'):self.metal.destroy(ob[1])
             del self.objects[p]
         return p
+    def _drop_associations(self,p):
+        if p in self.metal_labels:self.ref(self.metal_labels.pop(p),-1)
+        if self.objc:self.objc.drop_refs(p)
     def handle(self,p,typ):
         obj=self.objects.get(p)
         if obj is None or (obj[0]!=typ and (obj[0],typ) not in (
@@ -657,7 +663,11 @@ class Darwin:
         # framework probes. ref() still performs final release, weak
         # clearing, pool drains and resource-specific teardown.
         if kind and kind != 'Class' and op in ('retain', 'release', 'autorelease', 'retainCount'):
-            return self.message(p,op,0,0)
+            result = self.message(p,op,0,0)
+            if (not super_call and op in ('retain','release')
+                    and (obj := self.objects.get(p)) is not None and type(obj) is self.native_resource_type):
+                self.native_gate.capture_resource_method(p, op, obj)
+            return result
         if kind == 'MTLFunction' and op in ('patchType', 'patchControlPointCount'):
             # Only ordinary vertex functions are accepted by the raster path.
             return 0
@@ -739,7 +749,17 @@ class Darwin:
             raise NotImplementedError('init '+str(self.objects.get(p,[None])[0]))
         return self.message(p,op,*args[:3])
     def service(self,name,a,b,c,d,*rest):
+        if name=='objc_autoreleasePoolPop':
+            token,items=self.pools.pop()
+            require(a==token,'autorelease pool order')
+            if items:
+                for p in reversed(items):self.ref(p,-1)
+            return 0
         if self.frameworks:
+            if name=='objc_msgSend':
+                return self.dispatch(False,a,b,c,d,*rest)
+            if name=='objc_msgSendSuper2':
+                return self.dispatch(True,a,b,c,d,*rest)
             if name in self.cg.functions:return self.cg.call(name,a,b,c,d,*rest)
             if name in ('CGRectGetHeight','CGRectGetWidth'):
                 return self.kit._return_doubles(abs(self.kit._doubles(4)[3 if name.endswith('Height') else 2]))
@@ -784,8 +804,6 @@ class Darwin:
                 return 0
             if self.audio and name in self.audio.functions:return self.audio.call(name,a,b,c,d,*rest)
             if name in self.callbacks.functions:return self.callbacks.call(name,a,b,c,d)
-            if name in ('objc_msgSend','objc_msgSendSuper2'):
-                return self.dispatch(name=='objc_msgSendSuper2',a,b,c,d,*rest)
             if name=='swift_stdlib_random':
                 require(b<=1<<20,'oversized random buffer')
                 if b:self.uc.mem_write(a,os.urandom(b))
@@ -865,11 +883,6 @@ class Darwin:
             token=self.alloc(8)
             self.pools.append((token,[]))
             return token
-        if name=='objc_autoreleasePoolPop':
-            token,items=self.pools.pop()
-            require(a==token,'autorelease pool order')
-            for p in reversed(items):self.ref(p,-1)
-            return 0
         if name=='objc_retainAutoreleasedReturnValue' and getattr(self.extension,'arc_returns',False):
             thread=self.extension.threads.current
             pending,thread.pending_return=thread.pending_return,0

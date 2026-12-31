@@ -505,6 +505,37 @@ class ArenaTests(unittest.TestCase):
             self.assertNotIn(pool, vm.objects)
             self.assertFalse(vm.pools)
 
+    def test_resource_selectors_invalidate_on_class_and_address_reuse(self):
+        from objc_registry import Method
+        vm = pool_fixture()
+        gate = vm.native_gate
+        ptr = vm.obj('MTLTexture', dict(device=1))
+        retain = vm.selectors['retain']
+        for _ in range(2):
+            self.assertEqual(call(vm, 'objc_msgSend', ptr, retain), ptr)
+        self.assertEqual(gate.resource_calls, 1)
+        for _ in range(3):
+            vm.ref(ptr, -1)
+        self.assertNotIn(ptr, vm.objects)
+        # A new token may share the same address but has a different class.
+        original = vm.alloc
+        vm.alloc = lambda n: ptr
+        vm.obj('MTLBuffer', dict(device=1))
+        vm.alloc = original
+        self.assertEqual(call(vm, 'objc_msgSend', ptr, retain), ptr)
+        self.assertEqual(gate.resource_calls, 1)
+        self.assertEqual(vm.objects[ptr][2], 2)
+        cls = vm.objc.allocate_pair(vm.objc.cls('NSObject'), 'MTLBuffer', 0)
+        addr = CODE+1024
+        vm.uc.mem_write(addr, struct.pack('<2I', 0xD28004A0, 0xD65F03C0))
+        vm.objc.pending_pairs[cls][0].methods['retain'] = Method('retain', retain, 'Q@:', addr, False)
+        vm.objc.register_pair(cls)
+        self.assertFalse(gate.state.resources)
+        self.assertEqual(call(vm, 'objc_msgSend', ptr, retain), 37)
+        self.assertEqual(vm.events['imp.retain'], 1)
+        self.assertEqual(vm.objects[ptr][2], 2)
+        self.assertEqual(gate.resource_calls, 1)
+
     def test_pool_custom_method_and_intervening_retain(self):
         from objc_registry import Method
         vm = pool_fixture()

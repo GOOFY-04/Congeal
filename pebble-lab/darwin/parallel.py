@@ -225,7 +225,7 @@ class Parallel:
         self.max_overlap = self.overlap_ns = self.cpu_ns = self.wall_ns = self.pages = 0
         self.cooldown = self.tiny_groups = self.avoided_groups = 0
         self.bypasses = self.spin_skips = self.busy_rounds = self.busy_ns = 0
-        self.service_turns = 0
+        self.service_turns = self.partial_spins = 0
         self.short_starts = {}
         self.short_skips = 0
         self.gate_returns = self.gate_calls = self.gate_stops = 0
@@ -251,6 +251,7 @@ class Parallel:
                     committedNilImports=self.imports.nil_calls if self.imports else 0,
                     committedPoolImports=self.imports.pool_calls if self.imports else 0,
                     committedHeapQueries=self.imports.heap_calls if self.imports else 0,
+                    committedResourceSends=self.imports.resource_calls if self.imports else 0,
                     committedBulkCalls=self.imports.bulk_calls if self.imports else 0,
                     committedEmptyNotifies=self.imports.notify_calls if self.imports else 0,
                     committedBlockDisposals=self.imports.dispose_calls if self.imports else 0,
@@ -265,7 +266,7 @@ class Parallel:
                     overlapSeconds=round(self.overlap_ns / 1e9, 6),
                     shortGroupSkips=self.avoided_groups, skippedSpinSlices=self.spin_skips,
                     selectedPastHead=self.bypasses, skippedShortStarts=self.short_skips,
-                    shortServiceTurns=self.service_turns,
+                    shortServiceTurns=self.service_turns, skippedPartialSpins=self.partial_spins,
                     largeOverlapRounds=self.busy_rounds,
                     largeOverlapSeconds=round(self.busy_ns / 1e9, 6),
                     committedCPUSeconds=round(self.cpu_ns / 1e9, 6),
@@ -461,6 +462,18 @@ class Parallel:
             if not shared:
                 break
             skipped = True
+        if probe and len(group) < len(scheduler.ready)+1:
+            # Capacity alone is insufficient. A suspended, service-bound
+            # or already committed peer left out of the group forces native
+            # YIELD to stop. Do not launch known short spinners in that case.
+            if t.parallel_spin:
+                self.partial_spins += 1
+                return False
+            active = [pair for pair in group if not pair[0].parallel_spin]
+            if len(active) != len(group):
+                self.partial_spins += len(group) - len(active)
+                group = active
+                skipped = True
         if len(group) < 2:
             if self.cooldown:
                 self.cooldown -= 1

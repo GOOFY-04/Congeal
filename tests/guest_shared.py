@@ -784,6 +784,28 @@ class SharedTests(unittest.TestCase):
         self.assertTrue(s.ready[0].parallel_done)
         self.assertEqual(p.report()['committedSlices'], 2)
 
+    def test_partial_pool_drops_spinners_only_after_checking_actual_eligibility(self):
+        vm = workers(3, INC, 3, same=False)
+        q = vm.scheduler
+        q.parallel.close()
+        p = q.parallel = Parallel(4, shared=True)
+        self.addCleanup(p.close)
+        p.shared.mappings = ((0, 0, 0),)
+        first, spinner, last = q.ready
+        first.pc = vm.stubs['_probe']
+        spinner.parallel_spin = q.main.parallel_spin = True
+        vm.uc.reg_write(X0, DATA)
+        self.assertFalse(p.step(q, CODE+512, RETURN, 100_000))
+        self.assertEqual(p.report()['skippedPartialSpins'], 1)
+        self.assertEqual(p.report()['committedSlices'], 0)
+        q.main.parallel_spin = False
+        self.assertTrue(p.step(q, CODE+512, RETURN, 100_000))
+        self.assertEqual(p.report()['skippedPartialSpins'], 2)
+        self.assertEqual(p.report()['committedSlices'], 2)
+        self.assertEqual(list(q.ready), [first, spinner, last])
+        self.assertFalse(first.parallel_done or spinner.parallel_done)
+        self.assertTrue(last.parallel_done)
+
     def test_long_pair_can_pass_service_backoff(self):
         vm = workers(2, INC, 3, same=False)
         s = vm.scheduler
@@ -870,6 +892,54 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(vm.native_gate.bulk_calls, 1)
         spec = s.parallel._imports(vm)
         self.assertFalse(spec.worker(peer, s).entries[next(iter(spec.bulk))].kind)
+
+    def test_shared_resource_sends_stop_before_final_release(self):
+        from guest_arena import pool_fixture, call
+        vm = pool_fixture()
+        q, gate = vm.extension.threads, vm.native_gate
+        retain, release = vm.selectors['retain'], vm.selectors['release']
+        texture = vm.obj('MTLTexture', dict(device=1))
+        slot = vm.alloc(8)
+        vm.objc.store_weak(slot, texture)
+        self.assertEqual(call(vm, 'objc_msgSend', texture, retain), texture)
+        self.assertEqual(call(vm, 'objc_msgSend', texture, release), 0)
+        self.assertEqual(gate.resource_calls, 0)
+        # A pending encoder reference must still force a checked call.
+        obj = vm.objects[texture]
+        obj.slot.pending = 1
+        self.assertEqual(call(vm, 'objc_msgSend', texture, retain), texture)
+        self.assertEqual(gate.resource_calls, 0)
+        obj.slot.pending = 0
+        self.assertEqual(call(vm, 'objc_msgSend', texture, retain), texture)
+        self.assertEqual(call(vm, 'objc_msgSend', texture, release), 0)
+        self.assertEqual(gate.resource_calls, 2)
+        self.assertEqual(obj[2], 2)
+        q.parallel = Parallel(2, shared=True)
+        self.addCleanup(q.parallel.close)
+        vm.uc.mem_write(CODE, struct.pack('<2I', 0xd63f0260, 0xd65f0300))
+        vm.uc.reg_write_batch([(X0, texture), (X0+1, release), (X0+19, vm.stubs['_objc_msgSend']),
+                               (X0+24, RETURN)])
+        peer = q.start(CODE, texture)
+        peer.initial_args = (release,)
+        self.assertTrue(q.parallel.step(q, CODE, RETURN, 1_000_000))
+        self.assertEqual(q.parallel.report()['committedResourceSends'], 1)
+        self.assertEqual(q.parallel.report()['nativeTraps'], 1)
+        self.assertEqual(obj[2], 1)
+        self.assertEqual(vm.uc.mem_read(slot, 8), struct.pack('<Q', texture))
+        self.assertEqual(sorted([vm.uc.reg_read(X0), peer.context.reg_read(X0)]), [0, texture])
+        self.assertEqual(vm.events['objc_msgSend'], 6)
+        self.assertEqual(vm.events['msg.retain'], vm.events['msg.release'])
+        self.assertEqual(list(vm.last_selectors), ['retain', 'release', 'retain', 'retain', 'release', 'release'])
+        self.assertEqual(gate.objc_calls, 6)
+        self.assertEqual(gate.resource_calls, 3)
+        # The final owner still runs through Darwin.ref and clears weak slots.
+        self.assertEqual(vm.dispatch(False, texture, release), 0)
+        self.assertNotIn(texture, vm.objects)
+        self.assertIsNone(obj.slot)
+        self.assertEqual(vm.uc.mem_read(slot, 8), bytes(8))
+        gate.invalidate_host_sends()
+        self.assertFalse(gate.state.resources)
+        self.assertFalse(q.parallel._imports(vm).worker(peer, q, shared=True).state.resources)
 
     def test_checked_heap_query_returns_both_registers_and_private_counts(self):
         from guest_arena import pool_fixture
@@ -1186,6 +1256,36 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(vm.events['pthread_self'], 4)
         self.assertEqual(result['committedScalarImports'], 4)
         self.assertEqual(result['sharedSlices'], 4)
+
+    def test_parked_views_catch_up_on_reentry_without_another_parent_edit(self):
+        vm = workers(4, INC, 5)
+        p = vm.scheduler.parallel
+        self.addCleanup(p.close)
+        shared, spec = p.shared, p._imports(vm)
+        address = 0x91000
+        vm.uc.mem_map(address, 4096, 3)
+        self.assertTrue(shared.prepare(vm, spec, 4))
+        old = shared.generation
+        for value in (3, 4):
+            vm.uc.mem_unmap(address, 4096)
+            vm.uc.mem_map(address, 4096, 3)
+            vm.uc.mem_write(address, bytes([value]))
+            self.assertTrue(shared.prepare(vm, spec, 2))
+        self.assertEqual(shared.fresh, 2)
+        self.assertEqual(shared.report()['deferredViewSyncs'], 4)
+        self.assertEqual([v.generation for v in shared.views], [shared.generation]*2 + [old]*2)
+        # The engine itself refuses entry, even if given an unrelated PC.
+        with self.assertRaises(u.UcError):
+            shared.views[3].uc.emu_start(CODE+64, CODE+68)
+        self.assertTrue(shared.prepare(vm, spec, 3))
+        self.assertEqual(shared.views[2].generation, shared.generation)
+        self.assertEqual(shared.views[3].generation, old)
+        self.assertTrue(shared.prepare(vm, spec, 4))
+        self.assertEqual(shared.fresh, 4)
+        for view in shared.views:
+            self.assertEqual(view.generation, shared.generation)
+            self.assertEqual(view.uc.mem_read(address, 1), bytes([4]))
+        self.assertEqual(shared.rebuilds, 1)
 
     def test_interleaved_mapping_refresh(self):
         # Change the first, middle and last ranges at once. The middle

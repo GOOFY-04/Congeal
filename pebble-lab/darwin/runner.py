@@ -208,6 +208,7 @@ def counters(vm):
         inlineLockCalls=vm.native_gate.state.lock_calls if vm.native_gate else 0,
         inlineFoundationLockCalls=vm.native_gate.host.locks if vm.native_gate else 0,
         inlineHeapQueries=vm.native_gate.heap_hits if vm.native_gate else 0,
+        inlineResourceSends=vm.native_gate.resource_calls if vm.native_gate else 0,
         inlineBulkCalls=vm.native_gate.bulk_calls if vm.native_gate else 0,
         inlinePoolMessages=vm.native_gate.pools.messages if vm.native_gate else 0,
         inlinePoolFunctions=vm.native_gate.pools.functions if vm.native_gate else 0,

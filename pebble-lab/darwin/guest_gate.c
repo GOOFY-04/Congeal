@@ -130,6 +130,15 @@ typedef struct {
 } PoolRun;
 _Static_assert(sizeof(PoolRun) == 3160, "autorelease pool ABI mismatch");
 
+// Learned selector identities are scoped to a concrete host resource kind.
+// Workers may inspect stable tags and atomically change live counts only.
+// No access to the parent's encoders or ARC handoff state is needed.
+typedef struct {
+    Owner *slots;
+    uint64_t selectors[2], masks[2];
+} ResourceMethods;
+_Static_assert(sizeof(ResourceMethods) == 40, "resource methods ABI mismatch");
+
 // Only the parked parent updates the device query cache. No native device
 // handle, guest pointer dereference or driver call is needed for a hit.
 typedef struct { uint64_t length, options, size, alignment; } HeapRow;
@@ -183,6 +192,8 @@ typedef struct {
     uint64_t heap_hits;
     const uint64_t *waiting_conditions;
     uint64_t *byrefs;
+    const ResourceMethods *resources;
+    uint64_t resource_count, resource_sends[32];
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -191,7 +202,7 @@ _Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
-_Static_assert(sizeof(Gate) == 504 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 776 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
@@ -962,6 +973,43 @@ static int nil_message(Gate *gate, Entry *entry, uint64_t receiver)
     return 1;
 }
 
+static int resource_send(Gate *gate, uint64_t *x)
+{
+    const ResourceMethods *m = gate->resources;
+    uint64_t key = x[0], sel = x[1];
+    if (!m || !key || (key & 15) || !sel || gate->resource_count >= 32 ||
+        gate->pending || gate->draws->limit || (gate->bindings && gate->bindings->limit) ||
+        descriptor_active(gate) || (gate->host && gate->host->used) || gate->heap_hits ||
+        (gate->pools && gate->pools->count))
+        return 0;
+    unsigned release = (sel == m->selectors[1]);
+    if (!release && sel != m->selectors[0])
+        return 0;
+    for (unsigned i = 0; i < ARC_PROBES; ++i) {
+        Owner *slot = m->slots + (((key >> 4) + i) & (ARC_SLOTS - 1));
+        if (slot->token != key)
+            continue;
+        if (slot->pending || slot->binding_kind >= 64 ||
+            !(m->masks[release] & (UINT64_C(1) << slot->binding_kind)))
+            return 0;
+        volatile LONG64 *refs = (volatile LONG64 *)&slot->refs;
+        LONG64 n = InterlockedCompareExchange64(refs, 0, 0);
+        for (;;) {
+            if (n <= (LONG64)release || n == INT64_MAX)
+                return 0; // includes the last decrement
+            LONG64 seen = InterlockedCompareExchange64(refs, release ? n - 1 : n + 1, n);
+            if (seen == n)
+                break;
+            n = seen;
+        }
+        gate->resource_sends[gate->resource_count++] = key | release;
+        if (release)
+            x[0] = 0;
+        return 1;
+    }
+    return 0;
+}
+
 static int heap_query(Gate *gate, uint64_t *x)
 {
     const HeapQueries *h = gate->heap;
@@ -1110,10 +1158,16 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     if (!gate->enabled || index >= gate->count || !gate->draws)
         return 0;
     Entry *entry = gate->entries + index;
-    // Workers can read verified device results but have no object table.
-    if ((entry->kind == SERVICE || entry->kind == WORKER_OBJC) && entry->reg == 1 &&
-        !(gate->arc_return && *gate->arc_return) && heap_query(gate, x))
-        return 1;
+    if (entry->kind == SERVICE || entry->kind == WORKER_OBJC) {
+        if (entry->reg == 1 && x[0] && !(gate->arc_return && *gate->arc_return)) {
+            if (resource_send(gate, x))
+                return 1;
+            if (!gate->resource_count && heap_query(gate, x))
+                return 1;
+        }
+        if (gate->resource_count && (x[0] || entry->reg != 1))
+            return 0; // drain in order before any other journal
+    }
     if (entry->kind == WORKER_OBJC) {
         if (gate->pending || (gate->arc_return && *gate->arc_return))
             return 0;
