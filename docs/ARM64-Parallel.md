@@ -471,6 +471,21 @@ still use checked guest memory. The next submission binds its own thread
 even if it runs on the same engine. Counters stay with each result, and
 speculative snapshots keep their own copies of the lookup tables.
 
+### Reusing private translations
+
+Each shared guest thread prefers the engine it used on its previous
+submission. The scheduler first reserves those engines in queue order,
+then assigns displaced guests to the remaining slots. Only the freshly
+synchronized prefix is eligible, including when the group shrinks.
+A retired pool loses all preferences. This leaves each translation cache
+private and keeps the native pool's engine-to-worker association intact.
+
+After the join the parent puts results back in scheduler order before
+resolving faults, servicing traps or publishing messages. The same ordering
+applies to the fallback thread pool. `sameEngineSlices` counts returns to
+the previous engine and `reassignedSlices` counts placements that differ
+from queue position. The two can overlap. Neither measures cache hits.
+
 ### Choosing runnable shared peers
 
 The shared scheduler can look past a pending host call, suspended peer or

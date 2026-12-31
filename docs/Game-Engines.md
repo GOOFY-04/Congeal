@@ -127,6 +127,22 @@ worker traps did not produce sustained four-way execution. The post-menu
 segment was slightly slower and only one group had four long slices
 without a YIELD exit. Shared scheduling remains opt-in.
 
+A later run enabled [direct branches](ARM64-Parallel.md#fixed-branches)
+on seven validated text regions per worker and
+[reused private translations](ARM64-Parallel.md#reusing-private-translations).
+Of 7,613 slices, 5,695 returned to the same engine (74.8%). Assigning the
+same recorded groups by queue position would give 2,878 (37.8%).
+The count measures placement. It cannot establish cache hits or a speedup.
+
+This run took 76.984 s, including 19.562 s from menu to final capture.
+The preceding build finished about one second sooner. Two or more engines
+overlapped for 326.4 ms, long slices for 120.4 ms, and four engines for
+14.6 ms. Of 2,744 native groups, 1,797 had no long slice. Workers trapped
+4,648 times, including 1,956 Objective-C message sends. The replay verified
+49 visible frames, eight captures, six input events, 26,740 draws, 3,105
+dispatches and 1,104 submissions. No pipeline failed and no guest slice
+was replayed or sent through a shared fallback.
+
 ## Unity IL2CPP
 
 [Pal3.Unity v0.97](https://github.com/0x7c13/Pal3.Unity/releases/tag/v0.97) ships a universal Unity 6000.7.0f1 build. The selected slice loads UnityPlayer and the ARM64 GameAssembly library with its original IL2CPP metadata. Two space key presses advanced the notices and reached the localized data directory chooser at 800 × 600. This checks native compiled C# code, input, text and rendering. [The engine](https://github.com/0x7c13/Pal3.Unity) requires user-owned original game data. No such data was loaded. The test does not reach gameplay and FMOD reported no audio device.

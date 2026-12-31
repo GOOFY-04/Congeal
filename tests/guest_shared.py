@@ -1547,6 +1547,43 @@ class SharedTests(unittest.TestCase):
             join(vm)
         self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA, 8))[0], 2)
 
+    def test_engine_reuse_preserves_guest_order_when_group_changes(self):
+        from unicorn.arm64_const import UC_ARM64_REG_LR as LR
+        # Save LR, call pthread_self, return. One moved task traps at probe.
+        for native in (True, False):
+            with self.subTest(native=native):
+                vm = workers(4, (0xaa1e03f8, 0xd63f0260, 0xd65f0300), native=native)
+                vm.code(640, 0xd63f02c0, 0xd65f0300)
+                vm.uc.reg_write_batch([(X0+19, vm.stubs['_pthread_self']), (LR, RETURN)])
+                scheduler = vm.scheduler
+                parallel = scheduler.parallel
+                self.addCleanup(parallel.close)
+                shared, spec = parallel.shared, parallel._imports(vm)
+                for ids, slots, trap in (
+                    ((2, 3, 4, 5), (0, 1, 2, 3), None),
+                    ((4, 2, 5, 3), (2, 0, 3, 1), 4),
+                    ((5, 2), (1, 0), 2),
+                    ((4, 5, 3, 2), (2, 1, 3, 0), 3),
+                ):
+                    if len(ids) == 2:
+                        vm.uc.mem_map(0x94000, 4096, 3)  # Park two stale views.
+                    group = [(scheduler.threads[t], CODE + (640 if t == trap else 512)) for t in ids]
+                    jobs = [(vm.uc.context_save(), pc, 100 + t.ident) for t, pc in group]
+                    rows = shared.run(scheduler, spec, group, jobs, RETURN, 200_000)
+                    self.assertEqual(tuple(shared.locations[t] for t in ids), slots)
+                    for tid, row, job in zip(ids, rows, jobs, strict=True):
+                        self.assertEqual(bool(row.imports.trapped), tid == trap)
+                        self.assertEqual(row.pc, vm.stubs['_probe'] if tid == trap else RETURN)
+                        self.assertEqual(row.context.reg_read(X0), 100 + tid if tid == trap else tid)
+                        if native:
+                            self.assertIs(row.context, job[0])
+                self.assertEqual(shared.report()['sameEngineSlices'], 8)
+                self.assertEqual(shared.report()['reassignedSlices'], 9)
+                self.assertEqual(vm.events['probe'], 0)
+                vm.code(640, 0xd65f03c0)
+                self.assertTrue(shared.prepare(vm, spec, 4))
+                self.assertEqual(shared.locations, {})
+
     def test_native_group_validation_and_context_reuse(self):
         from shared_workers import Outcome
         from unicorn.arm64_const import UC_ARM64_REG_LR as LR

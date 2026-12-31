@@ -277,6 +277,8 @@ class SharedWorkers:
         self.count = count
         self.views = []
         self.linked_text = []
+        self.locations = {}
+        self.reused_engines = self.moved_jobs = 0
         self.fresh = self.deferred_syncs = 0
         self.group_end = ct.c_uint32(1)
         self.generation = None
@@ -308,6 +310,7 @@ class SharedWorkers:
         for view in self.views:
             view.close()
         self.views.clear()
+        self.locations.clear()
         self.fresh = 0
         self.generation = self.jit_key = None
         self.table_key = self.table = self.index = self.edits = None
@@ -324,6 +327,7 @@ class SharedWorkers:
                     nativeTraps=self.pool.traps if self.pool else 0,
                     nativeWorkerPreferences=self.pool.placed if self.pool else 0,
                     workerTextRegions=self.linked_text.copy(),
+                    sameEngineSlices=self.reused_engines, reassignedSlices=self.moved_jobs,
                     sharedRebuilds=self.rebuilds, sharedRefreshes=self.refreshes, sharedHints=self.yields,
                     deferredViewSyncs=self.deferred_syncs,
                     sharedFallbacks=self.fallbacks, sharedFallbackReasons=dict(self.rejections),
@@ -479,6 +483,24 @@ class SharedWorkers:
                 metal._worker_edits = self.edits = []
         return True
 
+    def _placement(self, group):
+        """Select a permutation of the synchronized prefix, in guest order."""
+        count = len(group)
+        free = (1 << count) - 1
+        slots = [-1] * count
+        for i, (thread, _) in enumerate(group):
+            lane = self.locations.get(thread.ident)
+            if lane is not None and free & (1 << lane):
+                free ^= 1 << lane
+                slots[i] = lane
+                self.reused_engines += 1
+        if free:
+            for i, lane in enumerate(slots):
+                if lane == -1:
+                    slots[i] = (free & -free).bit_length() - 1
+                    free &= free - 1
+        return slots
+
     def run(self, scheduler, spec, group, jobs, stop, micros):
         # Prepare the complete group first. No fallback or replay is safe
         # after even one CPU has entered shared guest memory.
@@ -489,22 +511,34 @@ class SharedWorkers:
             self.fallbacks += 1
             return
         bounds = getattr(scheduler.vm, 'stack_bounds_address', None)
-        requests = []
+        # Keep an engine and its code cache on the same native lane.
+        # Reserve previous placements before filling gaps in queue order.
+        slots = self._placement(group)
+        requests = [None] * len(group)
         waiting = spec.waiting_conditions(scheduler)
         byrefs = spec.byref_snapshot(scheduler.vm)
-        for (thread, _), (ctx, pc, resume), view in zip(group, jobs, self.views):
+        for (thread, _), (ctx, pc, resume), lane in zip(group, jobs, slots, strict=True):
+            view = self.views[lane]
             limits = (thread.stack, thread.stack+thread.size) if bounds else None
             dispatch = spec.worker(thread, scheduler, shared=True, waiting=waiting)
             if waiting is not None and waiting[0]:
                 dispatch.state.wake_group = ct.addressof(self.group_end)
             if byrefs is not None:
                 dispatch.state.byrefs = byrefs
-            requests.append((view, ctx, pc, resume, dispatch, limits))
+            requests[lane] = (view, ctx, pc, resume, dispatch, limits)
         self.group_end.value = int(len(group) < len(scheduler.ready)+1)
         if self.pool:
             outcomes = self.pool.run(requests, stop, micros, Outcome)
         else:
             outcomes = self._threaded(requests, stop, micros)
+        # The parent must still resolve faults and publish outcomes in the
+        # original scheduler order, including a trapped SVC on a moved job.
+        outcomes = [outcomes[lane] for lane in slots]
+        for i, ((thread, _), lane) in enumerate(zip(group, slots)):
+            self.locations[thread.ident] = lane
+            self.moved_jobs += lane != i
+        if len(self.locations) > 128:
+            self.locations = {tid: lane for tid, lane in self.locations.items() if tid in scheduler.threads}
         spec.deliver_notifications(scheduler, waiting)
         if byrefs is not None:
             # The real wait queues and block table stayed frozen throughout.
