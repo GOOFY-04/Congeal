@@ -23,10 +23,12 @@ is loaded. This mode is opt-in.
 For Director's Cut add `--shared-workers` to either UE5 test. The
 [window replay](../tests/ue_scene.py) accepts `--worker-count 4` as well.
 The scheduler may start a smaller group when there are fewer ready threads.
-Both modes keep game input, Objective-C services and GPU submissions on
-the parent. The test checks for concurrent translated work, valid heap
-mappings, all six input events and all eight captures. The later capture
-at frame 47 allows for variation in the menu transition.
+The parent handles input, GPU submissions and Objective-C calls that
+require shared state changes. Workers can handle checked getters and
+selected reference count operations. The test checks for concurrent
+translated work, valid heap mappings, all six input events and all eight
+captures. The later capture at frame 47 allows for variation in the menu
+transition.
 
 | 49-frame replay, in run order | Process time | Shared rounds | With heap mappings | CPU overlap |
 | --- | ---: | ---: | ---: | ---: |
@@ -42,6 +44,12 @@ fallbacks, replayed slices and pipeline failures. These are short checks.
 Cooperative scheduling was faster on average and remains the default.
 
 ### Visible UE5 scheduling check
+
+The first and latest retained four-worker builds in this series completed
+the same short window check in 80.454 s and 74.328 s. Worker traps fell
+from 6,302 to 3,814, but overlap between two or more long slices fell
+from 148.1 ms to 120.8 ms. Keep shared workers opt-in. The measurements
+below follow run order and include startup unless marked otherwise.
 
 The later 960 × 540 Vulkan window replay used two guest CPUs, two shared
 workers and six pointer events. Both local runs verified all eight
@@ -172,6 +180,13 @@ at 1.73 s, including 1.14 s synchronizing engines and 0.40 s validating
 buffer identities and ranges. The scheduler still stops for allocations,
 contended locks and GPU submission. Fewer traps explain part of the change
 in scheduling. The timings do not establish sustained multicore scaling.
+
+A separate experiment let workers resume after the parent handled pairs
+of Objective-C calls in queue order. Of 387 resumed slices, 337 stopped
+at another message send before reaching 4,096 blocks. Only 31 reached
+that threshold without a YIELD exit. Long-slice overlap rose to 156.2 ms,
+but worker traps rose from 3,814 to 4,314 and elapsed time from 74.328 s
+to 76.109 s. The window and input checks passed. We dropped this change.
 
 ## Unity IL2CPP
 
