@@ -101,9 +101,22 @@
                         </Viewbox>
                         <TextBlock Text="Congeal" FontSize="25" FontWeight="SemiBold" Foreground="White" VerticalAlignment="Center"/>
                     </StackPanel>
-                    <TextBlock Text="ARM64    /    METAL    /    VULKAN" FontSize="10.5" Margin="1,11,0,28" Foreground="#A6AFCC"/>
+                    <TextBlock Text="ARM64    /    METAL    /    VULKAN" FontSize="10.5" Margin="1,11,0,20" Foreground="#A6AFCC"/>
+                    <Button x:Name="LibraryNav" Style="{StaticResource SideAction}" Click="OpenLibrary" Padding="9,10" Margin="0,0,0,4">
+                        <StackPanel Orientation="Horizontal" Width="158">
+                            <Path Fill="#C8C4FF" VerticalAlignment="Center" Data="M0,0H6V6H0Z M9,0H15V6H9Z M0,9H6V15H0Z M9,9H15V15H9Z"/>
+                            <TextBlock x:Name="LibraryNavText" Margin="12,0,0,0" FontSize="14"/>
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="SetupNav" Style="{StaticResource SideAction}" Click="OpenSetup" Padding="9,10" Margin="0,0,0,14">
+                        <StackPanel Orientation="Horizontal" Width="158">
+                            <Path Stroke="#C8C4FF" StrokeThickness="1.5" VerticalAlignment="Center"
+                                  Data="M0,3H3 M7,3H15 M0,11H9 M13,11H15 M3,1H7V5H3Z M9,9H13V13H9Z"/>
+                            <TextBlock x:Name="SetupNavText" Margin="12,0,0,0" FontSize="14"/>
+                        </StackPanel>
+                    </Button>
                     <Border Height="1" Background="#323950"/>
-                    <DockPanel Margin="0,15,0,9">
+                    <DockPanel Margin="0,12,0,8">
                         <Button x:Name="Clear" DockPanel.Dock="Right" Click="ClearHistory" Style="{StaticResource SideAction}"/>
                         <TextBlock x:Name="RecentTitle" Style="{StaticResource SideLabel}"/>
                     </DockPanel>
@@ -143,8 +156,73 @@
             </Grid.RowDefinitions>
             <DockPanel Margin="0,0,0,18">
                 <Button x:Name="LanguageButton" DockPanel.Dock="Right" Padding="12,5" VerticalAlignment="Center" FontSize="12" Click="SwitchLanguage"/>
+                <Button x:Name="PinButton" DockPanel.Dock="Right" Margin="0,0,10,0" Padding="12,5" VerticalAlignment="Center" FontSize="12" Click="PinCurrent"/>
                 <TextBlock x:Name="TitleText" FontSize="25" FontWeight="SemiBold"/>
             </DockPanel>
+            <Grid x:Name="LibraryView" Grid.Row="1" Grid.RowSpan="2" Visibility="Collapsed" Margin="0,0,0,14">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+                <Border Background="#ECECFF" BorderBrush="#DADAFB" BorderThickness="1" CornerRadius="12" Padding="20,16">
+                    <DockPanel>
+                        <Viewbox DockPanel.Dock="Right" Width="112" Height="90" Margin="12,0,6,0">
+                            <Canvas Width="122" Height="98">
+                                <Ellipse Fill="#DAD9FA" Canvas.Left="9" Canvas.Top="76" Width="104" Height="16"/>
+                                <Path Fill="#7164EA" Data="M12,36 Q12,29 19,29 H44 L54,38 H103 Q110,38 110,45 V78 Q110,85 103,85 H19 Q12,85 12,78 Z"/>
+                                <Border Canvas.Left="43" Canvas.Top="7" Width="51" Height="57" CornerRadius="9" Background="#FFFFFF"
+                                        BorderBrush="#CDCCF5" BorderThickness="1" RenderTransformOrigin="0.5,0.5">
+                                    <Border.RenderTransform><RotateTransform Angle="12"/></Border.RenderTransform>
+                                    <Path Fill="#675BE9" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                          Data="M0,0H10V10H0Z M14,0H24V10H14Z M0,14H10V24H0Z M14,14H24V24H14Z"/>
+                                </Border>
+                                <Path Fill="#968AFF" Data="M12,78 L5,54 Q3,47 11,47 H99 Q106,47 108,54 L114,78 Q115,85 108,85 H21 Q14,85 12,78Z"/>
+                                <Ellipse Canvas.Left="84" Canvas.Top="59" Width="34" Height="34" Stroke="#ECECFF" StrokeThickness="3" Fill="#167969"/>
+                                <Path Stroke="White" StrokeThickness="2.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                      Data="M95,76 H107 M101,70 V82"/>
+                            </Canvas>
+                        </Viewbox>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock x:Name="AddTitle" FontWeight="SemiBold" FontSize="18" Foreground="#2B285E"/>
+                            <TextBlock x:Name="AddHint" FontSize="13" Foreground="#585985" Margin="0,4,0,14" TextWrapping="Wrap"/>
+                            <StackPanel Orientation="Horizontal">
+                                <Button x:Name="AddFolder" Click="PickFolder" Padding="15,7" Background="{StaticResource Accent}" Foreground="White" BorderThickness="0"/>
+                                <Button x:Name="AddZip" Click="PickZip" Padding="15,7" Margin="10,0,0,0"/>
+                            </StackPanel>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <DockPanel Grid.Row="1" Margin="0,18,0,10">
+                    <Border x:Name="SearchBox" DockPanel.Dock="Right" Background="White" CornerRadius="7"
+                            BorderBrush="#D9DDEC" BorderThickness="1" Padding="10,5" Width="214">
+                        <DockPanel>
+                            <Path Stroke="#727B94" StrokeThickness="1.5" VerticalAlignment="Center" Margin="0,0,9,0"
+                                  Data="M11,6 A5,5 0 1 1 1,6 A5,5 0 1 1 11,6 M10,10 L14,14"/>
+                            <Button x:Name="ClearSearch" DockPanel.Dock="Right" Padding="3,0" Content="×"
+                                    Click="ResetSearch" BorderThickness="0" Foreground="{StaticResource Muted}"/>
+                            <Grid>
+                                <TextBlock x:Name="FindHint" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{StaticResource Muted}" FontSize="13"/>
+                                <TextBox x:Name="FindApp" Background="Transparent" BorderThickness="0" FontSize="13" MaxLength="120"
+                                         VerticalContentAlignment="Center" TextChanged="FilterLibrary"/>
+                            </Grid>
+                        </DockPanel>
+                    </Border>
+                    <TextBlock x:Name="LibraryCount" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                </DockPanel>
+                <Border Grid.Row="2" Background="White" CornerRadius="10" BorderBrush="#D9DDEC" BorderThickness="1" Padding="4,3">
+                    <Grid>
+                        <StackPanel x:Name="LibraryEmpty" VerticalAlignment="Center" Margin="24,0">
+                            <TextBlock x:Name="EmptyHeading" FontSize="16" TextAlignment="Center" FontWeight="SemiBold"/>
+                            <TextBlock x:Name="EmptyHint" FontSize="13" Foreground="{StaticResource Muted}" Margin="0,7,0,0"
+                                       TextAlignment="Center" TextWrapping="Wrap" MaxWidth="440" LineHeight="21"/>
+                        </StackPanel>
+                        <ScrollViewer x:Name="LibraryScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <StackPanel x:Name="LibraryItems"/>
+                        </ScrollViewer>
+                    </Grid>
+                </Border>
+            </Grid>
             <Border Grid.Row="1" x:Name="DropArea" Background="White" CornerRadius="12" BorderBrush="#D9DDEC" BorderThickness="1" Padding="16,8">
                 <StackPanel VerticalAlignment="Center">
                     <Image x:Name="BundleIcon" Width="64" Height="64" Margin="0,0,0,6"
@@ -223,7 +301,7 @@
             </Border>
             <StackPanel Grid.Row="4">
                 <TextBlock x:Name="Warning" TextWrapping="Wrap" FontSize="12" Foreground="#626B81" Margin="0,12,0,14" LineHeight="17"/>
-                <DockPanel LastChildFill="False">
+                <DockPanel x:Name="RunActions" LastChildFill="False">
                     <Button x:Name="Launch" DockPanel.Dock="Right" Click="StartGame" Width="147" Height="41" Background="{StaticResource Accent}" Foreground="White" BorderThickness="0" FontSize="15"/>
                     <Button x:Name="Stop" DockPanel.Dock="Right" Click="StopGame" Margin="0,0,10,0" Width="86" IsEnabled="False"/>
                     <Button x:Name="Report" DockPanel.Dock="Left" Click="OpenReport" IsEnabled="False"/>

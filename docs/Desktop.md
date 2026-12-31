@@ -12,6 +12,12 @@ The desktop preview launches trusted macOS ARM64 applications on Windows x64. A 
 4. Select **Launch**. Initial translation and shader compilation can take minutes. Before the first draw or dispatch, the status line shows guest threads, mapped memory, shader libraries and pipeline creations. It switches to frames, draws and compute dispatches as GPU work completes. Guest threads can run cooperatively even on a machine with many cores.
 5. Close the guest window or select **Stop** to interrupt at a runtime checkpoint. A force stop becomes available after eight seconds. An interrupted application can lose unsaved work. A forced stop may leave no report.
 
+### App library
+
+The library opens on startup. Search by app or folder name. **Open** inspects a bundle, and **Launch settings** returns to the current app without inspecting it again. Use **Pin** or the **•••** menu to keep up to 32 apps in addition to the last six unpinned entries. **Clear** forgets only unpinned entries. **Remove from library** forgets one record and its launch setup. Neither action deletes applications, imported files, reports or Unity preferences.
+
+After an interactive launch with **Remember setup**, the row offers **Launch** alongside **Settings**. Quick launch always inspects the bundle again. It needs a matching version, detected profile, selected executable, unique GPU and supported scheduling mode. The worker also checks the saved SHA-256 of the selected ARM64 executable slice before running. If a check fails, review the settings and launch manually. Older saved setups and executables above 512 MiB require manual launch until a fingerprint is available. Blender project paths are never saved for quick launch. This check covers the selected executable only. It cannot verify libraries, assets or the publisher.
+
 **View report** starts on **Shareable summary** for a completed run. Choose **Select summary**, then press Ctrl+C. The summary includes only recognized profile, scheduler and result codes and numeric counters. It excludes guest output, app identifiers, device names, files and paths. The **Full report** tab opens the original local JSON on demand. It can contain private data. Neither tab uploads anything.
 
 For Unity Mono, Unity IL2CPP and Unreal Engine 5, **Window size** requests
@@ -108,8 +114,9 @@ Cycles or llama.cpp and some Unity IL2CPP builds with [idle Metal buffers](ARM64
 They require the updated vector engine and native imports. The launcher checks
 availability before launch. Unreal requires the additional [sparse memory extension](ARM64-Parallel.md#sparse-guest-memory) for shared scheduling. Unity Mono also supports shared workers during [sealed guest JIT execution](Unity-Metal.md#shared-execution-of-guest-jit-code).
 
-For profiles with a fixed guest CPU count, this selection changes the host workers only.
-For other profiles, explicitly choosing more workers also exposes that many CPUs to the guest.
+Unreal exposes four guest CPUs when using **4 shared workers** and two in other modes.
+For other profiles with a fixed guest CPU count, this selection changes the host workers only.
+Profiles without a fixed CPU count expose the selected worker count to the guest.
 The result shows observed peak concurrency, shared slices and fallbacks. A run can
 contain both shared work and fallback. The shareable summary includes the number
 of JIT rounds, mapping checks and retirements along with worker build and overlap
@@ -191,14 +198,14 @@ writes local preferences for the selected app.
 
 ## Local data
 
-* Recent paths stay in local application data under `Congeal/recent.json`. Optional per-app settings are saved on launch in `Congeal/profiles.json` for up to six recent apps. Settings are used only when the app version and detected profile match, the entry still exists and the GPU is unambiguous. Clearing **Remember setup** forgets the current app's saved choices. **Clear** removes both lists and leaves applications and reports intact.
-* When available, the launcher reads a bounded PNG thumbnail from the declared local ICNS file. It does not send icons to external services or save a separate icon cache.
+* The launcher stores paths in `Congeal/recent.json`, display metadata and pins in `Congeal/library.json`, and optional launch choices and entry fingerprints in `Congeal/profiles.json` under local application data. Clearing **Remember setup** forgets the current app's saved choices. Treat these files as private.
+* When available, the launcher reads a bounded PNG thumbnail from the declared local ICNS file. The library stores only a fixed 64 × 64 BGRA thumbnail. Listing apps never opens their folders or contacts an icon service.
 * Imported bundles stay in `target/desktop/imports` under a SHA-256 directory. Reimporting an unchanged ZIP reuses the copy. Imports require a single outer app with a regular Info.plist and a compatible executable. The importer rejects ambiguous paths, unsupported links, encrypted files and expanded contents over 12 GiB.
 * Reports stay in `target/desktop/reports`. Imports and reports can be removed while no guest is running. Check reports before sharing them. Neither reports nor application files are uploaded by the launcher.
 
 ## Verification
 
-`python -I -B tests/desktop.py` runs the offline importer and profile tests. The optional WPF self-test takes a trusted bundle or ZIP, records only the launcher's own UI under `target/desktop/smoke` and leaves normal history untouched. Without an explicit test option it only checks the selected app. Add `--run` for three frames or `--cancel` for a stop during loading. With Blender, `--run --blend .\scene.blend` instead renders the selected camera at four samples and checks the image preview. Add `--settings` to check saving, reopening and forgetting a profile in an isolated directory, `--shared` to select four shared workers, or `--isolated` for two isolated workers. Unity and Unreal tests also accept `--720p` or `--1080p`. For example, `--settings --run --720p` verifies preference handling and a three-frame launch.
+`python -I -B tests/desktop.py` runs the offline importer and profile tests. The optional WPF self-test takes a trusted bundle or ZIP, records only the launcher's own UI under `target/desktop/smoke` and leaves normal history untouched. Without an explicit test option it only checks the selected app. Add `--run` for three frames or `--cancel` for a stop during loading. With Blender, `--run --blend .\scene.blend` instead renders the selected camera at four samples and checks the image preview. Add `--library` to check pins, filtering, retention, GPU mismatch and removal in temporary storage. With `--library --run`, pass `--saved-entry` and the expected ARM64 slice SHA-256 to exercise quick launch. Add `--settings` to check saving, reopening and forgetting a profile in an isolated directory, `--shared` to select four shared workers, or `--isolated` for two isolated workers. Unity and Unreal tests also accept `--720p` or `--1080p`. For example, `--settings --run --720p` verifies preference handling and a three-frame launch.
 
 ```powershell
 .\dist\Congeal\Congeal.exe --selftest .\Pebble.app --run

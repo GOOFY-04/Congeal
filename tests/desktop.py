@@ -327,6 +327,15 @@ class Desktop(unittest.TestCase):
             self.assertEqual(parsed.parallel_workers, 4)
             self.assertEqual(parsed.guest_cpus, 2 if fixed else 4)
 
+    def test_shared_unreal_topology(self):
+        app = extract_app(self.write(), self.root)
+        for profile, workers, cpus in [('unreal', 4, 4), ('unreal', 2, 2), ('unity-mono', 4, 2)]:
+            flags = desk.launch_args(app, 'MacOS/Example', profile, windows=self.root, store=self.root,
+                                     shared_workers=workers)
+            args = desk.scheduler_args(flags, workers, True, native=True)
+            parsed = desk.runner.parser().parse_args(['run', *args, *flags[:flags.index('--')]])
+            self.assertEqual((parsed.guest_cpus, parsed.parallel_workers), (cpus, workers))
+
     def test_shared_workers_require_native_helpers_and_multiple_workers(self):
         self.assertEqual(desk.scheduler_args([], 1, False, False), [])
         for count, native in ((1, True), (4, False)):
@@ -443,6 +452,21 @@ class Desktop(unittest.TestCase):
         self.assertEqual(desk.preference_domain(f, info),
                          prefs.application(hashlib.sha256(ARM).hexdigest(), info))
         self.assertNotEqual(desk.preference_domain(f, info), desk.preference_domain(f, {}))
+
+    def test_library_quick_launch_checks_the_selected_entry_before_running(self):
+        app = extract_app(self.write(), self.root)
+        entry = 'MacOS/Example'
+        args = ['run', str(app), '--entry', entry, '--remember-entry']
+        with patch.object(desk, 'execute', return_value=0) as execute, patch.object(desk, 'emit') as emit:
+            self.assertEqual(desk.main(args), 0)
+            digest = execute.call_args.args[1]['entryDigest']
+            self.assertEqual(len(digest), 64)
+            self.assertEqual(desk.main([*args, '--expect-entry', digest]), 0)
+            (app/'Contents'/entry).write_bytes(ARM + b'new build')
+            self.assertEqual(desk.main([*args, '--expect-entry', digest]), 1)
+            emit.assert_called_with('error', code='entry-changed')
+            self.assertEqual(execute.call_count, 2)
+            self.assertNotIn('entryDigest', desk.identify(app))
 
     def test_zip_is_never_an_execution_argument(self):
         app = self.root/'game.zip'

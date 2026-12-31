@@ -20,8 +20,6 @@ public partial class MainWindow : Window
     private readonly Stopwatch elapsed = new();
     private readonly string[] arguments;
     private readonly bool testing;
-    private static string HistoryFile => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Congeal", "recent.json");
     private bool zh = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh";
     private bool busy, ready, running, stopping, ended, failed, compiler, cxx, hostChecked;
     private string bundle = "", name = "", version = "", report = "", detected = "", lastError = "";
@@ -77,17 +75,7 @@ public partial class MainWindow : Window
             Left = -16000;
             Top = -16000;
         }
-        if (!testing && File.Exists(HistoryFile))
-        {
-            try
-            {
-                if (new FileInfo(HistoryFile).Length <= 64000)
-                    recent.AddRange((JsonSerializer.Deserialize<string[]>(File.ReadAllText(HistoryFile))
-                                    ?? Array.Empty<string>()).Where(p => !string.IsNullOrWhiteSpace(p) &&
-                                    Path.IsPathFullyQualified(p) && p.EndsWith(".app", StringComparison.OrdinalIgnoreCase)).Take(6));
-            }
-            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { }
-        }
+        LoadHistory();
         LoadPreferences();
         timer.Tick += (_, _) => {
             ClockText.Text = elapsed.Elapsed.ToString(@"hh\:mm\:ss");
@@ -107,9 +95,10 @@ public partial class MainWindow : Window
         Loaded += LoadedWindow;
     }
 
+    private bool translating;
     private void Translate()
     {
-        TitleText.Text = T("Open a Mac app", "打开 Mac 应用");
+        translating = true;
         LanguageButton.Content = T("简体中文", "English");
         RecentTitle.Text = T("RECENT APPS", "最近打开");
         EmptyRecent.Text = T("Apps you open appear here on this PC.", "打开过的应用会显示在这里，记录仅保存在本机。");
@@ -153,27 +142,28 @@ public partial class MainWindow : Window
         Workers.ToolTip = T("Experimental parallel modes. Shared workers suit CPU tasks. When guest memory cannot be shared, work falls back to isolated or cooperative execution.",
             "并行调度仍在实验中。共享内存适合 CPU 任务，内存无法共享时回退到隔离或协作调度。");
         Workers.SelectedIndex = Math.Max(0, selectedWorker);
+        translating = false;
+        LibraryLabels();
         if (hostChecked) HostDetails();
         BundleDetails();
         History();
         UpdateControls();
     }
 
+    private static BitmapSource? DecodeIcon(string pixels)
+    {
+        // Decode only the fixed-size worker thumbnail. Never hand bundle paths to the shell.
+        if (pixels.Length != 21848) return null;
+        var data = new byte[64 * 64 * 4];
+        if (!Convert.TryFromBase64String(pixels, data, out int length) || length != data.Length) return null;
+        var bitmap = BitmapSource.Create(64, 64, 96, 96, PixelFormats.Bgra32, null, data, 64 * 4);
+        bitmap.Freeze();
+        return bitmap;
+    }
+
     private void SetIcon(string pixels)
     {
-        BundleIcon.Source = null;
-        // The worker sends only a fixed-size BGRA thumbnail. No bundle paths
-        // or arbitrary embedded file formats reach the Windows icon handlers.
-        if (pixels.Length == 21848)
-        {
-            var data = new byte[64 * 64 * 4];
-            if (Convert.TryFromBase64String(pixels, data, out int length) && length == data.Length)
-            {
-                var bitmap = BitmapSource.Create(64, 64, 96, 96, PixelFormats.Bgra32, null, data, 64 * 4);
-                bitmap.Freeze();
-                BundleIcon.Source = bitmap;
-            }
-        }
+        BundleIcon.Source = DecodeIcon(pixels);
         BundleIcon.Visibility = BundleIcon.Source == null ? Visibility.Collapsed : Visibility.Visible;
         Placeholder.Visibility = BundleIcon.Source == null ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -223,9 +213,10 @@ public partial class MainWindow : Window
     private void UpdateControls()
     {
         bool loaded = bundle != "";
+        UpdatePin();
         Launch.IsEnabled = !busy && ready && loaded && SchedulerReady && Entry.SelectedIndex >= 0 &&
                            Adapter.SelectedIndex >= 0 && Profile.SelectedIndex >= 0;
-        Settings.IsEnabled = !busy;
+        Settings.IsEnabled = LibraryNav.IsEnabled = SetupNav.IsEnabled = LibraryView.IsEnabled = !busy;
         OpenBlend.Visibility = CanRender ? Visibility.Visible : Visibility.Collapsed;
         ProjectPanel.Visibility = Rendering ? Visibility.Visible : Visibility.Collapsed;
         OpenBlend.IsEnabled = ProjectPanel.IsEnabled = !busy;
@@ -256,16 +247,14 @@ public partial class MainWindow : Window
             "metalkit" => T("Up to 10,000 frames. ", "最多显示 10,000 帧。"),
             _ => ""
         };
-        Warning.Text = hint + T("Only run trusted apps. Congeal has no sandbox.",
+        Warning.Text = (home ? "" : hint) + T("Only run trusted apps. Congeal has no sandbox.",
                                 "仅运行可信来源的应用。Congeal 为实验性兼容层，不提供安全沙箱。");
     }
 
     private sealed record Preference(string Version, string Detected, string Entry,
-                                      string Profile, int Scheduler, string GPU, int Size = 0, bool KeepPrefs = false);
+                                      string Profile, int Scheduler, string GPU, int Size = 0, bool KeepPrefs = false, string Digest = "");
     private readonly Dictionary<string, Preference> preferences = new(StringComparer.OrdinalIgnoreCase);
-    private string? testPreferences;
-    private string? PreferenceFile => testing ? testPreferences :
-        Path.Combine(Path.GetDirectoryName(HistoryFile)!, "profiles.json");
+    private string? PreferenceFile => StorePath("profiles.json");
 
     private void LoadPreferences()
     {
@@ -273,10 +262,10 @@ public partial class MainWindow : Window
         if (PreferenceFile is not string path || !File.Exists(path)) return;
         try
         {
-            if (new FileInfo(path).Length > 128000) return;
+            if (new FileInfo(path).Length > 512000) return;
             var data = JsonSerializer.Deserialize<Dictionary<string, Preference>>(File.ReadAllText(path));
             if (data == null) return;
-            foreach (var pair in data.Take(6))
+            foreach (var pair in data.Take(LibraryLimit))
             {
                 var v = pair.Value;
                 if (v == null || string.IsNullOrWhiteSpace(v.Entry) || !recent.Contains(pair.Key,
@@ -293,13 +282,7 @@ public partial class MainWindow : Window
         if (PreferenceFile is not string path) return;
         try
         {
-            if (preferences.Count == 0)
-            {
-                if (File.Exists(path)) File.Delete(path);
-                return;
-            }
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(path, JsonSerializer.Serialize(preferences));
+            SaveLocal(path, preferences, preferences.Count == 0);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -323,12 +306,12 @@ public partial class MainWindow : Window
         Remember.IsChecked = true;
     }
 
-    private void SavePreference()
+    private void SavePreference(string digest = "")
     {
         if (Remember.IsChecked != true || Entry.SelectedItem is not string entry ||
             Adapter.SelectedItem is not ComboBoxItem gpu || !SchedulerReady || !recent.Contains(bundle)) return;
         preferences[bundle] = new Preference(version, detected, entry, Selected, Workers.SelectedIndex,
-                                              (string)gpu.Content, SizeChoice, CanKeepPreferences && KeepPreferences.IsChecked == true);
+                                              (string)gpu.Content, SizeChoice, CanKeepPreferences && KeepPreferences.IsChecked == true, digest);
         WritePreferences();
     }
 
@@ -341,28 +324,30 @@ public partial class MainWindow : Window
     {
         Recent.Children.Clear();
         EmptyRecent.Visibility = recent.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        foreach (var path in recent)
+        foreach (var path in recent.Take(RecentLimit))
         {
-            var title = new TextBlock { Text = Path.GetFileNameWithoutExtension(path),
+            var title = new TextBlock { Text = AppName(path),
                 Foreground = ColorOf("#E3E7FA"), TextTrimming = TextTrimming.CharacterEllipsis,
                 Width = 153, FontSize = 13 };
             var button = new Button { Style = (Style)FindResource("SideAction"), Content = title, ToolTip = path,
-                Background = path == bundle ? ColorOf("#323856") : Brushes.Transparent,
+                Background = !home && path == bundle ? ColorOf("#323856") : Brushes.Transparent,
                 Padding = new Thickness(6, 10, 6, 10), Margin = new Thickness(0, 0, 0, 3) };
             button.Click += async (_, _) => await Inspect(path);
             Recent.Children.Add(button);
         }
+        DrawLibrary();
     }
 
     private void SaveHistory()
     {
         History();
-        if (testing) return;
+        UpdatePin();
+        if (StorePath("recent.json") is not string history) return;
         try
         {
-            if (recent.Count == 0) { if (File.Exists(HistoryFile)) File.Delete(HistoryFile); return; }
-            Directory.CreateDirectory(Path.GetDirectoryName(HistoryFile)!);
-            File.WriteAllText(HistoryFile, JsonSerializer.Serialize(recent));
+            SaveLocal(history, recent, recent.Count == 0);
+            SaveLocal(StorePath("library.json")!, library, library.Count == 0);
+            WritePreferences();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -476,15 +461,8 @@ public partial class MainWindow : Window
                 Entry.SelectedItem = defaultEntry;
                 RestorePreference();
                 BundleDetails();
-                recent.RemoveAll(p => string.Equals(bundle, p, StringComparison.OrdinalIgnoreCase));
-                recent.Insert(0, bundle);
-                if (recent.Count > 6)
-                {
-                    if (preferences.Remove(recent[6])) WritePreferences();
-                    recent.RemoveAt(6);
-                }
                 ReadyMessage();
-                SaveHistory();
+                TrackBundle(Text(e, "icon"));
                 break;
             case "import":
                 Progress.IsIndeterminate = false;
@@ -492,6 +470,7 @@ public partial class MainWindow : Window
                 ClockText.Text = $"{Progress.Value}%";
                 break;
             case "starting":
+                SavePreference(Text(e, "entryDigest"));
                 report = Text(e, "report");
                 break;
             case "progress":
@@ -551,7 +530,16 @@ public partial class MainWindow : Window
                 failed = true;
                 string code = Text(e, "code");
                 if (!hostChecked && bundle == "") lastError = code;
-                Error(code);
+                if (code == "entry-changed")
+                {
+                    if (preferences.TryGetValue(bundle, out var saved))
+                    {
+                        preferences[bundle] = saved with { Digest = "" };
+                        WritePreferences();
+                    }
+                    ReviewSetup();
+                }
+                else Error(code);
                 break;
         }
     }
@@ -646,11 +634,13 @@ public partial class MainWindow : Window
         lastError = "";
         Notice(T("Checking runtime", "正在检查运行环境"), "ARM64    ·    Vulkan    ·    Metal");
         await Invoke(new[] { "doctor" });
+        DrawLibrary();
     }
 
     private async Task Inspect(string path)
     {
         if (busy) return;
+        ShowPage(false);
         ended = false;
         bundle = name = version = report = detected = safeSummary = defaultEntry = "";
         project = rendered = ProjectName.Text = "";
@@ -669,10 +659,9 @@ public partial class MainWindow : Window
         await Invoke(new[] { "inspect", path });
     }
 
-    private async Task RunApp(int limit = 0)
+    private async Task RunApp(int limit = 0, string? expected = null)
     {
         if (!Launch.IsEnabled || Entry.SelectedItem is not string entry || Adapter.SelectedItem is not ComboBoxItem gpu) return;
-        SavePreference();
         result = report = safeSummary = rendered = "";
         fps = null;
         ended = stopping = false;
@@ -688,6 +677,8 @@ public partial class MainWindow : Window
                 "--profile", Selected, "--control", "--workers", new[] { "1", "2", "4", "2", "4" }[Workers.SelectedIndex],
                 "--frames", limit.ToString(CultureInfo.InvariantCulture) };
             if (SharedSelected) args.Add("--shared-workers");
+            if (Remember.IsChecked == true && !Rendering) args.Add("--remember-entry");
+            if (expected != null) args.AddRange(new[] { "--expect-entry", expected });
             if (Rendering)
                 args.AddRange(new[] { "--blend", project, "--samples", SampleCount.ToString(CultureInfo.InvariantCulture) });
             if (limit == 0 && CanKeepPreferences && KeepPreferences.IsChecked == true) args.Add("--keep-preferences");
@@ -835,7 +826,7 @@ public partial class MainWindow : Window
         e.Handled = true;
         if (!busy && e.Data.GetData(DataFormats.FileDrop) is string[] { Length: 1 } paths)
         {
-            if (CanRender && Path.GetExtension(paths[0]).Equals(".blend", StringComparison.OrdinalIgnoreCase))
+            if (!home && CanRender && Path.GetExtension(paths[0]).Equals(".blend", StringComparison.OrdinalIgnoreCase))
                 ChooseProject(paths[0]);
             else await Inspect(paths[0]);
         }
@@ -852,7 +843,7 @@ public partial class MainWindow : Window
 
     private void ProfileChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!IsLoaded || busy) return;
+        if (!IsLoaded || busy || translating) return;
         UpdateControls();
         if (bundle != "" && Profile.SelectedIndex >= 0 && Workers.SelectedIndex >= 0)
             ReadyMessage();
@@ -863,10 +854,7 @@ public partial class MainWindow : Window
     private async void StopGame(object sender, RoutedEventArgs e) => await RequestStop();
     private void ClearHistory(object sender, RoutedEventArgs e)
     {
-        recent.Clear();
-        preferences.Clear();
-        Remember.IsChecked = KeepPreferences.IsChecked = false;
-        WritePreferences();
+        foreach (string path in recent.Where(path => !Pinned(path)).ToArray()) RemoveRecord(path);
         SaveHistory();
     }
     private void SwitchLanguage(object sender, RoutedEventArgs e)
@@ -1026,11 +1014,13 @@ public partial class MainWindow : Window
                 using var file = File.Create(Path.Combine(dir, stage + ".png"));
                 png.Save(file);
             }
+            bool checkLibrary = arguments.Contains("--library");
+            if (checkLibrary) testStore = dir;
             Capture("empty");
             await Inspect(Path.GetFullPath(arguments[1]));
             if (arguments.Contains("--settings") && Launch.IsEnabled)
             {
-                testPreferences = Path.Combine(dir, "test-profiles.json");
+                testStore = dir;
                 Remember.IsChecked = true;
                 Workers.SelectedIndex = 1;
                 if (KeepPreferences.IsVisible != CanKeepPreferences || KeepPreferences.IsChecked != false) return;
@@ -1051,7 +1041,7 @@ public partial class MainWindow : Window
                 KeepPreferences.IsChecked = false;
                 Remember.IsChecked = false;
                 RememberChanged(Remember, new RoutedEventArgs());
-                if (File.Exists(testPreferences) || preferences.Count != 0) return;
+                if (File.Exists(PreferenceFile) || preferences.Count != 0) return;
                 Workers.SelectedIndex = WindowSize.SelectedIndex = 0;
             }
             if (arguments.Contains("--720p") || arguments.Contains("--1080p"))
@@ -1077,13 +1067,60 @@ public partial class MainWindow : Window
                 ChooseProject(Path.GetFullPath(arguments[blendArg+1]));
                 if (!Rendering || SampleCount != 4 || Launch.Content.ToString() != T("Render PNG", "渲染 PNG")) return;
             }
+            if (checkLibrary)
+            {
+                if (!Launch.IsEnabled || Rendering || !PinButton.IsVisible) return;
+                string original = bundle;
+                PinButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Remember.IsChecked = true;
+                SavePreference();
+                // Exercise eviction without running or even opening any of the placeholder paths.
+                for (int i = 0; i <= RecentLimit; i++)
+                    recent.Insert(0, Path.Combine(dir, $"other-{i}.app"));
+                TrimHistory();
+                SaveHistory();
+                LoadHistory();
+                LoadPreferences();
+                if (recent.Count != RecentLimit + 1 || !Pinned(original) || !preferences.ContainsKey(original)) return;
+                LibraryNav.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                FindApp.Text = "other-";
+                if (LibraryItems.Children.Count != RecentLimit) return;
+                ClearSearch.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Clear.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                LoadHistory();
+                LoadPreferences();
+                if (!home || !Pinned(original) || !preferences.ContainsKey(original) ||
+                    LibraryItems.Children.Count != 1 || recent.Count != 1) return;
+                Capture("pinned");
+                // A GPU mismatch must stop in settings even with a saved entry fingerprint.
+                var setup = preferences[original];
+                preferences[original] = setup with { GPU = "", Digest = new string('0', 64) };
+                await QuickLaunch(original);
+                if (home || Remember.IsChecked == true || !Launch.IsEnabled || report.Length != 0) return;
+                preferences[original] = setup;
+                WritePreferences();
+                RestorePreference();
+                ReadyMessage();
+                if (Remember.IsChecked != true || Workers.SelectedIndex != setup.Scheduler) return;
+            }
             Capture("loaded");
             bool canRun = Launch.IsEnabled;
             bool run = arguments.Contains("--run"), cancel = arguments.Contains("--cancel");
             if (canRun && (run || cancel))
             {
                 captureLoading = stage => Capture(stage);
-                Task execution = RunApp(cancel || Rendering ? 0 : 3);
+                int savedEntry = Array.IndexOf(arguments, "--saved-entry");
+                Task execution;
+                if (savedEntry >= 0)
+                {
+                    if (!checkLibrary || cancel || savedEntry + 1 >= arguments.Length) return;
+                    SavePreference(arguments[savedEntry + 1]);
+                    LoadPreferences();
+                    LibraryNav.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Capture("quick");
+                    execution = QuickLaunch(bundle, 3);
+                }
+                else execution = RunApp(cancel || Rendering ? 0 : 3);
                 if (cancel)
                 {
                     if (keep)
@@ -1174,8 +1211,21 @@ public partial class MainWindow : Window
                 !run || ended && !failed && (Rendering
                     ? result == "guest-exited" && frames == 0 && dispatches > 0 && rendered != ""
                     : frames == 3 && draws > 0 && (Selected == "metalkit" || swapFrames == 3)));
+            if (checkLibrary)
+            {
+                LoadHistory();
+                LoadPreferences();
+                if (run && preferences[bundle].Digest is not { Length: 64 }) return;
+                LibraryNav.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Capture("library");
+                Forget(bundle);
+                LoadHistory();
+                LoadPreferences();
+                if (recent.Count != 0 || preferences.Count != 0 || library.Count != 0 ||
+                    !Directory.Exists(bundle) || File.Exists(PreferenceFile)) return;
+            }
             File.WriteAllText(Path.Combine(dir, "summary.json"), JsonSerializer.Serialize(
-                new { ok, ready, canRun, result, frames, swapFrames, draws, dispatches, profile = Selected,
+                new { ok, ready, canRun, checkLibrary, result, frames, swapFrames, draws, dispatches, profile = Selected,
                       icon = BundleIcon.Source != null, scheduler = Workers.SelectedIndex, sharedAvailable, peakEngines,
                       sharedSlices, sharedFallbacks, committedSlices, sparseAvailable, size = SizeChoice, fps }));
             code = ok ? 0 : 1;

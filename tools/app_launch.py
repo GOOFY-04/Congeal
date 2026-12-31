@@ -90,7 +90,7 @@ def app_icon(info, paths):
     return ''
 
 
-def identify(app, *, icon=False, preferences=False, selected=None):
+def identify(app, *, icon=False, preferences=False, selected=None, fingerprint=False):
     check(app.suffix.lower() == '.app' and app.is_dir(), 'choose-app')
     prog = Program.open(app, discover=True)
     stem = prog.bundle + '/Contents/'
@@ -121,9 +121,14 @@ def identify(app, *, icon=False, preferences=False, selected=None):
         entry = candidates[0] if len(candidates) == 1 else ''
     chosen = selected or entry
     extra = {}
-    if preferences:
+    if preferences or fingerprint:
         check(chosen in candidates, 'choose-entry')
-        extra['domain'] = preference_domain(paths[chosen], info)
+        if preferences or paths[chosen].stat().st_size <= 512 << 20:
+            digest = entry_digest(paths[chosen])
+            if preferences:
+                extra['domain'] = preference_domain(paths[chosen], info, digest)
+            if fingerprint:
+                extra['entryDigest'] = digest
     return dict(**extra, name=label(info.get('CFBundleDisplayName')) or label(info.get('CFBundleName'))
                 or label(app.stem), version=label(info.get('CFBundleShortVersionString')),
                 entry=entry, candidates=candidates, profile=profile, path=str(app), files=len(paths),
@@ -165,7 +170,7 @@ def probe(backend, engine):
     return 0 if result['ready'] else 1
 
 
-def launch_args(app, entry, profile, *, windows, store, frames=0, resolution=None):
+def launch_args(app, entry, profile, *, windows, store, frames=0, resolution=None, shared_workers=0):
     """Construct argument vectors from a closed set of profiles, never bundle text."""
     check(profile in PROFILES, 'unknown-profile')
     check(resolution is None or (profile in SIZED_PROFILES and resolution in GAME_SIZES),
@@ -196,7 +201,9 @@ def launch_args(app, entry, profile, *, windows, store, frames=0, resolution=Non
         guest = ['-force-metal', '-screen-width', width, '-screen-height', height,
                  '-screen-fullscreen', '0', '-logFile', '-']
     elif profile == 'unreal':
-        flags += ['--guest-cpus', '2', '--experimental-family', '7', '--reserve-gib', '128', '--metal-heap-mib', '3072']
+        # Only the explicit four-way shared mode opts into the tested UE5 topology.
+        cpus = '4' if shared_workers == 4 else '2'
+        flags += ['--guest-cpus', cpus, '--experimental-family', '7', '--reserve-gib', '128', '--metal-heap-mib', '3072']
         guest = ['-windowed', f'-ResX={width}', f'-ResY={height}', '-NoSplash', '-NoSound', '-unattended', '-stdout']
     elif profile == 'blender':
         flags += ['--guest-cpus', '2', '--experimental-family', '2002']
@@ -288,9 +295,8 @@ class LiveRate:
         return None
 
 
-def preference_domain(path, info):
+def entry_digest(path):
     """Match the ARM64 slice used by the runner, including universal apps."""
-    import guest_defaults
     length = path.stat().st_size
     check(32 <= length <= 512 << 20, 'preferences-invalid')
     digest = hashlib.sha256()
@@ -302,7 +308,12 @@ def preference_domain(path, info):
             check(block, 'preferences-invalid')
             digest.update(block)
             size -= len(block)
-    return guest_defaults.application(digest.hexdigest(), info)
+    return digest.hexdigest()
+
+
+def preference_domain(path, info, digest=None):
+    import guest_defaults
+    return guest_defaults.application(digest or entry_digest(path), info)
 
 
 def preference_key(metadata, entry, profile):
@@ -394,7 +405,8 @@ def execute(opts, metadata):
     else:
         check(opts.samples is None, 'invalid-project')
         flags = launch_args(app, entry, profile, windows=Path(os.environ['SystemRoot']),
-                            store=STORE, frames=opts.frames, resolution=opts.resolution)
+                            store=STORE, frames=opts.frames, resolution=opts.resolution,
+                            shared_workers=opts.workers if opts.shared_workers else 0)
     args = ['run', '--backend', str(opts.backend), '--engine', str(opts.engine), '--gpu', opts.gpu,
             '--high-qos', '--prefer-performance-cores', '--progress', '1', '--timeout', '7200',
             '--quiet', '--report', str(report)]
@@ -428,7 +440,7 @@ def execute(opts, metadata):
         return True
 
     def run(extra):
-        emit('starting', profile=profile, report=str(report))
+        emit('starting', profile=profile, report=str(report), entryDigest=metadata.get('entryDigest', ''))
         with open(os.devnull, 'w') as sink, contextlib.redirect_stdout(sink):
             code = runner.main([*args, *extra, *flags], on_progress=progress)
         check(report.exists(), 'launch-failed')
@@ -481,6 +493,8 @@ def main(argv=None):
     p.add_argument('--shared-workers', action='store_true')
     p.add_argument('--frames', type=int, default=0)
     p.add_argument('--keep-preferences', action='store_true')
+    p.add_argument('--remember-entry', action='store_true')
+    p.add_argument('--expect-entry', help='require this saved ARM64 SHA-256 before quick launch')
     p.add_argument('--control', action='store_true')
     p.add_argument('--blend', type=Path, help='render the current frame of a trusted Blender project')
     p.add_argument('--samples', type=int, choices=(4, 16, 64))
@@ -494,14 +508,17 @@ def main(argv=None):
         if opts.action == 'inspect' and path.suffix.lower() == '.zip':
             path = import_zip(path)
         result = identify(path, icon=opts.action == 'inspect', selected=opts.entry,
-                          preferences=opts.action == 'run' and opts.keep_preferences)
+                          preferences=opts.action == 'run' and opts.keep_preferences,
+                          fingerprint=opts.action == 'run' and (opts.remember_entry or opts.expect_entry is not None))
+        if opts.expect_entry is not None:
+            check(opts.expect_entry and result.get('entryDigest') == opts.expect_entry, 'entry-changed')
         if opts.action == 'inspect':
             emit('bundle', **result)
             return 0
         return execute(opts, result)
     except Exception as error:
         known = {'invalid-project', 'render-failed', 'choose-app', 'no-arm64', 'too-many-entries',
-                 'choose-entry', 'invalid-adapter', 'invalid-frame-count', 'invalid-cache',
+                 'choose-entry', 'entry-changed', 'invalid-adapter', 'invalid-frame-count', 'invalid-cache',
                  'unsupported-resolution', 'archive-size', 'insufficient space for app',
                  'shared-unavailable', 'shared-profile', 'invalid-workers',
                  'preferences-busy', 'preferences-profile', 'preferences-invalid',
