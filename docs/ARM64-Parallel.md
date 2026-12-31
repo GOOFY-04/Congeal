@@ -416,7 +416,14 @@ The same service is never retried after completion. Predictions use the
 checked return target so independent callers of one stub do not share a
 short-slice prediction. `shortServiceTurns`
 counts this choice. Pending ARC, UI priority, short budgets, JIT writes
-and a group cooldown keep the ordinary parent quantum.
+and a group cooldown keep the ordinary parent quantum for compute pairs.
+
+A committed peer reaching the head of the queue may use that turn for
+its pending service. `joinedServiceTurns` counts these compute pairs.
+`joinedWaitTurns` separately counts direct handoffs for an unexecuted
+condition wait, semaphore wait or sleep, even during compute backoff.
+The original service validates arguments and owns all blocking, deadline
+and mutex state. No service runs before its thread's turn.
 
 ### Condition variables on shared workers
 

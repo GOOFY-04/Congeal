@@ -964,12 +964,20 @@ class Threads:
                 # already changed. Stop synchronously before a translated block.
                 gate = getattr(self.vm, 'native_gate', None)
                 budget = min(remaining, duration)
-                if t.parallel_done:
-                    # Its shared or speculative slice already committed. Process
-                    # the normal exit, cleanup or preemption below exactly once.
-                    t.parallel_done = False
-                elif not self.parallel or not self.parallel.step(self, pc, stop, budget):
-                    short = t.parallel_service and self.parallel and self.parallel.service_turn(self, pc, budget)
+                # The peer's slice already committed. Its final SVC, if
+                # trapped, has yet to execute. A short service can use this
+                # FIFO turn instead of saving and restoring the same PC.
+                joined = t.parallel_done
+                t.parallel_done = False
+                if joined:
+                    short = (pc != stop and t.parallel_service and self.parallel
+                             and self.parallel.service_turn(self, pc, budget, joined=True))
+                    run_parent = short
+                else:
+                    run_parent = not self.parallel or not self.parallel.step(self, pc, stop, budget)
+                    short = (run_parent and t.parallel_service and self.parallel
+                             and self.parallel.service_turn(self, pc, budget))
+                if run_parent:
                     if short:
                         # Finish the synchronous service normally, keeping its
                         # exact resulting PC. Never synthesize a return via LR.

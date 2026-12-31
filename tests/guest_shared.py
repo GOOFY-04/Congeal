@@ -1447,6 +1447,25 @@ class SharedTests(unittest.TestCase):
                 self.assertEqual(vm.events[symbol], 2)
                 self.assertEqual(vm.native_gate.nil_messages, 0)
 
+    def test_joined_wait_runs_once_with_its_own_return_value(self):
+        # Each worker calls usleep(0), or a relative wait with an invalid
+        # timespec. Both the blocked and the immediate return must use the
+        # original caller's LR and x0. No peer may run the wait twice.
+        for invalid in (False, True):
+            code = (0xaa1e03f8, 0xaa0003e2, 0xd2800000, 0xd63f0260,
+                    0x91001c00, 0xd65f0300)
+            vm = workers(2, code)
+            name = 'pthread_cond_timedwait_relative_np' if invalid else 'usleep'
+            vm.uc.reg_write(X0+19, vm.stubs['_'+name])
+            if invalid:
+                vm.uc.mem_write(DATA, struct.pack('<qq', -1, 0))
+            values, _, stats = join(vm)
+            self.assertEqual(values, [29 if invalid else 7]*2)
+            self.assertEqual(vm.events[name], 2)
+            self.assertEqual(stats['joinedWaitTurns'], 1)
+            self.assertEqual(stats['nativeTraps'], 2)
+            self.assertEqual(stats['replayedSlices'], 0)
+
     def test_long_service_pair_resumes_once_and_keeps_redirected_pc(self):
         # Give two workers a compute loop on both sides of a host call.
         # MOV x24,lr / MOV x23,16384 / SUBS / B.NE / MOV x0,1 /
@@ -1461,6 +1480,7 @@ class SharedTests(unittest.TestCase):
             self.assertEqual([vm.results[i] for i in (2, 3)], [[1], [1]])
             self.assertEqual(vm.events['probe'], 2)
             self.assertEqual(stats['shortServiceTurns'], 2)
+            self.assertEqual(stats['joinedServiceTurns'], 1)
             self.assertEqual(stats['nativeTraps'], 2)
             self.assertGreaterEqual(stats['sharedRounds'], 2)
             self.assertEqual(stats['replayedSlices'], 0)

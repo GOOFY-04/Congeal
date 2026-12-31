@@ -102,6 +102,31 @@ message counts include 273 and 811 shared-worker calls respectively.
 All 49 presents were visible with six pointer events, eight readbacks,
 26,744 draws, 3,103 dispatches and no failed pipeline, replay or fallback.
 
+The next four-worker run combined wait prediction, earlier service on the
+parent, private worker journals and checked Metal messages in open pools.
+This is a single comparison with the preceding four-worker run.
+
+| 49 visible presents | Previous | Updated |
+| --- | ---: | ---: |
+| Process time | 76.953 s | 75.969 s |
+| Menu to final capture | 19.078 s | 19.610 s |
+| Guest context switches | 66,279 | 60,083 |
+| Native worker groups | 3,114 | 2,679 |
+| Worker traps | 5,726 | 4,602 |
+| Traps at pthread_cond_timedwait | 893 | 230 |
+| Worker heap queries / ownership sends | 132 / 811 | 243 / 1,261 |
+| Two or more engines in flight | 427.7 ms | 410.0 ms |
+| Two or more long slices in flight | 167.1 ms | 167.6 ms |
+| Four engines in flight | 20.0 ms | 15.0 ms |
+
+The updated run counted 340 direct wait turns and 334 direct compute
+service turns. It verified eight captures, six input events, 26,750 draws,
+3,105 dispatches, 1,101 submissions and 806 render and 64 compute pipelines.
+It reported zero failed pipelines, shared fallbacks or replays. Fewer
+worker traps did not produce sustained four-way execution. The post-menu
+segment was slightly slower and only one group had four long slices
+without a YIELD exit. Shared scheduling remains opt-in.
+
 ## Unity IL2CPP
 
 [Pal3.Unity v0.97](https://github.com/0x7c13/Pal3.Unity/releases/tag/v0.97) ships a universal Unity 6000.7.0f1 build. The selected slice loads UnityPlayer and the ARM64 GameAssembly library with its original IL2CPP metadata. Two space key presses advanced the notices and reached the localized data directory chooser at 800 × 600. This checks native compiled C# code, input, text and rendering. [The engine](https://github.com/0x7c13/Pal3.Unity) requires user-owned original game data. No such data was loaded. The test does not reach gameplay and FMOD reported no audio device.

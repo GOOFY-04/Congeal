@@ -122,7 +122,8 @@ def verify(opts, report):
                     'committedQueuedNotifies',
                     'shortServiceTurns', 'committedBlockDisposals', 'skippedPartialSpins', 'committedResourceSends',
                     'deferredViewSyncs', 'committedReaderJoins', 'committedTextureLinks', 'engineWidthNanoseconds',
-                    'largeEngineWidthNanoseconds', 'repeatedWaitBackoffs', 'preferredLongPeers'):
+                    'largeEngineWidthNanoseconds', 'repeatedWaitBackoffs', 'preferredLongPeers',
+                    'joinedServiceTurns', 'joinedWaitTurns'):
             if key in s:  # Also accept archived reports from older engines.
                 summary['parallel'][key] = s[key]
     else:

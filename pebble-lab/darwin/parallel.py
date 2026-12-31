@@ -233,6 +233,7 @@ class Parallel:
         self.cooldown = self.tiny_groups = self.avoided_groups = 0
         self.bypasses = self.spin_skips = self.busy_rounds = self.busy_ns = 0
         self.service_turns = self.partial_spins = 0
+        self.joined_turns = self.joined_waits = 0
         self.width_ns = [0] * 9
         self.large_width_ns = [0] * 9
         self.short_starts = {}
@@ -285,6 +286,7 @@ class Parallel:
                     selectedPastHead=self.bypasses, skippedShortStarts=self.short_skips,
                     repeatedWaitBackoffs=self.wait_backoffs, preferredLongPeers=self.long_selections,
                     shortServiceTurns=self.service_turns, skippedPartialSpins=self.partial_spins,
+                    joinedServiceTurns=self.joined_turns, joinedWaitTurns=self.joined_waits,
                     largeOverlapRounds=self.busy_rounds,
                     largeOverlapSeconds=round(self.busy_ns / 1e9, 6),
                     committedCPUSeconds=round(self.cpu_ns / 1e9, 6),
@@ -405,14 +407,21 @@ class Parallel:
                 self.wait_samples.pop(pc, None)
             self.short_starts[pc] = self.runnable + delay
 
-    def service_turn(self, scheduler, pc, micros):
-        """Stop after servicing a proven compute pair's unfinished import."""
+    def service_turn(self, scheduler, pc, micros, *, joined=False):
+        """Finish an unexecuted SVC on its owning guest's parent context."""
         t = scheduler.current
         if (not self.shared or not t.parallel_service or t.parallel_service != pc
-                or t.parallel_blocks < 4096 or micros < 2000 or self.cooldown
-                or t.pending_return or t.finishing or t.jit_write or scheduler.block_profile
-                or not scheduler.main.wait and scheduler._interactive()
+                or micros < 2000 or t.pending_return or t.finishing or t.jit_write
+                or scheduler.block_profile or not scheduler.main.wait and scheduler._interactive()
                 or scheduler.vm.pending_graphics is not None):
+            return False
+        # A stopped peer is now at the front of the ordinary FIFO. Enter
+        # the wait through the canonical SVC before requeuing it. Its wait
+        # may fail, release a mutex or make another guest runnable.
+        if joined and scheduler.vm.imports.get(pc) in _WAIT_IMPORTS:
+            self.joined_waits += 1
+            return True
+        if t.parallel_blocks < 4096 or self.cooldown:
             return False
         # Both services still run on their owning contexts. Re-enter only
         # through normal scheduling, including any wait or guest callback.
@@ -422,6 +431,7 @@ class Parallel:
                              or other.suspensions or other.resume_object or other.pending_return)
                     and (not other.parallel_done or other.parallel_service)):
                 self.service_turns += 1
+                self.joined_turns += int(joined)
                 return True
         return False
 
