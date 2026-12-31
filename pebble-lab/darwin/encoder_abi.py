@@ -89,6 +89,7 @@ RASTER_RESOURCES = frozenset(('setRenderPipelineState:', 'setDepthStencilState:'
 RASTER_SCALARS = frozenset((
     'setTriangleFillMode:', 'setCullMode:', 'setFrontFacingWinding:', 'setDepthClipMode:',
     'setStencilReferenceValue:', 'setStencilFrontReferenceValue:backReferenceValue:',
+    'setVisibilityResultMode:offset:', 'setViewport:', 'setScissorRect:',
 ))
 
 

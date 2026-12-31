@@ -61,14 +61,15 @@ enum {
     OBJECT_TEXTURE, MESH_TEXTURE, OBJECT_SAMPLER, MESH_SAMPLER,
     RENDER_PIPELINE, DEPTH_STENCIL, TRIANGLE_FILL, CULL, WINDING, DEPTH_CLIP, STENCIL_REF, STENCIL_REFS,
     VERTEX_BYTES, FRAGMENT_BYTES, INDEXED_DRAW,
-    VERTEX_OFFSET, FRAGMENT_OFFSET, INDEXED_ARGS, VERTEX_BUFFERS, FRAGMENT_BUFFERS,
+    VERTEX_OFFSET, FRAGMENT_OFFSET, INDEXED_ARGS, VISIBILITY, VIEWPORT, SCISSOR,
+    VERTEX_BUFFERS, FRAGMENT_BUFFERS,
     VERTEX_TEXTURES, FRAGMENT_TEXTURES, VERTEX_SAMPLERS, FRAGMENT_SAMPLERS, OPS
 };
 // Fixed-width scalar part of RMRecord. No pointer-valued field is ever
 // populated here. The host resolves handles after draining pending holds.
 typedef struct {
     uint32_t op, slot;
-    uint64_t a, b, args[12], reserved[7], length;
+    uint64_t a, b, args[12], floats[6], data, length;
 } BindingRecord;
 _Static_assert(sizeof(BindingRecord) == 184, "command record ABI mismatch");
 
@@ -85,6 +86,7 @@ typedef struct {
     // Frozen, checked resource identities on a worker. Only the caller may
     // write the shared slots or resolve a resource to a backend handle.
     const Owner *sources;
+    uint64_t visibility;
 } BindingRun;
 
 // Only immutable selector identities and host-checked attachment tokens.
@@ -226,7 +228,7 @@ typedef struct {
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
 _Static_assert(OPS <= 55, "binding code overlaps ownership-only kinds");
-_Static_assert(sizeof(BindingRun) == 85400, "binding run ABI mismatch");
+_Static_assert(sizeof(BindingRun) == 85432, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 1310816, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 408, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
@@ -534,12 +536,19 @@ static void binding_record(BindingRecord *r, unsigned op, uint64_t a, uint64_t b
     // Object and mesh bindings on a vertex pipeline affect state only.
     static const uint32_t codes[OPS] = {12, 14, 11, 15, 16, 19, 18, 20, 21, 21, 13, 17,
                                         23, 28, 0, 0, 26, 31, 27, 32, 0, 0, 0, 0,
-                                        22, 43, 51, 35, 36, 52, 54, 54, 24, 29, 38, 25, 30, 46};
+                                        22, 43, 51, 35, 36, 52, 54, 54, 24, 29, 38, 25, 30, 46, 67, 33, 34};
     memset(r, 0, sizeof(*r));
     r->op = codes[op];
     if (op == COMPUTE_BYTES || op == VERTEX_BYTES || op == FRAGMENT_BYTES) {
         r->slot = (uint32_t)c;
         r->length = b;  // The data pointer is fixed up after the copy
+    } else if (op == VISIBILITY) {
+        r->slot = (uint32_t)a;
+        r->args[0] = a ? b : 0;
+    } else if (op == VIEWPORT) {
+        memcpy(r->floats, grid, sizeof(r->floats));
+    } else if (op == SCISSOR) {
+        memcpy(r->args, grid, 4 * sizeof(uint64_t));
     } else if (op == INDEXED_ARGS) {
         r->slot = (uint32_t)a;
         r->args[0] = b;
@@ -646,7 +655,7 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     while (op < end && args[1] != run->selectors[op])
         ++op;
     // Register-only operations never require a data callback on a miss.
-    if (op == end || (access && op >= VERTEX_OFFSET && op <= INDEXED_ARGS) ||
+    if (op == end || (access && op >= VERTEX_OFFSET && op <= VISIBILITY) ||
         (access && op < VERTEX_BYTES && op != GROUPS && op != THREADS &&
          op != INDIRECT && op != BARRIER && op != COMPUTE_BYTES))
         return 0;
@@ -683,6 +692,21 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         if (b >= SLOTS)
             return 0;
         break;
+    case VISIBILITY:
+        // The pass already holds this buffer. A missing target can make
+        // the disabled mode a no-op, so leave it to the original service.
+        buf = known(gate, run->visibility, BUFFER);
+        if (!buf || a > 2 || (a && ((b & 7) || buf->length < 8 || b > buf->length - 8)))
+            return 0;
+        break;
+    case VIEWPORT:
+    case SCISSOR: {
+        unsigned bytes = op == VIEWPORT ? 48 : 32;
+        if (!access || !a || a > UINT64_MAX - (bytes - 1) ||
+            !access(uc, a, grid, 0x10000u + bytes, 0))
+            return 0;
+        break;
+    }
     case INDEXED_ARGS:
         // The GPU consumes the argument bytes. Validate both live buffer
         // identities and the complete argument range before acquiring either.
@@ -788,7 +812,8 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         if ((op == RENDER_PIPELINE || a) && !(binding = known(gate, a, op)))
             return 0;
         if (op == RENDER_PIPELINE)
-            run->pipeline = 0;  // revalidate topology on the next checked draw
+            // Only a checked pipeline binding publishes the topology.
+            run->pipeline = binding->storage_info <= 4 ? (unsigned)binding->storage_info : 0;
         break;
     case TRIANGLE_FILL:
     case CULL:

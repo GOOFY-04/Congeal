@@ -1138,6 +1138,39 @@ class RenderBindings(unittest.TestCase):
         vm.objc._selector_names.update(dict(enumerate(RENDER_OFFSETS, 700)))
         return vm, state
 
+    def test_pass_state_and_topology_stay_in_render_run(self):
+        import struct
+        from native_gate import PASS_OPS
+        vm, state = self.offsets()
+        ref, control = self.offsets(False)
+        draw = (INDEXED, 3, 1, BUF_B, 4, BUF_C, 16)
+        calls = ((VBUF, BUF_A, 0, 0), (710, 2, 4088), (711, 0x1a08), (712, 0x1a38),
+                 (710, 0, 4095), (RASTER_PIPE, RPIPE), draw)
+        for host, desc in ((vm, state), (ref, control)):
+            host.objc._selector_names.update(dict(enumerate(PASS_OPS, 710)))
+            desc['visibilityBuffer'] = BUF_A
+            host.uc.mem_write(0x1a08, struct.pack('<6d4Q', 123.5, -0., 640., 480., 0., 1., 5, 3, 601, 319))
+            invoke(host, calls)
+        before = vm.native_gate.render_states, vm.native_gate.render_calls
+        for host in (vm, ref):
+            invoke(host, calls)
+        self.assertEqual(snapshot(vm, state), snapshot(ref, control))
+        self.assertEqual(vm.native_gate.render_states - before[0], 5)
+        self.assertEqual(vm.native_gate.render_calls - before[1], 1)
+        for bad, why in (((710, 3, 0), 'invalid visibility result mode'), ((710, 1, 4), 'result offset'),
+                         ((710, 1, 4096), 'result offset'), ((711, 0), 'invalid viewport'),
+                         ((712, 0), 'invalid viewport'), ((INDEXED, 1, *draw[2:]), 'topology mismatch')):
+            n = len(state['records'])
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, why):
+                invoke(vm, (*calls[:-1], bad, draw))
+            self.assertEqual(len(state['records']), n + len(calls) - 1)
+        state['visibilityBuffer'] = 0
+        n = len(state['records'])
+        invoke(vm, (calls[0], (710, 0, 16)))
+        self.assertEqual(len(state['records']), n+1)
+        with self.assertRaisesRegex(ValueError, 'visibility result buffer required'):
+            invoke(vm, (calls[0], (710, 1, 0)))
+
     def test_stage_offsets_across_mixed_indirect_draws(self):
         vm, state = self.offsets()
         ref, control = self.offsets(False)

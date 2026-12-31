@@ -106,11 +106,12 @@ INDIRECT_INDEXED = ('drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffs
                     'indirectBuffer:indirectBufferOffset:')
 RENDER_OFFSETS = ('setVertexBufferOffset:atIndex:', 'setFragmentBufferOffset:atIndex:')
 RENDER_BUFFER_SLOTS = RENDER_OPS[:2] + RENDER_OFFSETS
+PASS_OPS = ('setVisibilityResultMode:offset:', 'setViewport:', 'setScissorRect:')
 RANGE_OPS = tuple('set' + stage + suffix
                   for suffix in ('Buffers:offsets:withRange:', 'Textures:withRange:', 'SamplerStates:withRange:')
                   for stage in ('Vertex', 'Fragment'))
 ENCODER_OPS = (COMPUTE_OPS + RENDER_OPS + RASTER_OPS + PAYLOAD_OPS +
-               RENDER_OFFSETS + (INDIRECT_INDEXED,) + RANGE_OPS)
+               RENDER_OFFSETS + (INDIRECT_INDEXED,) + PASS_OPS + RANGE_OPS)
 ENCODER_EVENTS = tuple('msg.'+name for name in ENCODER_OPS)
 RECENT_MESSAGES = tuple('msg '+name+' ' for name in ENCODER_OPS)
 ENCODER_INDEX = {name: i for i, name in enumerate(ENCODER_OPS)}
@@ -147,7 +148,7 @@ class BindingRun(ct.Structure):
                 ('device', Q), ('pending_count', Q), ('pending', Q * MAX_BINDINGS),
                 ('records', ct.c_ubyte * (184 * MAX_BINDINGS)),
                 ('message_count', U), ('byte_count', U), ('messages', ct.c_ubyte * MAX_BINDINGS),
-                ('payload', Q * (16 * MAX_BINDINGS)), ('sources', P)]
+                ('payload', Q * (16 * MAX_BINDINGS)), ('sources', P), ('visibility', Q)]
 
 
 ARC_SLOTS = 16384
@@ -364,7 +365,7 @@ class NativeGate:
                 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 32784
                 and ct.sizeof(ResourceMethods) == 120
                 and ct.sizeof(AttachmentRun) == 408 and ct.sizeof(TextureRun) == 208 and ct.sizeof(VertexRun) == 120
-                and ct.sizeof(BindingRun) == 85400,
+                and ct.sizeof(BindingRun) == 85432,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
@@ -1082,6 +1083,12 @@ class NativeGate:
         else:
             run.pipeline = int(bool(state['pipeline']))
         run.render = render
+        if render:
+            run.visibility = state.get('visibilityBuffer', 0)
+            if op == 'setRenderPipelineState:' and token == state['pipeline']:
+                obj = vm.objects[token]
+                if type(obj) is NativeResource and obj.slot is not None:
+                    obj.slot.storage_info = run.pipeline
         if render and borrowed and self.state.pools:
             # Remember only guest identities. A context switch must not
             # extend a command's lifetime or pin a completed encoder.
@@ -1116,7 +1123,11 @@ class NativeGate:
         pipeline = state['pipeline']
         if pipeline and (pipeline not in borrowed or borrowed[pipeline] is not vm.objects.get(pipeline)):
             return
+        visibility = state.get('visibilityBuffer', 0)
+        if visibility and (visibility not in borrowed or borrowed[visibility] is not vm.objects.get(visibility)):
+            visibility = 0
         run = BindingRun(receiver=receiver, epoch=epoch, index=index, device=state['device'], render=1,
+                         visibility=visibility,
                          limit=min(MAX_BINDINGS, 65536-len(state['records'])),
                          sources=ct.addressof(self.ownership.slots))
         ct.memmove(run.selectors, self.bindings.selectors, ct.sizeof(run.selectors))
