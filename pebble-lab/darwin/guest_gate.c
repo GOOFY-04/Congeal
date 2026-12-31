@@ -152,13 +152,13 @@ _Static_assert(sizeof(PoolRun) == 3232, "autorelease pool ABI mismatch");
 // Workers may inspect stable tags and atomically change live counts only.
 // No access to the parent's encoders or ARC handoff state is needed.
 enum { RES_RETAIN, RES_RELEASE, RES_BUFFER, RES_PARENT, RES_HEAP, RES_STORAGE, RES_SIZE,
-       RES_CONTENTS, RES_LENGTH, RES_METHODS };
+       RES_CONTENTS, RES_LENGTH, RES_FORMAT, RES_WIDTH, RES_HEIGHT, RES_METHODS };
 enum { HEAP_KIND = 62 };
 typedef struct {
     Owner *slots;
     uint64_t selectors[RES_METHODS], masks[2];
 } ResourceMethods;
-_Static_assert(sizeof(ResourceMethods) == 96, "resource methods ABI mismatch");
+_Static_assert(sizeof(ResourceMethods) == 120, "resource methods ABI mismatch");
 
 // Only the parked parent updates the device query cache. No native device
 // handle, guest pointer dereference or driver call is needed for a hit.
@@ -1152,6 +1152,12 @@ static int resource_send(Gate *gate, uint64_t *x, PoolRun *order)
                 if (slot->binding_kind != TEXTURE || !(slot->texture_buffer & 1))
                     return 0;
                 x[0] = op == RES_BUFFER ? slot->texture_buffer & ~UINT64_C(1) : slot->texture_parent;
+            } else if (op >= RES_FORMAT) {
+                // Immutable constructor values. A view has its own format
+                // and mip dimensions, independent of the backing texture.
+                if (slot->binding_kind != TEXTURE || !(slot->texture_buffer & 1) || !slot->storage_info)
+                    return 0;
+                x[0] = (slot->storage_info >> (20 * (op - RES_FORMAT))) & 0xfffffu;
             } else if (op == RES_SIZE) {
                 if (slot->binding_kind != HEAP_KIND || !slot->storage_info)
                     return 0;

@@ -743,6 +743,8 @@ class MetalABI:
                 obj.slot.storage_info = 0
                 if obj.kind == 'MTLBuffer':
                     obj.slot.guest_address = obj.slot.guest_length = 0
+                elif obj.kind == 'MTLTexture':
+                    obj.slot.texture_buffer = obj.slot.texture_parent = 0
 
     def release_heap(self,ptr):
         if ptr in self.heaps:
@@ -849,10 +851,14 @@ class MetalABI:
                 self.managed_peak = max(self.managed_peak, self.managed_bytes)
             # Track the bound memory type, including reuse and OOM fallback.
             local = getattr(self.lib, 'rm_buffer_device_local', None)
-            if storage == 0 and local is not None and local(handle):
-                entry['localSharedDevice'] = native
-                self.local_shared_bytes += size
-                self.local_shared_peak = max(self.local_shared_peak, self.local_shared_bytes)
+            if storage == 0 and local is not None:
+                if local(handle):
+                    entry['localSharedDevice'] = native
+                    self.local_shared_bytes += size
+                    self.local_shared_peak = max(self.local_shared_peak, self.local_shared_bytes)
+                else:
+                    # The class is immutable for the lifetime of this backing.
+                    entry['_host_visible_storage'] = handle
             self.buffers[ptr] = entry
             self.buffer_bytes += size
             self.buffer_peak = max(self.buffer_peak, self.buffer_bytes)
@@ -1147,7 +1153,8 @@ class MetalABI:
             # Before sharing heap views the scheduler must also check every
             # placement, including textures and buffers without a CPU view.
             location = getattr(self.lib, 'rm_buffer_device_local', None)
-            if not entry.get('borrowed') and location and not location(storage):
+            if (not entry.get('borrowed') and location and not entry.get('localSharedDevice')
+                    and (entry.get('_host_visible_storage') == storage or not location(storage))):
                 entry['_worker_mapping'] = (address, entry['size'], native)
                 entry['_worker_storage'] = (entry['handle'], entry.get('staging'))
                 if buffer in self.placements:
@@ -1333,7 +1340,7 @@ class MetalABI:
                 self.managed_textures += 1
                 self.managed_texture_bytes += size
                 self.managed_texture_peak = max(self.managed_texture_peak, self.managed_texture_bytes)
-            if gate := getattr(vm, 'native_gate', None):
+            if type(self) is MetalABI and (gate := getattr(vm, 'native_gate', None)):
                 gate.publish_texture_links(ptr, self.buffer_textures.get(ptr, 0), 0)
             return ptr
         except BaseException:
@@ -1379,7 +1386,7 @@ class MetalABI:
             self.texture_views_created += 1
             self.live_texture_views += 1
             self.peak_texture_views = max(self.peak_texture_views, self.live_texture_views)
-            if gate := getattr(vm, 'native_gate', None):
+            if type(self) is MetalABI and (gate := getattr(vm, 'native_gate', None)):
                 gate.publish_texture_links(ptr, self.buffer_textures.get(ptr, 0), parent)
             return ptr
         except BaseException:
@@ -1388,6 +1395,7 @@ class MetalABI:
 
     def release_texture(self, ptr):
         if ptr in self.textures:
+            self._forget_storage(ptr)
             desc = self.vm.handle(ptr, 'MTLTexture')
             parent = desc.get('parentTexture')
             self.vm.metal.destroy(self.textures.pop(ptr))
@@ -2123,6 +2131,10 @@ class MetalABI:
             if op == 'resourceOptions':
                 return resource_options(value)
             if op in TEXTURE_DEFAULTS:
+                if (kind == 'MTLTexture' and op in ('pixelFormat', 'width', 'height')
+                        and type(self) is MetalABI and type(obj) is getattr(vm, 'native_resource_type', None)
+                        and obj.slot is not None and obj.slot.storage_info and obj.slot.texture_buffer):
+                    vm.native_gate.capture_resource_method(receiver, op, obj)
                 return value.get(op, TEXTURE_DEFAULTS[op])
             if kind == 'MTLTexture' and op in ('buffer', 'parentTexture'):
                 if (type(self) is MetalABI and type(obj) is getattr(vm, 'native_resource_type', None)

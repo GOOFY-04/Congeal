@@ -162,7 +162,7 @@ RESOURCE_KINDS = {'MTLBuffer': BUFFER, 'MTLTexture': TEXTURE, 'MTLSamplerState':
                   'MTLCommandBuffer': 59, 'MTLFunctionDescriptor': 60, 'MTLCommandBufferDescriptor': 61,
                   'MTLHeap': 62, 'MTLSharedEvent': 63}
 RESOURCE_METHODS = ('retain', 'release', 'buffer', 'parentTexture', 'heap', 'storageMode', 'size',
-                    'contents', 'length')
+                    'contents', 'length', 'pixelFormat', 'width', 'height')
 # Out-of-line host objects only. The final decrement still runs the normal
 # lifetime code, including release of command and attachment dependencies.
 ARC_OBJECTS = {
@@ -360,7 +360,7 @@ class NativeGate:
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
                 and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 808 and ct.sizeof(PoolRun) == 3232
                 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 32784
-                and ct.sizeof(ResourceMethods) == 96
+                and ct.sizeof(ResourceMethods) == 120
                 and ct.sizeof(AttachmentRun) == 408 and ct.sizeof(TextureRun) == 208 and ct.sizeof(VertexRun) == 120
                 and ct.sizeof(BindingRun) == 85392,
                 'native import ABI mismatch')
@@ -614,6 +614,9 @@ class NativeGate:
             return
         obj.slot.texture_buffer = buffer | 1
         obj.slot.texture_parent = parent
+        pixel, width, height = (obj.data.get(k) for k in RESOURCE_METHODS[9:])
+        if all(type(n) is int and 0 < n < 1 << 20 for n in (pixel, width, height)):
+            obj.slot.storage_info = pixel | width << 20 | height << 40
 
     def publish_storage(self, ptr, heap=0):
         """Called only after MetalABI has acquired the backing references."""
@@ -630,6 +633,9 @@ class NativeGate:
             if type(mode) is int and 0 <= mode <= 2:
                 # 16-byte aligned guest token. A zero word means unpublished.
                 obj.slot.storage_info = heap | (mode + 1)
+                length = obj.data.get('length')
+                if type(length) is int and 0 < length < 1 << 64:
+                    obj.slot.guest_length = length
 
     def _builtin_methods(self, kind, names):
         registry = self.vm.objc
@@ -671,20 +677,22 @@ class NativeGate:
         self.state.inline_calls += count
         vm = self.vm
         vm.events['objc_msgSend'] += count
-        links = queries = 0
+        links = queries = textures = 0
         for token in sends:
             index = token & 15
             op = RESOURCE_METHODS[index]
             links += 2 <= index < 4
-            queries += index >= 4
+            queries += 4 <= index < 9
+            textures += index >= 9
             vm.events['msg.'+op] += 1
             if not ordered:
                 vm.last_selectors.append(op)
                 vm.recent.append('msg '+op+' '+hex(token & ~15))
-        self.resource_calls += count - links - queries
+        self.resource_calls += count - links - queries - textures
         self.texture_links += links
         self.storage_queries += queries
-        return links, queries
+        self.texture_calls += textures
+        return links, queries, textures
 
     def forget_device(self, ptr=None):
         if self.heap_queries is not None and (ptr is None or self.heap_queries.receiver == ptr):

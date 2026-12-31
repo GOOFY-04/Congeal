@@ -48,6 +48,7 @@ class ScalarImports:
         self.dispose = set()
         self.unfair = set()
         self.lock_calls = self.rw_calls = self.unfair_calls = self.joined_readers = 0
+        self.texture_queries = 0
         self.nil_calls = self.pool_calls = self.heap_calls = self.resource_calls = self.texture_links = self.storage_queries = 0
         self.allow_pools = bool(parent.state.pools)
         self.descriptor_calls = self.descriptors = 0
@@ -359,8 +360,9 @@ class Dispatch:
         ordered = self.pools is not None and bool(self.pools.cursor)
         if state.resource_count:
             count = state.resource_count
-            links, queries = host.publish_resource_sends(state, ordered=ordered)
-            self.spec.resource_calls += count - links - queries
+            links, queries, textures = host.publish_resource_sends(state, ordered=ordered)
+            self.spec.texture_queries += textures
+            self.spec.resource_calls += count - links - queries - textures
             self.spec.texture_links += links
             self.spec.storage_queries += queries
         if state.heap_hits:

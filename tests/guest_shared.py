@@ -1378,6 +1378,45 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(vm.objects[buf][2], 1)
         self.assertNotIn(root, vm.objects)
 
+    def test_texture_dimensions_follow_the_live_view_across_worker_lanes(self):
+        from guest_arena import pool_fixture, call
+        from metal_abi import MetalABI, TEXTURE_DEFAULTS
+        vm = pool_fixture()
+        vm.abi.layout, vm.abi.ref_offsets = {}, {}
+        q, gate = vm.extension.threads, vm.native_gate
+        metal = vm.metal_abi = MetalABI(vm)
+        metal.lib = SimpleNamespace(rm_texture_view=lambda *args: 12, rm_texture_typed=lambda *args: 13)
+        vm.metal = SimpleNamespace(checked=lambda p: p, destroy=lambda _: None)
+        device = vm.obj('MTLDevice', 1)
+        data = dict(TEXTURE_DEFAULTS, width=128, height=32, mipmapLevelCount=4)
+        desc = vm.obj('MTLTextureDescriptor', data)
+        root = metal._texture(device, desc)
+        view = metal._texture_view(root, 71, 2, 2, 1, 0, 1)
+        selectors = [vm.objc.sel(name) for name in ('width', 'height', 'pixelFormat')]
+        vm.objc._selector_names.update(zip(selectors, ('width', 'height', 'pixelFormat')))
+        self.assertEqual([call(vm, 'objc_msgSend', root, sel) for sel in selectors], [128, 32, 70])
+        vm.uc.mem_write(CODE, struct.pack('<2I', 0xd63f0260, 0xd65f0300))
+        vm.uc.reg_write_batch([(X0, view), (X0+1, selectors[0]), (X0+19, vm.stubs['_objc_msgSend']),
+                               (X0+24, RETURN)])
+        q.parallel = Parallel(3, shared=True)
+        self.addCleanup(q.parallel.close)
+        peers = [q.start(CODE, view) for _ in range(2)]
+        for peer, sel in zip(peers, selectors[1:]):
+            peer.initial_args = (sel,)
+        self.assertTrue(q.parallel.step(q, CODE, RETURN, 1_000_000))
+        self.assertEqual([vm.uc.reg_read(X0), *(peer.context.reg_read(X0) for peer in peers)], [32, 8, 71])
+        report = q.parallel.report()
+        self.assertEqual((report['committedTextureQueries'], report['committedStorageQueries'],
+                          report['committedResourceSends'], report['nativeTraps']), (3, 0, 0, 0))
+        self.assertEqual(list(vm.last_selectors)[-3:], ['width', 'height', 'pixelFormat'])
+        slot = vm.objects[view].slot
+        self.assertTrue(slot.storage_info)
+        vm.objects[view][1] = dict(vm.objects[view][1], width=2)
+        self.assertEqual((slot.texture_buffer, slot.storage_info), (0, 0))
+        self.assertEqual(call(vm, 'objc_msgSend', view, selectors[0]), 2)
+        vm.ref(view, -1)
+        self.assertFalse(slot.token)
+
     def test_buffer_getters_only_publish_live_guest_mapping_and_exact_length(self):
         from guest_arena import pool_fixture, call
         from metal_abi import MetalABI
@@ -1387,8 +1426,8 @@ class SharedTests(unittest.TestCase):
         metal = vm.metal_abi = MetalABI(vm)
         memory = (ct.c_ubyte*(metal.page_size+16))()
         host = (ct.addressof(memory)+15) & -16
-        maps = []
-        metal.lib = SimpleNamespace(rm_buffer=lambda *a: 13, rm_buffer_device_local=lambda _: False,
+        maps, locations = [], []
+        metal.lib = SimpleNamespace(rm_buffer=lambda *a: 13, rm_buffer_device_local=lambda h: locations.append(h) or False,
                                     rm_contents=lambda h: maps.append(h) or host)
         vm.metal = SimpleNamespace(checked=lambda p: p, destroy=lambda _: None)
         device = vm.obj('MTLDevice', 1)
@@ -1414,7 +1453,7 @@ class SharedTests(unittest.TestCase):
         self.assertTrue(q.parallel.step(q, CODE, RETURN, 200_000))
         self.assertEqual((vm.uc.reg_read(X0), peer.context.reg_read(X0)), (addr, 77))
         self.assertEqual(q.parallel.report()['committedStorageQueries'], 2)
-        self.assertEqual(maps, [13])
+        self.assertEqual((maps, locations), ([13], [13]))
         vm.ref(buf, -1)
         self.assertEqual((slot.token, slot.guest_address, slot.guest_length), (0, 0, 0))
         with self.assertRaises(u.UcError):
