@@ -43,8 +43,11 @@ def eligible(enc, cmd, state, cb):
         # still performs rm_wait once, including its error check and TLS.
         enc.worker_waits.skipped_done += 1
         return False
-    elif enc.worker_waits.defer(enc.queues.queues[state['commandQueue']], group):
-        return False
+    else:
+        queue = enc.queues.queues[state['commandQueue']]
+        group = enc.worker_waits.limit_refresh(queue, group, threads.parallel.shared, vm)
+        if group and enc.worker_waits.defer(queue, group):
+            return False
     return group
 
 
@@ -59,7 +62,21 @@ class WaitStats:
         self.attempts = self.rounds = self.slices = self.blocks = self.guards = self.traps = 0
         self.skipped = self.skipped_short = self.skipped_cold = self.skipped_done = 0
         self.skipped_cost = self.backoffs = 0
+        self.refresh_ns = self.refreshed = self.refresh_backoffs = self.deferred_cold = 0
         self.wait_ns = self.active_ns = self.large_ns = self.cpu_ns = self.transfer_ns = 0
+
+    def limit_refresh(self, queue, group, shared, vm):
+        # Only trim a cold suffix. Leave FIFO entries and pending context
+        # unchanged for the ordinary shared round. Always sample new threads.
+        if (not queue.refresh_cooldown or not shared.mappings
+                or any(t.parallel_blocks < 0 for t, _ in group)):
+            return group
+        warm = shared.warm_lanes(vm)
+        if len(group) <= warm:
+            return group
+        queue.refresh_cooldown -= 1
+        self.deferred_cold += len(group) - warm
+        return group[:warm]
 
     def defer(self, queue, group):
         if not queue.wait_cooldown or not predicted(group):
@@ -68,7 +85,19 @@ class WaitStats:
         self.skipped_cost += 1
         return True
 
-    def feedback(self, queue, estimate, overlap, transfer):
+    def feedback(self, queue, estimate, overlap, transfer, refresh=0):
+        if refresh:
+            self.refresh_ns += refresh
+            self.refreshed += 1
+            # Cold handoffs that cannot hide even their view update
+            # are a separate cost from a bad prediction on warm views.
+            if overlap >= refresh:
+                queue.refresh_misses = queue.refresh_cooldown = 0
+            else:
+                queue.refresh_misses = min(4, queue.refresh_misses + 1)
+                if queue.refresh_misses >= 2:
+                    queue.refresh_cooldown = 1 << (queue.refresh_misses - 2)
+                    self.refresh_backoffs += 1
         # Compare time intervals on the same clock. A union prevents
         # concurrent lanes from inflating the apparent return on a handoff.
         # Consume the cooldown only on eligible, predicted-only commits.
@@ -84,6 +113,8 @@ class WaitStats:
         return dict(attempts=self.attempts, skippedEmpty=self.skipped,
                     skippedColdPeers=self.skipped_cold, skippedTerminal=self.skipped_done, skippedShortPeers=self.skipped_short,
                     costBackoffs=self.backoffs, skippedCost=self.skipped_cost, rounds=self.rounds,
+                    refreshNanoseconds=self.refresh_ns, refreshedHandoffs=self.refreshed,
+                    refreshBackoffs=self.refresh_backoffs, deferredColdPeers=self.deferred_cold,
                     slices=self.slices, blocks=self.blocks,
                     touchedExternal=self.guards, trappedServices=self.traps, waitNanoseconds=self.wait_ns,
                     overlapNanoseconds=self.active_ns, largeOverlapNanoseconds=self.large_ns,
@@ -157,6 +188,7 @@ class Wait:
         try:
             require(s.current is self.thread and not s.yielded, 'command wait changed owner')
             prior = self.stats.active_ns
+            build = s.parallel.shared.build_ns
             s.parallel.wait_peers(s, stop, self)
             if not self.guard.called:
                 # Only possible before any guest code ran.
@@ -166,7 +198,8 @@ class Wait:
                 self.wait_ns = time.perf_counter_ns() - start
             transfer = max(0, time.perf_counter_ns() - self.committed - self.wait_ns)
             self.stats.transfer_ns += transfer
-            self.stats.feedback(self.queue, self.estimate, self.stats.active_ns - prior, transfer)
+            self.stats.feedback(self.queue, self.estimate, self.stats.active_ns - prior, transfer,
+                                s.parallel.shared.build_ns - build)
             enc._batch_times(self.cb, samples)
         finally:
             self.abandon()

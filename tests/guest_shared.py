@@ -1025,6 +1025,41 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(list(s.ready), [a, b, c])
         self.assertIsNone(a.context)
 
+    def test_wait_defers_only_stale_views_after_costly_refreshes(self):
+        from command_queue import Queue
+        from submission_wait import WaitStats
+        vm = workers(3, INC, 3, same=False)
+        s = vm.scheduler
+        self.addCleanup(s.parallel.close)
+        a, b, c = s.ready
+        for t in s.ready:
+            t.parallel_blocks, t.compute_ready = 8192, True
+        vm.metal_abi = SimpleNamespace(worker_epoch=12)
+        shared = s.parallel.shared
+        shared.mappings = ((0, 0, 0),)
+        shared.generation = uclib.congeal_generation_v1(vm.uc._uch)
+        shared.table_key = (vm.metal_abi, 12)
+        shared.fresh = 2
+        stats, queue = WaitStats(), Queue(64)
+        group = s.parallel.wait_group(s, RETURN, stats)
+        self.assertEqual(group, [(a, a.pc), (b, b.pc)])
+        stats.feedback(queue, False, 1, 7, 4)
+        stats.feedback(queue, False, 2, 8, 5)
+        self.assertEqual(stats.limit_refresh(queue, group, shared, vm), group[:1])
+        self.assertEqual(stats.limit_refresh(queue, group, shared, vm), group)
+        stats.feedback(queue, False, 2, 12, 6)
+        vm.metal_abi.worker_epoch += 1
+        b.parallel_blocks = -1
+        self.assertEqual(stats.limit_refresh(queue, group, shared, vm), group)
+        b.parallel_blocks = 8192
+        self.assertFalse(stats.limit_refresh(queue, group, shared, vm))
+        stats.feedback(queue, False, 8, 11, 7)
+        self.assertEqual(stats.limit_refresh(queue, group, shared, vm), group)
+        self.assertEqual(stats.report()['deferredColdPeers'], 3)
+        self.assertEqual(stats.report()['refreshNanoseconds'], 22)
+        self.assertEqual(list(s.ready), [a, b, c])
+        self.assertTrue(all(t.context is None and t.compute_ready for t in s.ready))
+
     def test_submission_uses_warm_views_without_relying_on_them_for_safety(self):
         from submission_wait import WaitStats
         vm = workers(3, INC, 3, same=False)
