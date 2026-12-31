@@ -225,6 +225,7 @@ class Parallel:
         self.max_overlap = self.overlap_ns = self.cpu_ns = self.wall_ns = self.pages = 0
         self.cooldown = self.tiny_groups = self.avoided_groups = 0
         self.bypasses = self.spin_skips = self.busy_rounds = self.busy_ns = 0
+        self.service_turns = 0
         self.short_starts = {}
         self.short_skips = 0
         self.gate_returns = self.gate_calls = self.gate_stops = 0
@@ -263,6 +264,7 @@ class Parallel:
                     overlapSeconds=round(self.overlap_ns / 1e9, 6),
                     shortGroupSkips=self.avoided_groups, skippedSpinSlices=self.spin_skips,
                     selectedPastHead=self.bypasses, skippedShortStarts=self.short_skips,
+                    shortServiceTurns=self.service_turns,
                     largeOverlapRounds=self.busy_rounds,
                     largeOverlapSeconds=round(self.busy_ns / 1e9, 6),
                     committedCPUSeconds=round(self.cpu_ns / 1e9, 6),
@@ -363,6 +365,26 @@ class Parallel:
             if len(self.short_starts) >= 256:
                 self.short_starts.clear()
             self.short_starts[pc] = self.runnable + 128
+
+    def service_turn(self, scheduler, pc, micros):
+        """Stop after servicing a proven compute pair's unfinished import."""
+        t = scheduler.current
+        if (not self.shared or not t.parallel_service or t.parallel_service != pc
+                or t.parallel_blocks < 4096 or micros < 2000 or self.cooldown
+                or t.pending_return or t.finishing or t.jit_write or scheduler.block_profile
+                or not scheduler.main.wait and scheduler._interactive()
+                or scheduler.vm.pending_graphics is not None):
+            return False
+        # Both services still run on their owning contexts. Re-enter only
+        # through normal scheduling, including any wait or guest callback.
+        for other in islice(scheduler.ready, 8):
+            if (other.parallel_blocks >= 4096 and not other.parallel_spin
+                    and not (other.exited or other.wait or other.finishing or other.jit_write
+                             or other.suspensions or other.resume_object or other.pending_return)
+                    and (not other.parallel_done or other.parallel_service)):
+                self.service_turns += 1
+                return True
+        return False
 
     def step(self, scheduler, pc, stop, micros):
         t = scheduler.current

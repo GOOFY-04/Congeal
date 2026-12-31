@@ -41,6 +41,29 @@ reused pages before the workers ran. Both reported zero worker faults,
 fallbacks, replayed slices and pipeline failures. These are short checks.
 Cooperative scheduling was faster on average and remains the default.
 
+### Visible UE5 scheduling check
+
+The later 960 × 540 Vulkan window replay used two guest CPUs, two shared
+workers and six pointer events. Both local runs verified all eight
+captures, 49 visible presents, 26,744 draws, 3,105 dispatches and 1,101
+submissions. Neither reported a replay, shared fallback or pipeline failure.
+
+| One run per build | Before | With import and scheduling changes |
+| --- | ---: | ---: |
+| Process time | 78.844 s | 73.234 s |
+| Menu to final capture | 20.844 s | 19.015 s |
+| Shared translated block visits | 22,024,551 | 44,475,437 |
+| Guest context switches | 59,272 | 51,981 |
+| Overlapping engine intervals | 96.1 ms | 200.6 ms |
+| Overlap of long slices without a YIELD exit | 50.4 ms | 85.7 ms |
+
+The new run used 1,021 incremental buffer checks and handled 4,278
+repeated Metal heap queries in translated code. The baseline long-slice
+interval was calculated from the same lane timestamps and 4,096-block
+threshold. These are instrumented snapshots with different scheduling
+and translation boundaries. The intervals can include spinning. The
+timings do not establish a steady frame rate or sustained multicore use.
+
 ## Unity IL2CPP
 
 [Pal3.Unity v0.97](https://github.com/0x7c13/Pal3.Unity/releases/tag/v0.97) ships a universal Unity 6000.7.0f1 build. The selected slice loads UnityPlayer and the ARM64 GameAssembly library with its original IL2CPP metadata. Two space key presses advanced the notices and reached the localized data directory chooser at 800 × 600. This checks native compiled C# code, input, text and rendering. [The engine](https://github.com/0x7c13/Pal3.Unity) requires user-owned original game data. No such data was loaded. The test does not reach gameplay and FMOD reported no audio device.

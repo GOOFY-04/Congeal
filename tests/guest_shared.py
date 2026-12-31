@@ -992,6 +992,24 @@ class SharedTests(unittest.TestCase):
                 self.assertEqual(vm.events[symbol], 2)
                 self.assertEqual(vm.native_gate.nil_messages, 0)
 
+    def test_long_service_pair_resumes_once_and_keeps_redirected_pc(self):
+        # Give two workers a compute loop on both sides of a host call.
+        # MOV x24,lr / MOV x23,16384 / SUBS / B.NE / MOV x0,1 /
+        # BLR x22 / MOV x23,16384 / SUBS / B.NE / RET x24
+        words = (0xaa1e03f8, 0xd2880017, 0xf10006f7, 0x54ffffe1, 0xd2800020,
+                 0xd63f02c0, 0xd2880017, 0xf10006f7, 0x54ffffe1, 0xd65f0300)
+        for redirect in (False, True):
+            vm = workers(2, words)
+            vm.n, vm.tail = 1, redirect
+            values, _, stats = join(vm)
+            self.assertEqual(values, [108 if redirect else 101]*2)
+            self.assertEqual([vm.results[i] for i in (2, 3)], [[1], [1]])
+            self.assertEqual(vm.events['probe'], 2)
+            self.assertEqual(stats['shortServiceTurns'], 2)
+            self.assertEqual(stats['nativeTraps'], 2)
+            self.assertGreaterEqual(stats['sharedRounds'], 2)
+            self.assertEqual(stats['replayedSlices'], 0)
+
     def test_same_service_semantics_in_both_pools(self):
         for native in (False, True):
             with self.subTest(native=native):

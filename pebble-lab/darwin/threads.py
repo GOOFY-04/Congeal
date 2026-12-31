@@ -962,6 +962,11 @@ class Threads:
                     # the normal exit, cleanup or preemption below exactly once.
                     t.parallel_done = False
                 elif not self.parallel or not self.parallel.step(self, pc, stop, budget):
+                    short = t.parallel_service and self.parallel and self.parallel.service_turn(self, pc, budget)
+                    if short:
+                        # Finish the synchronous service normally, keeping its
+                        # exact resulting PC. Never synthesize a return via LR.
+                        self.reschedule()
                     t.parallel_service = 0
                     if gate:
                         gate.begin_slice()
@@ -972,8 +977,12 @@ class Threads:
                         self.clock.run(uc, pc, stop, budget, hints=bool(self.ready))
                         hints = self.clock.yields
                         if track:
-                            t.parallel_blocks = self.clock.blocks - before
-                            t.parallel_spin = hints != self.hint_yields and t.parallel_blocks < 256
+                            blocks = self.clock.blocks - before
+                            # The deliberately short parent turn says nothing
+                            # about the length of the following guest work.
+                            if not short or self.yielded or hints != self.hint_yields or blocks >= 512:
+                                t.parallel_blocks = blocks
+                            t.parallel_spin = hints != self.hint_yields and blocks < 256
                         self.hint_yields = hints
                     finally:
                         if gate:

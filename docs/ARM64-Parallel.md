@@ -360,6 +360,16 @@ including attempts that did not result in committed parallel work.
 `committedScalarImports` excludes every discarded call, including a later
 thread reading a page changed by a preceding thread in the same group.
 
+### Returning from a service
+
+When two ready threads have each recently executed at least 4,096 blocks,
+a shared worker's unfinished import can get a short turn on the parent.
+The normal handler completes first. The scheduler then resumes the exact
+resulting PC, including a redirected callback, or honors a blocked wait.
+The same service is never retried after completion. `shortServiceTurns`
+counts this choice. Pending ARC, UI priority, short budgets, JIT writes
+and a group cooldown keep the ordinary parent quantum.
+
 ### Condition variables on shared workers
 
 The parked scheduler snapshots the addresses of all sleeping condition
