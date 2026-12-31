@@ -268,6 +268,8 @@ class Parallel:
                     committedNilImports=self.imports.nil_calls if self.imports else 0,
                     committedPoolImports=self.imports.pool_calls if self.imports else 0,
                     committedHeapQueries=self.imports.heap_calls if self.imports else 0,
+                    commandDescriptors=self.imports.descriptors if self.imports else 0,
+                    commandDescriptorSends=self.imports.descriptor_calls if self.imports else 0,
                     committedResourceSends=self.imports.resource_calls if self.imports else 0,
                     committedTextureLinks=self.imports.texture_links if self.imports else 0,
                     committedStorageQueries=self.imports.storage_queries if self.imports else 0,

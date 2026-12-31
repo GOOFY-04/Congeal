@@ -287,7 +287,9 @@ class HostSends(ct.Structure):
 
 
 POOL_ROWS = 128
-LOG_RESOURCE, LOG_HEAP = 0x4000, 0x8000
+LOG_DESCRIPTOR, LOG_RESOURCE, LOG_HEAP = 0x2000, 0x4000, 0x8000
+COMMAND_CLASS = 'MTLCommandBufferDescriptor'
+COMMAND_OPS = ('alloc', 'init', 'setRetainedReferences:', 'setErrorOptions:')
 POOL_ALLOC, POOL_INIT, POOL_RELEASE, POOL_PUSH, POOL_POP = range(1, 6)
 
 
@@ -296,7 +298,9 @@ class PoolRun(ct.Structure):
     _fields_ += [('count', U), ('active', U), ('objects', Q * POOL_ROWS),
                  ('tokens', Q * POOL_ROWS), ('stages', ct.c_ubyte * POOL_ROWS),
                  ('stack', ct.c_ubyte * POOL_ROWS), ('order', ct.c_uint16 * (POOL_ROWS * 3)),
-                 ('used', U), ('cursor', P), ('end', Q), ('limit', Q)]
+                 ('used', U), ('cursor', P), ('end', Q), ('limit', Q),
+                 ('command_class', Q), ('command_ops', Q*4), ('descriptor', Q),
+                 ('retained', Q), ('errors', Q), ('initialized', U), ('sends', U)]
 
 
 HEAP_QUERY = 'heapBufferSizeAndAlignWithLength:options:'
@@ -340,7 +344,7 @@ class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 800 and ct.sizeof(PoolRun) == 3160
+                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 800 and ct.sizeof(PoolRun) == 3232
                 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 32784
                 and ct.sizeof(ResourceMethods) == 96
                 and ct.sizeof(AttachmentRun) == 408 and ct.sizeof(TextureRun) == 208
@@ -496,6 +500,7 @@ class NativeGate:
         self._lock_tables = self.lock_cell = None
         self.host = HostSends()
         self.pools = PoolRun()
+        self.command_template = None
         self.heap_queries = None
         self.heap_hits = self.bulk_calls = self.resource_calls = self.texture_links = self.storage_queries = 0
         self.resource_methods = None
@@ -572,6 +577,7 @@ class NativeGate:
         # Dynamic class registration may introduce a guest implementation
         # for an out-of-line resource. A new checked send must resolve it.
         self.host_methods.clear()
+        self.command_template = None
         self.host.selectors[:] = (0,) * len(HOST_OPS)
         self.forget_device()
         self.state.resources = self.resource_methods = None
@@ -757,6 +763,40 @@ class NativeGate:
                     and not objc.lookup(receiver, name)):
                 setattr(run, name, address)
 
+    def capture_command_class(self, receiver, ptr):
+        """Learn an exact, checked +alloc. Only host instances with no ivars."""
+        if (self.command_template or self.message_index is None or not self.state.pools
+                or self.state.args[0] != receiver or not self.inline_data):
+            return
+        vm, registry = self.vm, self.vm.objc
+        cls = registry.records.get(receiver)
+        if (not registry.registered or not cls or not cls.is_host or cls.is_meta
+                or cls.name != COMMAND_CLASS or cls.instance_size != 8 or vm.sizes.get(ptr) != 16
+                or registry.classes.get(COMMAND_CLASS) != receiver or registry.resolve(receiver, 'alloc')
+                or not self._builtin_methods(COMMAND_CLASS, COMMAND_OPS[1:])):
+            return
+        names = registry._selector_names
+        ops = [registry.selectors.get(name, 0) for name in COMMAND_OPS]
+        ops = tuple(p if names.get(p) == name else 0 for p, name in zip(ops, COMMAND_OPS))
+        if ops[0] and ops[1] and self.state.args[1] == ops[0]:
+            self.command_template = receiver, ops
+
+    def publish_command(self, run):
+        vm, ptr = self.vm, run.descriptor
+        require(ptr and not ptr & 15 and ptr not in vm.objects, 'bad worker descriptor reservation')
+        vm.sizes[ptr] = 16
+        data = (dict(retainedReferences=run.retained, errorOptions=run.errors)
+                if run.initialized else None)
+        ob = vm.objects[ptr] = self.object(ptr, COMMAND_CLASS, None)
+        if data is not None:
+            ob[1] = data
+        vm.events['objc_msgSend'] += run.sends
+        for code in run.order[:run.used]:
+            if code & LOG_DESCRIPTOR:
+                vm.events['msg.'+COMMAND_OPS[code & 3]] += 1
+        self.objc_calls += run.sends
+        self.state.inline_calls += run.sends
+
     def _flush_pools(self):
         """Publish reservations before a service, a context switch or an error."""
         self.publish_pools(self.pools, self.vm.pools)
@@ -811,6 +851,9 @@ class NativeGate:
             elif code & LOG_RESOURCE:
                 token = state.resource_sends[code & ~LOG_RESOURCE]
                 ptr, name = token & ~15, RESOURCE_METHODS[token & 15]
+            elif code & LOG_DESCRIPTOR:
+                ptr = run.descriptor if code & 3 else run.command_class
+                name = COMMAND_OPS[code & 3]
             else:
                 stage = code & 3
                 name = ('', 'alloc', 'init', 'release')[stage]

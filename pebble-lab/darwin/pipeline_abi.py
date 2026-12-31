@@ -646,6 +646,9 @@ class PipelineABI:
             ptr = vm.objc.alloc_instance(p)
             if op != 'alloc':
                 vm.objects[ptr][1] = DEFAULTS[value].copy()
+            elif (value == 'MTLCommandBufferDescriptor' and type(self) is PipelineABI
+                  and (gate := getattr(vm, 'native_gate', None))):
+                gate.capture_command_class(p, ptr)
             return vm.autorelease(ptr) if op in FACTORIES else ptr
         if kind == 'MTLDevice':
             if op in ('newComputePipelineStateWithDescriptor:options:reflection:error:',

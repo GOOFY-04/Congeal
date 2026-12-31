@@ -404,11 +404,23 @@ message history, with separate `inlineTextureLinks` and
 A buffer can publish its immutable storage mode and the guest token of its
 owning heap after the backing reference is held. A standalone buffer uses
 a separate valid encoding for a nil heap. A live heap can publish its size.
-These three getters check the concrete resource kind, registered selector
-and owner slot. They share the ordered message journal. Detaching backing
-storage, replacing object data or retiring a slot clears the published
-word. `inlineStorageQueries` includes `committedStorageQueries` on shared
-workers. Mapping `contents` and allocating buffers remain parent operations.
+The first checked `length` call can publish the exact byte length. A
+successful `contents` call on eligible host-visible storage can publish
+the guest address. This never exposes a native pointer. The first mapping,
+borrowed storage and actual Vulkan allocations stay on the parent.
+All five getters check the concrete kind, selector and owner slot.
+Detaching storage, replacing object data or retiring a slot clears the
+published values. `inlineStorageQueries` includes `committedStorageQueries`
+on shared workers.
+
+After a checked host `+alloc`, each shared lane can reserve one fresh
+`MTLCommandBufferDescriptor` using the aligned arena cursor. It writes
+only the class pointer to guest memory. The lane records initialization,
+retention policy and error options privately. When every lane has stopped,
+the scheduler publishes its object and message history before a service
+can consume the descriptor. Cross-lane sends, invalid arguments, overrides
+and final release still require a parent turn. `commandDescriptors` and
+`commandDescriptorSends` count allocations and messages on those lanes.
 
 A register-only Mach uptime read can also run inside an open private
 autorelease pool. Clock calls that store into guest memory still drain it.
@@ -1465,14 +1477,18 @@ resolution of the Windows CPU clock.
 
 An updated vector engine exports `congeal_wait_guard_v1`. When native shared
 workers are enabled, a direct guest command-buffer commit can park at the
-service boundary after submitting a single batch. Lane zero waits on the
+service boundary after submitting a single batch. The scheduler first checks
+for eligible continuations in a bounded prefix of the run queue. If there
+are none, the submitter waits in place and increments `skippedEmpty`.
+For a guarded group, lane zero waits on the
 original thread. Up to three peers on a four-lane pool can run ordinary
 ARM64 code during the wait. They keep their positions in the ready queue.
 Unsupported services still trap before execution. Their machine state and
 import journals are committed once, after the join. The submitting thread
 then checks status, advances event values and runs its own Metal handlers.
-This works with unretained references because authorizing the group does
-not permit a final release, an allocator service or another GPU submit.
+The group cannot perform final releases, grow the arena, allocate Vulkan
+resources or submit other GPU work. Unretained command references remain
+live until all lanes join.
 
 The pool revalidates its memory views before launching. Each private CPU
 flushes its TLB and installs a one-shot barrier covering the full address

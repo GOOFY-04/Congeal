@@ -50,12 +50,13 @@ class ScalarImports:
         self.lock_calls = self.rw_calls = self.unfair_calls = self.joined_readers = 0
         self.nil_calls = self.pool_calls = self.heap_calls = self.resource_calls = self.texture_links = self.storage_queries = 0
         self.allow_pools = bool(parent.state.pools)
+        self.descriptor_calls = self.descriptors = 0
         for index, entry in enumerate(parent.state.entries[:self.count]):
             if (entry.kind == NIL_ARC or (entry.kind == SERVICE and
                     (entry.reg == 1 or self.allow_pools and entry.reg in (2, 3)))):
                 # No service pointer, object table or parent ARC state.
                 # reg 0 is nil ARC, 1 is msgSend, 2/3 are pool push/pop.
-                self.routes[index] = 1
+                self.routes[index] = 3 if entry.kind == SERVICE and entry.reg == 1 and self.allow_data else 1
                 table[index] = Entry(None, 0, WORKER_OBJC, 0 if entry.kind == NIL_ARC else entry.reg)
                 self.entries[index] = parent.vm.imports[self.base+8*index][1:]
                 continue
@@ -185,9 +186,11 @@ class ScalarImports:
                                                init=source.init, release=source.release,
                                                cursor=ct.addressof(arena) + State.top.offset,
                                                end=arena.end, limit=arena.limit)
+                if gate.command_template and self.allow_data:
+                    run.command_class, run.command_ops[:] = gate.command_template
                 dispatch.stack = scheduler.vm.pools if thread is scheduler.current else thread.pools
                 dispatch.state.pools = ct.pointer(run)
-        dispatch.transfers = bool(self.writes and shared)
+        dispatch.transfers = bool(shared and (self.writes or dispatch.pools and dispatch.pools.command_class))
         if shared and (self.locks or self.unfair):
             from lock_owners import LockOwners, RWSlots
             if self.unfair:
@@ -322,7 +325,7 @@ class Dispatch:
 
     def calls(self):
         state = self.state
-        pools = self.pools.messages + self.pools.functions if self.pools else 0
+        pools = self.pools.messages + self.pools.functions + self.pools.sends if self.pools else 0
         return (pools + state.heap_hits + state.resource_count + state.inline_math + state.identity_calls + state.tsd_calls + state.inline_tlv +
                 state.vector_calls + state.inline_calls + state.lock_calls + state.rw_calls +
                 sum(self.entries[i].calls for i in self.spec.counted))
@@ -363,6 +366,10 @@ class Dispatch:
         if state.heap_hits:
             host.publish_heap_queries(state.heap_hits, ordered=ordered)
             self.spec.heap_calls += state.heap_hits
+        if self.pools and self.pools.sends:
+            host.publish_command(self.pools)
+            self.spec.descriptors += 1
+            self.spec.descriptor_calls += self.pools.sends
         if self.pools and (self.pools.count or self.pools.used):
             run = self.pools
             host.publish_pools(run, self.stack, state)

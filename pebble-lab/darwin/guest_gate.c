@@ -121,7 +121,7 @@ _Static_assert(sizeof(HostSends) == 2896, "host sends ABI mismatch");
 // operation is the same monotonic reservation as Darwin.alloc. The Python
 // side publishes sizes, objects, and any live pool before a host callback.
 enum { POOL_ROWS = 128, POOL_ALLOC = 1, POOL_INIT, POOL_RELEASE, POOL_PUSH, POOL_POP };
-enum { POOL_ORDER = POOL_ROWS * 3, LOG_RESOURCE = 0x4000, LOG_HEAP = 0x8000 };
+enum { POOL_ORDER = POOL_ROWS * 3, LOG_DESCRIPTOR = 0x2000, LOG_RESOURCE = 0x4000, LOG_HEAP = 0x8000 };
 typedef struct {
     uint64_t receiver, alloc, init, release, messages, functions;
     uint32_t count, active;
@@ -133,8 +133,10 @@ typedef struct {
     // frozen bounds. They cannot grow the heap or access its free lists.
     volatile LONG64 *cursor;
     uint64_t end, limit;
+    uint64_t command_class, command_ops[4], descriptor, retained, errors;
+    uint32_t initialized, sends;
 } PoolRun;
-_Static_assert(sizeof(PoolRun) == 3160, "autorelease pool ABI mismatch");
+_Static_assert(sizeof(PoolRun) == 3232, "autorelease pool ABI mismatch");
 
 // Learned selector identities are scoped to a concrete host resource kind.
 // Workers may inspect stable tags and atomically change live counts only.
@@ -1706,6 +1708,57 @@ static int worker_dispose(void *uc, Gate *gate, Entry *entry, uint64_t *x, Trans
     return 1;
 }
 
+// One fresh command descriptor per private lane, published at join. The
+// constructor is the only write to guest memory. Cross-lane sends, ARC,
+// second allocations and unknown selectors return to the parent as usual.
+static int command_descriptor(void *uc, Gate *gate, uint64_t *x, Transfer access)
+{
+    PoolRun *r = worker_order(gate);
+    if (!r || !r->command_class || !x[0] || !x[1] || r->used >= POOL_ORDER ||
+        gate->pending || gate->draws->limit)
+        return 0;
+    unsigned op = 0;
+    while (op < 4 && r->command_ops[op] != x[1])
+        ++op;
+    if (!op) {
+        if (x[0] != r->command_class || r->descriptor || r->limit < 16)
+            return 0;
+        uint64_t old = (uint64_t)InterlockedCompareExchange64(r->cursor, 0, 0);
+        uint64_t addr = (old + 15) & ~UINT64_C(15);
+        if (addr < old || addr > r->end || 16 > r->end - addr)
+            return 0;
+        // Do not touch the ISA until this lane has exclusive ownership.
+        // A failed checked write exposes no object. Only reclaim the
+        // reservation if no other lane has advanced the cursor.
+        uint64_t word = r->command_class;
+        if ((uint64_t)InterlockedCompareExchange64(r->cursor, (LONG64)(addr+16), (LONG64)old) != old)
+            return 0;
+        if (!access(uc, addr, &word, 1, 1)) {
+            InterlockedCompareExchange64(r->cursor, (LONG64)old, (LONG64)(addr+16));
+            return 0;
+        }
+        r->descriptor = x[0] = addr;
+    } else if (op == 4 || x[0] != r->descriptor)
+        return 0;
+    else if (op == 1) {
+        if (r->initialized)
+            return 0;
+        r->initialized = 1;
+        r->retained = 1;
+    } else {
+        if (!r->initialized || (op == 3 && x[2] > UINT32_MAX))
+            return 0;
+        if (op == 2)
+            r->retained = x[2] & 1;
+        else
+            r->errors = x[2];
+        x[0] = 0;
+    }
+    r->order[r->used++] = (uint16_t)(LOG_DESCRIPTOR | op);
+    ++r->sends;
+    return 1;
+}
+
 // A second, optional predicate may use checked copies only. The engine
 // retains control of the address space and all ordinary memory hooks.
 __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, void *uc, Transfer access)
@@ -1729,6 +1782,8 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
         ++entry->calls;
         return 1;
     }
+    if (entry->kind == WORKER_OBJC && entry->reg == 1)
+        return command_descriptor(uc, gate, x, access);
     if (entry->kind == WORKER_UNFAIR)
         return worker_unfair(uc, gate, entry, x, access);
     if (entry->kind == WORKER_DISPOSE)

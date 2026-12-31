@@ -1538,6 +1538,50 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(vm.events['mach_absolute_time'], 2)
         self.assertFalse(vm.pools or peer.pools)
 
+    def test_command_descriptor_worker_reservation_and_final_release(self):
+        from guest_arena import pool_fixture, call
+        from native_gate import COMMAND_CLASS, COMMAND_OPS
+        from pipeline_abi import PipelineABI
+        vm = pool_fixture()
+        vm.pipeline = PipelineABI(vm)
+        gate = vm.native_gate
+        cls = vm.objc.cls(COMMAND_CLASS)
+        ops = [vm.objc.sel(name) for name in COMMAND_OPS]
+        vm.objc._selector_names.update(zip(ops, COMMAND_OPS))
+        first = call(vm, 'objc_msgSend', cls, ops[0])
+        self.assertEqual(gate.command_template, (cls, tuple(ops)))
+        vm.ref(first, -1)
+        # alloc, save x0, init, setRetainedReferences:NO, setErrorOptions:5.
+        # The last send is a final release, which must stop before execution.
+        send = 0xd63f0320
+        words = [send, 0xaa0003fc, 0xaa1503e1, send, 0xaa1603e1, 0xd2800002, send,
+                 0xaa1c03e0, 0xaa1703e1, 0xd28000a2, send, 0xaa1c03e0, 0xaa1b03e1, send, 0xd65f0300]
+        vm.uc.mem_write(CODE, struct.pack('<%dI' % len(words), *words))
+        vm.uc.reg_write_batch([(X0, cls), (X0+1, ops[0]), (X0+21, ops[1]), (X0+22, ops[2]),
+                               (X0+23, ops[3]), (X0+24, RETURN), (X0+25, vm.stubs['_objc_msgSend']),
+                               (X0+27, vm.selectors['release'])])
+        s = vm.extension.threads
+        s.parallel = p = Parallel(2, shared=True)
+        self.addCleanup(p.close)
+        # Keep the second lane away from the reservation so this test is
+        # deterministic even with the intentional single-attempt CAS.
+        vm.uc.mem_write(CODE+128, struct.pack('<I', 0xd65f03c0))
+        s.start(CODE+128, 0)
+        self.assertTrue(p.step(s, CODE, RETURN, 200000))
+        ptr = vm.uc.reg_read(X0)
+        self.assertEqual(vm.uc.reg_read(X0+1), vm.selectors['release'])
+        self.assertEqual(int.from_bytes(vm.uc.mem_read(ptr, 8), 'little'), cls)
+        self.assertEqual(vm.sizes[ptr], 16)
+        self.assertEqual(vm.handle(ptr, COMMAND_CLASS), dict(retainedReferences=0, errorOptions=5))
+        self.assertEqual(vm.objects[ptr][2], 1)
+        self.assertEqual(p.report()['commandDescriptorSends'], 4)
+        self.assertEqual(list(vm.last_selectors)[-4:], list(COMMAND_OPS))
+        self.assertEqual(p.report()['nativeTraps'], 1)
+        vm.ref(ptr, -1)
+        self.assertNotIn(ptr, vm.objects)
+        gate.invalidate_host_sends()
+        self.assertIsNone(gate.command_template)
+
     def test_shared_private_pool_journals(self):
         from guest_arena import pool_fixture, pools
         for native in (False, True):
