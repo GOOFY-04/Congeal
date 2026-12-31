@@ -278,6 +278,7 @@ class Parallel:
                     committedTextureLinks=self.imports.texture_links if self.imports else 0,
                     committedTextureQueries=self.imports.texture_queries if self.imports else 0,
                     committedRenderSends=self.imports.render_sends if self.imports else 0,
+                    committedPassSends=self.imports.pass_sends if self.imports else 0,
                     committedStorageQueries=self.imports.storage_queries if self.imports else 0,
                     committedBulkCalls=self.imports.bulk_calls if self.imports else 0,
                     committedEmptyNotifies=(self.imports.notify_calls - self.imports.queued_notifications

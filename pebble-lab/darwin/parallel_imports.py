@@ -13,7 +13,7 @@ from unicorn.unicorn_py3.unicorn import uclib, uccallback
 from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_X0 as X0
 
 from native_gate import (Entry, Gate, DrawRun, MATH, LDEXP, SINCOS, THREAD_IDENTITY,
-                         Ownership, TLV, TSD, VECTOR, PATTERN16, BULK_MEMORY, P, Q, U, SERVICE, NIL_ARC, WORKER_OBJC, PoolRun,
+                         Ownership, TLV, TSD, VECTOR, PATTERN16, BULK_MEMORY, P, Q, U, SERVICE, NIL_ARC, WORKER_OBJC, PoolRun, PassRun,
                          MUTEX, RW_LOCK, UNFAIR,
                          CLOCK_KINDS, WALL_TIME, TIME_SPEC, TLV_SLOTS, TLVTable)
 
@@ -48,7 +48,7 @@ class ScalarImports:
         self.dispose = set()
         self.unfair = set()
         self.lock_calls = self.rw_calls = self.unfair_calls = self.joined_readers = 0
-        self.texture_queries = self.render_sends = self.empty_pools = 0
+        self.texture_queries = self.render_sends = self.empty_pools = self.pass_sends = 0
         self.nil_calls = self.pool_calls = self.heap_calls = self.resource_calls = self.texture_links = self.storage_queries = 0
         self.allow_pools = bool(parent.state.pools)
         self.descriptor_calls = self.descriptors = 0
@@ -187,6 +187,9 @@ class ScalarImports:
                                                init=source.init, release=source.release,
                                                cursor=ct.addressof(arena) + State.top.offset,
                                                end=arena.end, limit=arena.limit)
+                if gate.pass_table is not None:
+                    dispatch.passes = PassRun(table=gate.passes.table)
+                    run.passes = ct.pointer(dispatch.passes)
                 if gate.command_template and self.allow_data:
                     run.command_class, run.command_ops[:] = gate.command_template
                 if thread.render_target and self.allow_data:
@@ -269,7 +272,7 @@ class WorkerHook:
 class Dispatch:
     def __init__(self, spec, ident, pthread):
         self.spec = spec
-        self.pools = self.render = None
+        self.pools = self.render = self.passes = None
         self.entries = (Entry*spec.count).from_buffer_copy(spec.prototype)
         self.state = Gate(entries=self.entries, count=spec.count, gate=spec.base, enabled=1,
                           cosine=spec.cosine, thread=ident, pthread=pthread)
@@ -336,6 +339,8 @@ class Dispatch:
     def calls(self):
         state = self.state
         pools = self.pools.messages + self.pools.functions + self.pools.sends if self.pools else 0
+        if self.passes:
+            pools += self.passes.used
         if self.render:
             pools += self.render[0].message_count
         return (pools + state.heap_hits + state.resource_count + state.inline_math + state.identity_calls + state.tsd_calls + state.inline_tlv +
@@ -382,6 +387,9 @@ class Dispatch:
         if self.render and self.render[0].used:
             self.spec.render_sends += self.render[0].message_count
             host.publish_bindings(*self.render)
+        if self.passes and self.passes.used:
+            self.spec.pass_sends += self.passes.used
+            host.publish_passes(self.passes, worker=True)
         if self.pools and self.pools.sends:
             host.publish_command(self.pools)
             self.spec.descriptors += 1

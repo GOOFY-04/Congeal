@@ -402,6 +402,8 @@ class EncoderABI:
     def _view_attachment(self, ptr, texture, resolve, store, **clear):
         vm = self.vm
         value = vm.objects[ptr][1]
+        if gate := getattr(vm, 'native_gate', None):
+            gate.invalidate_pass(ptr)
         value.update(texture=texture, resolveTexture=resolve, loadAction=2 if texture else 0,
                      storeAction=store, **clear)
         vm.objc.owned_arrays[ptr] = tuple(vm.ref(x, 1) for x in (texture, resolve) if x)
@@ -1944,12 +1946,15 @@ class EncoderABI:
             value['renderTargetArrayLength'] = args[0]
             return 0
         if kind == PASS and value and op in ('colorAttachments','depthAttachment','stencilAttachment') and op in value:
-            if op != 'colorAttachments' and (gate := getattr(self.vm, 'native_gate', None)):
-                gate.capture_attachment(p, op, value[op])
+            if gate := getattr(self.vm, 'native_gate', None):
+                if not gate.capture_pass(p, op) and op != 'colorAttachments':
+                    gate.capture_attachment(p, op, value[op])
             return value[op]
         if kind == PASS and value and op in ('setDepthAttachment:', 'setStencilAttachment:'):
             key = 'depthAttachment' if op == 'setDepthAttachment:' else 'stencilAttachment'
             old = value[key]
+            if gate := getattr(self.vm, 'native_gate', None):
+                gate.invalidate_pass(p)
             value[key] = self._attachment_copy(DEPTH if key == 'depthAttachment' else STENCIL, args[0])
             self._pass_dependencies(p, value)
             self.vm.ref(old, -1)
@@ -1959,8 +1964,13 @@ class EncoderABI:
             index = args[1] if assign else args[0]
             require(0 <= index < 8, 'invalid render attachment')
             old = value[index] if index < len(value) else 0
+            gate = getattr(self.vm, 'native_gate', None)
             if not assign and old:
+                if gate:
+                    gate.capture_pass(p, op)
                 return old
+            if gate:
+                gate.invalidate_pass(p)
             # Copy before replacement, even on self-assignment. A nil
             # assignment resets the slot without materializing its defaults.
             source = args[0] if assign else 0
@@ -1976,6 +1986,8 @@ class EncoderABI:
             if old:
                 self.vm.ref(old, -1)
             self.color_materializations += not assign
+            if gate and not assign:
+                gate.capture_pass(p, op)
             return 0 if assign else child
         if kind in (COLOR,DEPTH,STENCIL):
             if op in ('copy', 'copyWithZone:'):
@@ -2021,6 +2033,8 @@ class EncoderABI:
                     # to one texture when the color and resolve targets agree.
                     if args[0]:
                         vm.ref(args[0], 1)
+                    if gate := getattr(vm, 'native_gate', None):
+                        gate.invalidate_pass(p)
                     value[key] = args[0]
                     first, second = value.get('texture', 0), value.get('resolveTexture', 0)
                     if first or second:
@@ -2041,6 +2055,8 @@ class EncoderABI:
                 value['clearColor'] = struct.unpack('<4d', struct.pack('<4Q', *bits))
                 return 0
             if op in ('setLoadAction:', 'setStoreAction:'):
+                if gate := getattr(self.vm, 'native_gate', None):
+                    gate.invalidate_pass(p)
                 value['loadAction' if op == 'setLoadAction:' else 'storeAction'] = args[0]
                 if gate := getattr(self.vm, 'native_gate', None):
                     gate.capture_attachment(p, op, p)

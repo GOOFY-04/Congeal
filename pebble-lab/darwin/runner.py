@@ -240,6 +240,7 @@ def counters(vm):
         batchedRenderBindings=vm.native_gate.render_bindings if vm.native_gate else 0,
         batchedRenderStates=vm.native_gate.render_states if vm.native_gate else 0,
         batchedAttachmentCalls=vm.native_gate.attachment_calls if vm.native_gate else 0,
+        batchedPassSends=vm.native_gate.pass_calls if vm.native_gate else 0,
         batchedTextureQueries=vm.native_gate.texture_calls if vm.native_gate else 0,
         batchedColorQueries=vm.native_gate.color_queries if vm.native_gate else 0,
         batchedVertexCalls=vm.native_gate.vertex_calls if vm.native_gate else 0,

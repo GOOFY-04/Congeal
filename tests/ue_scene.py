@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
+import time
 from unittest.mock import patch
 
 from PIL import Image, ImageChops, ImageStat
@@ -31,7 +32,9 @@ def checkpoint(vm, present):
     # Every window callback runs on the submitter with guest CPUs parked.
     # Read only cumulative counts. No timing probes in the dispatch loop.
     p = vm.extension.threads.parallel
-    return dict(present=present, longOverlapNs=p.busy_ns,
+    return dict(present=present, elapsedNs=time.perf_counter_ns(), hostCpuNs=time.thread_time_ns(),
+                workerCpuNs=sum(p.shared.pool.worker_times()) if p.shared.pool else 0,
+                blocks=vm.extension.threads.block_visits, longOverlapNs=p.busy_ns,
                 fullLongOverlapNs=p.large_width_ns[p.workers],
                 sharedBlocks=p.shared.blocks, waitNs=vm.encoder.wait_ns)
 
@@ -48,6 +51,24 @@ def scene_delta(points, count, p):
     delta = {k: end[k] - menu[k] for k in totals}
     check(delta['fullLongOverlapNs'] <= delta['longOverlapNs'], 'invalid full-width overlap')
     return delta
+
+
+def gameplay(points, count):
+    # Count actual CPU consumed by the emulator threads, separate from wall
+    # intervals with two engines in flight. The caller also runs lane zero.
+    check([r['present'] for r in points] == list(range(24, count+1)), 'missing in-game frame sample')
+    intervals = [{k: b[k] - v for k, v in a.items()} for a, b in zip(points, points[1:])]
+    check(all(min(row.values()) >= 0 and row['elapsedNs'] > 0
+              and row['fullLongOverlapNs'] <= row['longOverlapNs'] <= row['elapsedNs']
+              and row['sharedBlocks'] <= row['blocks'] for row in intervals), 'invalid gameplay interval')
+    total = {k: points[-1][k] - v for k, v in points[0].items() if k != 'present'}
+    check(total['blocks'] > 0, 'no gameplay blocks')
+    return dict(**total, frames=len(intervals),
+                averageCpuCores=round((total['workerCpuNs'] + total['hostCpuNs']) / total['elapsedNs'], 4),
+                sharedBlockPercent=round(100 * total['sharedBlocks'] / total['blocks'], 2),
+                longOverlapPercent=round(100 * total['longOverlapNs'] / total['elapsedNs'], 3),
+                framesWithLongOverlap=sum(row['longOverlapNs'] > 0 for row in intervals),
+                framesWithFullOverlap=sum(row['fullLongOverlapNs'] > 0 for row in intervals))
 
 
 def exercise(opts):
@@ -74,9 +95,13 @@ def exercise(opts):
                 stats = self.vm.extension.drawable_preview.stats
                 stats['visibleFrames'] = stats.get('visibleFrames', 0) + 1
             n = info['frame']
-            if opts.shared_workers and n in (1, 24, samples[-1]):
+            if opts.shared_workers and (n == 1 or n >= 24):
                 stats = self.vm.extension.drawable_preview.stats
-                stats.setdefault('ueCheckpoints', []).append(checkpoint(self.vm, n))
+                point = checkpoint(self.vm, n)
+                if n in (1, 24, samples[-1]):
+                    stats.setdefault('ueCheckpoints', []).append(point)
+                if n >= 24:
+                    stats.setdefault('ueGameplay', []).append(point)
             if opts.crew and n == 50:
                 # Read a completed capture from the preceding frame. The
                 # candidates and prices vary between runs of the shipping app.
@@ -156,20 +181,23 @@ def verify(opts, report):
                     'refreshOverlapNanoseconds', 'computeStops', 'computeSlices', 'computeLongSlices',
                     'computeBlocks', 'spinComputeStops', 'spinComputeSlices', 'spinComputeLongSlices',
                     'spinComputeBlocks', 'commandDescriptorSends', 'committedTextureQueries',
-                    'committedRenderSends', 'committedEmptyPools'):
+                    'committedRenderSends', 'committedPassSends', 'committedEmptyPools'):
             if key in s:  # Also accept archived reports from older engines.
                 summary['parallel'][key] = s[key]
         for key in ('guestBlockVisits', 'hostThreadNanoseconds', 'waitNanoseconds', 'reusedPlacementRequirements',
-                    'unchangedAttachmentTextures', 'deferredVertexDefaults', 'interleavedResourceQueries',
+                    'unchangedAttachmentTextures', 'batchedPassSends', 'deferredVertexDefaults', 'interleavedResourceQueries',
                     'metalBuilds', 'submissionWorkers'):
             if key in p:
                 summary[key] = p[key]
         if 'ueCheckpoints' in w:
             summary['afterMenu'] = scene_delta(w['ueCheckpoints'], samples[-1], p)
+        if 'ueGameplay' in w:
+            summary['gameplay'] = gameplay(w['ueGameplay'], samples[-1])
         render_messages = sum(p.get(k, 0) for k in ('batchedRenderBindings', 'batchedRenderStates',
                                                     'batchedIndexedDraws', 'batchedIndirectDraws'))
         check(0 <= s.get('committedEmptyPools', 0) <= s.get('committedPoolImports', 0)
               and 0 <= s.get('committedRenderSends', 0) <= render_messages
+              and 0 <= s.get('committedPassSends', 0) <= p.get('batchedPassSends', 0)
               and 0 <= s.get('committedTextureQueries', 0) <= p.get('batchedTextureQueries', 0),
               'inconsistent worker Objective-C counts')
         if 'spinComputeStops' in s:

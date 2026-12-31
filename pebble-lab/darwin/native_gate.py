@@ -216,10 +216,11 @@ class Ownership(ct.Structure):
 
 class NativeResource:
     """Share a count with the native bridge without exposing guest or host pointers."""
-    __slots__ = ('kind', 'data', 'slot', 'detached')
+    __slots__ = ('kind', 'data', 'slot', 'detached', 'pass_slot')
 
     def __init__(self, kind, data, slot):
         self.kind, self.data, self.slot = kind, data, slot
+        self.pass_slot = None
 
     def __getitem__(self, i):
         if i == 0:
@@ -235,6 +236,8 @@ class NativeResource:
 
     def __setitem__(self, i, value):
         if i == 1:
+            if self.pass_slot is not None:
+                self.drop_pass()
             if self.slot is not None:
                 self.slot.texture_buffer = self.slot.texture_parent = self.slot.storage_info = 0
                 self.slot.binding_epoch = self.slot.device = self.slot.length = 0
@@ -248,10 +251,17 @@ class NativeResource:
         else:
             self.slot.refs = value
 
+    def drop_pass(self):
+        if self.pass_slot.token == self.slot.token:
+            self.pass_slot.token = 0
+        self.pass_slot = None
+
     def detach(self):
         # A previous borrowed command may still reference this Python
         # object when the native slot is reused for an unrelated resource.
         if self.slot is not None:
+            if self.pass_slot is not None:
+                self.drop_pass()
             self.detached = self.slot.refs
             self.slot.token = self.slot.refs = self.slot.binding_epoch = self.slot.length = 0
             self.slot.device = self.slot.pending = 0
@@ -306,7 +316,27 @@ class HostSends(ct.Structure):
 
 
 POOL_ROWS = 128
-LOG_EMPTY_POOL = 0x800
+PASS_KINDS = ('MTLRenderPassDescriptor', ATTACH_KINDS[0] + 'Array', *ATTACH_KINDS)
+PASS_GETTERS = ('colorAttachments', 'depthAttachment', 'stencilAttachment')
+PASS_OPS = (*PASS_GETTERS, 'objectAtIndexedSubscript:', *ATTACH_OPS, 'loadAction', 'storeAction')
+PASS_NAMES = (PASS_GETTERS, PASS_OPS[3:4], *(PASS_OPS[4:],)*3)
+PASS_SLOTS, PASS_LOG = 512, 128
+
+
+class PassSlot(ct.Structure):
+    _fields_ = [('token', Q), ('kind', Q), ('fields', Q * 8), ('lane', Q)]
+
+
+class PassTable(ct.Structure):
+    _fields_ = [('selectors', Q * len(PASS_OPS)), ('slots', PassSlot * PASS_SLOTS)]
+
+
+class PassRun(ct.Structure):
+    _fields_ = [('table', ct.POINTER(PassTable)), ('tokens', Q * PASS_LOG),
+                ('values', Q * PASS_LOG), ('used', U)]
+
+
+LOG_PASS, LOG_EMPTY_POOL = 0x400, 0x800
 LOG_RENDER, LOG_DESCRIPTOR, LOG_RESOURCE, LOG_HEAP = 0x1000, 0x2000, 0x4000, 0x8000
 COMMAND_CLASS = 'MTLCommandBufferDescriptor'
 COMMAND_OPS = ('alloc', 'init', 'setRetainedReferences:', 'setErrorOptions:')
@@ -321,7 +351,8 @@ class PoolRun(ct.Structure):
                  ('used', U), ('cursor', P), ('end', Q), ('limit', Q),
                  ('command_class', Q), ('command_ops', Q*4), ('descriptor', Q),
                  ('retained', Q), ('errors', Q), ('initialized', U), ('sends', U),
-                 ('render', ct.POINTER(BindingRun)), ('outer', Q), ('closed', Q)]
+                 ('render', ct.POINTER(BindingRun)), ('outer', Q), ('closed', Q),
+                 ('passes', ct.POINTER(PassRun))]
 
 
 HEAP_QUERY = 'heapBufferSizeAndAlignWithLength:options:'
@@ -365,7 +396,8 @@ class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 808 and ct.sizeof(PoolRun) == 3256
+                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 808 and ct.sizeof(PoolRun) == 3264
+                and ct.sizeof(PassSlot) == 88 and ct.sizeof(PassRun) == 2064 and ct.sizeof(PassTable) == 45176
                 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 32784
                 and ct.sizeof(ResourceMethods) == 120
                 and ct.sizeof(AttachmentRun) == 408 and ct.sizeof(TextureRun) == 208 and ct.sizeof(VertexRun) == 120
@@ -524,6 +556,8 @@ class NativeGate:
         self._lock_tables = self.lock_cell = None
         self.host = HostSends()
         self.pools = PoolRun()
+        self.passes, self.pass_table = PassRun(), None
+        self.pass_calls, self.pass_names = 0, -1
         self.pool_owners = {}
         self.command_template = None
         self.heap_queries = None
@@ -604,6 +638,9 @@ class NativeGate:
         # Dynamic class registration may introduce a guest implementation
         # for an out-of-line resource. A new checked send must resolve it.
         self.host_methods.clear()
+        if self.pass_table is not None:
+            ct.memset(ct.byref(self.pass_table), 0, ct.sizeof(PassTable))
+            self.pass_names = -1
         self.command_template = None
         self.host.selectors[:] = (0,) * len(HOST_OPS)
         self.forget_device()
@@ -933,6 +970,9 @@ class NativeGate:
             elif code & LOG_DESCRIPTOR:
                 ptr = run.descriptor if code & 3 else run.command_class
                 name = COMMAND_OPS[code & 3]
+            elif code & LOG_PASS:
+                token = run.passes.contents.tokens[code & ~LOG_PASS]
+                ptr, name = token & ~15, PASS_OPS[token & 15]
             elif code & LOG_RENDER:
                 ptr, name = run.render.contents.receiver, ENCODER_OPS[code & ~LOG_RENDER]
             else:
@@ -1443,8 +1483,80 @@ class NativeGate:
             vm.last_selectors.append(name)
             vm.recent.append('msg ' + name + suffix)
 
+    def invalidate_pass(self, ptr):
+        if self.pass_table is not None:
+            slot = self.pass_table.slots[(ptr >> 4) & (PASS_SLOTS-1)]
+            if slot.token == ptr:
+                slot.token = 0
+
+    def capture_pass(self, ptr, op):
+        """Mirror only a checked, out-of-line descriptor or array.
+
+        This is a bounded direct-mapped cache. A miss or a replacement is
+        handled by the original send. A retained child remains independent
+        when a pass replaces it or when its former parent dies.
+        """
+        vm = self.vm
+        if (self.message_index is None or not self.state.pools or not self.inline
+                or not ptr or ptr & 15 or vm.pending_graphics or not vm.objc.registered
+                or self.state.args[0] != ptr or vm.callbacks.deallocators):
+            return False
+        obj = vm.objects.get(ptr)
+        if (type(obj) is not NativeResource or obj.slot is None or obj.kind not in PASS_KINDS
+                or ptr in vm.objc.records or vm.objc._selector_names.get(self.state.args[1]) != op):
+            return False
+        kind = PASS_KINDS.index(obj.kind)
+        if not self._builtin_methods(obj.kind, PASS_NAMES[kind]):
+            return False
+        data = obj.data
+        if kind == 1:
+            if type(data) is not list or len(data) > 8:
+                return False
+            fields = data + [0] * (8 - len(data))
+        elif type(data) is not dict:
+            return False
+        elif not kind:
+            fields = [data.get(key, 0) for key in PASS_GETTERS]
+        else:
+            fields = [data.get(key, 0) for key in ('texture', 'resolveTexture', 'loadAction', 'storeAction')]
+        if self.pass_table is None:
+            self.pass_table = PassTable()
+            self.passes.table = ct.pointer(self.pass_table)
+            self.pools.passes = ct.pointer(self.passes)
+        frozen = vm.objc._selector_names
+        if self.pass_names != len(frozen):
+            names = {name: p for p, name in frozen.items() if name in PASS_OPS}
+            self.pass_table.selectors[:] = [names.get(name, 0) for name in PASS_OPS]
+            self.pass_names = len(frozen)
+        slot = self.pass_table.slots[(ptr >> 4) & (PASS_SLOTS-1)]
+        slot.fields[:len(fields)] = fields
+        slot.kind, slot.token, slot.lane = kind+1, ptr, 0
+        obj.pass_slot = slot
+        return True
+
+    def publish_passes(self, run, *, worker=False):
+        count = run.used
+        run.used = 0
+        self.attachment_calls += count
+        self.pass_calls += count
+        self.objc_calls += count
+        self.state.inline_calls += count
+        vm = self.vm
+        vm.events['objc_msgSend'] += count
+        for token, value in zip(run.tokens[:count], run.values[:count]):
+            ptr, op = token & ~15, token & 15
+            if worker and op >= 4:
+                self.pass_table.slots[(ptr >> 4) & (PASS_SLOTS-1)].lane = 0
+            if 4 <= op <= 8:
+                vm.objects[ptr].data[ATTACH_FIELDS[op-4]] = value
+            elif op in (11, 12):
+                vm.encoder.unchanged_textures += 1
+            vm.events['msg.'+PASS_OPS[op]] += 1
+
     def capture_attachment(self, receiver, op, child):
         """A checked host send can start a bounded run on just one attachment."""
+        if receiver == child and self.capture_pass(child, op):
+            return
         vm, index = self.vm, self.message_index
         if (index is None or not self.ownership or vm.callbacks.deallocators or not vm.objc.registered
                 or vm.pending_graphics or not child or receiver != self.state.args[0] or child in vm.objc.records):
@@ -1483,6 +1595,7 @@ class NativeGate:
         if not count:
             return
         vm = self.vm
+        self.invalidate_pass(child)
         self.attachment_calls += count
         self.objc_calls += count
         vm.events['objc_msgSend'] += count
@@ -1588,7 +1701,9 @@ class NativeGate:
         if self.state.heap_hits:
             self.publish_heap_queries(self.state.heap_hits)
             self.state.heap_hits = 0
-        if self.pools.count:
+        if self.passes.used:
+            self.publish_passes(self.passes)
+        if self.pools.count or self.pools.used:
             self._flush_pools()
         if self.draw_context:
             self._flush_draws()

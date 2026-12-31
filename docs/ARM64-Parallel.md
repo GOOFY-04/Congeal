@@ -1543,6 +1543,24 @@ and logical size before a buffer's first binding. A new texture can
 publish its device after acquiring the backing references. Dropping the
 storage clears this information.
 
+### Render pass access on shared workers
+
+A checked Objective-C send can publish a pass, its color array or an
+individual attachment in a bounded table. Rows hold guest identities
+and values for ordinary host implementations. Materializing a lazy slot,
+changing a texture reference and replacing a child still happen on the
+host. These operations invalidate the old row, as do falling to zero
+references and changing the method tables.
+
+Workers can read a published parent or array concurrently. A worker
+claims an individual mutable attachment for the rest of the round with
+a single compare-and-exchange. A second lane stops before its conflicting
+send. The host applies journaled writes before processing any trapped
+service. A full journal, missing selector or cache collision goes back
+to checked dispatch. A hit on lane zero counts toward `committedPassSends`
+along with hits on private lanes. `batchedPassSends` also includes the
+serial engine.
+
 ### Synchronous Metal builds on a shared scheduler
 
 When a guest worker directly requests a render pipeline and another guest

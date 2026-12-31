@@ -234,9 +234,16 @@ no demonstrated net time saving from guarded waits alone. A subsequent
 change (`4a6b2ec`) limits repeated updates of stale memory views during
 waits. It has focused scheduler and completion checks only.
 
-For future runs, [the scene check](../tests/ue_scene.py) records cumulative
-counters at the first present, the menu (24) and the final capture.
+[The scene check](../tests/ue_scene.py) records cumulative counters at the
+first present and each frame from the menu (24) through the last capture.
 `afterMenu` reports the differences between the last two checkpoints.
+`gameplay` adds per-frame coverage and elapsed time. `averageCpuCores`
+divides host thread CPU plus the private ARM64 workers' CPU by elapsed
+wall time. This includes scheduler and capture work on those threads.
+GPU time, pipeline compiler threads and other processes are excluded.
+Windows thread accounting is coarse, so CPU is aggregated over the
+interaction. `framesWithLongOverlap` counts even a brief overlap. Check
+`longOverlapPercent` for its share of the full interval.
 `--verify-only` also accepts older captures. See
 [shared scheduler accounting](ARM64-Parallel.md) for the distinction
 between guest overlap, worker CPU time and GPU timings.

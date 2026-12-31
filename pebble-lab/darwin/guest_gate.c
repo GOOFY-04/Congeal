@@ -136,7 +136,29 @@ _Static_assert(sizeof(HostSends) == 2896, "host sends ABI mismatch");
 // operation is the same monotonic reservation as Darwin.alloc. The Python
 // side publishes sizes, objects, and any live pool before a host callback.
 enum { POOL_ROWS = 128, POOL_ALLOC = 1, POOL_INIT, POOL_RELEASE, POOL_PUSH, POOL_POP };
-enum { POOL_ORDER = POOL_ROWS * 3, LOG_EMPTY_POOL = 0x800, LOG_RENDER = 0x1000, LOG_DESCRIPTOR = 0x2000, LOG_RESOURCE = 0x4000, LOG_HEAP = 0x8000 };
+// Checked render pass objects. A row contains only tokens and scalar
+// values. The parent is the sole publisher of links and of new identities.
+enum { PASS_SLOTS = 512, PASS_OPS = 15, PASS_LOG = 128 };
+enum { PASS_ROOT = 1, PASS_ARRAY, PASS_COLOR, PASS_DEPTH, PASS_STENCIL };
+enum { PASS_COLORS, PASS_Z, PASS_S, PASS_INDEX, PASS_LEVEL, PASS_SLICE,
+       PASS_LOAD, PASS_STORE, PASS_CLEAR, PASS_TEXTURE, PASS_RESOLVE,
+       PASS_SET_TEXTURE, PASS_SET_RESOLVE, PASS_GET_LOAD, PASS_GET_STORE };
+typedef struct {
+    uint64_t token, kind, fields[8];
+    volatile LONG64 lane;
+} PassSlot;
+typedef struct {
+    uint64_t selectors[PASS_OPS];
+    PassSlot slots[PASS_SLOTS];
+} PassTable;
+typedef struct {
+    PassTable *table;
+    uint64_t tokens[PASS_LOG], values[PASS_LOG];
+    uint32_t used;
+} PassRun;
+_Static_assert(sizeof(PassSlot) == 88 && sizeof(PassRun) == 2064, "pass ABI mismatch");
+
+enum { POOL_ORDER = POOL_ROWS * 3, LOG_PASS = 0x400, LOG_EMPTY_POOL = 0x800, LOG_RENDER = 0x1000, LOG_DESCRIPTOR = 0x2000, LOG_RESOURCE = 0x4000, LOG_HEAP = 0x8000 };
 typedef struct {
     uint64_t receiver, alloc, init, release, messages, functions;
     uint32_t count, active;
@@ -152,8 +174,9 @@ typedef struct {
     uint32_t initialized, sends;
     BindingRun *render;
     uint64_t outer, closed;
+    PassRun *passes;
 } PoolRun;
-_Static_assert(sizeof(PoolRun) == 3256, "autorelease pool ABI mismatch");
+_Static_assert(sizeof(PoolRun) == 3264, "autorelease pool ABI mismatch");
 
 // Learned selector identities are scoped to a concrete host resource kind.
 // Workers may inspect stable tags and atomically change live counts only.
@@ -1198,6 +1221,67 @@ static int worker_render(void *uc, Gate *gate, uint32_t index, uint64_t *x, Tran
     return 1;
 }
 
+// Only one lane can observe or update a mutable attachment in a
+// round. A competing lane leaves its SVC intact for the joined parent.
+// No reference can go away here. Replacing a target or materializing a
+// lazy color slot always needs the checked host implementation.
+static int pass_send(Gate *gate, uint64_t *x, PoolRun *order)
+{
+    PoolRun *pool = gate->pools;
+    PassRun *run = pool ? pool->passes : NULL;
+    uint64_t key = x[0], sel = x[1];
+    if (!run || !sel || (key & 15) || run->used >= PASS_LOG ||
+        pool->used >= POOL_ORDER || gate->pending || gate->draws->limit ||
+        descriptor_active(gate) || (gate->host && gate->host->used) ||
+        (!order && (gate->resource_count || gate->heap_hits ||
+                    (gate->bindings && gate->bindings->limit))))
+        return 0;
+    PassTable *table = run->table;
+    PassSlot *slot = &table->slots[(key >> 4) & (PASS_SLOTS - 1)];
+    if (slot->token != key)
+        return 0;
+    unsigned op = 0;
+    while (op < PASS_OPS && sel != table->selectors[op])
+        ++op;
+    uint64_t result = 0, arg = x[2];
+    if (slot->kind == PASS_ROOT) {
+        if (op > PASS_S || !(result = slot->fields[op]))
+            return 0;
+    } else if (slot->kind == PASS_ARRAY) {
+        if (op != PASS_INDEX || arg >= 8 || !(result = slot->fields[arg]))
+            return 0;
+    } else {
+        if (op < PASS_LEVEL || op >= PASS_OPS ||
+            (op == PASS_CLEAR && slot->kind != PASS_STENCIL))
+            return 0;
+        // Only the host can change fields 0 and 1, including across
+        // workers. A texture change must not even claim the row.
+        if (op >= PASS_SET_TEXTURE && op <= PASS_SET_RESOLVE &&
+            arg != slot->fields[op - PASS_SET_TEXTURE])
+            return 0;
+        if (order) {
+            LONG64 lane = (LONG64)(uintptr_t)run;
+            LONG64 owner = InterlockedCompareExchange64(&slot->lane, lane, 0);
+            if (owner && owner != lane)
+                return 0;
+        }
+        if (op == PASS_GET_LOAD || op == PASS_GET_STORE)
+            result = slot->fields[2 + op - PASS_GET_LOAD];
+        else if (op == PASS_LOAD || op == PASS_STORE)
+            slot->fields[2 + op - PASS_LOAD] = arg;
+        else if (op == PASS_TEXTURE || op == PASS_RESOLVE)
+            result = slot->fields[op - PASS_TEXTURE];
+        else if (op == PASS_CLEAR)
+            arg &= 255;
+    }
+    uint32_t n = run->used++;
+    run->tokens[n] = key | op;
+    run->values[n] = arg;
+    pool->order[pool->used++] = (uint16_t)(LOG_PASS | n);
+    x[0] = result;
+    return 1;
+}
+
 static int resource_send(Gate *gate, uint64_t *x, PoolRun *order)
 {
     const ResourceMethods *m = gate->resources;
@@ -1452,6 +1536,14 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
             // Reserve space before changing a reference count or a register.
             if (order && order->used >= POOL_ORDER)
                 return 0;
+            if (pass_send(gate, x, order))
+                return 1;
+            if (!order && gate->pools && gate->pools->passes && gate->pools->passes->used) {
+                if (!pool_send(gate, entry, x))
+                    return 0;
+                ++gate->inline_calls;
+                return 1;
+            }
             if (resource_send(gate, x, order)) {
                 if (order)
                     order->order[order->used++] = (uint16_t)(LOG_RESOURCE | (gate->resource_count - 1));
@@ -2059,7 +2151,7 @@ static int service_import(void *uc, Gate *gate, uint32_t index)
     if (nil_message(gate, gate->entries + index, gate->args[0]))
         return 1;
     uint64_t output = 0;
-    if ((!gate->pools || !gate->pools->count) &&
+    if ((!gate->pools || (!gate->pools->count && !gate->pools->used)) &&
         (append_draw(gate->draws, index, gate->args) || append_binding(uc, gate, index, gate->args, NULL) ||
          append_attachment(gate->attachment, index, gate->args, &output) ||
          append_texture(gate->texture, index, gate->args, &output) ||

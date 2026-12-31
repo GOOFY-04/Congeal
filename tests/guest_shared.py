@@ -1696,6 +1696,55 @@ class SharedTests(unittest.TestCase):
         self.assertFalse(gate.state.heap)
         self.assertFalse(spec.worker(peer, s, shared=True).state.heap)
 
+    def test_render_pass_workers_claim_attachments_and_invalidate_replacements(self):
+        from encoder_abi import EncoderABI, PASS
+        from guest_arena import pool_fixture, call
+        from native_gate import PASS_OPS, PASS_SLOTS
+
+        vm = pool_fixture()
+        vm.encoder = EncoderABI(vm)
+        s = vm.extension.threads
+        selectors = {name: vm.objc.sel(name) for name in PASS_OPS + ('setObject:atIndexedSubscript:',)}
+        vm.objc._selector_names.update({p: name for name, p in selectors.items()})
+
+        def send(ptr, name, a=0, b=0):
+            vm.uc.reg_write_batch([(X0+2, a), (X0+3, b)])
+            return call(vm, 'objc_msgSend', ptr, selectors[name])
+
+        root = vm.encoder._pass(vm.obj(PASS))
+        colors = send(root, 'colorAttachments')
+        child = send(colors, 'objectAtIndexedSubscript:', 3)
+        self.assertEqual(send(child, 'setLoadAction:', 2), 0)
+        self.assertEqual(send(child, 'loadAction'), 2)
+        self.assertEqual(vm.native_gate.pass_calls, 1)
+        # Both lanes walk the pass and array, then attempt to write the same
+        # child. Exactly one lane may finish. The other still owns its SVC.
+        vm.uc.reg_write_batch([(X0+19+i, x) for i, x in enumerate((
+            root, selectors['colorAttachments'], selectors['objectAtIndexedSubscript:'],
+            selectors['setLoadAction:'], selectors['loadAction'], RETURN, vm.stubs['_objc_msgSend']))])
+        send_reg = 0xd63f0320
+        code = [0xaa1303e0, 0xaa1403e1, send_reg, 0xaa1503e1, 0xd2800062, send_reg,
+                0xaa0003fa, 0xaa1603e1, 0xd2800022, send_reg, 0xaa1a03e0, 0xaa1703e1, send_reg, 0xd65f0300]
+        vm.uc.mem_write(CODE+512, struct.pack('<%dI' % len(code), *code))
+        s.parallel = Parallel(2, shared=True)
+        self.addCleanup(s.parallel.close)
+        peer = s.start(CODE+512, 0)
+        before = vm.events['objc_msgSend']
+        self.assertTrue(s.parallel.step(s, CODE+512, RETURN, 1_000_000))
+        self.assertEqual(sorted(cpu.reg_read(X0) for cpu in (peer.context, vm.uc)), [1, child])
+        self.assertEqual(s.parallel.report()['committedPassSends'], 6)
+        self.assertEqual(vm.events['objc_msgSend'] - before, 6)
+        self.assertEqual(vm.objects[child][1]['loadAction'], 1)
+        slot = vm.native_gate.pass_table.slots[(child >> 4) & (PASS_SLOTS-1)]
+        self.assertEqual((slot.token, slot.lane), (child, 0))
+        # Host-side replacement releases the old child. A later indexed
+        # lookup must materialize a fresh, default attachment.
+        self.assertEqual(vm.encoder.send(colors, 'setObject:atIndexedSubscript:', (0, 3)), 0)
+        self.assertFalse(slot.token)
+        self.assertNotIn(child, vm.objects)
+        self.assertNotEqual(vm.encoder.send(colors, 'objectAtIndexedSubscript:', (3,)), child)
+        self.assertFalse(vm.native_gate.pass_table.slots[(colors >> 4) & (PASS_SLOTS-1)].token)
+
     def test_worker_keeps_metal_messages_in_pool_order(self):
         from guest_arena import pool_fixture, call, pools
         from native_gate import HEAP_QUERY, POOL_ROWS
