@@ -490,12 +490,9 @@ class Parallel:
             if thread is scheduler.main and result.pc == stop:
                 self.main_returns += 1
 
-    def wait_peers(self, scheduler, stop, submission):
-        # One bounded, non-speculative group. Keep every queue entry in
-        # place and never invoke a host service inside the device wait.
-        spec = self._imports(scheduler.vm)
-        if not spec:
-            return
+    def wait_group(self, scheduler, stop):
+        # Preflight a bounded queue prefix while still in the commit SVC.
+        # No worker can start, or mutate its context, until the SVC returns.
         group = []
         for thread in islice(scheduler.ready, 8):
             if (thread is scheduler.current or thread.exited or thread.jit_write or thread.wait
@@ -504,11 +501,18 @@ class Parallel:
                     or thread.parallel_service or thread.pending_return):
                 continue
             pc = self._start(scheduler, thread, thread.pc, stop)
-            if pc is not None and not self._short_start(pc):
+            if pc is not None and pc != stop and not self._short_start(pc):
                 group.append((thread, pc))
             if len(group) == self.workers - 1:
                 break
-        if not group:
+        return group
+
+    def wait_peers(self, scheduler, stop, submission):
+        # Only a parked engine can enter the native group. Validate the
+        # import code and every mapping after draining the parent's gate.
+        group = submission.group
+        spec = self._imports(scheduler.vm)
+        if not spec or not group:
             return
         jobs = self._contexts(scheduler, group, stop)
         rows = self.shared.run(scheduler, spec, group, jobs, stop, 2200, submission=submission)

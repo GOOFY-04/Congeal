@@ -155,7 +155,7 @@ class Threads:
         self.clock = None
         self.parallel = None
         self.metal_jobs = None
-        self.submission = None
+        self.submission = self.slice_stop = None
         self.block_profile = None
         self.yielded = False
         self.progress = None
@@ -995,6 +995,7 @@ class Threads:
                         track = self.parallel and self.parallel.shared
                         if track:
                             before = self.clock.blocks
+                        self.slice_stop = stop
                         self.clock.run(uc, pc, stop, budget, hints=bool(self.ready))
                         hints = self.clock.yields
                         if track:
@@ -1006,6 +1007,7 @@ class Threads:
                             t.parallel_spin = hints != self.hint_yields and blocks < 256
                         self.hint_yields = hints
                     finally:
+                        self.slice_stop = None
                         if gate:
                             gate.collect()
             else:

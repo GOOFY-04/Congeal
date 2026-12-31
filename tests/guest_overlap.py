@@ -263,7 +263,7 @@ class GuardedWait(unittest.TestCase):
         from unicorn.unicorn_py3.unicorn import uclib
         if not hasattr(uclib, 'congeal_wait_guard_v1'):
             self.skipTest('requires guarded wait support')
-        for success in (True, False):
+        for success, suppressed in ((True, False), (False, False), (True, True)):
             vm, state, log = prepared(True)
             s = vm.scheduler
             s.parallel = Parallel(2, shared=True)
@@ -274,6 +274,10 @@ class GuardedWait(unittest.TestCase):
             state['retainedReferences'] = 0
             vm.heap_size = 4096
             peer = s.start(CODE+64, 31)
+            if suppressed:
+                # This peer would immediately trap. Do not stop the submitter
+                # solely to discover an empty group when it reaches commit.
+                s.parallel.short_starts[peer.pc] = 128
             self.assertTrue(s.parallel.shared.prepare(vm, s.parallel._imports(vm), 2))
             # The initial commit must reach the original SVC first.
             s.parallel.tiny_groups = 3
@@ -293,9 +297,16 @@ class GuardedWait(unittest.TestCase):
                 return invoke(vm, ((COMMIT,), (STATUS,)), receivers=(COMMAND, COMMAND))
             if success:
                 self.assertEqual(commit(), 4)
-                self.assertEqual(peer.result, 38)
-                self.assertTrue(peer.exited)
-                self.assertEqual(vm.encoder.worker_waits.slices, 1)
+                if suppressed:
+                    self.assertIsNone(peer.context)
+                    self.assertIs(s.ready[0], peer)
+                    self.assertFalse(peer.exited)
+                else:
+                    self.assertEqual(peer.result, 38)
+                    self.assertTrue(peer.exited)
+                self.assertEqual(vm.encoder.worker_waits.slices, int(not suppressed))
+                self.assertEqual(vm.encoder.worker_waits.skipped, int(suppressed))
+                self.assertEqual(vm.encoder.worker_waits.attempts, int(not suppressed))
                 self.assertEqual(log[3:], [('notify', 4), ('release', CALLBACK), ('release', COMPLETE)])
                 self.assertEqual(vm.encoder.queues.queues[QUEUE].active, 0)
                 self.assertEqual(vm.objects[PIPELINE][2], 2)

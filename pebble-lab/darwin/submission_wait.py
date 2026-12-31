@@ -33,25 +33,30 @@ def eligible(enc, cmd, state):
             or 'queueCallbacks' in state or state.get('indirect')
             or state.get('downloads') or state.get('textureDownloads')):
         return False
-    return any(not (t.parallel_spin or t.parallel_done or t.parallel_service or t.wait or t.suspensions
-                   or t.resume_object or t.resume_build or t.pending_return or t.exited)
-               for t in threads.ready)
+    if threads.slice_stop is None:
+        return False
+    group = threads.parallel.wait_group(threads, threads.slice_stop)
+    if not group:
+        enc.worker_waits.skipped += 1
+    return group
 
 
 class WaitStats:
     def __init__(self):
         self.attempts = self.rounds = self.slices = self.blocks = self.guards = self.traps = 0
+        self.skipped = 0
         self.wait_ns = self.active_ns = self.large_ns = self.cpu_ns = self.transfer_ns = 0
 
     def report(self):
-        return dict(attempts=self.attempts, rounds=self.rounds, slices=self.slices, blocks=self.blocks,
+        return dict(attempts=self.attempts, skippedEmpty=self.skipped, rounds=self.rounds,
+                    slices=self.slices, blocks=self.blocks,
                     touchedExternal=self.guards, trappedServices=self.traps, waitNanoseconds=self.wait_ns,
                     overlapNanoseconds=self.active_ns, largeOverlapNanoseconds=self.large_ns,
                     workerCPUNanoseconds=self.cpu_ns, handoffNanoseconds=self.transfer_ns)
 
 
 class Wait:
-    def __init__(self, enc, cmd, state, cb, batch, started, committed, saved, grouped, events):
+    def __init__(self, enc, cmd, state, cb, batch, started, committed, saved, grouped, events, group):
         from shared_pool import CommandWait
         self.enc = enc
         self.cmd, self.state, self.cb = cmd, state, cb
@@ -59,7 +64,7 @@ class Wait:
         self.saved, self.grouped, self.events = saved, grouped, events
         vm = enc.vm
         s = vm.extension.threads
-        self.thread = s.current
+        self.thread, self.group = s.current, group
         self.stats = enc.worker_waits
         self.intervals = []
         self.guard = CommandWait(ct.cast(vm.metal_abi.lib.rm_wait, ct.c_void_p), cb,
