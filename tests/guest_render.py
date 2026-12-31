@@ -1172,6 +1172,7 @@ class RenderBindings(unittest.TestCase):
     def test_indirect_pair_registered_together_or_not_at_all(self):
         draw = (INDEXED, 3, 1, BUF_B, 4, BUF_C, 16)
         for last, error in ((draw, ''), ((*draw[:4], 2, BUF_C, 0), 'index buffer'),
+                            ((INDEXED, 1, *draw[2:]), 'topology mismatch'),
                             ((*draw[:-1], 4077), 'arguments'), ((*draw[:-1], (1 << 64)-4), 'arguments')):
             vm, state = self.offsets()
             bind = (VBUF, BUF_A, 0, 0)

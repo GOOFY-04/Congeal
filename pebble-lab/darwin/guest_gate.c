@@ -654,7 +654,8 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         // identities and the complete argument range before acquiring either.
         binding = known(gate, c, BUFFER);
         second = known(gate, args[6], BUFFER);
-        if (!run->pipeline || a > 4 || b > 1 || !binding || !second ||
+        if (a > 4 || (run->pipeline != 1 && run->pipeline != (a + 1) / 2 + 2) ||
+            b > 1 || !binding || !second ||
             (args[5] & ((2u << b) - 1)) || args[5] >= binding->length ||
             (args[7] & 3) || second->length < 20 || args[7] > second->length - 20 ||
             run->pending_count > MAX_BINDINGS - 2)
