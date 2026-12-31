@@ -45,7 +45,7 @@ Cooperative scheduling was faster on average and remains the default.
 
 ### Visible UE5 scheduling check
 
-The first and latest retained four-worker builds in this series completed
+The first and last builds in the initial four-worker series completed
 the same short window check in 80.454 s and 74.328 s. Worker traps fell
 from 6,302 to 3,814, but overlap between two or more long slices fell
 from 148.1 ms to 120.8 ms. Keep shared workers opt-in. The measurements
@@ -187,6 +187,43 @@ at another message send before reaching 4,096 blocks. Only 31 reached
 that threshold without a YIELD exit. Long-slice overlap rose to 156.2 ms,
 but worker traps rose from 3,814 to 4,314 and elapsed time from 74.328 s
 to 76.109 s. The window and input checks passed. We dropped this change.
+
+### Shared render recording and guarded GPU waits
+
+The same visible four-worker check ran with the original game and the
+same six pointer events. The last run verified all eight images through
+the recruitment panel, 49 visible presents, 26,720 draws, 3,105 dispatches
+and 1,104 submissions. It had no pipeline failures, replays or shared
+fallbacks. Timings include local profiling and vary with scene content
+and scheduling. These are individual observations.
+
+| Metric | Earlier scheduler | Shared recording (`23cdaef`) |
+| --- | ---: | ---: |
+| Total including shutdown | 74.328 s | 72.250 s |
+| Menu to final capture | 18.422 s | 18.375 s |
+| Host thread CPU | 64.234 s | 61.344 s |
+| Guest block visits on shared rounds | 6.42% | 12.21% |
+| At least two long slices active | 120.8 ms | 678.9 ms |
+| Four long slices active | 0 ms | 209.3 ms |
+| At least two long slices active after the menu | 53.8 ms | 52.4 ms |
+| Total GPU wait on the host | 2.990 s | 3.009 s |
+
+Long slices visit at least 4,096 blocks without a YIELD exit. The phase
+split uses the present count at dispatch. Most new overlap occurred
+before the first present. The menu-to-capture interval shows no clear
+gameplay speedup. The three private ARM64 threads used 3.61 CPU seconds,
+including mapping and dispatch. Shared lanes recorded 1,474 render messages and
+336 command descriptor messages. The host reused 11,006 exact placement
+requirements and skipped 74,006 unchanged attachment assignments.
+All 809 offloaded pipeline requests completed.
+
+The 87 guarded waits took a combined 205.5 ms. Guest
+execution overlapped 50.8 ms of that time, including 44.7 ms in long
+slices. Setup and return cost another 144.8 ms. The policy skipped 962
+submissions with no suitable peer. A previous policy paid 514.8 ms for
+314 handoffs with 72.5 ms of overlap. This is still an experimental
+path. See [shared scheduler accounting](ARM64-Parallel.md) for the
+distinction between guest overlap, worker CPU time and GPU timings.
 
 ## Unity IL2CPP
 

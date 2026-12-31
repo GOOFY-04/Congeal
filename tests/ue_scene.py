@@ -124,9 +124,28 @@ def verify(opts, report):
                     'deferredViewSyncs', 'committedReaderJoins', 'committedTextureLinks', 'engineWidthNanoseconds',
                     'largeEngineWidthNanoseconds', 'repeatedWaitBackoffs', 'preferredLongPeers',
                     'joinedServiceTurns', 'joinedWaitTurns', 'workerTextRegions',
-                    'sameEngineSlices', 'reassignedSlices', 'committedStorageQueries', 'repeatedUnlockBackoffs'):
+                    'sameEngineSlices', 'reassignedSlices', 'committedStorageQueries', 'repeatedUnlockBackoffs',
+                    'privateWorkerCPUNanoseconds', 'sharedCloseNanoseconds', 'parallelRefreshViews',
+                    'refreshOverlapNanoseconds', 'computeStops', 'computeSlices', 'computeLongSlices',
+                    'computeBlocks', 'commandDescriptorSends', 'committedTextureQueries', 'committedRenderSends'):
             if key in s:  # Also accept archived reports from older engines.
                 summary['parallel'][key] = s[key]
+        for key in ('guestBlockVisits', 'hostThreadNanoseconds', 'waitNanoseconds', 'reusedPlacementRequirements',
+                    'unchangedAttachmentTextures', 'deferredVertexDefaults', 'metalBuilds', 'submissionWorkers'):
+            if key in p:
+                summary[key] = p[key]
+        if 'submissionWorkers' in p:
+            a = p['submissionWorkers']
+            # The guard converts endpoints and whole durations separately.
+            # Allow at most one nanosecond of rounding per wait.
+            check(0 <= a['rounds'] <= a['attempts']
+                  and a['rounds'] <= a['slices'] <= (opts.parallel_workers - 1) * a['rounds']
+                  and 0 <= a['largeOverlapNanoseconds'] <= a['overlapNanoseconds'] <= a['waitNanoseconds'] + a['rounds'],
+                  'inconsistent guarded submission overlap')
+        if 'metalBuilds' in p:
+            b = p['metalBuilds']
+            check(0 <= b['resumedAfterPeerWork'] <= b['completed'] <= b['submitted'],
+                  'inconsistent pipeline completions')
     else:
         check('parallel' not in p, 'expected the cooperative guest scheduler')
     print(json.dumps(summary, sort_keys=True))

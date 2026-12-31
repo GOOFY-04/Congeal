@@ -415,11 +415,15 @@ encoder holds and mutable selectors take the ordinary path. Detachment or
 object data replacement clears both links. These getters share the bounded
 message history, with separate `inlineTextureLinks` and
 `committedTextureLinks` counters. No getter changes a reference count.
+The constructor can also publish a texture's immutable format, width and
+height when they fit the owner slot. Workers can answer checked queries
+from these fields. `committedTextureQueries` counts those messages.
 
 A buffer can publish its immutable storage mode and the guest token of its
 owning heap after the backing reference is held. A standalone buffer uses
 a separate valid encoding for a nil heap. A live heap can publish its size.
-The first checked `length` call can publish the exact byte length. A
+Buffer creation publishes the logical byte length. A lane can use it
+once the `length` selector has passed the ordinary checks. A
 successful `contents` call on eligible host-visible storage can publish
 the guest address. This never exposes a native pointer. The first mapping,
 borrowed storage and actual Vulkan allocations stay on the parent.
@@ -480,8 +484,14 @@ including flags. It takes an ordinary turn if no pair is available. Pending
 ARC, UI priority, JIT writes, profiling and short service turns disable the
 probe. `computeStops` counts yields. `computeSlices`, `computeLongSlices`
 and `computeBlocks` describe work actually resumed on a shared engine.
-Ordinary graphics groups pair these continuations only with each other.
-`unpairedCompute` counts serial resumptions. If a pair traps on a non-wait
+When a peer is already at a compute boundary, one quiet interval suffices
+to join it. `earlyComputeStops` counts those earlier stops. The scheduler
+prefers confirmed work. If a confirmed slice would otherwise run alone,
+it can use one peer whose previous turn reached at least 16,384 blocks.
+A pending service, a pending ARC return or a recent short-start miss
+excludes that peer. `predictedPartners` counts these opportunities and
+`confirmedPartners` counts partners reaching 4,096 blocks without a hint
+exit. `unpairedCompute` counts serial resumptions. If a pair traps on a non-wait
 service, its callers can execute the service and continue on the parent at
 their own FIFO turns without an extra round trip through the queue. The
 normal PC and callback rules apply. `computeServices` counts these turns.
@@ -1491,6 +1501,24 @@ drains in order before a slot read, copy, mutation or context switch.
 Non-nil replacements, out-of-range indices, guest overrides on either
 class or an ancestor and unknown selectors keep the usual dispatch path.
 
+### Recording render calls on shared workers
+
+A checked call on an unretained render encoder identifies its current
+guest pthread. At a shared turn the scheduler rechecks that thread,
+the open encoder, the command epoch and the borrowed pipeline. Each lane
+gets its own copy of the live vertex and fragment slots and a private
+command log. A lane can read known resource identities and bounds. It
+cannot add references to the command or change another lane's slots.
+Inline bytes are copied from checked memory at the send, including when
+the source is on the caller's stack.
+
+At join the owner publishes the accepted prefix in order, registers
+each new borrowed resource once and invalidates stale parent slot state.
+A changed owner, unsupported selector, invalid offset or possible final
+release returns control to the ordinary service. Commit still validates
+borrowed identities. `parallel.committedRenderSends` counts messages in
+these logs. They already contribute to the render batch counters.
+
 ### Synchronous Metal builds on a shared scheduler
 
 When a guest worker directly requests a render pipeline and another guest
@@ -1524,8 +1552,13 @@ A new peer or a verified compute continuation can qualify immediately.
 Other peers whose most recent turn visited fewer than 4,096 blocks stay
 in the FIFO until normal execution refreshes their estimate.
 `skippedShortPeers` counts candidates, including multiple per commit.
-For a guarded group, lane zero waits on the
-original thread. Up to three peers on a four-lane pool can run ordinary
+After Metal memory has been mapped, an estimate alone can only use a
+worker with a current memory generation and buffer table. This is a
+scheduling hint. The usual checks still run before launch. The report
+counts bypassed candidates in `skippedColdPeers`. A command that has
+already completed or failed increments `skippedTerminal` and follows the
+ordinary checked wait on the caller. For a guarded group, lane zero waits
+on the original thread. Up to three peers on a four-lane pool can run ordinary
 ARM64 code during the wait. They keep their positions in the ready queue.
 Unsupported services still trap before execution. Their machine state and
 import journals are committed once, after the join. The submitting thread
