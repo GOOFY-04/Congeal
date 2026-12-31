@@ -226,6 +226,8 @@ class Parallel:
         self.cooldown = self.tiny_groups = self.avoided_groups = 0
         self.bypasses = self.spin_skips = self.busy_rounds = self.busy_ns = 0
         self.service_turns = self.partial_spins = 0
+        self.width_ns = [0] * 9
+        self.large_width_ns = [0] * 9
         self.short_starts = {}
         self.short_skips = 0
         self.gate_returns = self.gate_calls = self.gate_stops = 0
@@ -261,9 +263,12 @@ class Parallel:
                     committedUnfairLockCalls=self.imports.unfair_calls if self.imports else 0,
                     committedMutexCalls=self.imports.lock_calls if self.imports else 0,
                     committedRWLockCalls=self.imports.rw_calls if self.imports else 0,
+                    committedReaderJoins=self.imports.joined_readers if self.imports else 0,
                     committedBlockVisits=self.blocks, committedPages=self.pages,
                     maxConcurrentEngines=self.max_overlap,
                     overlapSeconds=round(self.overlap_ns / 1e9, 6),
+                    engineWidthNanoseconds=self.width_ns[1:self.workers+1],
+                    largeEngineWidthNanoseconds=self.large_width_ns[1:self.workers+1],
                     shortGroupSkips=self.avoided_groups, skippedSpinSlices=self.spin_skips,
                     selectedPastHead=self.bypasses, skippedShortStarts=self.short_skips,
                     shortServiceTurns=self.service_turns, skippedPartialSpins=self.partial_spins,
@@ -285,18 +290,22 @@ class Parallel:
                 large.extend(pair)
         # Ignore short returns and hint exits. Time in two long slices is
         # still an interval measurement, not a count of busy host cores.
-        elapsed, peak = self._overlap(events)
+        elapsed, peak = self._overlap(events, self.width_ns)
         self.overlap_ns += elapsed
         self.max_overlap = max(self.max_overlap, peak)
-        if len(large) >= 4:
-            elapsed, _ = self._overlap(large)
+        if large:
+            elapsed, _ = self._overlap(large, self.large_width_ns)
             self.busy_ns += elapsed
             self.busy_rounds += int(elapsed > 0)
 
     @staticmethod
-    def _overlap(events):
+    def _overlap(events, widths):
         last = active = elapsed = peak = 0
         for timestamp, delta in sorted(events):
+            # Attribute each interval once, including when multiple engines
+            # are live. Endpoints that touch contribute no overlap.
+            if active > 0:
+                widths[active] += timestamp - last
             if active >= 2:
                 elapsed += timestamp - last
             active += delta

@@ -884,8 +884,12 @@ class Threads:
                         self.ready.append(thread)
                         if mode == -1:
                             break
-                if not owners and self.rw_slots:
-                    self.rw_slots.publish_free(key)
+                if self.rw_slots:
+                    if not owners:
+                        self.rw_slots.publish_free(key)
+                    elif (self.parallel and self.parallel.shared and
+                          not any(t.wait[:2] == ('rw', key) for t in self.threads.values())):
+                        self.rw_slots.handoff(key, owners)
             return 0
         mode = 1 if op.endswith('rdlock') else -1
         if owners and (mode == -1 or -1 in owners.values()):

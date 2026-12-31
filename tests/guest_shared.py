@@ -559,6 +559,66 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(stats['nativeTraps'], 0)
         self.assertEqual(vm.events['pthread_mutex_unlock'], 2)
 
+    def test_shared_readers_promote_without_losing_owners_or_waiters(self):
+        # Each CPU stops with a read lock still held, even when other lanes
+        # have already finished. No timing assumptions about the host pool.
+        for native in (False, True):
+            vm = workers(4, (0xd63f0260, 0xd65f0300), native=native)
+            q = vm.scheduler
+            self.addCleanup(q.parallel.close)
+            vm.native_gate.begin_slice()
+            def rw(op):
+                return q.call('pthread_rwlock_'+op, DATA, 0, 0, 0)
+            self.assertEqual(rw('init'), 0)
+            vm.uc.reg_write_batch([(X0, DATA), (X0+19, vm.stubs['_pthread_rwlock_rdlock']),
+                                   (X0+24, RETURN)])
+            self.assertTrue(q.parallel.step(q, CODE+512, RETURN, 100_000))
+            stats = q.parallel.report()
+            self.assertEqual(stats['committedRWLockCalls'], 4)
+            self.assertEqual(stats['committedReaderJoins'], 3)
+            self.assertEqual(stats['nativeTraps'], 0)
+            self.assertEqual(vm.events['pthread_rwlock_rdlock'], 4)
+            # A fifth thread cannot release a reader's lock. Its miss must
+            # materialize all four reader identities before queueing a writer.
+            q.ready.clear()
+            q.current = q.threads[5]
+            self.assertEqual(rw('unlock'), 1)
+            self.assertEqual(q.rwlocks[DATA], dict.fromkeys(range(1, 5), 1))
+            self.assertEqual(rw('trywrlock'), 16)
+            rw('wrlock')
+            self.assertTrue(q.threads[5].wait)
+            for ident in (4, 1, 3, 2):
+                q.current = q.threads[ident]
+                self.assertFalse(q.ready)
+                self.assertEqual(rw('unlock'), 0)
+            self.assertIs(q.ready.pop(), q.threads[5])
+            self.assertEqual(rw('tryrdlock'), 16)
+            q.current = q.threads[5]
+            self.assertEqual(rw('unlock'), 0)
+            self.assertEqual(rw('destroy'), 0)
+
+    def test_shared_reader_release_and_boundary_ids(self):
+        from lock_owners import RWSlots
+        vm = workers(4, (0xd63f0260, 0xd65f0300))
+        q = vm.scheduler
+        self.addCleanup(q.parallel.close)
+        vm.native_gate.begin_slice()
+        table = q.rw_slots
+        owners = {1: 1, 2: 1, 3: 1, 4: 1, 63: 1}
+        table.handoff(DATA, owners)
+        self.assertFalse(owners)
+        vm.uc.reg_write_batch([(X0, DATA), (X0+19, vm.stubs['_pthread_rwlock_unlock']),
+                               (X0+24, RETURN)])
+        self.assertTrue(q.parallel.step(q, CODE+512, RETURN, 100_000))
+        self.assertEqual(q.parallel.report()['committedRWLockCalls'], 4)
+        self.assertEqual(q.parallel.report()['nativeTraps'], 0)
+        table.promote(DATA, owners)
+        self.assertEqual(owners, {63: 1})
+        for pending in ({1: 1, 64: 1}, {1: 2}, {2: -1, 3: 1}):
+            table.handoff(DATA, pending)
+            self.assertTrue(pending)
+            self.assertEqual(table.words[RWSlots.index(DATA)], 0)
+
     def test_shared_lock_contention_and_hash_collisions(self):
         from lock_owners import LockOwners, RWSlots
 
@@ -721,7 +781,7 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA+4096, 8))[0], 3)
 
     def test_long_overlap_ignores_short_slices_hint_exits_and_touching_intervals(self):
-        vm = workers(2, INC, 3, same=False)
+        vm = workers(4, INC, 3, same=False)
         p = vm.scheduler.parallel
         self.addCleanup(p.close)
 
@@ -732,6 +792,11 @@ class SharedTests(unittest.TestCase):
         self.assertEqual((p.busy_ns, p.busy_rounds, p.overlap_ns, p.max_overlap), (0, 0, 149, 3))
         p._record([interval(0, 100), interval(50, 120), interval(60, 90)])
         self.assertEqual((p.busy_ns, p.busy_rounds, p.overlap_ns), (50, 1, 199))
+        self.assertEqual(p.width_ns[1:5], [121, 129, 70, 0])
+        self.assertEqual(p.large_width_ns[1:5], [270, 20, 30, 0])
+        p._record([interval(0, 100), interval(0, 100), interval(0, 100), interval(0, 100)])
+        self.assertEqual(p.report()['engineWidthNanoseconds'], [121, 129, 70, 100])
+        self.assertEqual(p.report()['largeEngineWidthNanoseconds'], [270, 20, 30, 100])
 
     def test_short_return_prediction_distinguishes_callers_of_one_stub(self):
         from unicorn.arm64_const import UC_ARM64_REG_LR as LR

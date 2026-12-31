@@ -76,7 +76,10 @@ of parked CPUs and checked Metal reference-count messages.
 | Native groups | 5,514 | 3,024 |
 | Native YIELD exits | 8,180 | 2,532 |
 | Overlapping engine intervals | 362.7 ms | 367.0 ms |
+| At least three engines in flight | 111.4 ms | 107.2 ms |
+| Four engines in flight | 21.2 ms | 21.1 ms |
 | Long-slice overlap | 148.1 ms | 143.7 ms |
+| Four long slices in flight | 1.36 ms | 0.46 ms |
 | Peak simultaneous engines | 4 | 4 |
 
 Both passed the 49 visible presents and six-event check. The later run

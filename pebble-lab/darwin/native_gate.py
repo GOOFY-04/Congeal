@@ -300,14 +300,14 @@ class Gate(ct.Structure):
                 ('vector_calls', Q), ('host', ct.POINTER(HostSends)), ('pools', ct.POINTER(PoolRun)),
                 ('heap', ct.POINTER(HeapQueries)), ('heap_hits', Q),
                 ('waiting_conditions', ct.POINTER(Q)), ('byrefs', ct.POINTER(Q)),
-                ('resources', ct.POINTER(ResourceMethods)), ('resource_count', Q), ('resource_sends', Q*32)]
+                ('resources', ct.POINTER(ResourceMethods)), ('resource_count', Q), ('resource_sends', Q*32), ('joined_readers', Q)]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 776 and ct.sizeof(PoolRun) == 3160
+                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 784 and ct.sizeof(PoolRun) == 3160
                 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600 and ct.sizeof(HeapQueries) == 2064
                 and ct.sizeof(ResourceMethods) == 40
                 and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208

@@ -42,16 +42,26 @@ newer than the 0.2.0-preview.1 source archive.
 - Inspect `sharedRounds`, `sharedSlices`, `sharedRebuilds`, `sharedRefreshes`,
   `sharedHints` and `sharedFallbacks` in the process report. A successful
   launch with zero shared slices does not demonstrate concurrent execution.
+- `engineWidthNanoseconds` records wall time with exactly one, two, three
+  and up to the configured number of engines in flight. Each interval
+  contributes once. `largeEngineWidthNanoseconds` excludes slices with
+  fewer than 4,096 translated blocks or a YIELD exit before counting the
+  active engines. Both measures can include OS preemption or spin waits.
 
 ### Published pthread owner words
 
 A shared worker can acquire or release an uncontested pthread mutex
-or single-owner read/write lock already published by the scheduler.
+or a read/write lock already published by the scheduler.
 The lock address tag stays fixed until all CPUs stop. A Windows
 interlocked compare-exchange changes only its 64-bit owner word.
-Missing tags, hash collisions, recursive acquisitions, multiple readers,
-other owners and waiters go through the original service instruction.
-The guest can block there without blocking a Windows pool thread.
+With two or more readers, bit 63 marks a set of thread IDs 1 through 63.
+Every reader adds and removes just its own bit. A writer can acquire only
+an empty word. Missing tags, collisions, recursive acquisition, larger
+reader IDs and conflicting writers use the original service instruction.
+The scheduler materializes every owner before queuing a waiter and may
+publish a new grant after serving the last waiter. `committedReaderJoins`
+counts shared acquisitions alongside another live reader. The guest can
+block without blocking a Windows pool thread.
 After a handoff or condition variable wakeup, the parked scheduler can
 publish the new mutex owner if the recursion depth is zero and no other
 lock waiter remains. A collision with a live owner keeps the new mutex

@@ -47,7 +47,7 @@ class ScalarImports:
         self.notify_calls = self.dispose_calls = 0
         self.dispose = set()
         self.unfair = set()
-        self.lock_calls = self.rw_calls = self.unfair_calls = 0
+        self.lock_calls = self.rw_calls = self.unfair_calls = self.joined_readers = 0
         self.nil_calls = self.pool_calls = self.heap_calls = self.resource_calls = 0
         self.allow_pools = bool(parent.state.pools)
         for index, entry in enumerate(parent.state.entries[:self.count]):
@@ -355,4 +355,5 @@ class Dispatch:
         self.spec.unfair_calls += state.unfair_calls
         self.spec.lock_calls += state.lock_calls - state.unfair_calls
         self.spec.rw_calls += state.rw_calls
+        self.spec.joined_readers += state.joined_readers
         return total

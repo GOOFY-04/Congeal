@@ -120,7 +120,8 @@ def verify(opts, report):
                     'skippedSpinSlices', 'skippedShortStarts', 'selectedPastHead', 'nativeTraps',
                     'updatedBufferTables', 'committedHeapQueries', 'committedBulkCalls', 'committedEmptyNotifies',
                     'shortServiceTurns', 'committedBlockDisposals', 'skippedPartialSpins', 'committedResourceSends',
-                    'deferredViewSyncs'):
+                    'deferredViewSyncs', 'committedReaderJoins', 'engineWidthNanoseconds',
+                    'largeEngineWidthNanoseconds'):
             if key in s:  # Also accept archived reports from older engines.
                 summary['parallel'][key] = s[key]
     else:

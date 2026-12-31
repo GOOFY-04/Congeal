@@ -68,8 +68,9 @@ class LockOwners(MutableMapping):
 
 
 class RWSlots:
-    """Single-owner fast path. A lock with waiters stays in Threads.rwlocks."""
+    """A published lock has no waiters. Bit 63 marks a set of reader IDs 1..63."""
     COUNT = 16384
+    READERS = 1 << 63
 
     def __init__(self):
         self.words = (ct.c_uint64 * (self.COUNT * 2))()
@@ -84,8 +85,33 @@ class RWSlots:
             encoded = self.words[i+1]
             if encoded:
                 assert not owners
-                owners[encoded >> 1] = -1 if encoded & 1 else 1
+                if encoded & self.READERS:
+                    bits = encoded ^ self.READERS
+                    while bits:
+                        owners[(bits & -bits).bit_length()] = 1
+                        bits &= bits - 1
+                else:
+                    owners[encoded >> 1] = -1 if encoded & 1 else 1
             self.words[i] = self.words[i+1] = 0
+
+    def handoff(self, address, owners):
+        """Re-publish an uncontested grant only after the last waiter was served."""
+        i = self.index(address)
+        if not 0 < address < (1 << 64) or address & 3 or self.words[i+1] or not owners:
+            return
+        if len(owners) == 1:
+            ident, mode = next(iter(owners.items()))
+            if not 0 < ident < (1 << 62) or mode not in (-1, 1):
+                return
+            encoded = (ident << 1) | (mode < 0)
+        else:
+            encoded = self.READERS
+            for ident, mode in owners.items():
+                if not 0 < ident <= 63 or mode != 1:
+                    return
+                encoded |= 1 << (ident - 1)
+        self.words[i], self.words[i+1] = address, encoded
+        owners.clear()
 
     def publish_free(self, address):
         i = self.index(address)

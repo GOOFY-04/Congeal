@@ -194,6 +194,7 @@ typedef struct {
     uint64_t *byrefs;
     const ResourceMethods *resources;
     uint64_t resource_count, resource_sends[32];
+    uint64_t joined_readers;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -202,7 +203,7 @@ _Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
-_Static_assert(sizeof(Gate) == 776 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 784 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
@@ -827,6 +828,56 @@ static int simple_lock(Gate *gate, Entry *entry, uint64_t *x, void *uc, Transfer
     return 1;
 }
 
+// Bit 63 is reserved for a reader set. Plain owner words keep the
+// original encoding (thread << 1 | writer). No tag can be promoted or
+// reused until all CPUs have stopped. One reader per ID is fast, while
+// recursion, large sets and queue management stay with the scheduler.
+#define RW_READERS (UINT64_C(1) << 63)
+
+static int worker_rw(Gate *gate, int op, volatile LONG64 *owner)
+{
+    const uint64_t id = gate->thread;
+    const uint64_t self = id << 1;
+    const uint64_t bit = id <= 63 ? UINT64_C(1) << (id - 1) : 0;
+    if (op == 1)
+        return InterlockedCompareExchange64(owner, (LONG64)(self | 1), 0) == 0;
+    uint64_t old = (uint64_t)InterlockedCompareExchange64(owner, 0, 0);
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        uint64_t next;
+        if (op < 0) {
+            if (old & RW_READERS) {
+                if (!(old & bit))
+                    return 0;
+                next = old ^ bit;
+                if (next == RW_READERS)
+                    next = 0;
+            } else {
+                if ((old >> 1) != id)
+                    return 0;
+                next = 0;
+            }
+        } else if (!old) {
+            next = self;
+        } else if (old & RW_READERS) {
+            if (!bit || (old & bit))
+                return 0;
+            next = old | bit;
+        } else {
+            const uint64_t other = old >> 1;
+            if (!bit || (old & 1) || other == id || !other || other > 63)
+                return 0;
+            next = RW_READERS | bit | (UINT64_C(1) << (other - 1));
+        }
+        uint64_t seen = (uint64_t)InterlockedCompareExchange64(owner, (LONG64)next, (LONG64)old);
+        if (seen == old) {
+            gate->joined_readers += op == 0 && old != 0;
+            return 1;
+        }
+        old = seen;
+    }
+    return 0;
+}
+
 // A shared round freezes every address tag and parks the scheduler until
 // the last CPU stops. Only the second word is mutable. Never wait on a
 // guest lock in a Windows thread. A failed CAS returns to the original
@@ -847,19 +898,15 @@ static int worker_lock(Gate *gate, Entry *entry, uint64_t *x)
     if (slot[0] != key)
         return 0;
     volatile LONG64 *owner = (volatile LONG64 *)(slot + 1);
-    LONG64 self = (LONG64)gate->thread;
-    if (rw)
-        self = (self << 1) | (entry->reg == 1);
-    if (unlock && rw) {
-        // Reading the owner is also atomic. A different owner, even
-        // another reader, cannot be released by the calling pthread.
-        self = InterlockedCompareExchange64(owner, 0, 0);
-        if (((uint64_t)self >> 1) != gate->thread)
+    if (rw) {
+        if (!worker_rw(gate, entry->reg, owner))
+            return 0;
+    } else {
+        const LONG64 self = (LONG64)gate->thread;
+        const LONG64 expected = unlock ? self : 0;
+        if (InterlockedCompareExchange64(owner, unlock ? 0 : self, expected) != expected)
             return 0;
     }
-    const LONG64 expected = unlock ? self : 0;
-    if (InterlockedCompareExchange64(owner, unlock ? 0 : self, expected) != expected)
-        return 0;
     x[0] = 0;
     ++entry->calls;
     if (rw)
@@ -1216,13 +1263,13 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
         } else {
             // The host publishes a slot only after init or the final checked
             // release with no waiters. The low bit distinguishes a writer.
-            // A second reader, recursion or a waiter promotes the slot back
-            // to the scheduler before making any change.
+            // Materialize any worker reader set, recursion or contention
+            // in the scheduler before making a serial change.
             const uint64_t key = x[0];
-            if (!gate->rw_slots || !key || (key & 3) || gate->thread > (UINT64_MAX >> 1))
+            if (!gate->rw_slots || !key || (key & 3) || gate->thread >= (RW_READERS >> 1))
                 return 0;
             uint64_t *slot = gate->rw_slots + 2 * (((key >> 3) ^ (key >> 17)) & 16383);
-            if (slot[0] != key)
+            if (slot[0] != key || (slot[1] & RW_READERS))
                 return 0;
             if (entry->reg < 0) {
                 if ((slot[1] >> 1) != gate->thread)
