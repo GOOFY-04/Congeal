@@ -120,9 +120,15 @@ typedef struct {
     uint64_t receiver, alloc, init, release, messages, functions;
     uint32_t count, active;
     uint64_t objects[POOL_ROWS], tokens[POOL_ROWS];
-    uint8_t stages[POOL_ROWS];
+    uint8_t stages[POOL_ROWS], stack[POOL_ROWS];
+    uint16_t order[POOL_ROWS * 3];
+    uint32_t used;
+    // Shared lanes get only this aligned host allocation cursor and
+    // frozen bounds. They cannot grow the heap or access its free lists.
+    volatile LONG64 *cursor;
+    uint64_t end, limit;
 } PoolRun;
-_Static_assert(sizeof(PoolRun) == 2232, "autorelease pool ABI mismatch");
+_Static_assert(sizeof(PoolRun) == 3160, "autorelease pool ABI mismatch");
 
 typedef struct {
     int (*read)(void *, int, void *);
@@ -178,7 +184,7 @@ enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
        MUTEX = 4096, UNFAIR = 8192, RESIZE = 16384, ZEROED = 32768, TSD = 65536, FREAD = 131072,
        UPTIME = 262144, RW_LOCK = 524288, THREAD_IDENTITY = 1048576, VECTOR = 2097152,
-       NIL_ONLY = 4194304, SHORT_FORMAT = 8388608,
+       WORKER_OBJC = 4194304, SHORT_FORMAT = 8388608,
        WORKER_MUTEX = 16777216, WORKER_RW = 33554432,
        NSEC_TIME = 67108864, WALL_TIME = 134217728, TIME_SPEC = 268435456,
        ARC_UNSAFE_CLAIM = 536870912, PATTERN16 = 1073741824 };
@@ -942,40 +948,38 @@ static int nil_message(Gate *gate, Entry *entry, uint64_t receiver)
 
 // No guest address is dereferenced. A miss cannot change the allocation
 // cursor, receiver or pending pool. A different message materializes the
-// current row before it can retain, reference or autorelease any object.
+// open rows before it can retain, reference or autorelease any object.
 static int pool_send(Gate *gate, const Entry *entry, uint64_t *x)
 {
     PoolRun *r = gate->pools;
     Arena *a = gate->arena;
-    if (!r || !a || gate->pending || gate->draws->limit ||
+    if (!r || (!a && !r->cursor) || gate->pending || gate->draws->limit ||
         (gate->bindings && gate->bindings->limit) || descriptor_active(gate) ||
         (gate->host && gate->host->used))
         return 0;
     uint32_t i = r->count;
     unsigned stage;
-    if (!r->active) {
-        if (i >= POOL_ROWS)
+    uint32_t top = r->active ? r->stack[r->active - 1] : 0;
+    unsigned current = r->active ? r->stages[top] : 0;
+    if (entry->reg == 2 || (entry->reg == 1 && r->receiver && x[0] == r->receiver &&
+                            x[1] && x[1] == r->alloc)) {
+        if (i >= POOL_ROWS || current == POOL_ALLOC)
             return 0;
-        if (entry->reg == 2) {
-            stage = POOL_PUSH;
-        } else if (entry->reg == 1 && r->receiver && x[0] == r->receiver &&
-                   x[1] && x[1] == r->alloc) {
-            stage = POOL_ALLOC;
-        } else {
-            return 0;
-        }
+        stage = entry->reg == 2 ? POOL_PUSH : POOL_ALLOC;
     } else {
-        --i;
-        if (r->active == POOL_PUSH) {
+        if (!current)
+            return 0;
+        i = top;
+        if (current == POOL_PUSH) {
             if (entry->reg != 3 || x[0] != r->tokens[i])
                 return 0;
             stage = POOL_POP;
         } else {
             if (entry->reg != 1 || x[0] != r->objects[i] || !x[1])
                 return 0;
-            if (r->active == POOL_ALLOC && x[1] == r->init)
+            if (current == POOL_ALLOC && x[1] == r->init)
                 stage = POOL_INIT;
-            else if (r->active == POOL_INIT && x[1] == r->release)
+            else if (current == POOL_INIT && x[1] == r->release)
                 stage = POOL_RELEASE;
             else
                 return 0;
@@ -983,13 +987,26 @@ static int pool_send(Gate *gate, const Entry *entry, uint64_t *x)
     }
     if (stage == POOL_RELEASE || stage == POOL_POP) {
         x[0] = 0;
-        r->active = 0;
+        --r->active;
     } else {
         uint64_t n = stage == POOL_ALLOC ? 32 : 8;
-        uint64_t addr = (a->top + 15) & ~UINT64_C(15);
-        if (n > a->limit || addr < a->top || addr > a->end || n > a->end - addr)
+        uint64_t addr, end = a ? a->end : r->end;
+        if (n > (a ? a->limit : r->limit))
             return 0;
-        a->top = addr + n;
+        uint64_t old = a ? a->top : (uint64_t)InterlockedCompareExchange64(r->cursor, 0, 0);
+        for (unsigned attempt = 0; ; ++attempt) {
+            addr = (old + 15) & ~UINT64_C(15);
+            if (attempt == 8 || addr < old || addr > end || n > end - addr)
+                return 0;
+            if (a) {
+                a->top = addr + n;
+                break;
+            }
+            uint64_t seen = (uint64_t)InterlockedCompareExchange64(r->cursor, (LONG64)(addr + n), (LONG64)old);
+            if (old == seen)
+                break;
+            old = seen;
+        }
         if (stage == POOL_ALLOC) {
             r->objects[i] = addr;
             r->tokens[i] = 0;
@@ -999,15 +1016,17 @@ static int pool_send(Gate *gate, const Entry *entry, uint64_t *x)
             r->tokens[i] = addr;
         }
         if (stage != POOL_INIT) {
+            r->stack[r->active++] = (uint8_t)i;
             ++r->count;
             x[0] = addr;
         }
-        r->active = stage;
     }
     r->stages[i] = (uint8_t)stage;
-    if (entry->reg == 1)
+    if (entry->reg == 1) {
+        // At most three sends per row, including across nested pools.
+        r->order[r->used++] = (uint16_t)((i << 2) | stage);
         ++r->messages;
-    else
+    } else
         ++r->functions;
     return 1;
 }
@@ -1057,14 +1076,16 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     if (!gate->enabled || index >= gate->count || !gate->draws)
         return 0;
     Entry *entry = gate->entries + index;
-    // Worker table only. A non-null receiver must trap even for a known
-    // selector or an otherwise eligible retain. There is no object table.
-    if (entry->kind == NIL_ONLY) {
-        if (x[0] || gate->pending || (gate->arc_return && *gate->arc_return))
+    // Workers have no object table. Only nil sends, nil ARC and a lane's
+    // own untouched pool reservations can complete without the parent.
+    if (entry->kind == WORKER_OBJC) {
+        if (gate->pending || (gate->arc_return && *gate->arc_return))
             return 0;
+        if (x[0] || entry->reg > 1)
+            return entry->reg && pool_send(gate, entry, x);
         ++entry->calls;
         ++gate->inline_calls;
-        if (entry->reg == SERVICE)
+        if (entry->reg == 1)
             ++gate->nil_messages;
         return 1;
     }

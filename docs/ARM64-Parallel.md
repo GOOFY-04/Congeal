@@ -1033,7 +1033,19 @@ the existing allocation cursor only in mapped space and publishes
 every object and token size, even when a pool has already closed.
 An unfinished allocation or an open pool becomes a regular runtime
 object before the next host call, context switch or error. Each run
-holds at most 128 rows. `inlinePoolMessages` and `inlinePoolFunctions`
+holds at most 128 rows. A stack records nested Objective-C and function
+pools. A separate send log preserves the order of alloc, init and release
+messages even if several pools close in the opposite order.
+
+A shared worker can use a private pool log and a snapshot of the selector
+guards. It reserves aligned addresses from the existing host cursor with
+a bounded atomic compare-exchange. The parent stays parked and no lane
+can grow the heap, follow an object pointer or edit allocator metadata
+beyond that cursor. After joining, the scheduler publishes each open pool
+on its originating thread before resuming a slow service. Pending ARC
+claims and speculative workers cannot reserve pools. See
+`parallel.committedPoolImports` for worker completions.
+`inlinePoolMessages` and `inlinePoolFunctions`
 are included in the ordinary Objective-C totals. See the
 [allocator and lifetime tests](../tests/guest_arena.py).
 

@@ -372,6 +372,30 @@ class ArenaTests(unittest.TestCase):
         # interleaves diagnostic import tuples with each of these messages.
         self.assertEqual(refs[0][3], refs[1][3][-len(refs[0][3]):])
 
+    def test_nested_object_and_function_pool_history(self):
+        observations = []
+        for native in (False, True):
+            vm = pool_fixture(native)
+            pools(vm, 1)
+            gate = vm.native_gate
+            before = gate.pools.messages if gate else 0
+            # alloc/init outer, save in x28, push, alloc/init/release inner,
+            # pop, release outer. Never expose a token to the other form.
+            open_pool = [0xaa1303e0, 0xaa1403e1, 0xd63f0320, 0xaa1503e1, 0xd63f0320]
+            release = [0xaa1603e1, 0xd63f0320]
+            code = (open_pool + [0xaa0003fc, 0xd63f0340, 0xaa0003f7] + open_pool + release
+                    + [0xaa1703e0, 0xd63f0360, 0xaa1c03e0] + release + [0xd65f0300])
+            vm.uc.mem_write(CODE+512, struct.pack('<%dI' % len(code), *code))
+            vm.extension.threads.run(CODE+512, RETURN, 2_000_000)
+            self.assertFalse(vm.pools)
+            self.assertFalse(any(o[0] == 'NSAutoreleasePool' for o in vm.objects.values()))
+            observations.append((vm.top, dict(vm.sizes), vm.events, vm.last_selectors))
+            if gate and gate.inline:
+                self.assertEqual(gate.pools.messages-before, 6)
+                self.assertEqual(gate.pools.functions, 2)
+                self.assertEqual(gate.objc_calls, 11)
+        self.assertEqual(observations[0], observations[1])
+
     def test_incomplete_pool_is_visible_on_slice_exit(self):
         vm = pool_fixture()
         pools(vm, 1)

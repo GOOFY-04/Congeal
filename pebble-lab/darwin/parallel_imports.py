@@ -13,7 +13,7 @@ from unicorn.unicorn_py3.unicorn import uclib, uccallback
 from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_X0 as X0
 
 from native_gate import (Entry, Gate, DrawRun, MATH, LDEXP, SINCOS, THREAD_IDENTITY,
-                         Ownership, TLV, TSD, VECTOR, PATTERN16, P, Q, U, SERVICE, NIL_ARC, NIL_ONLY,
+                         Ownership, TLV, TSD, VECTOR, PATTERN16, P, Q, U, SERVICE, NIL_ARC, WORKER_OBJC, PoolRun,
                          MUTEX, RW_LOCK, UNFAIR,
                          CLOCK_KINDS, WALL_TIME, TIME_SPEC, TLV_SLOTS, TLVTable)
 
@@ -42,13 +42,15 @@ class ScalarImports:
         self.locks = set()
         self.unfair = set()
         self.lock_calls = self.rw_calls = self.unfair_calls = 0
-        self.nil_calls = 0
+        self.nil_calls = self.pool_calls = 0
+        self.allow_pools = bool(parent.state.pools)
         for index, entry in enumerate(parent.state.entries[:self.count]):
-            if entry.kind == NIL_ARC or (entry.kind == SERVICE and entry.reg == 1):
-                # Preserve the name for accounting only. Workers cannot
-                # borrow service pointers, selectors or the parent's ARC.
+            if (entry.kind == NIL_ARC or (entry.kind == SERVICE and
+                    (entry.reg == 1 or self.allow_pools and entry.reg in (2, 3)))):
+                # No service pointer, object table or parent ARC state.
+                # reg 0 is nil ARC, 1 is msgSend, 2/3 are pool push/pop.
                 self.routes[index] = 1
-                table[index] = Entry(None, 0, NIL_ONLY, entry.kind)
+                table[index] = Entry(None, 0, WORKER_OBJC, 0 if entry.kind == NIL_ARC else entry.reg)
                 self.entries[index] = parent.vm.imports[self.base+8*index][1:]
                 continue
             if entry.kind == UNFAIR and self.allow_data and hasattr(uclib, 'congeal_import_lock_v1'):
@@ -95,6 +97,20 @@ class ScalarImports:
             # original pending token on the parent for the eventual claim.
             dispatch.state.enabled = 0
             return dispatch
+        if shared and self.allow_pools:
+            # Read the current guards on every submission. New class methods
+            # invalidate them before another group can run. Only the cursor is
+            # mutable across lanes. All other heap metadata stays private.
+            gate = scheduler.vm.native_gate
+            if gate.state.pools:
+                from native_arena import State
+                source, arena = gate.pools, gate.arena.state
+                run = dispatch.pools = PoolRun(receiver=source.receiver, alloc=source.alloc,
+                                               init=source.init, release=source.release,
+                                               cursor=ct.addressof(arena) + State.top.offset,
+                                               end=arena.end, limit=arena.limit)
+                dispatch.stack = scheduler.vm.pools if thread is scheduler.current else thread.pools
+                dispatch.state.pools = ct.pointer(run)
         dispatch.transfers = bool(self.writes and shared)
         if shared and (self.locks or self.unfair):
             from lock_owners import LockOwners, RWSlots
@@ -159,6 +175,7 @@ class WorkerHook:
 class Dispatch:
     def __init__(self, spec, ident, pthread):
         self.spec = spec
+        self.pools = None
         self.entries = (Entry*spec.count).from_buffer_copy(spec.prototype)
         self.state = Gate(entries=self.entries, count=spec.count, gate=spec.base, enabled=1,
                           cosine=spec.cosine, thread=ident, pthread=pthread,
@@ -219,7 +236,8 @@ class Dispatch:
 
     def calls(self):
         state = self.state
-        return (state.inline_math + state.identity_calls + state.tsd_calls + state.inline_tlv +
+        pools = self.pools.messages + self.pools.functions if self.pools else 0
+        return (pools + state.inline_math + state.identity_calls + state.tsd_calls + state.inline_tlv +
                 state.vector_calls + state.inline_calls + state.lock_calls + state.rw_calls +
                 sum(self.entries[i].calls for i in self.spec.counted))
 
@@ -242,8 +260,15 @@ class Dispatch:
                     if self.entries[index].kind == WALL_TIME:
                         vm.events['sys.116'] += calls
                         self.spec.wall_calls += calls
+        if self.pools and self.pools.count:
+            run = self.pools
+            host.publish_pools(run, self.stack)
+            host.pools.messages += run.messages
+            host.pools.functions += run.functions
+            self.spec.pool_calls += run.messages + run.functions
+            host.state.inline_calls += run.messages + run.functions
         if state.inline_calls:
-            # Only NIL_ONLY contributes to this counter in a worker. Events
+            # Only nil sends contribute to this counter in a worker. Events
             # were published above, so advance the parent's baseline too.
             self.spec.nil_calls += state.inline_calls
             host.state.inline_calls += state.inline_calls

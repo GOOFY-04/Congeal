@@ -649,6 +649,52 @@ class SharedTests(unittest.TestCase):
         self.assertTrue(all(not worker.entries[i].kind for i in spec.clocks))
         self.assertEqual(worker.calls(), 0)
 
+    def test_shared_private_pool_journals(self):
+        from guest_arena import pool_fixture, pools
+        for native in (False, True):
+            vm = pool_fixture()
+            pools(vm, 1)  # Learn the stable class and selector addresses.
+            s = vm.extension.threads
+            s.parallel = Parallel(2, shared=True, native=native)
+            self.addCleanup(s.parallel.close)
+            # Push an outer pool, save token to x28, then open a nested object
+            # pool. A non-null retain forces publication at the original SVC.
+            code = [0xd63f0340, 0xaa0003fc, 0xaa1303e0, 0xaa1403e1, 0xd63f0320,
+                    0xaa1503e1, 0xd63f0320, 0xaa1703e1, 0xd63f0320, 0xd65f0300]
+            vm.uc.mem_write(CODE+512, struct.pack('<10I', *code))
+            vm.uc.reg_write(X0+23, vm.selectors['retain'])
+            peer = s.start(CODE+512, 0)
+            before = vm.top
+            self.assertTrue(s.parallel.step(s, CODE+512, RETURN, 1_000_000))
+            stats = s.parallel.report()
+            self.assertEqual(stats['committedPoolImports'], 6)
+            self.assertEqual(stats['committedNilImports'], 0)
+            self.assertEqual(stats['replayedSlices'], 0)
+            self.assertEqual(stats['nativeTraps'], 2 if native else 0)
+            reservations = []
+            for thread, cpu in ((s.main, vm.uc), (peer, peer.context)):
+                ptr, token = cpu.reg_read(X0), cpu.reg_read(X0+28)
+                self.assertEqual(cpu.reg_read(X0+1), vm.selectors['retain'])
+                self.assertEqual(thread.parallel_service, vm.stubs['_objc_msgSend'])
+                self.assertEqual(vm.objects[ptr][0::2], ['NSAutoreleasePool', 1])
+                self.assertEqual(thread.pools, [(token, []), (vm.objects[ptr][1], [])])
+                for p, size in ((token, 8), (ptr, 32), (vm.objects[ptr][1], 8)):
+                    self.assertEqual(vm.sizes[p], size)
+                    reservations.append((p, p+size))
+            end = before
+            for p, after in sorted(reservations):
+                self.assertEqual(p, (end+15) & -16)
+                end = after
+            self.assertEqual(vm.top, end)
+            self.assertEqual(vm.events['objc_autoreleasePoolPush'], 2)
+            self.assertEqual(vm.events['objc_msgSend'], 7)
+            self.assertFalse(vm.events['msg.retain'])
+            # A registry change must invalidate even a previously built table.
+            vm.native_gate.invalidate_host_sends()
+            spec = s.parallel._imports(vm)
+            self.assertFalse(spec.worker(peer, s, shared=True).pools.receiver)
+            self.assertIsNone(spec.worker(peer, s).pools)
+
     def test_worker_nil_messages_and_arc(self):
         # Preserve LR and supply an invalid selector. Sending to nil
         # must not inspect it or touch the parent's object table.

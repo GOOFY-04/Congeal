@@ -24,7 +24,7 @@ RW_LOCK, THREAD_IDENTITY, VECTOR = 524288, 1048576, 2097152
 SHORT_FORMAT = 8388608
 TLV_SLOTS = 128  # Keep the mask in guest_gate.c in sync.
 TLVTable = Q * (TLV_SLOTS * 3)
-NIL_ONLY = 4194304  # Worker-only predicate, never a general service route.
+WORKER_OBJC = 4194304  # Worker-only predicate, never a general service route.
 VECTOR_OPS = {'vDSP_vadd': 1, 'vDSP_maxv': 2, 'vDSP_vsmul': 3}
 NSEC_TIME, WALL_TIME, TIME_SPEC, ARC_UNSAFE_CLAIM = 67108864, 134217728, 268435456, 536870912
 PATTERN16 = 1 << 30
@@ -264,7 +264,9 @@ POOL_ALLOC, POOL_INIT, POOL_RELEASE, POOL_PUSH, POOL_POP = range(1, 6)
 class PoolRun(ct.Structure):
     _fields_ = [(name, Q) for name in ('receiver', 'alloc', 'init', 'release', 'messages', 'functions')]
     _fields_ += [('count', U), ('active', U), ('objects', Q * POOL_ROWS),
-                 ('tokens', Q * POOL_ROWS), ('stages', ct.c_ubyte * POOL_ROWS)]
+                 ('tokens', Q * POOL_ROWS), ('stages', ct.c_ubyte * POOL_ROWS),
+                 ('stack', ct.c_ubyte * POOL_ROWS), ('order', ct.c_uint16 * (POOL_ROWS * 3)),
+                 ('used', U), ('cursor', P), ('end', Q), ('limit', Q)]
 
 
 class Gate(ct.Structure):
@@ -290,7 +292,7 @@ class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 472 and ct.sizeof(PoolRun) == 2232
+                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 472 and ct.sizeof(PoolRun) == 3160
                 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
                 and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208
                 and ct.sizeof(BindingRun) == 85120,
@@ -567,23 +569,28 @@ class NativeGate:
 
     def _flush_pools(self):
         """Publish reservations before a service, a context switch or an error."""
-        run, vm = self.pools, self.vm
-        count, run.count, run.active = run.count, 0, 0
+        self.publish_pools(self.pools, self.vm.pools)
+
+    def publish_pools(self, run, stack):
+        """Each lane owns its journal until the entire worker group has joined."""
+        vm = self.vm
+        count, used = run.count, run.used
+        run.count = run.active = run.used = 0
         stages = bytes(run.stages)[:count]
         objects, tokens = run.objects, run.tokens
         sizes = vm.sizes.other
         # A closed row could never have acquired a weak or strong reference.
         # Its private storage still appears in the normal guest sizes table.
-        # The final row alone may be incomplete when the guest stops.
+        # Publish all open rows in allocation order, outermost first.
         for i, stage in enumerate(stages):
             if stage <= POOL_RELEASE:
                 sizes[objects[i]] = 32
             if stage != POOL_ALLOC:
                 sizes[tokens[i]] = 8
-        if stages[-1] in (POOL_ALLOC, POOL_INIT):
-            vm.objects[objects[count-1]] = ['NSAutoreleasePool', tokens[count-1] or None, 1]
-        if stages[-1] in (POOL_INIT, POOL_PUSH):
-            vm.pools.append((tokens[count-1], []))
+            if stage in (POOL_ALLOC, POOL_INIT):
+                vm.objects[objects[i]] = ['NSAutoreleasePool', tokens[i] or None, 1]
+            if stage in (POOL_INIT, POOL_PUSH):
+                stack.append((tokens[i], []))
         pushes, pops = stages.count(POOL_PUSH), stages.count(POOL_POP)
         allocs = count - pushes - pops
         released = stages.count(POOL_RELEASE)
@@ -599,22 +606,12 @@ class NativeGate:
         vm.events['msg.release'] += released
         # Only construct the suffix that can remain in the diagnostic deques.
         keep = max(vm.last_selectors.maxlen, vm.recent.maxlen)
-        start = count
-        while start and keep > 0:
-            start -= 1
-            if stages[start] <= POOL_RELEASE:
-                keep -= stages[start]
-        for i in range(start, count):
-            stage = stages[i]
-            if stage <= POOL_RELEASE:
-                vm.last_selectors.append('alloc')
-                vm.recent.append('msg alloc ' + hex(run.receiver))
-                if stage >= POOL_INIT:
-                    vm.last_selectors.append('init')
-                    vm.recent.append('msg init ' + hex(objects[i]))
-                if stage == POOL_RELEASE:
-                    vm.last_selectors.append('release')
-                    vm.recent.append('msg release ' + hex(objects[i]))
+        for code in run.order[max(0, used-keep):used]:
+            stage = code & 3
+            name = ('', 'alloc', 'init', 'release')[stage]
+            ptr = run.receiver if stage == POOL_ALLOC else objects[code >> 2]
+            vm.last_selectors.append(name)
+            vm.recent.append('msg ' + name + ' ' + hex(ptr))
 
     def capture_host(self, ptr, op, kind, data):
         """Learn a single immutable selector only after its checked host service."""
