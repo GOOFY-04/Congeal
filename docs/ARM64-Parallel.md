@@ -450,6 +450,31 @@ three compute pipelines, 21 submissions, 28 dispatches and no draws.
 The stop was deliberately placed before menu refresh. Counts and timing
 can vary with scheduling. This is a startup comparison, not a frame rate.
 
+### Timed ARM64 import returns
+
+On the x64 vector build, a standard `svc #0x81; ret` at a registered
+import can occupy one translated block. The normal decoder emits the RET
+and includes it in invalidation. Only an inline hit can fall through.
+A miss takes the original interrupt with the PC at the return instruction.
+The helper checks the live stop address even when the complete stub was
+cached earlier. Single stepping, extra observers, nonstandard returns
+and ordinary engines retain the separate paths. An inline hit therefore
+counts one fewer block visit. Compare elapsed time and completed work
+alongside block counts when changing engines.
+
+A short paired check against the preceding engine on one x64 laptop
+measured the following cycles per call. Each row used four alternating
+pairs of 524,288 iterations after warmup. The percentage is the median
+paired change. These figures describe dispatch costs only.
+
+| Workload | Previous | Combined | Paired change |
+| --- | ---: | ---: | ---: |
+| Message to nil | 44.78 | 40.04 | −9.8% |
+| Release nil | 49.54 | 43.28 | −10.9% |
+| Thread-local lookup | 57.54 | 45.38 | −15.5% |
+| cosf | 50.15 | 44.34 | −11.6% |
+| Short snprintf | 275.13 | 274.69 | −0.2% |
+
 ## Fixed branches
 
 The optional engine registers contiguous, internally owned read/execute

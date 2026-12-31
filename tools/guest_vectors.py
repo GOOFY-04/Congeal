@@ -1874,7 +1874,7 @@ void HELPER(congeal_import)(CPUARMState *env, uint32_t syndrome, uint32_t target
     struct uc_struct *uc = env->uc;
     struct list_item *item = uc->hook[UC_HOOK_INTR_IDX].head;
     struct hook *hk = item && !item->next ? item->data : NULL;
-    CPUState *cpu = do_raise_exception(env, EXCP_SWI, syndrome, target_el);
+    CPUState *cpu = env_cpu(env);
     if (hk && hk->congeal_import && !hk->to_delete && uc->nested_level == 1 &&
         !uc->emu_count && !uc->stop_request && !cpu_loop_exit_requested(cpu) &&
         !HOOK_EXISTS(uc, UC_HOOK_CODE) && !HOOK_EXISTS(uc, UC_HOOK_EDGE_GENERATED) &&
@@ -1889,12 +1889,18 @@ void HELPER(congeal_import)(CPUARMState *env, uint32_t syndrome, uint32_t target
                 ((mask & 4) && hk->congeal_fp &&
                  hk->congeal_fp(hk->user_data, index, env->xregs[0],
                                 &env->vfp.zregs[0].d[0], &env->vfp.zregs[1].d[0]))) {
-                cpu->exception_index = -1;
+                /* A cached two-instruction stub can outlive the original
+                 * until address. Stop at the RET without replaying the SVC. */
+                if (unlikely(uc_addr_is_exit(uc, env->pc))) {
+                    uc_emu_stop(uc);
+                    cpu_loop_exit(cpu);
+                }
                 return;
             }
         }
     }
-    cpu_loop_exit(cpu);
+    /* Only a miss needs the architectural syndrome and exception routing. */
+    cpu_loop_exit(do_raise_exception(env, EXCP_SWI, syndrome, target_el));
 }
 '''
     h += '\nDEF_HELPER_3(congeal_import, void, env, i32, i32)\n'
@@ -1943,6 +1949,34 @@ void HELPER(congeal_yield)(CPUARMState *env, uint32_t parallel)
                 break;
             }
         }''')
+    # Only the timed engine can join a standard import and its return.
+    # Decode the RET normally so the TB covers both instructions for
+    # invalidation. Single stepping, debug hooks and nonstandard stubs keep
+    # the original block boundary. A failed import never reaches the RET.
+    anchor = 'static void disas_exc(DisasContext *s, uint32_t insn)'
+    if t.count(anchor) != 1:
+        raise SystemExit('unexpected AArch64 exception decoder')
+    t = t.replace(anchor, '''static bool congeal_import_return(DisasContext *s)
+{
+    struct uc_struct *uc = s->uc;
+    struct list_item *item = uc->hook[UC_HOOK_BLOCK_IDX].head;
+    struct hook *clock = item && !item->next ? item->data : NULL;
+    uint64_t pc = s->base.pc_next;
+    if (!clock || !clock->congeal_blocks || clock->to_delete ||
+        s->base.num_insns >= s->base.max_insns || s->pc_curr != s->base.pc_first ||
+        (pc & TARGET_PAGE_MASK) != (s->pc_curr & TARGET_PAGE_MASK) ||
+        uc->nested_level != 1 || uc->emu_count || uc->use_exits || uc->snapshot_level ||
+        uc_addr_is_exit(uc, pc) || HOOK_EXISTS(uc, UC_HOOK_CODE) ||
+        HOOK_EXISTS(uc, UC_HOOK_EDGE_GENERATED) || HOOK_EXISTS(uc, UC_HOOK_TCG_OPCODE) ||
+        HOOK_EXISTS(uc, UC_HOOK_TLB_FILL) || tcg_uc_has_hookmem(uc->tcg_ctx))
+        return false;
+    MemoryRegion *mr = uc->memory_mapping(uc, s->pc_curr);
+    return mr && mr->ram && mr->readonly && mr->container == uc->system_memory &&
+           mr->perms == (UC_PROT_READ | UC_PROT_EXEC) && mr->end >= pc + 4 &&
+           arm_ldl_code(uc->cpu->env_ptr, pc, s->sctlr_b) == 0xd65f03c0;
+}
+
+''' + anchor)
     anchor = '            gen_exception_insn(s, s->base.pc_next, EXCP_SWI,'
     if t.count(anchor) != 1:
         raise SystemExit('unexpected AArch64 SVC layout')
@@ -1958,7 +1992,8 @@ void HELPER(congeal_yield)(CPUARMState *env, uint32_t parallel)
                     gen_helper_congeal_import(tcg_ctx, tcg_ctx->cpu_env, syn, el);
                     tcg_temp_free_i32(tcg_ctx, syn);
                     tcg_temp_free_i32(tcg_ctx, el);
-                    gen_goto_tb(s, 0, s->base.pc_next);
+                    if (!congeal_import_return(s))
+                        gen_goto_tb(s, 0, s->base.pc_next);
                     break;
                 }
             }

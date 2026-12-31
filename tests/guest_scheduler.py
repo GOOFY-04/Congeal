@@ -2176,6 +2176,32 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(gate.state.inline_calls, before)
         self.assertEqual(gate.nil_arc_calls, 4)
 
+    def test_cached_import_respects_new_stop_and_rewritten_return(self):
+        from runtime import PC
+        vm = SchedulerGuest(native=True, resources=True)
+        vm.heap_size = 4096
+        gate, uc = vm.native_gate, vm.uc
+        pc = vm.stubs['_objc_retain']
+        def enter(stop):
+            uc.reg_write_batch([(X0, 0), (LR, RETURN)])
+            vm.scheduler.run(pc, stop, 1_000_000)
+            return uc.reg_read(PC)
+        # Warm the complete gate, then change only the stop address.
+        self.assertEqual(enter(RETURN), RETURN)
+        self.assertEqual(enter(pc+4), pc+4)
+        self.assertEqual(vm.events['objc_retain'], 2)
+        self.assertEqual(gate.state.inline_calls, 2 * int(gate.inline))
+        vm.scheduler.run(pc+4, RETURN, 1_000_000)
+        self.assertEqual(vm.events['objc_retain'], 2)
+        # Modify only the second word. RET x19 must replace the old RET x30.
+        self.assertEqual(enter(RETURN), RETURN)
+        uc.reg_write(X19, CODE+64)
+        uc.mem_write(pc+4, struct.pack('<I', 0xd65f0260))
+        uc.ctl_remove_cache(pc+4, pc+8)
+        self.assertEqual(enter(RETURN), RETURN)
+        self.assertEqual(uc.reg_read(X0), 7)
+        self.assertEqual(vm.events['objc_retain'], 4)
+
     def test_translated_trap_keeps_ret_boundary(self):
         from runtime import PC
         vm = SchedulerGuest(native=True)
