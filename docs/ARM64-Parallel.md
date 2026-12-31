@@ -496,6 +496,14 @@ service, its callers can execute the service and continue on the parent at
 their own FIFO turns without an extra round trip through the queue. The
 normal PC and callback rules apply. `computeServices` counts these turns.
 
+Two threads that recently exhausted their YIELD quotas can become busy
+at the same time. The parent checks for two full intervals after a spin
+exit even when the other thread's last sample was short. Consuming any
+YIELD quota or taking an import interrupt restarts the interval count.
+The original deadline and hint budget still apply. `spinComputeStops`
+counts these transitions. `spinComputeSlices`, `spinComputeLongSlices`
+and `spinComputeBlocks` are subsets of the corresponding compute totals.
+
 ### Condition variables on shared workers
 
 Before starting a group the scheduler freezes the addresses of sleeping
@@ -1303,6 +1311,14 @@ on its originating thread before resuming a slow service. Pending ARC
 claims and speculative workers cannot reserve pools. See
 `parallel.committedPoolImports` for worker completions.
 
+A worker can also record one `release` of an empty `NSAutoreleasePool`
+opened on that pthread in an earlier turn. The scheduler checks the top
+of the stack, class, selector and sole reference before dispatch and
+again at join. A child, weak observer, overridden method or deallocator
+keeps the release on the host. The scheduler removes the old top before
+publishing any new pools. `parallel.committedEmptyPools` counts these
+releases within `parallel.committedPoolImports`.
+
 A shared worker can perform a checked heap size query, a texture link
 read or a nonfinal resource reference change inside a pool run. These
 operations cannot inspect or retain a pool object. Each lane appends
@@ -1519,6 +1535,14 @@ release returns control to the ordinary service. Commit still validates
 borrowed identities. `parallel.committedRenderSends` counts messages in
 these logs. They already contribute to the render batch counters.
 
+The host can also record checked resource getters between encoder sends,
+preserving their position in the diagnostic history. A pending hold still
+requires ordinary dispatch. `interleavedResourceQueries` is a subset of
+the texture and storage counters. Constructors can publish the device
+and logical size before a buffer's first binding. A new texture can
+publish its device after acquiring the backing references. Dropping the
+storage clears this information.
+
 ### Synchronous Metal builds on a shared scheduler
 
 When a guest worker directly requests a render pipeline and another guest
@@ -1561,15 +1585,35 @@ the two checks requires revalidation. Older engines conservatively skip
 predicted work during the import. The report
 counts bypassed candidates in `skippedColdPeers`. A command that has
 already completed or failed increments `skippedTerminal` and follows the
-ordinary checked wait on the caller. For a guarded group, lane zero waits
-on the original thread. Up to three peers on a four-lane pool can run ordinary
+ordinary checked wait on the caller.
+
+Each Metal queue compares the union of overlapped intervals with setup
+and return time. After two predicted-only handoffs that fail to cover
+that cost, skip one eligible prediction. Repeated misses extend this to
+two, four and at most eight. A handoff that covers its cost resets the
+delay. `costBackoffs` counts delays armed and `skippedCost` counts the
+waits left on the ordinary synchronous path. This prediction filter
+does not apply to new threads or confirmed compute work.
+
+A separate filter accounts for stale private memory views. If two
+handoffs cannot cover the time spent updating views, subsequent waits
+can use just the already synchronized prefix. The filter samples again
+after one, two or at most four opportunities. It leaves the other threads
+in place for an ordinary shared round and always admits new threads.
+`refreshedHandoffs` and `refreshNanoseconds` include view construction
+and synchronization inside these handoffs. The latter is part of
+`handoffNanoseconds`. `refreshBackoffs` counts delays armed and
+`deferredColdPeers` counts the candidates removed during those delays.
+
+For a guarded group, lane zero waits on the original thread. Up to three
+peers on a four-lane pool can run ordinary
 ARM64 code during the wait. They keep their positions in the ready queue.
 Unsupported services still trap before execution. Their machine state and
 import journals are committed once, after the join. The submitting thread
 then checks status, advances event values and runs its own Metal handlers.
-The group cannot perform final releases, grow the arena, allocate Vulkan
-resources or submit other GPU work. Unretained command references remain
-live until all lanes join.
+Only the caller can perform final releases after joining the lanes,
+grow the arena, allocate Vulkan resources or submit other GPU work.
+Unretained command references remain live until all lanes join.
 
 The pool revalidates its memory views before launching. Each private CPU
 flushes its TLB and installs a one-shot barrier covering the full address

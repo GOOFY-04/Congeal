@@ -190,40 +190,56 @@ to 76.109 s. The window and input checks passed. We dropped this change.
 
 ### Shared render recording and guarded GPU waits
 
-The same visible four-worker check ran with the original game and the
-same six pointer events. The last run verified all eight images through
-the recruitment panel, 49 visible presents, 26,720 draws, 3,105 dispatches
-and 1,104 submissions. It had no pipeline failures, replays or shared
-fallbacks. Timings include local profiling and vary with scene content
-and scheduling. These are individual observations.
+The same four-worker check used the original ARM64 game in a visible
+960 × 540 Vulkan window. Six pointer events reached the recruitment
+panel. The last run verified eight captures and 49 visible presents,
+26,718 draws, 3,105 dispatches and 1,103 submissions. There were no
+pipeline failures, replays or shared fallbacks. All 809 offloaded
+render pipeline requests completed.
 
-| Metric | Earlier scheduler | Shared recording (`23cdaef`) |
-| --- | ---: | ---: |
-| Total including shutdown | 74.328 s | 72.250 s |
-| Menu to final capture | 18.422 s | 18.375 s |
-| Host thread CPU | 64.234 s | 61.344 s |
-| Guest block visits on shared rounds | 6.42% | 12.21% |
-| At least two long slices active | 120.8 ms | 678.9 ms |
-| Four long slices active | 0 ms | 209.3 ms |
-| At least two long slices active after the menu | 53.8 ms | 52.4 ms |
-| Total GPU wait on the host | 2.990 s | 3.009 s |
+| Metric | Earlier scheduler (`4fad4dd`) | Shared recording (`23cdaef`) | Before spin changes | After spin changes (`c7dd86e`) |
+| --- | ---: | ---: | ---: | ---: |
+| Total including shutdown | 74.328 s | 72.250 s | 69.844 s | 69.843 s |
+| Menu to final capture | 18.422 s | 18.375 s | 16.718 s | 17.328 s |
+| Host thread CPU | 64.234 s | 61.344 s | 57.906 s | 58.984 s |
+| Guest block visits in shared rounds | 6.42% | 12.21% | 12.99% | 13.52% |
+| At least two long slices active | 120.8 ms | 678.9 ms | 672.7 ms | 817.9 ms |
+| Four long slices active | 0 ms | 209.3 ms | 209.3 ms | 190.8 ms |
+| At least two long slices active after the menu | 53.8 ms | 52.4 ms | 51.2 ms | 96.8 ms |
+| Total GPU wait on the host | 2.990 s | 3.009 s | 2.764 s | 2.758 s |
 
-Long slices visit at least 4,096 blocks without a YIELD exit. The phase
-split uses the present count at dispatch. Most new overlap occurred
-before the first present. The menu-to-capture interval shows no clear
-gameplay speedup. The three private ARM64 threads used 3.61 CPU seconds,
-including mapping and dispatch. Shared lanes recorded 1,474 render messages and
-336 command descriptor messages. The host reused 11,006 exact placement
-requirements and skipped 74,006 unchanged attachment assignments.
-All 809 offloaded pipeline requests completed.
+A long slice visits at least 4,096 blocks without a YIELD exit.
+The intervals count overlapping execution once and can include OS
+preemption. The phase split uses the present count at dispatch. Most
+overlap still occurs during startup. The last run had just 1.2 ms with
+four long slices active after the menu. These are single instrumented
+runs with different content and scheduling. More overlap did not
+consistently shorten the interaction. The preceding run also included
+an experimental render probe that never fired and was removed.
 
-The 87 guarded waits took a combined 205.5 ms. Guest
-execution overlapped 50.8 ms of that time, including 44.7 ms in long
-slices. Setup and return cost another 144.8 ms. The policy skipped 962
-submissions with no suitable peer. A previous policy paid 514.8 ms for
-314 handoffs with 72.5 ms of overlap. This is still an experimental
-path. See [shared scheduler accounting](ARM64-Parallel.md) for the
-distinction between guest overlap, worker CPU time and GPU timings.
+The three private ARM64 threads used 2.41, 1.09 and 0.55 CPU seconds,
+including memory synchronization and dispatch. Across the run, 459
+slices resumed on shared engines after spin exits, with 259 long slices
+and 9.48 million block visits in total. Workers recorded 6,253 render
+messages, 344 command descriptor messages and 598 empty pool releases.
+The host interleaved 139,354 resource queries with recording, reused
+10,982 exact placement requirements and skipped 74,006 unchanged
+attachment assignments.
+
+The last run skipped 36 predicted handoffs based on previous cost.
+Its 239 guarded waits totaled 569.1 ms, including 85.4 ms overlapping
+guest execution and 75.5 ms overlapping long slices. Setup and return
+cost another 299.5 ms, up from 208.6 ms in the preceding run. There is
+no demonstrated net time saving from guarded waits alone. A subsequent
+change (`4a6b2ec`) limits repeated updates of stale memory views during
+waits. It has focused scheduler and completion checks only.
+
+For future runs, [the scene check](../tests/ue_scene.py) records cumulative
+counters at the first present, the menu (24) and the final capture.
+`afterMenu` reports the differences between the last two checkpoints.
+`--verify-only` also accepts older captures. See
+[shared scheduler accounting](ARM64-Parallel.md) for the distinction
+between guest overlap, worker CPU time and GPU timings.
 
 ## Unity IL2CPP
 

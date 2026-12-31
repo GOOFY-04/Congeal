@@ -27,6 +27,29 @@ def verify_menu(frame):
     check(1000 < house < 3500 and grass > 14500 and road > 23000, 'UE 3D backdrop is missing')
 
 
+def checkpoint(vm, present):
+    # Every window callback runs on the submitter with guest CPUs parked.
+    # Read only cumulative counts. No timing probes in the dispatch loop.
+    p = vm.extension.threads.parallel
+    return dict(present=present, longOverlapNs=p.busy_ns,
+                fullLongOverlapNs=p.large_width_ns[p.workers],
+                sharedBlocks=p.shared.blocks, waitNs=vm.encoder.wait_ns)
+
+
+def scene_delta(points, count, p):
+    check([r['present'] for r in points] == [1, 24, count], 'missing UE time boundary')
+    start, menu, end = points
+    s = p['parallel']
+    totals = dict(longOverlapNs=sum(s['largeEngineWidthNanoseconds'][1:]),
+                  fullLongOverlapNs=s['largeEngineWidthNanoseconds'][-1],
+                  sharedBlocks=s['sharedBlocks'], waitNs=p['waitNanoseconds'])
+    check(all(0 <= start[k] <= menu[k] <= end[k] <= v for k, v in totals.items()),
+          'non-monotonic UE timing or block sample')
+    delta = {k: end[k] - menu[k] for k in totals}
+    check(delta['fullLongOverlapNs'] <= delta['longOverlapNs'], 'invalid full-width overlap')
+    return delta
+
+
 def exercise(opts):
     steps, samples = dict(STEPS), SAMPLES
     if opts.crew:
@@ -51,6 +74,9 @@ def exercise(opts):
                 stats = self.vm.extension.drawable_preview.stats
                 stats['visibleFrames'] = stats.get('visibleFrames', 0) + 1
             n = info['frame']
+            if opts.shared_workers and n in (1, 24, samples[-1]):
+                stats = self.vm.extension.drawable_preview.stats
+                stats.setdefault('ueCheckpoints', []).append(checkpoint(self.vm, n))
             if opts.crew and n == 50:
                 # Read a completed capture from the preceding frame. The
                 # candidates and prices vary between runs of the shipping app.
@@ -100,7 +126,8 @@ def verify(opts, report):
     summary = {k:p[k] for k in ('presents', 'draws', 'dispatches', 'submissions', 'renderPipelines',
                                 'computePipelines', 'pipelineFailures', 'gpuNanoseconds', 'guestThreads')}
     summary.update(pointerEvents=w['pointerEvents'], readbacks=w['readbacks'], visibleFrames=w.get('visibleFrames', 0),
-                   elapsedSeconds=report['elapsedSeconds'], menuSeconds=records[1]['elapsedSeconds'])
+                   elapsedSeconds=report['elapsedSeconds'], menuSeconds=records[1]['elapsedSeconds'],
+                   menuToFinalSeconds=round(records[-1]['elapsedSeconds'] - records[1]['elapsedSeconds'], 6))
     if opts.crew:
         verify_crew(frames)
         summary['crew'] = 1
@@ -127,18 +154,37 @@ def verify(opts, report):
                     'sameEngineSlices', 'reassignedSlices', 'committedStorageQueries', 'repeatedUnlockBackoffs',
                     'privateWorkerCPUNanoseconds', 'sharedCloseNanoseconds', 'parallelRefreshViews',
                     'refreshOverlapNanoseconds', 'computeStops', 'computeSlices', 'computeLongSlices',
-                    'computeBlocks', 'commandDescriptorSends', 'committedTextureQueries', 'committedRenderSends'):
+                    'computeBlocks', 'spinComputeStops', 'spinComputeSlices', 'spinComputeLongSlices',
+                    'spinComputeBlocks', 'commandDescriptorSends', 'committedTextureQueries',
+                    'committedRenderSends', 'committedEmptyPools'):
             if key in s:  # Also accept archived reports from older engines.
                 summary['parallel'][key] = s[key]
         for key in ('guestBlockVisits', 'hostThreadNanoseconds', 'waitNanoseconds', 'reusedPlacementRequirements',
-                    'unchangedAttachmentTextures', 'deferredVertexDefaults', 'metalBuilds', 'submissionWorkers'):
+                    'unchangedAttachmentTextures', 'deferredVertexDefaults', 'interleavedResourceQueries',
+                    'metalBuilds', 'submissionWorkers'):
             if key in p:
                 summary[key] = p[key]
+        if 'ueCheckpoints' in w:
+            summary['afterMenu'] = scene_delta(w['ueCheckpoints'], samples[-1], p)
+        render_messages = sum(p.get(k, 0) for k in ('batchedRenderBindings', 'batchedRenderStates',
+                                                    'batchedIndexedDraws', 'batchedIndirectDraws'))
+        check(0 <= s.get('committedEmptyPools', 0) <= s.get('committedPoolImports', 0)
+              and 0 <= s.get('committedRenderSends', 0) <= render_messages
+              and 0 <= s.get('committedTextureQueries', 0) <= p.get('batchedTextureQueries', 0),
+              'inconsistent worker Objective-C counts')
+        if 'spinComputeStops' in s:
+            check(0 <= s['spinComputeLongSlices'] <= s['spinComputeSlices'] <= s['spinComputeStops'] <= s['computeStops']
+                  and s['spinComputeSlices'] <= s['computeSlices']
+                  and 0 <= s['spinComputeBlocks'] <= s['computeBlocks'],
+                  'inconsistent compute work after spin exits')
         if 'submissionWorkers' in p:
             a = p['submissionWorkers']
             # The guard converts endpoints and whole durations separately.
             # Allow at most one nanosecond of rounding per wait.
             check(0 <= a['rounds'] <= a['attempts']
+                  and 0 <= a.get('skippedCost', 0) <= 8*a.get('costBackoffs', 0) <= 8*a['attempts']
+                  and 0 <= a.get('refreshBackoffs', 0) <= a.get('refreshedHandoffs', 0) <= a['attempts']
+                  and 0 <= a.get('refreshNanoseconds', 0) <= a['handoffNanoseconds']
                   and a['rounds'] <= a['slices'] <= (opts.parallel_workers - 1) * a['rounds']
                   and 0 <= a['largeOverlapNanoseconds'] <= a['overlapNanoseconds'] <= a['waitNanoseconds'] + a['rounds'],
                   'inconsistent guarded submission overlap')
