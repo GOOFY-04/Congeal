@@ -224,6 +224,9 @@ class Parallel:
         self.runnable = self.main_rounds = self.busy_peers = self.main_returns = 0
         self.max_overlap = self.overlap_ns = self.cpu_ns = self.wall_ns = self.pages = 0
         self.cooldown = self.tiny_groups = self.avoided_groups = 0
+        self.bypasses = self.spin_skips = self.busy_rounds = self.busy_ns = 0
+        self.short_starts = {}
+        self.short_skips = 0
         self.gate_returns = self.gate_calls = self.gate_stops = 0
         self.imports = None
         self.import_calls = 0
@@ -255,7 +258,10 @@ class Parallel:
                     committedBlockVisits=self.blocks, committedPages=self.pages,
                     maxConcurrentEngines=self.max_overlap,
                     overlapSeconds=round(self.overlap_ns / 1e9, 6),
-                    shortGroupSkips=self.avoided_groups,
+                    shortGroupSkips=self.avoided_groups, skippedSpinSlices=self.spin_skips,
+                    selectedPastHead=self.bypasses, skippedShortStarts=self.short_skips,
+                    largeOverlapRounds=self.busy_rounds,
+                    largeOverlapSeconds=round(self.busy_ns / 1e9, 6),
                     committedCPUSeconds=round(self.cpu_ns / 1e9, 6),
                     wallSeconds=round(self.wall_ns / 1e9, 6))
 
@@ -263,16 +269,33 @@ class Parallel:
         # Count overlap only for committed work. CPU time is reported separately
         # since an in-flight engine may be descheduled by the OS.
         events = []
+        large = []
         for result in results:
             self.cpu_ns += result.cpu_ns
-            events.extend([(result.start, 1), (result.end, -1)])
-        last = active = 0
+            pair = [(result.start, 1), (result.end, -1)]
+            events.extend(pair)
+            if result.blocks >= 4096 and not getattr(result, 'yields', 0):
+                large.extend(pair)
+        # Ignore short returns and hint exits. Time in two long slices is
+        # still an interval measurement, not a count of busy host cores.
+        elapsed, peak = self._overlap(events)
+        self.overlap_ns += elapsed
+        self.max_overlap = max(self.max_overlap, peak)
+        if len(large) >= 4:
+            elapsed, _ = self._overlap(large)
+            self.busy_ns += elapsed
+            self.busy_rounds += int(elapsed > 0)
+
+    @staticmethod
+    def _overlap(events):
+        last = active = elapsed = peak = 0
         for timestamp, delta in sorted(events):
             if active >= 2:
-                self.overlap_ns += timestamp - last
+                elapsed += timestamp - last
             active += delta
-            self.max_overlap = max(self.max_overlap, active)
+            peak = max(peak, active)
             last = timestamp
+        return elapsed, peak
 
     def _start(self, scheduler, thread, pc, stop):
         if not self.gate <= pc < self.gate + 65536:
@@ -320,6 +343,24 @@ class Parallel:
             return None
         return spec if vm.uc.mem_read(spec.base, len(spec.code)) == spec.code else None
 
+    def _short_start(self, pc):
+        # A long serial slice can end immediately before an unavoidable
+        # service. Do not keep mistaking that same continuation for CPU work.
+        # Re-sample it after a bounded number of opportunities. A stale
+        # prediction can only route a runnable thread to its normal turn.
+        if (until := self.short_starts.get(pc, 0)) <= self.runnable:
+            return False
+        self.short_skips += 1
+        return True
+
+    def _sample_start(self, pc, result):
+        if result.blocks >= 512:
+            self.short_starts.pop(pc, None)
+        elif result.imports.trapped and not result.fault:
+            if len(self.short_starts) >= 256:
+                self.short_starts.clear()
+            self.short_starts[pc] = self.runnable + 128
+
     def step(self, scheduler, pc, stop, micros):
         t = scheduler.current
         if not scheduler.ready:
@@ -335,38 +376,67 @@ class Parallel:
         if not scheduler.main.wait and scheduler._interactive():
             self.skips['foreground'] += 1
             return False
-        # A streak of short service-bound groups spends longer waking
-        # workers than executing guest code. Give the original engine
-        # bounded turns, then sample the next eligible group again.
-        if self.tiny_groups >= 3 and self.cooldown:
+        # Do not wake the pool for a known short spinner. It still takes
+        # its regular turn on the original engine, which refreshes the hint.
+        shared = self.shared is not None
+        mapped = shared and bool(self.shared.mappings)
+        # With no peers left out, a spinner can wait for a running guest
+        # to publish more work. Otherwise give the queued producer a turn.
+        probe = mapped and len(scheduler.ready) < self.workers
+        if mapped and not (probe and t.parallel_spin) and self._short_start(pc):
+            return False
+        if mapped and t.parallel_spin and not probe:
+            self.spin_skips += 1
+            return False
+        # A service-heavy pair should not throttle unrelated CPU jobs. In
+        # a graphics workload, sample two long-running contexts even during
+        # backoff. Every serial turn refreshes the estimate in either direction.
+        busy = mapped and (t.parallel_blocks >= 4096 or probe)
+        if not busy and self.tiny_groups >= 3 and self.cooldown:
             self.cooldown -= 1
             self.avoided_groups += 1
             return False
+        entry = pc
         pc = self._start(scheduler, t, pc, stop)
         if pc is None:
             self.skips['gate'] += 1
             return False
-        if self.cooldown:
+        if self.cooldown and not busy:
             self.skips['cooldown'] += 1
             self.cooldown -= 1
             return False
         group = [(t, pc)]
-        for nxt in islice(scheduler.ready, self.workers - 1):
-            if nxt is scheduler.main and not self.shared:
+        # Shared memory commits once. A peer may execute early without
+        # moving its queue entry. Its exit or service is processed in turn.
+        # Isolated snapshots must continue to commit a strict FIFO prefix.
+        width = max(8, self.workers - 1) if shared else self.workers - 1
+        reason = 'peerBusy'
+        skipped = False
+        for nxt in islice(scheduler.ready, width):
+            if nxt is scheduler.main and not shared:
                 reason = 'peerMain'
                 break
             if nxt.wait or nxt.exited or nxt.jit_write or nxt.finishing or nxt.suspensions or nxt.parallel_done:
                 reason = 'peerBusy'
-                break
-            if nxt.resume_object:
+            elif nxt.resume_object:
                 reason = 'peerResume'
-                break
-            start = self._start(scheduler, nxt, nxt.pc, stop)
-            if start is None:
+            elif mapped and not (probe and nxt.parallel_spin) and self._short_start(nxt.pc):
+                reason = 'peerBusy'
+            elif mapped and not probe and (nxt.parallel_spin or self.cooldown and nxt.parallel_blocks < 4096):
+                reason = 'cooldown' if self.cooldown else 'peerBusy'
+            elif (start := self._start(scheduler, nxt, nxt.pc, stop)) is None:
                 reason = 'peerGate'
+            else:
+                group.append((nxt, start))
+                if len(group) == self.workers:
+                    break
+                continue
+            if not shared:
                 break
-            group.append((nxt, start))
+            skipped = True
         if len(group) < 2:
+            if self.cooldown:
+                self.cooldown -= 1
             self.skips[reason] += 1
             self.busy_peers += 1
             return False
@@ -397,8 +467,11 @@ class Parallel:
             if rows is not None:
                 self.rounds += 1
                 self.committed += len(rows)
+                self.bypasses += int(skipped and group[1][0] is not scheduler.ready[0])
                 self._record(rows)
                 for (thread, _), result in zip(group, rows, strict=True):
+                    if self.shared.mappings:
+                        self._sample_start(entry if thread is t else thread.pc, result)
                     if thread is t:
                         uc.context_restore(result.context)
                     else:
@@ -409,6 +482,8 @@ class Parallel:
                     # A predicate miss may return to the same allowlisted
                     # import while another lane keeps the group busy. Run it
                     # once on the parent before selecting this thread again.
+                    thread.parallel_blocks = result.blocks
+                    thread.parallel_spin = bool(result.yields and result.blocks < 256)
                     if result.imports.trapped:
                         thread.parallel_service = result.pc
                     self.import_calls += result.imports.publish(scheduler.vm)
@@ -422,11 +497,12 @@ class Parallel:
                     self.tiny_groups = min(6, self.tiny_groups+1)
                     self.cooldown = 1 << self.tiny_groups
                 else:
-                    self.tiny_groups = 0
+                    self.tiny_groups = self.cooldown = 0
                     if sum(row.blocks for row in rows) < 4096 and not any(row.yields for row in rows):
                         self.cooldown = min(4, len(rows))
                 return True
-            if any(thread is scheduler.main for thread, _ in group[1:]):
+            # A non-prefix group is never eligible for speculative replay.
+            if skipped or any(thread is scheduler.main for thread, _ in group[1:]):
                 return False
         snap = Snapshot(scheduler.vm)
         futures = []

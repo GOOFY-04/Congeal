@@ -649,6 +649,101 @@ class SharedTests(unittest.TestCase):
         self.assertTrue(all(not worker.entries[i].kind for i in spec.clocks))
         self.assertEqual(worker.calls(), 0)
 
+    def test_ready_peer_after_service_keeps_fifo_and_commits_once(self):
+        # First peer must enter the host. A later independent ADD/STR can
+        # overlap the caller, without dequeuing the service or repeating it.
+        vm = workers(2, INC, 8, same=False)
+        s = vm.scheduler
+        self.addCleanup(s.parallel.close)
+        first, last = s.ready
+        first.pc = vm.stubs['_probe']
+        vm.uc.reg_write(X0, DATA)
+        self.assertTrue(s.parallel.step(s, CODE+512, RETURN, 100_000))
+        self.assertEqual(list(s.ready), [first, last])
+        self.assertFalse(first.parallel_done)
+        self.assertTrue(last.parallel_done)
+        self.assertEqual(last.pc, RETURN)
+        self.assertEqual(s.parallel.report()['selectedPastHead'], 1)
+        self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA+4096, 8))[0], 10)
+        self.assertFalse(s.parallel.step(s, CODE+512, RETURN, 100_000))
+        self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA+4096, 8))[0], 10)
+        self.assertEqual(s.parallel.report()['committedSlices'], 2)
+
+    def test_shared_nonprefix_never_falls_back_to_speculation(self):
+        vm = workers(2, INC, 2, same=False)
+        s = vm.scheduler
+        self.addCleanup(s.parallel.close)
+        first, last = s.ready
+        first.suspensions = 1
+        s.parallel.shared.disabled = True
+        vm.uc.reg_write(X0, DATA)
+        self.assertFalse(s.parallel.step(s, CODE+512, RETURN, 100_000))
+        self.assertEqual(s.parallel.report()['sharedFallbacks'], 1)
+        self.assertEqual(s.parallel.report()['rounds'], 0)
+        self.assertFalse(last.parallel_done)
+        self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA+4096, 8))[0], 3)
+
+    def test_long_overlap_ignores_short_slices_hint_exits_and_touching_intervals(self):
+        vm = workers(2, INC, 3, same=False)
+        p = vm.scheduler.parallel
+        self.addCleanup(p.close)
+
+        def interval(start, end, blocks=4096, hints=0):
+            return SimpleNamespace(start=start, end=end, cpu_ns=0, blocks=blocks, yields=hints)
+
+        p._record([interval(0, 100), interval(100, 200), interval(1, 150, 8), interval(40, 80, hints=1)])
+        self.assertEqual((p.busy_ns, p.busy_rounds, p.overlap_ns, p.max_overlap), (0, 0, 149, 3))
+        p._record([interval(0, 100), interval(50, 120), interval(60, 90)])
+        self.assertEqual((p.busy_ns, p.busy_rounds, p.overlap_ns), (50, 1, 199))
+
+    def test_short_service_prediction_is_bounded_and_local(self):
+        vm = workers(2, INC, 3, same=False)
+        s = vm.scheduler
+        p = s.parallel
+        self.addCleanup(p.close)
+        row = SimpleNamespace(blocks=3, imports=SimpleNamespace(trapped=True), fault=None)
+        p._sample_start(CODE+512, row)
+        self.assertTrue(p._short_start(CODE+512))
+        self.assertFalse(p._short_start(CODE+516))
+        p.runnable += 128
+        self.assertFalse(p._short_start(CODE+512))
+        p._sample_start(CODE+512, row)
+        row.blocks = 8192
+        p._sample_start(CODE+512, row)
+        self.assertFalse(p._short_start(CODE+512))
+
+    def test_spinners_run_together_only_when_others_can_progress(self):
+        vm = workers(2, INC, 3, same=False)
+        s = vm.scheduler
+        p = s.parallel
+        self.addCleanup(p.close)
+        p.shared.mappings = ((0, 0, 0),)
+        s.main.parallel_spin = s.ready[-1].parallel_spin = True
+        vm.uc.reg_write(X0, DATA)
+        self.assertFalse(p.step(s, CODE+512, RETURN, 100_000))
+        self.assertEqual(p.report()['skippedSpinSlices'], 1)
+        # With no third runnable guest the peers can satisfy each other.
+        s.ready.popleft()
+        self.assertTrue(p.step(s, CODE+512, RETURN, 100_000))
+        self.assertTrue(s.ready[0].parallel_done)
+        self.assertEqual(p.report()['committedSlices'], 2)
+
+    def test_long_pair_can_pass_service_backoff(self):
+        vm = workers(2, INC, 3, same=False)
+        s = vm.scheduler
+        p = s.parallel
+        self.addCleanup(p.close)
+        p.tiny_groups, p.cooldown = 4, 16
+        p.shared.mappings = ((0, 0, 0),)
+        s.main.parallel_blocks = s.ready[1].parallel_blocks = 8192
+        s.ready[0].parallel_blocks = 32
+        vm.uc.reg_write(X0, DATA)
+        self.assertTrue(p.step(s, CODE+512, RETURN, 100_000))
+        self.assertEqual(p.report()['selectedPastHead'], 1)
+        self.assertTrue(s.ready[1].parallel_done)
+        self.assertFalse(s.ready[0].parallel_done)
+        self.assertLess(s.main.parallel_blocks, 4096)
+
     def test_shared_private_pool_journals(self):
         from guest_arena import pool_fixture, pools
         for native in (False, True):

@@ -116,6 +116,10 @@ def verify(opts, report):
             'nativeRounds', 'sharedSlices', 'sparseTouches', 'mappedHeapRounds', 'peakHeapMappings',
             'reusedBufferTables', 'sharedFallbacks', 'replayedSlices', 'maxConcurrentEngines',
             'overlapSeconds', 'wallSeconds')}
+        for key in ('largeOverlapSeconds', 'largeOverlapRounds', 'committedPoolImports', 'sharedBlocks',
+                    'skippedSpinSlices', 'skippedShortStarts', 'selectedPastHead', 'nativeTraps'):
+            if key in s:  # Also accept archived reports from older engines.
+                summary['parallel'][key] = s[key]
     else:
         check('parallel' not in p, 'expected the cooperative guest scheduler')
     print(json.dumps(summary, sort_keys=True))

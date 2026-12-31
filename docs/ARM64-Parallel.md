@@ -360,6 +360,27 @@ including attempts that did not result in committed parallel work.
 `committedScalarImports` excludes every discarded call, including a later
 thread reading a page changed by a preceding thread in the same group.
 
+### Choosing runnable shared peers
+
+The shared scheduler can look past a pending host call, suspended peer or
+already committed slice. It inspects up to eight queued peers for small
+pools. The original queue still determines when to process a stop, service
+or exit. A group that skipped a peer cannot fall back to speculative replay.
+Isolated workers still require a consecutive queue prefix.
+
+With live Metal mappings, a service return in fewer than 512 blocks can
+defer that starting PC for 128 scheduling opportunities. The table holds
+at most 256 entries. Two previously long slices can pass a group cooldown.
+A short YIELD loop gets its ordinary turn when other producers are queued.
+When all runnable threads fit in the pool they can wake each other directly.
+These choices only affect which engine takes the next turn.
+
+`selectedPastHead` counts committed groups that passed the first queued peer.
+`largeOverlapSeconds` measures intervals when at least two committed slices
+each visited 4,096 or more translated blocks and neither exited on YIELD.
+`largeOverlapRounds` counts groups with any such interval. Both measures
+can include spinning or OS preemption. They cannot establish CPU utilization.
+
 ## Spin waits and thread lifetime
 
 On the original engine the optional YIELD hook counts hints within a slice

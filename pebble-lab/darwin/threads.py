@@ -67,6 +67,8 @@ class Thread:
     jit_write: bool = False
     parallel_done: bool = False
     parallel_service: int = 0
+    parallel_blocks: int = -1
+    parallel_spin: bool = False
     suspensions: int = 0
     policy_hints: dict = field(default_factory=dict)
     signal_mask: int = 0
@@ -956,7 +958,7 @@ class Threads:
                 gate = getattr(self.vm, 'native_gate', None)
                 budget = min(remaining, duration)
                 if t.parallel_done:
-                    # Its slice has already committed in FIFO order. Process
+                    # Its shared or speculative slice already committed. Process
                     # the normal exit, cleanup or preemption below exactly once.
                     t.parallel_done = False
                 elif not self.parallel or not self.parallel.step(self, pc, stop, budget):
@@ -964,8 +966,15 @@ class Threads:
                     if gate:
                         gate.begin_slice()
                     try:
+                        track = self.parallel and self.parallel.shared
+                        if track:
+                            before = self.clock.blocks
                         self.clock.run(uc, pc, stop, budget, hints=bool(self.ready))
-                        self.hint_yields = self.clock.yields
+                        hints = self.clock.yields
+                        if track:
+                            t.parallel_blocks = self.clock.blocks - before
+                            t.parallel_spin = hints != self.hint_yields and t.parallel_blocks < 256
+                        self.hint_yields = hints
                     finally:
                         if gate:
                             gate.collect()
