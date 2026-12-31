@@ -325,6 +325,10 @@ class SharedWorkers:
                     mappedRounds=self.buffer_rounds, mappedSlices=self.buffer_slices,
                     peakSharedMappings=self.buffer_peak, nativeRounds=self.pool.rounds if self.pool else 0,
                     nativeTraps=self.pool.traps if self.pool else 0,
+                    parallelRefreshes=self.pool.refreshes if self.pool else 0,
+                    parallelRefreshViews=self.pool.refresh_views if self.pool else 0,
+                    refreshNanoseconds=self.pool.refresh_ns if self.pool else 0,
+                    refreshOverlapNanoseconds=self.pool.refresh_overlap_ns if self.pool else 0,
                     nativeWorkerPreferences=self.pool.placed if self.pool else 0,
                     privateWorkerCPUNanoseconds=self.pool.worker_times() if self.pool else [],
                     workerTextRegions=self.linked_text.copy(),
@@ -360,6 +364,12 @@ class SharedWorkers:
                     intersecting(vm.uc, base, base+size) != [(base, base+size-1, 5)]):
                 return False
         return key
+
+    def _refresh(self, generation, buffers, count):
+        limit = min(count, len(self.views))
+        if self.pool and self.pool.refresh_api and limit - self.fresh >= 2:
+            return self.pool.refresh(self.views, self.fresh, limit, generation, buffers)
+        return all(view.sync(generation, buffers) for view in self.views[self.fresh:limit])
 
     def prepare(self, vm, spec, count):
         self.last_rejection = None
@@ -440,8 +450,7 @@ class SharedWorkers:
             # Every submission uses a prefix of the pool. The engine also
             # rejects stale views at emu_start. Refresh a parked lane only
             # when it re-enters the prefix, even on an unchanged generation.
-            if not self.views or not all(view.sync(generation, buffers)
-                                         for view in self.views[self.fresh:count]):
+            if not self.views or not self._refresh(generation, buffers, count):
                 self.clear()
                 self.rebuilds += 1
             elif self.generation != generation:

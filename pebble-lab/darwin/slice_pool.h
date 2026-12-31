@@ -32,9 +32,22 @@ typedef struct {
 
 enum { LANE_CAP = 8 };
 typedef struct {
+    int (*refresh)(void *, void *, uint64_t, uint64_t, const uint64_t *, unsigned);
+    void *parent;
+    uint64_t generation, gate;
+    const uint64_t *buffers;
+    unsigned rows;
+    void *engines[LANE_CAP];
+    int passed[LANE_CAP];
+    int64_t begin[LANE_CAP], end[LANE_CAP];
+} Refresh;
+
+typedef struct {
     LaneAPI api;
     HANDLE thread, ready, done;
     Lane *job;
+    Refresh *refresh;
+    unsigned index;
 } LaneThread;
 
 typedef struct {
@@ -96,15 +109,27 @@ static void run_lane(const LaneAPI *api, Lane *lane) {
     lane->status = rc;
 }
 
+static void refresh_view(Refresh *job, unsigned i) {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    job->begin[i] = now.QuadPart;
+    job->passed[i] = job->refresh(job->engines[i], job->parent, job->generation,
+                                  job->gate, job->buffers, job->rows);
+    QueryPerformanceCounter(&now);
+    job->end[i] = now.QuadPart;
+}
+
 static unsigned __stdcall lane_main(void *arg) {
     LaneThread *slot = arg;
     for (;;) {
         if (WaitForSingleObject(slot->ready, INFINITE) != WAIT_OBJECT_0)
             return 1;
-        Lane *job = slot->job;
-        if (!job)
+        if (slot->refresh)
+            refresh_view(slot->refresh, slot->index);
+        else if (slot->job)
+            run_lane(&slot->api, slot->job);
+        else
             return 0;
-        run_lane(&slot->api, job);
         if (!SetEvent(slot->done))
             return 1;
     }
@@ -149,6 +174,7 @@ __declspec(dllexport) LanePool *congeal_lanes_open(unsigned count, const LaneAPI
     for (unsigned i = 1; i < count; i++) {
         LaneThread *slot = &pool->slots[i];
         slot->api = *api;
+        slot->index = i;
         slot->ready = CreateEventW(NULL, FALSE, FALSE, NULL);
         slot->done = CreateEventW(NULL, FALSE, FALSE, NULL);
         if (slot->ready && slot->done)
@@ -195,6 +221,57 @@ static void before_external(void *opaque) {
     QueryPerformanceCounter(&stamp);
     *access->first = stamp.QuadPart;
     WaitForSingleObject(access->fence->event, INFINITE);
+}
+
+static int join_lanes(LanePool *pool, unsigned first, unsigned next) {
+    int ok = 1;
+    for (unsigned i = first; i < next; i++) {
+        LaneThread *slot = &pool->slots[i];
+        HANDLE events[2] = { slot->done, slot->thread };
+        DWORD state = WaitForMultipleObjects(2, events, FALSE, INFINITE);
+        if (state != WAIT_OBJECT_0) {
+            if (state != WAIT_OBJECT_0 + 1)
+                WaitForSingleObject(slot->done, INFINITE);
+            ok = 0;
+        }
+        slot->job = NULL;
+        slot->refresh = NULL;
+    }
+    return ok;
+}
+
+// Refresh only already registered private engines. No emulation and no
+// host callbacks until every view has joined, including after a rejection.
+__declspec(dllexport) int congeal_lanes_refresh(LanePool *pool, Refresh *r,
+                                                unsigned first, unsigned limit, size_t size) {
+    if (!pool || !r || sizeof(*r) != size || !r->refresh || !r->parent ||
+        !r->generation || !r->gate || limit > pool->count || first >= limit ||
+        (r->rows && !r->buffers))
+        return 0;
+    for (unsigned i = first; i < limit; ++i) {
+        if (!r->engines[i] || r->engines[i] == r->parent)
+            return 0;
+        for (unsigned j = first; j < i; ++j)
+            if (r->engines[j] == r->engines[i])
+                return 0;
+    }
+    unsigned start = first ? first : 1, next;
+    for (next = start; next < limit; ++next) {
+        LaneThread *slot = &pool->slots[next];
+        slot->refresh = r;
+        if (!SetEvent(slot->ready)) {
+            slot->refresh = NULL;
+            break;
+        }
+    }
+    if (!first && next == limit)
+        refresh_view(r, 0);
+    if (!join_lanes(pool, start, next) || next != limit)
+        return -1;
+    for (unsigned i = first; i < limit; ++i)
+        if (!r->passed[i])
+            return 0;
+    return 1;
 }
 
 static int run_group(LanePool *pool, Lane *lanes, unsigned count, CommandWait *wait) {
@@ -260,17 +337,8 @@ static int run_group(LanePool *pool, Lane *lanes, unsigned count, CommandWait *w
     } else if (ok) {
         run_lane(&pool->slots[0].api, &lanes[0]);
     }
-    for (unsigned i = 1; i < next; i++) {
-        LaneThread *slot = &pool->slots[i];
-        HANDLE events[2] = { slot->done, slot->thread };
-        DWORD state = WaitForMultipleObjects(2, events, FALSE, INFINITE);
-        if (state != WAIT_OBJECT_0) {
-            if (state != WAIT_OBJECT_0 + 1)
-                WaitForSingleObject(slot->done, INFINITE);
-            ok = 0;
-        }
-        slot->job = NULL;
-    }
+    if (!join_lanes(pool, 1, next))
+        ok = 0;
     if (wait) {
         for (unsigned i = 0; i < count; i++) {
             lanes[i].clock->joined = NULL;

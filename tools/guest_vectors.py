@@ -1478,11 +1478,13 @@ int congeal_sync_v2(uc_engine *dst, uc_engine *src, uint64_t generation,
         (dst->congeal_parent && (dst->congeal_parent != src ||
          dst->congeal_parent_text_generation != src->congeal_text_generation)))
         return 0;
-    MemoryRegion *stubs = src->memory_mapping(src, gate);
+    // No address-space translations on the parent. Even a lookup can
+    // modify the dispatch MRU entry. Its sorted map and all RAM owners
+    // stay frozen until the last private refresh has joined.
+    MemoryRegion *stubs = NULL;
     MemoryRegion *private_stubs = dst->memory_mapping(dst, gate);
-    if (!stubs || !private_stubs || stubs->addr != gate || stubs->end - gate != 65536 ||
-        stubs->perms != (UC_PROT_READ | UC_PROT_EXEC) || private_stubs->addr != gate ||
-        private_stubs->end != stubs->end || private_stubs->perms != stubs->perms)
+    if (!private_stubs || private_stubs->addr != gate || private_stubs->end - gate != 65536 ||
+        private_stubs->perms != (UC_PROT_READ | UC_PROT_EXEC))
         return 0;
     unsigned mapped = 0, used = 0;
     for (unsigned i = 0; i < src->mapped_block_count; ++i) {
@@ -1493,9 +1495,12 @@ int congeal_sync_v2(uc_engine *dst, uc_engine *src, uint64_t generation,
             continue;
         if (!congeal_owned_region(src, mr, buffers, n, &used))
             return 0;
+        if (mr->addr == gate)
+            stubs = mr;
         ++mapped;
     }
-    if (used != n)
+    if (used != n || !stubs || stubs->end != private_stubs->end ||
+        stubs->perms != private_stubs->perms)
         return 0;
     /* Both arrays are sorted by guest address. Unmap in descending
      * order so removing a row cannot shift any unvisited row. A guard
@@ -1544,6 +1549,18 @@ int congeal_sync_v2(uc_engine *dst, uc_engine *src, uint64_t generation,
     dst->congeal_external_hi = n ? buffers[3*n-3] + buffers[3*n-2] : 0;
     dst->congeal_expected = generation;
     return dst->mapped_block_count == mapped;
+}
+
+/* Only this entry point promises read-only access to a parked parent.
+ * Older engines may mutate a parent dispatch cache in congeal_sync_v2.
+ * Never parallelize first registration or a foreign worker. */
+UNICORN_EXPORT
+int congeal_refresh_v1(uc_engine *dst, uc_engine *src, uint64_t generation,
+                        uint64_t gate, const uint64_t *buffers, unsigned n)
+{
+    if (!dst || !src || dst->congeal_parent != src || dst->congeal_before_external)
+        return 0;
+    return congeal_sync_v2(dst, src, generation, gate, buffers, n);
 }
 
 /* Install a one-shot barrier on a parked worker only. The scheduler owns

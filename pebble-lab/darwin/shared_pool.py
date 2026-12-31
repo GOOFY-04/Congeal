@@ -39,6 +39,12 @@ class Lane(ct.Structure):
                 ('cpu_ns', Q), ('status', I)]
 
 
+class Refresh(ct.Structure):
+    _fields_ = [('refresh', P), ('parent', P), ('generation', Q), ('gate', Q),
+                ('buffers', ct.POINTER(Q)), ('rows', U), ('engines', P*8),
+                ('passed', I*8), ('begin', Q*8), ('end', Q*8)]
+
+
 class CommandWait(ct.Structure):
     _fields_ = [('wait', P), ('command', P), ('guard', P), ('begin', ct.c_int64),
                 ('end', ct.c_int64), ('first_access', ct.c_int64*8), ('called', I), ('success', I)]
@@ -51,6 +57,8 @@ class NativePool:
         self.handle = None
         self.rounds = self.traps = 0
         self.guarded = getattr(uclib, 'congeal_wait_guard_v1', None)
+        self.refresh_api = getattr(uclib, 'congeal_refresh_v1', None)
+        self.refreshes = self.refresh_views = self.refresh_ns = self.refresh_overlap_ns = 0
         self.lanes = (Lane*count)()
         self.dll = lib = ct.CDLL(str(build()))
         lib.congeal_lanes_open.restype = P
@@ -60,6 +68,8 @@ class NativePool:
         lib.congeal_lanes_run.argtypes = [P, ct.POINTER(Lane), U]
         lib.congeal_lanes_wait.restype = I
         lib.congeal_lanes_wait.argtypes = [P, ct.POINTER(Lane), U, ct.POINTER(CommandWait), ct.c_size_t]
+        lib.congeal_lanes_refresh.restype = I
+        lib.congeal_lanes_refresh.argtypes = [P, ct.POINTER(Refresh), U, U, ct.c_size_t]
         lib.congeal_lanes_close.restype = None
         lib.congeal_lanes_close.argtypes = [P]
         require(Cookie.gate.offset == ct.sizeof(Trap), 'unexpected shared worker cookie alignment')
@@ -81,6 +91,36 @@ class NativePool:
                     handle = thread(self.handle, index)
                     if handle and place_worker(plan, handle):
                         self.placed += 1
+
+    def refresh(self, views, first, limit, generation, buffers):
+        # Only the new API is read-only on the parent. Earlier versions
+        # cache a translation during lookup and must stay serial.
+        parent = views[first].parent
+        job = Refresh(ct.cast(self.refresh_api, P), parent._uch, generation, GATE,
+                      buffers, len(buffers)//3 if buffers is not None else 0)
+        for i in range(first, limit):
+            require(views[i].parent is parent, 'mismatched shared parents')
+            job.engines[i] = views[i].uc._uch
+        ok = self.dll.congeal_lanes_refresh(self.handle, ct.byref(job), first, limit, ct.sizeof(job))
+        require(ok >= 0, 'failed to join worker view refresh')
+        if not ok:
+            return False
+        self.refreshes += 1
+        self.refresh_views += limit - first
+        # Report overlapping refreshes separately from guest execution.
+        active = last = overlap = 0
+        events = []
+        for i in range(first, limit):
+            views[i].generation = generation
+            events.extend(((job.begin[i], 1), (job.end[i], -1)))
+        for stamp, delta in sorted(events):
+            if active >= 2:
+                overlap += stamp - last
+            active += delta
+            last = stamp
+        self.refresh_ns += (max(job.end[first:limit])-min(job.begin[first:limit])) * 10**9 // self.hz
+        self.refresh_overlap_ns += overlap * 10**9 // self.hz
+        return True
 
     def worker_times(self):
         # Lane zero runs on the reporting thread. Sum the other threads'

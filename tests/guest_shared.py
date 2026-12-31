@@ -1872,6 +1872,9 @@ class SharedTests(unittest.TestCase):
             self.assertTrue(shared.prepare(vm, spec, 2))
         self.assertEqual(shared.fresh, 2)
         self.assertEqual(shared.report()['deferredViewSyncs'], 4)
+        if hasattr(uclib, 'congeal_refresh_v1'):
+            self.assertEqual(shared.report()['parallelRefreshViews'], 4)
+            self.assertEqual(shared.report()['parallelRefreshes'], 2)
         self.assertEqual([v.generation for v in shared.views], [shared.generation]*2 + [old]*2)
         # The engine itself refuses entry, even if given an unrelated PC.
         with self.assertRaises(u.UcError):
@@ -1885,6 +1888,37 @@ class SharedTests(unittest.TestCase):
             self.assertEqual(view.generation, shared.generation)
             self.assertEqual(view.uc.mem_read(address, 1), bytes([4]))
         self.assertEqual(shared.rebuilds, 1)
+
+    @unittest.skipUnless(hasattr(uclib, 'congeal_refresh_v1'), 'requires read-only parent refresh')
+    def test_native_mapping_group_rejects_mismatched_storage_before_publication(self):
+        vm = workers(4, INC, 5)
+        p = vm.scheduler.parallel
+        self.addCleanup(p.close)
+        shared, spec = p.shared, p._imports(vm)
+        self.assertTrue(shared.prepare(vm, spec, 4))
+        old = shared.generation
+        address = 0x91000
+        memory = (ct.c_ubyte*4112)()
+        ptr = (ct.addressof(memory)+15) & -16
+        vm.uc.mem_map_ptr(address, 4096, 3, ptr)
+        generation = uclib.congeal_generation_v1(vm.uc._uch)
+        wrong = (ct.c_uint64*3)(address, 4096, ptr + 16)
+        self.assertFalse(shared.pool.refresh(shared.views, 0, 4, generation, wrong))
+        self.assertTrue(all(view.generation == old for view in shared.views))
+        for view in shared.views:
+            with self.assertRaises(u.UcError):
+                view.uc.emu_start(CODE+64, CODE+68)
+        # Recovery and two parked lanes joining the refreshed pair. A failed
+        # group must leave no events or borrowed pointers on the pool.
+        vm.metal_abi = SimpleNamespace(buffers={2: dict(address=address, size=4096,
+            handle=1, _worker_storage=(1, None), _worker_mapping=(address, 4096, ptr))})
+        vm.uc.mem_write(address, b'current')
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        self.assertTrue(shared.prepare(vm, spec, 4))
+        for view in shared.views:
+            self.assertEqual(view.uc.mem_read(address, 7), b'current')
+        self.assertEqual(shared.report()['parallelRefreshViews'], 4)
+        self.assertEqual(shared.report()['sharedRounds'], 0)
 
     def test_interleaved_mapping_refresh(self):
         # Change the first, middle and last ranges at once. The middle

@@ -187,6 +187,14 @@ A GPU command still runs on the parent. A change of backing retires the
 old view before any worker can execute. Older engines without
 `congeal_sync_v2` keep the previous restrictions.
 
+When two or more resident views need a refresh, the native pool can update
+them in parallel. This requires `congeal_refresh_v1`, whose parent-side
+lookups only read the frozen mapping table. Older engines and first-time
+registrations refresh serially. All views must join before the new generation
+is published or a rejected group is discarded. `parallelRefreshViews` and
+`refreshOverlapNanoseconds` measure this work separately from ARM64 execution.
+The lifetime CPU times of private Windows threads include both activities.
+
 Dispatch data roots hold ordinary guest allocations. A group may use them
 only while every loan matches the Dispatch owner's table and fits both the
 original allocation and its live backing. The parent remains parked until
