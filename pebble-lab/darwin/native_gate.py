@@ -236,6 +236,7 @@ class NativeResource:
         if i == 1:
             if self.slot is not None:
                 self.slot.texture_buffer = self.slot.texture_parent = self.slot.storage_info = 0
+                self.slot.binding_epoch = self.slot.device = self.slot.length = 0
             self.data = value
             return
         require(i == 2, 'unexpected Metal object mutation')
@@ -615,6 +616,11 @@ class NativeGate:
             return
         obj.slot.texture_buffer = buffer | 1
         obj.slot.texture_parent = parent
+        # MetalABI has both the native handle and a strong device reference.
+        # Do not make a worker stop on the first binding of each new image.
+        device = obj.data.get('device')
+        if type(device) is int and 0 < device < 1 << 64:
+            obj.slot.device = device
         pixel, width, height = (obj.data.get(k) for k in RESOURCE_METHODS[9:])
         if all(type(n) is int and 0 < n < 1 << 20 for n in (pixel, width, height)):
             obj.slot.storage_info = pixel | width << 20 | height << 40
@@ -637,6 +643,12 @@ class NativeGate:
                 length = obj.data.get('length')
                 if type(length) is int and 0 < length < 1 << 64:
                     obj.slot.guest_length = length
+                    device = obj.data.get('device')
+                    if type(device) is int and 0 < device < 1 << 64:
+                        # Only a checked constructor calls publish_storage.
+                        # Never substitute the page-rounded allocation size.
+                        obj.slot.length = length
+                        obj.slot.device = device
 
     def _builtin_methods(self, kind, names):
         registry = self.vm.objc

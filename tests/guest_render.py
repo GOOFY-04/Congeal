@@ -1156,6 +1156,20 @@ class RenderBindings(unittest.TestCase):
             self.assertIs(vm.encoder.borrowed[COMMAND][ptr], vm.objects[ptr])
             self.assertEqual(vm.objects[ptr][2], 1)
 
+    def test_mixed_nil_render_unbinds_do_not_leave_stale_slots(self):
+        vm, state = stage_fixture()
+        ref, control = stage_fixture(False)
+        unbinds = ((VBUF, 0, 37, 1), (FBUF, 0, 19, 3), (VTEX, 0, 4), (FSAMP, 0, 1))
+        for host in (vm, ref):
+            invoke(host, RENDER_BINDS + unbinds)
+        before = vm.native_gate.render_bindings
+        for host in (vm, ref):
+            invoke(host, (RENDER_BINDS[0], *unbinds))
+        self.assertEqual(vm.native_gate.render_bindings - before, len(unbinds))
+        self.assertEqual(snapshot(vm, state), snapshot(ref, control))
+        for field in ('buffers', 'textures', 'samplers'):
+            self.assertEqual(state[field], control[field])
+
     def test_offsets_forget_replaced_slots(self):
         for replacement in ((VBUF, 0, 0, 1), (380, GRID, 24, 1),
                             (383, 0x1880, 0x1898, 0, 3)):

@@ -488,8 +488,8 @@ static const Owner *held(Gate *gate, uint64_t token, unsigned kind)
     return s->binding_epoch == gate->bindings->epoch ? s : NULL;
 }
 
-// A previous command may have validated the same immutable resource. Learn
-// only on a checked send, never from a token or descriptor supplied by a guest.
+// The constructor or a previous command validated this immutable resource.
+// Never learn from a token or descriptor supplied by a guest.
 // A new hold is pending until the next synchronous flush. An observable
 // reference-count read or a potentially final release always flushes it.
 static const Owner *known(Gate *gate, uint64_t token, unsigned kind)
@@ -763,7 +763,7 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     case OBJECT_BUFFER:
     case MESH_BUFFER:
         buf = binding = known(gate, a, BUFFER);
-        if (!buf || c >= SLOTS || b >= buf->length)
+        if (c >= SLOTS || (a && (!buf || b >= buf->length)))
             return 0;
         if (op == VERTEX_BUFFER || op == FRAGMENT_BUFFER)
             run->buffers[(op == FRAGMENT_BUFFER ? SLOTS : 0) + c] = a;
@@ -778,7 +778,7 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     case MESH_SAMPLER: {
         unsigned kind = (op <= FRAGMENT_TEXTURE || op == OBJECT_TEXTURE || op == MESH_TEXTURE)
                             ? TEXTURE : SAMPLER;
-        if (b >= (kind == TEXTURE ? 128 : 16) || !(binding = known(gate, a, kind)))
+        if (b >= (kind == TEXTURE ? 128 : 16) || (a && !(binding = known(gate, a, kind))))
             return 0;
         break;
     }

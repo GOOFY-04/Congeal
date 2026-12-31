@@ -741,6 +741,7 @@ class MetalABI:
             obj = self.vm.objects.get(ptr)
             if type(obj) is resource and obj.slot is not None:
                 obj.slot.storage_info = 0
+                obj.slot.device = obj.slot.length = obj.slot.binding_epoch = 0
                 if obj.kind == 'MTLBuffer':
                     obj.slot.guest_address = obj.slot.guest_length = 0
                 elif obj.kind == 'MTLTexture':

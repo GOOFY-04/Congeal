@@ -1436,6 +1436,7 @@ class SharedTests(unittest.TestCase):
         slot = vm.objects[buf].slot
         contents, length = (vm.objc.sel(name) for name in ('contents', 'length'))
         vm.objc._selector_names.update({contents: 'contents', length: 'length'})
+        self.assertEqual((slot.device, slot.length, slot.binding_epoch), (device, 77, 0))
         self.assertEqual(slot.guest_address, 0)
         addr = call(vm, 'objc_msgSend', buf, contents)
         self.assertNotEqual(addr, host)
@@ -1456,6 +1457,7 @@ class SharedTests(unittest.TestCase):
         self.assertEqual((maps, locations), ([13], [13]))
         vm.ref(buf, -1)
         self.assertEqual((slot.token, slot.guest_address, slot.guest_length), (0, 0, 0))
+        self.assertEqual((slot.device, slot.length, slot.binding_epoch), (0, 0, 0))
         with self.assertRaises(u.UcError):
             vm.uc.mem_read(addr, 1)
 
@@ -1738,7 +1740,13 @@ class SharedTests(unittest.TestCase):
         data = vm.alloc(848)
         vm.uc.mem_write(data, bytes(range(128))*6+b'Z'*80)
         contexts = []
-        for token in buffers:
+        # Reserve a third resource that neither encoder has seen. As in a
+        # real constructor the backing handle and logical size are live.
+        fresh = vm.objects[buffers[2]]
+        fresh.data['storageMode'] = 0
+        gate.publish_storage(buffers[2])
+        self.assertEqual((fresh.slot.device, fresh.slot.length, fresh.slot.binding_epoch), (1, 1024, 0))
+        for token in buffers[:2]:
             state = dict(device=1, pipeline=0, status=0, retainedReferences=0, data=[], records=[],
                          draws=[], buffers={}, textures={}, samplers={}, uniforms={})
             cmd = vm.obj(CMD, state)
@@ -1758,7 +1766,7 @@ class SharedTests(unittest.TestCase):
             code.append(0xd63f0200)  # blr x16
         code.append(0xd65f03c0)
         vm.uc.mem_write(CODE, struct.pack('<%dI' % len(code), *code))
-        (a, left, c1), (b, right, c2), _ = contexts
+        (a, left, c1), (b, right, c2) = contexts
         q.main.render_target = a
         vm.uc.reg_write_batch([(X0, a[0]), (X0+16, vm.stubs['_objc_msgSend']), (X0+17, 1024),
                                (X0+20, upload), (X0+21, data), (X0+22, 779), (X0+23, 2),
@@ -1788,6 +1796,8 @@ class SharedTests(unittest.TestCase):
         self.assertIsNone(gate.worker_render(q.main))
         right['encoder'] = 0
         self.assertIsNone(gate.worker_render(peer))
+        fresh[1] = dict(fresh.data, device=2)
+        self.assertEqual((fresh.slot.device, fresh.slot.length, fresh.slot.binding_epoch), (0, 0, 0))
 
     def test_command_descriptor_worker_reservation_and_final_release(self):
         from guest_arena import pool_fixture, call
