@@ -463,15 +463,23 @@ class SharedWorkers:
         bounds = getattr(scheduler.vm, 'stack_bounds_address', None)
         requests = []
         waiting = spec.waiting_conditions(scheduler)
+        byrefs = spec.byref_snapshot(scheduler.vm)
         for (thread, _), (ctx, pc, resume), view in zip(group, jobs, self.views):
             limits = (thread.stack, thread.stack+thread.size) if bounds else None
             dispatch = spec.worker(thread, scheduler, shared=True, waiting=waiting)
+            if byrefs is not None:
+                dispatch.state.byrefs = byrefs
             requests.append((view, ctx, pc, resume, dispatch, limits))
         self.group_end.value = int(len(group) < len(scheduler.ready)+1)
         if self.pool:
             outcomes = self.pool.run(requests, stop, micros, Outcome)
         else:
             outcomes = self._threaded(requests, stop, micros)
+        if byrefs is not None:
+            # The real wait queues and block table stayed frozen throughout.
+            cells = scheduler.vm.callbacks.byrefs
+            for i in range(byrefs[0]):
+                cells[byrefs[1+2*i]] = byrefs[2+2*i]
         # Only here is every engine stopped. A successful first touch
         # advances the mapping generation before the next group starts.
         sparse = getattr(scheduler.vm.extension, 'sparse', None)

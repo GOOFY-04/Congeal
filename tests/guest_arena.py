@@ -13,7 +13,7 @@ from runner import host_counters
 from runtime import Darwin, GATE, HEAP, u
 
 
-def fixture(native, *, size=64 << 20, limit=128 << 20, alloc_limit=64 << 20, before=False, pools=False, memory=False):
+def fixture(native, *, size=64 << 20, limit=128 << 20, alloc_limit=64 << 20, before=False, pools=False, memory=False, blocks=False):
     vm = Darwin.__new__(Darwin)
     vm.extension = system = GuestProcess('/', {}, run_child=None, pid=1, ppid=0, timed_slices=True)
     system.vm = vm
@@ -33,6 +33,10 @@ def fixture(native, *, size=64 << 20, limit=128 << 20, alloc_limit=64 << 20, bef
     vm.uc.mem_write(RETURN, struct.pack('<I', 0xD503201F))
     vm._argument_batch()
     extra = ('objc_msgSend', 'objc_autoreleasePoolPush', 'objc_autoreleasePoolPop') if pools else ()
+    if blocks:
+        from blocks_abi import Blocks
+        vm.callbacks = Blocks(vm)
+        extra += ('_Block_object_dispose',)
     if memory:
         extra += ('memcpy', 'memmove', 'memset', 'bzero')
     vm.stubs = vm._import_stubs((*system.unary_imports, 'calloc', 'realloc', *extra))

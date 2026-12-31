@@ -360,13 +360,27 @@ including attempts that did not result in committed parallel work.
 `committedScalarImports` excludes every discarded call, including a later
 thread reading a page changed by a preceding thread in the same group.
 
+### Block capture lifetimes
+
+Shared workers can dispose a non-final reference to a forwarded
+`__block` cell. They read the forwarding pointer through the checked
+guest memory API, then use an atomic compare-and-exchange against a
+bounded snapshot of at most 128 live cells. Every lane uses the same
+snapshot. Only the parent can allocate a cell, perform the final decrement
+or run a guest destructor. Unknown or unreadable cells return to the
+original service. The snapshot is published only after all lanes stop.
+`committedBlockDisposals` also includes byref helper flags 131 and 135,
+which need no ownership change.
+
 ### Returning from a service
 
 When two ready threads have each recently executed at least 4,096 blocks,
 a shared worker's unfinished import can get a short turn on the parent.
 The normal handler completes first. The scheduler then resumes the exact
 resulting PC, including a redirected callback, or honors a blocked wait.
-The same service is never retried after completion. `shortServiceTurns`
+The same service is never retried after completion. Predictions use the
+checked return target so independent callers of one stub do not share a
+short-slice prediction. `shortServiceTurns`
 counts this choice. Pending ARC, UI priority, short budgets, JIT writes
 and a group cooldown keep the ordinary parent quantum.
 

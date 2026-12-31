@@ -21,6 +21,7 @@ from native_gate import (Entry, Gate, DrawRun, MATH, LDEXP, SINCOS, THREAD_IDENT
 # Windows interlocked instructions while the scheduler is parked.
 WORKER_MUTEX, WORKER_RW, WORKER_UNFAIR = 16777216, 33554432, 1 << 31
 WORKER_NOTIFY = WORKER_MUTEX | WORKER_RW
+WORKER_DISPOSE = WORKER_OBJC | WORKER_RW
 
 
 class ScalarImports:
@@ -43,7 +44,8 @@ class ScalarImports:
         self.clock_calls = self.wall_calls = 0
         self.locks = set()
         self.notify = set()
-        self.notify_calls = 0
+        self.notify_calls = self.dispose_calls = 0
+        self.dispose = set()
         self.unfair = set()
         self.lock_calls = self.rw_calls = self.unfair_calls = 0
         self.nil_calls = self.pool_calls = self.heap_calls = 0
@@ -64,6 +66,15 @@ class ScalarImports:
                     table[index] = Entry(None, 0, WORKER_NOTIFY, 0)
                     self.entries[index] = name
                     self.notify.add(index)
+                elif name == '_Block_object_dispose' and self.allow_data and name not in parent.vm.extension.functions:
+                    from blocks_abi import Blocks
+                    from runtime import Darwin
+                    if (type(parent.vm.callbacks) is Blocks and parent.vm.frameworks
+                            and parent.vm.service == Darwin.service.__get__(parent.vm)):
+                        self.routes[index] = 2
+                        table[index] = Entry(None, 0, WORKER_DISPOSE, 0)
+                        self.entries[index] = name
+                        self.dispose.add(index)
                 continue
             if entry.kind == UNFAIR and self.allow_data and hasattr(uclib, 'congeal_import_lock_v1'):
                 self.routes[index] = 2
@@ -94,12 +105,25 @@ class ScalarImports:
                 self.routes[index] = parent._route(entry.kind)
                 table[index] = Entry(entry.function, 0, entry.kind, entry.reg)
                 self.entries[index] = parent.vm.imports[self.base+8*index][1:]
-        transfers = self.unfair | self.patterns | self.vectors | self.bulk
+        transfers = self.unfair | self.patterns | self.vectors | self.bulk | self.dispose
         self.shared_only = transfers | self.locks | self.clocks | self.notify
         self.writes = transfers | {i for i in self.clocks if table[i].kind in (WALL_TIME, TIME_SPEC)}
-        self.counted = self.clocks | self.patterns | self.bulk | self.notify
+        self.counted = self.clocks | self.patterns | self.bulk | self.notify | self.dispose
         self.prototype = bytes(table)
         self.cosine = parent.state.cosine
+
+    def byref_snapshot(self, vm):
+        if self.dispose:
+            # Only the parent can allocate a forwarding cell or perform
+            # final disposal. All lanes share the same temporary counts.
+            cells = vm.callbacks.byrefs
+            if cells and len(cells) <= 128:
+                words = [len(cells)]
+                for p, n in cells.items():
+                    if not (0 < p < 1 << 64 and 0 < n < 1 << 63):
+                        return
+                    words.extend((p, n))
+                return (Q*len(words))(*words)
 
     def waiting_conditions(self, scheduler):
         if self.notify:
@@ -279,6 +303,8 @@ class Dispatch:
             calls = self.entries[index].calls
             if calls:
                 vm.events[name] += calls
+                if index in self.spec.dispose:
+                    self.spec.dispose_calls += calls
                 if index in self.spec.notify:
                     self.spec.notify_calls += calls
                 if index in self.spec.bulk:

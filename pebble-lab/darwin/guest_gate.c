@@ -182,6 +182,7 @@ typedef struct {
     const HeapQueries *heap;
     uint64_t heap_hits;
     const uint64_t *waiting_conditions;
+    uint64_t *byrefs;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -190,7 +191,7 @@ _Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
-_Static_assert(sizeof(Gate) == 496 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 504 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
@@ -203,6 +204,7 @@ enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL
 #define WORKER_UNFAIR UINT32_C(0x80000000)
 #define BULK_MEMORY (RESIZE | ZEROED)
 #define WORKER_NOTIFY (WORKER_MUTEX | WORKER_RW)
+#define WORKER_DISPOSE (WORKER_OBJC | WORKER_RW)
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -1471,6 +1473,44 @@ static int bulk_memory(void *uc, Gate *gate, Entry *entry, uint64_t *x, Transfer
     return 1; // Darwin returns the original destination in x0.
 }
 
+// Blocks with __block captures use a forwarding cell, possibly still on
+// the stack. The parked scheduler owns all metadata and all final releases.
+// Atomic decrements cannot take a live count below one. A racing final
+// disposer stops before the SVC and runs on its own context after join.
+static int worker_dispose(void *uc, Gate *gate, Entry *entry, uint64_t *x, Transfer access)
+{
+    if (!gate->byrefs || gate->pending || gate->byrefs[0] > 128)
+        return 0;
+    unsigned kind = (uint8_t)x[1];
+    if (kind == 8) {
+        uint64_t cell;
+        if (!x[0] || (x[0] & 7) || x[0] > UINT64_MAX - 16 ||
+            !access(uc, x[0] + 8, &cell, 1, 0))
+            return 0;
+        unsigned i;
+        for (i = 0; i < gate->byrefs[0]; ++i)
+            if (gate->byrefs[1+2*i] == cell)
+                break;
+        if (i == gate->byrefs[0])
+            return 0;
+        volatile LONG64 *count = (volatile LONG64 *)(gate->byrefs + 2 + 2*i);
+        LONG64 n = InterlockedCompareExchange64(count, 0, 0);
+        for (;;) {
+            if (n <= 1)
+                return 0;
+            LONG64 seen = InterlockedCompareExchange64(count, n - 1, n);
+            if (seen == n)
+                break;
+            n = seen;
+        }
+    } else if (kind != 131 && kind != 135) {
+        return 0;
+    }
+    ++entry->calls;
+    x[0] = 0;
+    return 1;
+}
+
 // A second, optional predicate may use checked copies only. The engine
 // retains control of the address space and all ordinary memory hooks.
 __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, void *uc, Transfer access)
@@ -1496,6 +1536,8 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
     }
     if (entry->kind == WORKER_UNFAIR)
         return worker_unfair(uc, gate, entry, x, access);
+    if (entry->kind == WORKER_DISPOSE)
+        return worker_dispose(uc, gate, entry, x, access);
     if (entry->kind == BULK_MEMORY)
         return bulk_memory(uc, gate, entry, x, access);
     if (entry->kind == PATTERN16)

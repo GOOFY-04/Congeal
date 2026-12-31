@@ -733,6 +733,25 @@ class SharedTests(unittest.TestCase):
         p._record([interval(0, 100), interval(50, 120), interval(60, 90)])
         self.assertEqual((p.busy_ns, p.busy_rounds, p.overlap_ns), (50, 1, 199))
 
+    def test_short_return_prediction_distinguishes_callers_of_one_stub(self):
+        from unicorn.arm64_const import UC_ARM64_REG_LR as LR
+        vm = workers(2, INC, 3, same=False)
+        q = vm.scheduler
+        p = q.parallel
+        self.addCleanup(p.close)
+        p.shared.mappings = ((0, 0, 0),)
+        pc = vm.stubs['_probe'] + 4
+        p.short_starts[CODE+64] = 123
+        vm.uc.reg_write_batch([(X0, DATA), (LR, CODE+64)])
+        self.assertFalse(p.step(q, pc, RETURN, 100_000))
+        self.assertEqual(p.short_skips, 1)
+        # Same gate, independent code address. No service is replayed.
+        vm.code(1024, 0xd65f0300)  # RET x24, preserving the stub LR
+        vm.uc.reg_write_batch([(LR, CODE+1024), (X0+24, RETURN)])
+        self.assertTrue(p.step(q, pc, RETURN, 100_000))
+        self.assertEqual(vm.events['probe'], 0)
+        self.assertEqual(q.ready[0].pc, RETURN)
+
     def test_short_service_prediction_is_bounded_and_local(self):
         vm = workers(2, INC, 3, same=False)
         s = vm.scheduler
@@ -780,6 +799,48 @@ class SharedTests(unittest.TestCase):
         self.assertTrue(s.ready[1].parallel_done)
         self.assertFalse(s.ready[0].parallel_done)
         self.assertLess(s.main.parallel_blocks, 4096)
+
+    def test_concurrent_byref_disposal_keeps_one_final_guest_destructor(self):
+        from guest_arena import fixture
+        from swift_abi import SwiftABI
+        for native in (False, True):
+            vm = fixture(True, blocks=True)
+            vm.cg = SimpleNamespace(functions=set())
+            vm.abi = SimpleNamespace(get=SwiftABI.get.__get__(vm), put=SwiftABI.put.__get__(vm), functions=set())
+            q = vm.extension.threads
+            q.parallel = Parallel(2, shared=True, native=native)
+            self.addCleanup(q.parallel.close)
+            cell, source = vm.alloc(64), vm.alloc(24)
+            vm.callbacks.byrefs[cell] = 2
+            vm.abi.put(source+8, 'Q', cell)
+            vm.abi.put(cell+8, 'QI', cell, 0x3000000)
+            vm.abi.put(cell+32, 'Q', CODE+128)
+            entry = vm.stubs['__Block_object_dispose']
+            vm.uc.mem_write(CODE, struct.pack('<II', 0xd63f0260, 0xd65f0300))
+            # The destroy helper increments [x0+40] once and returns.
+            vm.uc.mem_write(CODE+128, struct.pack('<4I', 0xf9401401, 0x91000421, 0xf9001401, 0xd65f03c0))
+            vm.uc.reg_write_batch([(X0, source), (X0+1, 8), (X0+19, entry), (X0+24, RETURN)])
+            peer = q.start(CODE, cell)
+            peer.initial_args = (8,)
+            self.assertTrue(q.parallel.step(q, CODE, RETURN, 1_000_000))
+            self.assertEqual(vm.callbacks.byrefs[cell], 1)
+            self.assertEqual(q.parallel.report()['committedBlockDisposals'], 1)
+            self.assertEqual(vm.events['_Block_object_dispose'], 1)
+            self.assertEqual(vm.abi.get(cell+40), 0)
+            # Run the actual faulting SVC on the parent. No guest work is replayed.
+            self.assertEqual(sum(t.parallel_service == entry for t in (q.main, peer)), 1)
+            if peer.parallel_service:
+                q.main.context = vm.uc.context_save()
+                q.main.pc = RETURN
+                q.ready.popleft()
+                q.ready.append(q.main)
+                vm.uc.context_restore(peer.context)
+                q.current = peer
+                peer.parallel_done = False
+            q.run(entry, RETURN, 1_000_000)
+            self.assertFalse(vm.callbacks.byrefs)
+            self.assertEqual(vm.events['_Block_object_dispose'], 2)
+            self.assertEqual(vm.abi.get(cell+40), 1)
 
     def test_bulk_copy_in_shared_ram_and_no_partial_write_on_miss(self):
         from guest_arena import fixture

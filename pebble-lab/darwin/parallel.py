@@ -253,6 +253,7 @@ class Parallel:
                     committedHeapQueries=self.imports.heap_calls if self.imports else 0,
                     committedBulkCalls=self.imports.bulk_calls if self.imports else 0,
                     committedEmptyNotifies=self.imports.notify_calls if self.imports else 0,
+                    committedBlockDisposals=self.imports.dispose_calls if self.imports else 0,
                     committedPatternCalls=self.imports.pattern_calls if self.imports else 0,
                     committedClockCalls=self.imports.clock_calls if self.imports else 0,
                     committedTimevalCalls=self.imports.wall_calls if self.imports else 0,
@@ -408,8 +409,6 @@ class Parallel:
         # With no peers left out, a spinner can wait for a running guest
         # to publish more work. Otherwise give the queued producer a turn.
         probe = mapped and len(scheduler.ready) < self.workers
-        if mapped and not (probe and t.parallel_spin) and self._short_start(pc):
-            return False
         if mapped and t.parallel_spin and not probe:
             self.spin_skips += 1
             return False
@@ -421,10 +420,13 @@ class Parallel:
             self.cooldown -= 1
             self.avoided_groups += 1
             return False
-        entry = pc
         pc = self._start(scheduler, t, pc, stop)
         if pc is None:
             self.skips['gate'] += 1
+            return False
+        # Many callers share one RET. Predict using its checked target,
+        # never the import slot shared by unrelated continuations.
+        if mapped and not (probe and t.parallel_spin) and self._short_start(pc):
             return False
         if self.cooldown and not busy:
             self.skips['cooldown'] += 1
@@ -445,12 +447,12 @@ class Parallel:
                 reason = 'peerBusy'
             elif nxt.resume_object:
                 reason = 'peerResume'
-            elif mapped and not (probe and nxt.parallel_spin) and self._short_start(nxt.pc):
-                reason = 'peerBusy'
             elif mapped and not probe and (nxt.parallel_spin or self.cooldown and nxt.parallel_blocks < 4096):
                 reason = 'cooldown' if self.cooldown else 'peerBusy'
             elif (start := self._start(scheduler, nxt, nxt.pc, stop)) is None:
                 reason = 'peerGate'
+            elif mapped and not (probe and nxt.parallel_spin) and self._short_start(start):
+                reason = 'peerBusy'
             else:
                 group.append((nxt, start))
                 if len(group) == self.workers:
@@ -494,9 +496,9 @@ class Parallel:
                 self.committed += len(rows)
                 self.bypasses += int(skipped and group[1][0] is not scheduler.ready[0])
                 self._record(rows)
-                for (thread, _), result in zip(group, rows, strict=True):
+                for (thread, start), result in zip(group, rows, strict=True):
                     if self.shared.mappings:
-                        self._sample_start(entry if thread is t else thread.pc, result)
+                        self._sample_start(start, result)
                     if thread is t:
                         uc.context_restore(result.context)
                     else:
