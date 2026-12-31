@@ -1910,6 +1910,67 @@ class SharedTests(unittest.TestCase):
         gate.invalidate_host_sends()
         self.assertIsNone(gate.command_template)
 
+    def test_worker_closes_only_its_empty_top_pool_before_publishing_new_rows(self):
+        from guest_arena import pool_fixture, call, pools
+        for block in ('', 'weak', 'child', 'retain', 'override', 'nested'):
+            with self.subTest(block=block):
+                vm = pool_fixture()
+                gate = vm.native_gate
+                s = vm.extension.threads
+                pools(vm, 1)
+                ptr = pools(vm, 1, steps=2, offset=256)
+                token = vm.objects[ptr][1]
+                self.assertEqual(gate.empty_pool(vm.pools), ptr)
+                if block == 'weak':
+                    weak = vm.alloc(8)
+                    vm.objc.store_weak(weak, ptr)
+                elif block == 'child':
+                    child = vm.obj('NSObject', auto=True)
+                elif block == 'retain':
+                    vm.ref(ptr, 1)
+                elif block == 'override':
+                    gate.invalidate_host_sends()
+                elif block == 'nested':
+                    inner = call(vm, 'objc_autoreleasePoolPush', 0)
+                before = vm.events.copy()
+                # release the existing object then open a new one on lane zero.
+                send = 0xd63f0320
+                code = [0xaa1603e1, send, 0xaa1303e0, 0xaa1403e1, send, 0xaa1503e1, send, 0xd65f0300]
+                vm.uc.mem_write(CODE+512, struct.pack('<8I', *code))
+                vm.uc.mem_write(CODE+640, struct.pack('<I', 0xd65f03c0))
+                vm.uc.reg_write(X0, ptr)
+                peer = s.start(CODE+640, 0)
+                s.parallel = p = Parallel(2, shared=True)
+                self.addCleanup(p.close)
+                self.assertTrue(p.step(s, CODE+512, RETURN, 200000))
+                self.assertEqual(p.report()['committedEmptyPools'], int(not block))
+                self.assertEqual(p.report()['nativeTraps'], int(bool(block)))
+                self.assertFalse(peer.pools)
+                if block:
+                    self.assertEqual(vm.events, before)
+                    self.assertIn(ptr, vm.objects)
+                    self.assertEqual(vm.uc.reg_read(X0), ptr)
+                    if block == 'nested':
+                        vm.service('objc_autoreleasePoolPop', inner, 0, 0, 0)
+                    elif block == 'retain':
+                        vm.ref(ptr, -1)
+                    vm.ref(ptr, -1)
+                    if block == 'weak':
+                        self.assertEqual(bytes(vm.uc.mem_read(weak, 8)), bytes(8))
+                    elif block == 'child':
+                        self.assertNotIn(child, vm.objects)
+                else:
+                    new = vm.uc.reg_read(X0)
+                    self.assertNotEqual(new, ptr)
+                    self.assertEqual(gate.empty_pool(vm.pools), new)
+                    self.assertEqual(list(vm.last_selectors)[-3:], ['release', 'alloc', 'init'])
+                    self.assertEqual(vm.events['objc_msgSend'] - before['objc_msgSend'], 3)
+                    self.assertEqual(vm.events['msg.release'] - before['msg.release'], 1)
+                    vm.ref(new, -1)
+                self.assertNotIn(ptr, vm.objects)
+                self.assertNotIn(token, gate.pool_owners)
+                self.assertFalse(vm.pools)
+
     def test_shared_private_pool_journals(self):
         from guest_arena import pool_fixture, pools
         for native in (False, True):

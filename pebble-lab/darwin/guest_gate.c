@@ -136,7 +136,7 @@ _Static_assert(sizeof(HostSends) == 2896, "host sends ABI mismatch");
 // operation is the same monotonic reservation as Darwin.alloc. The Python
 // side publishes sizes, objects, and any live pool before a host callback.
 enum { POOL_ROWS = 128, POOL_ALLOC = 1, POOL_INIT, POOL_RELEASE, POOL_PUSH, POOL_POP };
-enum { POOL_ORDER = POOL_ROWS * 3, LOG_RENDER = 0x1000, LOG_DESCRIPTOR = 0x2000, LOG_RESOURCE = 0x4000, LOG_HEAP = 0x8000 };
+enum { POOL_ORDER = POOL_ROWS * 3, LOG_EMPTY_POOL = 0x800, LOG_RENDER = 0x1000, LOG_DESCRIPTOR = 0x2000, LOG_RESOURCE = 0x4000, LOG_HEAP = 0x8000 };
 typedef struct {
     uint64_t receiver, alloc, init, release, messages, functions;
     uint32_t count, active;
@@ -151,8 +151,9 @@ typedef struct {
     uint64_t command_class, command_ops[4], descriptor, retained, errors;
     uint32_t initialized, sends;
     BindingRun *render;
+    uint64_t outer, closed;
 } PoolRun;
-_Static_assert(sizeof(PoolRun) == 3240, "autorelease pool ABI mismatch");
+_Static_assert(sizeof(PoolRun) == 3256, "autorelease pool ABI mismatch");
 
 // Learned selector identities are scoped to a concrete host resource kind.
 // Workers may inspect stable tags and atomically change live counts only.
@@ -1323,8 +1324,18 @@ static int pool_send(Gate *gate, const Entry *entry, uint64_t *x)
             return 0;
         stage = entry->reg == 2 ? POOL_PUSH : POOL_ALLOC;
     } else {
-        if (!current)
-            return 0;
+        if (!current) {
+            // Only the frozen empty top of this guest pthread is eligible.
+            // No releases, weak writes or callbacks on the worker itself.
+            if (!r->cursor || r->closed || !r->outer || entry->reg != 1 ||
+                x[0] != r->outer || !r->release || x[1] != r->release)
+                return 0;
+            r->closed = 1;
+            r->order[r->used++] = LOG_EMPTY_POOL;
+            ++r->messages;
+            x[0] = 0;
+            return 1;
+        }
         i = top;
         if (current == POOL_PUSH) {
             if (entry->reg != 3 || x[0] != r->tokens[i])

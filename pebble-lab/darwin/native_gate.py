@@ -306,6 +306,7 @@ class HostSends(ct.Structure):
 
 
 POOL_ROWS = 128
+LOG_EMPTY_POOL = 0x800
 LOG_RENDER, LOG_DESCRIPTOR, LOG_RESOURCE, LOG_HEAP = 0x1000, 0x2000, 0x4000, 0x8000
 COMMAND_CLASS = 'MTLCommandBufferDescriptor'
 COMMAND_OPS = ('alloc', 'init', 'setRetainedReferences:', 'setErrorOptions:')
@@ -320,7 +321,7 @@ class PoolRun(ct.Structure):
                  ('used', U), ('cursor', P), ('end', Q), ('limit', Q),
                  ('command_class', Q), ('command_ops', Q*4), ('descriptor', Q),
                  ('retained', Q), ('errors', Q), ('initialized', U), ('sends', U),
-                 ('render', ct.POINTER(BindingRun))]
+                 ('render', ct.POINTER(BindingRun)), ('outer', Q), ('closed', Q)]
 
 
 HEAP_QUERY = 'heapBufferSizeAndAlignWithLength:options:'
@@ -364,7 +365,7 @@ class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 808 and ct.sizeof(PoolRun) == 3240
+                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 808 and ct.sizeof(PoolRun) == 3256
                 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 32784
                 and ct.sizeof(ResourceMethods) == 120
                 and ct.sizeof(AttachmentRun) == 408 and ct.sizeof(TextureRun) == 208 and ct.sizeof(VertexRun) == 120
@@ -523,6 +524,7 @@ class NativeGate:
         self._lock_tables = self.lock_cell = None
         self.host = HostSends()
         self.pools = PoolRun()
+        self.pool_owners = {}
         self.command_template = None
         self.heap_queries = None
         self.heap_hits = self.bulk_calls = self.resource_calls = self.texture_links = self.storage_queries = 0
@@ -841,6 +843,25 @@ class NativeGate:
         self.objc_calls += run.sends
         self.state.inline_calls += run.sends
 
+    def empty_pool(self, stack):
+        """Only an ordinary, unobserved object at the pthread's empty top."""
+        if not stack or stack[-1][1] or not self.pools.release:
+            return 0
+        token = stack[-1][0]
+        ptr = self.pool_owners.get(token)
+        if not ptr:
+            return 0
+        vm = self.vm
+        obj = vm.objects.get(ptr)
+        if (type(obj) is not list or obj != ['NSAutoreleasePool', token, 1]
+                or self.pools.receiver != vm.objc.classes.get('NSAutoreleasePool')
+                or vm.objc._selector_names.get(self.pools.release) != 'release'
+                or ptr in vm.objc.weak_targets or ptr in vm.objc.owned_arrays or ptr in vm.metal_labels
+                or ptr in vm.objc.records or ptr in vm.swift or ptr in vm.abi.immortal
+                or vm.callbacks.deallocators):
+            return 0
+        return ptr
+
     def _flush_pools(self):
         """Publish reservations before a service, a context switch or an error."""
         self.publish_pools(self.pools, self.vm.pools)
@@ -850,6 +871,16 @@ class NativeGate:
         vm = self.vm
         count, used = run.count, run.used
         run.count = run.active = run.used = 0
+        if run.closed:
+            require(run.outer and self.empty_pool(stack) == run.outer, 'changed worker pool')
+            # Install new open rows only after removing the previous top.
+            token, _ = stack.pop()
+            del self.pool_owners[token]
+            del vm.objects[run.outer]
+            run.closed = 0
+            self.objc_calls += 1
+            vm.events['objc_msgSend'] += 1
+            vm.events['msg.release'] += 1
         if not count:
             if used:
                 self._send_history(run, used, state)
@@ -869,6 +900,8 @@ class NativeGate:
                 vm.objects[objects[i]] = ['NSAutoreleasePool', tokens[i] or None, 1]
             if stage in (POOL_INIT, POOL_PUSH):
                 stack.append((tokens[i], []))
+                if stage == POOL_INIT:
+                    self.pool_owners[tokens[i]] = objects[i]
         pushes, pops = stages.count(POOL_PUSH), stages.count(POOL_POP)
         allocs = count - pushes - pops
         released = stages.count(POOL_RELEASE)
@@ -890,7 +923,9 @@ class NativeGate:
         vm = self.vm
         keep = max(vm.last_selectors.maxlen, vm.recent.maxlen)
         for code in run.order[max(0, used-keep):used]:
-            if code == LOG_HEAP:
+            if code == LOG_EMPTY_POOL:
+                ptr, name = run.outer, 'release'
+            elif code == LOG_HEAP:
                 ptr, name = self.heap_queries.receiver, HEAP_QUERY
             elif code & LOG_RESOURCE:
                 token = state.resource_sends[code & ~LOG_RESOURCE]

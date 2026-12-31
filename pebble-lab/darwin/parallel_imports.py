@@ -48,7 +48,7 @@ class ScalarImports:
         self.dispose = set()
         self.unfair = set()
         self.lock_calls = self.rw_calls = self.unfair_calls = self.joined_readers = 0
-        self.texture_queries = self.render_sends = 0
+        self.texture_queries = self.render_sends = self.empty_pools = 0
         self.nil_calls = self.pool_calls = self.heap_calls = self.resource_calls = self.texture_links = self.storage_queries = 0
         self.allow_pools = bool(parent.state.pools)
         self.descriptor_calls = self.descriptors = 0
@@ -195,6 +195,7 @@ class ScalarImports:
                         run.render = ct.pointer(dispatch.render[0])
                         dispatch.render_stack = thread.stack, thread.size
                 dispatch.stack = scheduler.vm.pools if thread is scheduler.current else thread.pools
+                run.outer = gate.empty_pool(dispatch.stack)
                 dispatch.state.pools = ct.pointer(run)
         dispatch.transfers = bool(shared and (self.writes or dispatch.render
                                               or dispatch.pools and dispatch.pools.command_class))
@@ -387,7 +388,9 @@ class Dispatch:
             self.spec.descriptor_calls += self.pools.sends
         if self.pools and (self.pools.count or self.pools.used):
             run = self.pools
+            closed = run.closed
             host.publish_pools(run, self.stack, state)
+            self.spec.empty_pools += closed
             host.pools.messages += run.messages
             host.pools.functions += run.functions
             self.spec.pool_calls += run.messages + run.functions

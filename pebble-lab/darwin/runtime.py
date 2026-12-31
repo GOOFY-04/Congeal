@@ -717,7 +717,10 @@ class Darwin:
             return self.dispatch(False, p, args[0], args[1], 0, 0, 0, 0, 0)
         if kind=='NSAutoreleasePool':
             if op=='init':
-                self.objects[p][1]=self.service('objc_autoreleasePoolPush',0,0,0,0)
+                token = self.service('objc_autoreleasePoolPush', 0, 0, 0, 0)
+                self.objects[p][1] = token
+                if (gate := getattr(self, 'native_gate', None)) and gate.state.pools:
+                    gate.pool_owners[token] = p
                 return p
             if op=='drain':
                 self.ref(p,-1)
@@ -767,6 +770,8 @@ class Darwin:
         if name=='objc_autoreleasePoolPop':
             token,items=self.pools.pop()
             require(a==token,'autorelease pool order')
+            if (gate := getattr(self, 'native_gate', None)) and gate.state.pools:
+                gate.pool_owners.pop(token, None)
             if items:
                 for p in reversed(items):self.ref(p,-1)
             return 0

@@ -269,6 +269,7 @@ class Parallel:
                     committedScalarImports=self.import_calls,
                     committedNilImports=self.imports.nil_calls if self.imports else 0,
                     committedPoolImports=self.imports.pool_calls if self.imports else 0,
+                    committedEmptyPools=self.imports.empty_pools if self.imports else 0,
                     committedHeapQueries=self.imports.heap_calls if self.imports else 0,
                     commandDescriptors=self.imports.descriptors if self.imports else 0,
                     commandDescriptorSends=self.imports.descriptor_calls if self.imports else 0,
