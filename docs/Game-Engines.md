@@ -143,6 +143,36 @@ overlapped for 326.4 ms, long slices for 120.4 ms, and four engines for
 dispatches and 1,104 submissions. No pipeline failed and no guest slice
 was replayed or sent through a shared fallback.
 
+The next change lets the last unfair-lock waiter release on a worker,
+inlines checked buffer storage queries and resamples short unlock misses
+less often. Both columns use four guest CPUs and four native workers.
+
+| Director's Cut, 49 visible frames | Previous | With storage queries and lock changes |
+| --- | ---: | ---: |
+| Process time | 76.984 s | 74.328 s |
+| Menu to final capture | 19.562 s | 18.422 s |
+| Groups with no long slice | 1,797 | 1,419 |
+| Native worker groups | 2,744 | 2,331 |
+| Worker traps | 4,648 | 3,814 |
+| Of which Objective-C message sends | 1,956 | 1,765 |
+| Of which mutex, reader/writer and unfair unlocks | 916 | 350 |
+| Two or more engines in flight | 326.4 ms | 330.0 ms |
+| Two or more long slices in flight | 120.4 ms | 120.8 ms |
+| Four engines in flight | 14.6 ms | 10.1 ms |
+
+The last build verified eight captures and six pointer events, with
+26,734 draws, 3,103 dispatches, 1,102 submissions and zero pipeline failures,
+shared fallbacks or replays. It handled 27,648 storage queries inline,
+including 238 on workers. Workers visited 75.6 million translated blocks
+out of 1.178 billion. The peak was four simultaneous engines. No interval
+had four long slices without a YIELD exit.
+
+These are instrumented single runs. The last run also timed view preparation
+at 1.73 s, including 1.14 s synchronizing engines and 0.40 s validating
+buffer identities and ranges. The scheduler still stops for allocations,
+contended locks and GPU submission. Fewer traps explain part of the change
+in scheduling. The timings do not establish sustained multicore scaling.
+
 ## Unity IL2CPP
 
 [Pal3.Unity v0.97](https://github.com/0x7c13/Pal3.Unity/releases/tag/v0.97) ships a universal Unity 6000.7.0f1 build. The selected slice loads UnityPlayer and the ARM64 GameAssembly library with its original IL2CPP metadata. Two space key presses advanced the notices and reached the localized data directory chooser at 800 × 600. This checks native compiled C# code, input, text and rendering. [The engine](https://github.com/0x7c13/Pal3.Unity) requires user-owned original game data. No such data was loaded. The test does not reach gameplay and FMOD reported no audio device.

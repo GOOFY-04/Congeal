@@ -212,6 +212,10 @@ class Slice:
 _WAIT_IMPORTS = frozenset(('_pthread_cond_wait', '_pthread_cond_timedwait',
                            '_pthread_cond_timedwait_relative_np', '_semaphore_wait',
                            '_semaphore_timedwait', '_usleep', '_nanosleep'))
+# A failed native unlock can require the parked scheduler to deliver a
+# handoff. These are prediction hints only, never parent-only wait calls.
+_UNLOCK_IMPORTS = frozenset(('_pthread_mutex_unlock', '_pthread_rwlock_unlock',
+                             '_os_unfair_lock_unlock'))
 
 
 class Parallel:
@@ -239,7 +243,7 @@ class Parallel:
         self.short_starts = {}
         self.short_skips = 0
         self.wait_samples = {}
-        self.wait_backoffs = self.long_selections = 0
+        self.wait_backoffs = self.unlock_backoffs = self.long_selections = 0
         self.gate_returns = self.gate_calls = self.gate_stops = 0
         self.imports = None
         self.import_calls = 0
@@ -285,7 +289,8 @@ class Parallel:
                     largeEngineWidthNanoseconds=self.large_width_ns[1:self.workers+1],
                     shortGroupSkips=self.avoided_groups, skippedSpinSlices=self.spin_skips,
                     selectedPastHead=self.bypasses, skippedShortStarts=self.short_skips,
-                    repeatedWaitBackoffs=self.wait_backoffs, preferredLongPeers=self.long_selections,
+                    repeatedWaitBackoffs=self.wait_backoffs, repeatedUnlockBackoffs=self.unlock_backoffs,
+                    preferredLongPeers=self.long_selections,
                     shortServiceTurns=self.service_turns, skippedPartialSpins=self.partial_spins,
                     joinedServiceTurns=self.joined_turns, joinedWaitTurns=self.joined_waits,
                     largeOverlapRounds=self.busy_rounds,
@@ -394,15 +399,17 @@ class Parallel:
                 self.short_starts.clear()
                 self.wait_samples.clear()
             delay = 128
-            # A resolved return PC that repeatedly leads straight to the
-            # same wait is a poor candidate for a worker. Never train on a
-            # common import stub, which serves many unrelated callers.
-            if (imports and not self.gate <= pc < self.gate + 65536
-                    and imports.get(result.pc) in _WAIT_IMPORTS):
+            # Resample a repeated wait less often. Apply a shorter cap to
+            # *immediate* unlock misses as contention can disappear. Never
+            # extend the delay on an import slot shared by unrelated callers.
+            name = imports.get(result.pc) if imports else None
+            unlock = result.blocks < 64 and name in _UNLOCK_IMPORTS
+            if (unlock or name in _WAIT_IMPORTS) and not self.gate <= pc < self.gate + 65536:
                 prev, span = self.wait_samples.get(pc, (None, 0))
                 if prev == result.pc:
-                    delay = min(2048, 2 * span)
-                    self.wait_backoffs += 1
+                    delay = min(1024 if unlock else 2048, 2 * span)
+                    self.unlock_backoffs += unlock
+                    self.wait_backoffs += not unlock
                 self.wait_samples[pc] = (result.pc, delay)
             else:
                 self.wait_samples.pop(pc, None)

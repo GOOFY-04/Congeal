@@ -955,6 +955,39 @@ class SharedTests(unittest.TestCase):
         self.assertFalse(p._short_start(start))
         self.assertNotIn(start, p.wait_samples)
 
+    def test_only_repeated_immediate_unlock_traps_extend_service_delay(self):
+        vm = workers(2, INC, same=False)
+        p = vm.scheduler.parallel
+        self.addCleanup(p.close)
+        start, lock = CODE+512, vm.stubs['_pthread_mutex_unlock']
+        row = SimpleNamespace(blocks=4, imports=SimpleNamespace(trapped=True), fault=None, pc=lock)
+        for name in ('_pthread_mutex_unlock', '_pthread_rwlock_unlock', '_os_unfair_lock_unlock'):
+            names = {lock: name}
+            for span in (128, 256, 512, 1024, 1024):
+                p._sample_start(start, row, names)
+                self.assertEqual(p.short_starts[start], p.runnable + span)
+                p.runnable += span
+                self.assertFalse(p._short_start(start))
+            # A later unlock after real work is not a continuation that
+            # always stops at the same service. Clear the learned pattern.
+            row.blocks = 64
+            p._sample_start(start, row, names)
+            self.assertNotIn(start, p.wait_samples)
+            self.assertEqual(p.short_starts[start], p.runnable + 128)
+            row.blocks = 4
+            p._sample_start(lock, row, names)
+            self.assertNotIn(lock, p.wait_samples)
+        self.assertEqual(p.report()['repeatedUnlockBackoffs'], 12)
+        self.assertEqual(p.report()['repeatedWaitBackoffs'], 0)
+        # A new address or enough guest work restores normal sampling.
+        row.pc += 8
+        p._sample_start(start, row, {row.pc: '_pthread_mutex_unlock'})
+        self.assertEqual(p.short_starts[start], p.runnable + 128)
+        row.blocks = 512
+        p._sample_start(start, row, names)
+        self.assertNotIn(start, p.wait_samples)
+        self.assertFalse(p._short_start(start))
+
     def test_long_pair_selection_preserves_fifo_and_new_peers(self):
         vm = workers(4, INC, 4, same=False)
         q = vm.scheduler

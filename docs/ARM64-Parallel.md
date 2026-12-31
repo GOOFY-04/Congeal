@@ -509,8 +509,11 @@ With live Metal mappings, a service return in fewer than 512 blocks can
 defer that starting PC for 128 scheduling opportunities. The table holds
 at most 256 entries. If the same return PC repeatedly reaches the same
 condition, semaphore or sleep call in fewer than 512 blocks, its delay
-doubles up to 2,048 opportunities. Another wait target restarts the delay.
-A sample of at least 512 blocks clears the prediction. These delays only
+doubles up to 2,048 opportunities. Repeated returns that reach the same
+mutex, reader/writer or unfair-lock unlock trap in fewer than 64 blocks
+use a cap of 1,024 opportunities. `repeatedUnlockBackoffs` counts these
+extensions. Another service target restarts the delay. A sample of at
+least 512 blocks clears the prediction. These delays only
 apply to worker selection. Normal serial turns and wait deadlines continue.
 Two previously long slices can pass a group cooldown. When a long slice
 has more eligible peers than slots the scheduler checks up to eight peers,
