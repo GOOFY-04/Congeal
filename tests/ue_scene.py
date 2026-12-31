@@ -1,4 +1,4 @@
-"""Replay input on a private Vulkan window using a pinned ARM64 game."""
+"""Replay input on a hidden or visible Vulkan window using a pinned ARM64 game."""
 import argparse
 import json
 from pathlib import Path
@@ -33,14 +33,23 @@ def exercise(opts):
         samples += CREW
         steps.update(crew_steps())
 
-    class HiddenWindow(Window):
+    class ReplayWindow(Window):
         def __init__(self, vm, visible, *, vulkan):
             check(visible and vulkan, 'missing Vulkan presentation')
-            super().__init__(vm, False, vulkan=True)
+            super().__init__(vm, opts.window, vulkan=True)
+
+        def _input(self, hwnd, msg, wp, lp):
+            # Keep real desktop input out of the replay. Window management
+            # (including WM_CLOSE) still goes through the normal dispatcher.
+            return not opts.window and super()._input(hwnd, msg, wp, lp)
 
         def present_gpu(self, device, texture):
             info = super().present_gpu(device, texture)
-            check(not self.preview_visible() and (info['width'], info['height']) == (960, 540), 'unexpected host window')
+            check(self.preview_visible() == opts.window and (info['width'], info['height']) == (960, 540),
+                  'unexpected host window')
+            if opts.window:
+                stats = self.vm.extension.drawable_preview.stats
+                stats['visibleFrames'] = stats.get('visibleFrames', 0) + 1
             n = info['frame']
             if opts.crew and n == 50:
                 # Read a completed capture from the preceding frame. The
@@ -49,14 +58,20 @@ def exercise(opts):
                     click(steps, 51, *hire_button(frame))
             if n in steps:
                 x, y, msg = steps[n]
-                pointer(self, x, y, msg)
+                if opts.window:
+                    # Use drawable coordinates at the Win32-to-AppKit boundary.
+                    # Never send clicks to a visible HWND or capture the mouse.
+                    op = {WM_MOUSEMOVE: 'mouseMoved:', WM_LBUTTONDOWN: 'mouseDown:', WM_LBUTTONUP: 'mouseUp:'}
+                    self.events.append((op[msg], x, y))
+                else:
+                    pointer(self, x, y, msg)
             return info
 
     cmd = command(opts)
     start = cmd.index('--stop-after-present')
     cmd[start:cmd.index(str(opts.app))] = ['--swapchain', '--stop-after-present', str(samples[-1]),
                                           *(s for n in samples for s in ('--capture-at', str(n)))]
-    with patch('window.Window', HiddenWindow):
+    with patch('window.Window', ReplayWindow):
         return runner.main(cmd[cmd.index('run'):])
 
 
@@ -68,6 +83,7 @@ def verify(opts, report):
     samples = SAMPLES + (CREW if opts.crew else ())
     events = len(STEPS) + (len(crew_steps()) + 3 if opts.crew else 0)
     check(w['frames'] == p['presents'] == samples[-1] and w['readbacks'] == len(samples)
+          and w.get('visibleFrames', 0) == (samples[-1] if opts.window else 0)
           and w['pointerEvents'] == events and (w['width'], w['height']) == (960, 540),
           'unexpected Vulkan presentations or input')
     check(not p['pipelineFailures'] and p['draws'] > 10000 and p['dispatches'] > 1000
@@ -83,7 +99,7 @@ def verify(opts, report):
     verify_interaction(frames)
     summary = {k:p[k] for k in ('presents', 'draws', 'dispatches', 'submissions', 'renderPipelines',
                                 'computePipelines', 'pipelineFailures', 'gpuNanoseconds', 'guestThreads')}
-    summary.update(pointerEvents=w['pointerEvents'], readbacks=w['readbacks'],
+    summary.update(pointerEvents=w['pointerEvents'], readbacks=w['readbacks'], visibleFrames=w.get('visibleFrames', 0),
                    elapsedSeconds=report['elapsedSeconds'], menuSeconds=records[1]['elapsedSeconds'])
     if opts.crew:
         verify_crew(frames)
@@ -113,6 +129,7 @@ def main():
     parser.add_argument('--timeout', type=int, default=900)
     parser.add_argument('--child', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--verify-only', action='store_true')
+    parser.add_argument('--window', action='store_true', help='show the Vulkan window during scripted input')
     parser.add_argument('--crew', action='store_true', help='hire an affordable recruit and inspect the crew panel')
     parser.add_argument('--shared-workers', action='store_true', help='use native shared CPU workers')
     parser.add_argument('--worker-count', type=int, choices=(2, 4), help='shared worker limit (default 2)')

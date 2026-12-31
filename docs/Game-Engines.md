@@ -97,7 +97,7 @@ A fresh drawable returned by an empty callback without a producer is released an
 
 ### Window input and live scene
 
-A [separate check](../tests/ue_scene.py) presents to a private Win32 window with a Vulkan swapchain. It moves the pointer and clicks **New run**, then clicks the toolbar to open **Recruits**. AppKit delivers the original game's Objective-C event monitor on the main guest thread. The filter, engine and game logic all execute in the ARM64 application. The check loads no replacement menu, script or level. It verifies the bundle before and after execution, checks eight captured pixel buffers against the presented BGRA digests and looks for the following transitions.
+A [separate check](../tests/ue_scene.py) presents to a Win32 window with a Vulkan swapchain. By default it posts mouse messages to a hidden window. With `--window` it checks visibility on every presentation and queues the same drawable coordinates at the AppKit input boundary without capturing the desktop mouse. It moves the pointer and clicks **New run**, then clicks the toolbar to open **Recruits**. AppKit delivers the original game's Objective-C event monitor on the main guest thread. The filter, engine and game logic all execute in the ARM64 application. The check loads no replacement menu, script or level. It verifies the bundle before and after execution, checks eight captured pixel buffers against the presented BGRA digests and looks for the following transitions.
 
 * The loading screen becomes a menu with a 3D backdrop, title, leaderboard and highlighted action.
 * A new game shows a vehicle, two HUD strips and an advancing clock. The starting vehicle and lighting can vary.
@@ -208,6 +208,6 @@ $fonts = @('--font', "$env:WINDIR\Fonts\msyh.ttc", '--font', "$env:WINDIR\Fonts\
 python -I -B tests/engine_games.py il2cpp --app .\PAL3.app @common @fonts --out target/il2cpp-check
 python -I -B tests/bayshift.py --app .\BAYSHIFT.app @common @fonts --out target/bayshift-race
 python -I -B tests/engine_games.py ue5 --app .\DirectorsCut-Mac-Shipping.app @common --out target/ue5-check
-python -I -B tests/ue_scene.py --app .\DirectorsCut-Mac-Shipping.app @common --out target/ue5-window
+python -I -B tests/ue_scene.py --app .\DirectorsCut-Mac-Shipping.app @common --window --shared-workers --out target/ue5-window
 python -I -B tests/ue_scene.py --app .\DirectorsCut-Mac-Shipping.app @common --crew --shared-workers --worker-count 4 --out target/ue5-crew
 ```
