@@ -35,6 +35,7 @@ typedef struct {
 enum { ARC_SLOTS = 16384, ARC_PROBES = 4 };
 typedef struct {
     uint64_t token, refs, binding_epoch, length, binding_kind, device, pending;
+    uint64_t texture_buffer, texture_parent;
 } Owner;
 typedef struct {
     Owner slots[ARC_SLOTS];
@@ -135,9 +136,9 @@ _Static_assert(sizeof(PoolRun) == 3160, "autorelease pool ABI mismatch");
 // No access to the parent's encoders or ARC handoff state is needed.
 typedef struct {
     Owner *slots;
-    uint64_t selectors[2], masks[2];
+    uint64_t selectors[4], masks[2];
 } ResourceMethods;
-_Static_assert(sizeof(ResourceMethods) == 40, "resource methods ABI mismatch");
+_Static_assert(sizeof(ResourceMethods) == 56, "resource methods ABI mismatch");
 
 // Only the parked parent updates the device query cache. No native device
 // handle, guest pointer dereference or driver call is needed for a hit.
@@ -199,9 +200,9 @@ typedef struct {
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
-_Static_assert(OPS <= 256, "binding code overflow");
+_Static_assert(OPS <= 62, "binding code overlaps ownership-only kinds");
 _Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
-_Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
+_Static_assert(sizeof(Ownership) == 1179744, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
 _Static_assert(sizeof(Gate) == 792 && sizeof(Entry) == 24, "native import ABI mismatch");
@@ -1030,15 +1031,29 @@ static int resource_send(Gate *gate, uint64_t *x)
         descriptor_active(gate) || (gate->host && gate->host->used) || gate->heap_hits ||
         (gate->pools && gate->pools->count))
         return 0;
-    unsigned release = (sel == m->selectors[1]);
-    if (!release && sel != m->selectors[0])
+    unsigned op = 0;
+    while (op < 4 && sel != m->selectors[op])
+        ++op;
+    if (op == 4)
         return 0;
     for (unsigned i = 0; i < ARC_PROBES; ++i) {
         Owner *slot = m->slots + (((key >> 4) + i) & (ARC_SLOTS - 1));
         if (slot->token != key)
             continue;
-        if (slot->pending || slot->binding_kind >= 64 ||
-            !(m->masks[release] & (UINT64_C(1) << slot->binding_kind)))
+        if (slot->pending)
+            return 0;
+        if (op >= 2) {
+            // Only a live Metal texture whose backing was retained at
+            // construction can publish these guest tokens. The low bit
+            // distinguishes a checked nil buffer from an unpublished row.
+            if (slot->binding_kind != TEXTURE || !(slot->texture_buffer & 1))
+                return 0;
+            x[0] = op == 2 ? slot->texture_buffer & ~UINT64_C(1) : slot->texture_parent;
+            gate->resource_sends[gate->resource_count++] = key | op;
+            return 1;
+        }
+        const unsigned release = op;
+        if (slot->binding_kind >= 64 || !(m->masks[release] & (UINT64_C(1) << slot->binding_kind)))
             return 0;
         volatile LONG64 *refs = (volatile LONG64 *)&slot->refs;
         LONG64 n = InterlockedCompareExchange64(refs, 0, 0);
@@ -1179,7 +1194,10 @@ static int clock_value(Gate *gate, Entry *entry, uint64_t id, uint64_t *ns)
 {
     if (gate->pending || !gate->draws || gate->draws->limit ||
         (gate->bindings && gate->bindings->limit) || descriptor_active(gate) ||
-        (gate->host && gate->host->used) || (gate->pools && gate->pools->count))
+        (gate->host && gate->host->used) ||
+        // Uptime is a pure register result and cannot observe any open
+        // pool. Keep calls with guest-memory writes on the drained path.
+        (entry->kind != UPTIME && gate->pools && gate->pools->count))
         return 0;
     if (entry->kind == WALL_TIME)
         return precise_utc(ns);

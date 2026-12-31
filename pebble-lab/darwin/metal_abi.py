@@ -1310,6 +1310,8 @@ class MetalABI:
                 self.managed_textures += 1
                 self.managed_texture_bytes += size
                 self.managed_texture_peak = max(self.managed_texture_peak, self.managed_texture_bytes)
+            if gate := getattr(vm, 'native_gate', None):
+                gate.publish_texture_links(ptr, self.buffer_textures.get(ptr, 0), 0)
             return ptr
         except BaseException:
             vm.metal.destroy(handle)
@@ -1354,6 +1356,8 @@ class MetalABI:
             self.texture_views_created += 1
             self.live_texture_views += 1
             self.peak_texture_views = max(self.peak_texture_views, self.live_texture_views)
+            if gate := getattr(vm, 'native_gate', None):
+                gate.publish_texture_links(ptr, self.buffer_textures.get(ptr, 0), parent)
             return ptr
         except BaseException:
             vm.metal.destroy(handle)
@@ -2078,7 +2082,12 @@ class MetalABI:
                 return resource_options(value)
             if op in TEXTURE_DEFAULTS:
                 return value.get(op, TEXTURE_DEFAULTS[op])
-            if kind == 'MTLTexture' and op in ('buffer', 'bufferOffset', 'bufferBytesPerRow'):
+            if kind == 'MTLTexture' and op in ('buffer', 'parentTexture'):
+                if (type(self) is MetalABI and type(obj) is getattr(vm, 'native_resource_type', None)
+                        and obj.slot is not None and obj.slot.texture_buffer):
+                    vm.native_gate.capture_resource_method(receiver, op, obj)
+                return value.get(op, 0)
+            if kind == 'MTLTexture' and op in ('bufferOffset', 'bufferBytesPerRow'):
                 return value.get(op, 0)
             if op in value and op != '_storageSource':
                 return value[op]
@@ -2095,7 +2104,7 @@ class MetalABI:
             if op == 'newTextureViewWithPixelFormat:':
                 return self._texture_view(receiver, args[0], value.get('textureType', 2),
                                           0, value['mipmapLevelCount'], 0, slices(value))
-            if op in ('parentTexture', 'parentRelativeLevel', 'parentRelativeSlice'):
+            if op in ('parentRelativeLevel', 'parentRelativeSlice'):
                 return 0  # View properties are returned by the descriptor lookup above.
             if op == 'replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:':
                 ptr, level, layer, source, pitch, image_pitch = args[:6]

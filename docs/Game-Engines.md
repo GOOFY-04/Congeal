@@ -88,6 +88,20 @@ messages inline, including 45 on shared workers. Four engines showed
 little sustained overlap and took longer than the two-worker run. Keep
 shared scheduling opt-in and measure the intended workload.
 
+A further four-worker build with concurrent readers, ordered condition
+notifications, texture links and register-only uptime reads completed the
+same visible check in 76.953 s, including 19.078 s from menu to final
+capture. This is close to the preceding 76.578 s run. Draw and pipeline
+callback counts vary between runs. Worker traps fell from 6,027 to 5,726.
+At least two engines overlapped for 427.7 ms, three for 132.3 ms and four
+for 20.0 ms. The long-slice overlap was 167.1 ms for two or more engines
+and 0.84 ms for four. These are engine intervals, including possible
+preemption. The run recorded 24 reader joins, 454 queued notifications,
+46,513 inline texture links and 43,207 inline ownership sends. The two
+message counts include 273 and 811 shared-worker calls respectively.
+All 49 presents were visible with six pointer events, eight readbacks,
+26,744 draws, 3,103 dispatches and no failed pipeline, replay or fallback.
+
 ## Unity IL2CPP
 
 [Pal3.Unity v0.97](https://github.com/0x7c13/Pal3.Unity/releases/tag/v0.97) ships a universal Unity 6000.7.0f1 build. The selected slice loads UnityPlayer and the ARM64 GameAssembly library with its original IL2CPP metadata. Two space key presses advanced the notices and reached the localized data directory chooser at 800 × 600. This checks native compiled C# code, input, text and rendering. [The engine](https://github.com/0x7c13/Pal3.Unity) requires user-owned original game data. No such data was loaded. The test does not reach gameplay and FMOD reported no audio device.

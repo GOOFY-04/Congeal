@@ -33,6 +33,8 @@ def fixture(native, *, size=64 << 20, limit=128 << 20, alloc_limit=64 << 20, bef
     vm.uc.mem_write(RETURN, struct.pack('<I', 0xD503201F))
     vm._argument_batch()
     extra = ('objc_msgSend', 'objc_autoreleasePoolPush', 'objc_autoreleasePoolPop') if pools else ()
+    if pools:
+        extra += ('mach_absolute_time',)
     if blocks:
         from blocks_abi import Blocks
         vm.callbacks = Blocks(vm)
@@ -504,6 +506,20 @@ class ArenaTests(unittest.TestCase):
             self.assertNotIn(obj, vm.objects)
             self.assertNotIn(pool, vm.objects)
             self.assertFalse(vm.pools)
+
+    def test_heap_and_event_ownership_kinds_never_bind_as_encoders(self):
+        from native_gate import ENCODER_OPS
+        vm = pool_fixture()
+        for kind in ('MTLHeap', 'MTLSharedEvent'):
+            p = vm.obj(kind, dict(device=1))
+            obj = vm.objects[p]
+            self.assertGreaterEqual(obj.slot.binding_kind, len(ENCODER_OPS))
+            start = vm.native_gate.resource_calls
+            for name in ('retain', 'retain', 'release', 'release', 'release'):
+                self.assertEqual(call(vm, 'objc_msgSend', p, vm.selectors[name]), p if name == 'retain' else 0)
+            self.assertEqual(vm.native_gate.resource_calls - start, 2)
+            self.assertNotIn(p, vm.objects)
+            self.assertIsNone(obj.slot)
 
     def test_resource_selectors_invalidate_on_class_and_address_reuse(self):
         from objc_registry import Method

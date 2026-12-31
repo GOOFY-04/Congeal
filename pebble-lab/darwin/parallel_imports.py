@@ -48,7 +48,7 @@ class ScalarImports:
         self.dispose = set()
         self.unfair = set()
         self.lock_calls = self.rw_calls = self.unfair_calls = self.joined_readers = 0
-        self.nil_calls = self.pool_calls = self.heap_calls = self.resource_calls = 0
+        self.nil_calls = self.pool_calls = self.heap_calls = self.resource_calls = self.texture_links = 0
         self.allow_pools = bool(parent.state.pools)
         for index, entry in enumerate(parent.state.entries[:self.count]):
             if (entry.kind == NIL_ARC or (entry.kind == SERVICE and
@@ -344,8 +344,10 @@ class Dispatch:
                         vm.events['sys.116'] += calls
                         self.spec.wall_calls += calls
         if state.resource_count:
-            self.spec.resource_calls += state.resource_count
-            host.publish_resource_sends(state)
+            count = state.resource_count
+            links = host.publish_resource_sends(state)
+            self.spec.resource_calls += count - links
+            self.spec.texture_links += links
         if state.heap_hits:
             host.publish_heap_queries(state.heap_hits)
             self.spec.heap_calls += state.heap_hits

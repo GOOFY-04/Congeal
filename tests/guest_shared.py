@@ -1064,6 +1064,57 @@ class SharedTests(unittest.TestCase):
         self.assertFalse(gate.state.resources)
         self.assertFalse(q.parallel._imports(vm).worker(peer, q, shared=True).state.resources)
 
+    def test_borrowed_texture_links_follow_construction_and_detachment(self):
+        from guest_arena import pool_fixture, call
+        from metal_abi import MetalABI, TEXTURE_DEFAULTS
+        vm = pool_fixture()
+        vm.abi.layout, vm.abi.ref_offsets = {}, {}
+        q, gate = vm.extension.threads, vm.native_gate
+        metal = vm.metal_abi = MetalABI(vm)
+        metal.lib = SimpleNamespace(rm_buffer_texture=lambda *a: 11, rm_texture_view=lambda *a: 12,
+                                    rm_texture_typed=lambda *a: 13)
+        metal._linear_api = lambda: None
+        destroyed = []
+        vm.metal = SimpleNamespace(checked=lambda p: p, destroy=destroyed.append)
+        device = vm.obj('MTLDevice', 1)
+        buf = vm.obj('MTLBuffer', dict(device=device, length=256, storageMode=0))
+        metal.buffers[buf] = dict(handle=2)
+        desc = vm.obj('MTLTextureDescriptor', TEXTURE_DEFAULTS.copy())
+        root = metal._texture(device, desc, linear=(buf, 0, 4))
+        view = metal._texture_view(root, 70, 2, 0, 1, 0, 1)
+        plain = metal._texture(device, desc)
+        buffer, parent = (vm.objc.sel(name) for name in ('buffer', 'parentTexture'))
+        vm.objc._selector_names.update({buffer: 'buffer', parent: 'parentTexture'})
+        self.assertEqual(call(vm, 'objc_msgSend', root, buffer), buf)
+        self.assertEqual(call(vm, 'objc_msgSend', root, parent), 0)
+        self.assertEqual(gate.texture_links, 0)
+        self.assertEqual(call(vm, 'objc_msgSend', plain, buffer), 0)
+        self.assertEqual(call(vm, 'objc_msgSend', view, parent), root)
+        self.assertEqual(gate.texture_links, 2)
+        q.parallel = Parallel(2, shared=True)
+        self.addCleanup(q.parallel.close)
+        vm.uc.mem_write(CODE, struct.pack('<2I', 0xd63f0260, 0xd65f0300))
+        vm.uc.reg_write_batch([(X0, view), (X0+1, buffer), (X0+19, vm.stubs['_objc_msgSend']),
+                               (X0+24, RETURN)])
+        peer = q.start(CODE, view)
+        peer.initial_args = (parent,)
+        self.assertTrue(q.parallel.step(q, CODE, RETURN, 1_000_000))
+        self.assertEqual((vm.uc.reg_read(X0), peer.context.reg_read(X0)), (buf, root))
+        self.assertEqual(q.parallel.report()['committedTextureLinks'], 2)
+        self.assertEqual(q.parallel.report()['committedResourceSends'], 0)
+        self.assertEqual(q.parallel.report()['nativeTraps'], 0)
+        self.assertEqual(vm.events['msg.buffer'], vm.events['msg.parentTexture'])
+        self.assertEqual(gate.texture_links, 4)
+        self.assertEqual((vm.objects[buf][2], vm.objects[root][2]), (2, 2))
+        slot = vm.objects[view].slot
+        vm.ref(root, -1)
+        self.assertEqual(vm.objects[root][2], 1)
+        vm.ref(view, -1)
+        self.assertEqual(destroyed, [12, 11])
+        self.assertEqual((slot.token, slot.texture_buffer, slot.texture_parent), (0, 0, 0))
+        self.assertEqual(vm.objects[buf][2], 1)
+        self.assertNotIn(root, vm.objects)
+
     def test_checked_heap_query_returns_both_registers_and_private_counts(self):
         from guest_arena import pool_fixture
         from metal_abi import MetalABI
@@ -1124,6 +1175,35 @@ class SharedTests(unittest.TestCase):
         vm.ref(device, -1)
         self.assertFalse(gate.state.heap)
         self.assertFalse(spec.worker(peer, s, shared=True).state.heap)
+
+    def test_worker_uptime_read_inside_autorelease_pool(self):
+        import clocks
+        from guest_arena import pool_fixture
+        if not clocks.counter_scale():
+            self.skipTest('uptime counter scale unavailable')
+        vm = pool_fixture()
+        q = vm.extension.threads
+        q.parallel = Parallel(2, shared=True)
+        self.addCleanup(q.parallel.close)
+        # Save the pool, read time, pop the original pool, return the clock.
+        code = (0xd63f0260, 0xaa0003f6, 0xd63f0280, 0xaa0003f7,
+                0xaa1603e0, 0xd63f02a0, 0xaa1703e0, 0xd65f0300)
+        vm.uc.mem_write(CODE, struct.pack('<8I', *code))
+        vm.uc.reg_write_batch([(X0+19, vm.stubs['_objc_autoreleasePoolPush']),
+                               (X0+20, vm.stubs['_mach_absolute_time']),
+                               (X0+21, vm.stubs['_objc_autoreleasePoolPop']), (X0+24, RETURN)])
+        peer = q.start(CODE, 0)
+        start = clocks.uptime_ns()
+        self.assertTrue(q.parallel.step(q, CODE, RETURN, 100_000))
+        end = clocks.uptime_ns()
+        for context in (vm.uc, peer.context):
+            self.assertTrue(start <= context.reg_read(X0) <= end)
+        stats = q.parallel.report()
+        self.assertEqual(stats['committedPoolImports'], 4)
+        self.assertEqual(stats['committedClockCalls'], 2)
+        self.assertEqual(stats['nativeTraps'], 0)
+        self.assertEqual(vm.events['mach_absolute_time'], 2)
+        self.assertFalse(vm.pools or peer.pools)
 
     def test_shared_private_pool_journals(self):
         from guest_arena import pool_fixture, pools

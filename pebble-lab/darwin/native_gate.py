@@ -150,7 +150,10 @@ ARC_PROBES = 4
 RESOURCE_KINDS = {'MTLBuffer': BUFFER, 'MTLTexture': TEXTURE, 'MTLSamplerState': SAMPLER,
                   'MTLComputePipelineState': PIPELINE,
                   'MTLRenderPipelineState': ENCODER_INDEX[RASTER_OPS[0]],
-                  'MTLDepthStencilState': ENCODER_INDEX[RASTER_OPS[1]]}
+                  'MTLDepthStencilState': ENCODER_INDEX[RASTER_OPS[1]],
+                  # Reserved outside the encoder opcode range. Ownership only.
+                  'MTLHeap': 62, 'MTLSharedEvent': 63}
+RESOURCE_METHODS = ('retain', 'release', 'buffer', 'parentTexture')
 # Out-of-line host objects only. The final decrement still runs the normal
 # lifetime code, including release of command and attachment dependencies.
 ARC_OBJECTS = {
@@ -164,7 +167,7 @@ ARC_ONLY = 255
 
 class Owner(ct.Structure):
     _fields_ = [('token', Q), ('refs', Q), ('binding_epoch', Q), ('length', Q), ('binding_kind', Q),
-                ('device', Q), ('pending', Q)]
+                ('device', Q), ('pending', Q), ('texture_buffer', Q), ('texture_parent', Q)]
 
 
 class Ownership(ct.Structure):
@@ -206,6 +209,8 @@ class NativeResource:
 
     def __setitem__(self, i, value):
         if i == 1:
+            if self.slot is not None:
+                self.slot.texture_buffer = self.slot.texture_parent = 0
             self.data = value
             return
         require(i == 2, 'unexpected Metal object mutation')
@@ -223,6 +228,7 @@ class NativeResource:
             self.detached = self.slot.refs
             self.slot.token = self.slot.refs = self.slot.binding_epoch = self.slot.length = 0
             self.slot.device = self.slot.pending = 0
+            self.slot.texture_buffer = self.slot.texture_parent = 0
             self.slot = None
 
 
@@ -274,7 +280,7 @@ HEAP_QUERY = 'heapBufferSizeAndAlignWithLength:options:'
 
 
 class ResourceMethods(ct.Structure):
-    _fields_ = [('slots', ct.POINTER(Owner)), ('selectors', Q*2), ('masks', Q*2)]
+    _fields_ = [('slots', ct.POINTER(Owner)), ('selectors', Q*4), ('masks', Q*2)]
 
 
 class HeapQueries(ct.Structure):
@@ -308,8 +314,8 @@ class NativeGate:
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
                 and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 792 and ct.sizeof(PoolRun) == 3160
-                and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600 and ct.sizeof(HeapQueries) == 2064
-                and ct.sizeof(ResourceMethods) == 40
+                and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1179744 and ct.sizeof(HeapQueries) == 2064
+                and ct.sizeof(ResourceMethods) == 56
                 and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208
                 and ct.sizeof(BindingRun) == 85120,
                 'native import ABI mismatch')
@@ -461,7 +467,7 @@ class NativeGate:
         self.host = HostSends()
         self.pools = PoolRun()
         self.heap_queries = None
-        self.heap_hits = self.bulk_calls = self.resource_calls = 0
+        self.heap_hits = self.bulk_calls = self.resource_calls = self.texture_links = 0
         self.resource_methods = None
         self.state.cosine = ct.cast(self.crt.cos, P)
         self.state.draws = ct.pointer(self.draws)
@@ -542,6 +548,18 @@ class NativeGate:
         self.host.receiver = self.host.guard = 0
         self.lock_cell = None
 
+    def publish_texture_links(self, ptr, buffer, parent):
+        """Only the actual texture constructor knows when its backing is held."""
+        if not self.state.pools:
+            return
+        obj = self.vm.objects.get(ptr)
+        if (type(obj) is not NativeResource or obj.kind != 'MTLTexture' or obj.slot is None
+                or buffer & 1 or obj.slot.token != ptr or type(obj.data) is not dict
+                or obj.data.get('buffer', 0) != buffer or obj.data.get('parentTexture', 0) != parent):
+            return
+        obj.slot.texture_buffer = buffer | 1
+        obj.slot.texture_parent = parent
+
     def capture_resource_method(self, ptr, op, obj):
         vm, a = self.vm, self.state.args
         if (self.message_index is None or not self.state.pools or not ptr or ptr & 15
@@ -553,25 +571,30 @@ class NativeGate:
         if methods is None:
             self.resource_methods = methods = ResourceMethods(self.ownership.slots)
             self.state.resources = ct.pointer(methods)
-        index = int(op == 'release')
+        index = RESOURCE_METHODS.index(op)
         if methods.selectors[index] in (0, a[1]):
             methods.selectors[index] = a[1]
-            methods.masks[index] |= 1 << RESOURCE_KINDS[obj.kind]
+            if index < 2:
+                methods.masks[index] |= 1 << RESOURCE_KINDS[obj.kind]
 
     def publish_resource_sends(self, state):
         count = state.resource_count
         sends = state.resource_sends[:count]
         state.resource_count = 0
         self.objc_calls += count
-        self.resource_calls += count
         self.state.inline_calls += count
         vm = self.vm
         vm.events['objc_msgSend'] += count
+        links = 0
         for token in sends:
-            op = 'release' if token & 1 else 'retain'
+            op = RESOURCE_METHODS[token & 3]
+            links += bool(token & 2)
             vm.events['msg.'+op] += 1
             vm.last_selectors.append(op)
-            vm.recent.append('msg '+op+' '+hex(token & ~1))
+            vm.recent.append('msg '+op+' '+hex(token & ~3))
+        self.resource_calls += count - links
+        self.texture_links += links
+        return links
 
     def forget_device(self, ptr=None):
         if self.heap_queries is not None and (ptr is None or self.heap_queries.receiver == ptr):

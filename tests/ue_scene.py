@@ -121,7 +121,7 @@ def verify(opts, report):
                     'updatedBufferTables', 'committedHeapQueries', 'committedBulkCalls', 'committedEmptyNotifies',
                     'committedQueuedNotifies',
                     'shortServiceTurns', 'committedBlockDisposals', 'skippedPartialSpins', 'committedResourceSends',
-                    'deferredViewSyncs', 'committedReaderJoins', 'engineWidthNanoseconds',
+                    'deferredViewSyncs', 'committedReaderJoins', 'committedTextureLinks', 'engineWidthNanoseconds',
                     'largeEngineWidthNanoseconds'):
             if key in s:  # Also accept archived reports from older engines.
                 summary['parallel'][key] = s[key]

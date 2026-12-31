@@ -380,6 +380,19 @@ stop on pending encoder holds, overflow or the last reference. Weak
 clearing, cleanup and guest overrides remain on the parent. Each lane
 records at most 32 messages before draining its diagnostic history.
 `inlineResourceSends` includes the shared subset `committedResourceSends`.
+Heap and shared-event ownership tags are outside the encoder binding range.
+
+The Metal texture constructor publishes the original buffer and parent
+guest tokens only after it holds their lifetimes. A checked `buffer` or
+`parentTexture` send can then teach the corresponding immutable selector.
+A nil result has a distinct validity bit. Unpublished objects, pending
+encoder holds and mutable selectors take the ordinary path. Detachment or
+object data replacement clears both links. These getters share the bounded
+message history, with separate `inlineTextureLinks` and
+`committedTextureLinks` counters. No getter changes a reference count.
+
+A register-only Mach uptime read can also run inside an open private
+autorelease pool. Clock calls that store into guest memory still drain it.
 
 ### Block capture lifetimes
 
@@ -1270,8 +1283,9 @@ After guest method lookup, host instances send retain, release, autorelease
 and retainCount to the common ownership code. This keeps final release,
 pool teardown and weak references on their original paths. The runtime
 also asks the owning Metal implementation first for selected pipeline
-descriptors and texture links. Buffer and parent texture references are
-read on each send. They never enter the scalar texture cache. Other
+descriptors and texture links. At this stage buffer and parent texture
+references were read on each send. The later native ownership path tracks
+these links separately from the scalar texture cache. Other
 frameworks can still handle unknown selectors.
 
 On one Windows laptop, two shared workers ran each game in A/B/B/A order
