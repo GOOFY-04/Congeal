@@ -1221,6 +1221,82 @@ class SharedTests(unittest.TestCase):
         self.assertFalse(gate.state.heap)
         self.assertFalse(spec.worker(peer, s, shared=True).state.heap)
 
+    def test_worker_keeps_metal_messages_in_pool_order(self):
+        from guest_arena import pool_fixture, call, pools
+        from native_gate import HEAP_QUERY, POOL_ROWS
+        from metal_abi import MetalABI
+        from shared_workers import Outcome
+
+        vm = pool_fixture()
+        s = vm.extension.threads
+        device = vm.obj('MTLDevice', 123)
+        texture = vm.obj('MTLTexture', dict(device=1))
+        retain, release = vm.selectors['retain'], vm.selectors['release']
+        selector = vm.objc.sel(HEAP_QUERY)
+        vm.objc._selector_names[selector] = HEAP_QUERY
+        backend = []
+
+        def requirements(handle, length, options, out):
+            backend.append((handle, length, options))
+            out[0], out[1] = length+11, 128
+            return 1
+
+        metal = vm.metal_abi = MetalABI.__new__(MetalABI)
+        metal.vm, metal.page_size, metal.buffers = vm, 4096, {}
+        metal.lib = SimpleNamespace(rm_buffer_requirements=requirements)
+        vm.metal = SimpleNamespace(checked=lambda p: p, destroy=lambda p: None)
+        vm.uc.reg_write_batch([(X0+2, 4001), (X0+3, 32)])
+        self.assertEqual(call(vm, 'objc_msgSend', device, selector), 4012)
+        self.assertEqual(call(vm, 'objc_msgSend', texture, retain), texture)
+        self.assertEqual(call(vm, 'objc_msgSend', texture, release), 0)
+        pools(vm, 1)
+        before = vm.events['objc_msgSend']
+        # x19..22, x24 and x25 still hold the pool fixture's constants.
+        # x28 saves the open pool. Return the cached pair in x0 and x1.
+        send = 0xd63f0320
+        query = [0xaa1a03e0, 0xaa1b03e1, 0xd281f422, 0xd2800403, send]
+        code = ([0xaa1303e0, 0xaa1403e1, send, 0xaa1503e1, send, 0xaa0003fc]
+                + query + [0xaa1703e0, 0xaa1103e1, send, 0xaa1703e0, 0xaa1603e1, send,
+                           0xaa1c03e0, 0xaa1603e1, send] + query + [0xd65f0300])
+        vm.uc.reg_write_batch([(X0+17, retain), (X0+23, texture), (X0+26, device), (X0+27, selector)])
+        vm.uc.mem_write(CODE+512, struct.pack('<%dI' % len(code), *code))
+        s.parallel = Parallel(2, shared=True)
+        self.addCleanup(s.parallel.close)
+        peer = s.start(CODE+512, 0)
+        self.assertTrue(s.parallel.step(s, CODE+512, RETURN, 1_000_000))
+        for cpu in (vm.uc, peer.context):
+            self.assertEqual((cpu.reg_read(X0), cpu.reg_read(X0+1)), (4012, 128))
+        self.assertFalse(vm.pools or peer.pools)
+        self.assertEqual(vm.objects[texture][2], 1)
+        self.assertEqual(len(backend), 1)
+        stats = s.parallel.report()
+        self.assertEqual(stats['nativeTraps'], 0)
+        self.assertEqual(stats['committedPoolImports'], 6)
+        self.assertEqual(stats['committedHeapQueries'], 4)
+        self.assertEqual(stats['committedResourceSends'], 4)
+        self.assertEqual(stats['committedScalarImports'], 14)
+        self.assertEqual(vm.events['objc_msgSend'] - before, 14)
+        expected = ['alloc', 'init', HEAP_QUERY, 'retain', 'release', 'release', HEAP_QUERY]*2
+        self.assertEqual(list(vm.last_selectors)[-14:], expected)
+        self.assertEqual([i.split()[1] for i in list(vm.recent)[-14:]], expected)
+        # The order log must fill before a release or retain takes effect.
+        # Force a full log on just the first worker in the next group.
+        spec = s.parallel._imports(vm)
+        dispatch = spec.worker(peer, s, shared=True)
+        dispatch.pools.used = 3*POOL_ROWS
+        view = s.parallel.shared.views[0]
+        ctx = vm.uc.context_save()
+        # Begin precisely at the retain pair. Only this lane has a full log.
+        other = spec.worker(s.main, s, shared=True)
+        req = [(view, ctx, CODE+512+4*11, None, dispatch, None),
+               (s.parallel.shared.views[1], vm.uc.context_save(), CODE+512+4*20, None, other, None)]
+        first, second = s.parallel.shared.pool.run(req, RETURN, 100_000, Outcome)
+        self.assertTrue(first.imports.trapped)
+        self.assertEqual(first.pc, vm.stubs['_objc_msgSend'])
+        self.assertEqual(vm.objects[texture][2], 1)
+        self.assertEqual(first.imports.state.resource_count, 0)
+        self.assertFalse(second.imports.trapped)
+
     def test_worker_uptime_read_inside_autorelease_pool(self):
         import clocks
         from guest_arena import pool_fixture

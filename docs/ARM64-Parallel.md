@@ -1180,6 +1180,17 @@ beyond that cursor. After joining, the scheduler publishes each open pool
 on its originating thread before resuming a slow service. Pending ARC
 claims and speculative workers cannot reserve pools. See
 `parallel.committedPoolImports` for worker completions.
+
+A shared worker can perform a checked heap size query, a texture link
+read or a nonfinal resource reference change inside a pool run. These
+operations cannot inspect or retain a pool object. Each lane appends
+their positions to its existing 384-entry message log. The scheduler
+preserves their order with respect to pool creation and release when
+publishing the diagnostic history for that lane. A full log stops the
+worker before the affected reference count or return registers change.
+The parent still handles unknown resources, a final release or a missed
+device query. No Vulkan call is made on a worker.
+
 `inlinePoolMessages` and `inlinePoolFunctions`
 are included in the ordinary Objective-C totals. See the
 [allocator and lifetime tests](../tests/guest_arena.py).

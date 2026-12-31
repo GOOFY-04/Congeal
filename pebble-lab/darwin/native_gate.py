@@ -265,6 +265,7 @@ class HostSends(ct.Structure):
 
 
 POOL_ROWS = 128
+LOG_RESOURCE, LOG_HEAP = 0x4000, 0x8000
 POOL_ALLOC, POOL_INIT, POOL_RELEASE, POOL_PUSH, POOL_POP = range(1, 6)
 
 
@@ -577,7 +578,7 @@ class NativeGate:
             if index < 2:
                 methods.masks[index] |= 1 << RESOURCE_KINDS[obj.kind]
 
-    def publish_resource_sends(self, state):
+    def publish_resource_sends(self, state, *, ordered=False):
         count = state.resource_count
         sends = state.resource_sends[:count]
         state.resource_count = 0
@@ -590,8 +591,9 @@ class NativeGate:
             op = RESOURCE_METHODS[token & 3]
             links += bool(token & 2)
             vm.events['msg.'+op] += 1
-            vm.last_selectors.append(op)
-            vm.recent.append('msg '+op+' '+hex(token & ~3))
+            if not ordered:
+                vm.last_selectors.append(op)
+                vm.recent.append('msg '+op+' '+hex(token & ~3))
         self.resource_calls += count - links
         self.texture_links += links
         return links
@@ -616,13 +618,15 @@ class NativeGate:
         index = (length ^ (length >> 6) ^ (length >> 12) ^ (length >> 18) ^ options) & 63
         h.rows[index][:] = length, options, size, alignment
 
-    def publish_heap_queries(self, count):
+    def publish_heap_queries(self, count, *, ordered=False):
         vm = self.vm
         self.heap_hits += count
         self.objc_calls += count
         self.state.inline_calls += count
         vm.events['objc_msgSend'] += count
         vm.events['msg.'+HEAP_QUERY] += count
+        if ordered:
+            return
         receiver = self.heap_queries.receiver
         n = min(count, max(vm.last_selectors.maxlen, vm.recent.maxlen))
         vm.last_selectors.extend([HEAP_QUERY]*n)
@@ -684,11 +688,15 @@ class NativeGate:
         """Publish reservations before a service, a context switch or an error."""
         self.publish_pools(self.pools, self.vm.pools)
 
-    def publish_pools(self, run, stack):
+    def publish_pools(self, run, stack, state=None):
         """Each lane owns its journal until the entire worker group has joined."""
         vm = self.vm
         count, used = run.count, run.used
         run.count = run.active = run.used = 0
+        if not count:
+            if used:
+                self._send_history(run, used, state)
+            return
         stages = bytes(run.stages)[:count]
         objects, tokens = run.objects, run.tokens
         sizes = vm.sizes.other
@@ -712,17 +720,28 @@ class NativeGate:
         if pushes or pops:
             vm.events['objc_autoreleasePoolPush'] += pushes + pops
             vm.events['objc_autoreleasePoolPop'] += pops
-        if not allocs:
-            return
-        vm.events['objc_msgSend'] += messages
-        vm.events['msg.alloc'] += allocs
-        vm.events['msg.release'] += released
+        if allocs:
+            vm.events['objc_msgSend'] += messages
+            vm.events['msg.alloc'] += allocs
+            vm.events['msg.release'] += released
+        if used:
+            self._send_history(run, used, state)
+
+    def _send_history(self, run, used, state):
         # Only construct the suffix that can remain in the diagnostic deques.
+        # Worker queries and resource operations can cross pool boundaries.
+        vm = self.vm
         keep = max(vm.last_selectors.maxlen, vm.recent.maxlen)
         for code in run.order[max(0, used-keep):used]:
-            stage = code & 3
-            name = ('', 'alloc', 'init', 'release')[stage]
-            ptr = run.receiver if stage == POOL_ALLOC else objects[code >> 2]
+            if code == LOG_HEAP:
+                ptr, name = self.heap_queries.receiver, HEAP_QUERY
+            elif code & LOG_RESOURCE:
+                token = state.resource_sends[code & ~LOG_RESOURCE]
+                ptr, name = token & ~3, RESOURCE_METHODS[token & 3]
+            else:
+                stage = code & 3
+                name = ('', 'alloc', 'init', 'release')[stage]
+                ptr = run.receiver if stage == POOL_ALLOC else run.objects[code >> 2]
             vm.last_selectors.append(name)
             vm.recent.append('msg ' + name + ' ' + hex(ptr))
 

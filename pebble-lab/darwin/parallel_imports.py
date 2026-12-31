@@ -353,17 +353,18 @@ class Dispatch:
                     if self.entries[index].kind == WALL_TIME:
                         vm.events['sys.116'] += calls
                         self.spec.wall_calls += calls
+        ordered = self.pools is not None and bool(self.pools.cursor)
         if state.resource_count:
             count = state.resource_count
-            links = host.publish_resource_sends(state)
+            links = host.publish_resource_sends(state, ordered=ordered)
             self.spec.resource_calls += count - links
             self.spec.texture_links += links
         if state.heap_hits:
-            host.publish_heap_queries(state.heap_hits)
+            host.publish_heap_queries(state.heap_hits, ordered=ordered)
             self.spec.heap_calls += state.heap_hits
-        if self.pools and self.pools.count:
+        if self.pools and (self.pools.count or self.pools.used):
             run = self.pools
-            host.publish_pools(run, self.stack)
+            host.publish_pools(run, self.stack, state)
             host.pools.messages += run.messages
             host.pools.functions += run.functions
             self.spec.pool_calls += run.messages + run.functions

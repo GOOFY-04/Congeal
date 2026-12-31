@@ -117,12 +117,13 @@ _Static_assert(sizeof(HostSends) == 2896, "host sends ABI mismatch");
 // operation is the same monotonic reservation as Darwin.alloc. The Python
 // side publishes sizes, objects, and any live pool before a host callback.
 enum { POOL_ROWS = 128, POOL_ALLOC = 1, POOL_INIT, POOL_RELEASE, POOL_PUSH, POOL_POP };
+enum { POOL_ORDER = POOL_ROWS * 3, LOG_RESOURCE = 0x4000, LOG_HEAP = 0x8000 };
 typedef struct {
     uint64_t receiver, alloc, init, release, messages, functions;
     uint32_t count, active;
     uint64_t objects[POOL_ROWS], tokens[POOL_ROWS];
     uint8_t stages[POOL_ROWS], stack[POOL_ROWS];
-    uint16_t order[POOL_ROWS * 3];
+    uint16_t order[POOL_ORDER];
     uint32_t used;
     // Shared lanes get only this aligned host allocation cursor and
     // frozen bounds. They cannot grow the heap or access its free lists.
@@ -1022,14 +1023,23 @@ static int nil_message(Gate *gate, Entry *entry, uint64_t receiver)
     return 1;
 }
 
-static int resource_send(Gate *gate, uint64_t *x)
+// The parked scheduler gives each shared worker its own pool journal.
+// Addresses in its resource log are already checked guest tokens. Preserve
+// their position relative to alloc/init/release without exposing a pool
+// object to any resource operation.
+static PoolRun *worker_order(Gate *gate)
+{
+    return gate->pools && gate->pools->cursor ? gate->pools : NULL;
+}
+
+static int resource_send(Gate *gate, uint64_t *x, PoolRun *order)
 {
     const ResourceMethods *m = gate->resources;
     uint64_t key = x[0], sel = x[1];
     if (!m || !key || (key & 15) || !sel || gate->resource_count >= 32 ||
         gate->pending || gate->draws->limit || (gate->bindings && gate->bindings->limit) ||
-        descriptor_active(gate) || (gate->host && gate->host->used) || gate->heap_hits ||
-        (gate->pools && gate->pools->count))
+        descriptor_active(gate) || (gate->host && gate->host->used) ||
+        (!order && (gate->heap_hits || (gate->pools && gate->pools->count))))
         return 0;
     unsigned op = 0;
     while (op < 4 && sel != m->selectors[op])
@@ -1073,13 +1083,13 @@ static int resource_send(Gate *gate, uint64_t *x)
     return 0;
 }
 
-static int heap_query(Gate *gate, uint64_t *x)
+static int heap_query(Gate *gate, uint64_t *x, PoolRun *order)
 {
     const HeapQueries *h = gate->heap;
     if (!h || !x[0] || h->receiver != x[0] || h->selector != x[1] ||
         gate->pending || gate->draws->limit || (gate->bindings && gate->bindings->limit) ||
         descriptor_active(gate) || (gate->host && gate->host->used) ||
-        (gate->pools && gate->pools->count))
+        (!order && (gate->resource_count || (gate->pools && gate->pools->count))))
         return 0;
     const uint64_t n = x[2], options = x[3];
     const HeapRow *row = &h->rows[(n ^ (n >> 6) ^ (n >> 12) ^ (n >> 18) ^ options) & 63];
@@ -1098,7 +1108,8 @@ static int pool_send(Gate *gate, const Entry *entry, uint64_t *x)
 {
     PoolRun *r = gate->pools;
     Arena *a = gate->arena;
-    if (!r || (!a && !r->cursor) || gate->pending || gate->draws->limit ||
+    if (!r || (!a && !r->cursor) || (entry->reg == 1 && r->used >= POOL_ORDER) ||
+        gate->pending || gate->draws->limit ||
         (gate->bindings && gate->bindings->limit) || descriptor_active(gate) ||
         (gate->host && gate->host->used))
         return 0;
@@ -1226,12 +1237,22 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     Entry *entry = gate->entries + index;
     if (entry->kind == SERVICE || entry->kind == WORKER_OBJC) {
         if (entry->reg == 1 && x[0] && !(gate->arc_return && *gate->arc_return)) {
-            if (resource_send(gate, x))
+            PoolRun *order = worker_order(gate);
+            // Reserve space before changing a reference count or a register.
+            if (order && order->used >= POOL_ORDER)
+                return 0;
+            if (resource_send(gate, x, order)) {
+                if (order)
+                    order->order[order->used++] = (uint16_t)(LOG_RESOURCE | (gate->resource_count - 1));
                 return 1;
-            if (!gate->resource_count && heap_query(gate, x))
+            }
+            if (heap_query(gate, x, order)) {
+                if (order)
+                    order->order[order->used++] = LOG_HEAP;
                 return 1;
+            }
         }
-        if (gate->resource_count && (x[0] || entry->reg != 1))
+        if (gate->resource_count && (x[0] || entry->reg != 1) && !worker_order(gate))
             return 0; // drain in order before any other journal
     }
     if (entry->kind == WORKER_OBJC) {
