@@ -241,6 +241,7 @@ class Parallel:
         self.compute_stops = self.compute_slices = self.compute_long = self.compute_blocks = 0
         self.unpaired_compute = self.compute_services = self.spin_extensions = 0
         self.early_stops = self.long_partners = self.long_matches = 0
+        self.spin_compute_stops = self.spin_compute_slices = self.spin_compute_long = self.spin_compute_blocks = 0
         self.width_ns = [0] * 9
         self.large_width_ns = [0] * 9
         self.short_starts = {}
@@ -303,6 +304,8 @@ class Parallel:
                     joinedServiceTurns=self.joined_turns, joinedWaitTurns=self.joined_waits,
                     unpairedCompute=self.unpaired_compute, computeServices=self.compute_services,
                     extendedSpinTurns=self.spin_extensions, earlyComputeStops=self.early_stops,
+                    spinComputeStops=self.spin_compute_stops, spinComputeSlices=self.spin_compute_slices,
+                    spinComputeLongSlices=self.spin_compute_long, spinComputeBlocks=self.spin_compute_blocks,
                     predictedPartners=self.long_partners, confirmedPartners=self.long_matches,
                     computeStops=self.compute_stops, computeSlices=self.compute_slices,
                     computeLongSlices=self.compute_long, computeBlocks=self.compute_blocks,
@@ -441,7 +444,7 @@ class Parallel:
         # its FIFO turn before pairing. No peer is moved or run twice.
         target = 0
         for peer in islice(scheduler.ready, 8):
-            if (peer.parallel_spin or peer.parallel_done or peer.wait or peer.exited
+            if (peer.parallel_done or peer.wait or peer.exited
                     or peer.finishing or peer.jit_write or peer.suspensions or peer.resume_object
                     or peer.resume_build or peer.pending_return):
                 continue
@@ -449,7 +452,11 @@ class Parallel:
                 # One complete 4096-block interval suffices for the second
                 # member. A spinner still has its independent hint quota.
                 return 1
-            if not thread.parallel_spin and peer.parallel_blocks >= 8192:
+            # Several idle threads may receive work in one burst. A previous
+            # YIELD exit does not describe the code after the queue wakes.
+            # Observe the parent only. No spinner runs early on a worker.
+            if (peer.parallel_blocks >= 8192 or
+                    (thread.spin_streak >= 2 and peer.spin_streak >= 2 and scheduler.clock.hints)):
                 target = 2
         return target
 
@@ -536,6 +543,11 @@ class Parallel:
                 self.compute_slices += 1
                 self.compute_long += result.blocks >= 4096 and not result.yields
                 self.compute_blocks += result.blocks
+                if thread.spin_compute:
+                    thread.spin_compute = False
+                    self.spin_compute_slices += 1
+                    self.spin_compute_long += result.blocks >= 4096 and not result.yields
+                    self.spin_compute_blocks += result.blocks
             if thread is t:
                 uc.context_restore(result.context)
             else:

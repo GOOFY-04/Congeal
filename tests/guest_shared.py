@@ -1156,6 +1156,23 @@ class SharedTests(unittest.TestCase):
         self.assertLess(q.hint_yields, 40)
         self.assertEqual(stats['sharedRounds'], 0)
 
+    def test_spin_to_compute_rechecks_busy_code_without_advancing_a_hint_loop(self):
+        # Two idle threads execute every YIELD and ADD before going straight
+        # into their independent compute loops. No import wakes either one.
+        words = (0xd2820001, 0xd503203f, 0x91000400, 0xf1000421, 0x54ffffa1,
+                 0xd2a00081, 0x91000400, 0xf1000421, 0x54ffffc1, 0xd65f03c0)
+        vm = workers(2, words)
+        q = vm.scheduler
+        q.parallel.shared.mappings = ((0, 0, 0),)
+        for t in q.ready:
+            t.parallel_spin, t.spin_streak = True, 2
+        values, _, stats = join(vm)
+        self.assertEqual(values, [DATA + 4096 + 4*65536]*2)
+        self.assertEqual(stats['spinComputeStops'], 2)
+        self.assertEqual(stats['spinComputeLongSlices'], 2)
+        self.assertGreater(stats['spinComputeBlocks'], 400000)
+        self.assertEqual(stats['replayedSlices'], 0)
+
     def test_compute_service_continues_with_own_return_and_redirect(self):
         # Both guests reach an unhandled call on their private CPU. The
         # continuation belongs to the caller, including a host tail redirect.

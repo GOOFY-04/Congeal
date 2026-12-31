@@ -72,6 +72,7 @@ class Thread:
     parallel_spin: bool = False
     spin_streak: int = 0
     compute_ready: bool = False
+    spin_compute: bool = False
     render_target: tuple = None
     compute_service: bool = False
     suspensions: int = 0
@@ -1012,6 +1013,7 @@ class Threads:
                             if t.compute_ready:
                                 self.parallel.unpaired_compute += 1
                                 t.compute_ready = False
+                                t.spin_compute = False
                             self.clock.hint_budget = self.parallel.spin_budget(self, t, budget)
                         self.slice_stop = stop
                         self.clock.run(uc, pc, stop, budget, hints=bool(self.ready))
@@ -1022,11 +1024,14 @@ class Threads:
                             # about the length of the following guest work.
                             if not short or self.yielded or hints != self.hint_yields or blocks >= 512:
                                 t.parallel_blocks = blocks
+                            was_spinning = t.parallel_spin
                             t.parallel_spin = (hints != self.hint_yields
                                                and blocks < 192 + 2 * self.clock.hint_budget)
                             t.spin_streak = min(6, t.spin_streak + 1) if t.parallel_spin else 0
                             if self.clock.state.compute_stop and not (self.yielded or self.reslice):
                                 t.compute_ready = True
+                                t.spin_compute = was_spinning
+                                self.parallel.spin_compute_stops += was_spinning
                                 self.parallel.compute_stops += 1
                                 self.parallel.early_stops += self.clock.state.quiet_target == 1
                         self.hint_yields = hints

@@ -96,7 +96,8 @@ class State(ct.Structure):
                 ('blocks', ct.c_uint32), ('status', ct.c_int), ('full_blocks', ct.c_uint64),
                 ('samples', ct.POINTER(BlockSamples)), ('joined', ct.c_void_p),
                 ('interrupts', ct.c_void_p), ('previous', ct.c_uint64),
-                ('quiet', ct.c_uint32), ('compute_stop', ct.c_uint32), ('quiet_target', ct.c_uint32)]
+                ('quiet', ct.c_uint32), ('compute_stop', ct.c_uint32), ('quiet_target', ct.c_uint32),
+                ('prior_quota', ct.c_uint32), ('hint_quota', ct.POINTER(ct.c_uint32))]
 
 
 def build(source=None):
@@ -159,6 +160,7 @@ class SliceClock:
 
         self.hint_budget = 32
         self.quota = (ct.c_uint32 * 2)()
+        self.state.hint_quota = self.quota
         self.hints = False
         register = getattr(uclib, 'congeal_yield_v1', None)
         if self.inline and register:

@@ -26,7 +26,8 @@ typedef struct {
     volatile LONG *joined;
     const uint64_t *interrupts;
     uint64_t previous;
-    uint32_t quiet, compute_stop, quiet_target;
+    uint32_t quiet, compute_stop, quiet_target, prior_quota;
+    const uint32_t *hint_quota;
 } SliceClock;
 
 __declspec(dllexport) void arm_slice(SliceClock *clock, uint64_t microseconds) {
@@ -41,8 +42,10 @@ __declspec(dllexport) void arm_slice(SliceClock *clock, uint64_t microseconds) {
     clock->stopped_at = 0;
     clock->status = 0;
     clock->quiet = clock->compute_stop = 0;
-    if (clock->interrupts)
+    if (clock->interrupts) {
         clock->previous = *clock->interrupts;
+        clock->prior_quota = clock->hint_quota ? *clock->hint_quota : 0;
+    }
     if (clock->blocks)
         clock->full_blocks += 4096 - clock->blocks;
     clock->blocks = 4096;
@@ -80,7 +83,11 @@ __declspec(dllexport) void check_slice(void *engine, uint64_t pc, uint32_t size,
     // service always owns its own stop, never a synthetic return.
     if (clock->interrupts && now.QuadPart < clock->deadline) {
         uint64_t count = *clock->interrupts;
-        clock->quiet = count == clock->previous ? clock->quiet + 1 : 0;
+        // A long stretch of ARM64 YIELD instructions can also be import
+        // free. Count only full intervals without a consumed spin hint.
+        uint32_t quota = clock->hint_quota ? *clock->hint_quota : 0;
+        clock->quiet = count == clock->previous && quota == clock->prior_quota ? clock->quiet + 1 : 0;
+        clock->prior_quota = quota;
         clock->previous = count;
         clock->compute_stop = clock->quiet >= (clock->quiet_target == 1 ? 1u : 2u);
     }
