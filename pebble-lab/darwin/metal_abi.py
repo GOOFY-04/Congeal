@@ -741,6 +741,8 @@ class MetalABI:
             obj = self.vm.objects.get(ptr)
             if type(obj) is resource and obj.slot is not None:
                 obj.slot.storage_info = 0
+                if obj.kind == 'MTLBuffer':
+                    obj.slot.guest_address = obj.slot.guest_length = 0
 
     def release_heap(self,ptr):
         if ptr in self.heaps:
@@ -2041,8 +2043,20 @@ class MetalABI:
                         'invalid modified buffer range')
                 self._modify(self.buffers[receiver], offset, length)
                 return 0
-            if op == 'contents':
-                return self._contents(receiver)
+            if op in ('contents', 'length') and (op == 'contents' or op in value):
+                result = self._contents(receiver) if op == 'contents' else value[op]
+                entry = self.buffers[receiver]
+                if (type(self) is MetalABI and type(obj) is getattr(vm, 'native_resource_type', None)
+                        and obj.slot is not None and obj.slot.storage_info and not entry.get('borrowed')
+                        and type(result) is int and 0 < result < 1 << 64):
+                    if op == 'length':
+                        obj.slot.guest_length = result
+                    elif entry.get('_worker_mapping', (0,))[0] == result:
+                        obj.slot.guest_address = result
+                    else:
+                        return result
+                    vm.native_gate.capture_resource_method(receiver, op, obj)
+                return result
             if op in value:
                 return value[op]
         if kind == 'Class' and value == 'MTLTextureDescriptor':

@@ -35,7 +35,11 @@ typedef struct {
 enum { ARC_SLOTS = 16384, ARC_PROBES = 4 };
 typedef struct {
     uint64_t token, refs, binding_epoch, length, binding_kind, device, pending;
-    uint64_t texture_buffer, texture_parent, storage_info;
+    union {
+        struct { uint64_t texture_buffer, texture_parent; };
+        struct { uint64_t guest_address, guest_length; };
+    };
+    uint64_t storage_info;
 } Owner;
 typedef struct {
     Owner slots[ARC_SLOTS];
@@ -135,13 +139,14 @@ _Static_assert(sizeof(PoolRun) == 3160, "autorelease pool ABI mismatch");
 // Learned selector identities are scoped to a concrete host resource kind.
 // Workers may inspect stable tags and atomically change live counts only.
 // No access to the parent's encoders or ARC handoff state is needed.
-enum { RES_RETAIN, RES_RELEASE, RES_BUFFER, RES_PARENT, RES_HEAP, RES_STORAGE, RES_SIZE, RES_METHODS };
+enum { RES_RETAIN, RES_RELEASE, RES_BUFFER, RES_PARENT, RES_HEAP, RES_STORAGE, RES_SIZE,
+       RES_CONTENTS, RES_LENGTH, RES_METHODS };
 enum { HEAP_KIND = 62 };
 typedef struct {
     Owner *slots;
     uint64_t selectors[RES_METHODS], masks[2];
 } ResourceMethods;
-_Static_assert(sizeof(ResourceMethods) == 80, "resource methods ABI mismatch");
+_Static_assert(sizeof(ResourceMethods) == 96, "resource methods ABI mismatch");
 
 // Only the parked parent updates the device query cache. No native device
 // handle, guest pointer dereference or driver call is needed for a hit.
@@ -1075,12 +1080,18 @@ static int resource_send(Gate *gate, uint64_t *x, PoolRun *order)
                     return 0;
                 x[0] = slot->storage_info;
             } else {
-                // Only the guest token of a retained heap and the buffer's
-                // immutable storage mode. No mapped CPU address or driver state.
+                // Only a guest VA may be returned. The first contents call
+                // always goes through the mapping and ownership checks.
                 uint64_t mode = slot->storage_info & 15;
                 if (slot->binding_kind != BUFFER || !mode || mode > 3)
                     return 0;
-                x[0] = op == RES_HEAP ? slot->storage_info & ~UINT64_C(15) : mode - 1;
+                if (op == RES_CONTENTS || op == RES_LENGTH) {
+                    uint64_t value = op == RES_CONTENTS ? slot->guest_address : slot->guest_length;
+                    if (!value || (op == RES_CONTENTS && mode == 3))
+                        return 0;
+                    x[0] = value;
+                } else
+                    x[0] = op == RES_HEAP ? slot->storage_info & ~UINT64_C(15) : mode - 1;
             }
             gate->resource_sends[gate->resource_count++] = key | op;
             return 1;

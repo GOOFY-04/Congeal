@@ -156,7 +156,8 @@ RESOURCE_KINDS = {'MTLBuffer': BUFFER, 'MTLTexture': TEXTURE, 'MTLSamplerState':
                   'MTLParallelRenderCommandEncoder': 57, 'MTLVertexDescriptor': 58,
                   'MTLCommandBuffer': 59, 'MTLFunctionDescriptor': 60, 'MTLCommandBufferDescriptor': 61,
                   'MTLHeap': 62, 'MTLSharedEvent': 63}
-RESOURCE_METHODS = ('retain', 'release', 'buffer', 'parentTexture', 'heap', 'storageMode', 'size')
+RESOURCE_METHODS = ('retain', 'release', 'buffer', 'parentTexture', 'heap', 'storageMode', 'size',
+                    'contents', 'length')
 # Out-of-line host objects only. The final decrement still runs the normal
 # lifetime code, including release of command and attachment dependencies.
 ARC_OBJECTS = {
@@ -170,9 +171,23 @@ ARC_OBJECTS = {
 ARC_ONLY = 255
 
 
+class _TextureLinks(ct.Structure):
+    _fields_ = [('texture_buffer', Q), ('texture_parent', Q)]
+
+
+class _BufferInfo(ct.Structure):
+    _fields_ = [('guest_address', Q), ('guest_length', Q)]
+
+
+class _ResourceInfo(ct.Union):
+    _anonymous_ = ('texture', 'buffer')
+    _fields_ = [('texture', _TextureLinks), ('buffer', _BufferInfo)]
+
+
 class Owner(ct.Structure):
+    _anonymous_ = ('info',)
     _fields_ = [('token', Q), ('refs', Q), ('binding_epoch', Q), ('length', Q), ('binding_kind', Q),
-                ('device', Q), ('pending', Q), ('texture_buffer', Q), ('texture_parent', Q), ('storage_info', Q)]
+                ('device', Q), ('pending', Q), ('info', _ResourceInfo), ('storage_info', Q)]
 
 
 class Ownership(ct.Structure):
@@ -327,7 +342,7 @@ class NativeGate:
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
                 and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 800 and ct.sizeof(PoolRun) == 3160
                 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 32784
-                and ct.sizeof(ResourceMethods) == 80
+                and ct.sizeof(ResourceMethods) == 96
                 and ct.sizeof(AttachmentRun) == 408 and ct.sizeof(TextureRun) == 208
                 and ct.sizeof(BindingRun) == 85120,
                 'native import ABI mismatch')

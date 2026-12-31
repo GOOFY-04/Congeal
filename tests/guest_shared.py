@@ -1232,6 +1232,48 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(vm.objects[buf][2], 1)
         self.assertNotIn(root, vm.objects)
 
+    def test_buffer_getters_only_publish_live_guest_mapping_and_exact_length(self):
+        from guest_arena import pool_fixture, call
+        from metal_abi import MetalABI
+        vm = pool_fixture()
+        vm.abi.layout, vm.abi.ref_offsets, vm.trace = {}, {}, []
+        q, gate = vm.extension.threads, vm.native_gate
+        metal = vm.metal_abi = MetalABI(vm)
+        memory = (ct.c_ubyte*(metal.page_size+16))()
+        host = (ct.addressof(memory)+15) & -16
+        maps = []
+        metal.lib = SimpleNamespace(rm_buffer=lambda *a: 13, rm_buffer_device_local=lambda _: False,
+                                    rm_contents=lambda h: maps.append(h) or host)
+        vm.metal = SimpleNamespace(checked=lambda p: p, destroy=lambda _: None)
+        device = vm.obj('MTLDevice', 1)
+        buf = metal._buffer(device, 77, 0)
+        private = metal._buffer(device, 9, 32)
+        slot = vm.objects[buf].slot
+        contents, length = (vm.objc.sel(name) for name in ('contents', 'length'))
+        vm.objc._selector_names.update({contents: 'contents', length: 'length'})
+        self.assertEqual(slot.guest_address, 0)
+        addr = call(vm, 'objc_msgSend', buf, contents)
+        self.assertNotEqual(addr, host)
+        self.assertEqual(slot.guest_address, addr)
+        self.assertEqual(call(vm, 'objc_msgSend', buf, length), 77)
+        self.assertEqual(call(vm, 'objc_msgSend', private, contents), 0)
+        self.assertEqual(gate.storage_queries, 0)
+        vm.uc.mem_write(CODE, struct.pack('<2I', 0xd63f0260, 0xd65f0300))
+        vm.uc.reg_write_batch([(X0, buf), (X0+1, contents), (X0+19, vm.stubs['_objc_msgSend']),
+                               (X0+24, RETURN)])
+        q.parallel = Parallel(2, shared=True)
+        self.addCleanup(q.parallel.close)
+        peer = q.start(CODE, buf)
+        peer.initial_args = (length,)
+        self.assertTrue(q.parallel.step(q, CODE, RETURN, 200_000))
+        self.assertEqual((vm.uc.reg_read(X0), peer.context.reg_read(X0)), (addr, 77))
+        self.assertEqual(q.parallel.report()['committedStorageQueries'], 2)
+        self.assertEqual(maps, [13])
+        vm.ref(buf, -1)
+        self.assertEqual((slot.token, slot.guest_address, slot.guest_length), (0, 0, 0))
+        with self.assertRaises(u.UcError):
+            vm.uc.mem_read(addr, 1)
+
     def test_buffer_storage_getters_require_live_constructor_metadata(self):
         from guest_arena import pool_fixture, call
         from metal_abi import MetalABI
