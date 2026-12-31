@@ -241,6 +241,8 @@ def counters(vm):
         batchedAttachmentCalls=vm.native_gate.attachment_calls if vm.native_gate else 0,
         batchedTextureQueries=vm.native_gate.texture_calls if vm.native_gate else 0,
         batchedColorQueries=vm.native_gate.color_queries if vm.native_gate else 0,
+        batchedVertexCalls=vm.native_gate.vertex_calls if vm.native_gate else 0,
+        deferredVertexDefaults=getattr(vm.pipeline, 'deferred_vertex_defaults', 0),
         reusedBindingChecks=vm.native_gate.reused_bindings if vm.native_gate else 0,
         batchedComputeBindings=vm.native_gate.binding_calls if vm.native_gate else 0,
         batchedComputeDispatches=vm.native_gate.dispatch_calls if vm.native_gate else 0,

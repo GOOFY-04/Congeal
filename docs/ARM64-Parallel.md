@@ -1460,6 +1460,19 @@ A 49-frame Director's Cut smoke test recorded 22,830 short fills including
 image checks and six pointer events passed with no shared fallback,
 replayed slice or pipeline failure. This is a functional check.
 
+### Vertex descriptor resets
+
+A nil assignment to an unobserved vertex attribute or buffer layout
+leaves the slot empty. The first read creates the default object. An
+existing slot keeps its token and gets fresh defaults so that earlier
+references still observe the reset. `deferredVertexDefaults` counts the
+empty resets. After a checked array getter the parent can handle up to
+64 repeated getters and nil assignments to the same descriptor's live
+arrays in native code. `batchedVertexCalls` counts those sends. The run
+drains in order before a slot read, copy, mutation or context switch.
+Non-nil replacements, out-of-range indices, guest overrides on either
+class or an ancestor and unknown selectors keep the usual dispatch path.
+
 ### Synchronous Metal builds on a shared scheduler
 
 When a guest worker directly requests a render pipeline and another guest

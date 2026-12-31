@@ -101,6 +101,15 @@ typedef struct {
     uint8_t codes[MAX_ATTACHMENT];
 } TextureRun;
 
+// Parent-only. A getter for an already owned array or a nil assignment
+// to one of its 31 slots. The last five-bit value denotes the getter.
+enum { MAX_VERTEX_SENDS = 64 };
+typedef struct {
+    uint64_t receiver, arrays[2], getters[2], setter;
+    uint32_t index, used;
+    uint8_t codes[MAX_VERTEX_SENDS];
+} VertexRun;
+
 // Only the parent runs these checked objc_msgSend operations. A
 // Foundation lock shares the scheduler's out-of-line ownership cell.
 // Positions keep the event history interleaved with compute records.
@@ -207,6 +216,7 @@ typedef struct {
     const ResourceMethods *resources;
     uint64_t resource_count, resource_sends[32];
     uint64_t joined_readers, interrupts;
+    VertexRun *vertex;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -215,7 +225,8 @@ _Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 1310816, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 408, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
-_Static_assert(sizeof(Gate) == 800 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(VertexRun) == 120, "vertex run ABI mismatch");
+_Static_assert(sizeof(Gate) == 808 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
@@ -247,7 +258,8 @@ static Owner *owner(Ownership *state, uint64_t token)
 static int descriptor_active(const Gate *gate)
 {
     return (gate->attachment && gate->attachment->child) ||
-           (gate->texture && gate->texture->receiver);
+           (gate->texture && gate->texture->receiver) ||
+           (gate->vertex && gate->vertex->receiver);
 }
 
 // In CLI code without a pool, a +1 result can pass to the caller unchanged.
@@ -381,6 +393,27 @@ static int append_texture(TextureRun *run, uint32_t index, const uint64_t *args,
         if (args[1] == run->selectors[i]) {
             run->codes[run->used++] = (uint8_t)i;
             *result = run->values[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int append_vertex(VertexRun *run, uint32_t index, const uint64_t *x, uint64_t *result)
+{
+    if (!run || !run->receiver || index != run->index || !x[1] || run->used >= MAX_VERTEX_SENDS)
+        return 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!run->arrays[i])
+            continue;
+        if (x[0] == run->receiver && x[1] == run->getters[i]) {
+            run->codes[run->used++] = (uint8_t)(32 * i + 31);
+            *result = run->arrays[i];
+            return 1;
+        }
+        if (x[0] == run->arrays[i] && x[1] == run->setter && !x[2] && x[3] < 31) {
+            run->codes[run->used++] = (uint8_t)(32 * i + x[3]);
+            *result = 0;
             return 1;
         }
     }
@@ -1421,7 +1454,8 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     } else if (entry->kind == SERVICE) {
         if (!(entry->reg == 1 && host_send(gate, x)) &&
             !append_attachment(gate->attachment, index, x, x) &&
-            !append_texture(gate->texture, index, x, x))
+            !append_texture(gate->texture, index, x, x) &&
+            !append_vertex(gate->vertex, index, x, x))
             return 0;
     } else if (entry->kind != NIL_ARC || !count_arc(gate, entry, x)) {
         return 0;
@@ -1883,7 +1917,8 @@ static int service_import(void *uc, Gate *gate, uint32_t index)
     if ((!gate->pools || !gate->pools->count) &&
         (append_draw(gate->draws, index, gate->args) || append_binding(uc, gate, index, gate->args, NULL) ||
          append_attachment(gate->attachment, index, gate->args, &output) ||
-         append_texture(gate->texture, index, gate->args, &output))) {
+         append_texture(gate->texture, index, gate->args, &output) ||
+         append_vertex(gate->vertex, index, gate->args, &output))) {
         if (gate->write(uc, gate->x0, &output))
             gate->fallback(uc, UINT32_MAX);
         return 1;

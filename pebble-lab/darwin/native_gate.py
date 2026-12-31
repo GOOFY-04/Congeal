@@ -270,6 +270,15 @@ class AttachmentRun(ct.Structure):
                 ('values', Q * ATTACH_SLOTS), ('index', U), ('used', U), ('codes', ct.c_ubyte * ATTACH_SLOTS)]
 
 
+VERTEX_GETTERS = ('attributes', 'layouts')
+VERTEX_SET = ('setObject:atIndexedSubscript:',)
+
+
+class VertexRun(ct.Structure):
+    _fields_ = [('receiver', Q), ('arrays', Q * 2), ('getters', Q * 2), ('setter', Q),
+                ('index', U), ('used', U), ('codes', ct.c_ubyte * 64)]
+
+
 class TextureRun(ct.Structure):
     _fields_ = [('receiver', Q), ('selectors', Q * len(TEXTURE_QUERIES)),
                 ('values', Q * len(TEXTURE_QUERIES)), ('index', U), ('used', U),
@@ -337,17 +346,17 @@ class Gate(ct.Structure):
                 ('heap', ct.POINTER(HeapQueries)), ('heap_hits', Q),
                 ('waiting_conditions', ct.POINTER(Q)), ('wake_group', P), ('byrefs', ct.POINTER(Q)),
                 ('resources', ct.POINTER(ResourceMethods)), ('resource_count', Q), ('resource_sends', Q*32), ('joined_readers', Q),
-                ('interrupts', Q)]
+                ('interrupts', Q), ('vertex', ct.POINTER(VertexRun))]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 800 and ct.sizeof(PoolRun) == 3232
+                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 808 and ct.sizeof(PoolRun) == 3232
                 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 32784
                 and ct.sizeof(ResourceMethods) == 96
-                and ct.sizeof(AttachmentRun) == 408 and ct.sizeof(TextureRun) == 208
+                and ct.sizeof(AttachmentRun) == 408 and ct.sizeof(TextureRun) == 208 and ct.sizeof(VertexRun) == 120
                 and ct.sizeof(BindingRun) == 85120,
                 'native import ABI mismatch')
         self.vm = vm
@@ -371,6 +380,9 @@ class NativeGate:
         self.attachment_selectors = None
         self.attachment_names = -1
         self.host_methods = {}
+        self.vertex = VertexRun()
+        self.vertex_context = None
+        self.vertex_names, self.vertex_calls = -1, 0
         self.texture = TextureRun()
         self.texture_calls = self.texture_names = self.color_queries = 0
         self.query_ops = TEXTURE_QUERIES
@@ -517,6 +529,7 @@ class NativeGate:
             self.state.bindings = ct.pointer(self.bindings)
             self.state.attachment = ct.pointer(self.attachment)
             self.state.texture = ct.pointer(self.texture)
+            self.state.vertex = ct.pointer(self.vertex)
             self.state.host = ct.pointer(self.host)
             if self.arena and vm.frameworks:
                 if (vm.service == Darwin.service.__get__(vm) and vm.dispatch == Darwin.dispatch.__get__(vm)
@@ -1169,6 +1182,63 @@ class NativeGate:
             run.values[:] = values
             run.index, run.receiver = index, receiver
 
+    def capture_vertex(self, receiver, op, data):
+        """Coalesce array getters and nil assignments on one host vertex descriptor."""
+        from pipeline_abi import ATTR, LAYOUT, VERTEX
+        vm, index, run = self.vm, self.message_index, self.vertex
+        if (index is None or not self.ownership or not vm.objc.registered or vm.pending_graphics
+                or receiver != self.state.args[0] or receiver in vm.objc.records
+                or vm.callbacks.deallocators or not self._builtin_methods(VERTEX, VERTEX_GETTERS)):
+            return
+        frozen = vm.objc._selector_names
+        if frozen.get(self.state.args[1]) != op:
+            return
+        if self.vertex_names != len(frozen):
+            names = {name: ptr for ptr, name in frozen.items() if name in VERTEX_GETTERS + VERTEX_SET}
+            run.getters[:] = tuple(names.get(k, 0) for k in VERTEX_GETTERS)
+            run.setter = names.get(VERTEX_SET[0], 0)
+            self.vertex_names = len(frozen)
+        if not run.setter:
+            return
+        arrays = [None, None]
+        for i, element in enumerate((ATTR, LAYOUT)):
+            token = data.get(VERTEX_GETTERS[i], 0)
+            run.arrays[i] = 0
+            if not token:
+                continue
+            obj = vm.objects.get(token)
+            kind = element + 'Array'
+            if (not obj or obj[0] != kind or type(obj[1]) is not dict
+                    or obj[1].get('element') != element or obj[1].get('count') != 31
+                    or token in vm.objc.records or not self._builtin_methods(kind, VERTEX_SET)):
+                return
+            arrays[i] = obj[1]
+            run.arrays[i] = token
+        self.vertex_context = arrays
+        run.index, run.receiver = index, receiver
+
+    def _flush_vertex(self):
+        vm, run, arrays = self.vm, self.vertex, self.vertex_context
+        self.vertex_context = None
+        count, receiver = run.used, run.receiver
+        run.receiver = run.used = 0
+        if not count:
+            return
+        self.vertex_calls += count
+        self.objc_calls += count
+        vm.events['objc_msgSend'] += count
+        tokens = run.arrays[:]
+        for code in run.codes[:count]:
+            i, slot = divmod(code, 32)
+            if slot == 31:
+                op, ptr = VERTEX_GETTERS[i], receiver
+            else:
+                vm.pipeline.reset_vertex_slot(arrays[i], slot)
+                op, ptr = VERTEX_SET[0], tokens[i]
+            vm.events['msg.' + op] += 1
+            vm.last_selectors.append(op)
+            vm.recent.append('msg ' + op + ' ' + hex(ptr))
+
     def capture_color(self, receiver, op, data):
         """Read scalar fields only until another import or the next slice."""
         vm, run, index = self.vm, self.texture, self.message_index
@@ -1374,6 +1444,8 @@ class NativeGate:
             self._flush_attachments()
         elif self.texture.receiver:
             self._flush_texture()
+        elif self.vertex_context:
+            self._flush_vertex()
         if self.host.used:
             self._flush_host()
 

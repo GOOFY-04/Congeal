@@ -1319,6 +1319,66 @@ def send_attachments(vm, calls, count=1):
     return invoke(vm, [c[1:] for c in calls], count, receivers=[c[0] for c in calls])
 
 
+class VertexResets(unittest.TestCase):
+    @staticmethod
+    def fixture(native):
+        from pipeline_abi import PipelineABI, VERTEX
+        vm = ColorQueries.fixture(native)
+        vm.pipeline = PipelineABI(vm)
+        vm.objc._selector_names.update({610: 'attributes', 611: 'layouts',
+                                        612: 'setObject:atIndexedSubscript:', 613: 'stride'})
+        tokens = iter(range(0x3000, 0x4000, 32))
+        vm.alloc = lambda size: next(tokens)
+        v = vm.obj(VERTEX, {})
+        m = vm.pipeline.send
+        a, b = m(v, 'attributes', ()), m(v, 'layouts', ())
+        slot = m(b, 'objectAtIndexedSubscript:', (30,))
+        m(slot, 'setStride:', (64,))
+        return vm, v, a, b, slot
+
+    def test_nil_reset_drains_before_getters_and_preserves_escaped_slot(self):
+        histories = []
+        for native in (False, True):
+            vm, v, a, b, slot = self.fixture(native)
+            calls = ((v, 610), (a, 612, 0, 6), (v, 611), (b, 612, 0, 30))
+            self.assertEqual(send_attachments(vm, calls*19+((slot, 613),)), 19*(a+b))
+            self.assertEqual(vm.objects[a][1]['entries'], {})
+            self.assertEqual(vm.objects[b][1]['entries'], {30: slot})
+            self.assertEqual(vm.pipeline.deferred_vertex_defaults, 19)
+            self.assertEqual(vm.pipeline.send(slot, 'stride', ()), 0)
+            histories.append((vm.events, vm.last_selectors))
+            if native:
+                expected = ['msg ' + vm.objc._selector_names[sel] + ' ' + hex(p)
+                            for p, sel, *_ in calls*19+((slot, 613),)]
+                self.assertEqual(list(vm.recent), expected[-vm.recent.maxlen:])
+        self.assertEqual(histories[0], histories[1])
+        self.assertGreater(vm.native_gate.vertex_calls, 64)
+        self.assertFalse(vm.native_gate.vertex.receiver)
+        self.assertEqual(vm.native_gate.objc_calls, 77)
+
+    def test_miss_keeps_copy_bounds_and_category_dispatch(self):
+        from objc_registry import ClassInfo, Method
+        from pipeline_abi import LAYOUT
+        vm, v, a, b, slot = self.fixture(True)
+        calls = ((v, 611), (b, 612, slot, 3), (v, 611), (b, 612, 0, 30))
+        self.assertEqual(send_attachments(vm, calls), 2*b)
+        copy = vm.objects[b][1]['entries'][3]
+        self.assertEqual(vm.objects[copy][1]['stride'], 64)
+        self.assertEqual(vm.objects[slot][1]['stride'], 0)
+        with self.assertRaisesRegex(ValueError, 'index out of bounds'):
+            send_attachments(vm, ((v, 611), (b, 612, 0, 31)))
+        vm, v, a, b, slot = self.fixture(True)
+        name = LAYOUT+'Array'
+        vm.objc.classes[name] = 11
+        cls = vm.objc.records[11] = ClassInfo(11, name, 12, 0, 32, False, True)
+        op = 'setObject:atIndexedSubscript:'
+        cls.methods[op] = Method(op, 612, '', CODE+64, False)
+        vm.objc._implementations[11, op] = CODE+64
+        self.assertEqual(send_attachments(vm, ((v, 611), (b, 612, 0, 30))), 2*b+7)
+        self.assertEqual(vm.objects[slot][1]['stride'], 64)
+        self.assertEqual(vm.native_gate.vertex_calls, 0)
+
+
 class ColorQueries(unittest.TestCase):
     @staticmethod
     def fixture(native=True):

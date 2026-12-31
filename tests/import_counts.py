@@ -64,7 +64,8 @@ def check_fast_imports(row, *, draws=None):
     inline = row.get('inlineImportCalls', 0)
     total = row.get('nativeObjCCalls', 0)
     messages = (nil, row.get('nativeNilMessages', 0), refs, draws, indexed, bindings,
-                render, states, attachments, queries, row.get('batchedColorQueries', 0), dispatches, barriers)
+                render, states, attachments, queries, row.get('batchedColorQueries', 0),
+                row.get('batchedVertexCalls', 0), dispatches, barriers)
     if (('nativeResourceCalls' in row) != ('nativeStrongStores' in row)
             or ('batchedComputeDispatches' in row) != ('batchedComputeBarriers' in row)
             or not all(type(v) is int and v >= 0 for v in

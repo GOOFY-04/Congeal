@@ -149,7 +149,7 @@ class PipelineABI:
         self.compute_keys = {}
         self.idle_compute = OrderedDict()
         self.samplers = {}
-        self.unused_layouts = 0
+        self.unused_layouts = self.deferred_vertex_defaults = 0
         self._owned = {}
         self._arrays = {}
         self.render_creates = 0
@@ -280,6 +280,16 @@ class PipelineABI:
             entries[index] = self.vm.obj(kind, DEFAULTS[kind].copy())
             self._arrays.setdefault(owner, []).append(entries[index])
         return entries[index]
+
+    def reset_vertex_slot(self, array, index):
+        # No backing object is needed for an unobserved default. An
+        # existing slot may have escaped, so reset it in place by token.
+        require(0 <= index < array['count'], 'Metal descriptor index out of bounds')
+        entry = array['entries'].get(index)
+        if entry is None:
+            self.deferred_vertex_defaults += 1
+        else:
+            self.vm.objects[entry][1] = DEFAULTS[array['element']].copy()
 
     def _entries(self, desc, name, element):
         if name not in desc:
@@ -681,6 +691,9 @@ class PipelineABI:
             if op == 'setObject:atIndexedSubscript:':
                 child, index = args[:2]
                 element = value['element']
+                if not child and element in (ATTR, LAYOUT):
+                    self.reset_vertex_slot(value, index)
+                    return 0
                 source = vm.handle(child, element) if child else DEFAULTS[element]
                 require(source is not None, 'uninitialized descriptor subscript')
                 entry = self._entry(p, value, index)
@@ -742,7 +755,10 @@ class PipelineABI:
             vm.ref(ptr, -1)
             value[op] = ptr
         if (kind, op) in ARRAYS:
-            return self._array(p, value, kind, op)
+            array = self._array(p, value, kind, op)
+            if kind == VERTEX and (gate := getattr(vm, 'native_gate', None)):
+                gate.capture_vertex(p, op, value)
+            return array
         if op.startswith('is') and op[2:3].isupper():
             key = op[2].lower() + op[3:]
             if key in BOOL_FIELDS and key in value:
