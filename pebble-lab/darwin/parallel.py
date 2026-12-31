@@ -239,6 +239,7 @@ class Parallel:
         self.service_turns = self.partial_spins = 0
         self.joined_turns = self.joined_waits = 0
         self.compute_stops = self.compute_slices = self.compute_long = self.compute_blocks = 0
+        self.unpaired_compute = self.compute_services = self.spin_extensions = 0
         self.width_ns = [0] * 9
         self.large_width_ns = [0] * 9
         self.short_starts = {}
@@ -296,6 +297,8 @@ class Parallel:
                     preferredLongPeers=self.long_selections,
                     shortServiceTurns=self.service_turns, skippedPartialSpins=self.partial_spins,
                     joinedServiceTurns=self.joined_turns, joinedWaitTurns=self.joined_waits,
+                    unpairedCompute=self.unpaired_compute, computeServices=self.compute_services,
+                    extendedSpinTurns=self.spin_extensions,
                     computeStops=self.compute_stops, computeSlices=self.compute_slices,
                     computeLongSlices=self.compute_long, computeBlocks=self.compute_blocks,
                     largeOverlapRounds=self.busy_rounds,
@@ -437,13 +440,34 @@ class Parallel:
                             or peer.resume_build or peer.pending_return)
                    for peer in islice(scheduler.ready, 8))
 
+    def spin_budget(self, scheduler, t, micros):
+        # A hint never substitutes for an instruction. Keep the normal
+        # deadline and a finite quota, even if all peers are spinning.
+        if (t.spin_streak < 2 or micros < 2000 or not self.shared.mappings
+                or not scheduler.ready or t.pending_return or t.finishing or t.jit_write
+                or scheduler.block_profile or not scheduler.main.wait and scheduler._interactive()):
+            return 32
+        self.spin_extensions += 1
+        return 32 << min(4, t.spin_streak - 1)
+
+    def _can_service(self, scheduler, pc, micros):
+        t = scheduler.current
+        return (self.shared and t.parallel_service and t.parallel_service == pc
+                and micros >= 2000 and not (t.pending_return or t.finishing or t.jit_write
+                or scheduler.block_profile or not scheduler.main.wait and scheduler._interactive()
+                or scheduler.vm.pending_graphics is not None))
+
+    def continue_compute(self, scheduler, pc, micros):
+        if (not self._can_service(scheduler, pc, micros) or not self.shared.mappings
+                or scheduler.vm.imports.get(pc) in _WAIT_IMPORTS):
+            return False
+        self.compute_services += 1
+        return True
+
     def service_turn(self, scheduler, pc, micros, *, joined=False):
         """Finish an unexecuted SVC on its owning guest's parent context."""
         t = scheduler.current
-        if (not self.shared or not t.parallel_service or t.parallel_service != pc
-                or micros < 2000 or t.pending_return or t.finishing or t.jit_write
-                or scheduler.block_profile or not scheduler.main.wait and scheduler._interactive()
-                or scheduler.vm.pending_graphics is not None):
+        if not self._can_service(scheduler, pc, micros):
             return False
         # A stopped peer is now at the front of the ordinary FIFO. Enter
         # the wait through the canonical SVC before requeuing it. Its wait
@@ -493,6 +517,7 @@ class Parallel:
         for (thread, start), result in zip(group, rows, strict=True):
             if self.shared.mappings:
                 self._sample_start(start, result, scheduler.vm.imports)
+            thread.compute_service = bool(thread.compute_ready and result.imports.trapped)
             if thread.compute_ready:
                 thread.compute_ready = False
                 self.compute_slices += 1
@@ -510,6 +535,7 @@ class Parallel:
             # once on the parent before selecting this thread again.
             thread.parallel_blocks = result.blocks
             thread.parallel_spin = bool(result.yields and result.blocks < 256)
+            thread.spin_streak = min(6, thread.spin_streak + 1) if thread.parallel_spin else 0
             if result.imports.trapped:
                 thread.parallel_service = result.pc
             self.import_calls += result.imports.publish(scheduler.vm)
@@ -569,7 +595,7 @@ class Parallel:
         # With no peers left out, a spinner can wait for a running guest
         # to publish more work. Otherwise give the queued producer a turn.
         probe = mapped and len(scheduler.ready) < self.workers
-        if mapped and t.parallel_spin and not probe:
+        if mapped and t.parallel_spin and (not probe or t.spin_streak >= 2):
             self.spin_skips += 1
             return False
         # A service-heavy pair should not throttle unrelated CPU jobs. In
@@ -612,6 +638,12 @@ class Parallel:
                 reason = 'peerBusy'
             elif nxt.resume_object or nxt.resume_build:
                 reason = 'peerResume'
+            elif mapped and t.compute_ready != nxt.compute_ready:
+                # Do not use a service continuation as filler for a known
+                # compute slice. It gets its own chance to reach the probe.
+                reason = 'peerBusy'
+            elif mapped and nxt.parallel_spin and nxt.spin_streak >= 2:
+                reason = 'peerBusy'
             elif mapped and not probe and (nxt.parallel_spin or self.cooldown and nxt.parallel_blocks < 4096):
                 reason = 'cooldown' if self.cooldown else 'peerBusy'
             elif len(group) == self.workers and nxt.parallel_blocks < 4096:

@@ -465,6 +465,11 @@ including flags. It takes an ordinary turn if no pair is available. Pending
 ARC, UI priority, JIT writes, profiling and short service turns disable the
 probe. `computeStops` counts yields. `computeSlices`, `computeLongSlices`
 and `computeBlocks` describe work actually resumed on a shared engine.
+Ordinary graphics groups pair these continuations only with each other.
+`unpairedCompute` counts serial resumptions. If a pair traps on a non-wait
+service, its callers can execute the service and continue on the parent at
+their own FIFO turns without an extra round trip through the queue. The
+normal PC and callback rules apply. `computeServices` counts these turns.
 
 ### Condition variables on shared workers
 
@@ -568,8 +573,12 @@ can include spinning or OS preemption. They cannot establish CPU utilization.
 ## Spin waits and thread lifetime
 
 On the original engine the optional YIELD hook counts hints within a slice
-only when another guest context is ready. After 32 hints it returns to
-the scheduler at the next instruction. WFE, WFI, exclusive accesses and
+only when another guest context is ready. Normally 32 hints return control
+to the scheduler at the next instruction. During mapped graphics work, two
+consecutive short hint exits keep a spinner on the original engine and
+increase this quota in steps up to 512, counted by `extendedSpinTurns`.
+The ordinary slice clock and foreground deadline remain active. A slice
+doing other work clears the streak. WFE, WFI, exclusive accesses and
 barriers retain their previous behavior. Engines without this extension
 still use the normal timer. `scheduledYields` counts these voluntary
 returns on the canonical machine.

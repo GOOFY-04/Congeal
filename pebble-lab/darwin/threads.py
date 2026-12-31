@@ -70,7 +70,9 @@ class Thread:
     parallel_service: int = 0
     parallel_blocks: int = -1
     parallel_spin: bool = False
+    spin_streak: int = 0
     compute_ready: bool = False
+    compute_service: bool = False
     suspensions: int = 0
     policy_hints: dict = field(default_factory=dict)
     signal_mask: int = 0
@@ -976,7 +978,13 @@ class Threads:
                 # FIFO turn instead of saving and restoring the same PC.
                 joined = t.parallel_done
                 t.parallel_done = False
-                if joined:
+                if (t.compute_service and pc == t.parallel_service and pc != stop
+                        and self.parallel and self.parallel.continue_compute(self, pc, budget)):
+                    # At this thread's own FIFO turn, run its pending SVC and
+                    # let the normal clock find the next compute interval.
+                    # A wait, callback or redirected return still takes effect.
+                    run_parent, short = True, False
+                elif joined:
                     short = (pc != stop and t.parallel_service and self.parallel
                              and self.parallel.service_turn(self, pc, budget, joined=True))
                     run_parent = short
@@ -990,6 +998,7 @@ class Threads:
                         # exact resulting PC. Never synthesize a return via LR.
                         self.reschedule()
                     t.parallel_service = 0
+                    t.compute_service = False
                     if gate:
                         gate.begin_slice()
                     try:
@@ -998,7 +1007,10 @@ class Threads:
                             before = self.clock.blocks
                             if (not short and gate and self.parallel.probe_compute(self, t, budget)):
                                 self.clock.state.interrupts = gate.interrupt_count
-                            t.compute_ready = False
+                            if t.compute_ready:
+                                self.parallel.unpaired_compute += 1
+                                t.compute_ready = False
+                            self.clock.hint_budget = self.parallel.spin_budget(self, t, budget)
                         self.slice_stop = stop
                         self.clock.run(uc, pc, stop, budget, hints=bool(self.ready))
                         hints = self.clock.yields
@@ -1008,7 +1020,9 @@ class Threads:
                             # about the length of the following guest work.
                             if not short or self.yielded or hints != self.hint_yields or blocks >= 512:
                                 t.parallel_blocks = blocks
-                            t.parallel_spin = hints != self.hint_yields and blocks < 256
+                            t.parallel_spin = (hints != self.hint_yields
+                                               and blocks < 192 + 2 * self.clock.hint_budget)
+                            t.spin_streak = min(6, t.spin_streak + 1) if t.parallel_spin else 0
                             if self.clock.state.compute_stop and not (self.yielded or self.reslice):
                                 t.compute_ready = True
                                 self.parallel.compute_stops += 1

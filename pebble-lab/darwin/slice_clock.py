@@ -157,6 +157,7 @@ class SliceClock:
             register.restype = ct.c_int
             self.inline = bool(register(uc._uch, self.handle, ct.byref(self.state, State.blocks.offset)))
 
+        self.hint_budget = 32
         self.quota = (ct.c_uint32 * 2)()
         self.hints = False
         register = getattr(uclib, 'congeal_yield_v1', None)
@@ -177,7 +178,7 @@ class SliceClock:
 
     def run(self, uc, pc, stop, us, *, hints=False):
         # Bound repeated spin hints only if a peer can make progress.
-        self.quota[0] = 32 if self.hints and hints else 0
+        self.quota[0] = self.hint_budget if self.hints and hints else 0
         self.dll.arm_slice(ct.byref(self.state), us)
         uc.emu_start(pc, stop, timeout=0, count=0)
         if self.state.status:

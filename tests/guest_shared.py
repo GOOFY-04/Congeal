@@ -1008,6 +1008,64 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA+4096, 8))[0], 5)
         self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA+8192, 8))[0], 7)
 
+    def test_only_computing_peers_join_a_probed_slice(self):
+        vm = workers(3, INC, 3, same=False)
+        q = vm.scheduler
+        p = q.parallel
+        self.addCleanup(p.close)
+        p.shared.mappings = ((0, 0, 0),)
+        first, second, last = q.ready
+        q.main.compute_ready = True
+        q.main.parallel_blocks = first.parallel_blocks = last.parallel_blocks = 8192
+        vm.uc.reg_write(X0, DATA)
+        self.assertFalse(p.step(q, CODE+512, RETURN, 100_000))
+        self.assertTrue(q.main.compute_ready)
+        last.compute_ready = True
+        self.assertTrue(p.step(q, CODE+512, RETURN, 100_000))
+        self.assertEqual(list(q.ready), [first, second, last])
+        self.assertEqual([t.parallel_done for t in q.ready], [False, False, True])
+        self.assertFalse(q.main.compute_ready or last.compute_ready)
+        self.assertEqual(p.report()['computeSlices'], 2)
+
+    def test_repeated_hint_backoff_keeps_guest_instructions_and_deadline(self):
+        # 4,096 YIELDs with one ADD each on both guests.
+        words = (0xd2820001, 0xd503203f, 0x91000400, 0xf1000421, 0x54ffffa1, 0xd65f03c0)
+        vm = workers(2, words)
+        q = vm.scheduler
+        p = q.parallel
+        p.shared.mappings = ((0, 0, 0),)
+        for t in q.ready:
+            t.spin_streak = 2
+            t.parallel_spin = True
+            self.assertEqual(p.spin_budget(q, t, 100), 32)
+        values, _, stats = join(vm)
+        self.assertEqual(values, [DATA + 4096]*2)
+        self.assertGreater(stats['extendedSpinTurns'], 0)
+        self.assertLess(q.hint_yields, 40)
+        self.assertEqual(stats['sharedRounds'], 0)
+
+    def test_compute_service_continues_with_own_return_and_redirect(self):
+        # Both guests reach an unhandled call on their private CPU. The
+        # continuation belongs to the caller, including a host tail redirect.
+        code = (0xaa1e03f8, 0xd2800020, 0xd63f02c0, 0xd65f0300)
+        vm = workers(2, code)
+        vm.n, vm.tail = 1, True
+        s = vm.scheduler
+        memory = (ct.c_ubyte*4112)()
+        ptr = (ct.addressof(memory)+15) & -16
+        vm.uc.mem_map_ptr(0x90000, 4096, 3, ptr)
+        entry = dict(address=0x90000, size=4096, handle=1, _worker_storage=(1, None),
+                     _worker_mapping=(0x90000, 4096, ptr))
+        vm.metal_abi = SimpleNamespace(buffers={2: entry})
+        vm.encoder = SimpleNamespace()
+        for t in s.ready:
+            t.compute_ready = True
+        values, _, stats = join(vm)
+        self.assertEqual(values, [108, 108])
+        self.assertEqual([vm.results[i] for i in (2, 3)], [[1], [1]])
+        self.assertEqual(stats['computeServices'], 2)
+        self.assertEqual(stats['replayedSlices'], 0)
+
     def test_spinners_run_together_only_when_others_can_progress(self):
         vm = workers(2, INC, 3, same=False)
         s = vm.scheduler
