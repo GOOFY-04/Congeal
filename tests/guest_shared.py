@@ -1289,6 +1289,47 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(destroyed, [12, 11])
         self.assertTrue(all(not slot.storage_info for slot in slots))
 
+    def test_placement_reuses_only_a_matching_device_query(self):
+        from guest_arena import pool_fixture, call
+        from metal_abi import MetalABI
+        from native_gate import HEAP_QUERY
+        vm = pool_fixture()
+        vm.abi.layout, vm.abi.ref_offsets, vm.trace = {}, {}, []
+        metal = vm.metal_abi = MetalABI(vm)
+        calls = []
+        def requirements(device, length, options, out):
+            calls.append((device, length, options))
+            out[:] = length, 256
+            return 1
+        metal.lib = SimpleNamespace(rm_shared_heap=lambda *_: 11, rm_heap_buffer=lambda *_: 12,
+                                    rm_buffer_requirements=requirements)
+        vm.metal = SimpleNamespace(checked=lambda p: p)
+        device = vm.obj('MTLDevice', 1)
+        desc = vm.obj('MTLHeapDescriptor', dict(size=32768, type=1, storageMode=0,
+                                                 cpuCacheMode=0, hazardTrackingMode=0))
+        heap = metal.send(device, 'newHeapWithDescriptor:', (desc,))
+        selector = vm.objc.sel(HEAP_QUERY)
+        vm.objc._selector_names[selector] = HEAP_QUERY
+        vm.uc.reg_write_batch([(X0+2, 77), (X0+3, 0)])
+        vm.kit.message = lambda *_: self.fail('unrelated framework probe')
+        page = metal.page_size
+        self.assertEqual(call(vm, 'objc_msgSend', device, selector), page)
+        def place(n, flags, offset):
+            return vm.dispatch(False, heap, 'newBufferWithLength:options:offset:', n, flags, offset)
+        ptr = place(77, 0, page)
+        self.assertEqual(vm.handle(ptr, 'MTLBuffer')['allocatedSize'], page)
+        self.assertEqual(metal.reused_requirements, 1)
+        self.assertEqual(calls, [(1, 77, 0)])
+        self.assertFalse(place(77, 0, 32768))
+        with self.assertRaisesRegex(ValueError, 'unaligned'):
+            place(77, 0, 256)
+        self.assertIsNone(vm.native_gate.placement_requirements(vm.obj('MTLDevice', 2), 77, 0))
+        self.assertTrue(place(77, 256, 2*page))
+        self.assertTrue(place(78, 0, 3*page))
+        vm.native_gate.invalidate_host_sends()
+        self.assertTrue(place(77, 0, 4*page))
+        self.assertEqual(calls[1:], [(1, 77, 256), (1, 78, 0), (1, 77, 0)])
+
     def test_checked_heap_query_returns_both_registers_and_private_counts(self):
         from guest_arena import pool_fixture
         from metal_abi import MetalABI

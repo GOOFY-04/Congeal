@@ -36,6 +36,15 @@ PIPELINE_DESCRIPTORS = frozenset((
     'MTLVertexBufferLayoutDescriptorArray', 'MTLVertexAttributeDescriptorArray',
     'MTLRenderPipelineColorAttachmentDescriptorArray', 'MTLPipelineBufferDescriptorArray',
 ))
+# Resolve Objective-C overrides first. These ordinary resource methods
+# belong to MetalABI and never require a Foundation or AppKit probe.
+RESOURCE_SELECTORS = {
+    'MTLDevice': frozenset(('heapBufferSizeAndAlignWithLength:options:', 'heapTextureSizeAndAlignWithDescriptor:',
+                            'newLibraryWithData:error:')),
+    'MTLHeap': frozenset(('newBufferWithLength:options:', 'newBufferWithLength:options:offset:',
+                          'newTextureWithDescriptor:', 'newTextureWithDescriptor:offset:', 'size')),
+    'MTLBuffer': frozenset(('contents', 'heap', 'storageMode', 'length', 'didModifyRange:')),
+}
 TEXTURE_LINKS = ('buffer', 'bufferOffset', 'bufferBytesPerRow',
                  'parentTexture', 'parentRelativeLevel', 'parentRelativeSlice')
 LIBM={name:getattr(math,name) for name in
@@ -717,9 +726,10 @@ class Darwin:
         if super_call or op=='initWithFrame:device:':
             val=self.objc.view_super_init(p,op,args[0])
             if val is not NotImplemented:return val
+        resource = not super_call and kind in RESOURCE_SELECTORS and op in RESOURCE_SELECTORS[kind] and self.metal_abi
         res=NotImplemented
         if direct:res=self.encoder.send(p,op,args)
-        elif blit or texture:
+        elif blit or texture or resource:
             res=self.metal_abi.send(p,op,args)
             if texture and op in TEXTURE_QUERIES and res is not NotImplemented and getattr(self,'native_gate',None):
                 self.native_gate.capture_texture(p,op)
@@ -737,7 +747,7 @@ class Darwin:
                 self.window=Window(self)
             res=self.window.message(p,op,args)
         if res is NotImplemented and self.foundation:res=self.foundation.message(p,op,*args)
-        if res is NotImplemented and self.metal_abi and not (blit or texture):res=self.metal_abi.send(p,op,args)
+        if res is NotImplemented and self.metal_abi and not (blit or texture or resource):res=self.metal_abi.send(p,op,args)
         if res is NotImplemented and self.pipeline and not descriptor:res=self.pipeline.send(p,op,args)
         if res is NotImplemented and self.encoder and not direct:res=self.encoder.send(p,op,args)
         if res is not NotImplemented:

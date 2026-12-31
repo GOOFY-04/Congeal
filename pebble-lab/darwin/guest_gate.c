@@ -148,9 +148,9 @@ _Static_assert(sizeof(ResourceMethods) == 80, "resource methods ABI mismatch");
 typedef struct { uint64_t length, options, size, alignment; } HeapRow;
 typedef struct {
     uint64_t receiver, selector;
-    HeapRow rows[64];
+    HeapRow rows[1024];
 } HeapQueries;
-_Static_assert(sizeof(HeapQueries) == 2064, "heap queries ABI mismatch");
+_Static_assert(sizeof(HeapQueries) == 32784, "heap queries ABI mismatch");
 
 typedef struct {
     int (*read)(void *, int, void *);
@@ -1105,7 +1105,7 @@ static int heap_query(Gate *gate, uint64_t *x, PoolRun *order)
         (!order && (gate->resource_count || (gate->pools && gate->pools->count))))
         return 0;
     const uint64_t n = x[2], options = x[3];
-    const HeapRow *row = &h->rows[(n ^ (n >> 6) ^ (n >> 12) ^ (n >> 18) ^ options) & 63];
+    const HeapRow *row = &h->rows[(n ^ (n >> 6) ^ (n >> 12) ^ (n >> 18) ^ options) & 1023];
     if (!row->alignment || n != row->length || options != row->options)
         return 0;
     x[0] = row->size;

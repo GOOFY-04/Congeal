@@ -290,6 +290,7 @@ def counters(vm):
         mirroredBuffers=metal.shadow_count, mirroredUploadBytes=metal.shadow_upload,
         mirroredDownloadBytes=metal.shadow_download,
         peakBufferHandles=metal.peak_buffer_handles,
+        reusedPlacementRequirements=metal.reused_requirements,
         peakMappedBytes=system.map_peak, heapBytes=vm.heap_size,
         **(dict(sparseReservedBytes=system.sparse.peak, sparseCommittedBytes=system.sparse.resident,
                 sparseReuseMappings=system.sparse.reuse_maps, sparseReuseBytes=system.sparse.reuse_bytes,

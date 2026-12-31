@@ -285,7 +285,10 @@ class ResourceMethods(ct.Structure):
 
 
 class HeapQueries(ct.Structure):
-    _fields_ = [('receiver', Q), ('selector', Q), ('rows', (Q*4)*64)]
+    _fields_ = [('receiver', Q), ('selector', Q), ('rows', (Q*4)*1024)]
+
+    def row(self, length, options):
+        return self.rows[(length ^ (length >> 6) ^ (length >> 12) ^ (length >> 18) ^ options) & 1023]
 
 
 class Gate(ct.Structure):
@@ -315,7 +318,7 @@ class NativeGate:
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
                 and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 792 and ct.sizeof(PoolRun) == 3160
-                and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 2064
+                and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 32784
                 and ct.sizeof(ResourceMethods) == 80
                 and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208
                 and ct.sizeof(BindingRun) == 85120,
@@ -634,8 +637,16 @@ class NativeGate:
         if h is None or h.receiver != ptr or h.selector != a[1]:
             self.heap_queries = h = HeapQueries(ptr, a[1])
             self.state.heap = ct.pointer(h)
-        index = (length ^ (length >> 6) ^ (length >> 12) ^ (length >> 18) ^ options) & 63
-        h.rows[index][:] = length, options, size, alignment
+        h.row(length, options)[:] = length, options, size, alignment
+
+    def placement_requirements(self, device, length, options):
+        # Exactly the result returned to this guest. A shared result is
+        # already page rounded. Placement validates its offset and bounds.
+        h = self.heap_queries
+        if h is not None and h.receiver == device and not self.vm.pending_graphics:
+            n, flags, size, align = h.row(length, options)
+            if n == length and flags == options and size >= n and align and not align & (align-1):
+                return size, align
 
     def publish_heap_queries(self, count, *, ordered=False):
         vm = self.vm

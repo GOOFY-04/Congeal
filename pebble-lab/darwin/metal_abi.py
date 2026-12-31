@@ -504,6 +504,7 @@ class MetalABI:
         self.placements={}
         self.heap_bytes=0
         self.heap_peak = self.heap_creates = self.shared_heap_creates = 0
+        self.reused_requirements = 0
         self.texture_bytes = 0
         self.managed_textures = 0
         self.managed_texture_bytes = 0
@@ -761,9 +762,9 @@ class MetalABI:
         texture=op.startswith('newTexture')
         placement=op.endswith('offset:')
         require(desc['type']==int(placement),'wrong heap allocation mode')
-        out=(Q*2)()
         shared = desc['storageMode'] == 0
         if texture:
+            out=(Q*2)()
             texture_desc = vm.handle(args[0], 'MTLTextureDescriptor')
             require(texture_desc.get('storageMode', 0) == desc['storageMode'], 'heap texture storage mismatch')
             self._texture(dev,args[0],out)
@@ -771,7 +772,14 @@ class MetalABI:
             require(args[1] & ~0x331 == 0 and args[1] >> 8 <= 2 and
                     (args[1] >> 4) & 15 == desc['storageMode'] and
                     args[1] & 15 == desc['cpuCacheMode'], 'heap buffer options')
-            vm.metal.checked(self.lib.rm_buffer_requirements(vm.handle(dev,'MTLDevice'),*args[:2],out))
+            native = vm.handle(dev, 'MTLDevice')
+            gate = getattr(vm, 'native_gate', None)
+            out = gate.placement_requirements(dev, *args[:2]) if gate and type(self) is MetalABI else None
+            if out is not None:
+                self.reused_requirements += 1
+            else:
+                out = (Q*2)()
+                vm.metal.checked(self.lib.rm_buffer_requirements(native, *args[:2], out))
         size,align=out
         require(size>0 and align and not align&(align-1),'invalid heap requirements')
         if shared and not texture:

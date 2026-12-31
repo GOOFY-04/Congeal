@@ -464,13 +464,17 @@ workers cannot publish a transfer.
 ### Repeated Metal heap queries
 
 After the built-in Metal service returns a buffer size and alignment, the
-ordinary ARM64 send can reuse both results from a 64-slot host table. The
+ordinary ARM64 send can reuse both results from a 1,024-slot host table. The
 receiver, registered selector, full byte length and options must all match.
 A collision or pending graphics operation takes the ordinary path. Class
 registration and the device's final release invalidate the table. The
 parent is parked while shared workers read it. The workers have private
 counters and cannot call the driver. Isolated workers receive no table.
 `inlineHeapQueries` includes the shared subset `committedHeapQueries`.
+The parent can reuse the exact pair during buffer placement, counted by
+`reusedPlacementRequirements`. It still checks the device, storage mode,
+cache policy, offset, capacity and allocation limits. Only the normal
+constructor creates the backend handle and publishes its lifetime.
 
 ### Import state on a parked worker
 
