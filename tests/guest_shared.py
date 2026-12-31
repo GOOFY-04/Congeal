@@ -744,6 +744,35 @@ class SharedTests(unittest.TestCase):
         self.assertFalse(s.ready[0].parallel_done)
         self.assertLess(s.main.parallel_blocks, 4096)
 
+    def test_bulk_copy_in_shared_ram_and_no_partial_write_on_miss(self):
+        from guest_arena import fixture
+        from runtime import HEAP
+        vm = fixture(True, memory=True)
+        s = vm.extension.threads
+        s.parallel = Parallel(2, shared=True)
+        self.addCleanup(s.parallel.close)
+        count = 8193
+        source, first, second = HEAP+32768, HEAP+65536, HEAP+98304
+        data = bytes(i%251 for i in range(count))
+        vm.uc.mem_write(source, data)
+        vm.uc.mem_write(second, b'Z'*count)
+        vm.uc.mem_write(CODE, struct.pack('<II', 0xd63f0260, 0xd65f0300))
+        vm.uc.reg_write_batch([(X0, first), (X0+1, source), (X0+2, count),
+                               (X0+19, vm.stubs['_memcpy']), (X0+24, RETURN)])
+        peer = s.start(CODE, second)
+        peer.initial_args = (HEAP+vm.heap_size-4096, count)
+        self.assertTrue(s.parallel.step(s, CODE, RETURN, 1_000_000))
+        self.assertEqual(vm.uc.mem_read(first, count), data)
+        self.assertEqual(vm.uc.mem_read(second, count), b'Z'*count)
+        self.assertEqual(vm.uc.reg_read(X0), first)
+        self.assertEqual(peer.context.reg_read(X0), second)
+        self.assertEqual(peer.parallel_service, vm.stubs['_memcpy'])
+        self.assertEqual(s.parallel.report()['committedBulkCalls'], 1)
+        self.assertEqual(vm.events['memcpy'], 1)
+        self.assertEqual(vm.native_gate.bulk_calls, 1)
+        spec = s.parallel._imports(vm)
+        self.assertFalse(spec.worker(peer, s).entries[next(iter(spec.bulk))].kind)
+
     def test_checked_heap_query_returns_both_registers_and_private_counts(self):
         from guest_arena import pool_fixture
         from metal_abi import MetalABI

@@ -28,9 +28,10 @@ WORKER_OBJC = 4194304  # Worker-only predicate, never a general service route.
 VECTOR_OPS = {'vDSP_vadd': 1, 'vDSP_maxv': 2, 'vDSP_vsmul': 3}
 NSEC_TIME, WALL_TIME, TIME_SPEC, ARC_UNSAFE_CLAIM = 67108864, 134217728, 268435456, 536870912
 PATTERN16 = 1 << 30
+BULK_MEMORY = RESIZE | ZEROED
 CLOCK_KINDS = (UPTIME, NSEC_TIME, WALL_TIME, TIME_SPEC)
 NON_MATH = (*CLOCK_KINDS, TLV, MUTEX, UNFAIR, RESIZE, ZEROED, TSD, FREAD, RW_LOCK, THREAD_IDENTITY,
-            VECTOR, SHORT_FORMAT, ARC_UNSAFE_CLAIM, PATTERN16)
+            VECTOR, SHORT_FORMAT, ARC_UNSAFE_CLAIM, PATTERN16, BULK_MEMORY)
 LOCK_OPS = {'pthread_mutex_lock': (MUTEX, 1), 'pthread_mutex_unlock': (MUTEX, -1),
             'pthread_mutex_trylock': (MUTEX, 2),
             'os_unfair_lock_lock': (UNFAIR, 1), 'os_unfair_lock_unlock': (UNFAIR, -1),
@@ -334,6 +335,10 @@ class NativeGate:
         self.services = {}
         self.handlers = {}
         self.slots = []
+        from runtime import Darwin
+        bulk = (self.ownership is not None and vm.frameworks and
+                getattr(vm, 'allocation_limit', 0) >= 1 << 20 and
+                vm.service == Darwin.service.__get__(vm) and vm.copy_memory == Darwin.copy_memory.__get__(vm))
         count = len(vm.imports)
         table = (Entry * count)()
         for address, symbol in vm.imports.items():
@@ -359,6 +364,9 @@ class NativeGate:
             elif (name == 'objc_unsafeClaimAutoreleasedReturnValue' and self.ownership is not None
                   and name in vm.extension.functions):
                 table[index].kind = ARC_UNSAFE_CLAIM
+            elif bulk and name in ('memcpy', 'memmove', 'memset', 'bzero') and name not in vm.extension.functions:
+                table[index].kind = BULK_MEMORY
+                table[index].reg = 2 if name == 'bzero' else int(name == 'memset')
             elif (name == 'memset_pattern16' and self.ownership is not None and vm.frameworks
                   and name not in vm.extension.functions and hasattr(uclib, 'congeal_import_vector_v1')
                   and hasattr(uclib, 'congeal_import_short_write_v1')):
@@ -446,7 +454,7 @@ class NativeGate:
         self.host = HostSends()
         self.pools = PoolRun()
         self.heap_queries = None
-        self.heap_hits = 0
+        self.heap_hits = self.bulk_calls = 0
         self.state.cosine = ct.cast(self.crt.cos, P)
         self.state.draws = ct.pointer(self.draws)
         if self.arena:
@@ -462,7 +470,6 @@ class NativeGate:
             self.state.texture = ct.pointer(self.texture)
             self.state.host = ct.pointer(self.host)
             if self.arena and vm.frameworks:
-                from runtime import Darwin
                 if (vm.service == Darwin.service.__get__(vm) and vm.dispatch == Darwin.dispatch.__get__(vm)
                         and vm.obj == Darwin.obj.__get__(vm) and vm.ref == Darwin.ref.__get__(vm)):
                     self.state.pools = ct.pointer(self.pools)
@@ -509,7 +516,7 @@ class NativeGate:
         """Select predicates, never implementations. Misses keep the ordinary trap."""
         if kind == SERVICE:
             return 3 if self.inline_data else 1
-        if kind in (STORE, TLV, UNFAIR, RESIZE, ZEROED, TSD, FREAD, VECTOR, PATTERN16, SHORT_FORMAT, WALL_TIME, TIME_SPEC):
+        if kind in (STORE, TLV, UNFAIR, RESIZE, ZEROED, TSD, FREAD, VECTOR, PATTERN16, BULK_MEMORY, SHORT_FORMAT, WALL_TIME, TIME_SPEC):
             return 2 if self.inline_data else 0
         if kind & (MATH | LDEXP | SINCOS):
             return 4 if self.inline_fp else 0
@@ -1279,6 +1286,8 @@ class NativeGate:
                     self.objc_calls += entry.calls
                 elif entry.kind == HASH:
                     self.swift_calls += entry.calls
+                elif entry.kind == BULK_MEMORY:
+                    self.bulk_calls += entry.calls
                 elif entry.kind == PATTERN16:
                     self.pattern_calls += entry.calls
                 elif entry.kind == SHORT_FORMAT:

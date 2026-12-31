@@ -360,6 +360,16 @@ including attempts that did not result in committed parallel work.
 `committedScalarImports` excludes every discarded call, including a later
 thread reading a page changed by a preceding thread in the same group.
 
+### Bulk LibSystem transfers
+
+The translated short-copy loop still handles requests through 4 KiB.
+For larger memcpy, memmove, bzero and zero-valued memset calls up to
+1 MiB, the existing checked RAM mover validates both full spans before
+any store. Overlap uses memmove semantics. A hook, missing mapping,
+nonzero fill, disabled gate or unsupported range retains the service
+path. Shared calls count towards `committedBulkCalls`. Isolated
+workers cannot publish a transfer.
+
 ### Repeated Metal heap queries
 
 After the built-in Metal service returns a buffer size and alignment, the

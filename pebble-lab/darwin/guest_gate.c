@@ -200,6 +200,7 @@ enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL
        NSEC_TIME = 67108864, WALL_TIME = 134217728, TIME_SPEC = 268435456,
        ARC_UNSAFE_CLAIM = 536870912, PATTERN16 = 1073741824 };
 #define WORKER_UNFAIR UINT32_C(0x80000000)
+#define BULK_MEMORY (RESIZE | ZEROED)
 
 static Owner *owner(Ownership *state, uint64_t token)
 {
@@ -1435,6 +1436,26 @@ static int fill_pattern16(void *uc, Gate *gate, Entry *entry, uint64_t *x, Trans
     return 1;
 }
 
+// Short copies already use a translated guest loop. The large-range
+// trap can reuse the allocator's checked move after validating BOTH
+// complete mappings. A zero source is a fill request, never a null read.
+static int bulk_memory(void *uc, Gate *gate, Entry *entry, uint64_t *x, Transfer access)
+{
+    uint64_t n = entry->reg == 2 ? x[1] : x[2];
+    uint64_t src = entry->reg == 0 ? x[1] : 0;
+    if (n <= 4096 || n > (1u << 20) || !x[0] || (!entry->reg && !src) ||
+        (entry->reg == 1 && (x[1] & 255)) || x[0] > UINT64_MAX - n ||
+        src > UINT64_MAX - n || gate->pending || !gate->draws || gate->draws->limit ||
+        (gate->bindings && gate->bindings->limit) || descriptor_active(gate) ||
+        (gate->host && gate->host->used) || (gate->pools && gate->pools->count))
+        return 0;
+    uint64_t move[2] = { src, n };
+    if (!access(uc, x[0], move, UINT32_MAX - 1, 1))
+        return 0;
+    ++entry->calls;
+    return 1; // Darwin returns the original destination in x0.
+}
+
 // A second, optional predicate may use checked copies only. The engine
 // retains control of the address space and all ordinary memory hooks.
 __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, void *uc, Transfer access)
@@ -1460,6 +1481,8 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
     }
     if (entry->kind == WORKER_UNFAIR)
         return worker_unfair(uc, gate, entry, x, access);
+    if (entry->kind == BULK_MEMORY)
+        return bulk_memory(uc, gate, entry, x, access);
     if (entry->kind == PATTERN16)
         return fill_pattern16(uc, gate, entry, x, access);
     if (entry->kind == SHORT_FORMAT)

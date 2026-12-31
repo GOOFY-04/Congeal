@@ -13,7 +13,7 @@ from unicorn.unicorn_py3.unicorn import uclib, uccallback
 from unicorn.arm64_const import UC_ARM64_REG_PC as PC, UC_ARM64_REG_X0 as X0
 
 from native_gate import (Entry, Gate, DrawRun, MATH, LDEXP, SINCOS, THREAD_IDENTITY,
-                         Ownership, TLV, TSD, VECTOR, PATTERN16, P, Q, U, SERVICE, NIL_ARC, WORKER_OBJC, PoolRun,
+                         Ownership, TLV, TSD, VECTOR, PATTERN16, BULK_MEMORY, P, Q, U, SERVICE, NIL_ARC, WORKER_OBJC, PoolRun,
                          MUTEX, RW_LOCK, UNFAIR,
                          CLOCK_KINDS, WALL_TIME, TIME_SPEC, TLV_SLOTS, TLVTable)
 
@@ -36,7 +36,8 @@ class ScalarImports:
         self.allow_data = parent.inline_data
         self.vectors = set()
         self.patterns = set()
-        self.pattern_calls = 0
+        self.pattern_calls = self.bulk_calls = 0
+        self.bulk = set()
         self.clocks = set()
         self.clock_calls = self.wall_calls = 0
         self.locks = set()
@@ -66,6 +67,8 @@ class ScalarImports:
                 self.entries[index] = parent.vm.imports[self.base+8*index][1:]
                 self.locks.add(index)
                 continue
+            if entry.kind == BULK_MEMORY and self.allow_data:
+                self.bulk.add(index)
             if entry.kind == PATTERN16 and self.allow_data:
                 self.patterns.add(index)
             if entry.kind == VECTOR and self.allow_data:
@@ -75,14 +78,15 @@ class ScalarImports:
                     continue
                 self.clocks.add(index)
             if (entry.kind == THREAD_IDENTITY or entry.kind in CLOCK_KINDS or
-                    (entry.kind in (TSD, TLV, VECTOR, PATTERN16) and parent.inline_data) or
+                    (entry.kind in (TSD, TLV, VECTOR, PATTERN16, BULK_MEMORY) and parent.inline_data) or
                     (entry.kind & (MATH | LDEXP | SINCOS) and parent.inline_fp)):
                 self.routes[index] = parent._route(entry.kind)
                 table[index] = Entry(entry.function, 0, entry.kind, entry.reg)
                 self.entries[index] = parent.vm.imports[self.base+8*index][1:]
-        self.shared_only = self.unfair | self.patterns | self.vectors | self.locks | self.clocks
-        self.writes = self.unfair | self.patterns | self.vectors | {i for i in self.clocks if table[i].kind in (WALL_TIME, TIME_SPEC)}
-        self.counted = self.clocks | self.patterns
+        transfers = self.unfair | self.patterns | self.vectors | self.bulk
+        self.shared_only = transfers | self.locks | self.clocks
+        self.writes = transfers | {i for i in self.clocks if table[i].kind in (WALL_TIME, TIME_SPEC)}
+        self.counted = self.clocks | self.patterns | self.bulk
         self.prototype = bytes(table)
         self.cosine = parent.state.cosine
 
@@ -254,6 +258,9 @@ class Dispatch:
             calls = self.entries[index].calls
             if calls:
                 vm.events[name] += calls
+                if index in self.spec.bulk:
+                    host.bulk_calls += calls
+                    self.spec.bulk_calls += calls
                 if index in self.spec.patterns:
                     host.pattern_calls += calls
                     self.spec.pattern_calls += calls

@@ -13,7 +13,7 @@ from runner import host_counters
 from runtime import Darwin, GATE, HEAP, u
 
 
-def fixture(native, *, size=64 << 20, limit=128 << 20, alloc_limit=64 << 20, before=False, pools=False):
+def fixture(native, *, size=64 << 20, limit=128 << 20, alloc_limit=64 << 20, before=False, pools=False, memory=False):
     vm = Darwin.__new__(Darwin)
     vm.extension = system = GuestProcess('/', {}, run_child=None, pid=1, ppid=0, timed_slices=True)
     system.vm = vm
@@ -33,6 +33,8 @@ def fixture(native, *, size=64 << 20, limit=128 << 20, alloc_limit=64 << 20, bef
     vm.uc.mem_write(RETURN, struct.pack('<I', 0xD503201F))
     vm._argument_batch()
     extra = ('objc_msgSend', 'objc_autoreleasePoolPush', 'objc_autoreleasePoolPop') if pools else ()
+    if memory:
+        extra += ('memcpy', 'memmove', 'memset', 'bzero')
     vm.stubs = vm._import_stubs((*system.unary_imports, 'calloc', 'realloc', *extra))
     system.threads = Threads(vm, 0)
     if before:
@@ -97,6 +99,36 @@ def pools(vm, count, *, steps=3, pushes=0, offset=0):
 class ArenaTests(unittest.TestCase):
     def tearDown(self):
         gc.collect()
+
+    def test_bulk_import_preserves_overlap_limits_and_zero_fill(self):
+        vm = fixture(True, memory=True)
+        vm.cg = SimpleNamespace(functions=set())
+        vm.callbacks.functions = set()
+        vm.abi = SimpleNamespace(functions=set())
+        src = HEAP+16384
+        n = 8441
+        data = bytes(i%251 for i in range(n+64))
+        vm.uc.mem_write(src, data)
+        vm.uc.mem_write(CODE, struct.pack('<II', 0xd63f0260, 0xd65f0300))
+
+        def run(name, dst, value, size):
+            vm.uc.reg_write_batch([(X0, dst), (X0+1, value), (X0+2, size),
+                                   (X0+19, vm.stubs['_'+name]), (X0+24, RETURN)])
+            vm.extension.threads.run(CODE, RETURN, 1_000_000)
+            self.assertEqual(vm.uc.reg_read(X0), dst)
+            self.assertEqual(vm.events[name], 1)
+
+        run('memmove', src+7, src, n)
+        self.assertEqual(vm.uc.mem_read(src, n+8), data[:7] + data[:n] + data[n+7:n+8])
+        run('memcpy', src, src+7, n)
+        self.assertEqual(vm.uc.mem_read(src, n), data[:n])
+        run('bzero', src, n, 0)
+        self.assertEqual(vm.uc.mem_read(src, n+1), bytes(n) + data[n-7:n-6])
+        self.assertEqual(vm.native_gate.bulk_calls, 3)
+        run('memset', src, 0x1ab, n)
+        self.assertEqual(vm.uc.mem_read(src, n), bytes([0xab])*n)
+        self.assertEqual(vm.native_gate.bulk_calls, 3)
+        self.assertEqual(vm.native_gate.math_calls, 0)
 
     def test_import_loop_and_pending_return(self):
         for native in (False, True):
