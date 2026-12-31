@@ -147,7 +147,7 @@ class BindingRun(ct.Structure):
                 ('device', Q), ('pending_count', Q), ('pending', Q * MAX_BINDINGS),
                 ('records', ct.c_ubyte * (184 * MAX_BINDINGS)),
                 ('message_count', U), ('byte_count', U), ('messages', ct.c_ubyte * MAX_BINDINGS),
-                ('payload', Q * (16 * MAX_BINDINGS))]
+                ('payload', Q * (16 * MAX_BINDINGS)), ('sources', P)]
 
 
 ARC_SLOTS = 16384
@@ -301,7 +301,7 @@ class HostSends(ct.Structure):
 
 
 POOL_ROWS = 128
-LOG_DESCRIPTOR, LOG_RESOURCE, LOG_HEAP = 0x2000, 0x4000, 0x8000
+LOG_RENDER, LOG_DESCRIPTOR, LOG_RESOURCE, LOG_HEAP = 0x1000, 0x2000, 0x4000, 0x8000
 COMMAND_CLASS = 'MTLCommandBufferDescriptor'
 COMMAND_OPS = ('alloc', 'init', 'setRetainedReferences:', 'setErrorOptions:')
 POOL_ALLOC, POOL_INIT, POOL_RELEASE, POOL_PUSH, POOL_POP = range(1, 6)
@@ -314,7 +314,8 @@ class PoolRun(ct.Structure):
                  ('stack', ct.c_ubyte * POOL_ROWS), ('order', ct.c_uint16 * (POOL_ROWS * 3)),
                  ('used', U), ('cursor', P), ('end', Q), ('limit', Q),
                  ('command_class', Q), ('command_ops', Q*4), ('descriptor', Q),
-                 ('retained', Q), ('errors', Q), ('initialized', U), ('sends', U)]
+                 ('retained', Q), ('errors', Q), ('initialized', U), ('sends', U),
+                 ('render', ct.POINTER(BindingRun))]
 
 
 HEAP_QUERY = 'heapBufferSizeAndAlignWithLength:options:'
@@ -358,11 +359,11 @@ class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 808 and ct.sizeof(PoolRun) == 3232
+                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 808 and ct.sizeof(PoolRun) == 3240
                 and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 32784
                 and ct.sizeof(ResourceMethods) == 120
                 and ct.sizeof(AttachmentRun) == 408 and ct.sizeof(TextureRun) == 208 and ct.sizeof(VertexRun) == 120
-                and ct.sizeof(BindingRun) == 85392,
+                and ct.sizeof(BindingRun) == 85400,
                 'native import ABI mismatch')
         self.vm = vm
         self.dll = ct.CDLL(str(build(Path(__file__).with_name('guest_gate.c'))))
@@ -880,6 +881,8 @@ class NativeGate:
             elif code & LOG_DESCRIPTOR:
                 ptr = run.descriptor if code & 3 else run.command_class
                 name = COMMAND_OPS[code & 3]
+            elif code & LOG_RENDER:
+                ptr, name = run.render.contents.receiver, ENCODER_OPS[code & ~LOG_RENDER]
             else:
                 stage = code & 3
                 name = ('', 'alloc', 'init', 'release')[stage]
@@ -1067,13 +1070,59 @@ class NativeGate:
         else:
             run.pipeline = int(bool(state['pipeline']))
         run.render = render
+        if render and borrowed and self.state.pools:
+            # Remember only guest identities. A context switch must not
+            # extend a command's lifetime or pin a completed encoder.
+            thread = vm.extension.threads.current
+            state['_bindingOwner'] = thread.ident
+            thread.render_target = (receiver, cmd, epoch, index)
         self.binding_context = state, cmd
         run.limit = min(MAX_BINDINGS, 65536 - len(state['records']))
+
+    def worker_render(self, thread):
+        """Give one private journal to the last checked owner of a live encoder."""
+        vm = self.vm
+        receiver, cmd, epoch, index = thread.render_target
+        obj = vm.objects.get(receiver)
+        command = vm.objects.get(cmd)
+        if (not obj or obj[0] != 'MTLRenderCommandEncoder' or obj[1] != cmd or not command
+                or command[0] != 'MTLCommandBuffer' or cmd not in vm.encoder.borrowed):
+            thread.render_target = None
+            return
+        state = command[1]
+        if 'openChildren' in state:
+            state = state['openChildren'].get(receiver)
+        if (not state or state['encoder'] != receiver or state.get('_bindingEpoch') != epoch
+                or state.get('_bindingOwner') != thread.ident or state.get('retainedReferences') != 0
+                or command[1].get('status', 0)):
+            thread.render_target = None
+            return
+        if (not vm.objc.registered or receiver in vm.objc.records
+                or 'MTLRenderCommandEncoder' in vm.objc.classes or vm.callbacks.deallocators):
+            return
+        borrowed = vm.encoder.borrowed[cmd]
+        pipeline = state['pipeline']
+        if pipeline and (pipeline not in borrowed or borrowed[pipeline] is not vm.objects.get(pipeline)):
+            return
+        run = BindingRun(receiver=receiver, epoch=epoch, index=index, device=state['device'], render=1,
+                         limit=min(MAX_BINDINGS, 65536-len(state['records'])),
+                         sources=ct.addressof(self.ownership.slots))
+        ct.memmove(run.selectors, self.bindings.selectors, ct.sizeof(run.selectors))
+        if pipeline:
+            topology = borrowed[pipeline][1].get('topology', 0)
+            run.pipeline = 1 + topology if topology in (0, 1, 2, 3) else 0
+        for (stage, slot), token in state['buffers'].items():
+            if (stage in (23, 28) and 0 <= slot < 31 and token and token in borrowed
+                    and borrowed[token] is vm.objects.get(token)):
+                run.buffers[slot + (31 if stage == 28 else 0)] = token
+        return run, state, cmd
 
     def _flush_bindings(self):
         state, cmd = self.binding_context
         self.binding_context = None
-        run = self.bindings
+        self.publish_bindings(self.bindings, state, cmd)
+
+    def publish_bindings(self, run, state, cmd):
         count, sends, size = run.used, run.message_count, run.byte_count
         run.used = run.limit = run.message_count = run.byte_count = 0
         if not count:
@@ -1084,12 +1133,18 @@ class NativeGate:
             # drains new holds before observing the owner or its count.
             pending = run.pending[:run.pending_count]
             run.pending_count = 0
+            if run.sources:
+                pending = dict.fromkeys(pending)
             for token in pending:
                 obj = vm.objects[token]
-                require(type(obj) is NativeResource and obj.slot is not None and obj.slot.pending
-                        and obj.slot.binding_epoch == run.epoch and obj.data['device'] == state['device'],
-                        'stale encoder binding')
-                obj.slot.pending = 0
+                require(type(obj) is NativeResource and obj.slot is not None
+                        and obj.data['device'] == state['device'], 'stale encoder binding')
+                if run.sources:
+                    require(cmd in vm.encoder.borrowed and not obj.slot.pending, 'stale worker binding')
+                    obj.slot.binding_epoch = run.epoch
+                else:
+                    require(obj.slot.pending and obj.slot.binding_epoch == run.epoch, 'stale binding epoch')
+                    obj.slot.pending = 0
                 vm.encoder._hold(cmd, token)
             self.reused_bindings += len(pending)
         # One independent snapshot per batch. C only supplies scalar
@@ -1124,7 +1179,15 @@ class NativeGate:
             self.dispatch_calls += dispatches
             self.barrier_calls += barriers
             self.binding_calls += count - dispatches - barriers
-        if self.host.used:
+        if run.sources:
+            # Rebuild the parent's offset slots after any worker mutation.
+            # Its ordered pool log supplies the diagnostic tail separately.
+            self.slot_owner = None
+            self.objc_calls += sends
+            self.state.inline_calls += sends
+            vm.events['objc_msgSend'] += sends
+            vm.events.update(events)
+        elif self.host.used:
             self.objc_calls += sends
             vm.events['objc_msgSend'] += sends
             vm.events.update(events)

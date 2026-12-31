@@ -1723,6 +1723,72 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(vm.events['mach_absolute_time'], 2)
         self.assertFalse(vm.pools or peer.pools)
 
+    def test_borrowed_render_workers_isolate_slots_and_publish_bytes_after_join(self):
+        from guest_arena import pool_fixture, call
+        from encoder_abi import EncoderABI, ENC, CMD
+        vm = pool_fixture()
+        vm.encoder = enc = EncoderABI(vm)
+        vm.abi.layout, vm.abi.ref_offsets = {}, {}
+        gate, q = vm.native_gate, vm.extension.threads
+        buffers = [vm.obj('MTLBuffer', dict(device=1, length=1024)) for _ in range(3)]
+        vm.metal_abi = SimpleNamespace(buffers={b: dict(handle=100+i) for i, b in enumerate(buffers)})
+        ops = ('setVertexBuffer:offset:atIndex:', 'setVertexBufferOffset:atIndex:', 'setVertexBytes:length:atIndex:')
+        bind, offset, upload = [vm.objc.sel(name) for name in ops]
+        vm.objc._selector_names.update(zip((bind, offset, upload), ops))
+        data = vm.alloc(848)
+        vm.uc.mem_write(data, bytes(range(128))*6+b'Z'*80)
+        contexts = []
+        for token in buffers:
+            state = dict(device=1, pipeline=0, status=0, retainedReferences=0, data=[], records=[],
+                         draws=[], buffers={}, textures={}, samplers={}, uniforms={})
+            cmd = vm.obj(CMD, state)
+            receiver = state['encoder'] = vm.obj(ENC, cmd)
+            enc.active[cmd], enc.borrowed[cmd] = set(), {}
+            for op, args in ((bind, (token, 12, 1)), (offset, (4, 1)), (upload, (data, 16, 3))):
+                vm.uc.reg_write_batch([(X0+i+2, a) for i, a in enumerate(args)])
+                self.assertEqual(call(vm, 'objc_msgSend', receiver, op), 0)
+            contexts.append((q.main.render_target, state, cmd))
+        # Preserve the receiver in x19. Upload private bytes, update the
+        # offset, switch to a common resource twice and stop on a bad offset.
+        code = [0xaa0003f3]
+        for selector, args in ((20, (21, 22, 23)), (24, (25, 26)), (27, (28, 25, 26)),
+                               (27, (28, 25, 26)), (24, (17, 26))):
+            for i, src in enumerate((19, selector, *args)):
+                code.append(0xaa0003e0 | src << 16 | i)
+            code.append(0xd63f0200)  # blr x16
+        code.append(0xd65f03c0)
+        vm.uc.mem_write(CODE, struct.pack('<%dI' % len(code), *code))
+        (a, left, c1), (b, right, c2), _ = contexts
+        q.main.render_target = a
+        vm.uc.reg_write_batch([(X0, a[0]), (X0+16, vm.stubs['_objc_msgSend']), (X0+17, 1024),
+                               (X0+20, upload), (X0+21, data), (X0+22, 779), (X0+23, 2),
+                               (X0+24, offset), (X0+25, 40), (X0+26, 1), (X0+27, bind), (X0+28, buffers[2])])
+        peer = q.start(CODE, b[0])
+        peer.render_target = b
+        right['_bindingOwner'] = peer.ident
+        q.parallel = p = Parallel(2, shared=True)
+        self.addCleanup(p.close)
+        self.assertTrue(p.step(q, CODE, RETURN, 200000))
+        self.assertEqual(p.report()['committedRenderSends'], 8)
+        self.assertEqual(p.report()['nativeTraps'], 2)
+        self.assertEqual(gate.reused_bindings, 2)
+        self.assertIsNone(gate.slot_owner)
+        self.assertEqual(list(vm.last_selectors)[-8:], [ops[2], ops[1], ops[0], ops[0]]*2)
+        self.assertEqual(vm.objects[buffers[2]][2], 1)
+        self.assertFalse(vm.objects[buffers[2]].slot.pending)
+        vm.uc.mem_write(data, b'Z'*80)
+        for state, cmd in ((left, c1), (right, c2)):
+            self.assertEqual([r.op for r in state['records'][-4:]], [24, 25, 23, 23])
+            self.assertEqual(ct.string_at(state['records'][-4].data, 779), bytes(range(128))*6+b'Z'*11)
+            self.assertEqual(state['buffers'][23, 1], buffers[2])
+            self.assertIs(enc.borrowed[cmd][buffers[2]], vm.objects[buffers[2]])
+        for cpu in (vm.uc, peer.context):
+            self.assertEqual((cpu.reg_read(X0+1), cpu.reg_read(X0+2)), (offset, 1024))
+        left['_bindingOwner'] = peer.ident
+        self.assertIsNone(gate.worker_render(q.main))
+        right['encoder'] = 0
+        self.assertIsNone(gate.worker_render(peer))
+
     def test_command_descriptor_worker_reservation_and_final_release(self):
         from guest_arena import pool_fixture, call
         from native_gate import COMMAND_CLASS, COMMAND_OPS

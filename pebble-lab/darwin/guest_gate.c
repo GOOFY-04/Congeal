@@ -82,6 +82,9 @@ typedef struct {
     uint32_t message_count, byte_count;
     uint8_t messages[MAX_BINDINGS];
     uint64_t payload[MAX_BINDINGS * 16];
+    // Frozen, checked resource identities on a worker. Only the caller may
+    // write the shared slots or resolve a resource to a backend handle.
+    const Owner *sources;
 } BindingRun;
 
 // Only immutable selector identities and host-checked attachment tokens.
@@ -131,7 +134,7 @@ _Static_assert(sizeof(HostSends) == 2896, "host sends ABI mismatch");
 // operation is the same monotonic reservation as Darwin.alloc. The Python
 // side publishes sizes, objects, and any live pool before a host callback.
 enum { POOL_ROWS = 128, POOL_ALLOC = 1, POOL_INIT, POOL_RELEASE, POOL_PUSH, POOL_POP };
-enum { POOL_ORDER = POOL_ROWS * 3, LOG_DESCRIPTOR = 0x2000, LOG_RESOURCE = 0x4000, LOG_HEAP = 0x8000 };
+enum { POOL_ORDER = POOL_ROWS * 3, LOG_RENDER = 0x1000, LOG_DESCRIPTOR = 0x2000, LOG_RESOURCE = 0x4000, LOG_HEAP = 0x8000 };
 typedef struct {
     uint64_t receiver, alloc, init, release, messages, functions;
     uint32_t count, active;
@@ -145,8 +148,9 @@ typedef struct {
     uint64_t end, limit;
     uint64_t command_class, command_ops[4], descriptor, retained, errors;
     uint32_t initialized, sends;
+    BindingRun *render;
 } PoolRun;
-_Static_assert(sizeof(PoolRun) == 3232, "autorelease pool ABI mismatch");
+_Static_assert(sizeof(PoolRun) == 3240, "autorelease pool ABI mismatch");
 
 // Learned selector identities are scoped to a concrete host resource kind.
 // Workers may inspect stable tags and atomically change live counts only.
@@ -222,7 +226,7 @@ typedef struct {
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
 _Static_assert(OPS <= 55, "binding code overlaps ownership-only kinds");
-_Static_assert(sizeof(BindingRun) == 85392, "binding run ABI mismatch");
+_Static_assert(sizeof(BindingRun) == 85400, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 1310816, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 408, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
@@ -456,25 +460,60 @@ static int append_attachment(AttachmentRun *run, uint32_t index, const uint64_t 
     return 1;
 }
 
-static Owner *held(Gate *gate, uint64_t token, unsigned kind)
+static const Owner *binding_owner(Gate *gate, uint64_t token)
 {
-    Owner *s = owner(gate->ownership, token);
-    if (!s || s->binding_epoch != gate->bindings->epoch || s->binding_kind != kind)
+    const Owner *slots = gate->bindings->sources;
+    if (!slots)
+        return owner(gate->ownership, token);
+    // A final decrement must trap. Workers only read immutable fields,
+    // never the count which another worker may change atomically.
+    if (token)
+        for (unsigned i = 0; i < ARC_PROBES; ++i) {
+            const Owner *slot = slots + (((token >> 4) + i) & (ARC_SLOTS - 1));
+            if (slot->token == token && !slot->pending)
+                return slot;
+        }
+    return NULL;
+}
+
+static const Owner *held(Gate *gate, uint64_t token, unsigned kind)
+{
+    const Owner *s = binding_owner(gate, token);
+    if (!s || s->binding_kind != kind)
         return NULL;
-    return s;
+    // A private slot was copied from a checked encoder or filled by a
+    // validated bind in this journal. Another encoder may own the epoch.
+    if (gate->bindings->sources)
+        return s->device == gate->bindings->device ? s : NULL;
+    return s->binding_epoch == gate->bindings->epoch ? s : NULL;
 }
 
 // A previous command may have validated the same immutable resource. Learn
 // only on a checked send, never from a token or descriptor supplied by a guest.
 // A new hold is pending until the next synchronous flush. An observable
 // reference-count read or a potentially final release always flushes it.
-static Owner *known(Gate *gate, uint64_t token, unsigned kind)
+static const Owner *known(Gate *gate, uint64_t token, unsigned kind)
 {
-    Owner *s = owner(gate->ownership, token);
+    const Owner *s = binding_owner(gate, token);
     if (!s || !s->device || s->device != gate->bindings->device || s->binding_kind != kind ||
-        s->refs == UINT64_MAX)
+        (!gate->bindings->sources && s->refs == UINT64_MAX))
         return NULL;
     return s;
+}
+
+static void add_binding(Gate *gate, const Owner *resource)
+{
+    BindingRun *run = gate->bindings;
+    if (!resource || resource->binding_epoch == run->epoch)
+        return;
+    if (!run->sources) {
+        // The serial gate owns this table. Worker journals defer every
+        // change until join, including duplicate tokens and the epoch.
+        Owner *slot = owner(gate->ownership, resource->token);
+        slot->binding_epoch = run->epoch;
+        slot->pending = 1;
+    }
+    run->pending[run->pending_count++] = resource->token;
 }
 
 // The sender can reuse the storage as soon as this message returns.
@@ -551,20 +590,14 @@ static int append_range(void *uc, Gate *gate, const uint64_t *x, unsigned op, Tr
         !words(uc, gate, x[2], tokens, (unsigned)n, access) ||
         (kind == BUFFER && !words(uc, gate, x[3], offsets, (unsigned)n, access)))
         return 0;
-    Owner *slots[16];
+    const Owner *slots[16];
     for (unsigned i = 0; i < n; ++i) {
-        Owner *slot = slots[i] = known(gate, tokens[i], kind);
+        const Owner *slot = slots[i] = known(gate, tokens[i], kind);
         if (tokens[i] && (!slot || (kind == BUFFER && offsets[i] >= slot->length)))
             return 0;
     }
     for (unsigned i = 0; i < n; ++i) {
-        // Duplicate slots acquire just one command-wide reference.
-        Owner *slot = slots[i];
-        if (slot && slot->binding_epoch != run->epoch) {
-            slot->binding_epoch = run->epoch;
-            slot->pending = 1;
-            run->pending[run->pending_count++] = slot->token;
-        }
+        add_binding(gate, slots[i]);
         if (kind == BUFFER)
             run->buffers[(single == FRAGMENT_BUFFER ? SLOTS : 0) + start + i] = tokens[i];
         uint32_t row = run->used++;
@@ -581,7 +614,7 @@ static int append_range(void *uc, Gate *gate, const uint64_t *x, unsigned op, Tr
 // Both baseVertex and baseInstance live on the Darwin ARM64 stack. Only
 // the translated import receives all 32 registers. The synchronous trap
 // has just x0..x7 and always goes through the normal checked draw path.
-static int indexed_args(void *uc, Gate *gate, const uint64_t *x, Owner *buf,
+static int indexed_args(void *uc, Gate *gate, const uint64_t *x, const Owner *buf,
                         uint64_t *grid, Transfer access)
 {
     uint64_t primitive = x[2], count = x[3], type = x[4], offset = x[6], instances = x[7];
@@ -620,7 +653,7 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
     if (op >= VERTEX_BUFFERS)
         return append_range(uc, gate, args, op, access);
     uint64_t grid[6], a = args[2], b = args[3], c = args[4];
-    Owner *buf, *binding = NULL, *second = NULL;
+    const Owner *buf, *binding = NULL, *second = NULL;
     if (run->pending_count >= MAX_BINDINGS)
         return 0;
     switch (op) {
@@ -630,14 +663,15 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         // Copy now. The guest may immediately reuse its parameter storage.
         // Each call to the translation engine accepts at most 128 bytes.
         // Do not publish the offset, slot or record on a partial read.
-        if (!access || !a || !b || b > (op == COMPUTE_BYTES ? 256u : 128u) || c >= SLOTS ||
+        if (!access || !a || !b || b > 4096 || c >= SLOTS ||
             a > UINT64_MAX - (b - 1) || b > sizeof(run->payload) - run->byte_count)
             return 0;
         uint64_t *dst = run->payload + run->byte_count / 8;
-        uint32_t n = b > 128 ? 128 : (uint32_t)b;
-        if (!access(uc, a, dst, 0x10000u + n, 0) ||
-            (b > n && !access(uc, a + n, dst + 16, 0x10000u + (uint32_t)b - n, 0)))
-            return 0;
+        for (uint32_t copied = 0; copied < b; copied += 128) {
+            uint32_t n = b - copied > 128 ? 128 : (uint32_t)b - copied;
+            if (!access(uc, a + copied, dst + copied / 8, 0x10000u + n, 0))
+                return 0;
+        }
         if (op == COMPUTE_BYTES)
             run->valid_slots &= ~(1u << c);
         else
@@ -774,16 +808,8 @@ static int append_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *
         return 0;
     }
     // No changes to resource lifetime or epoch on a failed attempt.
-    if (second && second->binding_epoch != run->epoch) {
-        second->binding_epoch = run->epoch;
-        second->pending = 1;
-        run->pending[run->pending_count++] = second->token;
-    }
-    if (binding && binding->binding_epoch != run->epoch) {
-        binding->binding_epoch = run->epoch;
-        binding->pending = 1;
-        run->pending[run->pending_count++] = binding->token;
-    }
+    add_binding(gate, second);
+    add_binding(gate, binding);
     run->messages[run->message_count++] = (uint8_t)op;
     run->codes[run->used] = (uint8_t)op;
     run->tokens[run->used] = binding ? binding->token : 0;
@@ -1127,6 +1153,25 @@ static PoolRun *worker_order(Gate *gate)
     return gate->pools && gate->pools->cursor ? gate->pools : NULL;
 }
 
+static int worker_render(void *uc, Gate *gate, uint32_t index, uint64_t *x, Transfer access)
+{
+    PoolRun *order = worker_order(gate);
+    BindingRun *run = order ? order->render : NULL;
+    if (!run || !run->sources || !run->render || run->receiver != x[0] ||
+        order->used >= POOL_ORDER || gate->pending)
+        return 0;
+    // No parent gate pointers. Only the worker's own stack qualifies for
+    // argument arrays. Inline data still requires a checked guest copy.
+    Gate local = {0};
+    local.bindings = run;
+    local.ownership = gate->ownership;
+    if (!append_binding(uc, &local, index, x, access))
+        return 0;
+    order->order[order->used++] = LOG_RENDER | run->messages[run->message_count - 1];
+    x[0] = 0;
+    return 1;
+}
+
 static int resource_send(Gate *gate, uint64_t *x, PoolRun *order)
 {
     const ResourceMethods *m = gate->resources;
@@ -1376,6 +1421,8 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     if (entry->kind == WORKER_OBJC) {
         if (gate->pending || (gate->arc_return && *gate->arc_return))
             return 0;
+        if (x[0] && entry->reg == 1 && worker_render(NULL, gate, index, x, NULL))
+            return 1;
         if (x[0] || entry->reg > 1)
             return entry->reg && pool_send(gate, entry, x);
         ++entry->calls;
@@ -1866,7 +1913,7 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
         return 1;
     }
     if (entry->kind == WORKER_OBJC && entry->reg == 1)
-        return command_descriptor(uc, gate, x, access);
+        return worker_render(uc, gate, index, x, access) || command_descriptor(uc, gate, x, access);
     if (entry->kind == WORKER_UNFAIR)
         return worker_unfair(uc, gate, entry, x, access);
     if (entry->kind == WORKER_DISPOSE)

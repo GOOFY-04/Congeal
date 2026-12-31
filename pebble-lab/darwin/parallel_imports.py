@@ -48,7 +48,7 @@ class ScalarImports:
         self.dispose = set()
         self.unfair = set()
         self.lock_calls = self.rw_calls = self.unfair_calls = self.joined_readers = 0
-        self.texture_queries = 0
+        self.texture_queries = self.render_sends = 0
         self.nil_calls = self.pool_calls = self.heap_calls = self.resource_calls = self.texture_links = self.storage_queries = 0
         self.allow_pools = bool(parent.state.pools)
         self.descriptor_calls = self.descriptors = 0
@@ -189,9 +189,15 @@ class ScalarImports:
                                                end=arena.end, limit=arena.limit)
                 if gate.command_template and self.allow_data:
                     run.command_class, run.command_ops[:] = gate.command_template
+                if thread.render_target and self.allow_data:
+                    dispatch.render = gate.worker_render(thread)
+                    if dispatch.render:
+                        run.render = ct.pointer(dispatch.render[0])
+                        dispatch.render_stack = thread.stack, thread.size
                 dispatch.stack = scheduler.vm.pools if thread is scheduler.current else thread.pools
                 dispatch.state.pools = ct.pointer(run)
-        dispatch.transfers = bool(shared and (self.writes or dispatch.pools and dispatch.pools.command_class))
+        dispatch.transfers = bool(shared and (self.writes or dispatch.render
+                                              or dispatch.pools and dispatch.pools.command_class))
         if shared and (self.locks or self.unfair):
             from lock_owners import LockOwners, RWSlots
             if self.unfair:
@@ -262,7 +268,7 @@ class WorkerHook:
 class Dispatch:
     def __init__(self, spec, ident, pthread):
         self.spec = spec
-        self.pools = None
+        self.pools = self.render = None
         self.entries = (Entry*spec.count).from_buffer_copy(spec.prototype)
         self.state = Gate(entries=self.entries, count=spec.count, gate=spec.base, enabled=1,
                           cosine=spec.cosine, thread=ident, pthread=pthread)
@@ -276,6 +282,8 @@ class Dispatch:
             # resource slots. No ownership operation exists in this table.
             if not hasattr(local, 'empty_ownership'):
                 local.empty_ownership = Ownership()
+            if self.render:
+                local.empty_ownership.stack, local.empty_ownership.stack_size = self.render_stack
             self.state.ownership = ct.pointer(local.empty_ownership)
         # The Dispatch keeps all tables alive through the native call.
         hook.current = self
@@ -327,6 +335,8 @@ class Dispatch:
     def calls(self):
         state = self.state
         pools = self.pools.messages + self.pools.functions + self.pools.sends if self.pools else 0
+        if self.render:
+            pools += self.render[0].message_count
         return (pools + state.heap_hits + state.resource_count + state.inline_math + state.identity_calls + state.tsd_calls + state.inline_tlv +
                 state.vector_calls + state.inline_calls + state.lock_calls + state.rw_calls +
                 sum(self.entries[i].calls for i in self.spec.counted))
@@ -368,6 +378,9 @@ class Dispatch:
         if state.heap_hits:
             host.publish_heap_queries(state.heap_hits, ordered=ordered)
             self.spec.heap_calls += state.heap_hits
+        if self.render and self.render[0].used:
+            self.spec.render_sends += self.render[0].message_count
+            host.publish_bindings(*self.render)
         if self.pools and self.pools.sends:
             host.publish_command(self.pools)
             self.spec.descriptors += 1

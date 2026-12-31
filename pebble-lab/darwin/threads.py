@@ -72,6 +72,7 @@ class Thread:
     parallel_spin: bool = False
     spin_streak: int = 0
     compute_ready: bool = False
+    render_target: tuple = None
     compute_service: bool = False
     suspensions: int = 0
     policy_hints: dict = field(default_factory=dict)
