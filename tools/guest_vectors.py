@@ -1266,6 +1266,7 @@ int congeal_import_routes_v1(uc_engine *uc, uc_hook hh,
     uint32_t *congeal_group_end;
     struct uc_struct *congeal_parent;
     uint64_t congeal_map_generation, congeal_stack_cell;
+    bool (*congeal_cell_translated)(struct uc_struct *, uint64_t);
     uint64_t congeal_text_generation, congeal_parent_text_generation, congeal_expected;''')
     c = c.replace('    uc->nested_level++;', '''    if (uc->congeal_shared_cpu &&
         (!uc->congeal_parent || uc->congeal_parent->nested_level ||
@@ -1410,7 +1411,12 @@ int congeal_publish_bounds_v1(uc_engine *uc, uint64_t low, uint64_t high)
     for (unsigned i = 0; i < uc->congeal_rx_count; ++i)
         if (uc->congeal_rx[i].begin < cell + 16 && cell < uc->congeal_rx[i].end)
             return 0;
-    uc->uc_invalidate_tb(uc, cell, 16);
+    /* Published dozens of times per frame. Only this stopped CPU owns
+     * the backing. Use its physical page table to rule out cached code
+     * before doing an address translation and full invalidation. */
+    if (!uc->congeal_cell_translated ||
+        uc->congeal_cell_translated(uc, rb->offset + 0xb000))
+        uc->uc_invalidate_tb(uc, cell, 16);
     memcpy(rb->host + 0xb000, &low, 8);
     memcpy(rb->host + 0xb008, &high, 8);
     return 1;
@@ -1632,6 +1638,23 @@ int congeal_sync_v1(uc_engine *dst, uc_engine *src,
         tcg_ctx->tb_cflags |= CF_PARALLEL;
     }
     gen_intermediate_code(cpu, tb, max_insns);''')
+    # The cell is guest-readable data on an RX page. A guest can also
+    # branch into that page. Consult the live page descriptor, including
+    # second-page links, on each switch instead of caching a negative hit.
+    anchor = '    uc->uc_invalidate_tb = uc_invalidate_tb;'
+    entry = 'static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, size_t len)'
+    if src.count(anchor) != 1 or src.count(entry) != 1:
+        raise SystemExit('unexpected private stack cache hook')
+    src = src.replace(anchor, anchor + '\n    uc->congeal_cell_translated = congeal_cell_translated;')
+    src = src.replace(entry, '''static bool congeal_cell_translated(struct uc_struct *uc, uint64_t address)
+{
+    if ((address & ~TARGET_PAGE_MASK) > TARGET_PAGE_SIZE - 16)
+        return true;
+    PageDesc *page = page_find(uc, address >> TARGET_PAGE_BITS);
+    return page && page->first_tb != (uintptr_t)NULL;
+}
+
+''' + entry)
     src = mark_jump_publication(src, 2)
     code.write_text(src, encoding='utf-8', newline='\n')
     h += '''

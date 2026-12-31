@@ -204,6 +204,11 @@ registrations refresh serially. All views must join before the new generation
 is published or a rejected group is discarded. `parallelRefreshViews` and
 `refreshOverlapNanoseconds` measure this work separately from ARM64 execution.
 The lifetime CPU times of private Windows threads include both activities.
+After all native lanes stop, private engines can release their translation
+caches concurrently. The scheduler joins every release before the parent
+can retire its borrowed memory. `parallelViewCloses` counts those views,
+and `sharedCloseNanoseconds` measures pool shutdown separately from
+work during the game.
 
 Dispatch data roots hold ordinary guest allocations. A group may use them
 only while every loan matches the Dispatch owner's table and fits both the
@@ -765,7 +770,10 @@ thread. The updated engine writes them to the fixed private helper cell
 on a stopped CPU, invalidating the affected translations while keeping the
 mapping read-only for the guest. It refuses external storage, unaligned
 intervals, shared immutable text registrations, snapshots and unexpected
-mapping layouts. Older engines retain the existing checked host write.
+mapping layouts. A live check of the physical page's translation list
+skips invalidation when the bounds are only data. An executable use of
+that page still invalidates affected code, including a block crossing the
+page boundary. Older engines retain the existing checked host write.
 Tests at three page sizes check guest loads, failed guest writes and rejected
 intervals and external mappings, bringing the independent checks to 888.
 

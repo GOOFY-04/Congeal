@@ -367,7 +367,7 @@ class SharedWorkers:
         self.buffer_rounds = self.buffer_slices = self.buffer_peak = 0
         self.arc_slices = 0
         self.rebuilds = self.refreshes = self.rounds = self.slices = self.yields = self.fallbacks = 0
-        self.blocks = self.build_ns = 0
+        self.blocks = self.build_ns = self.close_ns = self.parallel_closes = 0
         self.rejections = {}
         self.last_rejection = None
         # Fallback workers are private to this guest and exit with it.
@@ -375,15 +375,38 @@ class SharedWorkers:
                                            initializer=place_worker, initargs=(worker_sets(),))
 
     def close(self):
+        if self.disabled and not self.views and not (self.pool and self.pool.handle):
+            self.executor.shutdown(wait=True)
+            return
         self.disabled = True
+        begin = time.perf_counter_ns()
         if self.pool:
             self.pool.close()
-        self.executor.shutdown(wait=True)
-        self.clear()
+        try:
+            self.clear()
+        finally:
+            self.executor.shutdown(wait=True)
+            self.close_ns += time.perf_counter_ns() - begin
 
     def clear(self):
-        for view in self.views:
-            view.close()
+        # All lanes have joined. Native engines have private translation
+        # caches and C hook cookies, and only borrow the parked parent's
+        # backing. Keep the parent alive until every private release returns.
+        # Python callback workers retain the original serial destruction.
+        if self.pool and len(self.views) > 1 and self.rounds:
+            jobs = []
+            try:
+                for view in self.views[1:]:
+                    jobs.append(self.executor.submit(view.close))
+                self.views[0].close()
+            finally:
+                wait(jobs)
+            for job in jobs:
+                job.result()
+            self.parallel_closes += len(self.views)
+        else:
+            for view in self.views:
+                view.close()
         self.views.clear()
         self.locations.clear()
         self.fresh = 0
@@ -413,6 +436,7 @@ class SharedWorkers:
                     deferredViewSyncs=self.deferred_syncs,
                     sharedFallbacks=self.fallbacks, sharedFallbackReasons=dict(self.rejections),
                     sharedBlocks=self.blocks,
+                    parallelViewCloses=self.parallel_closes, sharedCloseNanoseconds=self.close_ns,
                     sharedBuildSeconds=round(self.build_ns/1e9, 6))
 
     def _reject(self, reason):

@@ -1918,6 +1918,38 @@ class SharedTests(unittest.TestCase):
                 self.assertTrue(shared.prepare(vm, spec, 4))
                 self.assertEqual(shared.locations, {})
 
+    def test_shutdown_joins_private_view_closes_before_returning(self):
+        import threading
+        from unittest.mock import patch
+        from shared_workers import View
+        vm = workers(3, INC, 3, same=False)
+        q = vm.scheduler
+        p = q.parallel
+        self.addCleanup(p.close)
+        vm.uc.reg_write(X0, DATA)
+        self.assertTrue(p.step(q, CODE+512, RETURN, 100_000))
+        shared = p.shared
+        self.assertEqual(len(shared.views), 3)
+        entered = threading.Barrier(3, timeout=5)
+        owner = threading.get_ident()
+        finished = []
+        original = View.close
+        def close(view):
+            self.assertFalse(shared.pool.handle)
+            self.assertIsNone(view.hook.current)
+            entered.wait()
+            original(view)
+            finished.append(threading.get_ident())
+        with patch.object(View, 'close', close):
+            shared.close()
+            shared.close()
+        self.assertIn(owner, finished)
+        self.assertEqual(len(set(finished)), 3)
+        self.assertFalse(shared.views)
+        self.assertEqual(shared.report()['parallelViewCloses'], 3)
+        self.assertGreater(shared.report()['sharedCloseNanoseconds'], 0)
+        self.assertEqual(struct.unpack('<Q', vm.uc.mem_read(DATA, 8))[0], 5)
+
     def test_native_group_validation_and_context_reuse(self):
         from shared_workers import Outcome
         from unicorn.arm64_const import UC_ARM64_REG_LR as LR

@@ -1219,6 +1219,13 @@ def private_stack_updates(record):
             if run(uc, CODE+4) != u.UC_ERR_WRITE_PROT:
                 raise RuntimeError('guest modified stack bounds')
             record('private-stack-update', [page, i])
+        # The low word can itself be executed on this RX page. Warm a
+        # MOVZ x0, #1, then publish MOVZ x0, #2 at the same guest address.
+        # An idle-page shortcut must not leave a stale translation behind.
+        for value in (1, 2):
+            update(0xd2800000 | (value << 5), 1 << 32, True)
+            if run(uc, cell) or uc.reg_read(reg(0)) != value:
+                raise RuntimeError('stack publication retained a stale code block')
         uc.mem_protect(gate, 65536, 3)
         update(DATA, DATA+page, False)
         uc.mem_unmap(gate, 65536)
