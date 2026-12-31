@@ -97,7 +97,8 @@ class State(ct.Structure):
                 ('samples', ct.POINTER(BlockSamples)), ('joined', ct.c_void_p),
                 ('interrupts', ct.c_void_p), ('previous', ct.c_uint64),
                 ('quiet', ct.c_uint32), ('compute_stop', ct.c_uint32), ('quiet_target', ct.c_uint32),
-                ('prior_quota', ct.c_uint32), ('hint_quota', ct.POINTER(ct.c_uint32))]
+                ('prior_quota', ct.c_uint32), ('hint_quota', ct.POINTER(ct.c_uint32)),
+                ('period', ct.c_uint32), ('probe_period', ct.c_uint32)]
 
 
 def build(source=None):
@@ -176,7 +177,7 @@ class SliceClock:
     def blocks(self):
         """Cumulative block hook visits. The current block may stop before execution."""
         state = self.state
-        return state.full_blocks + (4096 - state.blocks if state.blocks else 0)
+        return state.full_blocks + (state.period - state.blocks if state.blocks else 0)
 
     def run(self, uc, pc, stop, us, *, hints=False):
         # Bound repeated spin hints only if a peer can make progress.

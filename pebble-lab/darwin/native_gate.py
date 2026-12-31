@@ -556,6 +556,7 @@ class NativeGate:
         self._lock_tables = self.lock_cell = None
         self.host = HostSends()
         self.pools = PoolRun()
+        self.parent_pool_closes = self.render_pool_sends = 0
         self.passes, self.pass_table = PassRun(), None
         self.pass_calls, self.pass_names = 0, -1
         self.pool_owners = {}
@@ -901,7 +902,8 @@ class NativeGate:
 
     def _flush_pools(self):
         """Publish reservations before a service, a context switch or an error."""
-        self.publish_pools(self.pools, self.vm.pools)
+        self.parent_pool_closes += self.pools.closed
+        self.publish_pools(self.pools, self.vm.pools, self.state)
 
     def publish_pools(self, run, stack, state=None):
         """Each lane owns its journal until the entire worker group has joined."""
@@ -1184,6 +1186,8 @@ class NativeGate:
             thread = vm.extension.threads.current
             state['_bindingOwner'] = thread.ident
             thread.render_target = (receiver, cmd, epoch, index)
+            self.pools.render = self.state.bindings
+            self.pools.outer = self.empty_pool(vm.pools)
         self.binding_context = state, cmd
         run.limit = min(MAX_BINDINGS, 65536 - len(state['records']))
 
@@ -1297,6 +1301,12 @@ class NativeGate:
             self.slot_owner = None
             self.objc_calls += sends
             self.state.inline_calls += sends
+            vm.events['objc_msgSend'] += sends
+            vm.events.update(events)
+        elif self.pools.render:
+            # The same log as on workers preserves interleaved pool
+            # boundaries and resource reads, including range operations.
+            self.objc_calls += sends
             vm.events['objc_msgSend'] += sends
             vm.events.update(events)
         elif self.host.used:
@@ -1697,18 +1707,24 @@ class NativeGate:
 
     def _drain_messages(self):
         if self.state.resource_count:
-            self.publish_resource_sends(self.state)
+            if self.pools.render:
+                self.interleaved_queries += self.state.resource_count
+            self.publish_resource_sends(self.state, ordered=bool(self.pools.used))
         if self.state.heap_hits:
-            self.publish_heap_queries(self.state.heap_hits)
+            self.publish_heap_queries(self.state.heap_hits, ordered=bool(self.pools.used))
             self.state.heap_hits = 0
         if self.passes.used:
             self.publish_passes(self.passes)
         if self.pools.count or self.pools.used:
+            if self.pools.render and (self.pools.closed or self.pools.count):
+                self.render_pool_sends += self.bindings.message_count
             self._flush_pools()
         if self.draw_context:
             self._flush_draws()
         elif self.binding_context:
             self._flush_bindings()
+            self.pools.render = None
+            self.pools.outer = 0
         elif self.attachment_context:
             self._flush_attachments()
         elif self.texture.receiver:

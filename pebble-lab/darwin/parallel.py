@@ -241,6 +241,7 @@ class Parallel:
         self.compute_stops = self.compute_slices = self.compute_long = self.compute_blocks = 0
         self.unpaired_compute = self.compute_services = self.spin_extensions = 0
         self.early_stops = self.long_partners = self.long_matches = 0
+        self.pair_stops = self.pair_slices = self.pair_long = self.pair_blocks = 0
         self.spin_compute_stops = self.spin_compute_slices = self.spin_compute_long = self.spin_compute_blocks = 0
         self.width_ns = [0] * 9
         self.large_width_ns = [0] * 9
@@ -308,6 +309,8 @@ class Parallel:
                     spinComputeStops=self.spin_compute_stops, spinComputeSlices=self.spin_compute_slices,
                     spinComputeLongSlices=self.spin_compute_long, spinComputeBlocks=self.spin_compute_blocks,
                     predictedPartners=self.long_partners, confirmedPartners=self.long_matches,
+                    pairedProbeStops=self.pair_stops, pairedProbeSlices=self.pair_slices,
+                    pairedProbeLongSlices=self.pair_long, pairedProbeBlocks=self.pair_blocks,
                     computeStops=self.compute_stops, computeSlices=self.compute_slices,
                     computeLongSlices=self.compute_long, computeBlocks=self.compute_blocks,
                     largeOverlapRounds=self.busy_rounds,
@@ -450,7 +453,7 @@ class Parallel:
                     or peer.resume_build or peer.pending_return):
                 continue
             if peer.compute_ready:
-                # One complete 4096-block interval suffices for the second
+                # One complete quiet interval suffices for the second
                 # member. A spinner still has its independent hint quota.
                 return 1
             # Several idle threads may receive work in one burst. A previous
@@ -544,6 +547,11 @@ class Parallel:
                 self.compute_slices += 1
                 self.compute_long += result.blocks >= 4096 and not result.yields
                 self.compute_blocks += result.blocks
+                if thread.pair_probe:
+                    thread.pair_probe = False
+                    self.pair_slices += 1
+                    self.pair_long += result.blocks >= 4096 and not result.yields
+                    self.pair_blocks += result.blocks
                 if thread.spin_compute:
                     thread.spin_compute = False
                     self.spin_compute_slices += 1
@@ -646,7 +654,7 @@ class Parallel:
         # A service-heavy pair should not throttle unrelated CPU jobs. In
         # a graphics workload, sample two long-running contexts even during
         # backoff. Every serial turn refreshes the estimate in either direction.
-        busy = mapped and (t.parallel_blocks >= 4096 or probe)
+        busy = mapped and (t.compute_ready or t.parallel_blocks >= 4096 or probe)
         if not busy and self.tiny_groups >= 3 and self.cooldown:
             self.cooldown -= 1
             self.avoided_groups += 1
@@ -697,7 +705,7 @@ class Parallel:
                 reason = 'peerBusy'
             elif mapped and nxt.parallel_spin and nxt.spin_streak >= 2:
                 reason = 'peerBusy'
-            elif mapped and not probe and (nxt.parallel_spin or self.cooldown and nxt.parallel_blocks < 4096):
+            elif mapped and not probe and (nxt.parallel_spin or self.cooldown and not nxt.compute_ready and nxt.parallel_blocks < 4096):
                 reason = 'cooldown' if self.cooldown else 'peerBusy'
             elif len(group) == self.workers and nxt.parallel_blocks < 4096:
                 continue

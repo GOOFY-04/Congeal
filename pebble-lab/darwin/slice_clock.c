@@ -28,6 +28,7 @@ typedef struct {
     uint64_t previous;
     uint32_t quiet, compute_stop, quiet_target, prior_quota;
     const uint32_t *hint_quota;
+    uint32_t period, probe_period;
 } SliceClock;
 
 __declspec(dllexport) void arm_slice(SliceClock *clock, uint64_t microseconds) {
@@ -47,8 +48,11 @@ __declspec(dllexport) void arm_slice(SliceClock *clock, uint64_t microseconds) {
         clock->prior_quota = clock->hint_quota ? *clock->hint_quota : 0;
     }
     if (clock->blocks)
-        clock->full_blocks += 4096 - clock->blocks;
-    clock->blocks = 4096;
+        clock->full_blocks += clock->period - clock->blocks;
+    // Only a parent looking for a confirmed partner may opt into a
+    // shorter probe. Private CPUs and ordinary timers keep their period.
+    clock->period = clock->interrupts && clock->probe_period == 2048 ? 2048 : 4096;
+    clock->blocks = clock->period;
 }
 
 // UC_HOOK_BLOCK runs before any instruction in a translated block.
@@ -58,8 +62,8 @@ __declspec(dllexport) void check_slice(void *engine, uint64_t pc, uint32_t size,
     // translated block. The ordinary wheel calls us on every visit.
     if (clock->blocks && --clock->blocks)
         return;
-    clock->full_blocks += 4096;
-    clock->blocks = 4096;
+    clock->full_blocks += clock->period;
+    clock->blocks = clock->period;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     BlockSamples *samples = clock->samples;

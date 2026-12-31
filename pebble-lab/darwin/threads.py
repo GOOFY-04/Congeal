@@ -73,6 +73,7 @@ class Thread:
     spin_streak: int = 0
     compute_ready: bool = False
     spin_compute: bool = False
+    pair_probe: bool = False
     render_target: tuple = None
     compute_service: bool = False
     suspensions: int = 0
@@ -1009,11 +1010,12 @@ class Threads:
                             before = self.clock.blocks
                             if not short and gate and (target := self.parallel.probe_compute(self, t, budget)):
                                 self.clock.state.quiet_target = target
+                                self.clock.state.probe_period = 2048 if target == 1 else 4096
                                 self.clock.state.interrupts = gate.interrupt_count
                             if t.compute_ready:
                                 self.parallel.unpaired_compute += 1
                                 t.compute_ready = False
-                                t.spin_compute = False
+                                t.pair_probe = t.spin_compute = False
                             self.clock.hint_budget = self.parallel.spin_budget(self, t, budget)
                         self.slice_stop = stop
                         self.clock.run(uc, pc, stop, budget, hints=bool(self.ready))
@@ -1030,6 +1032,8 @@ class Threads:
                             t.spin_streak = min(6, t.spin_streak + 1) if t.parallel_spin else 0
                             if self.clock.state.compute_stop and not (self.yielded or self.reslice):
                                 t.compute_ready = True
+                                t.pair_probe = self.clock.state.period == 2048
+                                self.parallel.pair_stops += t.pair_probe
                                 t.spin_compute = was_spinning
                                 self.parallel.spin_compute_stops += was_spinning
                                 self.parallel.compute_stops += 1

@@ -1125,6 +1125,8 @@ class SharedTests(unittest.TestCase):
         entry = CODE + 512
         for waiting, intervals in ((False, 1), (True, 2)):
             second.parallel_done = waiting
+            period = 4096 if waiting else 2048
+            clock.state.probe_period = period
             clock.state.quiet_target = p.probe_compute(q, q.main, 10_000)
             self.assertEqual(clock.state.quiet_target, intervals)
             read = vm.uc.reg_read
@@ -1133,11 +1135,13 @@ class SharedTests(unittest.TestCase):
             clock.state.interrupts = vm.native_gate.interrupt_count
             clock.run(vm.uc, entry, RETURN, 1_000_000)
             self.assertEqual((clock.blocks-before, read(X0), read(PC)),
-                             (4096*intervals, 10001-4096*intervals, entry))
+                             (period*intervals, 10001-period*intervals, entry))
             self.assertTrue(clock.state.compute_stop)
             clock.state.interrupts = None
             clock.run(vm.uc, entry, RETURN, 1_000_000)
             self.assertEqual((read(X0), read(PC)), (0, RETURN))
+            self.assertEqual(clock.state.period, 4096)
+            self.assertEqual(clock.blocks-before, 10002)
 
     def test_probed_slice_uses_one_long_fallback_after_excluding_pending_services(self):
         vm = workers(3, INC, 3, same=False)
@@ -1849,6 +1853,51 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(stats['nativeTraps'], 0)
         self.assertEqual(vm.events['mach_absolute_time'], 2)
         self.assertFalse(vm.pools or peer.pools)
+
+    def test_parent_render_batches_cross_only_empty_autorelease_pools(self):
+        from guest_arena import pool_fixture, pools
+        from encoder_abi import EncoderABI, ENC, CMD
+        from metal_abi import MetalABI
+
+        for empty in (True, False):
+            vm = pool_fixture()
+            vm.encoder = enc = EncoderABI(vm)
+            vm.abi.layout, vm.abi.ref_offsets = {}, {}
+            gate = vm.native_gate
+            metal = vm.metal_abi = MetalABI(vm)
+            buf = vm.obj('MTLBuffer', dict(device=1, length=113, storageMode=0))
+            metal.buffers[buf] = dict(handle=42)
+            gate.publish_storage(buf)
+            name = 'setVertexBuffer:offset:atIndex:'
+            bind = vm.objc.sel(name)
+            vm.objc._selector_names[bind] = name
+            state = dict(device=1, pipeline=0, status=0, retainedReferences=0, data=[], records=[],
+                         draws=[], buffers={}, textures={}, samplers={}, uniforms={})
+            cmd = vm.obj(CMD, state)
+            receiver = state['encoder'] = vm.obj(ENC, cmd)
+            enc.active[cmd], enc.borrowed[cmd] = set(), {}
+            outer = pools(vm, 1, steps=2)
+            if not empty:
+                vm.autorelease(vm.ref(buf, 1))
+            start = vm.events['objc_msgSend']
+            # Bind twice, close the old pool, allocate a new one, bind
+            # twice, then close that pool. The bind borrows the same token.
+            send = 0xd63f0320
+            binding = [0xaa1a03e0, 0xaa1b03e1, 0xaa1c03e2, 0xd2800023, 0xd2800044, send]
+            close = [0xaa1703e0, 0xaa1603e1, send]
+            begin = [0xaa1303e0, 0xaa1403e1, send, 0xaa1503e1, send, 0xaa0003f7]
+            code = binding*2 + close + begin + binding*2 + close + [0xd65f0300]
+            vm.uc.mem_write(CODE+512, struct.pack('<%dI' % len(code), *code))
+            vm.uc.reg_write_batch([(X0+23, outer), (X0+26, receiver), (X0+27, bind), (X0+28, buf)])
+            vm.extension.threads.run(CODE+512, RETURN, 2_000_000)
+            self.assertEqual(vm.events['objc_msgSend'] - start, 8)
+            self.assertEqual(list(vm.last_selectors)[-8:], [name]*2 + ['release', 'alloc', 'init', name, name, 'release'])
+            self.assertFalse(vm.pools or gate.pools.render or gate.pools.outer or gate.pools.used)
+            self.assertNotIn(outer, vm.objects)
+            self.assertEqual((vm.objects[buf][2], len(state['records'])), (1, 4))
+            self.assertIs(enc.borrowed[cmd][buf], vm.objects[buf])
+            self.assertEqual(gate.render_pool_sends, 3 if empty else 1)
+            self.assertEqual(gate.parent_pool_closes, 1)
 
     def test_checked_getters_keep_render_batch_and_order(self):
         from guest_arena import pool_fixture, call

@@ -1233,8 +1233,7 @@ static int pass_send(Gate *gate, uint64_t *x, PoolRun *order)
     if (!run || !sel || (key & 15) || run->used >= PASS_LOG ||
         pool->used >= POOL_ORDER || gate->pending || gate->draws->limit ||
         descriptor_active(gate) || (gate->host && gate->host->used) ||
-        (!order && (gate->resource_count || gate->heap_hits ||
-                    (gate->bindings && gate->bindings->limit))))
+        (!order && gate->bindings && gate->bindings->limit))
         return 0;
     PassTable *table = run->table;
     PassSlot *slot = &table->slots[(key >> 4) & (PASS_SLOTS - 1)];
@@ -1282,15 +1281,31 @@ static int pass_send(Gate *gate, uint64_t *x, PoolRun *order)
     return 1;
 }
 
+// A borrowed render encoder and the scheduler's own pool journal can
+// also share one order log on the parent. Nothing here can autorelease
+// an object. Complete all pending holds before a reference count change.
+static int parent_binding(void *uc, Gate *gate, uint32_t index, const uint64_t *args, Transfer access)
+{
+    PoolRun *pool = gate->pools;
+    BindingRun *run = gate->bindings;
+    if (!pool || !pool->render)
+        return (!pool || !pool->count) && append_binding(uc, gate, index, args, access);
+    if (pool->used >= POOL_ORDER || run != pool->render || !run->render ||
+        !append_binding(uc, gate, index, args, access))
+        return 0;
+    pool->order[pool->used++] = LOG_RENDER | run->messages[run->message_count - 1];
+    return 1;
+}
+
 static int resource_send(Gate *gate, uint64_t *x, PoolRun *order)
 {
     const ResourceMethods *m = gate->resources;
     uint64_t key = x[0], sel = x[1];
     const BindingRun *run = gate->bindings;
-    int mixed = !order && run && run->limit;
+    int mixed = run && run->limit;
     if (!m || !key || (key & 15) || !sel || gate->resource_count >= 32 ||
         gate->pending || gate->draws->limit || descriptor_active(gate) ||
-        (mixed ? !gate->host || gate->host->used >= MAX_BINDINGS : gate->host && gate->host->used) ||
+        (mixed && !order ? !gate->host || gate->host->used >= MAX_BINDINGS : gate->host && gate->host->used) ||
         (!order && (gate->heap_hits || (gate->pools && gate->pools->count))))
         return 0;
     unsigned op = 0;
@@ -1304,7 +1319,7 @@ static int resource_send(Gate *gate, uint64_t *x, PoolRun *order)
         Owner *slot = m->slots + (((key >> 4) + i) & (ARC_SLOTS - 1));
         if (slot->token != key)
             continue;
-        if (slot->pending)
+        if (slot->pending && (!mixed || op < RES_BUFFER))
             return 0;
         if (op >= RES_BUFFER) {
             if (op <= RES_PARENT) {
@@ -1336,7 +1351,7 @@ static int resource_send(Gate *gate, uint64_t *x, PoolRun *order)
                 } else
                     x[0] = op == RES_HEAP ? slot->storage_info & ~UINT64_C(15) : mode - 1;
             }
-            if (mixed) {
+            if (mixed && !order) {
                 HostSends *s = gate->host;
                 s->positions[s->used] = (uint16_t)run->message_count;
                 s->receivers[s->used] = key;
@@ -1395,7 +1410,7 @@ static int pool_send(Gate *gate, const Entry *entry, uint64_t *x)
     Arena *a = gate->arena;
     if (!r || (!a && !r->cursor) || (entry->reg == 1 && r->used >= POOL_ORDER) ||
         gate->pending || gate->draws->limit ||
-        (gate->bindings && gate->bindings->limit) || descriptor_active(gate) ||
+        (gate->bindings && gate->bindings->limit && !r->render) || descriptor_active(gate) ||
         (gate->host && gate->host->used))
         return 0;
     uint32_t i = r->count;
@@ -1411,7 +1426,7 @@ static int pool_send(Gate *gate, const Entry *entry, uint64_t *x)
         if (!current) {
             // Only the frozen empty top of this guest pthread is eligible.
             // No releases, weak writes or callbacks on the worker itself.
-            if (!r->cursor || r->closed || !r->outer || entry->reg != 1 ||
+            if (r->closed || !r->outer || entry->reg != 1 ||
                 x[0] != r->outer || !r->release || x[1] != r->release)
                 return 0;
             r->closed = 1;
@@ -1532,18 +1547,16 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     Entry *entry = gate->entries + index;
     if (entry->kind == SERVICE || entry->kind == WORKER_OBJC) {
         if (entry->reg == 1 && x[0] && !(gate->arc_return && *gate->arc_return)) {
-            PoolRun *order = worker_order(gate);
+            PoolRun *worker = worker_order(gate);
+            PoolRun *order = worker;
+            if (!worker && gate->pools && (gate->pools->render ||
+                    (!gate->bindings || !gate->bindings->limit)))
+                order = gate->pools;
             // Reserve space before changing a reference count or a register.
             if (order && order->used >= POOL_ORDER)
                 return 0;
-            if (pass_send(gate, x, order))
+            if (pass_send(gate, x, worker))
                 return 1;
-            if (!order && gate->pools && gate->pools->passes && gate->pools->passes->used) {
-                if (!pool_send(gate, entry, x))
-                    return 0;
-                ++gate->inline_calls;
-                return 1;
-            }
             if (resource_send(gate, x, order)) {
                 if (order)
                     order->order[order->used++] = (uint16_t)(LOG_RESOURCE | (gate->resource_count - 1));
@@ -1555,8 +1568,8 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
                 return 1;
             }
         }
-        if (gate->resource_count && (x[0] || entry->reg != 1) && !worker_order(gate))
-            return 0; // drain in order before any other journal
+        if (gate->resource_count && !gate->pools && (x[0] || entry->reg != 1))
+            return 0;
     }
     if (entry->kind == WORKER_OBJC) {
         if (gate->pending || (gate->arc_return && *gate->arc_return))
@@ -1684,10 +1697,10 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
             ++gate->inline_calls;
             return 1;
         }
-        if (gate->pools->count)
+        if ((gate->pools->count || gate->pools->used) && !gate->pools->render)
             return 0;
     }
-    if (entry->kind == SERVICE && (append_draw(gate->draws, index, x) || append_binding(NULL, gate, index, x, NULL))) {
+    if (entry->kind == SERVICE && (append_draw(gate->draws, index, x) || parent_binding(NULL, gate, index, x, NULL))) {
         x[0] = 0;
     } else if (entry->kind == SERVICE) {
         if (!(entry->reg == 1 && host_send(gate, x)) &&
@@ -2131,8 +2144,7 @@ __declspec(dllexport) int try_data(void *opaque, uint32_t index, uint64_t *x, vo
     }
     if (entry->kind == STORE && store_strong(uc, gate, x[0], x[1], access))
         ++gate->inline_stores;
-    else if (entry->kind != SERVICE || (gate->pools && gate->pools->count) ||
-             !append_binding(uc, gate, index, x, access))
+    else if (entry->kind != SERVICE || !parent_binding(uc, gate, index, x, access))
         return 0;
     x[0] = 0;
     return 1;
@@ -2151,8 +2163,8 @@ static int service_import(void *uc, Gate *gate, uint32_t index)
     if (nil_message(gate, gate->entries + index, gate->args[0]))
         return 1;
     uint64_t output = 0;
-    if ((!gate->pools || (!gate->pools->count && !gate->pools->used)) &&
-        (append_draw(gate->draws, index, gate->args) || append_binding(uc, gate, index, gate->args, NULL) ||
+    if ((!gate->pools || gate->pools->render || (!gate->pools->count && !gate->pools->used)) &&
+        (append_draw(gate->draws, index, gate->args) || parent_binding(uc, gate, index, gate->args, NULL) ||
          append_attachment(gate->attachment, index, gate->args, &output) ||
          append_texture(gate->texture, index, gate->args, &output) ||
          append_vertex(gate->vertex, index, gate->args, &output))) {
