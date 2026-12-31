@@ -2412,6 +2412,27 @@ class SharedTests(unittest.TestCase):
         add(1)
         check()
         self.assertEqual(shared.table_updates, 1)
+        self.assertEqual(shared.report()['incrementalRangeChecks'], 1)
+        # A changed host span must not overlap an unchanged neighbor.
+        prior = shared.index
+        entry = metal.buffers[1]
+        old = entry['_worker_mapping']
+        entry['_worker_mapping'] = (*old[:2], data+16)
+        _worker_change(metal, 1)
+        check(False)
+        self.assertIs(shared.index, prior)
+        entry['_worker_mapping'] = old
+        _worker_change(metal, 1)
+        check()
+        # An unordered exchange of two placements is safe once both old
+        # intervals have been removed, even when a token occurs twice.
+        for i in (1, 0):
+            span = desc['ranges'][i] = (4096*(1-i), 4096*(2-i))
+            metal.buffers[i]['_worker_heap'] = (77, 55, span)
+            _worker_change(metal, i)
+        _worker_change(metal, 1)
+        check()
+        self.assertEqual(shared.index.heaps[77][3].spans, [(0, 4096, 1), (4096, 8192, 0)])
         # Never publish partial changes on failure. A texture without a
         # CPU mapping can alias a previously mapped buffer in the same heap.
         prior = shared.table

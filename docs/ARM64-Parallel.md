@@ -187,6 +187,16 @@ A GPU command still runs on the parent. A change of backing retires the
 old view before any worker can execute. Older engines without
 `congeal_sync_v2` keep the previous restrictions.
 
+When the Metal change journal covers every revision, the scheduler
+can validate up to 32 edited identities against the sorted heap and host
+ranges of the last accepted view. It removes old extents in a private
+copy before looking for overlaps with either neighbor. This includes
+placements without CPU mappings. Missing revisions, changed heap
+identities and larger edits force full range checks. A rejected view
+never replaces the published index. `incrementalRangeChecks` counts
+accepted incremental updates. The native address checks still cover
+every external mapping on every change of mapping generation.
+
 When two or more resident views need a refresh, the native pool can update
 them in parallel. This requires `congeal_refresh_v1`, whose parent-side
 lookups only read the frozen mapping table. Older engines and first-time

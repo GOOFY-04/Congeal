@@ -6,11 +6,11 @@ Metal and wait queues stay on the parent. Shared CPUs may transition
 published pthread owner words atomically. A worker never owns RAM.
 """
 from array import array
+from bisect import bisect_left, insort
 from concurrent.futures import ThreadPoolExecutor, wait
 import ctypes as ct
 from dataclasses import dataclass
 from itertools import chain
-from operator import itemgetter
 import time
 
 import unicorn as u
@@ -59,14 +59,71 @@ def buffers_idle(vm, metal):
             getattr(encoder, 'readback_executor', None) is None)
 
 
+@dataclass(frozen=True)
+class _Ranges:
+    """A validated disjoint set ordered by start address, with a lookup by token."""
+    spans: list
+    by_token: dict
+
+    @classmethod
+    def checked(cls, source, limit, changed, prior):
+        if prior is None:
+            spans = sorted((lo, hi, key) for key, (lo, hi) in source.items())
+            end = 0
+            for lo, hi, _ in spans:
+                if lo < end or hi <= lo or hi > limit:
+                    return None
+                end = hi
+            return cls(spans, source.copy())
+
+        # Only called for an unbroken MetalABI journal against this exact
+        # heap. Remove *all* old extents first, allowing two slots to swap.
+        # Never edit a published snapshot on a failed refresh.
+        spans = prior.spans.copy()
+        by_token = prior.by_token.copy()
+        for key in changed:
+            old = by_token.pop(key, None)
+            if old:
+                spans.pop(bisect_left(spans, (*old, key)))
+        for key in changed:
+            if key not in source:
+                continue
+            lo, hi = source[key]
+            pos = bisect_left(spans, (lo,))
+            if (not 0 <= lo < hi <= limit or pos and lo < spans[pos-1][1]
+                    or pos < len(spans) and hi > spans[pos][0]):
+                return None
+            spans.insert(pos, (lo, hi, key))
+            by_token[key] = (lo, hi)
+        return cls(spans, by_token) if len(by_token) == len(source) else None
+
+
+@dataclass(frozen=True)
+class _BufferIndex:
+    rows: dict
+    owners: dict
+    hosts: object = None
+    heaps: dict = None
+    guest: tuple = ()
+    ranged: bool = False
+
+
 def _buffer_index(vm, previous=None, edits=None):
     """Validate storage identities, every visible heap and all host ranges."""
     metal = getattr(vm, 'metal_abi', None)
-    rows, owners = ({}, {}) if previous is None else (previous[0].copy(), previous[1].copy())
     if not metal:
-        return (), ({}, {})
+        return (), _BufferIndex({}, {})
+    rows, owners = ({}, {}) if previous is None else (previous.rows.copy(), previous.owners.copy())
     placements = getattr(metal, 'placements', {})
     targets = metal.buffers if previous is None else set(edits)
+    # Large batches are cheaper to rebuild. Only an unchanged journal
+    # owner and a previously accepted set can supply the old boundaries.
+    delta = previous is not None and previous.hosts is not None and len(targets) <= 32
+    if delta:
+        guest = list(previous.guest)
+        host_spans = previous.hosts.by_token.copy()
+    else:
+        guest, host_spans = None, {}
     for ptr in targets:
         entry = metal.buffers.get(ptr)
         owners.pop(ptr, None)
@@ -91,26 +148,43 @@ def _buffer_index(vm, previous=None, edits=None):
             owners[ptr] = owner
         rows[ptr] = row
     if not rows:
-        return (), (rows, owners)
+        return (), _BufferIndex(rows, owners)
     if len(rows) > 4096 or not buffers_idle(vm, metal):
         return None, None
+    heaps = {}
     for owner in set(owners.values()):
         desc = vm.handle(owner, 'MTLHeap')
         if desc.get('storageMode') != 0:
             return None, None
-        # A new placement can alias a previous view even when the new
-        # texture or buffer has never exposed its own CPU address.
-        end = 0
-        for lo, hi in sorted(desc['ranges'].values()):
-            if lo < end or hi <= lo or hi > desc['size']:
-                return None, None
-            end = hi
-    end = 0
-    for _, length, host in sorted(rows.values(), key=itemgetter(2)):
-        if host < end or not length or not host or host & 15 or host+length >= 1 << 64:
+        # Include placements without a CPU mapping. A new unmapped texture
+        # can alias an old visible buffer even if the view count is unchanged.
+        source = desc['ranges']
+        old = previous.heaps.get(owner) if delta else None
+        prior = None
+        if old and old[0] is source and old[1:3] == (metal.heaps[owner], desc['size']):
+            prior = old[3]
+        ranges = _Ranges.checked(source, desc['size'], targets, prior)
+        if ranges is None:
             return None, None
-        end = host+length
-    return tuple(sorted(rows.values())), (rows, owners)
+        heaps[owner] = (source, metal.heaps[owner], desc['size'], ranges)
+    for ptr in targets if delta else rows:
+        if delta:
+            old = previous.rows.get(ptr)
+            if old is not None:
+                guest.pop(bisect_left(guest, old))
+                del host_spans[ptr]
+            if ptr not in rows:
+                continue
+            insort(guest, rows[ptr])
+        _, length, host = rows[ptr]
+        if not host or host & 15:
+            return None, None
+        host_spans[ptr] = host, host+length
+    hosts = _Ranges.checked(host_spans, (1 << 64) - 1, targets, previous.hosts if delta else None)
+    if hosts is None:
+        return None, None
+    mappings = tuple(guest if delta else sorted(rows.values()))
+    return mappings, _BufferIndex(rows, owners, hosts, heaps, mappings, delta)
 
 
 def buffer_views(vm):
@@ -288,6 +362,7 @@ class SharedWorkers:
         self.jit_key = None
         self.jit_rounds = self.jit_retires = self.jit_checks = 0
         self.heap_rounds = self.heap_peak = self.heap_views = self.table_hits = self.table_updates = 0
+        self.range_updates = 0
         self.table_key = self.table = self.index = self.edits = None
         self.buffer_rounds = self.buffer_slices = self.buffer_peak = 0
         self.arc_slices = 0
@@ -322,6 +397,7 @@ class SharedWorkers:
                     jitRounds=self.jit_rounds, jitRetirements=self.jit_retires, jitChecks=self.jit_checks,
                     mappedHeapRounds=self.heap_rounds, peakHeapMappings=self.heap_peak,
                     reusedBufferTables=self.table_hits, updatedBufferTables=self.table_updates,
+                    incrementalRangeChecks=self.range_updates,
                     mappedRounds=self.buffer_rounds, mappedSlices=self.buffer_slices,
                     peakSharedMappings=self.buffer_peak, nativeRounds=self.pool.rounds if self.pool else 0,
                     nativeTraps=self.pool.traps if self.pool else 0,
@@ -486,7 +562,8 @@ class SharedWorkers:
             self.table_key = (metal, epoch) if epoch is not None else None
             self.table = buffers
             self.index = index
-            self.heap_views = len(index[1])
+            self.heap_views = len(index.owners)
+            self.range_updates += int(not reuse and index.ranged)
             self.table_updates += int(not reuse and incremental)
             self.edits = None
             if epoch is not None and hasattr(metal, '_worker_edits'):
