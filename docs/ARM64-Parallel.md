@@ -454,6 +454,16 @@ parent is parked while shared workers read it. The workers have private
 counters and cannot call the driver. Isolated workers receive no table.
 `inlineHeapQueries` includes the shared subset `committedHeapQueries`.
 
+### Import state on a parked worker
+
+Each engine owns one disabled draw journal. No worker route can enable it.
+This avoids allocating a 16,480-byte journal on every dispatch. A shared
+slice borrows the scheduler's live-key bitmap and the selected guest
+thread's descriptor array as read-only metadata until join. TSD values
+still use checked guest memory. The next submission binds its own thread
+even if it runs on the same engine. Counters stay with each result, and
+speculative snapshots keep their own copies of the lookup tables.
+
 ### Choosing runnable shared peers
 
 The shared scheduler can look past a pending host call, suspended peer or

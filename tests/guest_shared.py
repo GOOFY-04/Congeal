@@ -1451,6 +1451,47 @@ class SharedTests(unittest.TestCase):
         self.assertFalse(pool.handle)
         self.assertFalse(shared.prepare(vm, spec, 4))
 
+    def test_worker_rebinds_frozen_local_tables_on_each_submission(self):
+        from unicorn.arm64_const import UC_ARM64_REG_LR as LR
+        from shared_workers import Outcome
+
+        vm = workers(2, (0xaa1e03f8, 0xd63f0260, 0xd65f0300))
+        s = vm.scheduler
+        self.addCleanup(s.parallel.close)
+        spec = s.parallel._imports(vm)
+        if not spec.allow_data:
+            self.skipTest('requires checked worker transfers')
+        shared = s.parallel.shared
+        self.assertTrue(shared.prepare(vm, spec, 2))
+        s.publish_tsd = True
+        s.active_keys[0] = 1
+        address = lambda ptr: ct.addressof(ptr.contents)
+        journals = [address(view.hook.empty_draws) for view in shared.views]
+        self.assertEqual(len(set(journals)), 2)
+        for ident in (2, 3):
+            t = s.threads[ident]
+            t.tsd = DATA + 4096 * (ident - 2)
+            vm.native_gate.remember_tlv(t, DATA, 0, DATA + 16*ident)
+        for ids in ((2, 3), (3, 2)):
+            requests = []
+            for view, ident in zip(shared.views, ids):
+                t = s.threads[ident]
+                ctx = vm.uc.context_save()
+                ctx.reg_write(LR, RETURN)
+                ctx.reg_write(X0+19, vm.stubs['__tlv_bootstrap'])
+                dispatch = spec.worker(t, s, shared=True)
+                self.assertEqual(address(dispatch.state.tlv), ct.addressof(t._tlv_cache))
+                self.assertEqual(address(dispatch.state.tsd_keys), ct.addressof(s.active_keys))
+                requests.append((view, ctx, CODE+512, DATA, dispatch, None))
+            result = shared.pool.run(requests, RETURN, 100_000, Outcome)
+            self.assertEqual([r.context.reg_read(X0) for r in result], [DATA + 16*i for i in ids])
+            self.assertEqual([r.imports.calls() for r in result], [1, 1])
+            for r, view, journal in zip(result, shared.views, journals):
+                state = r.imports.state
+                self.assertFalse(state.tlv or state.tsd_keys or state.draws)
+                self.assertEqual(address(view.hook.empty_draws), journal)
+                self.assertEqual(view.hook.empty_draws.contents.limit, 0)
+
     def test_independent_tls_imports(self):
         vm = workers(4, (0xaa1e03f8, 0xd63f0260, 0xd65f0300))
         vm.uc.reg_write(X0+19, vm.stubs['_pthread_self'])

@@ -205,12 +205,16 @@ class ScalarImports:
             for index in self.shared_only:
                 dispatch.entries[index].kind = 0
         if self.allow_data:
+            # Only the parked parent edits these lookup tables. Shared
+            # workers still access TSD values through checked guest memory.
+            # Speculative snapshots keep their private metadata.
             if scheduler.publish_tsd and thread.tsd:
                 dispatch.state.tsd = thread.tsd
-                dispatch.state.tsd_keys = (ct.c_ubyte*512).from_buffer_copy(scheduler.active_keys)
+                keys = scheduler.active_keys
+                dispatch.state.tsd_keys = keys if shared else (ct.c_ubyte*512).from_buffer_copy(keys)
             slots = getattr(thread, '_tlv_cache', None)
             if slots is not None:
-                dispatch.state.tlv = TLVTable.from_buffer_copy(slots)
+                dispatch.state.tlv = slots if shared else TLVTable.from_buffer_copy(slots)
         return dispatch
 
 
@@ -221,6 +225,9 @@ class WorkerHook:
         self.current = None
         self.lane = lane
         self.state = Gate() if lane is None else lane.gate
+        # Worker routes only check the draw limit. Keep one disabled journal
+        # on each engine and never lend a live parent draw run to a worker.
+        self.empty_draws = ct.pointer(DrawRun())
         # Deferred hook deletion would leave two interrupt hooks in the
         # next slice. A single stable C cookie keeps inline dispatch active.
         if lane is None:
@@ -254,12 +261,12 @@ class Dispatch:
         self.pools = None
         self.entries = (Entry*spec.count).from_buffer_copy(spec.prototype)
         self.state = Gate(entries=self.entries, count=spec.count, gate=spec.base, enabled=1,
-                          cosine=spec.cosine, thread=ident, pthread=pthread,
-                          draws=ct.pointer(DrawRun()))
+                          cosine=spec.cosine, thread=ident, pthread=pthread)
         self.failed = self.trapped = self.transfers = False
 
     def attach(self, hook, local, worker):
         self.worker = worker
+        self.state.draws = hook.empty_draws
         if self.state.tsd or self.state.tlv or self.transfers:
             # The data predicate requires an owner table. Never expose real
             # resource slots. No ownership operation exists in this table.
@@ -275,6 +282,9 @@ class Dispatch:
         ct.memset(ct.byref(hook.state), 0, ct.sizeof(Gate))
         hook.current = self.worker = None
         self.state.ownership = None
+        self.state.draws = None
+        self.state.tsd_keys = None
+        self.state.tlv = None
 
     def materialize(self, uc, index):
         # Native checked transfers do not create mappings. On the first
