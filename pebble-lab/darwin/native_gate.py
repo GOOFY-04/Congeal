@@ -153,7 +153,7 @@ RESOURCE_KINDS = {'MTLBuffer': BUFFER, 'MTLTexture': TEXTURE, 'MTLSamplerState':
                   'MTLDepthStencilState': ENCODER_INDEX[RASTER_OPS[1]],
                   # Reserved outside the encoder opcode range. Ownership only.
                   'MTLHeap': 62, 'MTLSharedEvent': 63}
-RESOURCE_METHODS = ('retain', 'release', 'buffer', 'parentTexture')
+RESOURCE_METHODS = ('retain', 'release', 'buffer', 'parentTexture', 'heap', 'storageMode', 'size')
 # Out-of-line host objects only. The final decrement still runs the normal
 # lifetime code, including release of command and attachment dependencies.
 ARC_OBJECTS = {
@@ -167,7 +167,7 @@ ARC_ONLY = 255
 
 class Owner(ct.Structure):
     _fields_ = [('token', Q), ('refs', Q), ('binding_epoch', Q), ('length', Q), ('binding_kind', Q),
-                ('device', Q), ('pending', Q), ('texture_buffer', Q), ('texture_parent', Q)]
+                ('device', Q), ('pending', Q), ('texture_buffer', Q), ('texture_parent', Q), ('storage_info', Q)]
 
 
 class Ownership(ct.Structure):
@@ -210,7 +210,7 @@ class NativeResource:
     def __setitem__(self, i, value):
         if i == 1:
             if self.slot is not None:
-                self.slot.texture_buffer = self.slot.texture_parent = 0
+                self.slot.texture_buffer = self.slot.texture_parent = self.slot.storage_info = 0
             self.data = value
             return
         require(i == 2, 'unexpected Metal object mutation')
@@ -228,7 +228,7 @@ class NativeResource:
             self.detached = self.slot.refs
             self.slot.token = self.slot.refs = self.slot.binding_epoch = self.slot.length = 0
             self.slot.device = self.slot.pending = 0
-            self.slot.texture_buffer = self.slot.texture_parent = 0
+            self.slot.texture_buffer = self.slot.texture_parent = self.slot.storage_info = 0
             self.slot = None
 
 
@@ -281,7 +281,7 @@ HEAP_QUERY = 'heapBufferSizeAndAlignWithLength:options:'
 
 
 class ResourceMethods(ct.Structure):
-    _fields_ = [('slots', ct.POINTER(Owner)), ('selectors', Q*4), ('masks', Q*2)]
+    _fields_ = [('slots', ct.POINTER(Owner)), ('selectors', Q*len(RESOURCE_METHODS)), ('masks', Q*2)]
 
 
 class HeapQueries(ct.Structure):
@@ -315,8 +315,8 @@ class NativeGate:
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
                 and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 792 and ct.sizeof(PoolRun) == 3160
-                and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1179744 and ct.sizeof(HeapQueries) == 2064
-                and ct.sizeof(ResourceMethods) == 56
+                and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 1310816 and ct.sizeof(HeapQueries) == 2064
+                and ct.sizeof(ResourceMethods) == 80
                 and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208
                 and ct.sizeof(BindingRun) == 85120,
                 'native import ABI mismatch')
@@ -468,7 +468,7 @@ class NativeGate:
         self.host = HostSends()
         self.pools = PoolRun()
         self.heap_queries = None
-        self.heap_hits = self.bulk_calls = self.resource_calls = self.texture_links = 0
+        self.heap_hits = self.bulk_calls = self.resource_calls = self.texture_links = self.storage_queries = 0
         self.resource_methods = None
         self.state.cosine = ct.cast(self.crt.cos, P)
         self.state.draws = ct.pointer(self.draws)
@@ -561,6 +561,22 @@ class NativeGate:
         obj.slot.texture_buffer = buffer | 1
         obj.slot.texture_parent = parent
 
+    def publish_storage(self, ptr, heap=0):
+        """Called only after MetalABI has acquired the backing references."""
+        obj = self.vm.objects.get(ptr)
+        if (not self.state.pools or type(obj) is not NativeResource or obj.slot is None
+                or obj.slot.token != ptr or type(obj.data) is not dict):
+            return
+        if obj.kind == 'MTLHeap':
+            size = obj.data.get('size')
+            if type(size) is int and 0 < size < 1 << 64:
+                obj.slot.storage_info = size
+        elif obj.kind == 'MTLBuffer' and not heap & 15 and obj.data.get('heap', 0) == heap:
+            mode = obj.data.get('storageMode')
+            if type(mode) is int and 0 <= mode <= 2:
+                # 16-byte aligned guest token. A zero word means unpublished.
+                obj.slot.storage_info = heap | (mode + 1)
+
     def capture_resource_method(self, ptr, op, obj):
         vm, a = self.vm, self.state.args
         if (self.message_index is None or not self.state.pools or not ptr or ptr & 15
@@ -586,17 +602,20 @@ class NativeGate:
         self.state.inline_calls += count
         vm = self.vm
         vm.events['objc_msgSend'] += count
-        links = 0
+        links = queries = 0
         for token in sends:
-            op = RESOURCE_METHODS[token & 3]
-            links += bool(token & 2)
+            index = token & 15
+            op = RESOURCE_METHODS[index]
+            links += 2 <= index < 4
+            queries += index >= 4
             vm.events['msg.'+op] += 1
             if not ordered:
                 vm.last_selectors.append(op)
-                vm.recent.append('msg '+op+' '+hex(token & ~3))
-        self.resource_calls += count - links
+                vm.recent.append('msg '+op+' '+hex(token & ~15))
+        self.resource_calls += count - links - queries
         self.texture_links += links
-        return links
+        self.storage_queries += queries
+        return links, queries
 
     def forget_device(self, ptr=None):
         if self.heap_queries is not None and (ptr is None or self.heap_queries.receiver == ptr):
@@ -737,7 +756,7 @@ class NativeGate:
                 ptr, name = self.heap_queries.receiver, HEAP_QUERY
             elif code & LOG_RESOURCE:
                 token = state.resource_sends[code & ~LOG_RESOURCE]
-                ptr, name = token & ~3, RESOURCE_METHODS[token & 3]
+                ptr, name = token & ~15, RESOURCE_METHODS[token & 15]
             else:
                 stage = code & 3
                 name = ('', 'alloc', 'init', 'release')[stage]

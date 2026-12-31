@@ -124,7 +124,7 @@ def verify(opts, report):
                     'deferredViewSyncs', 'committedReaderJoins', 'committedTextureLinks', 'engineWidthNanoseconds',
                     'largeEngineWidthNanoseconds', 'repeatedWaitBackoffs', 'preferredLongPeers',
                     'joinedServiceTurns', 'joinedWaitTurns', 'workerTextRegions',
-                    'sameEngineSlices', 'reassignedSlices'):
+                    'sameEngineSlices', 'reassignedSlices', 'committedStorageQueries'):
             if key in s:  # Also accept archived reports from older engines.
                 summary['parallel'][key] = s[key]
     else:

@@ -734,8 +734,16 @@ class MetalABI:
             self.release_heap(ptr)
         self.devices.clear()
 
+    def _forget_storage(self, ptr):
+        resource = getattr(self.vm, 'native_resource_type', None)
+        if resource is not None:
+            obj = self.vm.objects.get(ptr)
+            if type(obj) is resource and obj.slot is not None:
+                obj.slot.storage_info = 0
+
     def release_heap(self,ptr):
         if ptr in self.heaps:
+            self._forget_storage(ptr)
             self.vm.metal.destroy(self.heaps.pop(ptr))
             self.heap_bytes-=self.vm.handle(ptr,'MTLHeap')['size']
             self.vm.ref(self.devices.pop(ptr),-1)
@@ -786,6 +794,8 @@ class MetalABI:
         vm.objects[ptr][1].update(heap=heap,heapOffset=off,allocatedSize=size)
         desc['ranges'][ptr]=(off,off+size)
         self.placements[ptr]=vm.ref(heap,1)
+        if not texture and type(self) is MetalABI and (gate := getattr(vm, 'native_gate', None)):
+            gate.publish_storage(ptr, heap)
         _worker_change(self, ptr)
         return ptr
 
@@ -838,6 +848,8 @@ class MetalABI:
             self.buffer_peak = max(self.buffer_peak, self.buffer_bytes)
             self.peak_buffer_handles = max(self.peak_buffer_handles, len(self.buffers))
             self.managed_buffers += storage == 1
+            if not placement and type(self) is MetalABI and (gate := getattr(vm, 'native_gate', None)):
+                gate.publish_storage(ptr)
             vm.trace.append('Metal buffer %d bytes, storage %d' % (length, storage))
             return ptr
         except BaseException:
@@ -1144,6 +1156,7 @@ class MetalABI:
 
     def _drop_buffer_storage(self, ptr):
         entry = self.buffers[ptr]
+        self._forget_storage(ptr)
         if entry.get('address'):
             _worker_change(self, ptr)
         if entry.get('shadow'):
@@ -1890,6 +1903,11 @@ class MetalABI:
                         'MTLCommandBuffer', BLIT):
             return NotImplemented
         op = selector if isinstance(selector, str) else vm.text(selector)
+        if ((kind == 'MTLBuffer' and op in ('heap', 'storageMode') and receiver in self.buffers
+                or kind == 'MTLHeap' and op == 'size' and receiver in self.heaps)
+                and type(self) is MetalABI and type(obj) is getattr(vm, 'native_resource_type', None)
+                and obj.slot is not None and obj.slot.storage_info):
+            vm.native_gate.capture_resource_method(receiver, op, obj)
         if kind in ('MTLBuffer', 'MTLTexture', 'MTLHeap') and op == 'setPurgeableState:':
             # Keep storage until ordinary release. In-flight commands can
             # still reference a resource after the owner discards its data.
@@ -1929,6 +1947,8 @@ class MetalABI:
             p=vm.obj('MTLHeap',dict(desc,device=receiver,ranges={}))
             self.devices[p]=vm.ref(receiver,1)
             self.heaps[p]=handle
+            if type(self) is MetalABI and (gate := getattr(vm, 'native_gate', None)):
+                gate.publish_storage(p)
             self.heap_bytes+=size
             self.heap_creates += 1
             self.shared_heap_creates += int(shared)

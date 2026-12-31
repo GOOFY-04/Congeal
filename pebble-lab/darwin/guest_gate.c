@@ -35,7 +35,7 @@ typedef struct {
 enum { ARC_SLOTS = 16384, ARC_PROBES = 4 };
 typedef struct {
     uint64_t token, refs, binding_epoch, length, binding_kind, device, pending;
-    uint64_t texture_buffer, texture_parent;
+    uint64_t texture_buffer, texture_parent, storage_info;
 } Owner;
 typedef struct {
     Owner slots[ARC_SLOTS];
@@ -135,11 +135,13 @@ _Static_assert(sizeof(PoolRun) == 3160, "autorelease pool ABI mismatch");
 // Learned selector identities are scoped to a concrete host resource kind.
 // Workers may inspect stable tags and atomically change live counts only.
 // No access to the parent's encoders or ARC handoff state is needed.
+enum { RES_RETAIN, RES_RELEASE, RES_BUFFER, RES_PARENT, RES_HEAP, RES_STORAGE, RES_SIZE, RES_METHODS };
+enum { HEAP_KIND = 62 };
 typedef struct {
     Owner *slots;
-    uint64_t selectors[4], masks[2];
+    uint64_t selectors[RES_METHODS], masks[2];
 } ResourceMethods;
-_Static_assert(sizeof(ResourceMethods) == 56, "resource methods ABI mismatch");
+_Static_assert(sizeof(ResourceMethods) == 80, "resource methods ABI mismatch");
 
 // Only the parked parent updates the device query cache. No native device
 // handle, guest pointer dereference or driver call is needed for a hit.
@@ -203,7 +205,7 @@ typedef struct {
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
 _Static_assert(OPS <= 62, "binding code overlaps ownership-only kinds");
 _Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
-_Static_assert(sizeof(Ownership) == 1179744, "Metal ownership ABI mismatch");
+_Static_assert(sizeof(Ownership) == 1310816, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
 _Static_assert(sizeof(Gate) == 792 && sizeof(Entry) == 24, "native import ABI mismatch");
@@ -1042,9 +1044,9 @@ static int resource_send(Gate *gate, uint64_t *x, PoolRun *order)
         (!order && (gate->heap_hits || (gate->pools && gate->pools->count))))
         return 0;
     unsigned op = 0;
-    while (op < 4 && sel != m->selectors[op])
+    while (op < RES_METHODS && sel != m->selectors[op])
         ++op;
-    if (op == 4)
+    if (op == RES_METHODS)
         return 0;
     for (unsigned i = 0; i < ARC_PROBES; ++i) {
         Owner *slot = m->slots + (((key >> 4) + i) & (ARC_SLOTS - 1));
@@ -1052,13 +1054,24 @@ static int resource_send(Gate *gate, uint64_t *x, PoolRun *order)
             continue;
         if (slot->pending)
             return 0;
-        if (op >= 2) {
-            // Only a live Metal texture whose backing was retained at
-            // construction can publish these guest tokens. The low bit
-            // distinguishes a checked nil buffer from an unpublished row.
-            if (slot->binding_kind != TEXTURE || !(slot->texture_buffer & 1))
-                return 0;
-            x[0] = op == 2 ? slot->texture_buffer & ~UINT64_C(1) : slot->texture_parent;
+        if (op >= RES_BUFFER) {
+            if (op <= RES_PARENT) {
+                // A low bit distinguishes a checked nil link from an unpublished row.
+                if (slot->binding_kind != TEXTURE || !(slot->texture_buffer & 1))
+                    return 0;
+                x[0] = op == RES_BUFFER ? slot->texture_buffer & ~UINT64_C(1) : slot->texture_parent;
+            } else if (op == RES_SIZE) {
+                if (slot->binding_kind != HEAP_KIND || !slot->storage_info)
+                    return 0;
+                x[0] = slot->storage_info;
+            } else {
+                // Only the guest token of a retained heap and the buffer's
+                // immutable storage mode. No mapped CPU address or driver state.
+                uint64_t mode = slot->storage_info & 15;
+                if (slot->binding_kind != BUFFER || !mode || mode > 3)
+                    return 0;
+                x[0] = op == RES_HEAP ? slot->storage_info & ~UINT64_C(15) : mode - 1;
+            }
             gate->resource_sends[gate->resource_count++] = key | op;
             return 1;
         }

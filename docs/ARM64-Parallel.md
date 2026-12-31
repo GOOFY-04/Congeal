@@ -393,6 +393,15 @@ object data replacement clears both links. These getters share the bounded
 message history, with separate `inlineTextureLinks` and
 `committedTextureLinks` counters. No getter changes a reference count.
 
+A buffer can publish its immutable storage mode and the guest token of its
+owning heap after the backing reference is held. A standalone buffer uses
+a separate valid encoding for a nil heap. A live heap can publish its size.
+These three getters check the concrete resource kind, registered selector
+and owner slot. They share the ordered message journal. Detaching backing
+storage, replacing object data or retiring a slot clears the published
+word. `inlineStorageQueries` includes `committedStorageQueries` on shared
+workers. Mapping `contents` and allocating buffers remain parent operations.
+
 A register-only Mach uptime read can also run inside an open private
 autorelease pool. Clock calls that store into guest memory still drain it.
 

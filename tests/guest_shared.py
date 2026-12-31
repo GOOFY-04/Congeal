@@ -1199,6 +1199,63 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(vm.objects[buf][2], 1)
         self.assertNotIn(root, vm.objects)
 
+    def test_buffer_storage_getters_require_live_constructor_metadata(self):
+        from guest_arena import pool_fixture, call
+        from metal_abi import MetalABI
+        vm = pool_fixture()
+        vm.abi.layout, vm.abi.ref_offsets, vm.trace = {}, {}, []
+        q, gate = vm.extension.threads, vm.native_gate
+        metal = vm.metal_abi = MetalABI(vm)
+        destroyed = []
+        def requirements(device, length, options, out):
+            out[:] = 4096, 256
+            return 1
+        metal.lib = SimpleNamespace(rm_private_heap=lambda *args: 11, rm_heap_buffer=lambda *args: 12,
+                                    rm_buffer=lambda *args: 13, rm_buffer_requirements=requirements)
+        vm.metal = SimpleNamespace(checked=lambda p: p, destroy=destroyed.append)
+        device = vm.obj('MTLDevice', 1)
+        desc = vm.obj('MTLHeapDescriptor', dict(size=32768, type=1, storageMode=2,
+                                                 cpuCacheMode=0, hazardTrackingMode=0))
+        heap = metal.send(device, 'newHeapWithDescriptor:', (desc,))
+        buf = metal.send(heap, 'newBufferWithLength:options:offset:', (77, 32, 256))
+        plain = metal._buffer(device, 64, 0)
+        selectors = {name: vm.objc.sel(name) for name in ('heap', 'storageMode', 'size')}
+        vm.objc._selector_names.update({sel: name for name, sel in selectors.items()})
+        def send(ptr, name):
+            return call(vm, 'objc_msgSend', ptr, selectors[name])
+        self.assertEqual((send(buf, 'heap'), send(buf, 'storageMode'), send(heap, 'size')), (heap, 2, 32768))
+        self.assertEqual(gate.storage_queries, 0)
+        self.assertEqual((send(plain, 'heap'), send(plain, 'storageMode')), (0, 0))
+        self.assertEqual(gate.storage_queries, 2)
+        # An object created outside the constructor must still take the normal path.
+        unknown = vm.obj('MTLBuffer', dict(heap=0))
+        self.assertEqual(send(unknown, 'heap'), 0)
+        self.assertEqual(gate.storage_queries, 2)
+        vm.uc.mem_write(CODE, struct.pack('<2I', 0xd63f0260, 0xd65f0300))
+        vm.uc.reg_write_batch([(X0, buf), (X0+1, selectors['heap']), (X0+19, vm.stubs['_objc_msgSend']),
+                               (X0+24, RETURN)])
+        q.parallel = Parallel(3, shared=True)
+        self.addCleanup(q.parallel.close)
+        buf_peer, heap_peer = q.start(CODE, buf), q.start(CODE, heap)
+        buf_peer.initial_args = (selectors['storageMode'],)
+        heap_peer.initial_args = (selectors['size'],)
+        self.assertTrue(q.parallel.step(q, CODE, RETURN, 200_000))
+        self.assertEqual((vm.uc.reg_read(X0), buf_peer.context.reg_read(X0),
+                          heap_peer.context.reg_read(X0)), (heap, 2, 32768))
+        self.assertEqual(list(vm.last_selectors)[-3:], ['heap', 'storageMode', 'size'])
+        stats = q.parallel.report()
+        self.assertEqual((stats['committedStorageQueries'], stats['committedTextureLinks'],
+                          stats['committedResourceSends'], stats['nativeTraps']), (3, 0, 0, 0))
+        self.assertEqual(gate.storage_queries, 5)
+        self.assertEqual(vm.objects[heap][2], 2)
+        slots = [vm.objects[p].slot for p in (buf, heap, plain)]
+        vm.objects[plain][1] = dict(vm.objects[plain][1])
+        self.assertFalse(slots[2].storage_info)
+        vm.ref(heap, -1)
+        vm.ref(buf, -1)
+        self.assertEqual(destroyed, [12, 11])
+        self.assertTrue(all(not slot.storage_info for slot in slots))
+
     def test_checked_heap_query_returns_both_registers_and_private_counts(self):
         from guest_arena import pool_fixture
         from metal_abi import MetalABI
