@@ -744,6 +744,67 @@ class SharedTests(unittest.TestCase):
         self.assertFalse(s.ready[0].parallel_done)
         self.assertLess(s.main.parallel_blocks, 4096)
 
+    def test_checked_heap_query_returns_both_registers_and_private_counts(self):
+        from guest_arena import pool_fixture
+        from metal_abi import MetalABI
+        from native_gate import HEAP_QUERY
+
+        vm = pool_fixture()
+        s, gate = vm.extension.threads, vm.native_gate
+        selector = vm.objc.sel(HEAP_QUERY)
+        vm.objc._selector_names[selector] = HEAP_QUERY
+        device = vm.obj('MTLDevice', 123)
+        backend = []
+
+        def requirements(handle, length, options, out):
+            backend.append((handle, length, options))
+            out[0], out[1] = length+11, 128
+            return 1
+
+        metal = vm.metal_abi = MetalABI.__new__(MetalABI)
+        metal.vm, metal.page_size, metal.buffers = vm, 4096, {}
+        metal.lib = SimpleNamespace(rm_buffer_requirements=requirements)
+        vm.metal = SimpleNamespace(checked=lambda p: p, destroy=lambda p: None)
+        # MOV x0..x3,x19..x22, BLR x25, RET x24
+        code = (0xaa1303e0, 0xaa1403e1, 0xaa1503e2, 0xaa1603e3, 0xd63f0320, 0xd65f0300)
+        vm.uc.mem_write(CODE, struct.pack('<6I', *code))
+        for i, value in enumerate((device, selector, 4000, 0, 0, RETURN, vm.stubs['_objc_msgSend'])):
+            vm.uc.reg_write(X0+19+i, value)
+
+        def send(length, options, pair):
+            vm.uc.reg_write(X0+21, length)
+            vm.uc.reg_write(X0+22, options)
+            s.run(CODE, RETURN, 1_000_000)
+            self.assertEqual((vm.uc.reg_read(X0), vm.uc.reg_read(X0+1)), pair)
+
+        send(4000, 0, (4096, 4096))
+        send(4000, 0, (4096, 4096))
+        send(4000, 32, (4011, 128))
+        send(4001, 32, (4012, 128))
+        self.assertEqual(gate.heap_hits, 1)
+        self.assertEqual(len(backend), 3)
+        # Invalidation affects both the parent and an existing worker table.
+        gate.invalidate_host_sends()
+        send(4001, 32, (4012, 128))
+        self.assertEqual(len(backend), 4)
+        s.parallel = Parallel(2, shared=True)
+        self.addCleanup(s.parallel.close)
+        peer = s.start(CODE, 0)
+        self.assertTrue(s.parallel.step(s, CODE, RETURN, 1_000_000))
+        for cpu in (vm.uc, peer.context):
+            self.assertEqual((cpu.reg_read(X0), cpu.reg_read(X0+1)), (4012, 128))
+        self.assertEqual(s.parallel.report()['committedHeapQueries'], 2)
+        self.assertEqual(gate.heap_hits, 3)
+        self.assertEqual(len(backend), 4)
+        self.assertEqual(vm.events['objc_msgSend'], 7)
+        self.assertEqual(vm.events['msg.' + HEAP_QUERY], 7)
+        self.assertEqual(list(vm.last_selectors), [HEAP_QUERY]*7)
+        spec = s.parallel._imports(vm)
+        self.assertFalse(spec.worker(peer, s).state.heap)
+        vm.ref(device, -1)
+        self.assertFalse(gate.state.heap)
+        self.assertFalse(spec.worker(peer, s, shared=True).state.heap)
+
     def test_shared_private_pool_journals(self):
         from guest_arena import pool_fixture, pools
         for native in (False, True):

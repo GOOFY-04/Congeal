@@ -443,6 +443,8 @@ class Darwin:
             if kind=='MTLFunction':self.metal_functions.pop(p,None)
             if p in self.metal_labels:self.ref(self.metal_labels.pop(p),-1)
             if self.objc:self.objc.drop_refs(p)
+            if kind=='MTLDevice' and (gate:=getattr(self,'native_gate',None)):
+                gate.forget_device(p)
             if kind in ('MTLDevice','MTLLibrary','MTLFunction'):self.metal.destroy(ob[1])
             del self.objects[p]
         return p

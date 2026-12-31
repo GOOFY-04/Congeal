@@ -360,6 +360,17 @@ including attempts that did not result in committed parallel work.
 `committedScalarImports` excludes every discarded call, including a later
 thread reading a page changed by a preceding thread in the same group.
 
+### Repeated Metal heap queries
+
+After the built-in Metal service returns a buffer size and alignment, the
+ordinary ARM64 send can reuse both results from a 64-slot host table. The
+receiver, registered selector, full byte length and options must all match.
+A collision or pending graphics operation takes the ordinary path. Class
+registration and the device's final release invalidate the table. The
+parent is parked while shared workers read it. The workers have private
+counters and cannot call the driver. Isolated workers receive no table.
+`inlineHeapQueries` includes the shared subset `committedHeapQueries`.
+
 ### Choosing runnable shared peers
 
 The shared scheduler can look past a pending host call, suspended peer or

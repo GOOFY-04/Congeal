@@ -130,6 +130,15 @@ typedef struct {
 } PoolRun;
 _Static_assert(sizeof(PoolRun) == 3160, "autorelease pool ABI mismatch");
 
+// Only the parked parent updates the device query cache. No native device
+// handle, guest pointer dereference or driver call is needed for a hit.
+typedef struct { uint64_t length, options, size, alignment; } HeapRow;
+typedef struct {
+    uint64_t receiver, selector;
+    HeapRow rows[64];
+} HeapQueries;
+_Static_assert(sizeof(HeapQueries) == 2064, "heap queries ABI mismatch");
+
 typedef struct {
     int (*read)(void *, int, void *);
     int (*write)(void *, int, const void *);
@@ -170,6 +179,8 @@ typedef struct {
     uint64_t pthread, rw_calls, identity_calls, nil_messages, vector_calls;
     HostSends *host;
     PoolRun *pools;
+    const HeapQueries *heap;
+    uint64_t heap_hits;
 } Gate;
 
 _Static_assert(sizeof(DrawRun) == 16480, "draw run ABI mismatch");
@@ -178,7 +189,7 @@ _Static_assert(sizeof(BindingRun) == 85120, "binding run ABI mismatch");
 _Static_assert(sizeof(Ownership) == 917600, "Metal ownership ABI mismatch");
 _Static_assert(sizeof(AttachmentRun) == 360, "attachment run ABI mismatch");
 _Static_assert(sizeof(TextureRun) == 208, "texture run ABI mismatch");
-_Static_assert(sizeof(Gate) == 472 && sizeof(Entry) == 24, "native import ABI mismatch");
+_Static_assert(sizeof(Gate) == 488 && sizeof(Entry) == 24, "native import ABI mismatch");
 
 enum { SINGLE = 1, BINARY = 2, MATH = 4, UNARY = 8, SERVICE = 16, HASH = 32, NIL_ARC = 64, STORE = 128,
        ARC_OFFER = 256, TLV = 512, LDEXP = 1024, SINCOS = 2048,
@@ -946,6 +957,24 @@ static int nil_message(Gate *gate, Entry *entry, uint64_t receiver)
     return 1;
 }
 
+static int heap_query(Gate *gate, uint64_t *x)
+{
+    const HeapQueries *h = gate->heap;
+    if (!h || !x[0] || h->receiver != x[0] || h->selector != x[1] ||
+        gate->pending || gate->draws->limit || (gate->bindings && gate->bindings->limit) ||
+        descriptor_active(gate) || (gate->host && gate->host->used) ||
+        (gate->pools && gate->pools->count))
+        return 0;
+    const uint64_t n = x[2], options = x[3];
+    const HeapRow *row = &h->rows[(n ^ (n >> 6) ^ (n >> 12) ^ (n >> 18) ^ options) & 63];
+    if (!row->alignment || n != row->length || options != row->options)
+        return 0;
+    x[0] = row->size;
+    x[1] = row->alignment;
+    ++gate->heap_hits;
+    return 1;
+}
+
 // No guest address is dereferenced. A miss cannot change the allocation
 // cursor, receiver or pending pool. A different message materializes the
 // open rows before it can retain, reference or autorelease any object.
@@ -1076,8 +1105,10 @@ __declspec(dllexport) int try_import(void *opaque, uint32_t index, uint64_t *x)
     if (!gate->enabled || index >= gate->count || !gate->draws)
         return 0;
     Entry *entry = gate->entries + index;
-    // Workers have no object table. Only nil sends, nil ARC and a lane's
-    // own untouched pool reservations can complete without the parent.
+    // Workers can read verified device results but have no object table.
+    if ((entry->kind == SERVICE || entry->kind == WORKER_OBJC) && entry->reg == 1 &&
+        !(gate->arc_return && *gate->arc_return) && heap_query(gate, x))
+        return 1;
     if (entry->kind == WORKER_OBJC) {
         if (gate->pending || (gate->arc_return && *gate->arc_return))
             return 0;

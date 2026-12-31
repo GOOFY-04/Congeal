@@ -269,6 +269,13 @@ class PoolRun(ct.Structure):
                  ('used', U), ('cursor', P), ('end', Q), ('limit', Q)]
 
 
+HEAP_QUERY = 'heapBufferSizeAndAlignWithLength:options:'
+
+
+class HeapQueries(ct.Structure):
+    _fields_ = [('receiver', Q), ('selector', Q), ('rows', (Q*4)*64)]
+
+
 class Gate(ct.Structure):
     _fields_ = [('read', P), ('write', P), ('fallback', P), ('unary', P),
                 ('entries', ct.POINTER(Entry)), ('gate', Q), ('result', Q),
@@ -285,15 +292,16 @@ class Gate(ct.Structure):
                 ('file_data', ct.c_char_p), ('file_token', Q), ('file_calls', Q), ('file_bytes', Q),
                 ('file_size', U), ('file_used', U), ('rw_slots', ct.POINTER(Q)),
                 ('pthread', Q), ('rw_calls', Q), ('identity_calls', Q), ('nil_messages', Q),
-                ('vector_calls', Q), ('host', ct.POINTER(HostSends)), ('pools', ct.POINTER(PoolRun))]
+                ('vector_calls', Q), ('host', ct.POINTER(HostSends)), ('pools', ct.POINTER(PoolRun)),
+                ('heap', ct.POINTER(HeapQueries)), ('heap_hits', Q)]
 
 
 class NativeGate:
     def __init__(self, vm, base):
         require(vm.timed_slices and vm.scalar_math and u.__version__ == '2.1.4'
                 and ct.sizeof(P) == 8 and ct.sizeof(DrawRun) == 16480
-                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 472 and ct.sizeof(PoolRun) == 3160
-                and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600
+                and ct.sizeof(HostSends) == 2896 and ct.sizeof(Gate) == 488 and ct.sizeof(PoolRun) == 3160
+                and ct.sizeof(Entry) == 24 and ct.sizeof(Ownership) == 917600 and ct.sizeof(HeapQueries) == 2064
                 and ct.sizeof(AttachmentRun) == 360 and ct.sizeof(TextureRun) == 208
                 and ct.sizeof(BindingRun) == 85120,
                 'native import ABI mismatch')
@@ -437,6 +445,8 @@ class NativeGate:
         self._lock_tables = self.lock_cell = None
         self.host = HostSends()
         self.pools = PoolRun()
+        self.heap_queries = None
+        self.heap_hits = 0
         self.state.cosine = ct.cast(self.crt.cos, P)
         self.state.draws = ct.pointer(self.draws)
         if self.arena:
@@ -511,9 +521,42 @@ class NativeGate:
         # Dynamic class registration may introduce a guest implementation
         # for an out-of-line resource. A new checked send must resolve it.
         self.host.selectors[:] = (0,) * len(HOST_OPS)
+        self.forget_device()
         self.pools.receiver = self.pools.alloc = self.pools.init = self.pools.release = 0
         self.host.receiver = self.host.guard = 0
         self.lock_cell = None
+
+    def forget_device(self, ptr=None):
+        if self.heap_queries is not None and (ptr is None or self.heap_queries.receiver == ptr):
+            self.state.heap = self.heap_queries = None
+
+    def capture_heap_query(self, ptr, length, options, size, alignment):
+        """Remember a completed normal send with immutable selector and device."""
+        vm, a = self.vm, self.state.args
+        if (self.message_index is None or not self.state.pools or not alignment
+                or not ptr or ptr != a[0] or not a[1] or length != a[2] or options != a[3]
+                or vm.pending_graphics or vm.callbacks.deallocators or not vm.objc.registered
+                or vm.objc._selector_names.get(a[1]) != HEAP_QUERY or ptr in vm.objc.records
+                or ptr in vm.swift or ptr in vm.abi.immortal or vm.objc.resolve(ptr, HEAP_QUERY)):
+            return
+        h = self.heap_queries
+        if h is None or h.receiver != ptr or h.selector != a[1]:
+            self.heap_queries = h = HeapQueries(ptr, a[1])
+            self.state.heap = ct.pointer(h)
+        index = (length ^ (length >> 6) ^ (length >> 12) ^ (length >> 18) ^ options) & 63
+        h.rows[index][:] = length, options, size, alignment
+
+    def publish_heap_queries(self, count):
+        vm = self.vm
+        self.heap_hits += count
+        self.objc_calls += count
+        self.state.inline_calls += count
+        vm.events['objc_msgSend'] += count
+        vm.events['msg.'+HEAP_QUERY] += count
+        receiver = self.heap_queries.receiver
+        n = min(count, max(vm.last_selectors.maxlen, vm.recent.maxlen))
+        vm.last_selectors.extend([HEAP_QUERY]*n)
+        vm.recent.extend(['msg '+HEAP_QUERY+' '+hex(receiver)]*n)
 
     def forget_lock(self, ptr):
         if ptr == self.host.receiver:
@@ -1105,6 +1148,9 @@ class NativeGate:
                                  and not getattr(self.vm.callbacks, 'deallocators', None))
 
     def _drain_messages(self):
+        if self.state.heap_hits:
+            self.publish_heap_queries(self.state.heap_hits)
+            self.state.heap_hits = 0
         if self.pools.count:
             self._flush_pools()
         if self.draw_context:

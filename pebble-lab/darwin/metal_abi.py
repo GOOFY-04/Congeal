@@ -1962,6 +1962,8 @@ class MetalABI:
                 if (args[1] >> 4) & 15 == 0:
                     out[0] = (out[0] + self.page_size - 1) & -self.page_size
                     out[1] = max(out[1], self.page_size)
+                if gate := getattr(vm, 'native_gate', None):
+                    gate.capture_heap_query(receiver, args[0], args[1], out[0], out[1])
             vm.uc.reg_write(UC_ARM64_REG_X1,out[1])
             return out[0]
         if kind == 'MTLDevice' and op in (
